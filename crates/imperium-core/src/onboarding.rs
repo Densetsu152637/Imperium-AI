@@ -17,8 +17,8 @@ use imperium_api::{LocalModels, LocalRequest};
 use imperium_config::{SetError, Settings};
 use imperium_local::hardware::{Hardware, probe};
 use imperium_local::runtime::{
-    AutoInstall, GITHUB_API, Resolved, activate, build_number, install, installed_ref,
-    llama_cpp_ref, pack_for, packs_for, pinned_build, ref_build, resolve,
+    AutoInstall, GITHUB_API, Resolved, activate, build_number, fetch_approved, install_release,
+    installed_ref, llama_cpp_ref, pack_for, packs_for, pinned_build, ref_build, resolve, valid_ref,
 };
 use imperium_local::runtime_check::{
     self, find_existing, find_unverified, has_cuda_backend, home_dir,
@@ -956,12 +956,19 @@ fn update_install(state: &DaemonState, change: impl FnOnce(&mut RuntimeInstallJo
 }
 
 /// `runtime.install`: starts installing llama.cpp's build for this machine (or for
-/// `runtime.llamacpp.backend`) from its GitHub release, falling back to the next build when one
-/// does not run here, unless an installation is running.
+/// `runtime.llamacpp.backend`) from the GitHub release the user approved (`approved`, a tag),
+/// falling back to the next build when one does not run here, unless an installation is
+/// running. When the latest release is no longer the one approved, nothing is downloaded.
 pub(crate) async fn install_runtime(
     state: Arc<DaemonState>,
+    approved: String,
 ) -> Result<RuntimeInstallJob, ErrorObject> {
     require_local_on(&state, "installing the llama.cpp runtime")?;
+    if !valid_ref(&approved) {
+        return Err(invalid(
+            "name the release you approved, such as b12900 (runtime.check_update shows it)",
+        ));
+    }
     let hardware = hardware(&state).await;
     let packs = packs_for(&state.settings().runtime.llamacpp.backend, &hardware);
     let pack = packs[0].clone();
@@ -1008,15 +1015,20 @@ pub(crate) async fn install_runtime(
             .connect_timeout(Duration::from_secs(30))
             .build()
             .unwrap_or_default();
-        let result = install(
-            &http,
-            GITHUB_API,
-            state.data_dir(),
-            &packs,
-            &hardware,
-            &progress,
-        )
-        .await;
+        let result = match fetch_approved(&http, GITHUB_API, &approved).await {
+            Ok(release) => {
+                install_release(
+                    &http,
+                    &release,
+                    state.data_dir(),
+                    &packs,
+                    &hardware,
+                    &progress,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
         match result {
             Ok(installed) => {
                 tracing::info!(

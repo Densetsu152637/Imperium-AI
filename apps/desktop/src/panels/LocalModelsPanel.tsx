@@ -5,6 +5,7 @@
 // switch at the top turns them on, and until then everything stays listed, shown as off, and
 // nothing downloads, installs or starts (models/localModels.ts).
 
+import { invoke } from "@tauri-apps/api/core";
 import { Check, Download, FlaskConical, RefreshCw, Search, SlidersHorizontal, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent, type RefObject } from "react";
 import type {
@@ -56,6 +57,14 @@ const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
 
 const gib = (bytes: number): string => `${(bytes / GIB).toFixed(1)} GiB`;
+
+/**
+ * Downloads and the choice of llama-server go through the app's own connection to the daemon (the
+ * `runtime_user_call` command): the daemon answers them only to a process of the user's own on its
+ * local socket, never to an agent's, a mod's, a phone's, or one over TCP.
+ */
+const userCall = <T,>(method: "runtime.install" | "runtime.update" | "runtime.set_server", params: unknown): Promise<T> =>
+  invoke<T>("runtime_user_call", { method, params });
 
 /**
  * How the model runs, from the daemon's plan under its settings (live values while loaded):
@@ -344,13 +353,20 @@ function RuntimeCard({ client, onChanged }: { client: DaemonClient; onChanged?: 
   }, [client]);
 
   const useServer = (path: string | null) =>
-    check(() => client.call<RuntimeStatusResult>("runtime.set_server", { path }));
+    check(() => userCall<RuntimeStatusResult>("runtime.set_server", { path }));
   const choose = async () => {
     const path = await pickFile("Choose llama-server");
     if (path) await useServer(path);
   };
+  // The release the user was shown and approved: the daemon installs exactly it, and refuses when
+  // the latest has changed since.
   const startInstall = () => {
-    client.call<RuntimeInstallJob>("runtime.install").then(setInstall, (failure) => setError(message(failure)));
+    const release = status?.update_check?.latest;
+    if (!release) {
+      setError("Read the latest llama.cpp release first (Check), so you can see what it downloads.");
+      return;
+    }
+    userCall<RuntimeInstallJob>("runtime.install", { release }).then(setInstall, (failure) => setError(message(failure)));
   };
   // Imperium's build is preferred over a found one once installed; over your own only when
   // the custom path is cleared.
@@ -365,7 +381,7 @@ function RuntimeCard({ client, onChanged }: { client: DaemonClient; onChanged?: 
   // waits for the yes.
   const ask = async (what: "install" | "update") => {
     setPending(what);
-    if (status?.update_check?.bytes != null) return;
+    if (status?.update_check?.bytes != null && status.update_check.latest != null) return;
     setAsking(true);
     try {
       await client.call<RuntimeUpdateCheck>("runtime.check_update", { force: true });
@@ -381,7 +397,9 @@ function RuntimeCard({ client, onChanged }: { client: DaemonClient; onChanged?: 
     const what = pending;
     setPending(null);
     if (what === "update") {
-      client.call<RuntimeInstallJob>("runtime.update").then(setInstall, (failure) => setError(message(failure)));
+      const release = status?.update_check?.latest;
+      if (!release) return;
+      userCall<RuntimeInstallJob>("runtime.update", { release }).then(setInstall, (failure) => setError(message(failure)));
     } else if (what === "install") {
       await useOfficial();
     }

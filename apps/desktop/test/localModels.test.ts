@@ -132,6 +132,7 @@ const check = (over: Record<string, unknown>) =>
     target_dir: "/data/runtimes/llama.cpp/b12900",
     pack: "linux-x64-cuda13",
     bytes: 190 * 1024 * 1024,
+    digests: ["llama-b12900-bin-ubuntu-x64.tar.gz sha256:" + "ab".repeat(32)],
     source: "github.com/ggml-org/llama.cpp",
     message: null,
     ...over,
@@ -150,6 +151,7 @@ test("a download shows its source and size before it asks, and where it goes", (
   assert.match(managed, /github\.com\/ggml-org\/llama\.cpp/);
   assert.match(managed, /190 MiB to download/);
   assert.match(managed, /SHA-256/);
+  assert.match(managed, /llama-b12900-bin-ubuntu-x64\.tar\.gz sha256:(ab){32}/);
   assert.match(managed, /kept for rollback/);
   const beside = downloadSummary(check({ target: "beside", target_dir: "D:/AI-Models/llama.cpp/b12900" }));
   assert.match(beside, /new folder beside yours \(D:\/AI-Models\/llama\.cpp\/b12900\)/);
