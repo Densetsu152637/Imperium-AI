@@ -1943,8 +1943,9 @@ to the running daemon at once ([04](04-models-and-routing.md#setting-up-models-f
   see your GPU — the CUDA runtime is missing or the NVIDIA driver is too old for this build*.
   With no runtime it offers a *Download llama.cpp* button: Imperium never downloads one without
   a yes, so the button (and *Install official build*, and every *Update*) first shows what it
-  would download, from where (`github.com/ggml-org/llama.cpp`) and how many MiB, with *Download
-  and install* and *Cancel*, and only then starts, with a progress bar from
+  would download, from where (`github.com/ggml-org/llama.cpp`), how many MiB and the SHA-256 of
+  each file, with *Download and install* and *Cancel*, and only then starts (through the app's
+  own `runtime_user_call` command, so the daemon knows it is the user's own process), with a progress bar from
   `runtime.install_progress`; a vLLM model folder with no vLLM set up shows its offer with the
   command that sets it up (`imperium runtime vllm setup`). *Use detected…* is a choice list of
   the other `llama-server` executables found on this computer, with *Use this*; *Install

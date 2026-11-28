@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::hardware::Hardware;
 use crate::runtime::{
-    InstallError, Release, expected_sha256, official_asset_prefix, packs_for, ref_build,
-    releases_root, safe_file_name, select, valid_ref,
+    InstallError, Release, check_origin, expected_sha256, packs_for, ref_build, releases_root,
+    select, valid_ref,
 };
 
 /// Where the builds come from, as the user is shown it.
@@ -84,6 +84,9 @@ pub struct Plan {
     pub bytes: u64,
     /// The files that would be downloaded.
     pub assets: Vec<String>,
+    /// Each file with the SHA-256 the release lists for it, as `name sha256:<hex>`: what the
+    /// download is verified against, shown with the approval.
+    pub digests: Vec<String>,
 }
 
 /// The builds to try for an update, best first: those of [`packs_for`], without the CPU build
@@ -107,24 +110,15 @@ pub fn plan(release: &Release, packs: &[String], api: &str) -> Result<Plan, Inst
             "the release is not a build such as b12180".into(),
         ));
     }
-    let prefix = official_asset_prefix(api);
     let mut first: Option<Plan> = None;
     for pack in packs {
         let Some(selection) = select(release, pack) else {
             continue;
         };
+        let mut digests = Vec::new();
         for asset in &selection.assets {
-            let id = asset.url.strip_prefix(&prefix).unwrap_or_default();
-            if !safe_file_name(&asset.name)
-                || id.is_empty()
-                || !id.bytes().all(|byte| byte.is_ascii_digit())
-            {
-                return Err(InstallError::Download(
-                    asset.name.clone(),
-                    format!("{} is not an official llama.cpp release asset", asset.url),
-                ));
-            }
-            expected_sha256(asset)?;
+            check_origin(api, asset)?;
+            digests.push(format!("{} sha256:{}", asset.name, expected_sha256(asset)?));
         }
         if first.is_none() {
             first = Some(Plan {
@@ -136,6 +130,7 @@ pub fn plan(release: &Release, packs: &[String], api: &str) -> Result<Plan, Inst
                     .iter()
                     .map(|asset| asset.name.clone())
                     .collect(),
+                digests,
             });
         }
     }
@@ -206,8 +201,8 @@ mod tests {
 
     use super::*;
     use crate::runtime::{
-        Place, Verdict, activate, fetch_latest, install_first_working, install_first_working_at,
-        installed_refs, pack_dir_in, read_active, server_path, use_build,
+        Place, Verdict, activate, fetch_approved, fetch_latest, install_first_working,
+        install_first_working_at, installed_refs, pack_dir_in, read_active, server_path, use_build,
     };
 
     fn exe() -> String {
@@ -268,7 +263,9 @@ mod tests {
             get(move || async move { text }),
         );
         tokio::spawn(async move { axum::serve(listener, app).await });
-        (url, serde_json::from_value(listing).unwrap())
+        let mut release: Release = serde_json::from_value(listing).unwrap();
+        release.api = url.clone();
+        (url, release)
     }
 
     fn accept_all(_: String, _: PathBuf) -> Pin<Box<dyn Future<Output = Verdict> + Send>> {
@@ -742,5 +739,98 @@ mod tests {
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["b12823"]);
+    }
+
+    #[tokio::test]
+    async fn the_plan_lists_the_digests_the_download_is_checked_against() {
+        let (url, release) = serve_cpu("b12900", "x").await;
+        let planned = plan(&release, &cpu(), &url).unwrap();
+        let digest = release.assets[0].digest.clone().unwrap();
+        assert_eq!(
+            planned.digests,
+            [format!("{} {digest}", cpu_zip("b12900"))],
+            "name and digest, as shown with the approval"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_install_checks_where_each_asset_comes_from_whatever_planned_it() {
+        // The install functions are called directly, with no plan: the origin is still checked
+        // for each asset, before anything is fetched.
+        let (url, release) = serve_cpu("b12900", "new").await;
+        let http = reqwest::Client::new();
+        let data = tempfile::tempdir().unwrap();
+        let mut elsewhere = release.clone();
+        elsewhere.assets[0].url = format!("{url}/anywhere/else/1");
+        let error = install_first_working(
+            &http,
+            &elsewhere,
+            data.path(),
+            &cpu(),
+            &accept_all,
+            &|_, _, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, InstallError::Download(..)), "{error}");
+        let mut named = release.clone();
+        named.assets[0].name = "..%2Fllama-b12900-bin-win-cpu-x64.zip".into();
+        assert!(
+            install_first_working(
+                &http,
+                &named,
+                data.path(),
+                &cpu(),
+                &accept_all,
+                &|_, _, _| {}
+            )
+            .await
+            .is_err()
+        );
+        // A release read from the real API cannot name a local server at all.
+        let mut real = release.clone();
+        real.api = String::new();
+        let error = install_first_working(
+            &http,
+            &real,
+            data.path(),
+            &cpu(),
+            &accept_all,
+            &|_, _, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, InstallError::Download(..)), "{error}");
+        assert!(installed_refs(data.path()).is_empty());
+        // The same release at its official address installs.
+        install_first_working(
+            &http,
+            &release,
+            data.path(),
+            &cpu(),
+            &accept_all,
+            &|_, _, _| {},
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_the_release_the_user_approved_is_installed() {
+        let (url, release) = serve_cpu("b12900", "new").await;
+        let http = reqwest::Client::new();
+        let approved = fetch_approved(&http, &url, "b12900").await.unwrap();
+        assert_eq!(approved.tag_name, release.tag_name);
+        assert_eq!(approved.api, url);
+        // The latest moved on between the approval and the install.
+        let error = fetch_approved(&http, &url, "b12800").await.unwrap_err();
+        assert!(
+            matches!(&error, InstallError::Changed { approved, found } if approved == "b12800" && found == "b12900"),
+            "{error}"
+        );
+        // Nothing approved, or something that is not a build, is not a release to fetch.
+        for bad in ["", "latest", "../b12900", "b+1"] {
+            assert!(fetch_approved(&http, &url, bad).await.is_err(), "{bad:?}");
+        }
     }
 }

@@ -8,7 +8,7 @@ use anyhow::Context;
 use imperium_config::Paths;
 use imperium_local::hardware::probe;
 use imperium_local::runtime::{
-    GITHUB_API, fetch_latest, fetch_release, install, llama_cpp_ref, packs_for, use_build,
+    GITHUB_API, fetch_latest, fetch_release, install_release, llama_cpp_ref, packs_for, use_build,
 };
 use imperium_local::runtime_release::{SOURCE, plan};
 use imperium_protocol::methods::{
@@ -429,35 +429,45 @@ pub fn refuse_while_local_off(
     Ok(())
 }
 
-/// Says what installing `packs` downloads (the latest release, else the pinned one: what
-/// [`install`] fetches) and asks for the yes; false when it was not given.
-async fn approve_install(
+/// Reads the release `imperium runtime install` offers: the latest, else the pinned one.
+async fn offered_release(
     http: &reqwest::Client,
-    packs: &[String],
-    yes: bool,
-) -> anyhow::Result<bool> {
-    let release = match fetch_latest(http, GITHUB_API).await {
-        Ok(release) => release,
+) -> anyhow::Result<imperium_local::runtime::Release> {
+    match fetch_latest(http, GITHUB_API).await {
+        Ok(release) => Ok(release),
         Err(error) => {
             println!(
-                "could not read llama.cpp's latest release ({error}); trying the pinned {}",
+                "could not read llama.cpp's latest release ({error}); offering the pinned {}",
                 llama_cpp_ref()
             );
             fetch_release(http, GITHUB_API, llama_cpp_ref())
                 .await
-                .context("could not read llama.cpp's release from GitHub")?
+                .context("could not read llama.cpp's release from GitHub")
         }
-    };
-    let planned = plan(&release, packs, GITHUB_API)
+    }
+}
+
+/// Says exactly what installing `release` for `packs` downloads (source, build, size and the
+/// SHA-256 digest each file is verified against) and asks for the yes; false when it was not
+/// given. The release shown is the one installed: it is not read again.
+fn approve_release(
+    release: &imperium_local::runtime::Release,
+    packs: &[String],
+    yes: bool,
+) -> anyhow::Result<bool> {
+    let planned = plan(release, packs, GITHUB_API)
         .with_context(|| format!("llama.cpp {} cannot be installed here", release.tag_name))?;
     println!(
-        "llama.cpp {} from {SOURCE}: the {} build, {:.0} MiB to download, verified against the \
-         release's SHA-256 digests (tried in order: {})",
+        "llama.cpp {} from {SOURCE}: the {} build, {:.0} MiB to download (tried in order: {})",
         planned.release,
         planned.pack,
         planned.bytes as f64 / MIB,
         packs.join(", ")
     );
+    println!("Each file is verified against the SHA-256 the release lists for it:");
+    for digest in &planned.digests {
+        println!("  {digest}");
+    }
     crate::vllm::confirm("Download and install it?", yes)
 }
 
@@ -490,20 +500,52 @@ pub fn install_runtime(pack: Option<String>, yes: bool) -> anyhow::Result<()> {
         let http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(30))
             .build()?;
-        if !approve_install(&http, &packs, yes).await? {
+        let mut release = offered_release(&http).await?;
+        if !approve_release(&release, &packs, yes)? {
             println!("Nothing was downloaded.");
             return Ok(());
         }
-        let installed = install(
+        // Exactly the release that was shown is installed. When the latest has no build that
+        // runs here, the pinned release is a different download: it is shown and asked again.
+        let installed = match install_release(
             &http,
-            GITHUB_API,
+            &release,
             paths.data_dir(),
             &packs,
             &hardware,
             &progress,
         )
         .await
-        .with_context(|| format!("could not install {}", packs.join(" or ")))?;
+        {
+            Ok(installed) => installed,
+            Err(error) if release.tag_name != llama_cpp_ref() => {
+                println!(
+                    "llama.cpp {} has no build that runs here: {error}",
+                    release.tag_name
+                );
+                release = fetch_release(&http, GITHUB_API, llama_cpp_ref())
+                    .await
+                    .context("could not read llama.cpp's pinned release from GitHub")?;
+                if !approve_release(&release, &packs, yes)? {
+                    println!("Nothing more was downloaded.");
+                    return Ok(());
+                }
+                install_release(
+                    &http,
+                    &release,
+                    paths.data_dir(),
+                    &packs,
+                    &hardware,
+                    &progress,
+                )
+                .await
+                .with_context(|| format!("could not install {}", packs.join(" or ")))?
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("could not install {}", packs.join(" or ")));
+            }
+        };
         for skipped in &installed.skipped {
             println!("passed over {skipped}");
         }
@@ -559,6 +601,10 @@ pub fn update_runtime(yes: bool) -> anyhow::Result<()> {
             check.source,
             check.pack.as_deref().unwrap_or("best"),
         );
+        println!("Each file is verified against the SHA-256 the release lists for it:");
+        for digest in &check.digests {
+            println!("  {digest}");
+        }
         match (check.target.as_str(), &check.target_dir) {
             ("beside", Some(dir)) => println!(
                 "It goes in a new folder beside yours ({dir}); your folder is left as it is and \
@@ -574,7 +620,11 @@ pub fn update_runtime(yes: bool) -> anyhow::Result<()> {
             println!("Nothing was downloaded.");
             return Ok(());
         }
-        let job = client.call::<RuntimeUpdate>(RuntimeUpdateParams {}).await?;
+        let job = client
+            .call::<RuntimeUpdate>(RuntimeUpdateParams {
+                release: latest.to_string(),
+            })
+            .await?;
         follow_job(&mut client, job).await
     })
 }

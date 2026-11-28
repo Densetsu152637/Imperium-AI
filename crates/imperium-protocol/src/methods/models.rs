@@ -567,6 +567,10 @@ pub struct RuntimeUpdateCheck {
     /// Bytes it would download, with its runtime libraries; null when not known.
     #[ts(type = "number | null")]
     pub bytes: Option<u64>,
+    /// The files it would download, each as `name sha256:<hex>`: the digest the release lists
+    /// and the download is verified against. Shown with the approval.
+    #[serde(default)]
+    pub digests: Vec<String>,
     /// Where it is downloaded from, over HTTPS and verified against the release's SHA-256 digests.
     pub source: String,
     /// What to do, or why no update is offered, in words.
@@ -597,7 +601,7 @@ pub struct RuntimeDownloadOffer {
 /// Imperium's own build the old build stays for rollback (at most two are kept); for a
 /// `runtime.llamacpp.custom_path` the new build goes in a sibling folder and `custom_path` is
 /// pointed at it, and the folder it named is left as it was. The call is the user's yes:
-/// clients show the size and source first. Refused while local models are off.
+/// clients show the size, source and digests first. Refused while local models are off.
 #[derive(Debug)]
 pub struct RuntimeUpdate;
 
@@ -609,7 +613,13 @@ impl Method for RuntimeUpdate {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
-pub struct RuntimeUpdateParams {}
+pub struct RuntimeUpdateParams {
+    /// The release the user approved, such as `b12900` (`runtime.check_update`'s `latest`). The
+    /// daemon updates to exactly that release and refuses when the latest has changed since;
+    /// an empty value is refused.
+    #[serde(default)]
+    pub release: String,
+}
 
 /// How the `llama-server` in use can be brought up to date.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -671,8 +681,9 @@ pub struct RuntimeDevice {
     pub gpu: bool,
 }
 
-/// `runtime.install`: downloads and installs llama.cpp's own build for this machine from its
-/// GitHub release in the background, verified against the release's SHA-256 digests and
+/// `runtime.install`: downloads and installs llama.cpp's own build for this machine from the
+/// GitHub release the user approved (`release`) in the background, verified against the
+/// release's SHA-256 digests and
 /// falling back to the next build (CUDA 13, CUDA 12, Vulkan, CPU) when one does not run here,
 /// reporting `runtime.install_progress`. Once done, new model loads use it (unless a custom
 /// `llama-server` is set).
@@ -687,7 +698,13 @@ impl Method for RuntimeInstall {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
-pub struct RuntimeInstallParams {}
+pub struct RuntimeInstallParams {
+    /// The release the user approved, such as `b12900`: the latest (as `runtime.check_update`
+    /// showed it) or the pinned one. The daemon installs exactly that release and refuses when
+    /// the latest has changed since; an empty value is refused.
+    #[serde(default)]
+    pub release: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]

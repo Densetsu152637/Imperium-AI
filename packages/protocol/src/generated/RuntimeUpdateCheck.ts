@@ -44,6 +44,11 @@ pack: string | null,
  */
 bytes: number | null, 
 /**
+ * The files it would download, each as `name sha256:<hex>`: the digest the release lists
+ * and the download is verified against. Shown with the approval.
+ */
+digests: Array<string>, 
+/**
  * Where it is downloaded from, over HTTPS and verified against the release's SHA-256 digests.
  */
 source: string, 

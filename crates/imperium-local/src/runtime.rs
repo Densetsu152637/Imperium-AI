@@ -549,6 +549,11 @@ pub enum InstallError {
         expected: String,
         actual: String,
     },
+    #[error(
+        "llama.cpp's latest release is {found}, not the {approved} you approved: look at what it \
+         downloads again before approving"
+    )]
+    Changed { approved: String, found: String },
     #[error("{0} does not contain llama-server")]
     MissingServer(String),
     #[error("no llama.cpp build works on this machine: {0}")]
@@ -568,6 +573,10 @@ pub struct Release {
     #[serde(default)]
     pub tag_name: String,
     pub assets: Vec<Asset>,
+    /// The API this release was read from (empty: [`GITHUB_API`]); never read from or written
+    /// to JSON. Assets are downloaded only from official addresses under it ([`check_origin`]).
+    #[serde(skip)]
+    pub api: String,
 }
 
 /// A release asset.
@@ -591,6 +600,8 @@ pub struct Selection {
     pub pack: String,
     /// The release the assets belong to, such as `b12900`.
     pub release: String,
+    /// The API the release was read from (empty: [`GITHUB_API`]).
+    pub api: String,
     pub assets: Vec<Asset>,
 }
 
@@ -682,6 +693,7 @@ pub fn select(release: &Release, pack: &str) -> Option<Selection> {
         } else {
             release.tag_name.clone()
         },
+        api: release.api.clone(),
         assets,
     })
 }
@@ -717,7 +729,10 @@ pub async fn fetch_release(
         .bytes()
         .await
         .map_err(|error| fail(error.to_string()))?;
-    serde_json::from_slice(&bytes).map_err(|error| fail(error.to_string()))
+    let mut release: Release =
+        serde_json::from_slice(&bytes).map_err(|error| fail(error.to_string()))?;
+    release.api = api.to_string();
+    Ok(release)
 }
 
 /// A release asset's name as one plain file name: letters, digits and `.`, `-`, `_`, `+`, no
@@ -761,13 +776,63 @@ pub async fn fetch_latest(http: &reqwest::Client, api: &str) -> Result<Release, 
         .bytes()
         .await
         .map_err(|error| fail(error.to_string()))?;
-    let release: Release =
+    let mut release: Release =
         serde_json::from_slice(&bytes).map_err(|error| fail(error.to_string()))?;
+    release.api = api.to_string();
     if !valid_ref(&release.tag_name) {
         return Err(fail(format!(
             "the release is named {:?}, not a build such as b12180",
             release.tag_name
         )));
+    }
+    Ok(release)
+}
+
+/// Whether `asset` may be downloaded: a plain file name at an official address, which is
+/// `<api>/repos/ggml-org/llama.cpp/releases/assets/<id>` (`api` empty: [`GITHUB_API`]). Checked
+/// again for every asset just before it is fetched, whatever planned the install.
+pub fn check_origin(api: &str, asset: &Asset) -> Result<(), InstallError> {
+    let api = if api.is_empty() { GITHUB_API } else { api };
+    let id = asset
+        .url
+        .strip_prefix(&official_asset_prefix(api))
+        .unwrap_or_default();
+    if !safe_file_name(&asset.name)
+        || id.is_empty()
+        || !id.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(InstallError::Download(
+            asset.name.clone(),
+            format!("{} is not an official llama.cpp release asset", asset.url),
+        ));
+    }
+    Ok(())
+}
+
+/// The release the user approved, `approved` (a tag such as `b12900`), read again: the latest
+/// when that is what was approved, the pinned release when that was. When the latest has moved
+/// on since the user was shown the other one, nothing is installed ([`InstallError::Changed`]).
+pub async fn fetch_approved(
+    http: &reqwest::Client,
+    api: &str,
+    approved: &str,
+) -> Result<Release, InstallError> {
+    if !valid_ref(approved) {
+        return Err(InstallError::Release(
+            approved.to_string(),
+            "name the release you approved, such as b12900".into(),
+        ));
+    }
+    let release = if approved == llama_cpp_ref() {
+        fetch_release(http, api, approved).await?
+    } else {
+        fetch_latest(http, api).await?
+    };
+    if release.tag_name != approved {
+        return Err(InstallError::Changed {
+            approved: approved.to_string(),
+            found: release.tag_name,
+        });
     }
     Ok(release)
 }
@@ -920,12 +985,7 @@ async fn stage(
     let mut offset = 0;
     let mut unpacked = Vec::new();
     for (index, asset) in selection.assets.iter().enumerate() {
-        if !safe_file_name(&asset.name) {
-            return Err(InstallError::Download(
-                asset.name.clone(),
-                "the file name is not a plain file name".into(),
-            ));
-        }
+        check_origin(&selection.api, asset)?;
         let archive = staging.join(&asset.name);
         download(http, asset, &archive, &report, offset).await?;
         offset += asset.size;
@@ -1457,31 +1517,21 @@ pub fn smoke_test(
     }
 }
 
-/// Installs llama.cpp's build for this machine: the latest release read from `api` when it
-/// can be read and has a build that runs here, else the pinned one
-/// ([`install_first_working`], checked with [`smoke_test`]). The caller switches to it
+/// Installs llama.cpp's build for this machine from `release`, the exact release the user was
+/// shown and approved (read with [`fetch_approved`]): the first of `packs` that has a build and
+/// runs here ([`install_first_working`], checked with [`smoke_test`]). Every asset is checked
+/// against its official address and SHA-256 digest as it is fetched. The caller switches to it
 /// ([`activate`]).
-pub async fn install(
+pub async fn install_release(
     http: &reqwest::Client,
-    api: &str,
+    release: &Release,
     data_dir: &Path,
     packs: &[String],
     hardware: &Hardware,
     progress: Progress<'_>,
 ) -> Result<Installed, InstallError> {
     let verify = smoke_test(hardware, false);
-    if let Ok(latest) = fetch_latest(http, api).await
-        && latest.tag_name != llama_cpp_ref()
-    {
-        match install_first_working(http, &latest, data_dir, packs, &verify, progress).await {
-            Ok(installed) => return Ok(installed),
-            Err(error) => {
-                tracing::warn!(release = %latest.tag_name, %error, "the latest llama.cpp is not usable here; installing the pinned release");
-            }
-        }
-    }
-    let release = fetch_release(http, api, llama_cpp_ref()).await?;
-    install_first_working(http, &release, data_dir, packs, &verify, progress).await
+    install_first_working(http, release, data_dir, packs, &verify, progress).await
 }
 
 #[cfg(test)]
@@ -2554,23 +2604,25 @@ echo 'version: 6000 (abc)'
         let url = format!("http://{}", listener.local_addr().unwrap());
         let mut app = Router::new();
         let mut assets = Vec::new();
-        for (name, body, digest) in files {
+        for (id, (name, body, digest)) in files.into_iter().enumerate() {
+            let id = id + 1;
             assets.push(Asset {
                 name: name.clone(),
-                url: format!("{url}/assets/{name}"),
+                url: format!("{url}/repos/{LLAMA_CPP_REPOSITORY}/releases/assets/{id}"),
                 size: body.len() as u64,
                 digest: Some(
                     digest.unwrap_or_else(|| format!("sha256:{}", hex(&Sha256::digest(&body)))),
                 ),
             });
             app = app.route(
-                &format!("/assets/{name}"),
+                &format!("/repos/{LLAMA_CPP_REPOSITORY}/releases/assets/{id}"),
                 get_route(move || async move { body }),
             );
         }
         let release = Release {
             tag_name: REF.into(),
             assets,
+            api: url.clone(),
         };
         let listing = serde_json::json!({
             "tag_name": REF,

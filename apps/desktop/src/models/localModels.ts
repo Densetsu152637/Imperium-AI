@@ -116,6 +116,8 @@ export function downloadSummary(check: RuntimeUpdateCheck | null | undefined): s
     "verified against the release's SHA-256 digests",
   ];
   let text = `${parts.join(", ")}.`;
+  const digests = check?.digests ?? [];
+  if (digests.length > 0) text += ` SHA-256 of each file: ${digests.join("; ")}.`;
   if (check?.target === "beside" && check.target_dir) {
     text += ` It goes in a new folder beside yours (${check.target_dir}); your folder is left as it is.`;
   } else if (check?.target_dir) {

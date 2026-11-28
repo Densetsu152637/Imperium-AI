@@ -23,9 +23,9 @@ use imperium_local::hardware::Hardware;
 use imperium_local::process::RuntimeHooks;
 use imperium_local::runtime::{
     AutoInstall, GITHUB_API, Place, Resolved, SOURCE_CUSTOM, SOURCE_DETECTED, SOURCE_PACK,
-    activate, auto_install, build_number, fetch_latest, install_first_working,
+    activate, auto_install, build_number, fetch_approved, fetch_latest, install_first_working,
     install_first_working_at, installed_ref, llama_cpp_ref, pinned_build, ref_build, releases_root,
-    remove_earlier_releases, resolve, smoke_test,
+    remove_earlier_releases, resolve, smoke_test, valid_ref,
 };
 use imperium_local::runtime_check::{self, home_dir};
 use imperium_local::runtime_release::{
@@ -262,10 +262,11 @@ pub(crate) fn offer(
     let build = build_number(version);
     if kind == InstallKind::Managed {
         let release = installed_ref(state.data_dir(), &resolved.server);
+        // Older than the pinned release; a build newer than it (an update's) is not outdated.
         let outdated = resolved.server.is_file()
-            && release
-                .as_deref()
-                .is_some_and(|release| release != llama_cpp_ref());
+            && release.as_deref().is_some_and(|release| {
+                matches!((ref_build(release), pinned_build()), (Some(build), Some(pinned)) if build < pinned)
+            });
         let offer = outdated.then(|| RuntimeUpdateOffer {
             action: "managed".into(),
             command: None,
@@ -598,6 +599,9 @@ pub(crate) fn describe(
         target_dir: target_dir.map(|dir| dir.display().to_string()),
         pack: usable.map(|usable| usable.pack.clone()),
         bytes: usable.map(|usable| usable.bytes),
+        digests: usable
+            .map(|usable| usable.digests.clone())
+            .unwrap_or_default(),
         source: imperium_local::runtime_release::SOURCE.into(),
         message,
     }
@@ -608,8 +612,17 @@ pub(crate) fn describe(
 /// that `custom_path` is then pointed at). It runs in the background, reporting
 /// `runtime.install_progress`. The call is the user's yes; the old build or folder is left as
 /// it was.
-pub(crate) async fn update(state: Arc<DaemonState>) -> Result<RuntimeInstallJob, ErrorObject> {
+pub(crate) async fn update(
+    state: Arc<DaemonState>,
+    approved: String,
+) -> Result<RuntimeInstallJob, ErrorObject> {
     crate::onboarding::require_local_on(&state, "updating the llama.cpp runtime")?;
+    if !valid_ref(&approved) {
+        return Err(ErrorObject::new(
+            codes::INVALID_PARAMS,
+            "name the release you approved, such as b12900 (runtime.check_update shows it)",
+        ));
+    }
     let hardware = crate::onboarding::hardware(&state).await;
     let settings = state.settings();
     let resolved = resolve(
@@ -631,7 +644,7 @@ pub(crate) async fn update(state: Arc<DaemonState>) -> Result<RuntimeInstallJob,
     let updating = Arc::clone(&state);
     tokio::spawn(async move {
         let state = updating;
-        match run_update(&state, route, &hardware, &packs, &resolved).await {
+        match run_update(&state, route, &hardware, &packs, &resolved, &approved).await {
             Ok(message) => crate::onboarding::finish_job(&state, true, message),
             Err(why) => {
                 tracing::warn!(%why, "llama.cpp was not updated");
@@ -649,12 +662,15 @@ async fn run_update(
     hardware: &Hardware,
     packs: &[String],
     resolved: &Resolved,
+    approved: &str,
 ) -> Result<String, String> {
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(30))
         .build()
         .unwrap_or_default();
-    let release = fetch_latest(&http, GITHUB_API)
+    // Exactly the release the user was shown and approved; if the latest moved, nothing
+    // is downloaded.
+    let release = fetch_approved(&http, GITHUB_API, approved)
         .await
         .map_err(|error| error.to_string())?;
     let data_dir = state.data_dir().to_path_buf();
@@ -1048,6 +1064,34 @@ mod tests {
             Path::new(&beside.target_dir.unwrap()),
             root.path().join("llama.cpp").join("b12900")
         );
+    }
+
+    #[test]
+    fn a_managed_build_newer_than_the_pinned_one_is_not_shown_as_outdated() {
+        let home = tempfile::tempdir().unwrap();
+        let state = quiet_state(home.path());
+        let pinned = pinned_build().unwrap();
+        let build = |number: u64| {
+            let dir = state.data_dir().join(format!(
+                "runtimes/llama.cpp/b{number}/imperium-runtime-llama.cpp-linux-x64-cpu/bin"
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let server = dir.join(format!("llama-server{}", std::env::consts::EXE_SUFFIX));
+            std::fs::write(&server, "x").unwrap();
+            Resolved {
+                source: SOURCE_PACK,
+                pack: "linux-x64-cpu".into(),
+                server,
+                check: None,
+            }
+        };
+        // An update's build is newer than the pin: nothing to say about it.
+        assert!(offer(&state, &build(pinned + 100), None, true).2.is_none());
+        assert!(offer(&state, &build(pinned), None, true).2.is_none());
+        // An earlier one is offered the update.
+        let offered = offer(&state, &build(pinned - 1), None, true).2.unwrap();
+        assert_eq!(offered.action, "managed");
+        assert!(offered.message.contains("Update"), "{}", offered.message);
     }
 
     #[test]

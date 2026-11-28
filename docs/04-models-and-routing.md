@@ -79,12 +79,12 @@ read again, so such a save never brings an old value back.
 | `models.bench` `{model?, cold?}`, `models.bench_results` `{model?}`, `models.bench_cancel` `{run_id}` | `imperium models bench [<id>] [--results] [--warm]` | The [local model benchmark](#local-model-benchmark-implemented): starts a run (one run at a time), lists saved results and this session's runs, stops a run |
 | `models.add_endpoint` `{id, base_url, api_key?, model?, make_default}` | — | Writes `[endpoints.<id>]` with the key as a keychain reference (`<id>-api-key`), optionally making `<id>:<model>` the default |
 | `runtime.status` | `imperium runtime status` | See [runtime readiness](#runtime-readiness); also `update_check` (the last daily check, [updates](#llamacpp-updates)) and `offers` (the downloads on offer, none started) |
-| `runtime.set_server` `{path}` | `imperium runtime use [<path>]` | Sets (or with null clears) `runtime.llamacpp.custom_path`; models loaded from then on use it |
+| `runtime.set_server` `{path}` | `imperium runtime use [<path>]` | Sets (or with null clears) `runtime.llamacpp.custom_path`; models loaded from then on use it. Answered only to a process of the user's own on the local socket ([who may call it](#llamacpp-updates)) |
 | (CLI only) | `imperium runtime use --build <bNNNNN>` | Rolls back (or forward) to an installed llama.cpp build, such as the one kept before an update; nothing is downloaded |
 | (CLI only) | `imperium runtime vllm setup\|status\|remove` | The managed vLLM environment ([backends](#runtimes)); runs on this machine, not through the daemon |
-| `runtime.install` | `imperium runtime install [--yes]` | Installs llama.cpp's latest release build for this machine in the background with `runtime.install_progress` notifications, falling back to the next build when one does not run, and to the pinned release when the latest has none that runs ([runtimes](#runtimes)); the call is the user's yes (the CLI shows the size and source and asks first); new loads use it unless a custom server is set |
+| `runtime.install` `{release}` | `imperium runtime install [--yes]` | Installs the llama.cpp release the user approved (`release`, such as `b12900`: the latest as `runtime.check_update` showed it, or the pinned one) for this machine in the background with `runtime.install_progress` notifications, falling back to the next build when one does not run ([runtimes](#runtimes)). It is refused when the latest has changed since the approval. The CLI shows the source, size and SHA-256 digests and asks first, installs exactly the release it showed, and when that has no build that runs here shows the pinned release and asks again. Answered only to a process of the user's own on the local socket; new loads use it unless a custom server is set |
 | `runtime.check_update` `{force?}` | (`imperium runtime status` and `update`) | Looks for a newer llama.cpp release (`ggml-org/llama.cpp`'s latest, not the pinned one), at most once a day unless `force`, and says what updating would download, how much, and where it would go ([updates](#llamacpp-updates)); downloads nothing |
-| `runtime.update` | `imperium runtime update [--yes]` | Installs the latest verified release beside the build in use, smoke-tests it, and switches to it with `runtime.install_progress` notifications; for a `custom_path` outside Imperium's folders it goes in a sibling folder instead ([updates](#llamacpp-updates)). The call is the user's yes |
+| `runtime.update` `{release}` | `imperium runtime update [--yes]` | Installs the release the user approved (`release`: the latest as `runtime.check_update` showed it) beside the build in use, smoke-tests it, and switches to it with `runtime.install_progress` notifications; for a `custom_path` outside Imperium's folders it goes in a sibling folder instead ([updates](#llamacpp-updates)). Refused when the latest has changed since the approval. The call is the user's yes, and is answered only to a process of the user's own on the local socket |
 | `runtime.update_external` | — | Runs the package manager's upgrade of the `llama-server` in use (winget, scoop, Chocolatey, Homebrew; the llama.cpp package only) in the background with `runtime.update_progress` notifications; refused while a model is loaded from it ([updates](#llamacpp-updates)) |
 
 `models.default`, `models.folders`, and `runtime.llamacpp.custom_path` set with `config.set`
@@ -231,7 +231,8 @@ before it downloads:
 - **Download and verification.** The release is read from the GitHub API, and each asset is
   downloaded through its API URL with `Accept: application/octet-stream` (the
   `github.com/.../releases/download` links have returned 504 for hours at a time). Only
-  `https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/<id>` addresses are used, and
+  `https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/<id>` addresses are used
+  (checked again for each asset just before it is fetched, whatever planned the install), and
   a release tag must be a plain `b<digits>` build (it names a folder). Every asset is checked
   against the SHA-256 `digest` GitHub publishes for it; an asset without one, or with a
   different hash, is refused and nothing is replaced.
@@ -329,6 +330,15 @@ llama.cpp has no updater of its own, so Imperium updates it, only when the user 
   keep the old build; new loads use the new one. The old build stays for rollback
   (`imperium runtime use --build <old>`, which switches back without downloading) and at most
   two builds are kept: the one in use and the one before it.
+- **Who may start it.** `runtime.install`, `runtime.update` and `runtime.set_server` are
+  answered only to a process of the user's own on the local socket (the same check as an
+  extension grant, `peer::may_grant`): not an agent's shell, a mod, a paired phone, a connection
+  over TCP, or a server. The desktop app makes these calls itself (`runtime_user_call`), and the
+  CLI from the user's own terminal. An agent's `imperium runtime install|update|use` (a path or
+  `--build`) and `runtime vllm setup` ask the person through the safety floor. What the user
+  approves is a release: the daemon installs exactly that release (`release` in the call) and
+  refuses when the latest has changed since the approval, and the prompt shows each file's
+  SHA-256 as the release lists it. (#330 overlaps here; this gate stays when it lands.)
 - **A `llama-server` of the user's own** (`runtime.llamacpp.custom_path`, outside Imperium's
   folders, in a folder named like `b12823` or `llama-...`): `runtime.update` downloads the
   latest verified release into a *sibling* folder in the same parent (for
@@ -1623,7 +1633,7 @@ false>` is a dangerous command (the [safety floor](05-tools-and-isolation.md) as
 each time, like the other runtime settings), as are `imperium config undo` (which may undo the
 change that turned it off), `imperium models pull`, `imperium runtime install` and
 `imperium runtime update` (setup that only makes sense once local models are on, and downloads
-the user decides; an agent's `imperium runtime install|update` and `imperium runtime vllm
+the user decides; an agent's `imperium runtime install|update|use` and `imperium runtime vllm
 setup` always ask the person); turning it off, `unset` and reading stay open to
 agents.
 
