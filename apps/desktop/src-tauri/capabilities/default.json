@@ -26,6 +26,8 @@
     "allow-plugin-approve",
     "allow-auto-merge-enable",
     "allow-runtime-user-call",
+    "allow-browser-control",
+    "allow-browser-act",
     "core:default",
     "dialog:allow-open",
     "notification:default",
