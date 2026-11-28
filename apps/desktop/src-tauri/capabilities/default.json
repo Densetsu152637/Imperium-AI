@@ -26,6 +26,8 @@
     "allow-plugin-approve",
     "allow-auto-merge-enable",
     "allow-session-erase",
+    "allow-browser-control",
+    "allow-browser-act",
     "core:default",
     "dialog:allow-open",
     "notification:default",

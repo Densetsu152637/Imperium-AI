@@ -181,6 +181,9 @@ pub mod server_features {
     pub const SESSION_ERASE: &str = "session_erase";
     /// `session.delete`.
     pub const SESSION_DELETE: &str = "session_delete";
+    /// `session.browser_control` and `session.browser_act`: the user's takeover of a session's
+    /// browser, which only the desktop app on its own machine may make.
+    pub const BROWSER_CONTROL: &str = "browser_control";
 }
 
 #[cfg(test)]

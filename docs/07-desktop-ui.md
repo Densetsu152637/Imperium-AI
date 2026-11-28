@@ -309,7 +309,12 @@ the others and follow the open session.
   tab on screen and the plus button opens a new one (`switch_tab`, `close_tab`, `new_tab` in
   `session.browser_act`). The strip wraps onto more rows and long titles end in an ellipsis, so
   the panel never scrolls sideways. Downloads are not shown here: the browser refuses them and the agent's
-  `browser_download` result tells the transcript what was saved.
+  `browser_download` result tells the transcript what was saved. Both calls go through the app's
+  own `browser_control` and `browser_act` commands, not the webview's daemon connection: the
+  daemon answers them only to the desktop app's process on its local socket, so a mod's page
+  cannot drive the signed-in browser
+  ([05](05-tools-and-isolation.md#the-browsers-debugger-pipe-and-profile-implemented)). Outside
+  the desktop app (the web build) the takeover is refused.
 
 Both panels use the shared states: the "You are driving", preview-command and error messages
 are Notices, and an empty panel is the compact empty state. Their toolbars wrap, and under 22 rem
@@ -871,7 +876,8 @@ click away, never removed.
   toggles (shown while set), a queued message's *Edit* and *Remove* (*Steer* stays visible), an
   environment folder's remove. Connector rows keep their on/off switch and put *Test
   connection*, *Configure*, and *Remove* in a ⋯ menu.
-- **Decisions:** a permission request shows *Allow* and *Deny*; *Always this session* and
+- **Decisions:** a permission request shows *Allow* and *Deny*; *Always this session* (for a
+  command, *Always this command, this session*: that exact command line only) and
   *Always allow <rule>* are in its ⋯ menu. A paused subagent's view shows *Resume* with *Cancel*
   in a ⋯ menu. The environment window's delete is in its Danger zone section, and
   Settings → Notifications plays its three sounds from one *Play* menu.
