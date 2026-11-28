@@ -93,8 +93,9 @@ use imperium_protocol::methods::{
 };
 use imperium_protocol::methods::{
     ModelAddEndpoint, ModelAddEndpointParams, ModelFolderAdd, ModelFolderRemove, ModelRescan,
-    ModelTest, ModelUse, ModelUseParams, RuntimeInstall, RuntimeSetServer, RuntimeStatus,
-    RuntimeUpdateExternal,
+    ModelTest, ModelUse, ModelUseParams, RuntimeCheckUpdate, RuntimeCheckUpdateParams,
+    RuntimeInstall, RuntimeInstallParams, RuntimeSetServer, RuntimeStatus, RuntimeUpdate,
+    RuntimeUpdateExternal, RuntimeUpdateParams,
 };
 use imperium_protocol::methods::{
     ModelBench, ModelBenchCancel, ModelBenchCancelParams, ModelBenchCancelResult,
