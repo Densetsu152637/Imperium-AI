@@ -13,6 +13,7 @@ mod daemon;
 mod mod_frames;
 mod plugin_approval;
 mod runtime_call;
+mod session_erase;
 mod store;
 mod update;
 
@@ -125,6 +126,7 @@ fn main() {
             plugin_approval::plugin_approve,
             auto_merge::auto_merge_enable,
             runtime_call::runtime_user_call,
+            session_erase::session_erase,
             browser_takeover::browser_control,
             browser_takeover::browser_act,
         ])
