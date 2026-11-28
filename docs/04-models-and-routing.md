@@ -224,7 +224,9 @@ before it downloads:
 - **Which build.** For `runtime.llamacpp.backend = "auto"` the builds are tried best first: on
   an NVIDIA GPU CUDA 13 (driver 580 or newer), then CUDA 12 (driver 525 or newer, x64), then
   Vulkan, then the CPU build; Metal on Apple Silicon; the CPU build elsewhere. A configured
-  backend (or `--pack windows-x64-vulkan`) installs only that build. Builds are named
+  backend (or `--pack windows-x64-vulkan`) installs only that build. On a machine with a GPU the app, `runtime.install` and `runtime.update` try only GPU builds
+  (what the approval showed, so no CPU build downloads unshown); `backend = "cpu"` installs
+  the CPU build there. Builds are named
   `<os>-<arch>-<backend>` and matched to the release's assets, such as
   `llama-<ref>-bin-win-cuda-13.5-x64.zip`; a CUDA build also gets its CUDA runtime libraries
   (`cudart-llama-bin-win-cuda-13.5-x64.zip`), unpacked beside `llama-server`.

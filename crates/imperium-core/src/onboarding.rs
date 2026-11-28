@@ -18,12 +18,12 @@ use imperium_config::{SetError, Settings};
 use imperium_local::hardware::{Hardware, probe};
 use imperium_local::runtime::{
     AutoInstall, GITHUB_API, Resolved, activate, build_number, fetch_approved, install_release,
-    installed_ref, llama_cpp_ref, pack_for, packs_for, pinned_build, ref_build, resolve, valid_ref,
+    installed_ref, llama_cpp_ref, pack_for, pinned_build, ref_build, resolve, valid_ref,
 };
 use imperium_local::runtime_check::{
     self, find_existing, find_unverified, has_cuda_backend, home_dir,
 };
-use imperium_local::runtime_release::{Checked, SOURCE, plan, read_cache};
+use imperium_local::runtime_release::{Checked, SOURCE, plan, read_cache, update_packs};
 use imperium_protocol::jsonrpc::{ErrorObject, codes};
 use imperium_protocol::methods::{
     LocalModelListResult, ModelAddEndpointParams, ModelAddEndpointResult, ModelFolderParams,
@@ -697,7 +697,7 @@ fn download_offers(
     checked: Option<&Checked>,
 ) -> Vec<RuntimeDownloadOffer> {
     let mut offers = Vec::new();
-    let packs = packs_for(&state.settings().runtime.llamacpp.backend, hardware);
+    let packs = install_packs(state, hardware);
     let why = match crate::llama_runtime::decide(state, resolved, hardware) {
         AutoInstall::Keep => None,
         AutoInstall::Missing => Some("No llama.cpp runtime is installed.".to_string()),
@@ -970,7 +970,7 @@ pub(crate) async fn install_runtime(
         ));
     }
     let hardware = hardware(&state).await;
-    let packs = packs_for(&state.settings().runtime.llamacpp.backend, &hardware);
+    let packs = install_packs(&state, &hardware);
     let pack = packs[0].clone();
     let job = {
         let mut slot = state
@@ -1061,9 +1061,14 @@ pub(crate) async fn install_runtime(
             }
             Err(error) => {
                 tracing::warn!(%pack, %error, "runtime pack installation failed");
+                let hint = if packs.iter().all(|pack| !pack.ends_with("-cpu")) {
+                    "; on a machine with a GPU only GPU builds are installed (what the                      approval showed): set runtime.llamacpp.backend to cpu to install the CPU                      build instead"
+                } else {
+                    ""
+                };
                 update_install(&state, |job| {
                     job.state = "failed".into();
-                    job.message = Some(error.to_string());
+                    job.message = Some(format!("{error}{hint}"));
                 });
             }
         }
@@ -1071,9 +1076,64 @@ pub(crate) async fn install_runtime(
     Ok(job)
 }
 
+/// The builds `runtime.install` tries, and the plan the app shows before it asks, the same
+/// list as an update's: best first, and without the CPU build on a machine with a GPU, so what
+/// downloads is what was shown (the CPU build is installed there only by choosing
+/// `runtime.llamacpp.backend = "cpu"`).
+pub(crate) fn install_packs(state: &DaemonState, hardware: &Hardware) -> Vec<String> {
+    update_packs(&state.settings().runtime.llamacpp.backend, hardware)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_install_tries_exactly_the_builds_the_plan_shows() {
+        let home = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(
+            imperium_config::Paths::under(home.path()),
+            imperium_config::Config::from_layers([imperium_config::Layer::defaults()])
+                .settings()
+                .unwrap(),
+            None,
+        );
+        let machine = Hardware {
+            gpus: vec![imperium_local::hardware::Gpu {
+                name: "RTX".into(),
+                vendor: "nvidia".into(),
+                vram_total_bytes: 12 << 30,
+                vram_free_bytes: 12 << 30,
+                driver: Some("581.57".into()),
+            }],
+            ram_total_bytes: 16 << 30,
+            ram_available_bytes: 8 << 30,
+            cpu_cores: 8,
+            unified_memory: false,
+            overridden: false,
+            vram_overridden: false,
+        };
+        let packs = install_packs(&state, &machine);
+        // The plan the panel shows is made from the same list.
+        let shown = imperium_local::runtime_release::update_packs(
+            &state.settings().runtime.llamacpp.backend,
+            &machine,
+        );
+        assert_eq!(packs, shown);
+        if !cfg!(target_os = "macos") {
+            assert!(!packs.is_empty());
+            assert!(
+                packs.iter().all(|pack| !pack.ends_with("-cpu")),
+                "no CPU build is downloaded unshown on a GPU machine: {packs:?}"
+            );
+        }
+        // Without a GPU the CPU build is the plan and the install.
+        let cpu = Hardware {
+            gpus: Vec::new(),
+            ..machine
+        };
+        assert!(install_packs(&state, &cpu)[0].ends_with("-cpu"));
+    }
 
     #[test]
     fn answers_are_read_with_the_servers_speed_and_thinking_as_a_fallback() {
