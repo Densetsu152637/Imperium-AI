@@ -31,6 +31,7 @@ fn main() {
             "plugin_approve",
             "auto_merge_enable",
             "runtime_user_call",
+            "session_erase",
             "browser_control",
             "browser_act",
         ]),

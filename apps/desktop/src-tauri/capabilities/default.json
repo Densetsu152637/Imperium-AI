@@ -26,6 +26,7 @@
     "allow-plugin-approve",
     "allow-auto-merge-enable",
     "allow-runtime-user-call",
+    "allow-session-erase",
     "allow-browser-control",
     "allow-browser-act",
     "core:default",
