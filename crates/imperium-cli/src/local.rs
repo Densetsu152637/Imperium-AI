@@ -8,9 +8,9 @@ use anyhow::Context;
 use imperium_config::Paths;
 use imperium_local::hardware::probe;
 use imperium_local::runtime::{
-    GITHUB_API, fetch_latest, fetch_release, install_release, llama_cpp_ref, packs_for, use_build,
+    GITHUB_API, fetch_latest, fetch_release, install_release, llama_cpp_ref, use_build,
 };
-use imperium_local::runtime_release::{SOURCE, plan};
+use imperium_local::runtime_release::{SOURCE, plan, update_packs};
 use imperium_protocol::methods::{
     LocalModelList, LocalModelListParams, LocalModelListResult, ModelFolderAdd, ModelFolderParams,
     ModelFolderRemove, ModelRescan, ModelRescanParams, ModelTest, ModelTestParams, ModelUse,
@@ -478,7 +478,7 @@ pub fn install_runtime(pack: Option<String>, yes: bool) -> anyhow::Result<()> {
     let hardware = probe(&settings.hardware);
     let packs = match pack {
         Some(pack) => vec![pack],
-        None => packs_for(&settings.runtime.llamacpp.backend, &hardware),
+        None => update_packs(&settings.runtime.llamacpp.backend, &hardware),
     };
     // Whole percents, printed as they change.
     let shown = std::sync::Mutex::new((String::new(), u64::MAX));
