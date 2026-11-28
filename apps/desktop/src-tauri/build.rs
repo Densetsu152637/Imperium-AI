@@ -31,6 +31,8 @@ fn main() {
             "plugin_approve",
             "auto_merge_enable",
             "runtime_user_call",
+            "browser_control",
+            "browser_act",
         ]),
     ))
     .expect("the Imperium window's build configuration is invalid");
