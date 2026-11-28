@@ -335,17 +335,45 @@ async fn runtime_status_explains_a_missing_server_and_set_server_saves_the_path(
     .await
     .unwrap_err();
     assert_eq!(error["code"], -32602);
+    // Choosing the binary models start with is a person's own call: not over TCP, even with
+    // the daemon's token.
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("process of your own"),
+        "{error}"
+    );
 
-    // A file that is not a program is saved but explained.
+    // A file that is not a program is saved but explained (here by `config.set`, which applies
+    // the setting at once; `runtime.set_server` is refused over TCP).
     let fake = home.path().join("llama-server.exe");
     std::fs::write(&fake, "not a program").unwrap();
-    let status = call(
+    let refused = call(
         &mut socket,
         "runtime.set_server",
         json!({"path": fake.display().to_string()}),
     )
     .await
+    .unwrap_err();
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("process of your own"),
+        "{refused}"
+    );
+    assert_eq!(daemon.settings().runtime.llamacpp.custom_path, None);
+    call(
+        &mut socket,
+        "config.set",
+        json!({"key": "runtime.llamacpp.custom_path", "value": fake.display().to_string()}),
+    )
+    .await
     .unwrap();
+    let status = call(&mut socket, "runtime.status", json!({}))
+        .await
+        .unwrap();
     assert_eq!(status["source"], "custom");
     assert_eq!(status["installed"], true);
     assert_eq!(status["runs"], false);
@@ -364,7 +392,18 @@ async fn runtime_status_explains_a_missing_server_and_set_server_saves_the_path(
         Some(fake.as_path())
     );
 
-    let status = call(&mut socket, "runtime.set_server", json!({"path": null}))
+    // Going back to the installed runtime is refused over TCP too.
+    call(&mut socket, "runtime.set_server", json!({"path": null}))
+        .await
+        .unwrap_err();
+    call(
+        &mut socket,
+        "config.set",
+        json!({"key": "runtime.llamacpp.custom_path", "value": null}),
+    )
+    .await
+    .unwrap();
+    let status = call(&mut socket, "runtime.status", json!({}))
         .await
         .unwrap();
     assert_eq!(status["source"], "pack");
@@ -482,6 +521,9 @@ async fn nothing_downloads_or_installs_while_local_models_are_off() {
         ("models.download", json!({"repo": "owner/tiny-GGUF"})),
         ("runtime.install", json!({})),
         ("runtime.update_external", json!({})),
+        ("runtime.update", json!({"release": "b12900"})),
+        ("runtime.check_update", json!({})),
+        ("runtime.check_update", json!({"force": true})),
     ] {
         let error = call(&mut socket, method, params).await.unwrap_err();
         assert_eq!(error["code"], -32602, "{method}: {error}");
@@ -494,10 +536,13 @@ async fn nothing_downloads_or_installs_while_local_models_are_off() {
         );
     }
     // Reading the runtime's state (what opening the Local models panel does) answers and
-    // installs nothing: no install job is started behind it.
-    call(&mut socket, "runtime.status", json!({}))
+    // installs nothing: no install job is started behind it, and nothing is offered or checked.
+    let status = call(&mut socket, "runtime.status", json!({}))
         .await
         .unwrap();
+    assert_eq!(status["offers"], json!([]), "{status}");
+    assert!(status["update_check"].is_null(), "{status}");
+    assert!(status["install"].is_null(), "{status}");
     let error = call(&mut socket, "runtime.install", json!({}))
         .await
         .unwrap_err();
@@ -538,4 +583,58 @@ async fn after_the_migration_a_folder_added_later_leaves_local_models_off() {
     assert!(!daemon.settings().models.local.enabled);
     let listing = call(&mut socket, "models.local", json!({})).await.unwrap();
     assert_eq!(listing["local_enabled"], false);
+}
+
+/// A `llama-server` at `folders` (created under `root`) that `config.set` adopts, in a daemon
+/// with local models on.
+async fn adopt(
+    root: &Path,
+    folders: &str,
+    home: &Path,
+) -> (Socket, Arc<imperium_core::DaemonState>) {
+    let (mut socket, daemon) = start_daemon(home, "[models.local]\nenabled = true\n").await;
+    let folder = root.join(folders);
+    std::fs::create_dir_all(&folder).unwrap();
+    let server = folder.join(format!("llama-server{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&server, b"not really a server").unwrap();
+    call(
+        &mut socket,
+        "config.set",
+        json!({"key": "runtime.llamacpp.custom_path", "value": server.display().to_string()}),
+    )
+    .await
+    .unwrap();
+    (socket, daemon)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn downloads_and_the_choice_of_binary_are_a_persons_own_call() {
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    // Local models are on and a llama-server of the user's is in use.
+    let (mut socket, daemon) = adopt(root.path(), "llama.cpp/b12823/bin", home.path()).await;
+    let before = daemon.settings().runtime.llamacpp.custom_path.clone();
+    assert!(before.is_some());
+    // This connection is loopback TCP with the daemon's token, the way a script or an agent's
+    // process would reach it: it has no peer process of the user's own to vouch for.
+    for (method, params) in [
+        ("runtime.update", json!({"release": "b12900"})),
+        ("runtime.install", json!({"release": "b12900"})),
+        ("runtime.set_server", json!({"path": null})),
+    ] {
+        let error = call(&mut socket, method, params).await.unwrap_err();
+        assert_eq!(error["code"], -32602, "{method}: {error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.contains("process of your own"),
+            "{method}: {message}"
+        );
+    }
+    // Nothing started, and the setting still names the user's server.
+    assert_eq!(daemon.settings().runtime.llamacpp.custom_path, before);
+    let status = call(&mut socket, "runtime.status", json!({}))
+        .await
+        .unwrap();
+    assert!(status["install"].is_null(), "{status}");
+    assert_eq!(status["source"], "custom");
 }

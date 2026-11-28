@@ -456,7 +456,9 @@ fn dangerous_program(name: &str, args: &[String]) -> bool {
 /// decides that too. `imperium pack add-source|accept|remove-source …` adds a pack source,
 /// pins a pack the agents will then be instructed by, or drops one (an agent could `--hash` its
 /// own accept), so a person decides those as well; `check`, `diff` and `reject` change nothing
-/// that is in force. `imperium runtime vllm setup|remove …` downloads and installs software
+/// that is in force. `imperium runtime install|update` downloads llama.cpp, `imperium runtime
+/// use` (a path or `--build`) chooses the binary models are started with, and
+/// `imperium runtime vllm setup|remove …` downloads and installs software
 /// (a package environment or a Docker image) or deletes it, so a person decides that too;
 /// `status` changes nothing. `imperium plugin marketplace add`, `plugin install|update|enable`
 /// and `config set|unset` of `extensions.disabled_plugins` or `extensions.plugin_dirs` bring
@@ -485,7 +487,7 @@ fn changes_agents(args: &[String]) -> bool {
         // Downloads a model, installs a runtime, or undoes a change (which may be the one that
         // turned local models off): each is local-model setup a person decides.
         || after("models", &["pull"])
-        || after("runtime", &["install", "update"])
+        || after("runtime", &["install", "update", "use"])
         || after("config", &["undo"])
         || changes_web_setting(args)
         || changes_secret(args)
@@ -772,6 +774,14 @@ mod tests {
             "imperium --remote box models pull owner/repo --quant Q4_K_M",
             "imperium runtime install",
             "imperium runtime install cuda12",
+            "imperium runtime update",
+            "imperium runtime use /tmp/llama-server",
+            "imperium runtime use --build b12180",
+            "imperium runtime use",
+            "imperium --remote box runtime use --build b12180",
+            "imperium runtime update --yes",
+            "imperium --remote box runtime update",
+            "imperium.exe runtime update",
             "imperium config undo 12",
             "imperium config set web.search brave",
             "imperium config set web.search_fallback '[\"tavily\"]'",
@@ -804,6 +814,7 @@ mod tests {
             "imperium runtime vllm status",
             "imperium runtime vllm",
             "imperium runtime status",
+            "imperium runtime candidates",
             "imperium vllm setup",
             "imperium plugin",
             "imperium plugin marketplace list",
