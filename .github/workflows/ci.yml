@@ -23,6 +23,8 @@ jobs:
       python: ${{ steps.detect.outputs.python }}
       python_cas: ${{ steps.detect.outputs.python_cas }}
       presence: ${{ steps.detect.outputs.presence }}
+      harnesses: ${{ steps.detect.outputs.harnesses }}
+      code: ${{ steps.detect.outputs.code }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,6 +34,7 @@ jobs:
         run: bash scripts/ci/test-detect.sh
       - id: detect
         env:
+          EVENT_NAME: ${{ github.event_name }}
           DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
         run: bash scripts/ci/detect.sh
 
@@ -63,7 +66,7 @@ jobs:
 
   rust:
     needs: detect
-    if: needs.detect.outputs.rust == 'true'
+    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -89,7 +92,7 @@ jobs:
 
   web:
     needs: detect
-    if: needs.detect.outputs.web == 'true'
+    if: needs.detect.outputs.web == 'true' && needs.detect.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -106,7 +109,7 @@ jobs:
 
   python:
     needs: detect
-    if: needs.detect.outputs.python == 'true'
+    if: needs.detect.outputs.python == 'true' && needs.detect.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -119,7 +122,7 @@ jobs:
   # The CAS sidecar's limits and sandbox are per OS, so its checks run on all three.
   python-cas:
     needs: detect
-    if: needs.detect.outputs.python_cas == 'true'
+    if: needs.detect.outputs.python_cas == 'true' && needs.detect.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -137,14 +140,14 @@ jobs:
   # Plugin approval end to end with the OS presence check, only when the change touches it.
   presence-e2e:
     needs: detect
-    if: needs.detect.outputs.presence == 'true'
+    if: needs.detect.outputs.presence == 'true' && needs.detect.outputs.code == 'true'
     uses: ./.github/workflows/presence-e2e.yml
 
   # Supply chain (docs/plans/code-mode.md, C1): advisories, licences and sources by cargo-deny, and
   # the Monty pin agreeing across runtimes/monty.env, the manifests and Cargo.lock.
   deny:
     needs: detect
-    if: needs.detect.outputs.rust == 'true'
+    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -162,7 +165,7 @@ jobs:
   # job names them, adds the arm runner, and records the cold start and size measurements.
   script-worker:
     needs: detect
-    if: needs.detect.outputs.rust == 'true'
+    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -195,7 +198,7 @@ jobs:
   # step summary. The `rust` job runs the same tests without the subtree (the Linux fallback).
   limits:
     needs: detect
-    if: needs.detect.outputs.rust == 'true'
+    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -249,10 +252,35 @@ jobs:
             exit 1
           fi
 
+  # The Emperor, Consul and worker harnesses (Ratio source): Ratio's checker and the
+  # scripted-host driver tests, at the Ratio commit pinned in harnesses/RATIO_REV.
+  harnesses:
+    needs: detect
+    if: needs.detect.outputs.harnesses == 'true' && needs.detect.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: harnesses/driver
+      - name: Build ratio at the pinned commit
+        shell: bash
+        run: |
+          cargo install --locked --git https://github.com/Densetsu152637/Ratio             --rev "$(cat harnesses/RATIO_REV)" ratio-cli --root "$RUNNER_TEMP/ratio"
+      - name: Harness checks and scripted-host tests
+        shell: bash
+        run: RATIO="$RUNNER_TEMP/ratio/bin/ratio" bash harnesses/scripts/check.sh
+
   gate:
     name: CI gate
     if: always()
-    needs: [detect, docs, workflows, rust, deny, script-worker, limits, web, python, python-cas, presence-e2e, source]
+    needs: [detect, docs, workflows, rust, deny, script-worker, limits, web, python, python-cas, presence-e2e, harnesses, source]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
