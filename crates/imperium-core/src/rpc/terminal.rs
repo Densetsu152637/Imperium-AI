@@ -121,6 +121,29 @@ pub mod testing {
         SKIP_APP_CHECK.store(skip, Ordering::SeqCst);
     }
 
+    static GRANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+    /// While `Some`, the grant check of the terminal *settings* gate (`config.set terminal.*`)
+    /// answers `Some(true)` or `Some(false)` for any peer, standing in for a real process whose
+    /// ancestry the grant check would judge; `None` restores the real check.
+    pub fn force_grant_check(answer: Option<bool>) {
+        GRANT.store(
+            match answer {
+                None => 0,
+                Some(true) => 1,
+                Some(false) => 2,
+            },
+            Ordering::SeqCst,
+        );
+    }
+
+    pub(in crate::rpc) fn grant_forced() -> Option<bool> {
+        match GRANT.load(Ordering::SeqCst) {
+            0 => None,
+            answer => Some(answer == 1),
+        }
+    }
+
     pub(super) fn app_check_skipped() -> bool {
         SKIP_APP_CHECK.load(Ordering::SeqCst)
     }
