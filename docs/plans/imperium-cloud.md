@@ -1,8 +1,10 @@
 # Plan: Imperium Cloud, client side (one key and centralised billing)
 
-Revision: 2026-11-29, revision 6, security audit round 1 (client side split out of revision 1;
-revised after critic rounds 1 to 3, the in-app sign-up decision, the two account tiers, and the
-accepted findings of an independent security audit).
+Revision: 2026-11-29, revision 7, the owner's decision checklist answers (account currency and
+its display, the relay trial, the minimum top-up and auto top-up default); revision 6 was
+security audit round 1 (client side split out of revision 1; revised after critic rounds 1 to 3,
+the in-app sign-up decision, the two account tiers, and the accepted findings of an independent
+security audit).
 Roadmap [item 70](../12-roadmap.md#next-in-order). Status: planned (no stage started).
 
 The user decided (2026-11-29): "I think imperium would greatly benefit from the centralised
@@ -112,8 +114,10 @@ api_key = { secret = "imperium.cloud" }               # written by sign-in, neve
     "result lost, charge pending" message and the usage reconciliation books the charge later;
   - **charged** (the first attempt ran, but its result was lost): book the charge, then retry the
     call under the existing retry rules with a **new** id, through the local caps like any call.
-- **What the client reads** besides the stream: the final usage chunk with
-  `usage.cost_micro_usd`, the amount the ledger actually charged, which the
+- **What the client reads** besides the stream: the final usage chunk with `usage.cost_micro`
+  and `usage.currency` (`AUD` or `USD`, the account's billing currency, cloud plan
+  [O16](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/docs/plans/imperium-cloud.md#o16-ledger-currency-and-exchange)),
+  the amount the ledger actually charged, which the
   [cost accounting](../04-models-and-routing.md#cost-accounting) records instead of a local price
   lookup. Rows of kind `imperium` take no `[endpoints.imperium.pricing]`; a price there is
   ignored with a warning, since the gateway's charge is the truth.
@@ -254,11 +258,12 @@ repository, [O10](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/doc
 
 - `cloud.catalogue` fetches `GET /v1/models` when the panel or the picker opens, at most once per
   hour otherwise, and only while signed in. It is cached in `<data>/cloud/catalogue.json`.
-- Each entry carries the OpenAI fields plus `pricing` (micro-USD per million input, cached
-  input, output and reasoning tokens: the provider's own prices, since Imperium's 1 to 2% fee is
-  taken at top-up, not per token, under the cloud plan's
+- Each entry carries the OpenAI fields plus `pricing` (micro-units of the account's currency per
+  million input, cached input, output and reasoning tokens, with `currency` and the
+  `price_version` it was converted at: the provider's own USD prices converted at that day's
+  rate, since Imperium's 1 to 2% fee is taken at top-up, not per token, as the cloud plan's
   [O4](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/docs/plans/imperium-cloud.md#o4-pricing-margin)
-  recommendation), `context_window`,
+  decides), `context_window`,
   `max_output`, capabilities (`tools`, `vision`, `reasoning`, `prompt_caching`), and `data_policy`
   per provider route (`trains_on_data`, `retention_days`, `zdr`, `regions`).
 - **Catalogue rows never enter routing on their own.** The user adds a model to the
@@ -270,10 +275,29 @@ repository, [O10](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/doc
 
 ### 1.4 Usage and balance in the app
 
+- **Currency display (owner decision 2026-11-29):** "make it region specific, so if the user is
+  in US then it follows US pricing, when in AUS it shows the australian pricing. As an
+  alternative, any default $ amount is shown with $ (US) so the user knows it is in US and not
+  AUD". Every amount the app shows, in Settings, the Usage panel, the model picker, alerts,
+  notices and the CLI, is in the account's billing currency from `cloud.status` and carries an
+  unambiguous symbol: **"A$"** for AUD and **"US$"** for USD, never a bare "$". One formatting
+  function in `crates/imperium-core/src/cloud/` renders every amount, and the desktop uses the
+  same rule through the generated protocol types. Before the first top-up sets the currency,
+  amounts (such as default caps) are shown in US$. Local caps (1.5) are held in the account's
+  currency.
+
 - **Settings, Imperium Cloud** (desktop): signed-in account and device name; balance; spend this
   day, week and month; the cloud caps (read from `GET /v1/account/limits`) next to the local
   caps; the data policy; a **Top up** button that opens the portal's checkout page in the system
-  browser (that page itemises the credit, the payment and tax fees at cost, and Imperium's fee); **Sign out**; and the disclosure ([1.8](#18-disclosure-in-the-app)).
+  browser (that page itemises the credit, the payment and tax fees at cost, and Imperium's fee,
+  with a minimum top-up of A$25 or US$25, and at the first top-up offers auto top-up
+  pre-selected with a US$50 or account-currency-equivalent monthly maximum, which the user can
+  untick, a form the research of 2026-11-29 finds likely non-compliant and which awaits the
+  owner's answer, cloud plan O12; cloud plan 2.7); **Sign out**; and the disclosure ([1.8](#18-disclosure-in-the-app)).
+- **Subscription:** the relay tier is monthly only and starts with a 7-day free trial; Settings,
+  Imperium Cloud shows the trial's end date and a one-click **Cancel trial** button that opens
+  the processor's customer portal on its cancel step in the system browser, and the trial
+  reminder arrives as a notice before conversion (cloud plan 2.12).
 - **Usage panel:** the existing panel ([07](../07-desktop-ui.md)) gains the gateway's charged cost
   per model for `imperium:` rows. Local records stay the source for the charts; the gateway's
   `usage` call reconciles them, and a gap over 2% is shown as a notice.
@@ -415,7 +439,7 @@ uses TLS with certificate verification on.
 - Owned paths: `crates/imperium-cloud-api/` (new), `crates/imperium-cloud-fake/` (new),
   `Cargo.toml` (workspace members).
 - Acceptance checks: the fake serves `/v1/chat/completions` (streaming with a final usage chunk
-  carrying `cost_micro_usd`, tool calls, an injected mid-stream failure), `/v1/models`, the
+  carrying `cost_micro` and `currency`, tool calls, an injected mid-stream failure), `/v1/models`, the
   account routes (notices included), a token response naming the account's email and provider,
   keys in the `imk_test_` format with a valid CRC suffix, the authorization-code flow with PKCE and a loopback redirect (approve, deny,
   wrong `state`, wrong verifier), the device flow (approve, deny, expire, `slow_down`) and
@@ -523,7 +547,11 @@ uses TLS with certificate verification on.
   (`source = "api"`) gets an error on an `imperium:` model and its routing skips `imperium:` rows
   until the user opts in through the gate, a token holder's attempt to opt in gets `-32005`, and
   after the opt-in the call runs under its `source` budgets; the existing `BudgetGate`
-  implementors compile and pass unchanged; the panel shows the fake's balance; CI green.
+  implementors compile and pass unchanged; the panel shows the fake's balance; currency display:
+  with the fake serving an AUD account, every amount in Settings, the Usage panel, the picker,
+  alerts and `imperium cloud status` renders with "A$", with a USD account with "US$", and a test
+  that scans every rendered amount (desktop snapshot and CLI output) finds no bare "$"; a local
+  cap on an AUD account is checked against AUD charges; CI green.
 - Status: pending. Outcome: none.
 
 ### Stage C6: opt-in experience, disclosure and docs
