@@ -6,4 +6,9 @@ export type RuntimeInstallParams = {
  * showed it) or the pinned one. The daemon installs exactly that release and refuses when
  * the latest has changed since; an empty value is refused.
  */
-release: string, };
+release: string, 
+/**
+ * The one build to install, such as `windows-x64-vulkan` (`imperium runtime install
+ * --pack`); left out, the builds of `runtime.llamacpp.backend` are tried, best first.
+ */
+pack?: string, };

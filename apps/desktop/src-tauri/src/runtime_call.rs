@@ -2,17 +2,22 @@
 //! agent's shell, a mod, a phone, or anything over TCP) go through the app's own connection to
 //! the daemon on that socket, not through the webview's own:
 //!
-//! - the Local models panel's downloads and its choice of `llama-server` (`runtime.install`,
-//!   `runtime.update`, `runtime.set_server`); the panel shows what will be downloaded (source,
-//!   size and SHA-256 digests) before it calls;
+//! - the Local models panel's downloads, its choice of `llama-server` and a package manager's
+//!   upgrade of the user's own (`runtime.install`, `runtime.update`, `runtime.set_server`,
+//!   `runtime.update_external`); the panel shows what will be downloaded (source, size and
+//!   SHA-256 digests) before it calls;
+//! - the model dialog's save of a local model's `extra_args` (`models.set_config`), a command-line
+//!   tail the daemon starts a model server with;
 //! - Settings → API (`api.set`, `api.token`), which turns the OpenAI-compatible API on, chooses
 //!   where it listens and which hosted models it serves, and shows or rotates its token;
 //! - the Connectors window's changes (`mcp.save`, `mcp.install`, `mcp.set_enabled`, `mcp.remove`,
 //!   `mcp.test`, `mcp.login`, `mcp.logout`): a connector is a command the daemon runs or a URL it
 //!   sends a keychain secret to;
 //! - a plugin's secrets (`plugins.set_secret`, `plugins.delete_secret`);
-//! - `config.set` of a `phone.…`, `api.…` or `terminal.…` setting from the settings list, and of
-//!   no other key.
+//! - `config.set` of a `phone.…`, `api.…`, `terminal.…` or `runtime.…` setting or of
+//!   `mcp.trusted_projects` from the settings list, and of no other key (the daemon still decides
+//!   which `runtime.…` keys are the user's own: those that name a binary, a path, arguments, a
+//!   version, an image or the update policy).
 //!
 //! Only the main window and the detached panels may call this command, and only for those.
 
@@ -24,10 +29,12 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 14] = [
+const METHODS: [&str; 16] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
+    "runtime.update_external",
+    "models.set_config",
     "api.set",
     "api.token",
     "mcp.save",
@@ -44,15 +51,19 @@ const METHODS: [&str; 14] = [
 const LIMIT: Duration = Duration::from_secs(60);
 
 /// Whether `key` is a setting the daemon lets only the user change: the phone listener and the
-/// OpenAI-compatible API (`user_only_setting` in imperium-core's `rpc/access.rs`) and the
-/// terminal settings (`is_terminal_setting` in its `rpc/config.rs`).
+/// OpenAI-compatible API (`user_only_setting` in imperium-core's `rpc/access.rs`), the
+/// terminal settings (`is_terminal_setting` in its `rpc/config.rs`), the runtime settings
+/// (`runtime_binary_key` in imperium-policy decides which of them) and
+/// `mcp.trusted_projects` (or the whole `mcp` table).
 fn user_only_setting(key: &str) -> bool {
-    ["phone", "api", "terminal"].iter().any(|group| {
-        key == *group
-            || key
-                .strip_prefix(group)
-                .is_some_and(|rest| rest.starts_with('.'))
-    })
+    key == "mcp"
+        || key == "mcp.trusted_projects"
+        || ["phone", "api", "terminal", "runtime"].iter().any(|group| {
+            key == *group
+                || key
+                    .strip_prefix(group)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
 }
 
 /// Whether `method` with `params` is a call this command may make.
@@ -160,6 +171,8 @@ mod tests {
             "mcp.test",
             "mcp.login",
             "plugins.set_secret",
+            "runtime.update_external",
+            "models.set_config",
         ] {
             assert!(allowed(method, &serde_json::json!({})), "{method}");
         }
@@ -167,6 +180,8 @@ mod tests {
             "phone.bind",
             "api.openai_compatible.allow_lan",
             "terminal.shell",
+            "runtime.llamacpp.custom_path",
+            "mcp.trusted_projects",
         ] {
             let params = serde_json::json!({"key": key, "value": null});
             assert!(allowed("config.set", &params), "{key}");
@@ -175,6 +190,8 @@ mod tests {
             serde_json::json!({"key": "terminals.x", "value": ["/tmp/x"]}),
             serde_json::json!({"key": "pets.fidget", "value": false}),
             serde_json::json!({"key": "phonebook", "value": 1}),
+            serde_json::json!({"key": "runtimes.x", "value": 1}),
+            serde_json::json!({"key": "mcp.servers", "value": 1}),
             serde_json::json!(["phone.bind", "0.0.0.0:1"]),
             serde_json::json!({}),
         ] {
@@ -185,7 +202,7 @@ mod tests {
             "config.set",
             "models.download",
             "plugins.approve",
-            "runtime.update_external",
+            "runtime.check_update",
             "",
         ] {
             assert!(!allowed(method, &serde_json::json!({})), "{method}");
