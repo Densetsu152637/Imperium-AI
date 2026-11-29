@@ -608,9 +608,23 @@ Smallest first. Windows comes before macOS because the evals run on the user's W
     `none_makes_no_sandbox_and_still_refuses_commands`; `spawn_points.rs`'s
     `every_spawn_point_is_listed_with_how_it_keeps_off_the_host`; `imperium-core`'s
     `no_sandbox_is_available_and_require_is_refused_with_its_exit_reason`.
-  - Not covered: a CLI newer than its daemon. A daemon older than 0.77 ignores `sandbox`, so
-    `--sandbox require` against one would run (with today's host behaviour); the CLI and daemon
-    ship together, and a version check is left to stage 4.
+  - Review finding C1 and the adopted improvements, in the same pull request:
+    - An older daemon drops `sandbox` unread (no `deny_unknown_fields`) and would run commands on
+      the host, so `imperium run` checks the handshake's protocol against
+      `EVAL_SANDBOX_PROTOCOL` (one named constant, `crates/imperium-protocol/src/methods/eval.rs`)
+      before `session.eval_create` and refuses an older daemon with exit code 4 and "restart or
+      upgrade the daemon" (`a_daemon_older_than_the_sandbox_is_refused_before_any_call`, a fake
+      daemon at 0.76 that is asked nothing after the handshake). A result without `sandbox`
+      fails the run (`exit_reason` `error`).
+    - The spawn-point test compares with whitespace removed (a call split across lines counts)
+      and counts `Name::new(` for every `use ... Command as Name`
+      (`split_calls_and_aliases_are_counted`); a second list covers `imperium-engine`,
+      `imperium-web` and `imperium-core`'s `eval.rs`, `eval/` and `state/eval.rs`
+      (`the_rest_of_an_evaluation_sessions_code_starts_only_the_listed_processes`: only the web
+      tools' browser launch and download marking, which an eval session has neither of).
+    - An evaluation in a Docker (`docker exec`), WSL or SSH environment is refused when the
+      session is made, rather than every tool failing mid-run
+      (`an_evaluation_in_a_remote_runtime_is_refused_up_front`).
 - Handoff notes: this changes behaviour for any caller using `--permission-mode full`, and for
   evals that delegated writes (their subagents now share the session's folder). Say both in the
   pull request. It does not name the mode `dontAsk` (permissions stage 5 does).

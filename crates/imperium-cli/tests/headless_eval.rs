@@ -16,8 +16,9 @@ use imperium_protocol::PROTOCOL_VERSION;
 use imperium_protocol::discovery::DaemonEndpoint;
 use imperium_protocol::jsonrpc::codes;
 use imperium_protocol::methods::{
-    EnvironmentList, EnvironmentListParams, EvalModel, EvalOptions, EvalSandboxMode, EvalVariant,
-    Peer, SessionEvalCreate, SessionEvalCreateParams, SessionEvalResult, SessionEvalResultParams,
+    EnvironmentCreate, EnvironmentCreateParams, EnvironmentList, EnvironmentListParams,
+    EnvironmentRuntime, EvalModel, EvalOptions, EvalSandboxMode, EvalVariant, Peer,
+    SessionEvalCreate, SessionEvalCreateParams, SessionEvalResult, SessionEvalResultParams,
     SessionList, SessionListParams, SessionPromptPreview, SessionSend, SessionSendParams,
 };
 use serde_json::{Value, json};
@@ -2019,4 +2020,122 @@ async fn none_makes_no_sandbox_and_still_refuses_commands() {
     assert_eq!(out["sandbox"]["available"], false);
     assert_eq!(out["failed_tool_calls"], 1);
     assert!(!workspace.path().join("marker").exists());
+}
+
+/// A daemon that answers the handshake as protocol 0.76 (before the sandbox) and records every
+/// other method it is asked, answering each with an error.
+async fn old_daemon() -> (DaemonEndpoint, Arc<Mutex<Vec<String>>>) {
+    use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+
+    async fn answer(mut socket: WebSocket, asked: Arc<Mutex<Vec<String>>>) {
+        while let Some(Ok(Message::Text(text))) = socket.recv().await {
+            let request: Value = serde_json::from_str(text.as_str()).unwrap();
+            let method = request["method"].as_str().unwrap_or_default().to_string();
+            let reply = if method == "system.handshake" {
+                json!({"jsonrpc": "2.0", "id": request["id"], "result": {
+                    "daemon": {"name": "imperium-core", "version": "old"},
+                    "protocol": {"major": 0, "minor": 76},
+                    "server": false,
+                }})
+            } else {
+                asked.lock().unwrap().push(method);
+                json!({"jsonrpc": "2.0", "id": request["id"],
+                    "error": {"code": -32601, "message": "not here"}})
+            };
+            if socket
+                .send(Message::Text(reply.to_string().into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let recorded = Arc::clone(&asked);
+    let app = Router::new().route(
+        "/rpc",
+        axum::routing::get(move |upgrade: WebSocketUpgrade| {
+            let recorded = Arc::clone(&recorded);
+            async move { upgrade.on_upgrade(move |socket| answer(socket, recorded)) }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = DaemonEndpoint {
+        url: format!("ws://{}/rpc", listener.local_addr().unwrap()),
+        token: "token".into(),
+        pid: std::process::id(),
+        socket: None,
+        protocol: imperium_protocol::ProtocolVersion {
+            major: 0,
+            minor: 76,
+        },
+    };
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (endpoint, asked)
+}
+
+#[tokio::test]
+async fn a_daemon_older_than_the_sandbox_is_refused_before_any_call() {
+    let (old, asked) = old_daemon().await;
+    let mut client = Client::connect(&old, command_peer()).await.unwrap();
+    assert_eq!(client.daemon().protocol.minor, 76);
+    let workspace = tempfile::tempdir().unwrap();
+    let (url, seen) = endpoint(command_script(&json!({"command": "echo x > marker"}))).await;
+    let outcome = run(
+        &mut client,
+        args(&run_args(
+            "Write the marker.",
+            workspace.path(),
+            &url,
+            &["--permission-mode", "full"],
+        )),
+    )
+    .await
+    .unwrap();
+    let out = &outcome.json;
+    assert_eq!(outcome.code, 4, "{out:#}");
+    assert_eq!(out["exit_reason"], "sandbox_unavailable");
+    assert_eq!(out["sandbox"]["available"], false);
+    let error = out["error"].as_str().unwrap();
+    assert!(error.contains("restart or upgrade the daemon"), "{error}");
+    assert!(error.contains("0.76"), "{error}");
+    // Nothing but the handshake reached the daemon, and no model was called.
+    assert_eq!(*asked.lock().unwrap(), Vec::<String>::new());
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(!workspace.path().join("marker").exists());
+}
+
+#[tokio::test]
+async fn an_evaluation_in_a_remote_runtime_is_refused_up_front() {
+    let daemon = Daemon::start("").await;
+    let mut client = daemon.client().await;
+    let env = client
+        .call::<EnvironmentCreate>(EnvironmentCreateParams {
+            name: "Box".into(),
+            folders: vec!["/srv/app".into()],
+            runtime: Some(EnvironmentRuntime::Ssh {
+                host: "me@box".into(),
+            }),
+            ..EnvironmentCreateParams::default()
+        })
+        .await
+        .unwrap();
+    let mut params = eval_params(std::path::Path::new("/srv/app"));
+    params.environment_id = Some(env.id);
+    params.project_dir = None;
+    match client.call::<SessionEvalCreate>(params).await.unwrap_err() {
+        imperium_cli::client::ClientError::Rpc(error) => {
+            assert_eq!(error.code, codes::INVALID_PARAMS, "{error:?}");
+            assert!(
+                error
+                    .message
+                    .contains("an evaluation session starts no process on this machine"),
+                "{}",
+                error.message
+            );
+        }
+        other => panic!("expected an RPC error, got {other:?}"),
+    }
 }
