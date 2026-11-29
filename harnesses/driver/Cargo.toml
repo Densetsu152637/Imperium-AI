@@ -3,6 +3,7 @@ name = "harness-driver"
 version = "0.1.0"
 edition = "2024"
 publish = false
+license = "MIT"
 description = "Runs the Emperor and Consul Ratio harnesses against Ratio's scripted host"
 
 [workspace]
