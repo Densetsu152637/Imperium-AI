@@ -95,8 +95,10 @@ Each stage is one pull request against `experimental`.
   (`tailscale serve --bg http://127.0.0.1:<port>`), and warns when the listener is reachable
   unencrypted. The phone page shows a warning when it is loaded over plain HTTP from anything but
   the phone itself.
-- Pairing: five wrong codes (`MAX_PAIR_FAILURES`) withdraw every outstanding code, so a guesser
-  gets at most five tries per code, odds of 5 in 10^8. Codes are compared in constant time. A
+- Pairing: one live code at a time (a new code replaces the old one), valid for two minutes
+  instead of five. Five wrong codes in total (`MAX_PAIR_FAILURES`, counted across all sources,
+  which is stricter than a per-source count) withdraw it, so a guesser gets at most five tries per
+  code issued, odds of 5 in 10^8. Codes are compared in constant time. A
   network attacker with `allow_lan` can still withdraw codes to stop pairing (a nuisance, not a
   breach).
 - `session.subscribe`: one forwarder per session per connection; forwarders stop with the
