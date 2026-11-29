@@ -1435,7 +1435,7 @@ async fn connect_as(kind: LeaseKind, start: bool) -> anyhow::Result<(Client, Str
     };
     let me = Peer {
         name: "imperium-cli".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: BUILD_VERSION.into(),
     };
     let lease = LeaseRequest {
         kind,
@@ -1464,7 +1464,7 @@ async fn local_daemon_running() -> bool {
     };
     let me = Peer {
         name: "imperium-cli".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: BUILD_VERSION.into(),
     };
     Client::connect(&endpoint, me).await.is_ok()
 }
