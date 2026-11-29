@@ -133,7 +133,8 @@ export function SettingsWindow(props: Props) {
     if (!client) return;
     setConfigError(null);
     try {
-      // The phone listener, API and terminal settings are the user's own to change: the daemon
+      // The phone listener, API, terminal and runtime settings and the trusted projects are the
+      // user's own to change: the daemon
       // answers them only on the app's own connection (`runtime_user_call`), not the webview's.
       const result = userOnlySetting(key)
         ? await invoke<ConfigSetResult>("runtime_user_call", { method: "config.set", params: { key, value } })
