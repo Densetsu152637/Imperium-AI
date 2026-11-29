@@ -83,12 +83,22 @@ pub use phone::Devices;
 pub use pr_monitor::{PrMonitor, disable_before_push as disable_auto_merge_before_push};
 pub use project_agent::ProjectAgents;
 pub use resources::{ResourceMonitor, Watch as ResourceWatch};
-pub use rpc::{Connection, Deferred, Handled, Subscription, next_event};
+#[cfg(feature = "testing")]
+pub use rpc::terminal_gate_testing;
+pub use rpc::{
+    Connection, Deferred, Handled, Subscription, TerminalCaller, TerminalFrames, TerminalGate,
+    next_event,
+};
 pub use scheduler::Scheduler;
 pub use server::{serve, serve_ipc};
 pub use state::{CreateError, DaemonState, SessionOptions};
 pub use token::AccessToken;
 pub use writers::GitWriterTrees;
+
+/// The release tag and short commit this build came from (`0.2.281-experimental (223a0d02)`;
+/// `0.2.0-dev (<commit or unknown>)` for a local build). `--version` prints it and the handshake
+/// reports it as the daemon's version.
+pub const BUILD_VERSION: &str = env!("IMPERIUM_BUILD_VERSION_STRING");
 
 /// The hidden `pty-supervisor` subcommand: on Linux each terminal's PTY child is the daemon's
 /// own executable re-run through `/proc/self/exe` (decision D5 of
