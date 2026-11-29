@@ -11,7 +11,8 @@
 //!   `mcp.test`, `mcp.login`, `mcp.logout`): a connector is a command the daemon runs or a URL it
 //!   sends a keychain secret to;
 //! - a plugin's secrets (`plugins.set_secret`, `plugins.delete_secret`);
-//! - `config.set` of a `phone.…` or `api.…` setting from the settings list, and of no other key.
+//! - `config.set` of a `phone.…`, `api.…` or `terminal.…` setting from the settings list, and of
+//!   no other key.
 //!
 //! Only the main window and the detached panels may call this command, and only for those.
 
@@ -42,10 +43,11 @@ const METHODS: [&str; 14] = [
 /// How long the daemon may take to answer (it starts the work and answers at once).
 const LIMIT: Duration = Duration::from_secs(60);
 
-/// Whether `key` is a setting the daemon lets only the user change (the phone listener and the
-/// OpenAI-compatible API: `user_only_setting` in imperium-core's `rpc/access.rs`).
+/// Whether `key` is a setting the daemon lets only the user change: the phone listener and the
+/// OpenAI-compatible API (`user_only_setting` in imperium-core's `rpc/access.rs`) and the
+/// terminal settings (`is_terminal_setting` in its `rpc/config.rs`).
 fn user_only_setting(key: &str) -> bool {
-    ["phone", "api"].iter().any(|group| {
+    ["phone", "api", "terminal"].iter().any(|group| {
         key == *group
             || key
                 .strip_prefix(group)
@@ -113,12 +115,16 @@ mod tests {
         ] {
             assert!(allowed(method, &serde_json::json!({})), "{method}");
         }
-        for key in ["phone.bind", "api.openai_compatible.allow_lan"] {
+        for key in [
+            "phone.bind",
+            "api.openai_compatible.allow_lan",
+            "terminal.shell",
+        ] {
             let params = serde_json::json!({"key": key, "value": null});
             assert!(allowed("config.set", &params), "{key}");
         }
         for params in [
-            serde_json::json!({"key": "terminal.shell", "value": ["/tmp/x"]}),
+            serde_json::json!({"key": "terminals.x", "value": ["/tmp/x"]}),
             serde_json::json!({"key": "pets.fidget", "value": false}),
             serde_json::json!({"key": "phonebook", "value": 1}),
             serde_json::json!(["phone.bind", "0.0.0.0:1"]),
