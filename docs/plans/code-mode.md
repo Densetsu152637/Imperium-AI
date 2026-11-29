@@ -1102,9 +1102,10 @@ Tests (Windows, `tests/windows_confinement.rs` and `tests/confinement.rs`, CI): 
 at start are its three pipe ends (and its working folder's); it cannot read a user-only file
 outside the labelled folders, while a control file opened to the container is readable; its
 `CredReadW` of a generic test entry written into the CI runner's own Credential Manager fails;
-with `SystemRoot` set (so Winsock starts, as an escaped program could arrange) its `connect` fails
-with `WSAEACCES` (10013), both to the test's loopback listener and to an address outside the
-machine; `CREATE_BREAKAWAY_FROM_JOB` fails with `ERROR_ACCESS_DENIED` and its job's limits allow no
+with `SystemRoot` set (so Winsock starts, as an escaped program could arrange) its `connect` to
+an address outside the machine fails with `WSAEACCES` (10013), and its `connect` to the test's
+loopback listener times out (the container's connection is dropped, where the kernel would
+otherwise complete it without an accept); `CREATE_BREAKAWAY_FROM_JOB` fails with `ERROR_ACCESS_DENIED` and its job's limits allow no
 breakaway (N1); it holds no handle the test made inheritable before the launch. The label tests
 open their folders to the container first, as a folder open to every container would be; their
 denials come from the access lists `labels::apply` closes, not from the label (below). A user-only
@@ -1137,8 +1138,10 @@ Findings and decisions:
   existing launch. LPAC was not adopted (system grants that vary by release); stage 4 decides.
 - **The network evidence of 1b was not a refusal.** 1b's `connect` failed with
   `WSAEPROVIDERFAILEDINIT` (10106): Winsock did not start because the environment had no
-  `SystemRoot`, which an escaped program can set itself. The probe now sets it first, and the test
-  requires `WSAEACCES` (10013), the container's own refusal.
+  `SystemRoot`, which an escaped program can set itself. The probe now sets it first. In CI the
+  container's `connect` to `1.1.1.1:443` then fails with `WSAEACCES` (10013), the container's own
+  refusal, which the test requires; to the test's loopback listener it times out (dropped, not
+  refused), which the test accepts as well as 10013.
 - **The container's folder is shared between programs** (C9's accepted residual): one container
   name for every worker, whose folder outlives each run and is writable by the container.
 - **No re-label sweep at launch.** A file moved into a labelled folder keeps its old descriptor.
