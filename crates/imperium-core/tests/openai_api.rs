@@ -190,7 +190,9 @@ async fn fixture(home: &Path, extra: &str) -> Fixture {
     imperium_config::SecretStore::store(&*secrets, &"fake-key".parse().unwrap(), "sk-hosted-key")
         .unwrap();
     let state = DaemonState::with_secrets(paths, settings, Some(local), secrets.clone());
-    let connection = Connection::new(Arc::clone(&state));
+    // `api.set` and `api.token` are answered only to the user's own process; this connection
+    // stands in for the desktop app, which makes them on its own connection.
+    let connection = Connection::new(Arc::clone(&state)).as_desktop_app_for_tests();
     let mut fixture = Fixture {
         state,
         connection,

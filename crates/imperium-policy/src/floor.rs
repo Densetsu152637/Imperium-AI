@@ -491,6 +491,7 @@ fn changes_agents(args: &[String]) -> bool {
         || after("config", &["undo"])
         || changes_web_setting(args)
         || changes_secret(args)
+        || changes_access(args)
     {
         return true;
     }
@@ -600,6 +601,41 @@ fn changes_secret(args: &[String]) -> bool {
         }
     }
     false
+}
+
+/// `phone pair|revoke`, `api enable|disable|token` and `config [--remote x] set|unset` of a
+/// `phone.…` or `api.…` setting: a pairing code, a paired device, the OpenAI-compatible API (its
+/// address, who on the network may reach it, the hosted models it spends keys on) and its token
+/// are ways into this machine, so a person decides each. The daemon answers the same calls only
+/// to a process of the user's own, which an agent's command is not; this asks before it gets
+/// that far. `phone devices` and `api status` change nothing. A false alarm only asks.
+fn changes_access(args: &[String]) -> bool {
+    let after = |group: &str, subs: &[&str]| {
+        args.iter()
+            .position(|word| word == group)
+            .is_some_and(|at| {
+                args[at + 1..]
+                    .iter()
+                    .any(|word| subs.contains(&word.as_str()))
+            })
+    };
+    if after("phone", &["pair", "revoke"]) || after("api", &["enable", "disable", "token"]) {
+        return true;
+    }
+    args.iter()
+        .position(|word| word == "config")
+        .is_some_and(|at| {
+            let rest = &args[at + 1..];
+            rest.iter()
+                .any(|word| matches!(word.as_str(), "set" | "unset"))
+                && rest.iter().any(|word| {
+                    let word = word.to_ascii_lowercase();
+                    word == "phone"
+                        || word == "api"
+                        || word.starts_with("phone.")
+                        || word.starts_with("api.")
+                })
+        })
 }
 
 /// `config [--remote x] set|unset web.…`: the web settings choose the search providers (and the
@@ -840,6 +876,36 @@ mod tests {
             "imperium config explain web.search",
             "imperium secret",
             "imperium secret list",
+        ] {
+            assert!(!dangerous_command(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn access_changes_are_a_persons_call() {
+        for line in [
+            "imperium phone pair",
+            "imperium --remote box phone pair",
+            "imperium phone revoke 3fa2",
+            "imperium api enable",
+            "imperium api disable",
+            "imperium api token",
+            "imperium api token rotate",
+            "imperium config set phone.bind 100.64.0.1:8443",
+            "imperium config unset phone.bind",
+            "imperium config set api.openai_compatible.allow_lan true",
+            "imperium config set Api.OpenAI_Compatible.Expose '[\"x:y\"]'",
+            "imperium --remote box config set api.openai_compatible.bind 0.0.0.0",
+            "/usr/bin/imperium config set 'phone.bind' 0.0.0.0:1",
+        ] {
+            assert!(dangerous_command(line), "{line}");
+        }
+        for line in [
+            "imperium phone devices",
+            "imperium api status",
+            "imperium config explain phone.bind",
+            "imperium config get api.openai_compatible.enabled",
+            "imperium config set pets.fidget false",
         ] {
             assert!(!dangerous_command(line), "{line}");
         }

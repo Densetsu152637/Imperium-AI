@@ -167,6 +167,16 @@ volume: whoever can write `plugin-installs.json` or `skill-installs.json` there 
 
 - JSON-RPC 2.0 requests and responses, plus server-pushed **event streams**
   (`session.subscribe`, and the topic choice below).
+- **Params are named (implemented):** a request's `params` must be a JSON object, or absent
+  (`null` counts as absent; both mean `{}`). Positional params (a JSON array) and a bare value
+  are refused with `-32602` ("invalid params for <method>: params must be an object ..."), for
+  every method and the handshake, after the handshake and a paired device's scopes are checked
+  and before any method's own gate or handler runs. JSON-RPC allows positional params, but serde
+  reads an array as the params struct field by field, so a check that looked a field up by name
+  in the raw params would find nothing there while the decoded call still ran. Gates decide on
+  the decoded params. A duplicated key is read as its last value both in the raw JSON and in the
+  decoded params, names are matched exactly (no aliases, no case folding), and unknown fields
+  are ignored.
 - **Transport (implemented):** a WebSocket at `ws://127.0.0.1:<port>/rpc`, text frames only.
   The port is `daemon.port` (default `0`: a free port chosen at each start). The upgrade must
   carry `Authorization: Bearer <token>`; anything else gets HTTP 401. The token is 32 random
@@ -229,7 +239,12 @@ volume: whoever can write `plugin-installs.json` or `skill-installs.json` there 
   controller like any other and count toward budgets as the `api` source
   ([04](04-models-and-routing.md#openai-compatible-local-api-implemented)). `api.get`,
   `api.set` (which saves the settings and starts or stops the listener at once), and `api.token`
-  (show or rotate) manage it over the JSON-RPC socket; a paired phone may not call them.
+  (show or rotate) manage it over the JSON-RPC socket. `api.set` and `api.token`, and
+  `config.set` of any `api.…` setting, are answered only to a process of the user's own on the
+  local socket (`peer::may_grant`: not an agent's command, a hook or an MCP server, which carry
+  the spawn mark, not one under `sshd`, not loopback TCP, not a paired phone, and nobody on a
+  server; `-32005` otherwise), so the desktop's Settings → API makes them through the app's own
+  connection; `api.get` holds no token and stays open.
 - **Handshake (implemented):** every connection's first call must be `system.handshake`
   (client name/version and protocol version). Other calls before it fail with `-32002`. The
   daemon refuses a different protocol major with `-32001`. `system.ping` returns uptime.
