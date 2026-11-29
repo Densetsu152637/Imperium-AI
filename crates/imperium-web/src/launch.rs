@@ -8,13 +8,14 @@
 //!   placed at 3 and 4 (which clears close-on-exec for those two alone).
 //! - **Windows**: there are no numbered descriptors to inherit, so the browser is told the
 //!   handle values instead (`--remote-debugging-io-pipes=<read>,<write>`, which Chrome and Edge
-//!   read when `--remote-debugging-pipe` is set). The process is created with
-//!   `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` naming only those two handles and the log file, so it
-//!   inherits nothing else the daemon holds. The handles are anonymous pipes (`CreatePipe`), which
-//!   no other process can open by name; they are inheritable only for the moment of the
-//!   `CreateProcessW` call. That moment is not closed: a process the daemon starts by another
-//!   route in it (Rust's own `Command` inherits every inheritable handle) could inherit them too
-//!   (docs/05-tools-and-isolation.md, "Limits"; a residual of browser stage 0).
+//!   read when `--remote-debugging-pipe` is set). The handles are anonymous pipes (`CreatePipe`),
+//!   which no other process can open by name, and they are never inheritable in the daemon, so no
+//!   other process the daemon starts can inherit them, whatever the route (Rust's own `Command`
+//!   inherits every inheritable handle). Their inheritable copies are made in a holder: the
+//!   browser's program created suspended, inheriting nothing, never run. The browser is created
+//!   with the holder as its parent (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`) and
+//!   `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` naming only those copies and the log file's, so it
+//!   inherits exactly them; then the holder is ended (docs/05-tools-and-isolation.md).
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -134,13 +135,15 @@ mod platform {
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{
-        HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
+        DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_NO_WINDOW, CreateProcessW, DeleteProcThreadAttributeList,
-        EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, InitializeProcThreadAttributeList,
-        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
-        STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList,
+        EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess,
+        InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+        STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute,
+        WaitForSingleObject,
     };
 
     /// The browser's process; dropping it ends it.
@@ -187,13 +190,22 @@ mod platform {
         reads: PipeReader,
         writes: PipeWriter,
     ) -> std::io::Result<Process> {
+        // The daemon's handles are never inheritable (`std` opens files and pipes that way), so
+        // no process the daemon starts can inherit them, whatever the route.
         let reads = OwnedHandle::from(reads);
         let writes = OwnedHandle::from(writes);
         let log = OwnedHandle::from(log);
-        let inherited: [HANDLE; 3] = [
+        let own: [HANDLE; 3] = [
             log.as_raw_handle(),
             reads.as_raw_handle(),
             writes.as_raw_handle(),
+        ];
+        // The inheritable copies live only in the holder, which starts nothing but the browser.
+        let holder = Holder::start(program)?;
+        let inherited: [HANDLE; 3] = [
+            holder.copy(own[0])?,
+            holder.copy(own[1])?,
+            holder.copy(own[2])?,
         ];
         // An inherited handle has the same value in the child, so these are what it opens.
         let mut command = quote(program.as_os_str());
@@ -205,7 +217,9 @@ mod platform {
             command.push(' ');
             command.push_str(&quote(arg));
         }
-        let info = create(program, &command, &inherited)?;
+        #[cfg(test)]
+        tests::before_create(&own);
+        let info = create(program, &command, &holder, &inherited)?;
         // SAFETY: both handles were just returned to us and are owned from here on.
         let (process, thread) = unsafe {
             (
@@ -214,7 +228,9 @@ mod platform {
             )
         };
         drop(thread);
-        // The child holds its own copies now.
+        // The child holds its own copies now; ending the holder closes its copies, and the
+        // daemon closes its own.
+        drop(holder);
         drop((reads, writes, log));
         Ok(Process {
             handle: process,
@@ -222,39 +238,136 @@ mod platform {
         })
     }
 
-    /// `CreateProcessW` inheriting exactly `handles` (the log for standard output and error,
-    /// then the two pipe ends), which are inheritable only for the duration of the call.
+    /// The browser's stand-in parent: the browser's program, created suspended (it never runs)
+    /// and inheriting nothing. The daemon copies the three handles into it as inheritable and
+    /// creates the browser with it as the parent (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`), so the
+    /// browser inherits them from it. Were they inheritable in the daemon itself, even only for
+    /// the moment of the browser's `CreateProcessW`, a process the daemon started meanwhile by
+    /// another route (Rust's own `Command` inherits every inheritable handle) would inherit them
+    /// too, and with them the debugger. Dropping it ends it, which closes its copies.
+    struct Holder {
+        process: OwnedHandle,
+    }
+
+    impl Holder {
+        fn start(program: &Path) -> std::io::Result<Self> {
+            let application = wide(program.as_os_str());
+            let mut command = wide(OsStr::new(&quote(program.as_os_str())));
+            let startup = STARTUPINFOW {
+                cb: size_of::<STARTUPINFOW>() as u32,
+                ..Default::default()
+            };
+            let mut info = PROCESS_INFORMATION::default();
+            // SAFETY: every pointer is valid and outlives the call; `command` is writable as the
+            // call requires. Nothing is inherited, and the process never runs.
+            let created = unsafe {
+                CreateProcessW(
+                    application.as_ptr(),
+                    command.as_mut_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    CREATE_SUSPENDED | CREATE_NO_WINDOW,
+                    ptr::null(),
+                    ptr::null(),
+                    &raw const startup,
+                    &raw mut info,
+                )
+            };
+            if created == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: both handles were just returned to us and are owned from here on.
+            let (process, thread) = unsafe {
+                (
+                    OwnedHandle::from_raw_handle(info.hProcess),
+                    OwnedHandle::from_raw_handle(info.hThread),
+                )
+            };
+            drop(thread);
+            Ok(Self { process })
+        }
+
+        /// An inheritable copy of the daemon's `handle` in the holder; the value is the holder's.
+        fn copy(&self, handle: HANDLE) -> std::io::Result<HANDLE> {
+            let mut copy: HANDLE = ptr::null_mut();
+            // SAFETY: `handle` is open in this process, the holder's handle has full access, and
+            // `copy` is a valid out-pointer.
+            let copied = unsafe {
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    handle,
+                    self.process.as_raw_handle(),
+                    &raw mut copy,
+                    0,
+                    1,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+            if copied == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(copy)
+        }
+    }
+
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            let process = self.process.as_raw_handle();
+            // SAFETY: a process handle this struct owns. Its handles, the copies included, are
+            // closed as it ends, which the short wait lets finish.
+            unsafe {
+                TerminateProcess(process, 1);
+                WaitForSingleObject(process, 1000);
+            }
+        }
+    }
+
+    /// `CreateProcessW` with `holder` as the parent, inheriting from it exactly `handles` (the
+    /// log for standard output and error, then the two pipe ends), which are its values.
     fn create(
         program: &Path,
         command: &str,
+        holder: &Holder,
         handles: &[HANDLE; 3],
     ) -> std::io::Result<PROCESS_INFORMATION> {
+        let parent: HANDLE = holder.process.as_raw_handle();
         let mut size = 0_usize;
         // SAFETY: a size query with no list.
-        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &raw mut size) };
+        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 2, 0, &raw mut size) };
         if size == 0 {
             return Err(std::io::Error::last_os_error());
         }
         let mut list = vec![0_u64; size.div_ceil(8)];
         let list_ptr = list.as_mut_ptr().cast::<c_void>();
         // SAFETY: `list` holds `size` bytes, aligned.
-        if unsafe { InitializeProcThreadAttributeList(list_ptr, 1, 0, &raw mut size) } == 0 {
+        if unsafe { InitializeProcThreadAttributeList(list_ptr, 2, 0, &raw mut size) } == 0 {
             return Err(std::io::Error::last_os_error());
         }
         let result = (|| {
-            // SAFETY: the list was initialized for one attribute; `handles` outlives its use.
-            if unsafe {
+            // SAFETY: the list was initialized for two attributes; `parent` and `handles` outlive
+            // its use.
+            let updated = unsafe {
                 UpdateProcThreadAttribute(
                     list_ptr,
                     0,
-                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                    handles.as_ptr().cast(),
-                    size_of_val(handles),
+                    PROC_THREAD_ATTRIBUTE_PARENT_PROCESS as usize,
+                    (&raw const parent).cast(),
+                    size_of::<HANDLE>(),
                     ptr::null_mut(),
                     ptr::null(),
-                )
-            } == 0
-            {
+                ) != 0
+                    && UpdateProcThreadAttribute(
+                        list_ptr,
+                        0,
+                        PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                        handles.as_ptr().cast(),
+                        size_of_val(handles),
+                        ptr::null_mut(),
+                        ptr::null(),
+                    ) != 0
+            };
+            if !updated {
                 return Err(std::io::Error::last_os_error());
             }
             let mut startup = STARTUPINFOEXW::default();
@@ -267,9 +380,9 @@ mod platform {
             let application = wide(program.as_os_str());
             let mut command = wide(OsStr::new(command));
             let mut info = PROCESS_INFORMATION::default();
-            set_inherit(handles, true)?;
             // SAFETY: every pointer is valid and outlives the call; `command` is writable as the
-            // call requires; the attribute list names only inheritable handles we own.
+            // call requires; the attribute list names the holder and only inheritable handles it
+            // holds.
             let created = unsafe {
                 CreateProcessW(
                     application.as_ptr(),
@@ -284,29 +397,14 @@ mod platform {
                     &raw mut info,
                 )
             };
-            let failed = (created == 0).then(std::io::Error::last_os_error);
-            // Not inheritable again at once. This only shortens the window: a process the daemon
-            // started by another route while they were inheritable may hold them too.
-            let _ = set_inherit(handles, false);
-            match failed {
-                Some(error) => Err(error),
-                None => Ok(info),
+            if created == 0 {
+                return Err(std::io::Error::last_os_error());
             }
+            Ok(info)
         })();
         // SAFETY: the list was initialized above and is deleted once.
         unsafe { DeleteProcThreadAttributeList(list_ptr) };
         result
-    }
-
-    fn set_inherit(handles: &[HANDLE], inherit: bool) -> std::io::Result<()> {
-        for handle in handles {
-            let flags = if inherit { HANDLE_FLAG_INHERIT } else { 0 };
-            // SAFETY: a handle the caller owns.
-            if unsafe { SetHandleInformation(*handle, HANDLE_FLAG_INHERIT, flags) } == 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
-        Ok(())
     }
 
     fn wide(text: &OsStr) -> Vec<u16> {
@@ -344,7 +442,100 @@ mod platform {
     #[cfg(test)]
     mod tests {
         use super::quote;
-        use std::ffi::OsStr;
+        use std::cell::{Cell, RefCell};
+        use std::ffi::{OsStr, OsString};
+        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::CommandExt;
+        use std::path::PathBuf;
+        use std::ptr;
+
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
+        };
+        use windows_sys::Win32::System::Threading::{
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess,
+        };
+
+        thread_local! {
+            /// Whether `before_create` starts its unrelated child (only for the test below, on
+            /// its own thread; other tests launching browsers are not touched).
+            static PROBING: Cell<bool> = const { Cell::new(false) };
+            /// The daemon's handles it checked, and those the unrelated child also held.
+            static CHECKED: Cell<usize> = const { Cell::new(0) };
+            static LEAKED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+        }
+
+        fn cmd() -> PathBuf {
+            let root =
+                std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
+            PathBuf::from(root).join("System32").join("cmd.exe")
+        }
+
+        /// Called just before the browser's `CreateProcessW` with the daemon's handles to the
+        /// browser's pipe ends and log: the moment another thread's spawn would race it. Starts
+        /// an unrelated child the way the rest of the daemon does (Rust's `Command`, which
+        /// inherits every inheritable handle), suspended, and records which of `handles` it
+        /// holds: a handle it inherited has the same value and names the same object.
+        pub(super) fn before_create(handles: &[HANDLE]) {
+            if !PROBING.get() {
+                return;
+            }
+            let mut child = std::process::Command::new(cmd())
+                .args(["/c", "exit"])
+                .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
+                .spawn()
+                .expect("the unrelated child starts");
+            let process = child.as_raw_handle();
+            for handle in handles {
+                let mut copy: HANDLE = ptr::null_mut();
+                // SAFETY: `process` is the child's handle (full access), `copy` a valid
+                // out-pointer; a value the child does not hold fails harmlessly.
+                let held = unsafe {
+                    DuplicateHandle(
+                        process,
+                        *handle,
+                        GetCurrentProcess(),
+                        &raw mut copy,
+                        0,
+                        0,
+                        DUPLICATE_SAME_ACCESS,
+                    )
+                } != 0;
+                if held {
+                    // SAFETY: two open handles.
+                    let same = unsafe { CompareObjectHandles(copy, *handle) } != 0;
+                    // SAFETY: `copy` was just made here and is closed once.
+                    unsafe { CloseHandle(copy) };
+                    if same {
+                        LEAKED.with_borrow_mut(|leaked| leaked.push(*handle as usize));
+                    }
+                }
+                CHECKED.set(CHECKED.get() + 1);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        #[test]
+        fn a_child_started_while_the_browser_starts_inherits_none_of_its_pipe() {
+            let dir = tempfile::tempdir().unwrap();
+            let log = std::fs::File::create(dir.path().join("log")).unwrap();
+            PROBING.set(true);
+            let launched = super::super::spawn(&cmd(), &["/c".into(), "exit".into()], log);
+            PROBING.set(false);
+            let (process, pipe) = launched.expect("the stand-in browser starts");
+            drop((process, pipe));
+            assert_eq!(
+                CHECKED.get(),
+                3,
+                "the probe did not run before the browser's start"
+            );
+            let leaked = LEAKED.take();
+            assert!(
+                leaked.is_empty(),
+                "a child started meanwhile inherited the browser's pipe or log handles {leaked:?}"
+            );
+        }
 
         #[test]
         fn arguments_are_quoted_for_the_c_runtime() {
