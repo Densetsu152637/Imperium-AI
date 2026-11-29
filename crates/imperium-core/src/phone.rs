@@ -31,7 +31,7 @@ use tokio::net::TcpListener;
 
 use crate::{Connection, DaemonState};
 
-const CODE_LIFETIME: Duration = Duration::from_secs(300);
+const CODE_LIFETIME: Duration = Duration::from_secs(120);
 /// Wrong pairing codes tolerated before every outstanding code is withdrawn. An eight-digit code
 /// then falls to a guesser with odds of at most 5 in 10^8 per code issued.
 pub const MAX_PAIR_FAILURES: u32 = 5;
@@ -132,16 +132,16 @@ impl Devices {
         std::fs::write(&self.path, text)
     }
 
-    /// A new one-time pairing code, valid for five minutes.
+    /// A new one-time pairing code, valid for two minutes. It replaces any earlier code, so at
+    /// most one is ever live and a guesser never has more than one target.
     pub fn new_code(&self) -> PairingCode {
         let mut number = [0u8; 4];
         getrandom::fill(&mut number).expect("the OS random source is available");
         let code = format!("{:08}", u32::from_le_bytes(number) % 100_000_000);
         let mut codes = self.codes.lock().unwrap_or_else(PoisonError::into_inner);
-        codes.live.retain(|(_, expires)| *expires > Instant::now());
-        codes
-            .live
-            .push((code.clone(), Instant::now() + CODE_LIFETIME));
+        codes.live = vec![(code.clone(), Instant::now() + CODE_LIFETIME)];
+        // Guesses at the replaced code say nothing about this one.
+        codes.failures = 0;
         PairingCode {
             code,
             expires_in_s: CODE_LIFETIME.as_secs(),
@@ -378,18 +378,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let devices = Devices::load(dir.path().join("devices.json"));
         let first = devices.new_code().code;
-        let second = devices.new_code().code;
-        let guess = wrong(&[first.as_str(), second.as_str()]);
+        let guess = wrong(&[first.as_str()]);
         for _ in 1..MAX_PAIR_FAILURES {
             assert!(devices.pair(&guess, "guess").is_err());
         }
         // One wrong guess short of the limit the right code still pairs, and that resets the
         // count.
         assert!(devices.pair(&first, "Pixel 9").is_ok());
+        let second = devices.new_code().code;
+        let guess = wrong(&[second.as_str()]);
         for _ in 1..MAX_PAIR_FAILURES {
             assert!(devices.pair(&guess, "guess").is_err());
         }
-        // The guess that reaches the limit withdraws every outstanding code, the right one too.
+        // The guess that reaches the limit withdraws the code, so the right one no longer pairs.
         let refused = devices.pair(&guess, "guess").unwrap_err();
         assert!(refused.contains("too many wrong codes"), "{refused}");
         assert!(devices.pair(&second, "Pixel 9").is_err());
@@ -397,6 +398,25 @@ mod tests {
         let fresh = devices.new_code().code;
         assert!(devices.pair(&fresh, "Pixel 9").is_ok());
         assert_eq!(devices.list().len(), 2);
+    }
+
+    #[test]
+    fn a_new_code_replaces_the_one_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let devices = Devices::load(dir.path().join("devices.json"));
+        let mut first = devices.new_code().code;
+        let mut second = devices.new_code().code;
+        // Two draws can match (one in 10^8); draw again so the test says something.
+        while second == first {
+            first = second;
+            second = devices.new_code().code;
+        }
+        assert!(
+            devices.pair(&first, "old").is_err(),
+            "the earlier code is gone"
+        );
+        assert!(devices.pair(&second, "Pixel 9").is_ok());
+        assert_eq!(devices.list().len(), 1);
     }
 
     #[test]

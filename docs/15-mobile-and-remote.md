@@ -7,10 +7,10 @@ does all the work; the phone is a client of its daemon, like the desktop app.
 the daemon serves phones on a second listener, separate from the local desktop listener: the phone web app at `/` (a mobile page that pairs, then shows approvals with
 Approve and Decline, live schedule and auto-fix activity, and running sessions), `POST /pair`,
 and a WebSocket at `/rpc`. `imperium phone pair` (`phone.pair`) shows a one-time eight-digit
-code that expires after five minutes; the phone exchanges it for a random device token, of
+code that expires after two minutes and replaces any earlier one; the phone exchanges it for a random device token, of
 which only the SHA-256 is stored in `<data>/devices.json` with the device's name and scopes.
-Five wrong codes withdraw every outstanding code, so a code cannot be guessed by trying them
-all; a new one comes from `imperium phone pair`.
+Five wrong codes in total, from anywhere, withdraw the code, so it cannot be guessed by trying
+them all; a new one comes from `imperium phone pair`.
 Paired connections are limited to their scopes (`read`: listing sessions, schedules,
 approvals, and projects, following sessions, the pet; `approve`: answering approvals and
 patting the pet); anything else is refused with error `-32005`. `imperium phone devices` and
