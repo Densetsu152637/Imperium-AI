@@ -28,6 +28,7 @@
 <body>
 <h1>Imperium</h1>
 <p class="status" id="status">Starting…</p>
+<p class="status bad" id="insecure" hidden>This connection is not encrypted: anyone on this network can read what this page shows and take over the pairing. Reach Imperium through an encrypting proxy such as <code>tailscale serve</code> (an https address) instead.</p>
 
 <section id="pairing" hidden>
   <div class="card">
@@ -148,6 +149,9 @@ $("pair").onclick = async () => {
 };
 $("forget").onclick = () => { try { localStorage.removeItem(KEY); } catch {} location.reload(); };
 
+// Plain http beyond this device crosses the network unencrypted (docs/plans/phone-transport.md).
+const local = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+$("insecure").hidden = location.protocol !== "http:" || local;
 if (token) { showMain(); } else { status("Not paired yet"); showPairing(); }
 </script>
 </body>

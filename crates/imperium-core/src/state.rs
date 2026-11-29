@@ -806,15 +806,23 @@ impl DaemonState {
         &self.openai
     }
 
-    /// Starts the phone listener when `phone.bind` is set. Call once.
+    /// Starts the phone listener when `phone.bind` is set. Call once. The listener is not
+    /// encrypted, so an address other computers can reach is refused unless `phone.allow_lan`
+    /// is set, and then warned about.
     pub async fn start_phone(self: &Arc<Self>) -> std::io::Result<Option<std::net::SocketAddr>> {
-        let Some(bind) = &self.settings().phone.bind else {
+        let settings = self.settings();
+        let Some(bind) = &settings.phone.bind else {
             return Ok(None);
         };
-        let address = bind
-            .parse()
-            .map_err(|error| std::io::Error::other(format!("phone.bind {bind:?}: {error}")))?;
+        let address = crate::phone::listen_address(bind, settings.phone.allow_lan)
+            .map_err(std::io::Error::other)?;
         let bound = crate::phone::start(self, address).await?;
+        if !bound.ip().is_loopback() {
+            tracing::warn!(
+                address = %bound,
+                "the phone listener is reachable from the network without encryption                  (phone.allow_lan): anyone on that network can read what phones are shown and                  capture their pairing codes and tokens"
+            );
+        }
         let _ = self.phone_address.set(bound);
         Ok(Some(bound))
     }
