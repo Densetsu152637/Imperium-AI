@@ -248,7 +248,7 @@ def all_real(found) -> bool:
     decided them all; a Union, an ImageSet or a parametric solution is not."""
     if not isinstance(found, FiniteSet):
         return False
-    return all(getattr(part, "is_real", None) is True for s in found for part in s)
+    return all(part.is_real is True for s in found for part in s)
 
 
 def solve_system(values: list, unknowns: list, domain_name: str):
