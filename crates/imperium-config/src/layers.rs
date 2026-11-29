@@ -227,6 +227,9 @@ impl Config {
             .try_into()
             .map_err(|error| ConfigError::Invalid(Box::new(error)))?;
         settings.apply_overrides();
+        for warning in settings.drop_foreign_secret_references() {
+            tracing::warn!("{warning}");
+        }
         // `models.local.enabled` unset anywhere: off, unless local models were set up before the
         // switch existed. The built-in defaults leave it unset on purpose.
         let explicit = self

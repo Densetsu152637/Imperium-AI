@@ -6,6 +6,7 @@
 pub mod arbiter;
 pub mod backend;
 pub mod calibration;
+pub mod caller;
 pub mod card;
 pub mod context;
 pub mod gguf;
@@ -24,6 +25,7 @@ pub mod residency;
 pub mod runtime;
 pub mod runtime_check;
 pub mod runtime_locations;
+pub mod runtime_release;
 pub mod runtime_update;
 pub mod scan;
 pub(crate) mod slot_files;

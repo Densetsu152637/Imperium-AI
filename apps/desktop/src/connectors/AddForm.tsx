@@ -3,7 +3,7 @@
 import { KeyRound } from "lucide-react";
 import { useId, useState } from "react";
 import type { CatalogField, CatalogServer, McpSaveResult, McpServerInfo } from "@imperium/protocol";
-import type { DaemonClient } from "../daemon/client";
+import { userCaller } from "../daemon/userCall";
 import { Field } from "../components/Field";
 import { message, nameProblem, urlProblem } from "./common";
 import { FormShell, focusField } from "./FormParts";
@@ -15,13 +15,11 @@ const suggestName = (base: string, taken: Set<string>) => {
 
 export function AddForm({
   entry,
-  client,
   taken,
   onBack,
   onSaved,
 }: {
   entry: CatalogServer;
-  client: DaemonClient;
   taken: Set<string>;
   onBack: () => void;
   onSaved: (server: McpServerInfo) => void;
@@ -52,7 +50,7 @@ export function AddForm({
     if (first) return focusField(`${base}-${first}`);
     setBusy(true);
     try {
-      const result = await client.call<McpSaveResult>("mcp.install", { catalog_id: entry.id, name, values });
+      const result = await userCaller.call<McpSaveResult>("mcp.install", { catalog_id: entry.id, name, values });
       onSaved(result.server);
     } catch (failure) {
       setError(message(failure));
