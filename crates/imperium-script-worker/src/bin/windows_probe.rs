@@ -246,7 +246,6 @@ fn set_system_root() -> String {
 #[cfg(windows)]
 fn file_handles() -> (String, String) {
     use std::os::windows::io::AsRawHandle as _;
-    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
     let handles = match own_handles() {
         Ok(handles) => handles,
         Err(err) => return (format!("unknown ({err})"), format!("unknown ({err})")),
@@ -263,9 +262,15 @@ fn file_handles() -> (String, String) {
     else {
         return ("unknown (no standard output)".to_owned(), String::new());
     };
-    let cwd = std::fs::canonicalize(".")
+    // The working folder as the process was given it, without its drive (`\Users\...`): the
+    // kernel name of its handle (`\Device\HarddiskVolume3\Users\...`) ends with it.
+    let cwd = std::env::current_dir()
         .map(|path| path.display().to_string().to_lowercase())
         .unwrap_or_default();
+    let cwd = cwd
+        .split_once(':')
+        .map_or(cwd.as_str(), |(_, rest)| rest)
+        .to_owned();
     let mut count = 0;
     let mut others = Vec::new();
     for (value, kind) in &handles {
@@ -276,24 +281,9 @@ fn file_handles() -> (String, String) {
             count += 1;
             continue;
         }
-        let mut path = [0_u16; 1024];
-        // SAFETY: an open handle of this process (from its handle table); `path` holds as many
-        // units as the call is told.
-        let len = unsafe {
-            GetFinalPathNameByHandleW(
-                *value as windows_sys::Win32::Foundation::HANDLE,
-                path.as_mut_ptr(),
-                path.len() as u32,
-                0,
-            )
-        } as usize;
-        let name = if len == 0 || len >= path.len() {
-            format!("{value:#x} {}", object_name(*value))
-        } else {
-            String::from_utf16_lossy(&path[..len])
-        };
-        if name.to_lowercase() != cwd {
-            others.push(name);
+        let name = object_name(*value);
+        if cwd.is_empty() || !name.to_lowercase().ends_with(&cwd) {
+            others.push(format!("{value:#x} {name}"));
         }
     }
     let others = if others.is_empty() {
