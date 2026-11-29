@@ -217,6 +217,17 @@ impl Permissions {
         floor_override: Option<bool>,
     ) -> Judgement {
         let rule = self.evaluate(tool, target);
+        // Writing the user's own configuration is refused before anyone is asked.
+        if kind == CallKind::Edit
+            && let Target::Path { absolute, .. } = target
+            && refused_write(absolute)
+        {
+            return Judgement {
+                decision: Decision::Refuse(Refusal::Configuration),
+                rule,
+                floored: true,
+            };
+        }
         let floored = floor_override.unwrap_or_else(|| safety_floor(kind, target));
         let mut decision = decide_call(self.mode(), kind, rule, floored);
         let mut floored = floored;
@@ -318,6 +329,9 @@ pub enum Refusal {
     Rule,
     /// The session is in plan mode, which only reads.
     Plan,
+    /// A file tool would write what the daemon loads as the user's own configuration
+    /// ([`refuse_writes_under`]): refused in every mode, whatever a rule or an answer says.
+    Configuration,
 }
 
 /// How a call is decided from the session's mode, the matching rules' action (`rule`), and
@@ -412,19 +426,164 @@ fn normalise_dir(path: &str) -> String {
 /// reached through a symbolic link, a junction, an 8.3 name or a redirected config folder is
 /// still covered.
 pub fn protect_dir(dir: &std::path::Path) {
-    let mut forms = vec![normalise_dir(&dir.to_string_lossy())];
-    if let Some(resolved) = resolved_form(dir) {
+    register(&PROTECTED_DIRS, dir);
+}
+
+/// Adds `path` as given and as it resolves (see [`protect_dir`]) to `list`.
+fn register(list: &std::sync::Mutex<Vec<String>>, path: &std::path::Path) {
+    let mut forms = vec![normalise_dir(&path.to_string_lossy())];
+    if let Some(resolved) = resolved_form(path) {
         forms.push(normalise_dir(&resolved.to_string_lossy()));
     }
-    let mut dirs = PROTECTED_DIRS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut entries = list.lock().unwrap_or_else(PoisonError::into_inner);
     for form in forms {
-        if !form.is_empty() && !dirs.contains(&form) {
-            dirs.push(form);
+        if !form.is_empty() && !entries.contains(&form) {
+            entries.push(form);
         }
     }
 }
+
+/// Folders and files the file tools refuse to write, whatever the mode, rules or answers. The
+/// list is process-wide and de-duplicated: every daemon in the process adds its own paths, a path
+/// added twice (as given and as it resolves) is kept once, and nothing removes one.
+static REFUSED_WRITES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Makes `write_file` and `edit_file` refuse (not ask) any write to `path`, or under it when it
+/// is a folder: the daemon uses it for what it loads as the user's own and runs or follows,
+/// the user's skills, agents, commands, mods and plugins folders and `config.toml`. A write there
+/// would plant an extension no one approved. Both the path as given and the one it resolves to
+/// are refused, as for [`protect_dir`]. A process-wide list.
+pub fn refuse_writes_under(path: &std::path::Path) {
+    register(&REFUSED_WRITES, path);
+}
+
+/// Whether a write to `absolute` is refused ([`refuse_writes_under`]). Compared folded both ways
+/// (lower and upper case), as the workspace compares its configuration files: some file systems
+/// fold `ſ` to `S`, which lowercasing alone does not undo.
+pub fn refused_write(absolute: &str) -> bool {
+    under_any(&REFUSED_WRITES, absolute)
+}
+
+/// Folders the file tools neither read nor write, and that a command naming them asks about
+/// every time ([`refuse_access_under`]). Process-wide, like [`REFUSED_WRITES`].
+static REFUSED_ACCESS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// What a file tool tells the agent when it is refused a path under [`refuse_access_under`].
+pub const REFUSED_ACCESS_ADVICE: &str = "this path is the profile of the browser agents drive, which holds the user's sign-ins and cookies, so file tools never read or write it, in any permission mode; use the browser tools to work with pages";
+
+/// Makes every file tool refuse (not ask) `path` and anything under it, for reading as for
+/// writing, and a search leave it out; and makes the safety floor ask about every command that
+/// names it. The daemon uses it for the signed-in browser profile (`<data>/browser`), whose
+/// cookies would hand an agent the user's sessions on every site. Both the path as given and the
+/// one it resolves to are covered, as for [`protect_dir`]. A process-wide list.
+///
+/// The command check reads the command line, like the rest of the floor: it is a guard against
+/// mistakes, not a boundary. The OS isolation tier hides the folder from commands outright.
+pub fn refuse_access_under(path: &std::path::Path) {
+    register(&REFUSED_ACCESS, path);
+}
+
+/// Whether `absolute` is under a folder of [`refuse_access_under`].
+pub fn refused_access(absolute: &str) -> bool {
+    under_any(&REFUSED_ACCESS, absolute)
+}
+
+/// Whether a command line names a folder of [`refuse_access_under`] (or something in it), in
+/// any spelling of its separators and, on Windows and macOS, of its case.
+fn names_refused_access(line: &str) -> bool {
+    // `C:\Users`, `C:\\Users` (escaped once more) and `C:/Users` are one spelling here.
+    let single = |text: &str| {
+        let mut text = text.replace('\\', "/");
+        while text.contains("//") {
+            text = text.replace("//", "/");
+        }
+        text
+    };
+    let line = single(line);
+    let line = if cfg!(any(windows, target_os = "macos")) {
+        line.to_lowercase()
+    } else {
+        line
+    };
+    REFUSED_ACCESS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|entry| line.contains(single(entry).as_str()))
+}
+
+/// Whether `absolute` is `list`'s entry or under one, compared folded both ways.
+fn under_any(list: &std::sync::Mutex<Vec<String>>, absolute: &str) -> bool {
+    let path = normalise_dir(absolute);
+    let upper = path.to_uppercase();
+    let under = |path: &str, entry: &str| path == entry || path.starts_with(&format!("{entry}/"));
+    list.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|entry| {
+            under(&path, entry)
+                || (cfg!(any(windows, target_os = "macos")) && under(&upper, &entry.to_uppercase()))
+        })
+}
+
+/// Whether `absolute` is a file a project uses to add extensions or change what the daemon
+/// starts for it: `.imperium/` or `.claude/` `skills`, `commands` or `agents`, `.mcp.json`, and
+/// `.imperium/config.toml` or `config.local.toml` (they can add plugin folders and MCP servers).
+/// Matched by name wherever the project is, after the folding the workspace's configuration-file
+/// check does (case both ways, no `:stream`, no trailing dots or spaces), so no spelling of
+/// one slips by; over-matching is harmless, a write there only asks.
+pub fn project_extension_file(absolute: &str) -> bool {
+    // Tidied without touching the file system: `.` and `..` parts are resolved lexically, so
+    // `.claude/./skills` and `.claude/sub/../skills` are `.claude/skills`. A part is what it is
+    // before any `:stream` and without trailing dots or spaces (`..` itself is read first).
+    let mut parts: Vec<String> = Vec::new();
+    for part in absolute.split('/').filter(|part| !part.is_empty()) {
+        match part {
+            "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => {
+                let name = part.split(':').next().unwrap_or_default();
+                parts.push(name.trim_end_matches(['.', ' ']).to_string());
+            }
+        }
+    }
+    let is = |name: &str, want: &str| {
+        name.to_lowercase() == want || name.to_uppercase() == want.to_uppercase()
+    };
+    if parts.last().is_some_and(|last| is(last, ".mcp.json")) {
+        return true;
+    }
+    // A plugin's code-running parts, whenever its folder was registered: `hooks/hooks.json`, and
+    // anything in a `.claude-plugin` folder (its manifest, which can point hooks and servers
+    // anywhere).
+    if parts
+        .windows(2)
+        .any(|pair| is(&pair[0], "hooks") && is(&pair[1], "hooks.json"))
+        || parts
+            .iter()
+            .take(parts.len().saturating_sub(1))
+            .any(|part| is(part, ".claude-plugin"))
+    {
+        return true;
+    }
+    parts.windows(2).any(|pair| {
+        let (folder, name) = (&pair[0], &pair[1]);
+        let tool_folder = is(folder, ".imperium") || is(folder, ".claude");
+        (tool_folder
+            && ["skills", "commands", "agents"]
+                .iter()
+                .any(|want| is(name, want)))
+            || (is(folder, ".imperium")
+                && ["config.toml", "config.local.toml"]
+                    .iter()
+                    .any(|want| is(name, want)))
+    })
+}
+
+/// What a file tool tells the agent when a write is refused ([`refused_write`]).
+pub const REFUSED_WRITE_ADVICE: &str = "this path holds what Imperium loads as the user's own configuration (skills, plugins, mods, agents, commands, config.toml), so file tools never write there, in any permission mode. To add a skill, plugin or mod use install_extension, which asks the user and then needs their approval in the Imperium desktop app; to change the configuration, ask the user to do it in the app";
 
 /// `path` with its nearest existing ancestor canonicalised and the missing rest appended.
 fn resolved_form(path: &std::path::Path) -> Option<std::path::PathBuf> {
@@ -467,6 +626,7 @@ const FLOOR_PATHS: &[&str] = &[
     // The daemon's records of installed plugins and their approvals, the marker that says the
     // first-start migration ran, and its cache of what each marketplace lists.
     "plugin-installs.json",
+    "skill-installs.json",
     "plugin-migration.json",
     "marketplaces.json",
     // The encrypted secret file used where there is no OS keychain, and its scratch files
@@ -479,15 +639,19 @@ const FLOOR_PATHS: &[&str] = &[
 ];
 
 /// Whether the built-in safety floor covers a call: a destructive command (see
-/// [`crate::floor`]), or writing a file that holds secrets or lies under any `.git` folder
-/// (a repository's own, or a linked worktree's main repository's). Reads are never covered.
+/// [`crate::floor`]) or one that names a folder of [`refuse_access_under`] (the browser
+/// profile), or writing a file that holds secrets or lies under any `.git` folder (a
+/// repository's own, or a linked worktree's main repository's). File reads are never covered:
+/// the file tools refuse the folders of [`refuse_access_under`] themselves.
 ///
 /// The floor is a best-effort guard against an agent's mistakes, not a security boundary: it
 /// reads the command line, unwrapping common shells and wrappers, but cannot see what a script
 /// or program does.
 pub fn safety_floor(kind: CallKind, target: &Target) -> bool {
     match (kind, target) {
-        (CallKind::Execute, Target::Command(line)) => crate::floor::dangerous_command(line),
+        (CallKind::Execute, Target::Command(line)) => {
+            crate::floor::dangerous_command(line) || names_refused_access(line)
+        }
         (CallKind::Edit, Target::Path { absolute, .. }) => {
             let fold = cfg!(any(windows, target_os = "macos"));
             let in_git = absolute.split('/').any(|part| {
@@ -498,6 +662,7 @@ pub fn safety_floor(kind: CallKind, target: &Target) -> bool {
                 }
             });
             in_git
+                || project_extension_file(absolute)
                 || in_protected_dir(absolute)
                 || FLOOR_PATHS.iter().any(|pattern| {
                     path_matches(pattern, absolute, None)
@@ -591,7 +756,7 @@ fn evaluate_command(
     let pieces = split_command(line);
     if pieces.is_empty() {
         return decide(global, environment, |rule| {
-            tool_matches(rule, tool) && patternless(rule)
+            tool_matches(rule, tool) && patternless(rule) && over_broad_rule(rule).is_none()
         });
     }
     let mut decisions = Vec::with_capacity(pieces.len());
@@ -599,6 +764,11 @@ fn evaluate_command(
         let words = command_words(piece);
         decisions.push(decide(global, environment, |rule| {
             if !tool_matches(rule, tool) {
+                return false;
+            }
+            // An allow rule that would run any code (`run_command python`, `sudo`, `npx`, or
+            // every command) is not applied: the call asks as if the rule were not there.
+            if over_broad_rule(rule).is_some() {
                 return false;
             }
             if patternless(rule) {
@@ -838,11 +1008,20 @@ pub fn glob(pattern: &str, text: &str, fold: bool) -> bool {
 
 /// The rule "always allow" would add for a call: the program and its subcommand for a simple
 /// command line (none for a line with several commands, substitution, or redirection), the
-/// file's folder for a file tool, and the whole tool otherwise.
+/// file's folder for a file tool, and the whole tool otherwise. No rule is offered for a
+/// command whose rule would run any code: an interpreter, a shell, a runner such as `npx` or
+/// `cargo run`, or a wrapper such as `env` or `sudo` that runs whatever follows it
+/// ([`over_broad_command`]).
 pub fn suggest(tool: &str, target: &Target) -> Option<PermissionRule> {
     let pattern = match target {
         Target::Command(line) => {
             if risky(line) || split_command(line).len() != 1 {
+                return None;
+            }
+            // A program word that hides its name (`$SHELL`, `py''thon`) gets no rule, nor one
+            // that would run any code.
+            let raw = raw_program(line)?;
+            if obfuscated(raw, false) || over_broad_command(line).is_some() {
                 return None;
             }
             let words = command_words(line);
@@ -857,6 +1036,9 @@ pub fn suggest(tool: &str, target: &Target) -> Option<PermissionRule> {
             {
                 pattern.push(' ');
                 pattern.push_str(second);
+            }
+            if over_broad_command(&pattern).is_some() {
+                return None;
             }
             pattern
         }
@@ -876,8 +1058,267 @@ pub fn suggest(tool: &str, target: &Target) -> Option<PermissionRule> {
     })
 }
 
-/// Checks a rule before it is saved.
+/// Programs that run whatever command follows them, so a rule naming one allows every command.
+const WRAPPERS: &[&str] = &[
+    "env", "sudo", "doas", "nohup", "timeout", "nice", "ionice", "xargs", "time", "command",
+    "exec", "stdbuf", "setsid", "runas", "watch", "wsl",
+];
+
+/// Interpreters and shells: a rule naming one allows any code they are given.
+const INTERPRETERS: &[&str] = &[
+    "python",
+    "python3",
+    "python2",
+    "pythonw",
+    "py",
+    "node",
+    "deno",
+    "bun",
+    "bunx",
+    "ruby",
+    "perl",
+    "php",
+    "lua",
+    "luajit",
+    "bash",
+    "sh",
+    "zsh",
+    "fish",
+    "dash",
+    "ksh",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "npx",
+    "pnpx",
+    "uvx",
+    "pipx",
+    "java",
+    "dotnet",
+    "osascript",
+    "wscript",
+    "cscript",
+    "mshta",
+];
+
+/// Programs with a subcommand that builds, fetches or starts and runs any program or command:
+/// a rule naming the program alone (which covers every subcommand), or with one of these
+/// subcommands, allows that. A subcommand that only groups others which run programs
+/// (`uv tool run`, `docker compose exec`, `docker container run`) is listed itself, since the
+/// rule a suggestion makes stops at the second word.
+const RUNNERS: &[(&str, &[&str])] = &[
+    ("uv", &["run", "tool"]),
+    ("cargo", &["run"]),
+    ("go", &["run"]),
+    ("docker", &["exec", "run", "compose", "container"]),
+    ("podman", &["exec", "run", "compose", "container"]),
+    ("nerdctl", &["exec", "run", "compose", "container"]),
+    ("kubectl", &["exec", "run"]),
+    ("direnv", &["exec"]),
+    ("devbox", &["run"]),
+    ("mise", &["exec", "x"]),
+    ("npm", &["exec", "x"]),
+    ("pnpm", &["dlx", "exec"]),
+    ("yarn", &["dlx", "exec"]),
+    ("bun", &["x"]),
+];
+
+/// Whether `name` (a program's name, as [`command_words`] gives it) is an interpreter or a
+/// shell, including a versioned Python or Lua such as `python3.12` or `lua5.4`.
+fn is_interpreter(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let versioned = |base: &str| {
+        name.strip_prefix(base).is_some_and(|version| {
+            !version.is_empty() && version.chars().all(|c| c.is_ascii_digit() || c == '.')
+        })
+    };
+    INTERPRETERS.contains(&name.as_str()) || versioned("python") || versioned("lua")
+}
+
+/// The first word of a command line or pattern as written, after leading `NAME=value`
+/// assignments.
+fn raw_program(text: &str) -> Option<&str> {
+    text.split_whitespace().find(|word| !is_assignment(word))
+}
+
+/// Whether a program word as written hides its name: anything but letters, digits and
+/// `._+:/-` (and `\` on Windows; `*` and `?` in a rule's pattern), such as `$SHELL`, `py''thon`,
+/// `p\ython`, `py^thon` or `pyth[o]n3`. One pair of quotes around the whole word is allowed.
+fn obfuscated(word: &str, pattern: bool) -> bool {
+    let word = ['"', '\'']
+        .iter()
+        .find_map(|quote| {
+            word.strip_prefix(*quote)
+                .and_then(|rest| rest.strip_suffix(*quote))
+        })
+        .unwrap_or(word);
+    word.is_empty()
+        || !word.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '.' | '_' | '+' | ':' | '/' | '-')
+                || (c == '\\' && cfg!(windows))
+                || (pattern && matches!(c, '*' | '?'))
+        })
+}
+
+/// The program names a word may stand for: its file name as [`command_words`] reduces it, and
+/// the same with escape and quote characters removed (`p\ython` is `python` to a POSIX shell).
+fn program_names(word: &str) -> Vec<String> {
+    let mut names = vec![program_name(word).to_ascii_lowercase()];
+    let bare: String = word
+        .chars()
+        .filter(|c| !matches!(c, '\\' | '\'' | '"' | '^'))
+        .collect();
+    let bare = program_name(&bare).to_ascii_lowercase();
+    if !names.contains(&bare) {
+        names.push(bare);
+    }
+    names
+}
+
+/// Why a `run_command` allow pattern (or a command line, judged as the pattern it would make)
+/// would allow arbitrary code, when it would:
+///
+/// - its program word hides the program's name ([`obfuscated`]);
+/// - its first word is a wrapper that runs whatever follows it, so `env python`, `sudo bash`
+///   and `timeout 5 sh` are covered too;
+/// - an interpreter or a shell;
+/// - a runner alone or with its running subcommand (`cargo run`, `docker exec`, `npm exec`).
+///
+/// A word with `*` or `?` counts when it matches any of those names.
+pub fn over_broad_command(pattern: &str) -> Option<String> {
+    let raw = raw_program(pattern)?;
+    if obfuscated(raw, true) {
+        return Some(format!(
+            "its program {raw} is quoted, escaped or substituted, so its name cannot be checked"
+        ));
+    }
+    let names = program_names(raw);
+    let words = command_words(pattern);
+    let second = words.get(1).map(|word| word.to_ascii_lowercase());
+    let matches = |name: &str| {
+        names.iter().any(|first| {
+            if first.contains(['*', '?']) {
+                glob(first, name, true)
+            } else {
+                first == name
+            }
+        })
+    };
+    if let Some(wrapper) = WRAPPERS.iter().find(|name| matches(name)) {
+        return Some(format!("{wrapper} runs whatever command follows it"));
+    }
+    if let Some(first) = names.iter().find(|name| is_interpreter(name)) {
+        return Some(format!("{first} runs any code it is given"));
+    }
+    if let Some(interpreter) = INTERPRETERS.iter().find(|name| matches(name)) {
+        return Some(format!(
+            "{} matches {interpreter}, which runs any code it is given",
+            names[0]
+        ));
+    }
+    for (runner, subcommands) in RUNNERS {
+        if !matches(runner) {
+            continue;
+        }
+        let runs = match second.as_deref() {
+            None => subcommands.first(),
+            Some(second) => subcommands.iter().find(|sub| {
+                second == **sub || (second.contains(['*', '?']) && glob(second, sub, true))
+            }),
+        };
+        if let Some(sub) = runs {
+            return Some(format!(
+                "{runner} {sub} builds, fetches or starts and runs any program"
+            ));
+        }
+    }
+    None
+}
+
+/// How the notice naming saved allow rules that are not applied ([`over_broad_rule`]) begins,
+/// so a client can pick it out (the CLI also writes it to standard error).
+pub const RULES_NOT_APPLIED: &str =
+    "Saved allow rules that would let a command run any code are not applied";
+
+/// Why an allow rule would let a command run any code, when it would: an allow rule for
+/// `run_command` (or a wildcard tool covering it) without a pattern (`""`, `*`, `**`: every
+/// command), or whose pattern [`over_broad_command`] flags. Such a rule is not applied to
+/// commands (the call asks instead; full access is how to run every command unasked), a new one
+/// is refused ([`validate_rule`]), and a saved one is kept and named in a one-time notice.
+pub fn over_broad_rule(rule: &PermissionRule) -> Option<String> {
+    if rule.action != RuleAction::Allow || !tool_matches(rule, COMMAND_TOOL) {
+        return None;
+    }
+    if patternless(rule) {
+        return Some(
+            "it allows every command; full access mode is how to run commands unasked".into(),
+        );
+    }
+    over_broad_command(&rule.pattern)
+}
+
+/// What "Always this session" remembers for a call, as the session's allowance set holds it:
+/// the tool's name, except for `run_command`, where it is the exact command line (trimmed) and
+/// never the whole tool. `None` for a `run_command` call without a command line: nothing is
+/// remembered for it.
+pub fn session_allowance(tool: &str, target: &Target) -> Option<String> {
+    if tool != COMMAND_TOOL {
+        return Some(tool.to_string());
+    }
+    match target {
+        Target::Command(line) if !line.trim().is_empty() => {
+            Some(format!("{COMMAND_TOOL} {}", line.trim()))
+        }
+        _ => None,
+    }
+}
+
+/// The answer to whether a session's allowances cover a call: see [`session_allows`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionCheck {
+    /// Whether the call runs without asking.
+    pub allowed: bool,
+    /// Whether the set holds a tool-wide `run_command` allowance, which is ignored: an
+    /// allowance for commands covers one exact command line only.
+    pub ignored_tool_wide: bool,
+}
+
+/// Whether `allowed` (a session's "Always this session" answers, as [`session_allowance`] keys
+/// them) covers a call. A bare `run_command` entry, left by an older daemon or added by mistake,
+/// never covers a command: only the exact command line's entry does.
+pub fn session_allows(
+    allowed: &std::collections::HashSet<String>,
+    tool: &str,
+    target: &Target,
+) -> SessionCheck {
+    let ignored_tool_wide = tool == COMMAND_TOOL && allowed.contains(COMMAND_TOOL);
+    // A command's key is `run_command <line>`, never the bare tool name.
+    let allowed = session_allowance(tool, target).is_some_and(|key| allowed.contains(&key));
+    SessionCheck {
+        allowed,
+        ignored_tool_wide,
+    }
+}
+
+/// Checks a new rule before it is saved: its shape ([`validate_rule_shape`]), and that it is
+/// not an allow rule that would let a command run any code ([`over_broad_rule`]).
 pub fn validate_rule(rule: &PermissionRule) -> Result<(), String> {
+    validate_rule_shape(rule)?;
+    if let Some(why) = over_broad_rule(rule) {
+        return Err(format!(
+            "an allow rule `{} {}` would let a command run any code ({why}); allow the exact \
+             commands you need instead",
+            rule.tool.trim(),
+            rule.pattern.trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Checks a rule's shape only: a tool name and lengths. A rule already saved is sent back with
+/// a set that changes something else, so it is checked this way rather than refused again.
+pub fn validate_rule_shape(rule: &PermissionRule) -> Result<(), String> {
     let tool = rule.tool.trim();
     if tool.is_empty() {
         return Err("a rule needs a tool name (or * for every tool)".into());
@@ -1279,18 +1720,49 @@ mod tests {
         assert_eq!(check("git status"), Some(Allow));
         assert_eq!(check("npm run test:unit"), Some(Allow));
         assert_eq!(check("npm run build"), None);
-        let everything = [rule(COMMAND_TOOL, "", Allow)];
+        // An allow rule for every command is not applied: the call asks.
+        for everything in [
+            rule(COMMAND_TOOL, "", Allow),
+            rule(COMMAND_TOOL, "*", Allow),
+            rule(COMMAND_TOOL, "**", Allow),
+            rule("*", "", Allow),
+            rule("run_*", "", Allow),
+        ] {
+            assert_eq!(
+                evaluate(
+                    std::slice::from_ref(&everything),
+                    &[],
+                    COMMAND_TOOL,
+                    &command("make")
+                ),
+                None,
+                "{everything:?}"
+            );
+            assert!(over_broad_rule(&everything).is_some(), "{everything:?}");
+            assert!(validate_rule(&everything).is_err(), "{everything:?}");
+        }
+        // A wildcard tool's rule still applies to the other tools, and a patternless deny or
+        // ask to commands.
+        let all = [rule("*", "", Allow)];
         assert_eq!(
-            evaluate(&everything, &[], COMMAND_TOOL, &command("make > out.txt")),
-            Some(Allow),
-            "a rule without a pattern allows the whole tool"
+            evaluate(&all, &[], "write_file", &path("/p/a", Some("a"))),
+            Some(Allow)
+        );
+        assert_eq!(
+            evaluate(
+                &[rule(COMMAND_TOOL, "", Ask)],
+                &[],
+                COMMAND_TOOL,
+                &command("make")
+            ),
+            Some(Ask)
         );
     }
 
     #[test]
     fn deny_rules_catch_any_part_of_a_line_and_the_program_path() {
         let rules = [
-            rule(COMMAND_TOOL, "", Allow),
+            rule(COMMAND_TOOL, "ls", Allow),
             rule(COMMAND_TOOL, "rm", Deny),
         ];
         let check = |line: &str| evaluate(&rules, &[], COMMAND_TOOL, &command(line));
@@ -1426,8 +1898,321 @@ mod tests {
     }
 
     #[test]
+    fn no_rule_is_suggested_for_an_interpreter_a_shell_a_runner_or_a_wrapper() {
+        let suggested = |line: &str| suggest(COMMAND_TOOL, &command(line)).map(|rule| rule.pattern);
+        let interpreters = [
+            "python",
+            "python3",
+            "py",
+            "node",
+            "deno",
+            "bun",
+            "ruby",
+            "perl",
+            "php",
+            "bash",
+            "sh",
+            "zsh",
+            "fish",
+            "pwsh",
+            "powershell",
+            "cmd",
+            "npx",
+            "uvx",
+            "pipx",
+            "java",
+            "dotnet",
+            "osascript",
+            "wscript",
+            "cscript",
+            "mshta",
+        ];
+        for name in interpreters {
+            for line in [
+                format!("{name} script"),
+                format!("{name} -c anything"),
+                name.to_string(),
+                format!("/usr/bin/{name} x"),
+                format!("{}.exe x", name.to_uppercase()),
+                format!("env {name} x"),
+                format!("env FOO=1 {name} x"),
+                format!("sudo {name} x"),
+                format!("sudo -u root {name} x"),
+                format!("nohup {name} x"),
+                format!("timeout 5 {name} x"),
+                format!("nice -n 5 {name} x"),
+                format!("xargs {name}"),
+            ] {
+                assert_eq!(suggested(&line), None, "{line}");
+            }
+        }
+        for line in [
+            "python3.12 -m pip",
+            "uv run x.py",
+            "uv",
+            "cargo run --release",
+            "cargo --version",
+            "go run main.go",
+            "env",
+            "sudo apt install x",
+            "timeout 10 ls",
+        ] {
+            assert_eq!(suggested(line), None, "{line}");
+        }
+        // Ordinary programs still get their rule.
+        assert_eq!(suggested("cargo test -p x"), Some("cargo test".into()));
+        assert_eq!(suggested("uv pip list"), Some("uv pip".into()));
+        assert_eq!(suggested("go vet ./..."), Some("go vet".into()));
+        assert_eq!(suggested("git status"), Some("git status".into()));
+    }
+
+    #[test]
+    fn saved_rules_that_run_any_code_are_flagged() {
+        for pattern in [
+            "python",
+            "sudo",
+            "env python",
+            "bash -c",
+            "uv run",
+            "cargo",
+            "py*",
+            "npx *",
+        ] {
+            assert!(
+                over_broad_rule(&rule("run_command", pattern, Allow)).is_some(),
+                "{pattern}"
+            );
+            assert!(
+                over_broad_rule(&rule("*", pattern, Allow)).is_some(),
+                "{pattern}"
+            );
+            // Only allow rules widen anything.
+            assert!(over_broad_rule(&rule("run_command", pattern, Deny)).is_none());
+            assert!(over_broad_rule(&rule("run_command", pattern, Ask)).is_none());
+        }
+        for pattern in ["cargo test", "git status", "ls", "go vet"] {
+            assert!(
+                over_broad_rule(&rule("run_command", pattern, Allow)).is_none(),
+                "{pattern}"
+            );
+        }
+        assert!(over_broad_rule(&rule("write_file", "python", Allow)).is_none());
+    }
+
+    #[test]
+    fn a_saved_rule_that_runs_any_code_is_not_applied_and_the_call_asks() {
+        for (global, environment) in [
+            (vec![rule(COMMAND_TOOL, "python", Allow)], Vec::new()),
+            (Vec::new(), vec![rule(COMMAND_TOOL, "python", Allow)]),
+            (vec![rule("*", "sudo", Allow)], Vec::new()),
+        ] {
+            let permissions =
+                Permissions::new(SharedRules::new(global), SharedRules::new(environment));
+            for line in ["python -c 'print(1)'", "sudo python x"] {
+                let target = command(line);
+                assert_eq!(permissions.evaluate(COMMAND_TOOL, &target), None, "{line}");
+                // It asks (`sudo` is also under the safety floor, so it asks every time).
+                let decision = permissions
+                    .judge(COMMAND_TOOL, &target, CallKind::Execute, None)
+                    .decision;
+                assert!(
+                    matches!(decision, Decision::Ask { .. }),
+                    "{line}: {decision:?}"
+                );
+            }
+        }
+        // Deny and ask rules naming an interpreter still apply, and other allow rules too.
+        let permissions = Permissions::new(
+            SharedRules::new(vec![
+                rule(COMMAND_TOOL, "python", Deny),
+                rule(COMMAND_TOOL, "cargo test", Allow),
+            ]),
+            SharedRules::default(),
+        );
+        assert_eq!(
+            permissions.evaluate(COMMAND_TOOL, &command("python -c x")),
+            Some(Deny)
+        );
+        assert_eq!(
+            permissions.evaluate(COMMAND_TOOL, &command("cargo test -p x")),
+            Some(Allow)
+        );
+    }
+
+    #[test]
+    fn no_rule_is_suggested_for_a_program_whose_name_is_hidden() {
+        let suggested = |line: &str| suggest(COMMAND_TOOL, &command(line)).map(|rule| rule.pattern);
+        for line in [
+            "$SHELL -c 'rm -rf ~'",
+            "py''thon -c x",
+            r"p\ython -c x",
+            "py^thon -c x",
+            "pyth[o]n3 -c x",
+            "\"py\"thon x",
+            "${SHELL} x",
+            "%COMSPEC% /c x",
+        ] {
+            assert_eq!(suggested(line), None, "{line}");
+        }
+        // A program quoted whole is still named.
+        assert_eq!(suggested("\"git\" status"), Some("git status".into()));
+        // The same names are flagged in a saved rule's pattern.
+        for pattern in ["$SHELL", "py''thon", r"p\ython", "py^thon", "pyth[o]n3"] {
+            assert!(
+                over_broad_rule(&rule(COMMAND_TOOL, pattern, Allow)).is_some(),
+                "{pattern}"
+            );
+            assert!(
+                validate_rule(&rule(COMMAND_TOOL, pattern, Allow)).is_err(),
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_rule_is_suggested_for_the_other_runners_and_wrappers() {
+        let suggested = |line: &str| suggest(COMMAND_TOOL, &command(line)).map(|rule| rule.pattern);
+        for line in [
+            "lua script.lua",
+            "lua5.4 x",
+            "pnpx create-app",
+            "watch -n 1 ls",
+            "wsl ls",
+            "docker exec box sh",
+            "docker run --rm img",
+            "docker --version",
+            "podman exec box sh",
+            "podman run img",
+            "direnv exec . make",
+            "devbox run build",
+            "mise exec -- make",
+            "mise x node",
+            "npm exec cowsay",
+            "npm x cowsay",
+            "npm --version",
+            "pnpm dlx create-app",
+            "pnpm exec tsc",
+            "yarn dlx create-app",
+            "bun x cowsay",
+            "uv tool run ruff",
+            "uv tool install ruff",
+            "docker compose run web sh",
+            "docker compose exec web sh",
+            "docker container run img",
+            "docker container exec box sh",
+            "podman compose run web sh",
+            "podman container exec box sh",
+            "kubectl exec -it pod -- sh",
+            "kubectl run tmp --image=busybox",
+            "nerdctl run img",
+            "nerdctl exec box sh",
+        ] {
+            assert_eq!(suggested(line), None, "{line}");
+        }
+        assert_eq!(suggested("kubectl get pods"), Some("kubectl get".into()));
+        assert_eq!(suggested("docker compose"), None);
+        assert_eq!(suggested("docker ps"), Some("docker ps".into()));
+        assert_eq!(suggested("npm run build"), Some("npm run".into()));
+        assert_eq!(suggested("pnpm install"), Some("pnpm install".into()));
+        assert_eq!(suggested("mise install"), Some("mise install".into()));
+        for pattern in [
+            "docker exec",
+            "docker",
+            "docker r*",
+            "npm exec",
+            "pnpm dlx",
+            "yarn dlx",
+            "bun x",
+            "mise x",
+            "devbox run",
+            "direnv exec",
+            "podman run",
+            "watch",
+            "wsl",
+            "lua",
+            "pnpx",
+            "uv tool",
+            "uv tool run",
+            "docker compose",
+            "docker compose run",
+            "docker container",
+            "docker container exec",
+            "podman compose",
+            "podman container",
+            "kubectl exec",
+            "kubectl run",
+            "kubectl",
+            "nerdctl run",
+            "nerdctl exec",
+        ] {
+            assert!(
+                over_broad_rule(&rule(COMMAND_TOOL, pattern, Allow)).is_some(),
+                "{pattern}"
+            );
+        }
+        for pattern in [
+            "docker ps",
+            "npm run",
+            "npm test",
+            "pnpm install",
+            "yarn add",
+            "kubectl get",
+            "uv pip",
+        ] {
+            assert!(
+                over_broad_rule(&rule(COMMAND_TOOL, pattern, Allow)).is_none(),
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_rule_that_runs_any_code_is_refused_with_the_reason() {
+        let error = validate_rule(&rule(COMMAND_TOOL, "python", Allow)).unwrap_err();
+        assert!(error.contains("run_command python"), "{error}");
+        assert!(error.contains("any code"), "{error}");
+        let error = validate_rule(&rule(COMMAND_TOOL, "", Allow)).unwrap_err();
+        assert!(error.contains("every command"), "{error}");
+        // Deny and ask rules, and ordinary allow rules, are fine; the shape check alone takes
+        // a rule already saved.
+        assert!(validate_rule(&rule(COMMAND_TOOL, "python", Deny)).is_ok());
+        assert!(validate_rule(&rule(COMMAND_TOOL, "sudo", Ask)).is_ok());
+        assert!(validate_rule(&rule(COMMAND_TOOL, "git status", Allow)).is_ok());
+        assert!(validate_rule(&rule("write_file", "", Allow)).is_ok());
+        assert!(validate_rule_shape(&rule(COMMAND_TOOL, "python", Allow)).is_ok());
+        assert!(validate_rule_shape(&rule(" ", "", Allow)).is_err());
+    }
+
+    #[test]
+    fn a_session_allowance_for_one_command_covers_that_command_only() {
+        let mut allowed = std::collections::HashSet::new();
+        allowed.insert(session_allowance(COMMAND_TOOL, &command("cargo test")).unwrap());
+        allowed.insert(session_allowance("write_file", &Target::Other).unwrap());
+        let check = |line: &str| session_allows(&allowed, COMMAND_TOOL, &command(line));
+        assert!(check("cargo test").allowed);
+        assert!(check("  cargo test ").allowed);
+        assert!(!check("cargo test && rm -rf ~").allowed);
+        assert!(!check("cargo test -p x").allowed);
+        assert!(!check("python -c 'import os'").allowed);
+        assert!(session_allows(&allowed, "write_file", &Target::Other).allowed);
+        // A command without a line is never remembered.
+        assert_eq!(session_allowance(COMMAND_TOOL, &Target::Other), None);
+        assert!(!session_allows(&allowed, COMMAND_TOOL, &Target::Other).allowed);
+    }
+
+    #[test]
+    fn a_stored_tool_wide_command_allowance_is_ignored() {
+        let allowed: std::collections::HashSet<String> = [COMMAND_TOOL.to_string()].into();
+        let check = session_allows(&allowed, COMMAND_TOOL, &command("rm -rf /"));
+        assert!(!check.allowed);
+        assert!(check.ignored_tool_wide);
+        let other = session_allows(&allowed, "write_file", &Target::Other);
+        assert!(!other.allowed && !other.ignored_tool_wide);
+    }
+
+    #[test]
     fn rules_and_grants_are_validated() {
-        assert!(validate_rule(&rule("run_command", "cargo", Allow)).is_ok());
+        assert!(validate_rule(&rule("run_command", "cargo test", Allow)).is_ok());
         assert!(validate_rule(&rule(" ", "", Allow)).is_err());
         assert!(validate_rule(&rule("run command", "", Allow)).is_err());
         let grant = |path: &str| PathGrant {
@@ -1482,6 +2267,7 @@ mod tests {
             "/floor-plugin-config/plugins/x",
             "/floor-plugin-data/marketplaces/mk/.claude-plugin/marketplace.json",
             "/floor-plugin-data/plugin-installs.json",
+            "/floor-plugin-data/skill-installs.json",
             "/floor-plugin-data/plugin-migration.json",
             "/floor-plugin-data/marketplaces.json",
         ] {
@@ -1496,6 +2282,35 @@ mod tests {
         ] {
             assert!(!safety_floor(CallKind::Edit, &path(open)), "{open}");
         }
+    }
+
+    #[test]
+    fn writes_to_the_extension_folders_are_refused_and_others_are_not() {
+        for name in ["skills", "agents", "commands", "mods", "plugins"] {
+            refuse_writes_under(std::path::Path::new(&format!("/refuse-config/{name}")));
+        }
+        refuse_writes_under(std::path::Path::new("/refuse-config/config.toml"));
+        for refused in [
+            "/refuse-config/config.toml",
+            "/refuse-config/skills/x/SKILL.md",
+            "/refuse-config/skills",
+            "/refuse-config/agents/a.md",
+            "/refuse-config/commands/c.md",
+            "/refuse-config/mods/m/mod.json",
+            "/refuse-config/plugins/p/hooks/hooks.json",
+        ] {
+            assert!(refused_write(refused), "{refused}");
+        }
+        for allowed in [
+            "/refuse-config/workspaces/w/file.rs",
+            "/refuse-config/worktrees/t/file.rs",
+            "/refuse-config/skillset/x.md",
+            "/refuse-config/config.toml.bak",
+            "/refuse-config-other/skills/x.md",
+        ] {
+            assert!(!refused_write(allowed), "{allowed}");
+        }
+        assert!(REFUSED_WRITE_ADVICE.contains("install_extension"));
     }
 
     #[test]

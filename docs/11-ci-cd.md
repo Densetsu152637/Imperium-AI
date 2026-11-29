@@ -27,7 +27,7 @@ always-running `CI gate` job fails if any job failed, so it can be the single re
 | `workflows` | Always               | actionlint                                                    |
 | `rust`      | `Cargo.toml` exists  | fmt, clippy (`-D warnings`), tests on Linux, Windows, macOS   |
 | `deny`      | `Cargo.toml` exists  | `cargo deny check` (advisories, licences, sources; `deny.toml`) and the Monty pin check (`scripts/ci/check-monty-pin.sh`) |
-| `script-worker` | `Cargo.toml` exists | The script worker and its driver: clippy and tests on Linux x86-64, Linux aarch64, macOS and Windows, then a release build that logs cold start, binary size and resident memory (`MEASURE` lines in the step summary) |
+| `script-worker` | `Cargo.toml` exists | The script worker and its driver: clippy and tests on Linux x86-64, Linux aarch64, macOS and Windows (on Windows through the daemon's confined launch, with the folder labels), then a release build that logs cold start, binary size and resident memory (`MEASURE` lines in the step summary) |
 | `web`       | `package.json` exists | pnpm install (frozen), lint, typecheck, test, build          |
 | `python`    | `sidecars/media/pyproject.toml` exists | uv sync (locked), ruff, pytest              |
 | `python-cas` | `sidecars/cas/pyproject.toml` exists | uv sync (locked, no build), ruff check and format, pytest on Linux, Windows, macOS |
@@ -211,6 +211,23 @@ versions), `apps/desktop/package.json` and `apps/desktop/src-tauri/tauri.conf.js
 desktop and phone clients send it in their handshake. `PROTOCOL_VERSION` is separate and moves
 with the protocol ([02](02-architecture.md)); the mods, `packages/protocol` and `packages/mod-sdk` keep their own versions.
 
+**Build version.** `imperium --version` and `imperium-core --version` print the release tag and
+the short commit, for example `imperium 0.2.281-experimental (223a0d02)`, so an eval run can
+record which build it ran on; the daemon reports the same string as its version in the
+handshake (Settings → About shows it), as does the CLI's own handshake peer, and headless output records it as `imperium_version`.
+`build.yml` sets `IMPERIUM_BUILD_VERSION` (the version without its `v`) and
+`IMPERIUM_BUILD_COMMIT` for the build jobs from its `version` and `commit` inputs, which
+`experimental.yml` fills from the computed version and the built commit and `release.yml` from
+the tag and `github.sha`. `build-support/build_version.rs`, included by the `build.rs` of
+`imperium-cli` and `imperium-core`, turns them into the string. A build without them (a local or
+pull-request build) is `0.2.0-dev (<commit>)`, the commit from `git rev-parse` or `unknown`
+when the sources are not a checkout. `git` runs from the crate's own directory, and the commit
+is used only when that directory is inside the repository's top level and the crate's
+`Cargo.toml` is tracked, so a source archive unpacked inside another repository prints `unknown`,
+not that repository's commit. The script reruns when `HEAD`, the branch's ref or `packed-refs`
+changes; it names only paths that exist, because Cargo treats a missing one as always stale (a
+`git gc` or `git pack-refs` removes the loose branch ref) and would otherwise rebuild every time.
+
 ### Desktop updates
 
 The desktop app updates itself. It checks on a schedule, downloads a newer build in the
@@ -274,8 +291,10 @@ Losing the key means installed apps can no longer update, so keep a copy outside
 | Windows arm64     | `windows-11-arm`   | NSIS                           | `imperium-windows-arm64.tar.gz`        |
 | macOS universal   | `macos-latest`     | `.app`, DMG                    | `imperium-macos-universal.tar.gz`      |
 
-- Each desktop bundle is a complete install: `build-desktop.sh` builds `imperium-core` and the
-  `imperium` CLI for the target and ships them beside the app (Tauri `externalBin`; the app's
+- Each desktop bundle is a complete install: `build-desktop.sh` builds `imperium-core`, the
+  `imperium` CLI and code mode's script worker `imperium-script` (which the daemon finds beside
+  itself; [05](05-tools-and-isolation.md#programs-run_script-the-interpreter-worker-implemented-in-part))
+  for the target and ships them beside the app (Tauri `externalBin`; the app's
   own executable is `imperium-desktop` so the CLI's name stays free), with the bundled
   `policy/` workflow pack and `pets/` as resources. When no daemon answers, the app starts the
   bundled one in the background with `IMPERIUM_RESOURCE_DIR` pointing at those resources and

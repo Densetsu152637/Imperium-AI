@@ -140,12 +140,13 @@ impl LocalRuntime {
         let mut vllm_available = VLLM_NATIVE;
         // On Windows vLLM runs in WSL2 when the managed environment was set up there (or the
         // command points into WSL); anything else leaves its models unavailable.
-        match imperium_local::vllm_env::resolve_for(
+        let resolved = imperium_local::vllm_env::resolve_for(
             paths.data_dir(),
             vllm,
             cfg!(windows),
             &imperium_local::wsl::default_distro_name,
-        ) {
+        );
+        match vllm_launch(resolved, settings.daemon.server) {
             imperium_local::vllm_env::Launch::Command(program) => {
                 launcher = launcher.with_program(imperium_local::backend::VLLM, program);
             }
@@ -323,10 +324,12 @@ impl LocalRuntime {
                 .models
                 .get(&row.id)
                 .and_then(|own| own.alias.clone());
-            row.enabled = !settings
-                .models
-                .is_disabled(&format!("{}:{}", row.runtime, row.id));
+            let spec = format!("{}:{}", row.runtime, row.id);
+            // `enabled` is what may run: the model's own switch and the global one.
+            row.own_enabled = !settings.models.is_switched_off(&spec);
+            row.enabled = !settings.models.is_disabled(&spec);
         }
+        listing.local_enabled = settings.models.local.enabled;
         listing.enabled = !listing.configured_folders.is_empty() || !listing.models.is_empty();
         listing
     }
@@ -413,6 +416,7 @@ impl LocalRuntime {
                     pool_reserved_tokens: status.map_or(0, |s| s.pool_reserved_tokens),
                     // The daemon's listing marks the models the user switched off.
                     enabled: true,
+                    own_enabled: true,
                 }
                 })
                 .collect();
@@ -463,6 +467,7 @@ impl LocalRuntime {
                 llama_cpp_ref: llama_cpp_ref().into(),
                 auto_install: self.supervisor.settings().auto_install,
             }),
+            local_enabled: true,
         }
     }
 }
@@ -502,6 +507,28 @@ pub(crate) fn disabled() -> LocalModelListResult {
         skipped: Vec::new(),
         hardware: None,
         runtime: None,
+        local_enabled: true,
+    }
+}
+
+/// What the daemon starts for vLLM, from what `resolve_for` found: the same, except that a
+/// server (`server`, `daemon.server`) never starts Docker-mode vLLM (it would need the Docker
+/// socket). A data folder carried over from a desktop may record a Docker setup; the server then
+/// starts the `vllm` on `PATH`, as with no setup at all.
+fn vllm_launch(
+    resolved: imperium_local::vllm_env::Launch,
+    server: bool,
+) -> imperium_local::vllm_env::Launch {
+    use imperium_local::vllm_env::{Launch, Mode};
+    match resolved {
+        Launch::Docker { docker, image } => match Mode::Docker.allowed(server) {
+            Ok(()) => Launch::Docker { docker, image },
+            Err(why) => {
+                tracing::warn!("{why}; starting `vllm` from PATH instead");
+                Launch::Command(PathBuf::from(imperium_local::vllm_env::DEFAULT_COMMAND))
+            }
+        },
+        other => other,
     }
 }
 
@@ -517,6 +544,22 @@ mod tests {
     use imperium_local::supervisor::{LaunchFuture, LaunchSpec, Launcher, Server};
 
     use super::*;
+
+    #[test]
+    fn a_server_never_starts_docker_mode_vllm() {
+        use imperium_local::vllm_env::{DEFAULT_COMMAND, Launch};
+        let docker = || Launch::Docker {
+            docker: PathBuf::from("docker"),
+            image: "vllm/vllm-openai:v0.11.0".into(),
+        };
+        assert_eq!(
+            vllm_launch(docker(), true),
+            Launch::Command(PathBuf::from(DEFAULT_COMMAND))
+        );
+        assert_eq!(vllm_launch(docker(), false), docker());
+        let command = Launch::Command(PathBuf::from("/opt/vllm/bin/vllm"));
+        assert_eq!(vllm_launch(command.clone(), true), command);
+    }
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
