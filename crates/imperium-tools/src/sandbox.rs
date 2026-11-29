@@ -1169,7 +1169,9 @@ mod tests {
         let profile = seatbelt_profile(&scratch, &protected, &Guards::default(), &[], &[], false);
         assert!(profile.contains("(subpath \"/data/scratch\")"), "{profile}");
         assert!(
-            profile.ends_with("(deny file-write* (subpath \"/home/me/project\"))(deny network*)"),
+            profile.ends_with(&format!(
+                "(deny file-write* (subpath \"/home/me/project\")){TERMINAL_DEVICES}(deny network*)"
+            )),
             "{profile}"
         );
     }
