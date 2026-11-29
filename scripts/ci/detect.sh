@@ -14,6 +14,7 @@ has() { if [ -e "$1" ]; then echo true; else echo false; fi; }
   echo "python=$(has sidecars/media/pyproject.toml)"
   echo "python_cas=$(has sidecars/cas/pyproject.toml)"
   echo "desktop=$(has apps/desktop/src-tauri/tauri.conf.json)"
+  echo "harnesses=$(has harnesses/RATIO_REV)"
 } >> "$out"
 
 # The paths the presence end-to-end test covers (.github/workflows/presence-e2e.yml): the approval
