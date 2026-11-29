@@ -94,7 +94,8 @@ changes() {
 }
 git add -A
 git commit -qm sidecars
-changes "docs and markdown only" false pull_request docs/a.md docs/plans/b.md README.md crates/x/README.md
+changes "docs and markdown only" false pull_request docs/a.md docs/plans/b.md README.md
+changes "root markdown and a nested docs markdown" false pull_request CONTRIBUTING.md docs/plans/deep/c.md
 changes "a licence and an issue template" false pull_request LICENSE LICENSE-MIT .github/ISSUE_TEMPLATE/bug.yml
 changes "a non-markdown file under docs" false pull_request docs/diagram.svg
 changes "docs only in a merge group" false merge_group docs/a.md
@@ -103,8 +104,33 @@ changes "docs and a source file" true pull_request docs/a.md crates/imperium-cor
 changes "a workflow" true pull_request .github/workflows/ci.yml
 changes "a script" true pull_request scripts/ci/detect.sh
 changes "a harness" true pull_request harnesses/x/harness.toml
+changes "policy markdown, compiled into a crate" true pull_request policy/x/personalities/a.md
+changes "prompt markdown a test reads" true pull_request crates/imperium-protocol/schemas/prompts/plan.md
+changes "a crate readme" true pull_request crates/imperium-core/README.md
+changes "a non-ASCII path git quotes" true pull_request "docs/café.md"
 changes "a workflow notes file is not an issue template" true pull_request .github/workflows/notes.txt
 changes "a text file at the top" true pull_request notes.txt
 expect "docs only with an unreadable base" true "$(code deadbeefdeadbeefdeadbeefdeadbeefdeadbeef pull_request)"
 expect "docs only with no base" true "$(code "" pull_request)"
 expect "an empty diff" true "$(code "$(git rev-parse HEAD)" pull_request)"
+
+# A .rs renamed to .md, and a deletion: the old path is listed (no rename detection), so each is code.
+mkdir -p crates/imperium-core/src
+printf 'fn main() {}
+' > crates/imperium-core/src/lib.rs
+printf 'fn gone() {}
+' > crates/imperium-core/src/gone.rs
+git add -A
+git commit -qm sources
+before="$(git rev-parse HEAD)"
+git mv crates/imperium-core/src/lib.rs docs/lib.md
+git commit -qm "rs to md"
+expect "a .rs renamed to .md" true "$(code "$before" pull_request)"
+before="$(git rev-parse HEAD)"
+git rm -q crates/imperium-core/src/gone.rs
+git commit -qm delete
+expect "a deleted source file" true "$(code "$before" pull_request)"
+before="$(git rev-parse HEAD)"
+git rm -q docs/a.md
+git commit -qm "delete doc"
+expect "a deleted doc" false "$(code "$before" pull_request)"
