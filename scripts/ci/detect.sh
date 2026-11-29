@@ -30,10 +30,13 @@ presence_paths+='apps/desktop/src-tauri/capabilities/|apps/desktop/src-tauri/tau
 presence_paths+='apps/desktop/src-tauri/linux/|Cargo\.lock'
 presence_paths+=')'
 # Documentation-only changes skip the build and test jobs: every changed path is under docs/, a
-# Markdown file, a licence file or an issue template. Workflows, scripts and harnesses are code.
-docs_only_paths='^(docs/|LICENSE[^/]*$|\.github/ISSUE_TEMPLATE/)|\.md$'
+# Markdown file in the repository root, a licence file or an issue template. Any other Markdown is
+# code: policy/ and crates/*/schemas/prompts/ are compiled in or read by tests. Workflows, scripts
+# and harnesses are code too. Nothing under docs/ is built from or tested against.
+docs_only_paths='^(docs/|[^/]+\.md$|LICENSE[^/]*$|\.github/ISSUE_TEMPLATE/)'
 presence=true
 code=true
+summary='no change set to classify, so everything runs'
 base="${DIFF_BASE:-}"
 if [ -n "$base" ] && [ "$base" != 0000000000000000000000000000000000000000 ] &&
   { git cat-file -e "$base^{commit}" 2>/dev/null || git fetch -q --no-tags --depth=1 origin "$base" 2>/dev/null; }; then
@@ -48,10 +51,10 @@ if [ -n "$base" ] && [ "$base" != 0000000000000000000000000000000000000000 ] &&
   # An empty or unreadable diff runs everything too, and so does a path git has to quote.
   case "${EVENT_NAME:-}" in
     pull_request | merge_group)
-      if changed="$(git diff --name-only --no-renames "$base" HEAD)" && [ -n "$changed" ] &&
-        ! printf '%s
-' "$changed" | grep -qvE "$docs_only_paths"; then
-        code=false
+      if changed="$(git diff --name-only --no-renames "$base" HEAD)" && [ -n "$changed" ]; then
+        first_code="$(printf '%s\n' "$changed" | grep -vE "$docs_only_paths" | head -n 1 || true)"
+        if [ -z "$first_code" ]; then code=false; fi
+        summary="$(printf '%s\n' "$changed" | wc -l | tr -d ' ') changed paths; first non-docs path: ${first_code:-none}"
       fi
       ;;
   esac
@@ -60,3 +63,8 @@ fi
   echo "presence=$presence"
   echo "code=$code"
 } >> "$out"
+# What was decided and why, in the step summary and the log.
+echo "Change classification: code=$code (event ${EVENT_NAME:-none}): $summary" >&2
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  echo "Change classification: \`code=$code\` (event ${EVENT_NAME:-none}): $summary" >> "$GITHUB_STEP_SUMMARY"
+fi
