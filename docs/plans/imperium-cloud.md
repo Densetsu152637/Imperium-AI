@@ -1,7 +1,7 @@
 # Plan: Imperium Cloud, client side (one key and centralised billing)
 
-Revision: 2026-11-29, revision 3 (client side split out of revision 1; revised after the first
-plan-gate critic round).
+Revision: 2026-11-29, revision 4 (client side split out of revision 1; revised after critic rounds 1
+and 2 and the user's in-app sign-up decision).
 Roadmap [item 70](../12-roadmap.md#next-in-order). Status: planned (no stage started).
 
 The user decided (2026-11-29): "I think imperium would greatly benefit from the centralised
@@ -103,8 +103,11 @@ api_key = { secret = "imperium.cloud" }               # written by sign-in, neve
   which may only narrow the account's default policy, never widen it.
 - **Retries and ids.** The daemon reuses an id only when it got no answer at all (the connection
   dropped before any response). A retry after a failure it did receive (`5xx`, `429`, a
-  mid-stream error) uses a new id. A `409` carrying a charge is recorded as that charge and not
-  retried.
+  mid-stream error) uses a new id. A `409` answer to a same-id retry means one of two things:
+  - **in flight** (no charge yet): back off (honouring `Retry-After`) and retry with the same id
+    until the answer is charged or released;
+  - **charged** (the first attempt ran, but its result was lost): book the charge, then retry the
+    call under the existing retry rules with a **new** id, through the local caps like any call.
 - **What the client reads** besides the stream: the final usage chunk with
   `usage.cost_micro_usd`, the amount the ledger actually charged, which the
   [cost accounting](../04-models-and-routing.md#cost-accounting) records instead of a local price
@@ -112,9 +115,10 @@ api_key = { secret = "imperium.cloud" }               # written by sign-in, neve
   ignored with a warning, since the gateway's charge is the truth.
 - **Errors** the client maps: `401` (key revoked: prompts sign-in again, never retried), `402`
   (balance or a cloud cap used up: a budget stop, never retried, never escalated), `429` (rate
-  limit: the existing backoff, honouring `Retry-After`), `451` (no provider meets the request's
-  data policy or region: reported, never retried with a weaker policy), and `5xx` (the existing
-  retry rules).
+  limit: the existing backoff, honouring `Retry-After`), `403` (the request asked for a weaker data
+  policy than the account default: reported, never retried), `409` (above), `451` (no provider
+  meets the request's data policy or region: reported, never retried with a weaker policy), and
+  `5xx` (the existing retry rules).
 - **One account per daemon.** `valid_endpoint_id` keeps `imperium` usable as an id; an endpoint
   of kind `imperium` under another id is refused at load, so there is one cloud account per
   daemon and one place to look. Multiple accounts are not a goal.
@@ -134,20 +138,31 @@ repository, [O10](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/doc
 | Balance | `GET /v1/account/balance` | the panel, the low-balance alert |
 | Usage | `GET /v1/account/usage?from&to&group_by` | the Usage panel |
 | Caps | `GET /v1/account/limits` | showing the cloud caps; there is no write route for a key |
-| Device sign-in | `POST /oauth/device/code`, `POST /oauth/token` | sign-in ([1.2](#12-sign-in-and-key-handling)) |
+| Sign-up and sign-in | `GET /oauth/authorize` (system browser, loopback redirect with PKCE), `POST /oauth/token` | sign-up and sign-in from the app ([1.2](#12-sign-in-and-key-handling)) |
+| Device sign-in | `POST /oauth/device/code`, `POST /oauth/token` | headless and server sign-in |
 | Revoke | `POST /v1/keys/self/revoke` | sign-out |
 
 ### 1.2 Sign-in and key handling
 
-- **Flow.** Sign-in uses the OAuth 2.0 Device Authorization Grant (RFC 8628, [S12](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/docs/plans/imperium-cloud.md#sources))
-  for the desktop app, `imperium cloud login` and a server. The daemon asks for a device code,
-  the app shows the user code and opens the verification page in the system browser (never in
-  the app's own Browser panel, which an agent can drive), and the user approves it in a browser
-  where they are signed in to their Imperium Cloud account. The token endpoint returns a
-  **device key**: an API key bound to this device, named after the machine, with its own caps.
-  RFC 8628 recommends the native-app flow (RFC 8252, loopback redirect with PKCE) for capable
-  devices; the device flow is kept for all clients in the first release so there is one code
-  path, see [O7](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/docs/plans/imperium-cloud.md#o7-desktop-sign-in-flow).
+- **An account is required (user decision 2026-11-29).** "To use imperium-cloud, users must
+  create an account with Imperium on the app (they can login with google or with something
+  similar)." Every Imperium Cloud feature (the `imperium` endpoint, the
+  [remote relay](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/docs/plans/remote-relay.md))
+  needs a signed-in account; nothing local does.
+- **Flow (desktop app and the CLI on a desktop).** Settings, Imperium Cloud, **Create account or
+  sign in** (or `imperium cloud login`) starts an OAuth authorization request with PKCE and an
+  RFC 8252 loopback redirect: the daemon listens on `127.0.0.1:<random port>` for the one
+  redirect, and the app opens Imperium's authorization page in the **system browser** (never the
+  app's own Browser panel, which an agent can drive). There the user picks **Continue with
+  Google** (or another enabled provider, [O6](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/docs/plans/imperium-cloud.md#o6-identity-for-the-portal));
+  a first sign-in creates the account. The redirect carries a code that the daemon exchanges,
+  with its PKCE verifier and `state` checked, for a **device key**: an API key bound to this
+  device, named after the machine, with its own caps. The loopback listener accepts one request,
+  checks `state`, and closes within 10 minutes either way.
+- **Flow (servers and headless).** The OAuth 2.0 Device Authorization Grant (RFC 8628,
+  [S12](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/docs/plans/imperium-cloud.md#sources)):
+  the CLI prints a user code and URL, and the user approves it in any browser where they are
+  signed in, with re-authentication.
 - **Storage.** The key goes straight into the OS keychain as the secret `imperium.cloud`
   through the existing `SecretStore`, never into `config.toml` (which holds only the
   `{ secret = ... }` reference, written by `save_endpoint`), the data folder, or the logs. On
@@ -228,7 +243,10 @@ Three layers, each able only to make the others stricter:
    for the `imperium` endpoint in `<data>/cloud/limits.json`, written only by the daemon. They are
    not in `config.toml`, because a shell write to that file is not checked by the floor. They are
    enforced by a **reserve/release** API on the engine's `BudgetGate`
-   (`crates/imperium-engine/src/budget_gate.rs`, which today checks without reserving): before
+   (`crates/imperium-engine/src/budget_gate.rs`, which today checks without reserving; the new
+   `reserve` and `release` methods get default no-op bodies, so the other implementors,
+   `Ceilings` in `crates/imperium-core/src/eval/record.rs` and the test gates in
+   `crates/imperium-engine/tests/`, keep compiling unchanged): before
    every model call, compaction (which does not pass the gate today) and subagent spawn on an
    `imperium:` model, the gate reserves the call's worst case (prompt tokens times the input
    price, plus `max_tokens` times the output price, plus the thinking budget, priced from the
@@ -311,8 +329,10 @@ K9 are in the cloud plan.
   `Cargo.toml` (workspace members).
 - Acceptance checks: the fake serves `/v1/chat/completions` (streaming with a final usage chunk
   carrying `cost_micro_usd`, tool calls, an injected mid-stream failure), `/v1/models`, the
-  account routes, the device flow (approve, deny, expire, `slow_down`) and scripted `401`, `402`,
-  `429`, `451` and `409` (a reused request id); it records every request so tests can assert
+  account routes, the authorization-code flow with PKCE and a loopback redirect (approve, deny,
+  wrong `state`, wrong verifier), the device flow (approve, deny, expire, `slow_down`) and
+  scripted `401`, `402`, `403`, `429`, `451`, an in-flight `409` and a charged `409` for a reused
+  request id; it records every request so tests can assert
   headers and bodies; a **contract-test suite** in `imperium-cloud-api` (feature `contract`),
   parameterised by base URL and test key, runs against the fake here and against the real
   service in the cloud repository (stages K1, K2, K9); `cargo test -p imperium-cloud-fake`
@@ -334,6 +354,8 @@ K9 are in the cloud plan.
 - Acceptance checks: a session on `imperium:test/model` against the fake streams text and runs a
   tool; `reasoning.effort` is sent with `max` intact; a connection dropped before any response is
   retried with the same `Imperium-Request-Id`, and a retry after a received `5xx` uses a new one;
+  an in-flight `409` is retried with the same id after a back-off until it resolves; a charged
+  `409` books the charge and the call is retried once with a new id through the local caps;
   `402` stops the turn with a budget message and triggers no escalation; the usage record holds
   the fake's charged cost; a changed `base_url` sends no key (T9); an `openai` endpoint, and a
   `[media]` service, whose `api_key` names `imperium.cloud` are refused at load and send nothing
@@ -343,15 +365,18 @@ K9 are in the cloud plan.
 
 ### Stage C3: sign-in, key handling and gates
 
-- Objective: device sign-in, keychain storage, sign-out with revocation, the `cloud.*` protocol
-  methods with their gates, the floor additions, and `imk_` redaction.
+- Objective: account creation and sign-in from the app (loopback PKCE in the system browser),
+  device sign-in for headless use, keychain storage, sign-out with revocation, the `cloud.*`
+  protocol methods with their gates, the floor additions, and `imk_` redaction.
 - Depends on: C2.
 - Owned paths: `crates/imperium-core/src/cloud/` (new), `crates/imperium-core/src/rpc/`,
   `crates/imperium-protocol/` (a protocol minor bump, recorded in
   [02](../02-architecture.md)), `crates/imperium-policy/src/permissions.rs`,
   `crates/imperium-cli/src/` (`imperium cloud login|logout|status|usage`).
-- Acceptance checks: sign-in against the fake stores the key under `imperium.cloud` in
-  `MemorySecrets` and writes only the reference to `config.toml`; an agent's command, a mod
+- Acceptance checks: sign-in against the fake, by both the loopback flow and the device flow,
+  stores the key under `imperium.cloud` in `MemorySecrets` and writes only the reference to
+  `config.toml`; the loopback listener binds only `127.0.0.1`, refuses a redirect with a wrong
+  `state`, accepts one request and closes; the system browser, not the Browser panel, is opened; an agent's command, a mod
   frame, a paired phone and a token holder get `-32005` on every write method; the CLI commands
   hit the floor and the request is `user_only`; a key passed through a tool result, a tool-call
   argument, assistant text, a `permission_requested` event, an error, a log line and a session
@@ -380,15 +405,19 @@ K9 are in the cloud plan.
   `BudgetGate` API that also covers compaction.
 - Depends on: C3 and C4 (catalogue prices for the worst case).
 - Owned paths: `crates/imperium-core/src/cloud/`, `crates/imperium-core/src/budgets.rs`,
-  `crates/imperium-engine/src/budget_gate.rs`, `crates/imperium-engine/src/compaction.rs`,
-  `apps/desktop/src/` (Settings, Imperium Cloud; Usage).
+  `crates/imperium-engine/src/budget_gate.rs`, `crates/imperium-engine/src/agent/compaction.rs`,
+  and the reserve/release call sites `crates/imperium-engine/src/agent.rs`,
+  `crates/imperium-engine/src/agent/turn.rs`, `crates/imperium-engine/src/agent/delegation.rs`
+  and `crates/imperium-engine/src/agent/sampling.rs`; `apps/desktop/src/` (Settings, Imperium
+  Cloud; Usage).
 - Acceptance checks: a session at its local session cap is stopped before the next call, and 20
   parallel subagents cannot pass a daily cap by more than one call's worst case (G5); a
   compaction on an `imperium:` model is reserved and can be blocked; a call ending with no usage
   chunk keeps its worst case booked; lowering a cap works from any local caller but the phone,
   raising (alone or mixed with lowering) works only through the gate (G4, plain case); a
-  tampered, rolled-back-signature or missing `limits.json` blocks cloud calls; the panel shows
-  the fake's balance; CI green.
+  tampered or missing `limits.json` blocks cloud calls (rollback to an older validly signed copy
+  is not detected locally; the cloud caps cover it); the existing `BudgetGate` implementors
+  compile and pass unchanged; the panel shows the fake's balance; CI green.
 - Status: pending. Outcome: none.
 
 ### Stage C6: opt-in experience, disclosure and docs
