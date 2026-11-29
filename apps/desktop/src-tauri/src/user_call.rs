@@ -4,8 +4,10 @@
 //! The daemon refuses these from anything but a person's own process on its local socket (not an
 //! agent, a mod, a phone or a client over loopback TCP, which is what the webview uses):
 //! `config.set` of a runtime binary, path, argument or update-policy key or of
-//! `mcp.trusted_projects`, `runtime.set_server` with a path, and `models.set_config` with
-//! `extra_args`. So the webview asks this command to make the call instead, and the command
+//! `mcp.trusted_projects`, `runtime.set_server` (choosing the `llama-server` models start with),
+//! `runtime.install` and `runtime.update` (the Local models panel's llama.cpp downloads, which it
+//! shows with their source, size and SHA-256 digests before it calls), and `models.set_config`
+//! with `extra_args`. So the webview asks this command to make the call instead, and the command
 //! checks four things before it sends anything:
 //!
 //! 1. it is called from the app's own windows (`own_window`, and the access control list in
@@ -25,9 +27,15 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, own_window};
 
 /// The methods this command makes, and no others.
-const ALLOWED: &[&str] = &["config.set", "runtime.set_server", "models.set_config"];
+const ALLOWED: &[&str] = &[
+    "config.set",
+    "runtime.set_server",
+    "runtime.install",
+    "runtime.update",
+    "models.set_config",
+];
 
-/// How long the call may take.
+/// How long the call may take (a download starts and answers at once).
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Whether this command may make a call to `method`.
@@ -68,8 +76,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_three_settings_calls_are_made_this_way() {
-        for method in ["config.set", "runtime.set_server", "models.set_config"] {
+    fn only_the_user_only_calls_are_made_this_way() {
+        for method in [
+            "config.set",
+            "runtime.set_server",
+            "runtime.install",
+            "runtime.update",
+            "models.set_config",
+        ] {
             assert!(allowed(method), "{method}");
         }
         for method in [
@@ -78,7 +92,10 @@ mod tests {
             "session.create",
             "plugins.approve",
             "mods.install",
-            "runtime.install",
+            "runtime.status",
+            "runtime.check_update",
+            "runtime.update_external",
+            "models.download",
             "CONFIG.SET",
             "config.set ",
         ] {

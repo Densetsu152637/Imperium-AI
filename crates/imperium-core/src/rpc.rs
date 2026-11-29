@@ -29,12 +29,13 @@ use imperium_protocol::methods::{
     ProjectListResult, ProjectMessage, ProjectMessageParams, ProjectMessageResult, ScheduleList,
     ScheduleListParams, ScheduleListResult, ScheduleRun, ScheduleRunParams, ScheduleRunResult,
     SessionAnswer, SessionAnswerParams, SessionCreate, SessionCreateParams, SessionCreateResult,
-    SessionDelete, SessionDeleteParams, SessionExport, SessionExportParams, SessionList,
-    SessionListParams, SessionListResult, SessionRespond, SessionRespondParams, SessionRunTool,
-    SessionRunToolParams, SessionRunToolResult, SessionSearch, SessionSearchParams, SessionSend,
-    SessionSendParams, SessionSubscribe, SessionSubscribeParams, SessionSubscribeResult,
-    SessionToolResult, SessionToolResultParams, SessionToolResultResult, SessionTools,
-    SessionToolsParams, SessionToolsResult, Shutdown, ShutdownParams, ShutdownResult,
+    SessionDelete, SessionDeleteParams, SessionErase, SessionEraseParams, SessionExport,
+    SessionExportParams, SessionList, SessionListParams, SessionListResult, SessionRespond,
+    SessionRespondParams, SessionRunTool, SessionRunToolParams, SessionRunToolResult,
+    SessionSearch, SessionSearchParams, SessionSend, SessionSendParams, SessionSubscribe,
+    SessionSubscribeParams, SessionSubscribeResult, SessionToolResult, SessionToolResultParams,
+    SessionToolResultResult, SessionTools, SessionToolsParams, SessionToolsResult, Shutdown,
+    ShutdownParams, ShutdownResult,
 };
 use imperium_protocol::methods::{ApiGet, ApiGetParams, ApiSet, ApiToken};
 use imperium_protocol::methods::{
@@ -91,9 +92,10 @@ use imperium_protocol::methods::{
     McpRemove, McpSave, McpSetEnabled, McpTest,
 };
 use imperium_protocol::methods::{
-    ModelAddEndpoint, ModelAddEndpointParams, ModelFolderAdd, ModelFolderRemove, ModelTest,
-    ModelUse, ModelUseParams, RuntimeInstall, RuntimeSetServer, RuntimeStatus,
-    RuntimeUpdateExternal,
+    ModelAddEndpoint, ModelAddEndpointParams, ModelFolderAdd, ModelFolderRemove, ModelRescan,
+    ModelTest, ModelUse, ModelUseParams, RuntimeCheckUpdate, RuntimeCheckUpdateParams,
+    RuntimeInstall, RuntimeInstallParams, RuntimeSetServer, RuntimeStatus, RuntimeUpdate,
+    RuntimeUpdateExternal, RuntimeUpdateParams,
 };
 use imperium_protocol::methods::{
     ModelBench, ModelBenchCancel, ModelBenchCancelParams, ModelBenchCancelResult,
@@ -552,6 +554,11 @@ impl EvalSessions {
             list.ids.push(id.to_string());
             true
         }
+    }
+
+    /// Whether `id` is one of this connection's evaluation sessions.
+    pub(crate) fn owns(&self, id: &str) -> bool {
+        self.list().ids.iter().any(|known| known == id)
     }
 
     /// Lets go of `id`: its owner deleted it.
@@ -1109,8 +1116,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn saved_server_arguments_and_a_chosen_server_need_the_users_own_process() {
+    #[tokio::test]
+    async fn saved_server_arguments_and_a_chosen_server_need_the_users_own_process() {
         let home = tempfile::tempdir().unwrap();
         let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
         let mut connection =
@@ -1120,13 +1127,24 @@ mod tests {
             Handshake::NAME,
             handshake_params(PROTOCOL_VERSION.major),
         ));
-        // A path to launch: refused for a client with no local peer (TCP, a phone, a mod).
-        let chosen = connection.handle_text(&request(
-            2,
-            RuntimeSetServer::NAME,
-            json!({"path": "/opt/evil/llama-server"}),
-        ));
-        assert!(refused_as_not_the_users(&chosen));
+        // A server to launch, a path or none: refused for a client with no local peer (TCP, a
+        // phone, a mod).
+        for (id, params) in [
+            (2, json!({"path": "/opt/evil/llama-server"})),
+            (6, json!({"path": null})),
+        ] {
+            let chosen = connection.handle_text(&request(id, RuntimeSetServer::NAME, params));
+            match chosen.deferred.expect("a deferred reply").await.outcome {
+                Outcome::Error(error) => {
+                    assert!(
+                        error.message.contains("process of your own"),
+                        "{}",
+                        error.message
+                    );
+                }
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        }
         // Saved `extra_args` of a local model: the same.
         let save = |id: i64, dry_run: bool| {
             request(
@@ -1542,7 +1560,7 @@ mod tests {
 
     #[tokio::test]
     async fn attachments_are_staged_inside_the_session_and_checked_again_on_send() {
-        let mut connection = handshaken();
+        let mut connection = handshaken().as_desktop_app_for_tests();
         let project = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(project.path().join("notes.md"), "# Plan").unwrap();

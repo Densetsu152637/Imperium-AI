@@ -17,8 +17,9 @@
 Implemented in phase 8 (`imperium-web`): `web_fetch` reads an http(s) page as text (title,
 final URL, scripts and markup removed, long pages in chunks via `offset` and `limit`; non-text
 content is refused) and `web_search` queries the configured provider (`web.search` =
-`searxng` with `web.searxng_url`, or `brave`, `tavily`, `kagi` or `exa` with `web.api_key` from the
-keychain, never from the settings file)
+`searxng` with `web.searxng_url`, or `brave`, `tavily`, `kagi` or `exa` with a key from the
+keychain, never from the settings file; `web.search_fallback` names more providers to try in
+order, see [resilience](#blocked-pages-and-search-fallbacks-implemented))
 and returns numbered results. Each provider implements the `SearchProvider` trait and is built
 from its `web.search` name by `SearchProviders`, so adding one is an implementation and a
 `register` call; unknown names leave search off. Agents are told to cite the sources they use
@@ -34,12 +35,61 @@ forks, which may use the web by the user's decision. Mitigations available today
 off (`web.search` unset), a [permission profile](#agent-permission-profiles-implemented) with
 local files only, or an ask rule on `web_search`; query screening is not built.
 
+### Blocked pages and search fallbacks (implemented)
+
+Many sites and search engines answer a program with bot protection instead of
+the page. Imperium reads that as a result to report, never as content, and never tries to get
+past it: it does not solve CAPTCHAs, spoof another browser or identity, or rotate proxies. Every
+request carries the same honest `User-Agent` (`Imperium/<version> (AI agent web tools)`).
+
+- *Recognising a block.* Only a challenge signal is a block: a 429, the `cf-mitigated: challenge`
+  header, or a page that is a Cloudflare, Akamai or similar challenge, a CAPTCHA, an "unusual
+  traffic" wall or a titled "Access denied" page. Pages are judged by their title, well-known
+  markers and how little text they have, so a long article that merely talks about CAPTCHAs is
+  not a block. A bare 403 (a login wall, a permission) is an ordinary HTTP error and triggers no
+  fallback. A block is returned to the agent as `<url> is blocked by bot protection or an access
+  rule (<why>)` with what else was tried; none of the block page's text is passed on, and a block
+  page is never cached. An ordinary 404 or 5xx stays an ordinary HTTP error.
+- *Polite retries.* A 429 or a 500, 502, 503 or 504 is tried again at most twice. The pause is
+  the server's `Retry-After` in seconds when it gave one, otherwise 0.5 s doubling up to 8 s. A
+  `Retry-After` longer than 8 s is not waited for: the block is reported with the wait the server
+  asked for. This covers pages, search providers and archive requests.
+- *Fetch fallback.* When plain HTTP meets a block, and only if the user turned on
+  `web.archive_fallback` (off by default), `web_fetch` asks the Wayback Machine's availability
+  API and returns the closest capture, headed `ARCHIVED COPY, not the live page` with the capture
+  date, which the agent must say when it cites it. Only the page's URL is sent, and only for
+  public pages: never a URL with a user name, password or credential-like query parameter, a
+  single-label name, a `.local`, `.internal`, `.corp`, `.lan`, `.home.arpa` or `.localhost` name, a
+  private, loopback or link-local address, or a name that resolves to one. An archived page that
+  is itself a block is refused. The headless browser is not a fallback here: it has its own
+  permission decision, so a browser fallback waits for the browser rework.
+- *Search fallbacks.* The chain is `web.search` first, then each `web.search_fallback` provider
+  in order, each name once; `none` is skipped, so with `web.search = "none"` the fallbacks alone
+  form the chain, and with both empty there is no provider. A provider whose URL or key is
+  missing is left out with a warning. When one is blocked, fails (a bad key, a rate limit, no
+  connection) or finds nothing, the next is tried; the result ends with `Answered by search
+  provider: <name>` and one `Skipped <name>: <why>` line for each provider passed over. When
+  every provider fails the error lists each reason. `web_search` is always offered; with no
+  provider it answers that none is configured and tells the agent to ask the user to set one up
+  in Settings, Web. A provider's key is the keychain secret named by its own setting
+  (`web.brave_key`, `web.tavily_key`, `web.kagi_key`, `web.exa_key`), else the shared
+  `web.api_key`; keys go out only as request headers, are redacted from `Debug` output and never
+  appear in errors or logs.
+- *Who can change this.* The file tools never write `config.toml` and no app-config tool changes
+  `[web]`. The agent floor makes an agent's direct `imperium config set|unset web.*` and
+  `imperium secret set|delete` commands ask the user (also wrapped in a shell, or with
+  `--remote`, a quoted executable path with spaces, or quoted or escaped words, which the floor
+  reads as a shell does). Under the policy tier that is a speed bump, not a boundary: a shell
+  write to `config.toml` is not checked. For real protection use the OS or container
+  isolation tier, or an ask rule on `run_command`. Turning a provider on stays the user's
+  decision.
+
 ### Fetch cache and robots.txt (implemented)
 
 **Search providers.** `kagi` (the Kagi Search API, `Authorization: Bot <token>`; its related-search
 entries are not results) and `exa` (`x-api-key`, with a short text excerpt per result) join
-`searxng`, `brave` and `tavily`. A key provider is built only when `web.api_key` names a keychain
-secret that exists; otherwise search stays off with a warning. Keys are sent only as request
+`searxng`, `brave` and `tavily`. A key provider is built only when its own key setting or `web.api_key` names a keychain
+secret that exists; otherwise it is left out of the chain with a warning (and search stays off when none is left). Keys are sent only as request
 headers, are redacted from `Debug` output, and never appear in error messages.
 
 **Cache.** `web_fetch` keeps the text of pages it reads in `<cache>/web`, one file per URL
@@ -100,9 +150,11 @@ the same domain rule and approval apply), `browser_tabs` lists the tabs (id, tit
 active one marked), `browser_switch` makes one active and returns its text, and `browser_close`
 closes one (the last tab cannot be closed; closing the active one hands over to a neighbour). The
 other browser tools work on the active tab. Ids are short numbers that are never reused while the
-browser runs. Each tab has its own debugger connection (the page sockets the browser lists at
-`/json/list`, found and opened over its loopback HTTP endpoint, not `Target.attachToTarget`
-sessions: it keeps the one-socket-per-page model the browser module already had), the tab list is
+browser runs. Every tab is driven over the browser's one debugger connection, its pipe (see
+[the debugger pipe](#the-browsers-debugger-pipe-and-profile-implemented)): `Target.getTargets`
+lists the pages, `Target.createTarget` and `Target.closeTarget` open and close them, and the
+active tab is driven through a session of its own (`Target.attachToTarget` with `flatten`; the
+previous tab's session is let go on a switch). The tab list is
 reconciled with what the browser reports after every action, and a page that opens a window
 (`target=_blank`, `window.open`) gets a tab of its own, up to the limit (the rest are closed). The
 agent is told when a page opened a tab and is not switched to it. Clicks count as a user gesture so
@@ -111,11 +163,12 @@ tab and the list of tabs (protocol 0.35); the desktop keeps one mirror per tab
 ([07](07-desktop-ui.md#preview-and-browser-panels-implemented)), and the user's takeover applies
 to the active tab (`session.browser_act` gained `new_tab`, `switch_tab` and `close_tab`).
 
-Downloads are refused by the browser itself. At start-up a browser-level connection sets
-`Browser.setDownloadBehavior` to `deny` with events on, and a browser that cannot be made to refuse
-downloads does not start. As defence in depth the browser's profile is also written, before it
+Downloads are refused by the browser itself. At start-up a browser-level command on the debugger
+pipe sets `Browser.setDownloadBehavior` to `deny` with events on, and a browser that cannot be
+made to refuse downloads does not start; the refused downloads it reports while another answer is
+awaited are kept, not skipped. As defence in depth the browser's profile is also written, before it
 starts, with an empty `blocked-downloads` folder as its download and save folder and a prompt
-nobody sees. If the refusing connection later closes or fails, the browser is treated as unsafe:
+nobody sees. If the pipe later closes or fails, the browser is treated as unsafe:
 it is closed and the next browser tool starts a new one (the open pages are lost, and the agent
 is told). When a click or script starts a download, the next browser tool result says so (the URL
 and the suggested name, flattened to one line and framed as page text), and `browser_download`
@@ -191,6 +244,58 @@ key, scroll, and navigation, and while the user drives every `browser_*` call is
 any approval with a message saying so (a call already waiting for the browser re-checks once it
 holds it). Giving the browser back restores the agent's tools. Screenshots for vision models are
 later work.
+
+**The takeover is the desktop app's alone (implemented, browser stage 0).** A driven browser asks
+no approval and is signed in to whatever the user signed in to, so the daemon answers
+`session.browser_control` and `session.browser_act` only to the desktop app installed beside
+`imperium-core`, on the local socket (the identity checks of
+[auto-merge](#auto-merge-the-desktop-app-alone-implemented)). It refuses, with `permission
+denied`, a paired device, a mod's page (loopback TCP), a plain token holder and every other local
+process, an agent's own `run_command` reaching the socket included; on a server (`daemon.server`)
+both calls answer `-32010` (`browser_control`) before any caller is looked at. The webview cannot
+make that connection itself, so the Browser panel goes through the app's own `browser_control`
+and `browser_act` commands, which check that they were called from the app's own windows, that
+the app's environment holds no loader override, and that the session id is plain text, and then
+send the one call on the app's own local-socket connection
+(`apps/desktop/src-tauri/src/browser_takeover.rs`). The agents' browser tools are unaffected:
+they run in the daemon and never go through these calls.
+
+#### The browser's debugger pipe and profile (implemented)
+
+- **No debugging port.** The browser is started with `--remote-debugging-pipe`, never
+  `--remote-debugging-port`: it opens no TCP port, so no other process on the machine (another
+  user's, a sandboxed one, an agent's command) can attach to it and read the profile's cookies.
+  The DevTools Protocol runs over two inherited anonymous pipes, one JSON message per
+  NUL-terminated frame, read and written by a thread each in the daemon
+  (`crates/imperium-web/src/cdp.rs`, `launch.rs`). On Linux and macOS the browser's ends are
+  placed at fds 3 (it reads) and 4 (it writes) between `fork` and `exec`; every other descriptor
+  stays close-on-exec. On Windows the browser is told the handle values
+  (`--remote-debugging-io-pipes=<read>,<write>`, read by Chrome and Edge alongside
+  `--remote-debugging-pipe`) and is created with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` naming only
+  those two handles and its log file. The pipes are made by `CreatePipe`, which no process can
+  open by name, and are inheritable only during the `CreateProcessW` call. A test asserts that
+  no process of the browser's tree listens on a TCP port and that it writes no
+  `DevToolsActivePort` file. The start-up warm-up's throwaway page loads an empty page the daemon
+  serves on a loopback port for the moment of the warm-up only.
+- **No direct WebRTC traffic.** The browser is started with
+  `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`, so a page's WebRTC sends no UDP
+  except through a proxy: it cannot probe the local network or learn the machine's local
+  addresses.
+- **The profile is a secret path.** `<data>/browser` holds the user's sign-ins and cookies. The
+  file tools refuse it, for reading as for writing, in every mode and whatever a rule or an answer
+  says (`imperium_policy::permissions::refuse_access_under`, checked on the resolved path), and
+  `glob` and `grep` leave it out of every walk; a command that names it (any separators, and case
+  on Windows and macOS) is covered by the safety floor and asks every time; the OS tier hides it
+  from commands like the daemon's credentials (it is made at daemon start, so it exists to be
+  hidden before the browser first runs), and the container tier never mounts it. No export
+  includes it, and the browser's output in `imperium-browser.log` reaches errors only as a short
+  tail with the debugging endpoint redacted.
+- **Limits.** The command check reads the command line, like the rest of the floor: a script that
+  builds the path is not seen, and on Windows (no OS tier) that check is all a tier-0 command
+  meets. On Windows, a process the daemon starts by another route during the brief moment the
+  pipe handles are inheritable could inherit them too (Rust's own `Command` inherits every
+  inheritable handle); the browser itself inherits nothing else. Closing it is a follow-up in the [browser plan's risks](plans/browser-claude-parity.md#risks). A Chrome or Edge too old to read
+  `--remote-debugging-io-pipes` does not answer on its pipe and fails to start.
 
 ### Live preview (implemented)
 
@@ -742,12 +847,61 @@ allow rule skips the approval but not the required-context check of
 [workflow enforcement](18-workflow-contract.md).
 *Always this session* allows a tool for the session where its default would ask, but an ask
 rule asks every time, whatever the session allowed (an allow rule is how to stop the asking).
+For `run_command` (and a provider tool that runs a command, judged as `run_command`) it allows
+**that exact command line only** (trimmed), never the whole tool: after allowing `cargo test`,
+`cargo test -p x` or `python -c ...` still asks. The app labels it *Always this command, this
+session* and `imperium chat` *[a]lways this exact command this session*. A tool-wide
+`run_command` session allowance (as an older daemon kept) is ignored, with a warning logged once
+per session; a tool an unattended session was started with pre-approved is not a session
+allowance and still runs as described under [permission modes](#permission-modes-implemented).
 Rules apply to running sessions from their next call.
 
 Approval requests carry a `suggested_rule` (`permission_requested`): the command and its
 subcommand for a simple command line (none for a line of several commands, substitution, or
 redirection), `<folder>/**` for a file tool, the whole tool otherwise. The app's **Always allow**
 adds it to the session's environment with `permissions.add_rule` and allows the request.
+**No rule is suggested for a command that would run any code**
+(`imperium_policy::permissions::over_broad_command`): one whose program word hides its name
+(anything but letters, digits and `._+:/-`, plus `\` on Windows, and one pair of quotes around
+the whole word: `$SHELL -c`, `py''thon`, `p\ython`, `py^thon`, `pyth[o]n3`), or whose first
+word is
+
+- an interpreter or a shell: `python`, `python3`, `python2`, `pythonw` and versioned Pythons
+  such as `python3.12`, `py`, `node`, `deno`, `bun`, `ruby`, `perl`, `php`, `lua` (and
+  `luajit`, `lua5.4`), `bash`, `sh`, `zsh`, `fish`, `dash`, `ksh`, `pwsh`, `powershell`, `cmd`,
+  `java`, `dotnet`, `osascript`, `wscript`, `cscript`, `mshta`, and the package runners `npx`,
+  `pnpx`, `bunx`, `uvx`, `pipx`;
+- a runner alone or with its running subcommand: `uv run`, `uv tool` (`uv tool run`),
+  `cargo run`, `go run`, `docker`, `podman` and `nerdctl` with `exec`, `run`, `compose` or
+  `container` (`docker compose exec`, `docker container run`), `kubectl exec`/`run`,
+  `direnv exec`, `devbox run`, `mise exec`/`x`, `npm exec`/`x`, `pnpm dlx`/`exec`,
+  `yarn dlx`/`exec`, `bun x` (the program alone, as in `docker` from `docker --version`, would
+  cover them, and a suggested rule stops at the second word, so a grouping subcommand such as
+  `compose` is flagged itself);
+- a wrapper that runs whatever follows it: `env`, `sudo`, `doas`, `nohup`, `timeout`, `nice`,
+  `ionice`, `xargs`, `time`, `command`, `exec`, `stdbuf`, `setsid`, `runas`, `watch`, `wsl`, so
+  `env python`, `sudo bash` and `timeout 5 sh` get none either.
+
+Such a call is approved once, or for that exact command for the session.
+
+**An allow rule that would let a command run any code is not applied, and a new one is
+refused** (`over_broad_rule`): an allow rule for `run_command` (or a wildcard tool such as `*`
+covering it) whose pattern is flagged as above, or that has no pattern (`""`, `*`, `**`: every
+command). A command such a rule would have allowed is judged as if the rule were not there, so
+it asks: a saved `run_command python` no longer allows `python -c ...`, and an allow rule for
+every command no longer lets commands run unasked (the `full` mode is how to do that). A
+wildcard rule still applies to the other tools, and deny and ask rules naming those programs, or
+without a pattern, apply as always. `validate_rule` refuses a new rule of that kind with the
+reason, for `permissions.set`, `permissions.add_rule`, `environments.create` and
+`environments.update`, and so in Settings → Permissions and the environment editor; a rule
+already saved in the set being replaced is only checked for shape, so the rest of the set can
+still change. Rules already saved (in the user configuration's `[permissions]` or an
+environment's rules in `environments.json`) are not deleted or changed: at start the daemon logs
+a warning for each, and the first session someone watches (not a background, pre-approved or
+evaluation one) shows a one-time notice, beginning "Saved allow rules that would let a command
+run any code are not applied", that names each rule and the file it is in, so the user can
+review it in Settings → Permissions. `imperium chat` writes that notice to standard error as a
+`warning:` line. A later stage migrates them.
 
 Rules are a convenience on top of the folder sandbox and the isolation tiers, not a sandbox of
 their own: a shell can reach a denied program in ways a prefix cannot see (`sh -c`, scripts,
@@ -893,12 +1047,15 @@ answers:
   status` do not ask. The daemon refuses the same changes unless the caller is a process of the
   user's own on the local socket (not a descendant of the daemon, not marked as one, never on a
   server): `config.set` of those `runtime.*` keys (a null value, which unsets, included),
-  `runtime.set_server` with a path, and `models.set_config` that saves any `extra_args` (a dry
-  run saves nothing and is not held back). So an agent, a mod, a phone or a client over TCP
-  cannot make them even by calling the RPC. The desktop app's webview is a loopback TCP client,
-  so its settings window, "Use this llama-server" and the model dialog's save make these calls
-  through the app's own `user_call` command, which sends them over the local socket (only those
-  three methods, only from the app's own windows).
+  `runtime.set_server` (a path, or back to the installed runtime), `runtime.install`,
+  `runtime.update`, and `models.set_config` that saves any `extra_args` (a dry run saves nothing
+  and is not held back). So an agent, a mod, a phone or a client over TCP cannot make them even
+  by calling the RPC. The desktop app's webview is a loopback TCP client, so its settings window,
+  the Local models panel's downloads and "Use this llama-server", and the model dialog's save
+  make these calls through the app's own `user_call` command, which sends them over the local
+  socket (only those five methods, only from the app's own windows). `runtime.check_update` only
+  reads the latest release and stays open; `imperium runtime status` runs its daily, cached
+  check.
 - `imperium env set-runtime …`, which changes an environment's isolation and pulls images.
 - Arguments of `imperium` are read as a shell reads them (quotes, backslashes and `^` removed,
   so `ins""tall` is `install`). Any segment that runs `imperium` and holds a character a shell
@@ -915,8 +1072,14 @@ answers:
   `config.set` of it is likewise refused unless the caller is a process of the user's own on the
   local socket.
 - Writing into the installed runtimes (`<data>/runtimes`) with a file tool is **refused**
-  without asking, in every mode. A command line that names the folder (`cp x
-  <data>/runtimes/...`) asks every time; a path the shell builds (`$X/...`) is not seen.
+  without asking, in every mode, and so is writing into a llama.cpp build `runtime.update` put
+  beside a `llama-server` the user keeps outside Imperium's folders
+  ([04](04-models-and-routing.md#runtimes)). That is any build folder laid out as such an
+  update lays one out (`<parent>/b<digits>/bin/llama-server`), when the update installs it or
+  when `runtime.llamacpp.custom_path` names one at daemon start, so a folder of the user's own
+  named that way is guarded too: it holds the binary the daemon launches. A
+  command line that names either folder (`cp x <data>/runtimes/...`) asks every time; a path
+  the shell builds (`$X/...`) is not seen.
 - Limits, stated: the floor reads command lines, not what an interpreter or script runs
   (`python -c "import subprocess; …"` is unseen); an agent's `run_command` that reads the
   daemon's endpoint file could call the daemon RPC under the policy tier (a residual, see the
@@ -926,6 +1089,9 @@ answers:
   (`mod-approvals.json`), which a mod approval vouches for; and into the installed plugins
   (`<config>/plugins`), the marketplace clones (`<data>/marketplaces`) and the plugin records
   (`plugin-installs.json`, `plugin-migration.json`, `marketplaces.json`).
+- Commands that name the signed-in browser profile (`<data>/browser`, see
+  [the debugger pipe and profile](#the-browsers-debugger-pipe-and-profile-implemented)), which the
+  file tools refuse outright.
 - Writing files that hold secrets (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`,
   `id_ed25519*`, `id_ecdsa*`, `.npmrc`, `.pypirc`, `.netrc`, `mod-approvals.json`,
   `plugin-installs.json`, `plugin-migration.json`, `marketplaces.json`) or anything with a `.git` folder
@@ -1244,6 +1410,7 @@ command the daemon.
 | Paired phones | `<data>/devices.json` (SHA-256 of each token) | hidden like the endpoint file |
 | Forwarded remote daemons (`imperium remote`) | `<data>/remotes/` (`<name>.json`: the remote's token and its forwarded loopback port) | hidden like the socket folder (tmpfs, or denied). The forwarded local ports are not denied on macOS: they are not known when the daemon starts, and the token is hidden |
 | Encrypted secret store and its key | `<data>/secrets.enc`, `secrets.key`, `secrets.lock`, and the file named by `IMPERIUM_SECRETS_PASSPHRASE_FILE` | hidden like the endpoint file (a keychain-backed store has no files) |
+| The signed-in browser profile (cookies, sign-ins) | `<data>/browser` | hidden like the socket folder (tmpfs, or denied); made at daemon start so it exists to be hidden |
 | The user's runtime folder: the session bus and keyring (the Secret Service holds the keychain's secrets), the systemd user manager's private socket (`systemd-run --user` would start a process outside the sandbox), ssh and gpg agent sockets, a rootless container runtime's socket | `$XDG_RUNTIME_DIR`, or `/run/user/<uid>` when it is unset | Linux: the whole folder is replaced by an empty tmpfs. Hiding it whole, not socket by socket, is deliberate: any one socket left in it can hand a command more than the sandbox gives it, and a list of known ones goes stale. The cost is that a Wayland socket there is hidden too, so Wayland programs do not start in the OS tier. X11 is not hidden by this: see the abstract-socket limit below |
 | Daemon, phone and API TCP ports | loopback ports from `daemon.port`, `phone.bind`, `api` | macOS: `network-outbound` to `localhost:<port>` denied. Linux: **not filtered**, see below |
 | Environment of the command | `IMPERIUM_*` (home, passphrase file, port overrides) and `DBUS_SESSION_BUS_ADDRESS` | removed before the command starts; only `IMPERIUM_SPAWNED_BY_DAEMON` is set |
