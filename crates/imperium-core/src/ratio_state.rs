@@ -1,7 +1,7 @@
 //! A session's Ratio state that outlives the daemon (docs/plans/ratio-host.md, D6): the session's
 //! secret key and each agent's store head in the daemon's secret store (the keychain, or the
 //! encrypted file on a server), never in the journal and never sent to a client; and each agent's
-//! store batches in a file beside the session's journal (`<id>.agents/<agent>/ratio-store.jsonl`).
+//! store batches in a file beside the session's journal (`<id>.agents/ratio-store.<agent>.jsonl`).
 //!
 //! An evaluation run, which never resumes, keeps all of it in memory instead.
 
@@ -16,17 +16,21 @@ fn secret(name: String) -> Result<SecretName, String> {
     SecretName::internal_owned(name.clone()).ok_or_else(|| format!("`{name}` is not a secret name"))
 }
 
-/// A session id as a secret name's part: lower-case letters, digits and `-` only.
+/// An id as a secret name's part or a file name's, injectively: the id itself when it is only
+/// lower-case letters and digits, else `_` and its bytes in hexadecimal (an id never holds `_`
+/// in the first form, so the two never meet, and neither holds the `.` that separates parts).
 fn part(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect()
+    if !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    {
+        return text.to_owned();
+    }
+    format!(
+        "_{}",
+        ::imperium_engine::ratio::lang::tape::hex(text.as_bytes())
+    )
 }
 
 fn key_name(session: &str) -> Result<SecretName, String> {
@@ -104,7 +108,8 @@ impl SessionJournal {
     }
 
     fn file(&self, agent: &str) -> PathBuf {
-        self.agents_dir.join(part(agent)).join("ratio-store.jsonl")
+        self.agents_dir
+            .join(format!("ratio-store.{}.jsonl", part(agent)))
     }
 }
 
@@ -151,6 +156,15 @@ impl StoreJournal for SessionJournal {
 mod tests {
     use super::*;
     use imperium_config::MemorySecrets;
+
+    #[test]
+    fn ids_are_encoded_injectively() {
+        assert_eq!(part("root"), "root");
+        assert_ne!(part("a_b"), part("a-b"));
+        assert_ne!(part("A"), part("a"));
+        assert_ne!(part("_61"), part("a"));
+        assert!(part("a-b").starts_with('_'));
+    }
 
     #[test]
     fn a_session_key_is_made_once_and_read_back() {

@@ -852,6 +852,11 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
   `harness_settings` (`methods = "warrant,defeater"` for Consul) reaches `meta.setting` for that
   agent only and Consul runs only those methods, while a plugin or project profile's is ignored
   with a notice and a value over 4 KiB is refused when the profile loads.
+- Carried from stage 1c's review: call `ratio_state::forget_session` when a session is deleted
+  (`imperium-core` `state/sessions.rs`), so its Ratio key and heads leave the secret store; walk a
+  `DiskPackage`'s folders by handle (`openat` with `O_NOFOLLOW`, and the Windows equivalent)
+  instead of by path; and a per-user tape key, or a key commitment in the tape, so redaction
+  digests in a headless tape verify across runs (each run's key is its own today).
 - Carried from stage 1b's review: a combined registry, so a package loaded by path or from
   `<config>/harnesses/` can import other `user:` packages (stage 1b's registry serves one package
   at a time, with `std:` beside it).
