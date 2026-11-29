@@ -21,6 +21,24 @@ updates.
 Jobs run only when the code they check exists (detected by `scripts/ci/detect.sh`), and the
 always-running `CI gate` job fails if any job failed, so it can be the single required check.
 
+**Documentation-only changes skip the build and test jobs.** `detect.sh` lists the paths a pull
+request or merge group changes against its base (the same comparison the presence check uses) and
+sets `code=false` when every one is under `docs/`, is a Markdown file in the repository root, is a
+`LICENSE*` file in the root, or is under `.github/ISSUE_TEMPLATE/`. Then `rust`, `deny`,
+`script-worker`, `limits`, `web`, `python`, `python-cas`, `harnesses` and `presence-e2e` do not run; `docs`,
+`workflows`, `source branch` and the `CI gate` always do. Other Markdown is code, not
+documentation: `policy/` is compiled into crates (`include_str!`), `crates/*/schemas/prompts/` is
+read by tests, and crate READMEs can be pulled into rustdoc. So are `.github/workflows/**`,
+`scripts/**` and `harnesses/**`. Nothing builds from or tests against `docs/` itself. A rename is
+read as a delete and an add, so a source file renamed to `.md` counts as code, and so does a
+deletion of one. A push to `main` or `experimental`, a base that cannot be read, an empty diff
+and a path git has to quote (a non-ASCII name) all give `code=true`: the rule fails open to more
+checks. `detect` prints the classification and the first non-docs path in the log and the step
+summary. The gate fails only on a `failure` or `cancelled` result, so a skipped job passes it, and
+it still fails when `detect` fails. `scripts/ci/test-detect.sh` checks the classification on a
+scratch repository. Any new job that builds or tests code must
+gate on `needs.detect.outputs.code == 'true'` too, or it runs on every docs-only change.
+
 | Job         | Runs when            | Does                                                          |
 | ----------- | -------------------- | ------------------------------------------------------------- |
 | `docs`      | Always               | markdownlint, relative-link check                             |

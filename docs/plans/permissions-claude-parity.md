@@ -396,7 +396,9 @@ throwaway sandbox like every other command, never on the host ([D10](#decided-20
 A headless run reports the mode `dontAsk` ([D8](#decided-2026-11-29)), which names what it
 does (anything that would ask is denied); the name never lets a host command run. The `os`
 tier becoming the default ([stage 0c](#stage-0c-the-os-tier-as-the-default)) does not change
-this rule: the throwaway sandbox is still the only place a headless command runs.
+this rule: the throwaway sandbox is still the only place a headless command runs. The sandbox
+itself (backends per OS, flags, result extraction, escape tests) is designed in the
+[headless sandbox plan](headless-sandbox.md).
 
 ### Allowances
 
