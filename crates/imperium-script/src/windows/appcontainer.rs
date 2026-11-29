@@ -248,9 +248,9 @@ impl Closing {
     }
 
     /// The protected access list `D:P...` holding `sddl`'s entries, inherited ones made explicit,
-    /// without the entries [`Self::opens`] finds. When none would remain (or `sddl` has no access
-    /// list at all), the list is full control for the owner, `SYSTEM`, the Administrators and the
-    /// daemon's user instead, so nobody is locked out.
+    /// without the entries [`Self::opens`] finds. When no allow entry would remain (none at all,
+    /// only deny entries, or `sddl` has no access list), full control for the owner, `SYSTEM`, the
+    /// Administrators and the daemon's user is added after what remains, so nobody is locked out.
     #[must_use]
     pub fn closed(&self, sddl: &str) -> String {
         let mut kept = String::new();
@@ -274,11 +274,11 @@ impl Closing {
                 kept.push(')');
             }
         }
-        if kept.is_empty() {
-            kept = format!(
+        if !entries(&kept).any(|ace| ace.starts_with("A;")) {
+            kept.push_str(&format!(
                 "(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{})",
                 self.user
-            );
+            ));
         }
         format!("D:P{kept}")
     }
@@ -557,5 +557,14 @@ mod tests {
         assert_eq!(closing.closed("D:NO_ACCESS_CONTROL"), owners);
         assert_eq!(closing.closed("D:(A;;FA;;;AC)"), owners);
         assert_eq!(closing.closed(""), owners);
+        // Only deny entries left: the owners are added after them.
+        let denies = "D:AI(D;OICIID;FA;;;S-1-5-21-9-9-9-500)(A;OICIID;FA;;;AC)";
+        let closed = closing.closed(denies);
+        assert_eq!(
+            closed,
+            "D:P(D;OICI;FA;;;S-1-5-21-9-9-9-500)(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)\
+             (A;OICI;FA;;;BA)(A;OICI;FA;;;S-1-5-21-1-2-3-1001)"
+        );
+        assert!(!closing.opens(&closed));
     }
 }

@@ -164,6 +164,9 @@ impl DaemonState {
                     busy.join(", ")
                 ));
             }
+            // Code mode: no worker starts from here until the new place is labelled (Windows);
+            // dropped if the move fails.
+            let labelling = crate::code_mode::move_starting();
             // Stage: the data is at the new place; any originals are still there.
             let staged = workspaces::stage(&old, &new, &mut |step: MoveProgress| {
                 self.announce(
@@ -219,7 +222,7 @@ impl DaemonState {
             }
             // Code mode's labels follow the working folders to their new place (Windows), when
             // code mode is enabled.
-            crate::code_mode::follow_move(&self.paths, &new);
+            crate::code_mode::follow_move(&self.paths, &new, labelling);
             *self
                 .workspaces_warning
                 .lock()

@@ -41,7 +41,7 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 /// background (Windows), and from now on [`follow_move`] labels the working folders' new place.
 pub fn enable(paths: &Paths, workspaces_root: &Path) {
     ENABLED.store(true, Ordering::SeqCst);
-    label_folders(paths, workspaces_root);
+    label_folders(paths, workspaces_root, Labelling::start());
 }
 
 /// Whether [`enable`] was called in this daemon.
@@ -50,22 +50,49 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::SeqCst)
 }
 
-/// The working folders moved to `workspaces_root`: their labels follow when code mode is enabled;
-/// otherwise nothing is labelled.
-pub fn follow_move(paths: &Paths, workspaces_root: &Path) {
-    if enabled() {
-        label_folders(paths, workspaces_root);
+/// Labelling marked as under way (Windows: `labels::status` refuses workers until it is dropped).
+/// A move of the working folders takes one with [`move_starting`] before it copies anything, and
+/// hands it to [`follow_move`], so no worker starts from the start of the copy until the new
+/// place is labelled; a move that fails drops it.
+#[derive(Debug)]
+pub struct Labelling {
+    #[cfg(windows)]
+    _pending: imperium_script::windows::labels::Pending,
+}
+
+impl Labelling {
+    fn start() -> Self {
+        Self {
+            #[cfg(windows)]
+            _pending: imperium_script::windows::labels::begin(),
+        }
     }
 }
 
-/// Labels the folders of [`label_targets`] in the background (Windows); does nothing elsewhere.
-fn label_folders(paths: &Paths, workspaces_root: &Path) {
+/// A move of the working folders is starting: no worker starts until the [`Labelling`] returned
+/// is dropped, by [`follow_move`] once the new place is labelled or by a move that fails.
+#[must_use]
+pub fn move_starting() -> Labelling {
+    Labelling::start()
+}
+
+/// The working folders moved to `workspaces_root`: their labels follow when code mode is enabled;
+/// otherwise nothing is labelled. `labelling` (from [`move_starting`]) is held until they are.
+pub fn follow_move(paths: &Paths, workspaces_root: &Path, labelling: Labelling) {
+    if enabled() {
+        label_folders(paths, workspaces_root, labelling);
+    }
+}
+
+/// Labels the folders of [`label_targets`] in the background (Windows), holding `labelling` until
+/// done; does nothing elsewhere.
+fn label_folders(paths: &Paths, workspaces_root: &Path, labelling: Labelling) {
     #[cfg(windows)]
     {
         let targets = label_targets(paths, workspaces_root);
-        // Marked before the thread starts, so no worker starts while the folders (a moved root,
-        // say) are being labelled.
-        let pending = imperium_script::windows::labels::begin();
+        // Taken before the thread starts (by the caller), so no worker starts while the folders
+        // are being labelled.
+        let pending = labelling;
         let spawned = std::thread::Builder::new()
             .name("code-mode-labels".to_owned())
             .spawn(move || {
@@ -82,7 +109,7 @@ fn label_folders(paths: &Paths, workspaces_root: &Path) {
         }
     }
     #[cfg(not(windows))]
-    let _ = (paths, workspaces_root);
+    let _ = (paths, workspaces_root, labelling);
 }
 
 #[cfg(test)]
@@ -119,7 +146,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::under(root.path());
         // A start and a move of the working folders with code mode never enabled.
-        follow_move(&paths, &root.path().join("elsewhere"));
+        follow_move(&paths, &root.path().join("elsewhere"), move_starting());
         assert!(!enabled());
         #[cfg(windows)]
         assert!(imperium_script::windows::labels::status().is_err());

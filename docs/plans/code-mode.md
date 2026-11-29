@@ -1086,13 +1086,15 @@ Built:
   keeps its entries (inherited ones made its own) and drops every allow entry for `ALL APPLICATION PACKAGES`, `ALL RESTRICTED APPLICATION PACKAGES` or the worker's own package SID
   (another container's, such as the CAS container's grant on its runtime folder, is
   kept); with no access list at all, or nothing left, the list becomes full control for the owner,
-  `SYSTEM`, the Administrators and the daemon's user, so nobody is locked out. When it sets a
+  `SYSTEM`, the Administrators and the daemon's user, and the same entries are added whenever no
+  allow entry would remain (only deny entries, say), so nobody is locked out. When it sets a
   folder, `labels::apply` reads every file and folder back and fails, naming the path, when one
   lacks the label or still lets the worker's container in. A folder whose own label and access
   list are already set is only read, itself: an entry added later to a file inside it (by hand,
   say) is not noticed until the folder is set again, and stage 4 decides whether a start should
-  walk the folders. `code_mode` marks labelling as under way (`labels::begin`) before its thread
-  starts, so `labels::status` refuses workers while a moved root is being labelled.
+  walk the folders. `code_mode` marks labelling as under way (`labels::begin`): at enable before its
+  thread starts, and for a move of the working folders before the copy starts, held until the new
+  place is labelled (or the move fails), so `labels::status` refuses workers throughout.
 - **The worker refuses capabilities**: besides `TokenIsAppContainer`, it checks that
   `TokenCapabilities` is empty (`capabilities=0`).
 - **The moved-in residual** is documented in 05 and C9; no re-label sweep was added (below).
@@ -1144,7 +1146,7 @@ Findings and decisions:
   `SystemRoot`, which an escaped program can set itself. The probe now sets it first. In CI the
   container's `connect` to `1.1.1.1:443` then fails with `WSAEACCES` (10013), the container's own
   refusal, which the test requires; to the test's loopback listener it times out (dropped, not
-  refused), which the test accepts as well as 10013.
+  refused), which the test requires.
 - **The container's folder is shared between programs** (C9's accepted residual): one container
   name for every worker, whose folder outlives each run and is writable by the container.
 - **No re-label sweep at launch.** A file moved into a labelled folder keeps its old descriptor.
