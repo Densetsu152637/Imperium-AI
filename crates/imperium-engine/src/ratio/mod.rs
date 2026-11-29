@@ -736,13 +736,14 @@ impl Host for RatioHost {
         };
         let pending = self.desk.request(kind, summary);
         let host = Arc::clone(&self);
-        let id = pending.id;
+        // Dropped unanswered (the call's future was dropped, its task aborted, polled or not):
+        // the request leaves the desk. Made here and moved in, so it drops with the future.
+        let withdraw = Withdraw {
+            host: Arc::clone(&host),
+            id: pending.id,
+        };
         self.spawn(async move {
-            // Dropped unanswered (the call's future was dropped): the request leaves the desk.
-            let _withdraw = Withdraw {
-                host: Arc::clone(&host),
-                id,
-            };
+            let _withdraw = withdraw;
             let answer = host.wait_for_answer(pending, &cx, kind).await?;
             Ok(answer.approve)
         })
