@@ -91,6 +91,15 @@ def test_solve_drops_non_real_solutions_of_a_real_system():
     assert reply["text"] == "EmptySet" and reply["domain"] == "real"
 
 
+def test_a_real_system_answer_the_filter_cannot_decide_is_marked_unfiltered():
+    reply = ok("solve", equations=["x + y = 1", "x - y = 1"], domain="real")
+    assert "note" not in reply and reply["text"] == "{(1, 0)}"
+    reply = ok("solve", equations=["sin(x) = y", "y = z"], domain="real")
+    assert reply["domain"] == "real" and "not filtered to real" in reply["note"]
+    reply = ok("solve", equations=["x + y = 1", "2*x + 2*y = 2"], domain="real")
+    assert "not filtered to real" in reply["note"]
+
+
 def test_a_complex_domain_inequality_is_refused():
     message = refused("solve", "math", equations=["x^2 < 4"])
     assert "reals only" in message and "domain real" in message
@@ -148,6 +157,13 @@ def test_series():
     assert reply["text"] == "1 + x + x^2/2 + x^3/6 + O(x^4)"
     assert ok("series", expression="1/(1 - x)", at="oo", order=2)["text"].startswith("-1/x")
     assert "parse" in refused("series", "parse", expression="exp(x)", order=0)
+
+
+def test_charpoly_refuses_a_matrix_that_uses_lambda():
+    assert "already uses" in refused(
+        "matrix", "math", matrix="[[lambda, 1], [1, 2]]", operation="charpoly"
+    )
+    assert ok("matrix", matrix="[[x, 1], [1, 2]]", operation="charpoly")["kind"] == "expression"
 
 
 def test_matrix_operations():

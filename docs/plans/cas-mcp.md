@@ -291,7 +291,7 @@ worker lives for one call, process-lifetime limits are per-call limits:
 
 | Limit (default; user layer may lower, or raise up to the cap) | Linux | macOS | Windows |
 | --- | --- | --- | --- |
-| CPU time, 15 s (cap 120 s) | `RLIMIT_CPU` soft = CPU used after warm-up + limit, hard = soft + 1 s (`SIGXCPU`, then `SIGKILL`) | same | per-worker Job Object `PerProcessUserTimeLimit` = CPU used after warm-up + limit, set by the broker |
+| CPU time, 15 s (cap 120 s) | `RLIMIT_CPU` soft = CPU used after warm-up + limit, hard = soft + 1 s (`SIGXCPU`, then `SIGKILL`) | same | a 50 ms `GetProcessTimes` poll (user plus kernel time) stops the worker 1 s past its limit; the per-worker Job Object `PerProcessUserTimeLimit` (CPU used after warm-up + limit, set by the broker) is only the backstop, because it counts user time only and fires late (up to about 9 s on CI); the broker or front needs a process handle for the poll |
 | Memory, 1 GiB (cap 8 GiB) | `RLIMIT_AS` = address space after warm-up + limit | `RLIMIT_AS` is not enforced on macOS: the front polls the worker's `ri_phys_footprint` (`proc_pid_rusage` through `ctypes` on `libproc`) every 50 ms and kills it over the limit | per-worker Job Object `ProcessMemoryLimit` = committed memory after warm-up + limit (the same baseline as Linux) |
 | Wall clock, 20 s (cap 300 s), counted from when the call was received | the front kills the worker | same | the broker terminates the worker's job |
 
@@ -748,6 +748,12 @@ Every tool declares an `inputSchema` and an `outputSchema`. Schemas set:
 `nonlinsolve`); only the domain set changes. Every result states its domain, for example
 `{-2, 2} (complex)`, so a model never mistakes a complex answer for a real one. The default stays
 `complex`, SymPy's own.
+
+Over the reals, a system's solutions with a component that is certainly not real are dropped, but
+only from a finite set of solutions. A parametric, `Union` or `ImageSet` answer is not filtered,
+and its reply carries a note saying so, so a model never takes it for a checked real answer.
+`matrix`'s `charpoly` names its variable `lambda` and refuses a matrix that already uses that
+symbol.
 
 **`equal`.** It tries `simplify(left - right) == 0`, then 10 random points
 at 30 digits under the assumptions. The points come from a `random.Random` seeded with a fixed
@@ -1642,7 +1648,7 @@ Commands are what CI runs; nothing needs a local Rust build.
     kills both.
   - `cargo test -p imperium-ipc confine`:
     - a broker-spawned probe reports the PID the broker returned;
-    - its CPU spin is stopped by the job at the armed limit plus 1 s;
+    - its CPU spin is stopped by the poll within limit + 1 s plus one poll;
     - its allocation fails at the memory limit, measured from the post-warm-up baseline;
     - the active-process limit holds.
   - `cargo test -p imperium-ipc broker` (R2-1):

@@ -34,12 +34,15 @@ def call(proc, request: dict | None = None, raw: bytes | None = None):
             pytest.fail(f"no ready frame; stderr: {proc.stderr.read().decode(errors='replace')}")
         try:  # a worker that exits before reading (no hook, say) closes the pipe first
             proc.stdin.write(raw if raw is not None else encode_frame(request, REQUEST_CAP))
-            proc.stdin.close()
+        except OSError:
+            pass
+        try:  # the flush on close can fail the same way (macOS: BrokenPipeError), as can a write
+            proc.stdin.close()  # that raised: the buffer still holds the bytes
         except OSError:
             pass
         try:
             reply = read_frame(proc.stdout, REPLY_CAP)
-        except FrameError:
+        except (FrameError, OSError):
             reply = None
         code = proc.wait()
         proc.stdout.close()
