@@ -18,7 +18,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use imperium_api::{Effort, PermissionMode, Pricing, ToolProvider};
 use imperium_config::HarnessMode;
 use imperium_engine::ratio::lang::frame::{Card, Prices};
-use imperium_engine::ratio::{Harness, HarnessTurn, HarnessWatch};
+use imperium_engine::ratio::{
+    Harness, HarnessTape, HarnessTurn, HarnessWatch, Keys, MemoryJournal, StoreJournal,
+};
 use imperium_engine::{
     ChatClient, ChatClients, Endpoint, ResolvedModel, Session, SubagentReplay, ToolWatch,
 };
@@ -26,8 +28,8 @@ use imperium_models::OpenAiCompatible;
 use imperium_protocol::jsonrpc::{ErrorObject, codes};
 use imperium_protocol::methods::{
     EvalEnd, EvalHarness, EvalMetric, EvalOptions, EvalPermission, EvalQuestion, EvalResult,
-    EvalSandbox, EvalSandboxMode, EvalToolLoading, EvalVariant, PromptPreview, SANDBOX_UNAVAILABLE,
-    ToolEdits,
+    EvalSandbox, EvalSandboxMode, EvalTapeMode, EvalToolLoading, EvalVariant, PromptPreview,
+    SANDBOX_UNAVAILABLE, ToolEdits,
 };
 use imperium_protocol::session::{AgentEvent, PermissionDecision, ROOT_AGENT, SessionEvent};
 use imperium_web::{SearchFuture, SearchProvider, Web, WebError, WebTools};
@@ -149,6 +151,8 @@ pub(crate) struct Prepared {
     cost_cap: Option<u64>,
     token_cap: Option<u64>,
     card: Card,
+    /// `--ratio-tape`: record the harness's turn, or replay it.
+    tape: Option<HarnessTape>,
 }
 
 impl Prepared {
@@ -255,6 +259,21 @@ impl Prepared {
             tokens: options.token_ceiling,
         });
         let aliases = aliases(options)?;
+        let tape = match &options.ratio_tape {
+            None => None,
+            Some(_) if options.harness.is_none() => {
+                return Err(
+                    "--ratio-tape records or replays a Ratio harness: give --harness".into(),
+                );
+            }
+            Some(tape) => Some(match (tape.mode, &tape.tape) {
+                (EvalTapeMode::Record, _) => HarnessTape::Record,
+                (EvalTapeMode::Replay, Some(text)) => HarnessTape::Replay(text.clone()),
+                (EvalTapeMode::Replay, None) => {
+                    return Err("--ratio-tape replay needs the tape".into());
+                }
+            }),
+        };
         if options.harness.is_some() && preview {
             return Err(
                 "--print-prompt --harness arrives with harness profiles (RatioHost stage 4)".into(),
@@ -318,6 +337,7 @@ impl Prepared {
             cost_cap: options.cost_ceiling_usd.map(micros),
             token_cap: options.token_ceiling,
             card,
+            tape,
         })
     }
 
@@ -327,7 +347,7 @@ impl Prepared {
         &self,
         resolved: crate::harnesses::Resolved,
         settings: &imperium_config::Settings,
-    ) -> Harness {
+    ) -> Result<Harness, String> {
         let program = resolved.program;
         *self
             .run
@@ -341,7 +361,10 @@ impl Prepared {
             source: resolved.source.clone(),
             turn: None,
         });
-        Harness {
+        // A run never resumes: its key and its store's journal live as long as it does
+        // (a resumable session keeps them in the secret store, `crate::ratio_state`).
+        let (_, keys): ([u8; 32], Keys) = Keys::fresh()?;
+        Ok(Harness {
             program,
             source: resolved.source,
             aliases: self.aliases.clone(),
@@ -351,7 +374,11 @@ impl Prepared {
             token_cap: self.token_cap,
             card: self.card,
             watch: Some(Arc::clone(&self.run) as Arc<dyn HarnessWatch>),
-        }
+            keys,
+            journal: Arc::new(MemoryJournal::default()) as Arc<dyn StoreJournal>,
+            tape: self.tape.clone(),
+            store: Arc::default(),
+        })
     }
 }
 
@@ -434,6 +461,7 @@ impl EvalRun {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()?;
+        let tape = record.turn.as_ref().and_then(|turn| turn.tape.clone());
         let (reply, status, error, metrics, labels) = match record.turn {
             Some(turn) => {
                 let (reply, status, error) = match turn.reply {
@@ -461,6 +489,10 @@ impl EvalRun {
             error,
             metrics,
             labels,
+            tape,
+            ratio_version: Some(imperium_engine::ratio::lang::VERSION.to_owned()),
+            ir_version: Some(imperium_engine::ratio::lang::IR_VERSION),
+            tape_version: Some(imperium_engine::ratio::lang::TAPE_VERSION),
         })
     }
 

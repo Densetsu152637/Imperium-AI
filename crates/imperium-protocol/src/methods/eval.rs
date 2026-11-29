@@ -137,6 +137,30 @@ pub struct EvalOptions {
     /// refused: an alias never reaches the user's catalogue or another endpoint. Added in 0.79.
     #[serde(default)]
     pub model_aliases: Vec<EvalModelAlias>,
+    /// Record the harness's turn on a tape, or replay it from one (`imperium run --ratio-tape`,
+    /// docs/plans/ratio-host.md D12). Needs `harness`. Added in 0.80; an older daemon ignores
+    /// it, so the CLI refuses one.
+    #[serde(default)]
+    pub ratio_tape: Option<EvalRatioTape>,
+}
+
+/// `--ratio-tape`: what the harness's turn does with a tape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalRatioTape {
+    pub mode: EvalTapeMode,
+    /// The tape to replay, as Ratio recorded it (the CLI checks its file first).
+    #[serde(default)]
+    pub tape: Option<String>,
+}
+
+/// Record or replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvalTapeMode {
+    /// Every effect of the turn is recorded, and the tape returned in the result.
+    Record,
+    /// Every effect is answered from the tape and checked against it: no model is called.
+    Replay,
 }
 
 /// `--model-alias <name>=<target>` (see [`EvalOptions::model_aliases`]).
@@ -167,6 +191,16 @@ pub struct EvalHarness {
     pub metrics: Vec<EvalMetric>,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// The turn's tape, when it was recorded (`--ratio-tape` in record mode; 0.80).
+    #[serde(default)]
+    pub tape: Option<String>,
+    /// The versions a tape is bound to: the `ratio-lang` library, its IR and its tape format.
+    #[serde(default)]
+    pub ratio_version: Option<String>,
+    #[serde(default)]
+    pub ir_version: Option<u32>,
+    #[serde(default)]
+    pub tape_version: Option<u32>,
 }
 
 /// One `eval.metric` a harness recorded.
@@ -224,6 +258,17 @@ pub const EVAL_HARNESS_PROTOCOL: crate::ProtocolVersion = crate::ProtocolVersion
     major: 0,
     minor: 79,
 };
+
+/// The first protocol whose daemon reads `EvalOptions::ratio_tape`.
+pub const EVAL_TAPE_PROTOCOL: crate::ProtocolVersion = crate::ProtocolVersion {
+    major: 0,
+    minor: 80,
+};
+
+/// Whether a daemon speaking `protocol` records and replays an evaluation's Ratio tape.
+pub fn records_eval_tapes(protocol: crate::ProtocolVersion) -> bool {
+    protocol.major == EVAL_TAPE_PROTOCOL.major && protocol.minor >= EVAL_TAPE_PROTOCOL.minor
+}
 
 /// Whether a daemon speaking `protocol` runs an evaluation's Ratio harness.
 pub fn runs_eval_harnesses(protocol: crate::ProtocolVersion) -> bool {

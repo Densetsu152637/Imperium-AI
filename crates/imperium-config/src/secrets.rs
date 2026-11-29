@@ -44,6 +44,13 @@ impl SecretName {
         SecretName(name.to_string())
     }
 
+    /// One of Imperium's own secrets whose name is made at run time from a fixed reserved
+    /// prefix and an id Imperium made itself (a session's Ratio key). `None` when the name is not
+    /// well formed or not a reserved one.
+    pub fn internal_owned(name: String) -> Option<Self> {
+        (well_formed(&name) && crate::reserved_secret(&name)).then_some(SecretName(name))
+    }
+
     /// A name read back from a store (the encrypted file's keys), which may be one of
     /// Imperium's own: only its form is checked.
     pub(crate) fn stored(name: &str) -> Option<Self> {

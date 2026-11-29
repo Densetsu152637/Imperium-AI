@@ -1239,6 +1239,8 @@ impl DaemonState {
         }
         let resolved = crate::harnesses::resolve(spec, self.paths.config_dir())
             .map_err(|error| CreateError::Harness(format!("--harness {spec}: {error}")))?;
-        Ok(Arc::new(eval.harness_for(resolved, settings)))
+        eval.harness_for(resolved, settings)
+            .map(Arc::new)
+            .map_err(CreateError::Harness)
     }
 }
