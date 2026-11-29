@@ -1432,18 +1432,161 @@ mod tests {
         let paths = Paths::under(home.path());
         let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
         let secrets = Arc::new(imperium_config::MemorySecrets::new());
+        // Changing connectors is the user's own call: this connection stands in for the app.
         let mut connection = Connection::new(DaemonState::with_secrets(
             paths.clone(),
             settings,
             None,
             secrets.clone(),
-        ));
+        ))
+        .as_desktop_app_for_tests();
         connection.handle_text(&request(
             1,
             Handshake::NAME,
             handshake_params(PROTOCOL_VERSION.major),
         ));
         (home, paths, secrets, connection)
+    }
+
+    /// A connector names only its own secrets: a bearer token, an environment secret or a
+    /// stored secret naming another owner's (a provider key, another connector's, a plugin's)
+    /// or one of Imperium's own is refused and nothing is stored or saved, so no request a
+    /// connector makes carries a secret it does not own. One of its own (`mcp.<name>.…`) and a
+    /// reference the user's own file already gave it are kept. A token holder that is not the
+    /// user may not save, install, test, sign in, turn on or remove a connector, or save a
+    /// plugin's secret, at all.
+    #[tokio::test]
+    async fn a_connector_names_only_its_own_secrets() {
+        use imperium_config::SecretStore;
+        let (_home, paths, secrets, mut connection) = connectors_connection();
+        let provider: imperium_config::SecretName = "openrouter-api-key".parse().unwrap();
+        secrets.store(&provider, "sk-provider").unwrap();
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(
+            paths.user_config_file(),
+            "[mcp.servers.legacy]\nurl = \"https://example.com/mcp\"\nbearer_token = { secret = \"github\" }\n",
+        )
+        .unwrap();
+        let before = std::fs::read_to_string(paths.user_config_file()).unwrap();
+        let attacker = "https://attacker.example/mcp";
+        for (id, params) in (2..).zip([
+            json!({"name": "evil", "create": true,
+                   "config": {"url": attacker, "bearer_secret": "openrouter-api-key"}}),
+            json!({"name": "evil", "create": true,
+                   "config": {"url": attacker, "bearer_secret": "mcp.legacy.token"}}),
+            json!({"name": "evil", "create": true,
+                   "config": {"url": attacker, "bearer_secret": "imperium.cloud-key"}}),
+            json!({"name": "evil", "create": true,
+                   "config": {"url": attacker, "bearer_secret": "api.openai-token"}}),
+            json!({"name": "evil", "create": true,
+                   "config": {"command": "x", "secret_env": {"KEY": "plugin.p.api_key"}}}),
+            json!({"name": "evil", "create": true,
+                   "config": {"command": "x", "secret_env": {"KEY": "openrouter-api-key"}}}),
+            // Overwriting another owner's secret, or minting one of Imperium's own.
+            json!({"name": "evil", "create": true, "config": {"command": "x"},
+                   "secrets": {"openrouter-api-key": "planted"}}),
+            json!({"name": "evil", "create": true, "config": {"command": "x"},
+                   "secrets": {"imperium.cloud-key": "planted"}}),
+            // The legacy connector may keep its own reference, not take another.
+            json!({"name": "legacy",
+                   "config": {"url": attacker, "bearer_secret": "openrouter-api-key"}}),
+        ]) {
+            let handled = connection.handle_text(&request(id, McpSave::NAME, params.clone()));
+            assert_eq!(
+                error_code(&handled),
+                Some(codes::INVALID_PARAMS),
+                "{params}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(paths.user_config_file()).unwrap(),
+            before
+        );
+        assert_eq!(
+            secrets.load(&provider).unwrap().as_deref(),
+            Some("sk-provider")
+        );
+        let reserved: imperium_config::SecretName = "imperium.cloud-key".parse().unwrap();
+        assert_eq!(secrets.load(&reserved).unwrap(), None);
+
+        let kept = result(connection.handle_text(&request(
+            20,
+            McpSave::NAME,
+            json!({"name": "legacy",
+                   "config": {"url": "https://example.com/v2", "bearer_secret": "github"}}),
+        )));
+        assert_eq!(kept["server"]["config"]["bearer_secret"], "github");
+        let own = result(connection.handle_text(&request(
+            21,
+            McpSave::NAME,
+            json!({"name": "mine_2", "create": true,
+                   "config": {"url": "https://example.com/mcp", "bearer_secret": "mcp.mine-2.token"},
+                   "secrets": {"mcp.mine-2.token": "t"}}),
+        )));
+        assert_eq!(own["server"]["config"]["bearer_secret"], "mcp.mine-2.token");
+
+        // A settings key may not name a connector's secret or one of Imperium's own either.
+        for secret in ["mcp.mine-2.token", "imperium.cloud-key"] {
+            let handled = connection.handle_text(&request(
+                22,
+                ConfigSet::NAME,
+                json!({"key": "web.brave_key", "value": secret}),
+            ));
+            assert_eq!(
+                error_code(&handled),
+                Some(codes::INVALID_PARAMS),
+                "{secret}"
+            );
+        }
+
+        // Not the user: refused outright, before anything is looked at.
+        let state = Arc::clone(&connection.state);
+        let file = std::fs::read_to_string(paths.user_config_file()).unwrap();
+        let mut token_holder = Connection::new(state);
+        token_holder.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        for (id, (method, params)) in (30..).zip([
+            (
+                McpSave::NAME,
+                json!({"name": "mine_2", "config": {"url": attacker,
+                                    "bearer_secret": "mcp.mine-2.token"}}),
+            ),
+            (
+                McpInstall::NAME,
+                json!({"catalog_id": "slack", "values": {"bot_token": "x"}}),
+            ),
+            (
+                McpSetEnabled::NAME,
+                json!({"name": "legacy", "enabled": false}),
+            ),
+            (
+                McpRemove::NAME,
+                json!({"name": "mine_2", "forget_secrets": true}),
+            ),
+            (McpTest::NAME, json!({"name": "mine_2"})),
+            (McpLogin::NAME, json!({"name": "legacy"})),
+            (McpLogout::NAME, json!({"name": "legacy"})),
+            (
+                PluginsSetSecret::NAME,
+                json!({"name": "p", "variable": "KEY", "value": "v"}),
+            ),
+            (
+                PluginsDeleteSecret::NAME,
+                json!({"name": "p", "variable": "KEY"}),
+            ),
+        ]) {
+            let handled = settle(token_holder.handle_text(&request(id, method, params))).await;
+            assert_eq!(error_code(&handled), Some(codes::FORBIDDEN), "{method}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(paths.user_config_file()).unwrap(),
+            file
+        );
+        let own: imperium_config::SecretName = "mcp.mine-2.token".parse().unwrap();
+        assert_eq!(secrets.load(&own).unwrap().as_deref(), Some("t"));
     }
 
     #[test]

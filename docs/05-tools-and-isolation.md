@@ -605,6 +605,24 @@ record `catalog = "<id>"`, the connector it was added from, and `enabled = false
 configured without starting it. Plugins found in the plugin folders can be turned off by name
 with `extensions.disabled_plugins`.
 
+**Who may change a connector, and which secrets it may name (implemented).** A connector is a
+command the daemon runs or a URL it sends a keychain secret to, so `mcp.save`, `mcp.install`,
+`mcp.set_enabled`, `mcp.remove`, `mcp.test`, `mcp.login` and `mcp.logout` (and a plugin's
+`plugins.set_secret` and `plugins.delete_secret`) are answered only to a process of the user's
+own on the local socket (`-32005` for a paired phone, a loopback TCP client such as a mod's page,
+an agent's command, a hook or an MCP server, a client under `sshd`, and anyone on a server); the
+desktop's Connectors window makes them through the app's own connection. `mcp.list` and
+`mcp.catalog` stay open. A secret reference may never name another owner's secret, or the URL or
+command beside it would carry that secret away: `mcp.<server>.…` belongs to that server (its
+form secrets and its OAuth tokens; `_` may be spelled `-`), `plugin.<plugin>.…` to that plugin,
+and `imperium.…` and `api.openai-token` are Imperium's own, which nothing user-facing names or
+stores (`imperium secret set` refuses them). A server, web key or endpoint in the configuration
+naming another owner's secret, or one of Imperium's own, does not load; a plain name
+(`github`, `openrouter`) is the user's own and may be named from the user's own file. A
+connector saved over the protocol stores and names only its own `mcp.<server>.…` secrets, or a
+reference the saved server already had. An HTTP hook's `${secret:name}` header never reads an
+`mcp.…`, `plugin.…` or internal secret.
+
 ### OAuth for remote servers (implemented)
 
 A remote (HTTP) server that protects itself with OAuth answers 401 with a `WWW-Authenticate`
