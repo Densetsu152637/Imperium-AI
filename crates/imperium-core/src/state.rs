@@ -289,6 +289,9 @@ fn protect_extension_dirs(paths: &Paths, settings: &Settings) {
     ] {
         refuse_writes_under(&paths.data_dir().join(state));
     }
+    // The signed-in browser profile (its cookies): no file tool reads or writes it, and a command
+    // that names it asks every time.
+    imperium_policy::permissions::refuse_access_under(&paths.browser_profile_dir());
     protect_dir(&paths.config_dir().join("mods"));
     protect_dir(&paths.config_dir().join("plugins"));
     // Pinned policy packs: agents read their files as instructions, so a write is always asked.
@@ -304,8 +307,8 @@ fn protect_extension_dirs(paths: &Paths, settings: &Settings) {
 }
 
 /// Keeps what would hand a command the daemon out of the OS isolation tier: the endpoint file
-/// (it holds the access token), the local socket's folder, the paired phones' file and the
-/// encrypted secret store with its key or passphrase file. A command that read the token, or
+/// (it holds the access token), the local socket's folder, the paired phones' file, the
+/// encrypted secret store with its key or passphrase file, and the signed-in browser profile. A command that read the token, or
 /// opened the socket, could change the configuration or start an unconfined session, which
 /// would run code outside the sandbox.
 fn hide_credentials_from_os_tier(paths: &Paths, settings: &Settings) {
@@ -326,6 +329,13 @@ fn hide_credentials_from_os_tier(paths: &Paths, settings: &Settings) {
         if let Err(error) = std::fs::create_dir_all(folder) {
             tracing::warn!(folder = %folder.display(), %error, "could not create the folder");
         }
+    }
+    // The browser profile is made now too, not when the browser first starts: only a path that
+    // exists when a command starts is hidden from it, and a command still running when the
+    // browser starts must not find the profile readable.
+    let profile = paths.browser_profile_dir();
+    if let Err(error) = std::fs::create_dir_all(&profile) {
+        tracing::warn!(folder = %profile.display(), %error, "could not create the folder");
     }
     // No command in the OS or container tier may write the configuration or data folders (a
     // hook or MCP server added to `config.toml` would run unconfined), even when a session
@@ -422,6 +432,9 @@ pub struct DaemonState {
     /// Global and environment permission rules as running sessions see them, and the global
     /// path grants.
     permissions: crate::permissions::PermissionStore,
+    /// The notice naming saved allow rules that are not applied because they would run any code,
+    /// until the first session started after load shows it.
+    over_broad_notice: Mutex<Option<String>>,
     /// Budgets and the usage ledger they count.
     budgets: crate::budgets::BudgetBook,
     /// The session search index, opened on first use.
@@ -490,6 +503,14 @@ impl DaemonState {
         let environments = Environments::load(paths.data_dir().join("environments.json"));
         let suggest = settings.models.suggest_downloads;
         let permissions = crate::permissions::PermissionStore::new(&settings.permissions);
+        // Saved allow rules that would run any code are not applied, and named once for the
+        // user to review (the first session started shows the notice).
+        let over_broad_notice = crate::permissions::over_broad_rules_notice(
+            &settings.permissions.rules,
+            &paths.user_config_file(),
+            &environments.list(),
+            &paths.data_dir().join("environments.json"),
+        );
         let budgets = crate::budgets::BudgetBook::load(
             paths.data_dir().join("usage.json"),
             settings.budgets.clone(),
@@ -539,6 +560,7 @@ impl DaemonState {
             runner: OnceLock::new(),
             resources: Arc::default(),
             permissions,
+            over_broad_notice: Mutex::new(over_broad_notice),
             budgets,
             session_index: OnceLock::new(),
             measurements: model_awareness::Measurements::default(),
@@ -946,6 +968,7 @@ impl DaemonState {
                     .map(|folder| folder.display().to_string())
                     .collect(),
                 default_model: settings.models.default.clone(),
+                local_enabled: settings.models.local.enabled,
                 ..crate::local::disabled()
             },
         }

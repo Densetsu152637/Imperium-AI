@@ -1,7 +1,8 @@
 //! Setting up models from the app without editing files: model folders (`models.add_folder`,
 //! `models.remove_folder`), the default model (`models.use`), a test prompt (`models.test`),
 //! and the llama.cpp runtime (`runtime.status`, `runtime.set_server`, `runtime.install`; the
-//! automatic install and package-manager updates are in [`crate::llama_runtime`]).
+//! update check, `runtime.update` and package-manager updates are in [`crate::llama_runtime`]).
+//! Nothing downloads without the user's yes: `runtime.status` only lists what is on offer.
 //!
 //! Each change is written to the user's `config.toml` through the settings table (as
 //! `config.set` does) and applied to the running daemon at once: the live settings take the new
@@ -16,17 +17,19 @@ use imperium_api::{LocalModels, LocalRequest};
 use imperium_config::{SetError, Settings};
 use imperium_local::hardware::{Hardware, probe};
 use imperium_local::runtime::{
-    GITHUB_API, build_number, install, llama_cpp_ref, pack_for, packs_for, pinned_build,
-    remove_earlier_releases, resolve,
+    AutoInstall, GITHUB_API, Resolved, activate, build_number, fetch_approved, install_release,
+    installed_ref, llama_cpp_ref, pack_for, pinned_build, ref_build, resolve, valid_ref,
 };
 use imperium_local::runtime_check::{
     self, find_existing, find_unverified, has_cuda_backend, home_dir,
 };
+use imperium_local::runtime_release::{Checked, SOURCE, plan, read_cache, update_packs};
 use imperium_protocol::jsonrpc::{ErrorObject, codes};
 use imperium_protocol::methods::{
     LocalModelListResult, ModelAddEndpointParams, ModelAddEndpointResult, ModelFolderParams,
-    ModelTestParams, ModelTestResult, ModelUseParams, ModelUseResult, RUNTIME_INSTALL_PROGRESS,
-    RuntimeDevice, RuntimeInstallJob, RuntimeSetServerParams, RuntimeStatusResult,
+    ModelRescanResult, ModelTestParams, ModelTestResult, ModelUseParams, ModelUseResult,
+    RUNTIME_INSTALL_PROGRESS, RuntimeDevice, RuntimeDownloadOffer, RuntimeInstallJob,
+    RuntimeSetServerParams, RuntimeStatusResult,
 };
 use serde_json::{Value, json};
 
@@ -47,6 +50,23 @@ fn invalid(message: impl Into<String>) -> ErrorObject {
 
 fn internal(message: impl Into<String>) -> ErrorObject {
     ErrorObject::new(codes::INTERNAL_ERROR, message.into())
+}
+
+/// The message for something that sets local models up (a download, a runtime install or
+/// update) while they are off.
+pub(crate) fn local_off_message(what: &str) -> String {
+    format!(
+        "{what} is refused while local models are off (the default): turn them on first with `imperium config set models.local.enabled true` or in Settings → Local models"
+    )
+}
+
+/// Refuses `what` while local models are off.
+pub(crate) fn require_local_on(state: &DaemonState, what: &str) -> Result<(), ErrorObject> {
+    if state.settings().models.local.enabled {
+        Ok(())
+    } else {
+        Err(invalid(local_off_message(what)))
+    }
 }
 
 /// Writes `key` to the user's config file and applies the setting to the running daemon with
@@ -76,8 +96,13 @@ pub(crate) fn refuse_disabled_default(
     let settings = state.settings();
     let spec = settings.models.spec_of(named);
     if settings.models.is_disabled(spec) {
+        let why = if settings.models.local_off_for(spec) {
+            "local models are off; turn them on (models.local.enabled, or Settings → Local models)"
+        } else {
+            "turn it on in Settings → Models"
+        };
         return Err(invalid(format!(
-            "{spec} is turned off; turn it on in Settings → Models before making it the default"
+            "{spec} is turned off; {why} before making it the default"
         )));
     }
     Ok(())
@@ -145,6 +170,28 @@ async fn rescan(state: Arc<DaemonState>) -> Result<LocalModelListResult, ErrorOb
     Ok(state.local_models())
 }
 
+/// `models.rescan`: scans the model folders again and reports what was found. It lists models
+/// whatever `models.local.enabled` says and turns nothing on.
+pub(crate) async fn rescan_models(
+    state: Arc<DaemonState>,
+) -> Result<ModelRescanResult, ErrorObject> {
+    let before: std::collections::BTreeSet<String> = state
+        .local_models()
+        .models
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    let listing = rescan(state).await?;
+    let after: std::collections::BTreeSet<String> =
+        listing.models.iter().map(|row| row.id.clone()).collect();
+    Ok(ModelRescanResult {
+        found: u32::try_from(after.len()).unwrap_or(u32::MAX),
+        added: after.difference(&before).cloned().collect(),
+        removed: before.difference(&after).cloned().collect(),
+        listing,
+    })
+}
+
 /// `models.add_folder`.
 pub(crate) async fn add_folder(
     state: Arc<DaemonState>,
@@ -172,6 +219,8 @@ pub(crate) async fn add_folder(
             &folder_list(&folders),
             |next, fresh| {
                 next.models.folders.clone_from(&fresh.models.folders);
+                // Folders are local setup: with the switch unset, it follows them.
+                next.models.local.enabled = fresh.models.local.enabled;
             },
         )?;
     }
@@ -202,6 +251,7 @@ pub(crate) async fn remove_folder(
         &folder_list(&kept),
         |next, fresh| {
             next.models.folders.clone_from(&fresh.models.folders);
+            next.models.local.enabled = fresh.models.local.enabled;
         },
     )?;
     rescan(state).await
@@ -251,9 +301,15 @@ pub(crate) fn use_model(
     params: ModelUseParams,
 ) -> Result<ModelUseResult, ErrorObject> {
     let spec = spec_of(state, &params.model)?;
-    if state.settings().models.is_disabled(&spec) {
+    let settings = state.settings();
+    if settings.models.is_disabled(&spec) {
+        let why = if settings.models.local_off_for(&spec) {
+            "local models are off; turn them on (models.local.enabled, or Settings → Local models)"
+        } else {
+            "turn it on in Settings → Models"
+        };
         return Err(invalid(format!(
-            "{spec} is turned off; turn it on in Settings → Models before making it the default"
+            "{spec} is turned off; {why} before making it the default"
         )));
     }
     save(
@@ -360,6 +416,12 @@ pub(crate) async fn test_model(
     params: ModelTestParams,
 ) -> Result<ModelTestResult, ErrorObject> {
     let spec = spec_of(&state, &params.model)?;
+    // A test loads the model: with local models off nothing local starts, not even for a test.
+    if state.settings().models.local_off_for(&spec) {
+        return Err(invalid(format!(
+            "{spec} is a local model and local models are off; turn them on first (models.local.enabled, or Settings → Local models)"
+        )));
+    }
     let resolved = state
         .resolve_model(Some(&spec))
         .map_err(|error| invalid(error.to_string()))?;
@@ -518,8 +580,6 @@ pub(crate) async fn runtime_status(state: Arc<DaemonState>) -> RuntimeStatusResu
         local.set_server(resolved.label(), resolved.server.clone());
     }
     let server = resolved.server.clone();
-    // Opening the panel is a first need of a runtime: one is installed now when none is usable.
-    crate::llama_runtime::install_if_needed(&state, &resolved, &hardware).await;
     let check = match resolved.check.clone() {
         Some(check) => check,
         None => {
@@ -549,6 +609,33 @@ pub(crate) async fn runtime_status(state: Arc<DaemonState>) -> RuntimeStatusResu
         .collect();
     let backend = crate::llama_runtime::backend_label(&resolved, &device_ids);
     let build = build_number(check.version.as_deref());
+    // While local models are off nothing about the runtime is checked, offered or installed.
+    let local_on = settings.models.local.enabled;
+    let cached = if local_on {
+        read_cache(state.data_dir())
+    } else {
+        None
+    };
+    let current = build.or_else(|| {
+        installed_ref(state.data_dir(), &server)
+            .as_deref()
+            .and_then(ref_build)
+    });
+    let update_check = local_on.then(|| {
+        crate::llama_runtime::describe(
+            &state,
+            &resolved,
+            current,
+            &hardware,
+            cached.as_ref(),
+            llamacpp.check_updates,
+        )
+    });
+    let offers = if local_on {
+        download_offers(&state, &resolved, &hardware, cached.as_ref())
+    } else {
+        Vec::new()
+    };
     // Unverified downloads are listed last and only run once the user picks one.
     let candidates = find_existing(home.as_deref())
         .into_iter()
@@ -594,7 +681,86 @@ pub(crate) async fn runtime_status(state: Arc<DaemonState>) -> RuntimeStatusResu
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone(),
+        update_check,
+        offers,
     }
+}
+
+/// The downloads on offer, none started: llama.cpp when local models are on and no usable
+/// runtime is there (the size comes from the last check of the latest release, when there is
+/// one), and vLLM when a vLLM model folder is listed and no vLLM is set up. Each waits for the
+/// user's yes.
+fn download_offers(
+    state: &DaemonState,
+    resolved: &Resolved,
+    hardware: &Hardware,
+    checked: Option<&Checked>,
+) -> Vec<RuntimeDownloadOffer> {
+    let mut offers = Vec::new();
+    let packs = install_packs(state, hardware);
+    let why = match crate::llama_runtime::decide(state, resolved, hardware) {
+        AutoInstall::Keep => None,
+        AutoInstall::Missing => Some("No llama.cpp runtime is installed.".to_string()),
+        AutoInstall::CpuOnly => Some(
+            "The llama-server found here runs on the CPU only, and this computer has a GPU."
+                .to_string(),
+        ),
+        AutoInstall::Outdated => Some(format!(
+            "Imperium's llama.cpp build is older than {}.",
+            llama_cpp_ref()
+        )),
+    };
+    if let Some(why) = why {
+        let bytes = checked
+            .and_then(|checked| plan(&checked.release, &packs, GITHUB_API).ok())
+            .map(|planned| planned.bytes);
+        offers.push(RuntimeDownloadOffer {
+            runtime: "llamacpp".into(),
+            source: SOURCE.into(),
+            message: format!(
+                "{why} Imperium can download llama.cpp's latest release for this computer ({}) \
+                 from {SOURCE}, verified against its SHA-256 checksums, and use it. Nothing is \
+                 downloaded until you approve it.",
+                packs[0]
+            ),
+            bytes,
+            command: "imperium runtime install".into(),
+        });
+    }
+    offers.extend(vllm_offer(state));
+    offers
+}
+
+/// vLLM is on offer when a Hugging Face model folder (`vllm:<id>`) is listed and neither a
+/// `runtime.vllm.command` nor the managed environment is there. Setting it up is
+/// `imperium runtime vllm setup`, which shows what it needs and asks first.
+fn vllm_offer(state: &DaemonState) -> Option<RuntimeDownloadOffer> {
+    if !state.settings().runtime.vllm.command.trim().is_empty()
+        || imperium_local::vllm_env::managed(state.data_dir()).is_some()
+    {
+        return None;
+    }
+    let needed = state
+        .local_models()
+        .models
+        .iter()
+        .any(|row| row.runtime == "vllm");
+    needed.then(|| RuntimeDownloadOffer {
+        runtime: "vllm".into(),
+        source: "pypi.org (vLLM, installed with uv) or Docker Hub".into(),
+        message:
+            "A model folder needs vLLM, which is not set up. Imperium can create its own vLLM \
+                  environment (about 10 to 15 GiB, on Linux or WSL2 with an NVIDIA GPU); the \
+                  command shows the requirements and asks before downloading anything. Nothing is \
+                  downloaded until you approve it."
+                .into(),
+        bytes: None,
+        command: if cfg!(windows) {
+            "imperium runtime vllm setup --wsl".into()
+        } else {
+            "imperium runtime vllm setup".into()
+        },
+    })
 }
 
 /// Applies a setting `config.set` just saved, for the settings this module applies live
@@ -607,6 +773,12 @@ pub(crate) fn apply_setting(state: &DaemonState, key: &str) {
         }),
         "models.folders" => apply_saved(state, |next, fresh| {
             next.models.folders.clone_from(&fresh.models.folders);
+            next.models.local.enabled = fresh.models.local.enabled;
+        }),
+        // Routing, selection and the listings read it at once; models are not started or
+        // stopped here (turning it off stops new use; a loaded model is unloaded when idle).
+        "models.local.enabled" => apply_saved(state, |next, fresh| {
+            next.models.local.enabled = fresh.models.local.enabled;
         }),
         // Read when a session starts, so new sessions use it at once.
         "policy.personality" => apply_saved(state, |next, fresh| {
@@ -688,6 +860,86 @@ pub(crate) async fn set_server(
     Ok(runtime_status(state).await)
 }
 
+/// Points `runtime.llamacpp.custom_path` at `server`, a build an update installed beside the
+/// user's own folder, and applies it to the running daemon.
+pub(crate) fn use_custom_server(state: &DaemonState, server: &Path) -> Result<(), ErrorObject> {
+    let value = Value::String(server.display().to_string());
+    save(
+        state,
+        "runtime.llamacpp.custom_path",
+        &value,
+        |next, fresh| {
+            next.runtime
+                .llamacpp
+                .custom_path
+                .clone_from(&fresh.runtime.llamacpp.custom_path);
+        },
+    )?;
+    apply_server(state);
+    Ok(())
+}
+
+/// Starts a job in the install slot (`runtime.install` and `runtime.update` share it): the new
+/// job, or the one already running.
+pub(crate) fn begin_job(
+    state: &DaemonState,
+    pack: &str,
+) -> Result<RuntimeInstallJob, RuntimeInstallJob> {
+    let job = {
+        let mut slot = state
+            .runtime_install
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(running) = slot.as_ref().filter(|job| job.state == "running") {
+            return Err(running.clone());
+        }
+        let job = RuntimeInstallJob {
+            pack: pack.to_string(),
+            state: "running".into(),
+            done_bytes: 0,
+            total_bytes: 0,
+            message: None,
+        };
+        *slot = Some(job.clone());
+        job
+    };
+    state.announce(RUNTIME_INSTALL_PROGRESS, &job);
+    Ok(job)
+}
+
+/// A progress callback for an installation: it announces the job's bytes at most every
+/// [`PROGRESS_INTERVAL`].
+pub(crate) fn job_progress(state: Arc<DaemonState>) -> impl Fn(&str, u64, u64) + Send + Sync {
+    let last = std::sync::Mutex::new(
+        Instant::now()
+            .checked_sub(PROGRESS_INTERVAL)
+            .unwrap_or_else(Instant::now),
+    );
+    move |installing: &str, done: u64, total: u64| {
+        let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.elapsed() < PROGRESS_INTERVAL && done != 0 {
+            return;
+        }
+        *last = Instant::now();
+        update_install(&state, |job| {
+            installing.clone_into(&mut job.pack);
+            job.done_bytes = done;
+            job.total_bytes = total;
+        });
+    }
+}
+
+/// Ends the running job: done with `message` (where the server is), or failed with the reason.
+pub(crate) fn finish_job(state: &DaemonState, ok: bool, message: String) {
+    update_install(state, |job| {
+        job.state = if ok { "done" } else { "failed" }.into();
+        if ok {
+            job.done_bytes = job.total_bytes.max(job.done_bytes);
+        }
+        job.message = Some(message);
+    });
+}
+
 fn update_install(state: &DaemonState, change: impl FnOnce(&mut RuntimeInstallJob)) {
     let job = {
         let mut slot = state
@@ -704,13 +956,21 @@ fn update_install(state: &DaemonState, change: impl FnOnce(&mut RuntimeInstallJo
 }
 
 /// `runtime.install`: starts installing llama.cpp's build for this machine (or for
-/// `runtime.llamacpp.backend`) from its GitHub release, falling back to the next build when one
-/// does not run here, unless an installation is running.
+/// `runtime.llamacpp.backend`) from the GitHub release the user approved (`approved`, a tag),
+/// falling back to the next build when one does not run here, unless an installation is
+/// running. When the latest release is no longer the one approved, nothing is downloaded.
 pub(crate) async fn install_runtime(
     state: Arc<DaemonState>,
+    approved: String,
 ) -> Result<RuntimeInstallJob, ErrorObject> {
+    require_local_on(&state, "installing the llama.cpp runtime")?;
+    if !valid_ref(&approved) {
+        return Err(invalid(
+            "name the release you approved, such as b12900 (runtime.check_update shows it)",
+        ));
+    }
     let hardware = hardware(&state).await;
-    let packs = packs_for(&state.settings().runtime.llamacpp.backend, &hardware);
+    let packs = install_packs(&state, &hardware);
     let pack = packs[0].clone();
     let job = {
         let mut slot = state
@@ -755,30 +1015,43 @@ pub(crate) async fn install_runtime(
             .connect_timeout(Duration::from_secs(30))
             .build()
             .unwrap_or_default();
-        let result = install(
-            &http,
-            GITHUB_API,
-            state.data_dir(),
-            &packs,
-            &hardware,
-            &progress,
-        )
-        .await;
+        let result = match fetch_approved(&http, GITHUB_API, &approved).await {
+            Ok(release) => {
+                install_release(
+                    &http,
+                    &release,
+                    state.data_dir(),
+                    &packs,
+                    &hardware,
+                    &progress,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
         match result {
             Ok(installed) => {
                 tracing::info!(
                     pack = %installed.pack,
+                    release = %installed.release,
                     server = %installed.server.display(),
                     skipped = ?installed.skipped,
                     "llama.cpp runtime installed"
                 );
+                // New loads use it from now on; the build used before stays for rollback and
+                // no more than two are kept.
+                if let Err(error) = activate(state.data_dir(), &installed.release) {
+                    tracing::warn!(%error, "the installed llama.cpp build was not switched to");
+                    update_install(&state, |job| {
+                        job.state = "failed".into();
+                        job.message = Some(format!(
+                            "{} is installed but could not be switched to: {error}",
+                            installed.release
+                        ));
+                    });
+                    return;
+                }
                 apply_server(&state);
-                // One earlier release stays until the new build has loaded a model.
-                let data_dir = state.data_dir().to_path_buf();
-                let _ = tokio::task::spawn_blocking(move || {
-                    remove_earlier_releases(&data_dir, false);
-                })
-                .await;
                 update_install(&state, |job| {
                     job.state = "done".into();
                     job.pack.clone_from(&installed.pack);
@@ -788,9 +1061,14 @@ pub(crate) async fn install_runtime(
             }
             Err(error) => {
                 tracing::warn!(%pack, %error, "runtime pack installation failed");
+                let hint = if packs.iter().all(|pack| !pack.ends_with("-cpu")) {
+                    "; on a machine with a GPU only GPU builds are installed (what the                      approval showed): set runtime.llamacpp.backend to cpu to install the CPU                      build instead"
+                } else {
+                    ""
+                };
                 update_install(&state, |job| {
                     job.state = "failed".into();
-                    job.message = Some(error.to_string());
+                    job.message = Some(format!("{error}{hint}"));
                 });
             }
         }
@@ -798,9 +1076,64 @@ pub(crate) async fn install_runtime(
     Ok(job)
 }
 
+/// The builds `runtime.install` tries, and the plan the app shows before it asks, the same
+/// list as an update's: best first, and without the CPU build on a machine with a GPU, so what
+/// downloads is what was shown (the CPU build is installed there only by choosing
+/// `runtime.llamacpp.backend = "cpu"`).
+pub(crate) fn install_packs(state: &DaemonState, hardware: &Hardware) -> Vec<String> {
+    update_packs(&state.settings().runtime.llamacpp.backend, hardware)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_install_tries_exactly_the_builds_the_plan_shows() {
+        let home = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(
+            imperium_config::Paths::under(home.path()),
+            imperium_config::Config::from_layers([imperium_config::Layer::defaults()])
+                .settings()
+                .unwrap(),
+            None,
+        );
+        let machine = Hardware {
+            gpus: vec![imperium_local::hardware::Gpu {
+                name: "RTX".into(),
+                vendor: "nvidia".into(),
+                vram_total_bytes: 12 << 30,
+                vram_free_bytes: 12 << 30,
+                driver: Some("581.57".into()),
+            }],
+            ram_total_bytes: 16 << 30,
+            ram_available_bytes: 8 << 30,
+            cpu_cores: 8,
+            unified_memory: false,
+            overridden: false,
+            vram_overridden: false,
+        };
+        let packs = install_packs(&state, &machine);
+        // The plan the panel shows is made from the same list.
+        let shown = imperium_local::runtime_release::update_packs(
+            &state.settings().runtime.llamacpp.backend,
+            &machine,
+        );
+        assert_eq!(packs, shown);
+        if !cfg!(target_os = "macos") {
+            assert!(!packs.is_empty());
+            assert!(
+                packs.iter().all(|pack| !pack.ends_with("-cpu")),
+                "no CPU build is downloaded unshown on a GPU machine: {packs:?}"
+            );
+        }
+        // Without a GPU the CPU build is the plan and the install.
+        let cpu = Hardware {
+            gpus: Vec::new(),
+            ..machine
+        };
+        assert!(install_packs(&state, &cpu)[0].ends_with("-cpu"));
+    }
 
     #[test]
     fn answers_are_read_with_the_servers_speed_and_thinking_as_a_fallback() {
