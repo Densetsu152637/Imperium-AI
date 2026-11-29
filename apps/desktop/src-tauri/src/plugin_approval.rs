@@ -779,6 +779,8 @@ async fn flow<R: Runtime>(
 /// Approves a plugin after the user confirms it in a native dialog. The webview names the plugin
 /// and the action; the challenge, the dialog and the approval never pass through it.
 #[tauri::command]
+// Tauri hands each argument from the webview to its own parameter.
+#[allow(clippy::too_many_arguments)]
 pub async fn plugin_approve<R: Runtime>(
     window: WebviewWindow<R>,
     app: AppHandle<R>,
