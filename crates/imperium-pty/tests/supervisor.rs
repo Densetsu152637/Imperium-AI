@@ -41,6 +41,66 @@ fn a_job_that_calls_setsid_is_gone_after_end() {
     wait_gone("the setsid job", job);
 }
 
+/// Ending a terminal signals only what the terminal started. A process that shares this test
+/// harness's session and process group (as every step of a CI job shares its runner's, and every
+/// child of the daemon shares the daemon's) outlives the supervisor's kill-all and the daemon's
+/// session sweep, unstopped. A background job, a `setsid` job and a fork loop give the kill-all
+/// and the sweep work to do; the loop is bounded (300 rounds), so a supervisor that failed to end
+/// it could not grow it for ever.
+#[test]
+fn ending_a_terminal_leaves_the_daemons_own_session_alone() {
+    /// Kills and reaps the sibling on every way out of the test, a failed assertion included.
+    struct Reaped(std::process::Child);
+    impl Drop for Reaped {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = work_dir();
+    let mut sibling = Reaped(
+        Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let me = std::process::id();
+    assert_eq!(
+        stat_field(sibling.0.id(), 2),
+        stat_field(me, 2),
+        "same group"
+    );
+    assert_eq!(
+        stat_field(sibling.0.id(), 3),
+        stat_field(me, 3),
+        "same session"
+    );
+    let pty = Pty::spawn(spec(BASH, &BASH_ARGS, dir.path())).unwrap();
+    pty.write(
+        b"sleep 60 & setsid sleep 60 & (for i in $(seq 300); do sleep 60 & sleep 0.01; done) & echo GO-$((6*7))\n",
+    )
+    .unwrap();
+    wait_for(&pty, "GO-42");
+    let supervisor = pty.pid().unwrap();
+    wait_until("the loop to be forking", || {
+        session_members(supervisor).len() > 5
+    });
+    pty.end();
+    wait_until("the terminal's session to be empty", || {
+        session_members(supervisor).is_empty()
+    });
+    // Late signals (a sweep still running) would land in this window.
+    sleep(Duration::from_millis(500));
+    let state = stat_field(sibling.0.id(), 0);
+    assert!(
+        matches!(state.as_deref(), Some("S" | "R")),
+        "the harness's sibling was stopped or ended (state {state:?})"
+    );
+    assert!(sibling.0.try_wait().unwrap().is_none(), "the sibling ended");
+}
+
 #[test]
 fn closing_the_pty_master_leaves_no_setsid_grandchild() {
     use portable_pty::{CommandBuilder, PtySize, native_pty_system};
@@ -339,6 +399,37 @@ fn tcsetpgrp_is_called_once_and_only_while_the_supervisor_is_foreground() {
         ]
     );
     pty.end();
+}
+
+/// Review N10: a supervisor that is still ending its tree when `end` stops waiting for it (9 s)
+/// is left alone by the session sweep inside its own cap, not killed as the session's leader
+/// (which would hand what it has not ended yet to init). The stand-in lingers 14 s after ending
+/// the tree; the sweep would have killed it at about 11 s.
+#[test]
+fn the_session_sweep_leaves_a_supervisor_that_is_still_ending_alone() {
+    let dir = work_dir();
+    let pty = Pty::spawn(spec_with_flags(
+        SHELL,
+        &["-c", "echo READY; sleep 60"],
+        dir.path(),
+        &["--test-linger-ms", "14000"],
+    ))
+    .unwrap();
+    wait_for(&pty, "READY");
+    let started = Instant::now();
+    pty.end();
+    let exit = pty
+        .wait_exit(Duration::from_secs(20))
+        .expect("the supervisor exits by itself");
+    assert!(
+        started.elapsed() >= Duration::from_secs(13),
+        "it lingered until it was done ({:?})",
+        started.elapsed()
+    );
+    assert_eq!(
+        exit.signal, None,
+        "the supervisor exited by itself, it was not killed: {exit:?}"
+    );
 }
 
 #[test]

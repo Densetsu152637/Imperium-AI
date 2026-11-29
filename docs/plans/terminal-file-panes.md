@@ -3,7 +3,8 @@
 Revision: 2026-11-26, revision 5 (plan-gate review: F1 to F9, N1 to N5, R1 to R4 and S1 to S4 folded
 in);
 written against `experimental` at `3d5db869` (last updated). Roadmap
-[item 55](../12-roadmap.md#next-in-order). Status: planned (no stage started).
+[item 55](../12-roadmap.md#next-in-order). Status: in progress (stage 1 merged as #307; stage 2a in
+review).
 
 Claude's desktop app shows a terminal and a file viewer beside the conversation. Imperium gets the
 same two panes: a **Terminal** panel with one or more shells in the open session's working
@@ -752,7 +753,7 @@ estimates of changed lines, tests included; a stage that grows past about 800 li
   `portable-pty` uses `unsafe` internally (a dependency, allowed; the workspace's own crates stay
   `forbid(unsafe_code)`, so `prctl` goes through `nix`'s safe wrappers); the supervisor must stay
   tiny, because it runs for every Linux terminal.
-- Status: in review (PR #307; every check runs in CI, nothing was built locally)
+- Status: implemented (#307, `0ab2baa2`)
 - Outcome:
   - **`portable-pty` 0.9.0, read from source:** the Unix spawn closes every descriptor above 2 in
     the child (`close_random_fds`, in the `pre_exec` hook, before `exec`), resets `SIGCHLD`,
@@ -791,8 +792,9 @@ estimates of changed lines, tests included; a stage that grows past about 800 li
     thread-group leaders and count a process live when any thread is (test: a Python child whose
     main thread calls `SYS_exit` while a worker sleeps, under `bash -i`); the kill-all freezes
     before it kills and never gives up while a descendant lives (test: an exponential fork bomb
-    under `ulimit -u`, in a test binary of its own); a failed Job Object assignment kills the
-    shell and refuses the terminal; a Windows test shows the shell and its child in the job and
+    under bash's `ulimit -u`, in a test binary of its own; see the CI incident below); a failed
+    Job Object assignment kills the shell and refuses the terminal; a Windows test shows the shell
+    and its child in the job and
     closes the job alone; an environment test (a variable left out of `Spec.env` is not in the
     shell) and a canary descriptor test (`fd_canary.rs`) run on the OSes they apply to;
     `subscribe` returns the exit if it was already announced, callbacks are run under
@@ -810,6 +812,19 @@ estimates of changed lines, tests included; a stage that grows past about 800 li
     the daemon's sweep after 30 s; the sweep never stops the supervisor, only kills it. Tests: a C
     helper whose `vfork` child stops itself before `exec` (the parent sits in `D`), and unit tests
     of the loop with a fake that refuses signals, one that never stops, and the ordering rules.
+  - **CI incident (runner shut down during the pty tests):** `rust (ubuntu-22.04)` ended with
+    "The runner has received a shutdown signal" (exit 143) during or within seconds of the fork
+    bomb test. A kernel trace of every signal (`signal_generate`) over the pty suites showed **no
+    signal from the tests, the supervisor or the sweep to any process outside the terminal**; the
+    kill semantics above are unchanged. The cause was the test: it ran under `/bin/sh`, which is
+    dash on Ubuntu, where `ulimit -u` is not an option (dash's is `-p`), so the cap failed and the
+    bomb ran uncapped. It filled the pids cgroup the runner's agent lives in (`pids.max` about
+    19,000), the agent's Go runtime died on `newosproc`, and the agent shut the runner down. The
+    bomb now runs under bash, counts the user's tasks (threads, which `RLIMIT_NPROC` counts),
+    exits before forking if the limit did not take or it runs as root (where `RLIMIT_NPROC` is not
+    enforced), and the test fails if the bomb outgrows its cap. A test also checks that a process
+    sharing the daemon's session and process group outlives `end` unstopped; its fork loop is
+    bounded and its sibling is reaped on every exit path.
   - **Known window:** a Ctrl+C that reaches the supervisor between its `exec` and the handlers
     being installed (milliseconds) has the default action and ends it; the test sends the Ctrl+C
     once the supervisor reports its handlers in place. The supervisor's poll also wakes every
@@ -819,8 +834,9 @@ estimates of changed lines, tests included; a stage that grows past about 800 li
     burst, input queue bound, short-lived thread, bad requests) and the unit tests of `ring.rs`;
     `tests/supervisor.rs` (Linux: setsid job, master closed, `SIGKILL` of the stand-in daemon,
     wrong start time, `SIGTERM`, fork loop, no zombie, unrelated `waitpid`, no descriptor above 2,
-    the three Ctrl+C checks, the late handover, the `tcsetpgrp` trace, the missing `pidfd_open`);
-    `tests/missing_syscall.rs`.
+    the three Ctrl+C checks, the late handover, the `tcsetpgrp` trace, the missing `pidfd_open`,
+    a process in the daemon's own session and group outliving `end`); `tests/fork_bomb.rs` (the
+    capped bomb); `tests/missing_syscall.rs`.
 - Handoff notes: the crate knows nothing of sessions or protocol; the shell choice and
   environment are stage 2a's. Changing `Cargo.lock` runs the presence end-to-end job (detect
   lists it); expect it.
@@ -861,12 +877,68 @@ estimates of changed lines, tests included; a stage that grows past about 800 li
 - Size: about 800 lines.
 - Risks: shutdown ordering (terminals end before the runtime stops); the timer uses the daemon's
   clock abstraction so tests do not wait.
-- Status: pending
-- Outcome: -
-- Handoff notes: stage 2a must test the production path: the daemon's own executable started
-  through `/proc/self/exe pty-supervisor` (stage 1's tests start the supervisor through a test
-  binary, and the `main` dispatch is only built, not run, by them).
-  No agent path is added (no tool, no `session.run_tool` entry, no hook event).
+- Status: in review (every check runs in CI, nothing was built locally)
+- Outcome:
+  - **Built:** `crates/imperium-core/src/terminal.rs` (`TerminalService` on `DaemonState`:
+    `open_terminal`, `attach_terminal`, `detach_terminal`, `close_terminal`,
+    `end_session_terminals`, `end_unattached_terminals`, the minute sweeper and `stop_terminals`)
+    and `terminal/shell.rs` (`resolve_shell` over an explicit `ShellSources`, and `shell_env`).
+    A terminal opens attached once for its opener (stage 2b's `terminal.open` attaches the
+    caller); the limits are checked under one open lock, so two opens at once cannot both pass;
+    a session archived or deleted while its shell starts gets the shell ended. Archive and
+    `forget_session` (delete and the project agents' stops) each make one call; shutdown ends
+    terminals and background commands together inside the existing 5 s wait; ending runs on
+    threads of their own, so archiving never waits for a shell. Nothing logs terminal bytes.
+  - **Settings:** `terminal.enabled` and `terminal.shell` in `[terminal]`, read from the user's
+    file at each open (no restart), else the start-up settings; a project's or environment's
+    `.imperium/config.toml` is never merged as settings, so it cannot set them (tested).
+  - **The production supervisor path (review N7):** `tests/terminal.rs` is a test binary with no
+    libtest harness whose `main` first calls `imperium_core::run_pty_supervisor_if_asked` (moved
+    from `main.rs` into the library, and called by the daemon's `main` too), so on Linux every
+    terminal the tests open re-runs that executable through `/proc/self/exe pty-supervisor`, and a
+    test checks `/proc/<pid>/exe`. One more test starts the built `imperium-core` itself as the
+    supervisor (through a `testing`-feature hook that only tests set), so the daemon's own `main`
+    dispatch runs as well. `Spec.supervisor` and `Spec.daemon` are never set from anything but that
+    hook; no caller's input reaches them.
+  - **Review N10:** the daemon's session sweep now leaves a supervisor that has not exited after
+    `end`'s 9 s alone (it may still be ending its tree inside its 120 s cap; killing it would hand
+    what is left to init) and sweeps only the session's other members; a backstop thread kills
+    it, and sweeps again, only once its cap and 5 s have passed. Test: a supervisor that lingers
+    14 s after ending its tree exits by itself, not by `SIGKILL`. N9 (plain `SIGKILL` each round)
+    is not taken: the stop-then-kill rounds are tested and bounded as they are.
+  - **Who can reach a terminal (resource-caps review):** terminals are uncapped, so only the
+    installed desktop app may open or type into one; a tier-0 process that reads the endpoint
+    file (an agent's command, an MCP server, a hook, a plugin) must not. In this stage no
+    protocol method reaches the service at all, and three regression tests hold that for stage
+    2b's gate to keep: a client with the daemon's token (`Connection::new`, what loopback TCP and
+    the local socket give any token holder) gets an error for every `terminal.*` call, opens
+    nothing and types nothing into an open terminal (with a positive control); a paired phone
+    gets `-32005` for each (`tests/phone.rs`, and the phone scopes' unit test lists no
+    `terminal.`); and the mod host's request allowlist, the mod SDK, the mod frames' native side
+    and `mods.rs` name no terminal call (`apps/desktop/test/terminalScan.test.ts`). The mod host
+    APIs of `c0b3a9b8` (`sessions.list`/`selected`, `pets.list`/`strip`, `storage.get`/`set`)
+    are that same closed allowlist, answered in the webview; none reaches `terminal.*`.
+  - **Deviations:** `IMPERIUM_HOME` is kept in the shell's environment (it is a path, and an
+    `imperium` command in the terminal must reach this daemon); every other `IMPERIUM_*` is
+    dropped, and `PWD` is set to the working folder (an inherited one names the daemon's). On
+    Windows PowerShell gets `-NoLogo`. `imperium-pty` moved to the main dependency table of
+    `imperium-core` (all OSes).
+  - **Acceptance mapping** (`cargo test -p imperium-core --test terminal`): start in the root
+    with the default shell (and the `/proc/self/exe` check), the real daemon as supervisor, the
+    fifth and seventeenth refused, archive, delete, the hour unattached on an explicit clock
+    (`end_unattached_terminals(now)`), shutdown, close, the environment file ignored, turned off,
+    remote-runtime and archived sessions refused, the `PATH` search, the Unix shell choice cases,
+    the Windows choice (planted `pwsh.exe` on `PATH`; `ComSpec` is not an input), and the
+    environment. `imperium-config`'s registry test covers the settings' defaults and the project
+    file; `imperium-pty`'s supervisor tests cover N10.
+- Handoff notes: no agent path was added (no tool, no `session.run_tool` entry, no hook event),
+  and no protocol: stage 2b adds `terminal.*` on top of `open_terminal`, `attach_terminal`,
+  `detach_terminal`, `close_terminal`, `terminals().list` and `Terminal::pty().subscribe`. The
+  gate (D2) belongs there; until then nothing outside the daemon's process can reach a terminal.
+  Stage 2b must gate `terminal.open` and `terminal.input` (every `terminal.*`) on
+  `InstalledApp` and `may_grant` (or a desktop lease such as a per-launch secret over the app's
+  own pipe, never written to disk) and keep the three refusal tests above passing; its sentinel
+  and spawn-mark tests add the real gate's cases.
 
 ### Stage 2b: Terminal protocol and the gate
 

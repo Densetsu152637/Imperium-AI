@@ -138,6 +138,26 @@ resolved once on `.session` (`--col-max`, a registered length) so a rule's own f
 - **Waiting:** the *Working…* line, the core's wait line (spinner, text, elapsed time and one action)
   and steering marks use the same type scale; the spinner and dots stop under reduced motion.
 
+### Thinking (implemented)
+
+A model's reasoning (`thinking_delta` and `thinking_finished`,
+[03](03-agent-engine.md#thinking-display-only-implemented)) is one quiet row in the transcript, and
+in a subagent's log, collapsed by default and never showing its text until it is opened. While
+the model thinks the row reads *Thinking…* with a small pulsing dot and the time so far; once
+the run ends it reads *Thought for 10 seconds* (*less than a second*, *1 second*, *1 minute*,
+*2 minutes 5 seconds*; the same wording as `imperium chat`). The row is a button with
+`aria-expanded`, so Enter and Space open and close it as a click does, and a screen reader
+announces *Thinking* or *Thought for 10 seconds*, not the ticking time. Opening it shows the
+full text, still streaming while the run goes on, under a hairline like a tool call's
+arguments; opening it again hides the text. Each block opens on its own, a block starts closed
+whenever it is drawn, and nothing is remembered between sessions. The text is built into the page
+only while open, so it is in no tooltip, preview, session title or notification, and a turn's
+several runs (around tool calls) are separate rows. A run whose `thinking_finished` never came
+(the daemon died) is closed when its turn ends, fails or pauses, or the next turn starts: it reads
+*Thought for N seconds* from the fragments' own timestamps (`at_ms`, so a replayed session and the
+time shown after reopening do not use this window's clock), or plainly *Thought* when it has none
+(`apps/desktop/src/sessions/thinking.ts`, `components/ThinkingBlock.tsx`).
+
 ### Tool calls (implemented)
 
 Every tool call, the session's own in the transcript and each subagent's in its log
@@ -289,7 +309,12 @@ the others and follow the open session.
   tab on screen and the plus button opens a new one (`switch_tab`, `close_tab`, `new_tab` in
   `session.browser_act`). The strip wraps onto more rows and long titles end in an ellipsis, so
   the panel never scrolls sideways. Downloads are not shown here: the browser refuses them and the agent's
-  `browser_download` result tells the transcript what was saved.
+  `browser_download` result tells the transcript what was saved. Both calls go through the app's
+  own `browser_control` and `browser_act` commands, not the webview's daemon connection: the
+  daemon answers them only to the desktop app's process on its local socket, so a mod's page
+  cannot drive the signed-in browser
+  ([05](05-tools-and-isolation.md#the-browsers-debugger-pipe-and-profile-implemented)). Outside
+  the desktop app (the web build) the takeover is refused.
 
 Both panels use the shared states: the "You are driving", preview-command and error messages
 are Notices, and an empty panel is the compact empty state. Their toolbars wrap, and under 22 rem
@@ -851,7 +876,8 @@ click away, never removed.
   toggles (shown while set), a queued message's *Edit* and *Remove* (*Steer* stays visible), an
   environment folder's remove. Connector rows keep their on/off switch and put *Test
   connection*, *Configure*, and *Remove* in a ⋯ menu.
-- **Decisions:** a permission request shows *Allow* and *Deny*; *Always this session* and
+- **Decisions:** a permission request shows *Allow* and *Deny*; *Always this session* (for a
+  command, *Always this command, this session*: that exact command line only) and
   *Always allow <rule>* are in its ⋯ menu. A paused subagent's view shows *Resume* with *Cancel*
   in a ⋯ menu. The environment window's delete is in its Danger zone section, and
   Settings → Notifications plays its three sounds from one *Play* menu.
@@ -1441,8 +1467,14 @@ environment (or *Show* in a session's menu) opens that environment's view, which
 sessions, with *All sessions* to return; clicking the row opens the session and selects its
 environment. An environment's persistent agents are listed above everything else in its group,
 titled *<environment> · <agent name>* (not renamed) and marked persistent in their tooltip; a session on
-worktrees has a tooltip line for each worktree and branch. Deleting a session is `session.delete` (`imperium session delete`), and a session
-deleted elsewhere (`session.deleted`) leaves the list. The session's top bar shows only its
+worktrees has a tooltip line for each worktree and branch. Every session's ⋯ menu ends with *Delete…* (an environment's persistent agent shows it off: its environment turns it off), in the archived list too. It opens a dialog that names the session and says the delete is
+permanent: it removes the transcript and the session's stored data, stops the session first if it is running, and
+touches nothing in the project folders. *Delete session* confirms, *Cancel* or Esc keeps it, and a refusal is shown in the dialog.
+The app asks through its own `session_erase` command (`src-tauri/src/session_erase.rs`), which sends the daemon's
+desktop-only `session.erase` over the app's own local-socket connection (the webview cannot send it, and a server
+refuses it, so the item then fails with the daemon's reason). The session leaves every list and any view of it (its
+transcript, a subagent's log) closes when the daemon announces `session.deleted`, which a session deleted elsewhere
+(`imperium session delete`, `session.delete`) also does. The session's top bar shows only its
 icon, title, and status badge (with *Resume now* while paused); everything else about the
 session sits in the footer under the composer.
 
@@ -1889,6 +1921,17 @@ to the running daemon at once ([04](04-models-and-routing.md#setting-up-models-f
   name, base URL, API key, and an optional model, which then becomes the default; the key goes to
   the system keychain, `models.add_endpoint`). The cards stack in a narrow column and sit side by
   side in a wide one; failures show as `Notice`s.
+- **Local models off by default.** A card at the top of the panel holds the *Enabled* switch of
+  `models.local.enabled`. While it is off the card says so, with how to turn them on, and lists the
+  house models (Emperor, Consul) as *off*; the models below carry an *off* badge, their *Use* and
+  *Test* buttons are disabled, and setup (*Add folder*, *Download*, the download form) waits for
+  the switch. Each model row also has its own *Enabled* switch (*Use this model*), kept while the
+  global one is off. The Models panel says the local rows are off, and the new-session view
+  suggests no house model and offers no setup that downloads. See
+  [04](04-models-and-routing.md#local-models-are-off-by-default-implemented).
+- **Rescan.** *Rescan* calls `models.rescan` (a plain re-read of `models.local` does not scan),
+  shows a spinner while it works and then how many models it found and which are new or gone, or
+  the error. It lists models as off when the switch is off and enables and starts nothing.
 - **Layout.** The Local models panel lists the models first, with a small, quiet *Rescan* (scan
   the folders again) and *Configure* above them; then the skipped items and the Hugging Face
   download form; and the *llama.cpp runtime* card at the bottom. It shows no free-memory summary
@@ -1910,12 +1953,19 @@ to the running daemon at once ([04](04-models-and-routing.md#setting-up-models-f
   its build number (with the release Imperium uses when it is older), and a verdict (*ready*,
   *check*, *not ready*) with the problem and what to do in words, such as *llama-server can't
   see your GPU — the CUDA runtime is missing or the NVIDIA driver is too old for this build*.
-  With no runtime it says Imperium downloads the official build the first time a local model is
-  needed (opening the panel counts, so the install usually starts there, with a progress bar
-  from `runtime.install_progress`), or, with `runtime.llamacpp.auto_install` off, that it must
-  be installed or chosen. *Use detected…* is a choice list of the other `llama-server`
-  executables found on this computer, with *Use this*; *Install official build* installs
-  llama.cpp's build for this machine (falling back to the next build when one does not run);
+  With no runtime it offers a *Download llama.cpp* button: Imperium never downloads one without
+  a yes, so the button (and *Install official build*, and every *Update*) first shows what it
+  would download, from where (`github.com/ggml-org/llama.cpp`), how many MiB and the SHA-256 of
+  each file, with *Download and install* and *Cancel*, and only then starts (through the app's
+  own `runtime_user_call` command, so the daemon knows it is the user's own process), with a progress bar from
+  `runtime.install_progress`; a vLLM model folder with no vLLM set up shows its offer with the
+  command that sets it up (`imperium runtime vllm setup`). *Use detected…* is a choice list of
+  the other `llama-server` executables found on this computer, with *Use this*; *Install
+  official build* installs llama.cpp's latest build for this machine (falling back to the next
+  build when one does not run); when the daily check found a newer release the card says
+  *Update available: bNNNNN (you have bNNNNN)* with *Update to bNNNNN*, which installs it
+  beside the build in use (or, for a llama-server you chose, in a sibling folder, leaving your
+  folder as it is);
   *Choose file…* opens the native file picker for your own; *Stop using my llama-server* drops
   a custom server. When an update is available
   ([llama.cpp updates](04-models-and-routing.md#llamacpp-updates)) the card says so: *Update*
@@ -1938,9 +1988,10 @@ to the running daemon at once ([04](04-models-and-routing.md#setting-up-models-f
 - **Benchmark.** [Settings → Models](#local-model-benchmark-implemented) can measure each local
   model's load time and speed on this machine.
 - **Settings.** `models.default`, `models.folders`, and `runtime.llamacpp.custom_path` changed in
-  Settings apply at once too; *Install llama.cpp automatically* (`runtime.llamacpp.auto_install`)
-  and *Update a package-manager llama.cpp* (`runtime.llamacpp.update_external`) are there as
-  well.
+  Settings apply at once too; *Install llama.cpp automatically* (`runtime.llamacpp.auto_install`,
+  which only offers the download), *Check for llama.cpp updates*
+  (`runtime.llamacpp.check_updates`) and *Update a package-manager llama.cpp*
+  (`runtime.llamacpp.update_external`) are there as well.
 
 **Stop and resume (implemented):** while the agent or any subagent works, the session header
 shows **Stop**. Ctrl+. (⌘. on macOS) does the same, and on a stopped session it resumes. Stop
@@ -1979,11 +2030,24 @@ agent's context was on its latest model call, as a slim bar (amber from 70%, red
 percentage). Pressing it opens the *Context window* section, which shows, for the
 selected agent (root first, then each subagent by task id, chosen from a list when there is
 more than one), what that agent's latest call read, from its `context_breakdown` event
-([03](03-agent-engine.md#context-management)): a bar segmented by category against the window
-with the free space last, and a table listing every category by name with its tokens and share
-of the window (or of the request when the window is unknown), the free space, and the total.
+([03](03-agent-engine.md#context-management)): one bar from 0 to the configured maximum in
+three regions. **Used** is the request by category, each category coloured. The **pre-allocated
+buffer** is context reserved but not yet used, drawn hatched: the room held back for the reply
+(the call's `max_tokens`, `reserved_output_tokens`) and, for a local model, whatever its server
+allocated to the agent beyond the request (`allocated_context`, within its `--ctx-size` pool),
+whichever is larger; a hosted model with no reply cap has no buffer. **Unallocated** is the rest
+up to the maximum, drawn empty. The maximum is the model table's `context_window`
+(`configured_window`); when the row sets none, the context window the model reports, and the
+notes under the table say so; when neither is known, the bar spans what is allocated and nothing
+is unallocated. Allocation never exceeds the maximum, and a request over it fills the bar and is
+reported as over. The heading reads `used / allocated / max tokens`; a table lists every
+category by name with its tokens and share of the maximum, then the used total, the buffer, the
+allocated total, the unallocated space and the maximum (the pure computation is
+`sessions/contextRegions.ts`). A daemon before protocol 0.69 sends none of the new fields, so
+the buffer is empty and the maximum falls back to the reported window.
 Colour only repeats what the table says in words: the bar has a text label, and each
-segment and swatch is named. Below it, the counting method in words (*Exact, counted with the
+segment and swatch is named; the buffer is hatched, not only tinted, and keeps a visible hatch
+in forced colours. Below it, the counting method in words (*Exact, counted with the
 model's tokenizer*; *Calibrated to the provider's count*; *Estimated; the provider reported no
 usage*) and the prompt tokens served from cache. A negative template overhead is listed but not
 drawn. Session totals and recent outputs follow.
