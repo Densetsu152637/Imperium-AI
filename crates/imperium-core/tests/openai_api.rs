@@ -807,9 +807,11 @@ async fn the_token_is_never_written_to_the_config_the_data_folder_or_the_logs() 
     let described = fixture.call("config.describe", json!({})).await;
 
     // The token is in the secret store, and only there.
-    let stored =
-        imperium_config::SecretStore::load(&*fixture.secrets, &"api.openai-token".parse().unwrap())
-            .unwrap();
+    let stored = imperium_config::SecretStore::load(
+        &*fixture.secrets,
+        &imperium_config::SecretName::internal("api.openai-token"),
+    )
+    .unwrap();
     assert_eq!(stored.as_deref(), Some(rotated.as_str()));
     let mut files = Vec::new();
     files_under(home.path(), &mut files);

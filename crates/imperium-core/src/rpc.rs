@@ -1506,7 +1506,7 @@ mod tests {
             secrets.load(&provider).unwrap().as_deref(),
             Some("sk-provider")
         );
-        let reserved: imperium_config::SecretName = "imperium.cloud-key".parse().unwrap();
+        let reserved = imperium_config::SecretName::internal("imperium.cloud-key");
         assert_eq!(secrets.load(&reserved).unwrap(), None);
 
         let kept = result(connection.handle_text(&request(
