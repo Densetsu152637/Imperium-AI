@@ -406,7 +406,7 @@ pub fn replace_app_layer(mut layers: Vec<Layer>, file: PathBuf, table: Table) ->
 /// (nobody can be told from a person there), so a file an agent could write, or `config.set`,
 /// turning it on would let that agent restart the daemon as a server and approve its own work.
 /// The server image sets it in the environment.
-pub const ENVIRONMENT_ONLY_SETTINGS: &[&str] = &["daemon.server"];
+pub(crate) const ENVIRONMENT_ONLY_SETTINGS: &[&str] = &["daemon.server"];
 
 /// `layer` without the [`ENVIRONMENT_ONLY_SETTINGS`], each one it held named in `warnings`.
 fn without_environment_only(mut layer: Layer, warnings: &mut Vec<String>) -> Layer {
