@@ -1488,7 +1488,7 @@ mod tests {
             "imperium approvals deny 7",
             "imperium config explain permissions.mode",
             "imperium config set permissionsx.y 1",
-            "imperium config set web.allow_domains_extra 1",
+            "imperium config set github.automerge.default_method squash",
         ] {
             assert!(!dangerous_command(line), "{line}");
         }
