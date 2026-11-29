@@ -115,6 +115,8 @@ pub struct RatioHost {
     seed: Mutex<[u8; 32]>,
     events: Mutex<Vec<String>>,
     notices: Mutex<Vec<String>>,
+    /// The kinds of dropped request options already noticed this session.
+    dropped: Mutex<std::collections::BTreeSet<&'static str>>,
     record: Mutex<RunRecord>,
     main: Mutex<Vec<MainMessage>>,
     prepared: Mutex<Option<Arc<Prepared>>>,
@@ -183,6 +185,7 @@ impl RatioHost {
             seed: Mutex::new(fresh_seed()),
             events: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
+            dropped: Mutex::new(std::collections::BTreeSet::new()),
             record: Mutex::new(RunRecord::default()),
             main: Mutex::new(Vec::new()),
             prepared: Mutex::new(None),
@@ -247,6 +250,11 @@ impl RatioHost {
     /// The notices the host left for the session (a refused main system prompt).
     pub fn notices(&self) -> Vec<String> {
         lock(&self.notices).clone()
+    }
+
+    /// The notices left since the last call, taken: a turn's outcome carries only its own.
+    pub fn take_notices(&self) -> Vec<String> {
+        std::mem::take(&mut *lock(&self.notices))
     }
 
     /// What the program recorded through `eval.label` and `eval.metric`.
@@ -346,10 +354,7 @@ impl RatioHost {
         req: &ModelRequest,
     ) -> Result<models::HostStream, HostError> {
         let entry = self.model(&req.model.0)?.clone();
-        let labels = req
-            .options
-            .iter()
-            .fold(req.rendered.labels(), |acc, (_, v)| acc | v.scan());
+        let labels = request_labels(req);
         if (req.secret || !labels.is_empty()) && entry.location != Location::Local {
             return Err(HostError::secrecy(format!(
                 "Imperium refuses a secret to the hosted model `{}`",
@@ -363,6 +368,7 @@ impl RatioHost {
             ));
         }
         self.admit(frame, &entry)?;
+        self.notice_dropped(frame, req);
         let messages = models::chat_messages(&req.rendered)?;
         let input_estimate = estimate_tokens(&models::rendered_text(&req.rendered));
         Ok(models::start(
@@ -377,6 +383,44 @@ impl RatioHost {
                 usage: self.usage.clone(),
             },
         ))
+    }
+
+    /// A notice, once per session and kind, for what a program asked of a model call that
+    /// stage 1 does not send: the model request seam (sampling, effort, schemas, log
+    /// probabilities) arrives in RatioHost stage 2.
+    fn notice_dropped(&self, frame: &FrameCtx, req: &ModelRequest) {
+        let opts = req
+            .options
+            .iter()
+            .find(|(n, _)| &**n == "opts")
+            .map(|(_, v)| v.clone());
+        let in_opts = |field: &str| opts.as_ref().and_then(|o| o.field(field)).is_some();
+        let asked = [
+            (
+                "sampling",
+                frame.settings.sampling.is_some() || in_opts("sampling"),
+            ),
+            ("temperature", req.temperature.is_some()),
+            (
+                "effort",
+                frame.settings.effort.is_some() || in_opts("effort"),
+            ),
+            (
+                "thinking",
+                frame.settings.thinking.is_some() || in_opts("thinking"),
+            ),
+            ("a JSON Schema for the reply", req.schema.is_some()),
+            ("log probabilities", req.logprobs),
+        ];
+        for (what, set) in asked {
+            if set && lock(&self.dropped).insert(what) {
+                self.notice(format!(
+                    "a Ratio program asked for {what} on a model call, which Imperium does not \
+                     send yet (the model request seam arrives in RatioHost stage 2); the call \
+                     went without it"
+                ));
+            }
+        }
     }
 
     fn spawn<T: Send + 'static>(
@@ -431,6 +475,26 @@ impl RatioHost {
     }
 }
 
+/// The labels of a model request: its rendered parts' and its options'.
+fn request_labels(req: &ModelRequest) -> Labels {
+    req.options
+        .iter()
+        .fold(req.rendered.labels(), |acc, (_, v)| acc | v.scan())
+}
+
+/// Removes a pending approval from the desk when its call is dropped unanswered (an answered
+/// or withdrawn one is already gone, and this does nothing).
+struct Withdraw {
+    host: Arc<RatioHost>,
+    id: u64,
+}
+
+impl Drop for Withdraw {
+    fn drop(&mut self) {
+        self.host.desk.withdraw(self.id);
+    }
+}
+
 /// The chained digest of the main conversation: `d(k) = H(d(k-1), H(message k))`.
 fn chain(messages: &[MainMessage]) -> Digest {
     messages.iter().fold(Digest([0; 32]), |prev, m| {
@@ -449,7 +513,8 @@ impl Host for RatioHost {
         let remote = self
             .model(&req.model.0)
             .is_ok_and(|e| e.location != Location::Local);
-        let labels = req.rendered.labels();
+        // The labels every delta carries: the rendered request's and the options'.
+        let labels = request_labels(&req);
         let mut stream = match self.open_stream(&frame, cx, &req) {
             Ok(s) => s,
             Err(e) => return ready(Err(e)),
@@ -671,7 +736,13 @@ impl Host for RatioHost {
         };
         let pending = self.desk.request(kind, summary);
         let host = Arc::clone(&self);
+        let id = pending.id;
         self.spawn(async move {
+            // Dropped unanswered (the call's future was dropped): the request leaves the desk.
+            let _withdraw = Withdraw {
+                host: Arc::clone(&host),
+                id,
+            };
             let answer = host.wait_for_answer(pending, &cx, kind).await?;
             Ok(answer.approve)
         })

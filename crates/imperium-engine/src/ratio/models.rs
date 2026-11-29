@@ -261,14 +261,60 @@ pub(super) fn start(
     }
 }
 
-fn charge(req: &StreamRequest, usage: &Usage) {
-    if let Some(sink) = &req.usage {
-        sink.charge(&req.entry.spec, usage);
+/// Charges a request's usage once: what the stream reported, or, when the request ends without
+/// a report (its future dropped, its task aborted), Imperium's estimate of the input and of the
+/// text received.
+struct Charge {
+    sink: Option<Arc<dyn UsageSink>>,
+    spec: String,
+    card: Card,
+    input: u64,
+    counts: Arc<Counts>,
+    done: bool,
+}
+
+impl Charge {
+    /// The estimate: the input as counted at the start, the text received so far.
+    fn estimate(&self) -> Usage {
+        let output = self.counts.output_estimate();
+        Usage {
+            input_tokens: self.input,
+            output_tokens: output,
+            cost: cost_of(&self.card, self.input, output),
+        }
+    }
+
+    fn charge(&mut self, usage: &Usage) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        if let Some(sink) = &self.sink {
+            sink.charge(&self.spec, usage);
+        }
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        if !self.done {
+            let usage = self.estimate();
+            self.charge(&usage);
+        }
     }
 }
 
 async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSender<StreamItem>) {
     let counts = Arc::new(Counts::default());
+    // Charged once whatever happens next, a dropped request included.
+    let mut charged = Charge {
+        sink: req.usage.clone(),
+        spec: req.entry.spec.clone(),
+        card: req.entry.card,
+        input: req.input_estimate,
+        counts: Arc::clone(&counts),
+        done: false,
+    };
     let over = Arc::new(tokio::sync::Notify::new());
     let labels = req.labels;
     let max_tokens = req.max_tokens.map(|m| u32::try_from(m).unwrap_or(u32::MAX));
@@ -303,15 +349,6 @@ async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSender<Stream
         }
         // `work` is dropped here: a stopped request's HTTP stream closes.
     };
-    let estimated = |counts: &Counts| Usage {
-        input_tokens: req.input_estimate,
-        output_tokens: counts.output_estimate(),
-        cost: cost_of(
-            &req.entry.card,
-            req.input_estimate,
-            counts.output_estimate(),
-        ),
-    };
     let item = match ended {
         Ended::Done(Ok(completion)) => {
             // A client that does not stream gives the whole reply at the end.
@@ -322,15 +359,15 @@ async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSender<Stream
                         labels,
                     )));
                 } else {
-                    let usage = estimated(&counts);
-                    charge(&req, &usage);
+                    let usage = charged.estimate();
+                    charged.charge(&usage);
                     let _ = tx.send(over_bound(usage));
                     return;
                 }
             }
             if counts.over.load(Ordering::SeqCst) {
-                let usage = estimated(&counts);
-                charge(&req, &usage);
+                let usage = charged.estimate();
+                charged.charge(&usage);
                 let _ = tx.send(over_bound(usage));
                 return;
             }
@@ -340,9 +377,9 @@ async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSender<Stream
                     output_tokens: u.completion_tokens,
                     cost: cost_of(&req.entry.card, u.prompt_tokens, u.completion_tokens),
                 },
-                None => estimated(&counts),
+                None => charged.estimate(),
             };
-            charge(&req, &usage);
+            charged.charge(&usage);
             let finish = if completion.finish_reason.as_deref() == Some("length") {
                 Finish::MaxTokens
             } else {
@@ -351,8 +388,8 @@ async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSender<Stream
             StreamItem::End(StreamEnd { usage, finish })
         }
         Ended::Done(Err(e)) => {
-            let usage = estimated(&counts);
-            charge(&req, &usage);
+            let usage = charged.estimate();
+            charged.charge(&usage);
             let error = if e.is_usage_limit() {
                 HostError::RateLimited {
                     message: e.to_string(),
@@ -365,21 +402,21 @@ async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSender<Stream
             StreamItem::Failed(error, Some(usage))
         }
         Ended::Over => {
-            let usage = estimated(&counts);
-            charge(&req, &usage);
+            let usage = charged.estimate();
+            charged.charge(&usage);
             over_bound(usage)
         }
         Ended::Cancelled => {
-            let usage = estimated(&counts);
-            charge(&req, &usage);
+            let usage = charged.estimate();
+            charged.charge(&usage);
             StreamItem::End(StreamEnd {
                 usage,
                 finish: Finish::Cancelled,
             })
         }
         Ended::Deadline => {
-            let usage = estimated(&counts);
-            charge(&req, &usage);
+            let usage = charged.estimate();
+            charged.charge(&usage);
             StreamItem::Failed(
                 HostError::Timeout {
                     message: "the model call passed its deadline".to_owned(),
