@@ -853,6 +853,15 @@ impl DaemonState {
             .as_ref()
             .map_or_else(|| session_attended(&options), |eval| eval.flags.attended);
         let eval_flags = eval.as_ref().map(|eval| eval.flags.clone());
+        // A run's Ratio harness (docs/plans/ratio-host.md, stage 1b): only when the user's own
+        // configuration turns `ratio.enabled` on and the environment's does not turn it off.
+        let ratio_harness = match eval.as_ref() {
+            Some(eval) => match &eval.harness {
+                Some(spec) => Some(self.ratio_harness(eval, spec, settings)?),
+                None => None,
+            },
+            None => None,
+        };
         let session = Session::spawn_with(
             SessionConfig {
                 attended,
@@ -988,6 +997,7 @@ impl DaemonState {
                     .map(|eval| eval.run.tool_edits())
                     .unwrap_or_default(),
                 tool_watch: eval.as_ref().map(|eval| eval.run.tool_watch()),
+                ratio_harness,
                 ..imperium_engine::SessionOptions::default()
             },
         )
@@ -1204,5 +1214,31 @@ impl DaemonState {
             self.remove_session_scratch(&env.id, &id);
         }
         created
+    }
+}
+
+impl DaemonState {
+    /// The Ratio harness an evaluation run names, checked against `ratio.enabled` (the user's
+    /// own, narrowed by the environment's) and resolved through the harness registry.
+    fn ratio_harness(
+        &self,
+        eval: &crate::eval::Prepared,
+        spec: &str,
+        settings: &imperium_config::Settings,
+    ) -> Result<Arc<imperium_engine::ratio::Harness>, CreateError> {
+        if !settings.ratio.enabled {
+            let why = if self.settings().ratio.enabled {
+                "the environment's .imperium/config.toml turns `ratio.enabled` off"
+            } else {
+                "`ratio.enabled` is off: set `[ratio] enabled = true` in your own config.toml to \
+                 run a Ratio harness"
+            };
+            return Err(CreateError::Harness(format!(
+                "--harness {spec} was refused: {why}"
+            )));
+        }
+        let resolved = crate::harnesses::resolve(spec, self.paths.config_dir())
+            .map_err(|error| CreateError::Harness(format!("--harness {spec}: {error}")))?;
+        Ok(Arc::new(eval.harness_for(resolved, settings)))
     }
 }

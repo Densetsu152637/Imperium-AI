@@ -1281,6 +1281,8 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 | `--effort`, `--thinking on\|off`, `--chat-template-kwargs '<json>'` | Reasoning passthrough: `reasoning_effort`, and `chat_template_kwargs` (`enable_thinking`, anything else a chat template reads) merged into every request body of the root model. |
 | `--variant <name\|path>`, `--prompt-overlay <file>`, `--flag k=v` | See [variants](#harness-variants). |
 | `--subagent-replay <file>` | Answer subagents from recordings, with no model call for them. |
+| `--harness <package\|file.ratio>` | Run a Ratio harness as the root agent's loop instead of the native one ([RatioHost](plans/ratio-host.md), stage 1b): a package (`consul`, `user:consul`, `std:default`; a bare name is `std`, then `user`), or a `.ratio` file. Refused unless your own config sets `ratio.enabled = true` (an environment's config can only turn it off). `user:<name>` is `<config>/harnesses/<name>/`, else the package Imperium ships from `harnesses/`. A file has a project's trust unless its canonical path is under `<config>/harnesses/`, and a link is refused: `<config>/harnesses` itself, the file, its folder, any folder on the path that resolves into `<config>/harnesses/`, and every component of a file the package reads. A package reads only its entry file and what it imports. Refused by a daemon older than protocol 0.79, which would ignore it. The harness's model calls go to the run's endpoint; it calls no tools yet. |
+| `--model-alias <name>=<target>` | A model name the harness uses (`princeps` for Consul), resolved to the run's own endpoint: `root`, or `<base url>#<model id>` with `--root-model`'s base URL. Anything else (a catalogue id, another endpoint) is refused. Repeatable. |
 | `--cost-ceiling USD`, `--token-ceiling N`, `--price-in`, `--price-out` | Prices are per million tokens. A ceiling is checked before each model call (the root's and any real subagent's), so the last call can pass it by its own size. A cost ceiling needs prices. |
 | `--permission-mode` | Default `default`. A call that would ask is always denied (recorded under `permission_requests`); `plan` and `ask` are stricter, `accept_edits` lets edits through, `full` runs everything the user's deny and ask rules and the safety floor do not stop (including `web_fetch`), except commands (see [no host processes](#headless-runs-start-no-process-on-the-host)), and warns on stderr; `auto` is refused (it asks a classifier model). |
 | `--sandbox auto\|require\|none` | Where commands run. Default `auto`: in a throwaway sandbox when there is one, otherwise every command is refused. `require` refuses the run before any model call when there is none (`exit_reason` `sandbox_unavailable`, exit code 4); `none` makes no sandbox and refuses every command (a plan-only run). No throwaway sandbox exists yet ([headless sandbox plan](plans/headless-sandbox.md)), so commands are refused in every mode. |
@@ -1327,7 +1329,11 @@ a folder the daemon guards (`<config>/mods`, `<config>/plugins`, `<data>/packs`,
 because the daemon answers for the absent user; the same goes for `ask_user` batches, which get
 their recommended answers. The record lists both (`permission_requests`, `questions_asked`).
 
-**Output (schema version 2; 2 added `sandbox` and the `sandbox_unavailable` exit reason).**
+**Output (schema version 3; 2 added `sandbox` and the `sandbox_unavailable` exit reason; 3 added
+`harness` and `ratio`).** `harness` is `{ name, version, hash, closure_hash, source, status }` of
+the Ratio harness that ran (`--harness`; `hash` is the package's IR hash) or `{ "name": "native" }`;
+`ratio` is what the harness recorded (`metrics`, `labels`), null for the native loop. With a
+harness, `final_reply` is the `@turn` entry's reply, and `error` its raised error.
 Keys: `schema_version`, `mode` (`run` or `print_prompt`),
 `engine` (`imperium_version`, the build `imperium --version` prints (for example `0.2.281-experimental (223a0d02)`; the CLI sends the same string as its handshake peer version), in `--print-prompt` output as well as run results; `protocol_version`), `task` (`id`, `source`, `prompt`, `raw`),
 `model` (`base_url`, `model_id`, `context_tokens`, `effort`, `chat_template_kwargs`, prices),

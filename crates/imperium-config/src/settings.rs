@@ -794,6 +794,11 @@ pub struct HarnessSettings {
     /// run at the same time; 0 or 1 runs every call one after another. Results always go back
     /// in call order. Capped at 8.
     pub parallel_reads: u32,
+    /// `[harness.settings."<package>"]`: short text values a Ratio package reads with
+    /// `meta.setting(key)`, by its qualified name (`user:consul`); from the user's own
+    /// configuration only (docs/plans/ratio-host.md, D8 and D15). The rest of `[harness]` is the
+    /// aids above; `select` and `offered` join them when harness selection lands.
+    pub settings: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Default for HarnessSettings {
@@ -816,6 +821,7 @@ impl Default for HarnessSettings {
             clear_stale_results: true,
             clear_after_turns: 2,
             parallel_reads: 4,
+            settings: BTreeMap::new(),
         }
     }
 }

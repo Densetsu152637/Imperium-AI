@@ -126,6 +126,10 @@ fn user_only_setting(key: &str) -> bool {
             "github.autofix.comment",
             "github.automerge.allowed",
             "github.session_gh",
+            "ratio",
+            "harness.select",
+            "harness.offered",
+            "harness.settings",
         ]
         .iter()
         .any(|group| {

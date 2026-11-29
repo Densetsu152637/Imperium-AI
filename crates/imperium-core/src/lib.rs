@@ -25,6 +25,7 @@ mod events;
 mod export;
 mod extension_install;
 mod github_token;
+pub mod harnesses;
 mod initiative;
 mod knowledge;
 mod lifetime;

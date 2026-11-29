@@ -469,6 +469,7 @@ async fn a_run_replays_subagents_and_prints_the_documented_json() {
             "exit_reason",
             "failed_tool_calls",
             "final_reply",
+            "harness",
             "ledger",
             "mode",
             "model",
@@ -477,6 +478,7 @@ async fn a_run_replays_subagents_and_prints_the_documented_json() {
             "plan",
             "prompt_hash",
             "questions_asked",
+            "ratio",
             "replay",
             "root_tool_calls",
             "sandbox",
@@ -491,7 +493,7 @@ async fn a_run_replays_subagents_and_prints_the_documented_json() {
             "wall_time_ms",
         ]
     );
-    assert_eq!(out["schema_version"], 2);
+    assert_eq!(out["schema_version"], 3);
     assert_eq!(out["mode"], "run");
     assert_eq!(
         out["task"]["prompt"],
@@ -883,6 +885,8 @@ fn eval_params(workspace: &std::path::Path) -> SessionEvalCreateParams {
             token_ceiling: None,
             timeout_s: None,
             sandbox: EvalSandboxMode::Auto,
+            harness: None,
+            model_aliases: Vec::new(),
         },
     }
 }
@@ -1991,7 +1995,7 @@ async fn require_refuses_the_run_before_any_model_call() {
     let out = &outcome.json;
     assert_eq!(outcome.code, 4, "{out:#}");
     assert_eq!(out["exit_reason"], "sandbox_unavailable");
-    assert_eq!(out["schema_version"], 2);
+    assert_eq!(out["schema_version"], 3);
     assert_eq!(out["sandbox"]["mode"], "require");
     assert_eq!(out["sandbox"]["available"], false);
     assert_eq!(out["sandbox"]["reason"], "no throwaway sandbox yet");
@@ -2138,4 +2142,246 @@ async fn an_evaluation_in_a_remote_runtime_is_refused_up_front() {
         }
         other => panic!("expected an RPC error, got {other:?}"),
     }
+}
+
+// ---- Ratio harnesses (docs/plans/ratio-host.md, stage 1b) ----
+
+/// The user's configuration that lets a run take a Ratio harness.
+const RATIO_ON: &str = "[ratio]\nenabled = true";
+
+fn harnesses_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../harnesses")
+}
+
+/// Consul's replies for a clean review: every method finds nothing.
+fn consul_reply(body: &Value) -> String {
+    let request = body.to_string();
+    let reply = if request.contains("Copy out what can be re-checked") {
+        r#"{"arithmetic": []}"#
+    } else if request.contains("Copy out each claim") {
+        r#"{"claims": []}"#
+    } else if request.contains("Name the strongest alternative") {
+        "none"
+    } else {
+        r#"{"findings": []}"#
+    };
+    text_body(reply)
+}
+
+/// `imperium run` with `list` as its arguments, its error kept.
+async fn try_run(daemon: &Daemon, list: &[String]) -> anyhow::Result<Outcome> {
+    let mut client = daemon.client().await;
+    run(&mut client, args(list)).await
+}
+
+/// Goal 1 (stage 1b): `imperium run --headless --json --harness consul` reviews the H2 plan
+/// fixture through the daemon's agent loop against a scripted endpoint, and the JSON names the
+/// package with the registry's IR hash.
+#[tokio::test]
+async fn ratio_consul_reviews_the_h2_plan_headless() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let (url, seen) = endpoint_with(|_, body| consul_reply(body)).await;
+    let workspace = tempfile::tempdir().unwrap();
+    let task = harnesses_dir().join("consul.fixtures/h2-plan.json");
+    let outcome = daemon
+        .run(&run_args(
+            &task.display().to_string(),
+            workspace.path(),
+            &url,
+            &[
+                "--json",
+                "--context-tokens",
+                "32768",
+                "--harness",
+                "consul",
+                "--model-alias",
+                "princeps=root",
+            ],
+        ))
+        .await;
+    let out = &outcome.json;
+    assert_eq!(outcome.code, 0, "{out:#}");
+    assert_eq!(out["schema_version"], 3);
+    assert_eq!(out["harness"]["name"], "user:consul");
+    assert_eq!(out["harness"]["version"], "0.1.0");
+    assert_eq!(out["harness"]["source"], "user (shipped)");
+    let registry = imperium_core::harnesses::resolve("user:consul", &daemon.config_dir())
+        .expect("the registry resolves Consul");
+    assert_eq!(out["harness"]["hash"], registry.program.hash.as_str());
+    let reply = out["final_reply"].as_str().expect("Consul's reply");
+    let critique: Value = serde_json::from_str(reply).expect("a JSON critique");
+    assert_eq!(critique["failed"], json!([]), "{critique}");
+    assert_eq!(
+        critique["methods"].as_array().unwrap().len(),
+        7,
+        "{critique}"
+    );
+    assert_eq!(seen.lock().unwrap().len(), 7, "one call per method");
+    assert_eq!(out["ratio"]["labels"]["consul_persona"], "on");
+    assert_eq!(out["exit_reason"], "completed");
+}
+
+/// The run's harness refused: `ratio.enabled` off in the user's configuration, or on in an
+/// environment's configuration only, or turned off by the environment's.
+#[tokio::test]
+async fn a_harness_needs_ratio_enabled_in_the_users_own_configuration() {
+    let (url, seen) = endpoint(vec![text_body("x")]).await;
+    let refused = |error: anyhow::Error, needle: &str| {
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("ratio.enabled") && message.contains(needle),
+            "{message}"
+        );
+    };
+    let off = Daemon::start("").await;
+    let workspace = tempfile::tempdir().unwrap();
+    let list = run_args(
+        "Review this.",
+        workspace.path(),
+        &url,
+        &["--harness", "consul"],
+    );
+    refused(try_run(&off, &list).await.expect_err("refused"), "your own");
+
+    // An environment's configuration cannot turn it on.
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(repo.path().join(".imperium")).unwrap();
+    std::fs::write(repo.path().join(".imperium/config.toml"), RATIO_ON).unwrap();
+    let list = run_args("Review this.", repo.path(), &url, &["--harness", "consul"]);
+    refused(try_run(&off, &list).await.expect_err("refused"), "your own");
+
+    // And it can turn it off.
+    let on = Daemon::start(RATIO_ON).await;
+    let narrowed = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(narrowed.path().join(".imperium")).unwrap();
+    std::fs::write(
+        narrowed.path().join(".imperium/config.toml"),
+        "[ratio]\nenabled = false",
+    )
+    .unwrap();
+    let list = run_args(
+        "Review this.",
+        narrowed.path(),
+        &url,
+        &["--harness", "consul"],
+    );
+    refused(
+        try_run(&on, &list).await.expect_err("refused"),
+        "environment",
+    );
+    assert!(seen.lock().unwrap().is_empty(), "no model was called");
+}
+
+/// `--model-alias` resolves only to the run's own endpoint.
+#[tokio::test]
+async fn a_model_alias_reaches_only_the_runs_own_endpoint() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let (url, seen) = endpoint(vec![text_body("x")]).await;
+    let workspace = tempfile::tempdir().unwrap();
+    for target in [
+        "openai:gpt-5",
+        "http://elsewhere.invalid/v1#m",
+        "anthropic:claude",
+    ] {
+        let alias = format!("princeps={target}");
+        let list = run_args(
+            "Review this.",
+            workspace.path(),
+            &url,
+            &["--harness", "consul", "--model-alias", &alias],
+        );
+        let error = try_run(&daemon, &list).await.expect_err("refused");
+        assert!(
+            format!("{error:#}").contains("run's own endpoint"),
+            "{target}: {error:#}"
+        );
+    }
+    assert!(seen.lock().unwrap().is_empty(), "no model was called");
+}
+
+const PROBE: &str = r#"meta { name: "probe", version: "0.1.0", description: "A one-call harness for imperium run's tests" }
+
+const PROBE_MODEL: ModelRef = "princeps"
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main, model: PROBE_MODEL }
+{
+  let said = model.generate(prompt {
+    system "Answer in one word."
+    data turn.message as "question"
+  })
+  { text: said, status: ReplyStatus.done }
+}
+"#;
+
+/// Runs the harness file `path` and returns the run's JSON.
+async fn run_file(daemon: &Daemon, url: &str, path: &std::path::Path) -> anyhow::Result<Value> {
+    let workspace = tempfile::tempdir().unwrap();
+    let list = run_args(
+        "Is it on?",
+        workspace.path(),
+        url,
+        &[
+            "--harness",
+            &path.display().to_string(),
+            "--model-alias",
+            "princeps=root",
+        ],
+    );
+    try_run(daemon, &list).await.map(|outcome| outcome.json)
+}
+
+/// A file loaded by path has a project's trust; under `<config>/harnesses/` the user's, judged on
+/// its canonical path, so `<config>/harnesses/../probe.ratio` is outside.
+#[tokio::test]
+async fn a_harness_file_has_project_trust_unless_it_is_in_the_users_harness_folder() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let (url, _) = endpoint(vec![text_body("yes")]).await;
+    let elsewhere = tempfile::tempdir().unwrap();
+    let file = elsewhere.path().join("probe.ratio");
+    std::fs::write(&file, PROBE).unwrap();
+    let out = run_file(&daemon, &url, &file).await.expect("runs");
+    assert_eq!(out["harness"]["name"], "project:probe", "{out:#}");
+    assert_eq!(out["harness"]["source"], "project");
+    assert_eq!(out["final_reply"], "yes");
+
+    let folder = daemon.config_dir().join("harnesses");
+    std::fs::create_dir_all(folder.join("mine")).unwrap();
+    let mine = folder.join("mine/probe.ratio");
+    std::fs::write(&mine, PROBE).unwrap();
+    let out = run_file(&daemon, &url, &mine).await.expect("runs");
+    assert_eq!(out["harness"]["name"], "user:probe", "{out:#}");
+    assert_eq!(out["harness"]["source"], "user");
+
+    std::fs::write(daemon.config_dir().join("probe.ratio"), PROBE).unwrap();
+    let outside = folder.join("..").join("probe.ratio");
+    let out = run_file(&daemon, &url, &outside).await.expect("runs");
+    assert_eq!(out["harness"]["source"], "project", "{out:#}");
+}
+
+/// A file reached through a symbolic link inside `<config>/harnesses/` is refused.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_harness_file_reached_through_a_link_is_refused() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let (url, seen) = endpoint(vec![text_body("yes")]).await;
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(elsewhere.path().join("probe.ratio"), PROBE).unwrap();
+    let folder = daemon.config_dir().join("harnesses");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), folder.join("linked")).unwrap();
+    std::os::unix::fs::symlink(
+        elsewhere.path().join("probe.ratio"),
+        folder.join("probe.ratio"),
+    )
+    .unwrap();
+    for path in [
+        folder.join("linked/probe.ratio"),
+        folder.join("probe.ratio"),
+    ] {
+        let error = run_file(&daemon, &url, &path).await.expect_err("refused");
+        assert!(format!("{error:#}").contains("link"), "{error:#}");
+    }
+    assert!(seen.lock().unwrap().is_empty(), "no model was called");
 }
