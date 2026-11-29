@@ -1106,7 +1106,10 @@ with `SystemRoot` set (so Winsock starts, as an escaped program could arrange) i
 an address outside the machine fails with `WSAEACCES` (10013), and its `connect` to the test's
 loopback listener times out (the container's connection is dropped, where the kernel would
 otherwise complete it without an accept); `CREATE_BREAKAWAY_FROM_JOB` fails with `ERROR_ACCESS_DENIED` and its job's limits allow no
-breakaway (N1); it holds no handle the test made inheritable before the launch. The label tests
+breakaway (N1); it holds no handle the test made inheritable before the launch. A child the daemon starts through Rust's `Command` just before the worker's
+`CreateProcessAsUserW` (a test hook in `windows/launch.rs`) holds none of the worker's three pipe
+ends (`DuplicateHandle` from it and `CompareObjectHandles`); under 1b's launch, whose child ends
+were inheritable until the launch returned, it would have held all three (M1). The label tests
 open their folders to the container first, as a folder open to every container would be; their
 denials come from the access lists `labels::apply` closes, not from the label (below). A user-only
 file moved into a labelled folder is not readable; a file moved in from a
