@@ -1114,7 +1114,6 @@ pub(super) async fn a_token_holder_cannot_change_the_terminal_settings() {
         json!({"key": "terminal.enabled", "value": true}),
     )
     .await;
-    imperium_core::terminal_gate_testing::force_grant_check(None);
     assert_eq!(code(&outcome), Some(FORBIDDEN), "no peer: {outcome:?}");
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(text.contains("[terminal]"), "{text}");
@@ -1126,6 +1125,7 @@ pub(super) async fn a_token_holder_cannot_change_the_terminal_settings() {
         json!({"key": "terminal.enabled", "value": null}),
     )
     .await;
+    imperium_core::terminal_gate_testing::force_grant_check(None);
 }
 
 /// On a server (`daemon.server`) no connection gets a terminal: the gate's checks are made from
