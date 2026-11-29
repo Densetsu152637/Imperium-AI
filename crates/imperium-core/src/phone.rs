@@ -81,7 +81,7 @@ pub struct Devices {
 
 /// The address the phone listener may bind: a loopback address, or any address when
 /// `allow_lan` is set. The listener is unencrypted, so anything else is refused.
-pub fn listen_address(bind: &str, allow_lan: bool) -> Result<SocketAddr, String> {
+pub(crate) fn listen_address(bind: &str, allow_lan: bool) -> Result<SocketAddr, String> {
     let bind = bind.trim();
     let address = match bind.strip_prefix("localhost:") {
         Some(port) => port
