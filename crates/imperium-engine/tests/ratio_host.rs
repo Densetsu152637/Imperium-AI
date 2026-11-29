@@ -319,6 +319,10 @@ fn consul_reviews_the_h2_plan_on_ratio_host() {
 /// operations are what is left after events, approvals, model calls and tool calls.
 fn is_operation(rule: &ratio::checker::BuiltinRules) -> bool {
     let b = rule.name.as_str();
+    // A built-in outside a module (`trust`, `par_map_settled`) is the interpreter's own.
+    if !b.contains('.') {
+        return false;
+    }
     let event = b.starts_with("log.")
         || matches!(
             b,
@@ -362,8 +366,13 @@ fn arguments(builtin: &str) -> Vec<(&'static str, Value)> {
     }
 }
 
+/// The built-ins only a harness test answers (Ratio's scripted host, `imperium harness test` in
+/// stage 4): Consul's test helpers name them. A live run refuses them, so no run reads fixtures.
+const TEST_ONLY: [&str; 3] = ["eval.fixture", "eval.script_model", "eval.script_tool"];
+
 /// Every engine operation in Consul's prepared program (derived from the program, not a hand
-/// list) is answered once through RatioHost; none is `Unsupported`.
+/// list) is answered once through RatioHost; none is `Unsupported`, apart from the test-only
+/// built-ins of [`TEST_ONLY`], which are refused.
 #[test]
 fn every_engine_operation_of_consuls_program_is_answered() {
     let rt = runtime();
@@ -407,6 +416,18 @@ fn every_engine_operation_of_consuls_program_is_answered() {
     let frame = root_frame(&session_scope());
     let cancel = CancelToken::new();
     for builtin in &operations {
+        if TEST_ONLY.contains(&builtin.as_str()) {
+            let refused = ratio::block_on(Arc::clone(&host).operate(
+                frame.clone(),
+                effect(&cancel),
+                op(builtin, Vec::new()),
+            ));
+            assert!(
+                matches!(refused, Err(HostError::Unsupported { .. })),
+                "{builtin}"
+            );
+            continue;
+        }
         let answered = ratio::block_on(Arc::clone(&host).operate(
             frame.clone(),
             effect(&cancel),
