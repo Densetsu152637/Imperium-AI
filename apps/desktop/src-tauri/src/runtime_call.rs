@@ -24,7 +24,8 @@
 //! - starting or steering a turn in a session that reaches further than a plain one (a persistent
 //!   or agent-started session, or one in an environment whose own permissions allow more:
 //!   `session.send`, `session.builtin`, `session.agent_resume`, `session.agent_ask`,
-//!   `session.compare`, `session.queue`), and the
+//!   `session.compare`, `session.queue`), confirming a commit or a pull request the rules do not
+//!   already allow (`session.review_commit`, `session.review_pull_request` with `confirmed`), and the
 //!   triggers that run agents' work (`initiative.start`, `schedules.run`, `projects.message`);
 //! - `config.set` of a `phone.…`, `api.…`, `terminal.…` or `runtime.…` setting or of
 //!   `mcp.trusted_projects`, or of one that widens what agents may do (`permissions.…`,
@@ -43,7 +44,7 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, local_endpoint, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 38] = [
+const METHODS: [&str; 40] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
@@ -79,12 +80,29 @@ const METHODS: [&str; 38] = [
     "session.agent_ask",
     "session.compare",
     "session.queue",
+    "session.review_commit",
+    "session.review_pull_request",
     "initiative.start",
     "schedules.run",
     "projects.message",
 ];
 /// How long the daemon may take to answer (it starts the work and answers at once).
 const LIMIT: Duration = Duration::from_secs(60);
+/// How long a confirmed commit, or a push and `gh pr create`, may take: the daemon answers when
+/// they are done.
+const REVIEW_LIMIT: Duration = Duration::from_secs(600);
+
+/// How long `method` may take to answer.
+fn limit(method: &str) -> Duration {
+    if matches!(
+        method,
+        "session.review_commit" | "session.review_pull_request"
+    ) {
+        REVIEW_LIMIT
+    } else {
+        LIMIT
+    }
+}
 
 /// Whether `key` is a setting the daemon lets only the user change: the phone listener, the
 /// OpenAI-compatible API and the widening settings (`ACCESS_SETTINGS` and `WIDENING_SETTINGS` in
@@ -157,7 +175,7 @@ pub async fn runtime_user_call<R: Runtime>(
     // by number would answer an unrelated request.
     attached_daemon_is_local(&daemon)?;
     let mut client = connect(app.package_info().version.to_string()).await?;
-    match tokio::time::timeout(LIMIT, client.call_value(&method, params)).await {
+    match tokio::time::timeout(limit(&method), client.call_value(&method, params)).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(error)) => Err(error.to_string()),
         Err(_) => Err(format!("{method} did not answer in time")),
@@ -308,6 +326,8 @@ mod tests {
             "environments.agent_update",
             "session.compare",
             "session.queue",
+            "session.review_commit",
+            "session.review_pull_request",
         ] {
             assert!(allowed(method, &serde_json::json!({})), "{method}");
         }
