@@ -133,6 +133,8 @@ use imperium_protocol::workspaces::{
 };
 
 mod access;
+#[cfg(feature = "testing")]
+pub use access::treat_every_caller_as_the_user_for_tests;
 mod config;
 mod connectors;
 mod environments;
