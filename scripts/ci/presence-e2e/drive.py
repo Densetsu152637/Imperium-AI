@@ -293,9 +293,12 @@ class Driver:
     def start_approve(self, name, action):
         """Calls `plugin_approve` from the main window in the background; `wait()` gives the
         answer."""
+        # The app acts only for the daemon the window is attached to, named by its per-launch
+        # token (the webview's `withAttachedDaemon`): here the local daemon's, from its endpoint.
+        daemon = json.loads((HOME / "data/daemon.json").read_text())["token"]
         script = (
-            "const [name, action, done] = arguments;"
-            "window.__TAURI_INTERNALS__.invoke('plugin_approve', {name, action})"
+            "const [name, action, daemon, done] = arguments;"
+            "window.__TAURI_INTERNALS__.invoke('plugin_approve', {name, action, daemon})"
             ".then(r => done({ok: r}), e => done({error: String(e)}));"
         )
         result = {}
@@ -305,7 +308,7 @@ class Driver:
                 result["value"] = webdriver(
                     "POST",
                     f"/session/{self.session}/execute/async",
-                    {"script": script, "args": [name, action]},
+                    {"script": script, "args": [name, action, daemon]},
                     timeout=450,
                 )
             except Exception as error:  # reported by wait()
