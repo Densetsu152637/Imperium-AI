@@ -143,8 +143,8 @@ jobs:
     if: needs.detect.outputs.presence == 'true' && needs.detect.outputs.code == 'true'
     uses: ./.github/workflows/presence-e2e.yml
 
-  # Supply chain (docs/plans/code-mode.md, C1): advisories, licences and sources by cargo-deny, and
-  # the Monty pin agreeing across runtimes/monty.env, the manifests and Cargo.lock.
+  # Supply chain (docs/plans/code-mode.md, C1): advisories, licences and sources by cargo-deny, the
+  # Monty pin agreeing across runtimes/monty.env, the manifests and Cargo.lock, and the Ratio pin.
   deny:
     needs: detect
     if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
@@ -156,6 +156,13 @@ jobs:
           persist-credentials: false
       - name: Monty pin
         run: bash scripts/ci/check-monty-pin.sh
+      # One Ratio pin for the harnesses and the daemon (docs/plans/ratio-host.md, D1 and D11).
+      - name: Ratio pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/ci/test-check-ratio-pin.sh
+          bash scripts/ci/check-ratio-pin.sh
       - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
           command: check

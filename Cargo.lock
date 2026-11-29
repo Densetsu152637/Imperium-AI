@@ -2817,6 +2817,7 @@ dependencies = [
  "imperium-tools",
  "imperium-web",
  "imperium-workflow",
+ "ratio-lang",
  "reqwest",
  "serde",
  "serde_json",
@@ -5175,6 +5176,59 @@ name = "rangemap"
 version = "1.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a611d15b50743feb4c76b7d03edcb0e64f399c26961e4efe6975bc398be6aa3d"
+
+[[package]]
+name = "ratio-check"
+version = "0.5.1"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.5.1#889cc32bb667529ccd1f3f18d9b1fc7de2ca235a"
+dependencies = [
+ "ratio-names",
+ "ratio-syntax",
+]
+
+[[package]]
+name = "ratio-eval"
+version = "0.5.1"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.5.1#889cc32bb667529ccd1f3f18d9b1fc7de2ca235a"
+dependencies = [
+ "ratio-check",
+ "ratio-ir",
+]
+
+[[package]]
+name = "ratio-ir"
+version = "0.5.1"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.5.1#889cc32bb667529ccd1f3f18d9b1fc7de2ca235a"
+dependencies = [
+ "ratio-check",
+ "ratio-names",
+ "ratio-syntax",
+]
+
+[[package]]
+name = "ratio-lang"
+version = "0.5.1"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.5.1#889cc32bb667529ccd1f3f18d9b1fc7de2ca235a"
+dependencies = [
+ "ratio-check",
+ "ratio-eval",
+ "ratio-ir",
+ "ratio-names",
+ "ratio-syntax",
+]
+
+[[package]]
+name = "ratio-names"
+version = "0.5.1"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.5.1#889cc32bb667529ccd1f3f18d9b1fc7de2ca235a"
+dependencies = [
+ "ratio-syntax",
+]
+
+[[package]]
+name = "ratio-syntax"
+version = "0.5.1"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.5.1#889cc32bb667529ccd1f3f18d9b1fc7de2ca235a"
 
 [[package]]
 name = "raw-window-handle"
