@@ -349,8 +349,8 @@ llama.cpp has no updater of its own, so Imperium updates it, only when the user 
   keep the old build; new loads use the new one. The old build stays for rollback
   (`imperium runtime use --build <old>`, which switches back without downloading) and at most
   two builds are kept: the one in use and the one before it.
-- **Who may start it.** `runtime.install`, `runtime.update` and `runtime.set_server` are
-  answered only to a process of the user's own on the local socket (the same check as an
+- **Who may start it.** `runtime.install`, `runtime.update`, `runtime.update_external` and
+  `runtime.set_server` are answered only to a process of the user's own on the local socket (the same check as an
   extension grant, `peer::may_grant`): not an agent's shell, a mod, a paired phone, a connection
   over TCP, or a server. The desktop app makes these calls itself (`user_call`), and the
   CLI from the user's own terminal. An agent's `imperium runtime install|update|use` (a path or

@@ -1969,7 +1969,9 @@ to the running daemon at once ([04](04-models-and-routing.md#setting-up-models-f
   *Choose file…* opens the native file picker for your own; *Stop using my llama-server* drops
   a custom server. When an update is available
   ([llama.cpp updates](04-models-and-routing.md#llamacpp-updates)) the card says so: *Update*
-  runs the package manager's upgrade and shows its output (`runtime.update_progress`); *Use
+  runs the package manager's upgrade (`runtime.update_external`, through the app's own
+  `user_call` command, since only the user's own process may replace that binary) and shows its
+  output (`runtime.update_progress`); *Use
   Imperium's build instead* installs the official build for a folder Imperium does not modify.
   When the server in use changes, the model listing is read again.
 - **Choosing a local model without a runtime.** When no `llama-server` is there

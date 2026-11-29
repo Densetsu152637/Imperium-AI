@@ -173,9 +173,21 @@ impl Connection {
                     }
                 },
             ),
+            // A package manager's upgrade replaces the binary of the user's own llama-server:
+            // the user's own call too.
             RuntimeUpdateExternal::NAME => {
                 call_later::<RuntimeUpdateExternal, _>(c.params.take(), c.later, |_| {
-                    crate::llama_runtime::update_external(Arc::clone(&self.state))
+                    let state = Arc::clone(&self.state);
+                    let peer = self.peer;
+                    let daemon_pid = self.daemon_pid;
+                    async move {
+                        crate::onboarding::require_local_on(
+                            &state,
+                            "updating the llama.cpp runtime",
+                        )?;
+                        local_user(&state, peer, daemon_pid, "updating llama-server").await?;
+                        crate::llama_runtime::update_external(state).await
+                    }
                 })
             }
             HfFiles::NAME => call_later::<HfFiles, _>(c.params.take(), c.later, |params| {

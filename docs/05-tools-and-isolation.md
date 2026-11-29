@@ -1048,12 +1048,14 @@ answers:
   user's own on the local socket (not a descendant of the daemon, not marked as one, never on a
   server): `config.set` of those `runtime.*` keys (a null value, which unsets, included),
   `runtime.set_server` (a path, or back to the installed runtime), `runtime.install`,
-  `runtime.update`, and `models.set_config` that saves any `extra_args` (a dry run saves nothing
-  and is not held back). So an agent, a mod, a phone or a client over TCP cannot make them even
+  `runtime.update`, `runtime.update_external` (a package manager's upgrade, which replaces the
+  binary of the user's own `llama-server`), and `models.set_config` that saves any `extra_args`
+  (a dry run saves nothing and is not held back). So an agent, a mod, a phone or a client over TCP cannot make them even
   by calling the RPC. The desktop app's webview is a loopback TCP client, so its settings window,
-  the Local models panel's downloads and "Use this llama-server", and the model dialog's save
-  make these calls through the app's own `user_call` command, which sends them over the local
-  socket (only those five methods, only from the app's own windows). `runtime.check_update` only
+  the Local models panel's downloads, its *Update* of a package manager's install and "Use this
+  llama-server", and the model dialog's save make these calls through the app's own `user_call`
+  command, which sends them over the local socket (only those six methods, only from the app's
+  own windows). `runtime.check_update` only
   reads the latest release and stays open; `imperium runtime status` runs its daily, cached
   check.
 - `imperium env set-runtime …`, which changes an environment's isolation and pulls images.

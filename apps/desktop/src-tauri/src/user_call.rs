@@ -6,7 +6,8 @@
 //! `config.set` of a runtime binary, path, argument or update-policy key or of
 //! `mcp.trusted_projects`, `runtime.set_server` (choosing the `llama-server` models start with),
 //! `runtime.install` and `runtime.update` (the Local models panel's llama.cpp downloads, which it
-//! shows with their source, size and SHA-256 digests before it calls), and `models.set_config`
+//! shows with their source, size and SHA-256 digests before it calls), `runtime.update_external`
+//! (a package manager's upgrade of the user's own `llama-server`), and `models.set_config`
 //! with `extra_args`. So the webview asks this command to make the call instead, and the command
 //! checks four things before it sends anything:
 //!
@@ -32,6 +33,7 @@ const ALLOWED: &[&str] = &[
     "runtime.set_server",
     "runtime.install",
     "runtime.update",
+    "runtime.update_external",
     "models.set_config",
 ];
 
@@ -82,6 +84,7 @@ mod tests {
             "runtime.set_server",
             "runtime.install",
             "runtime.update",
+            "runtime.update_external",
             "models.set_config",
         ] {
             assert!(allowed(method), "{method}");
@@ -94,7 +97,7 @@ mod tests {
             "mods.install",
             "runtime.status",
             "runtime.check_update",
-            "runtime.update_external",
+            "runtime.update_external ",
             "models.download",
             "CONFIG.SET",
             "config.set ",
