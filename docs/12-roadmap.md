@@ -1008,6 +1008,23 @@ and `environments.agent_update` (protocol 0.28)
     ([item 67](#next-in-order)). An eval through `imperium run --headless --json` measures
     definition and API-signature accuracy and the unnecessary-call rate, with and without the
     tool; the server stays only if it helps.
+<!-- markdownlint-disable-next-line MD029 -->
+70. **Imperium Cloud: one key, centralised billing** (planned). An opt-in hosted service (user
+    decision 2026-11-29): one Imperium key and one prepaid balance reach hosted models from many
+    providers through an OpenAI-compatible gateway, as OpenRouter does. Local models stay the
+    default, and nothing contacts the cloud until the user signs in. The app adds an `imperium`
+    endpoint kind on the existing Chat Completions client, device sign-in with the key kept only
+    in the OS keychain (redacted everywhere else), a catalogue whose models enter routing only
+    when the user adds them, usage and balance panels, and hard caps on both sides: local caps
+    checked before every call, and cloud caps on the key that nothing on the machine can raise.
+    Sign-in, sign-out, raising caps and top-ups are for the desktop app or the user's own
+    process alone; agents may only lower caps. The cloud side, in a new private repository,
+    starts as one Rust service (gateway, append-only ledger with reservations, accounts,
+    hosted-checkout payments, abuse limits, admin console) and splits later. No prompt or
+    response is stored; a no-training data policy is the default and zero data retention is
+    opt-in. Client stages run against a fake gateway. The paid launch waits on the user's
+    business and legal decisions, provider resale terms first
+    ([plan](plans/imperium-cloud.md)).
 
 Custom agents come from Imperium's own open-weight model (Princeps, run under the Emperor and
 Consul harness profiles, [item 67](#next-in-order)), or from agent files
