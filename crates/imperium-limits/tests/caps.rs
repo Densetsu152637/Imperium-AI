@@ -214,9 +214,10 @@ async fn an_allocation_bomb_is_stopped_at_its_cap() {
     } else if cfg!(windows) {
         // The job checks its limit against each commit request, but its peak
         // (`PeakJobMemoryUsed`) also counts what the kernel charges without one (page tables,
-        // stack pages): it read 1.25 MiB over the limit on the runner. 2 MiB of slack is far
-        // under the probe's 64 MiB step, so a limit that let one more step through still fails.
-        assert!(peak <= cap + 2 * MIB, "peak {peak} over the cap {cap}");
+        // stack pages): it read 1.2 to 2.5 MiB over the limit on the runners. 8 MiB of slack is
+        // far under the probe's 64 MiB step, so a limit that let one more step through still
+        // fails.
+        assert!(peak <= cap + 8 * MIB, "peak {peak} over the cap {cap}");
     } else {
         assert!(peak <= cap, "peak {peak} over the cap {cap}");
     }
@@ -468,10 +469,12 @@ async fn unenforced_group_caps_are_reported() {
         tasks: Some(512),
         ..Caps::default()
     };
-    let mut all = vec![limits("groups")];
+    // Each host's mechanism with no total caps, and on Linux the fallback with them.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut all: Vec<(Limits, bool)> = limits("groups").map(|l| (l, false)).into_iter().collect();
     #[cfg(target_os = "linux")]
-    all.push(Some(fallback(caps)));
-    for limits in all.into_iter().flatten() {
+    all.push((fallback(caps), true));
+    for (limits, total) in all {
         limits.set_session("s", caps).unwrap();
         let kinds: &[Limit] = match limits.mechanism() {
             imperium_limits::Mechanism::Job => &[Limit::Tasks],
@@ -479,9 +482,14 @@ async fn unenforced_group_caps_are_reported() {
             _ => &[Limit::Memory, Limit::Processes, Limit::Tasks],
         };
         let mut expected = Vec::new();
-        for group in ["session:s", "total"] {
+        let groups: &[&str] = if total {
+            &["session:s", "total"]
+        } else {
+            &["session:s"]
+        };
+        for group in groups {
             for kind in kinds {
-                expected.push((group.to_owned(), *kind));
+                expected.push(((*group).to_owned(), *kind));
             }
         }
         let mut found = limits.not_enforced_groups();
@@ -506,6 +514,7 @@ fn fallback(total: Caps) -> Limits {
 /// on Linux, the poll on macOS.
 #[cfg(unix)]
 fn unix_mechanisms(test: &str) -> Vec<Limits> {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut all: Vec<Limits> = limits(test).into_iter().collect();
     #[cfg(target_os = "linux")]
     all.push(fallback(Caps::default()));
