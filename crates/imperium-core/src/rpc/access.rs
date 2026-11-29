@@ -14,6 +14,19 @@ pub(super) fn user_only_setting(key: &str) -> bool {
     })
 }
 
+/// For tests in other crates that drive the daemon over loopback TCP standing in for the user's
+/// own command (the CLI's): every caller passes [`Connection::user_only`]. There is no such
+/// switch in a release build.
+#[cfg(feature = "testing")]
+static EVERY_CALLER_IS_THE_USER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Turns [`EVERY_CALLER_IS_THE_USER`] on or off, for the whole process.
+#[cfg(feature = "testing")]
+pub fn treat_every_caller_as_the_user_for_tests(on: bool) {
+    EVERY_CALLER_IS_THE_USER.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// What a refused caller is told to do instead.
 const USE_YOUR_OWN: &str = "run the `imperium` command from your own terminal, or use the \
      desktop app";
@@ -85,7 +98,9 @@ impl Connection {
             return Err(forbidden(format!("a paired device cannot {what}")));
         }
         #[cfg(feature = "testing")]
-        if self.desktop_app_for_tests {
+        if self.desktop_app_for_tests
+            || EVERY_CALLER_IS_THE_USER.load(std::sync::atomic::Ordering::SeqCst)
+        {
             return Ok(());
         }
         let Some((pid, accepted_at)) = self.peer else {
