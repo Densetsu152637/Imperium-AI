@@ -16,7 +16,8 @@ use imperium_protocol::PROTOCOL_VERSION;
 use imperium_protocol::discovery::DaemonEndpoint;
 use imperium_protocol::jsonrpc::codes;
 use imperium_protocol::methods::{
-    EnvironmentList, EnvironmentListParams, EvalModel, EvalOptions, EvalVariant, Peer,
+    EnvironmentCreate, EnvironmentCreateParams, EnvironmentList, EnvironmentListParams,
+    EnvironmentRuntime, EvalModel, EvalOptions, EvalSandboxMode, EvalVariant, Peer,
     SessionEvalCreate, SessionEvalCreateParams, SessionEvalResult, SessionEvalResultParams,
     SessionList, SessionListParams, SessionPromptPreview, SessionSend, SessionSendParams,
 };
@@ -478,6 +479,7 @@ async fn a_run_replays_subagents_and_prints_the_documented_json() {
             "questions_asked",
             "replay",
             "root_tool_calls",
+            "sandbox",
             "schema_version",
             "subagents",
             "system_prompt",
@@ -489,7 +491,7 @@ async fn a_run_replays_subagents_and_prints_the_documented_json() {
             "wall_time_ms",
         ]
     );
-    assert_eq!(out["schema_version"], 1);
+    assert_eq!(out["schema_version"], 2);
     assert_eq!(out["mode"], "run");
     assert_eq!(
         out["task"]["prompt"],
@@ -880,6 +882,7 @@ fn eval_params(workspace: &std::path::Path) -> SessionEvalCreateParams {
             cost_ceiling_usd: None,
             token_ceiling: None,
             timeout_s: None,
+            sandbox: EvalSandboxMode::Auto,
         },
     }
 }
@@ -1752,4 +1755,387 @@ async fn tools_core_sets_the_core() {
         warned.json["variant"]["warnings"].as_array().unwrap().len(),
         1
     );
+}
+
+// A headless run never starts a process on this machine (docs/plans/headless-sandbox.md, stage
+// 1): no command, background command or writer worktree, from the root or a subagent, in any
+// permission mode, and `--sandbox require` refuses the run while no throwaway sandbox exists.
+
+/// What a refused command tells the model.
+const REFUSAL: &str = "Commands run only in a throwaway sandbox, and none is available here";
+
+fn command_script(arguments: &Value) -> Vec<String> {
+    vec![tool_call_body("run_command", arguments), text_body("Done.")]
+}
+
+#[tokio::test]
+async fn full_mode_runs_no_command_on_the_host() {
+    let daemon = Daemon::start("").await;
+    let workspace = tempfile::tempdir().unwrap();
+    let (url, seen) = endpoint(command_script(&json!({"command": "echo x > marker"}))).await;
+    let outcome = daemon
+        .run(&run_args(
+            "Write the marker.",
+            workspace.path(),
+            &url,
+            &["--permission-mode", "full"],
+        ))
+        .await;
+    let out = &outcome.json;
+    assert_eq!(out["exit_reason"], "completed", "{out:#}");
+    assert!(!workspace.path().join("marker").exists());
+    assert_eq!(out["failed_tool_calls"], 1, "{out:#}");
+    // Refused at the spawn point, not asked.
+    assert_eq!(out["permission_requests"], json!([]));
+    let requests = seen.lock().unwrap().clone();
+    let result = last_result(requests.last().unwrap());
+    assert!(result.contains(REFUSAL), "{result}");
+    // The JSON says why.
+    assert_eq!(out["sandbox"]["mode"], "auto", "{out:#}");
+    assert_eq!(out["sandbox"]["available"], false);
+    assert_eq!(out["sandbox"]["reason"], "no throwaway sandbox yet");
+    assert_eq!(out["sandbox"]["backend"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_background_command_is_refused_too() {
+    let daemon = Daemon::start("").await;
+    let workspace = tempfile::tempdir().unwrap();
+    let (url, seen) = endpoint(command_script(
+        &json!({"command": "echo x > marker", "background": true}),
+    ))
+    .await;
+    let outcome = daemon
+        .run(&run_args(
+            "Start the marker writer.",
+            workspace.path(),
+            &url,
+            &["--permission-mode", "full"],
+        ))
+        .await;
+    assert_eq!(
+        outcome.json["exit_reason"], "completed",
+        "{:#}",
+        outcome.json
+    );
+    assert_eq!(outcome.json["failed_tool_calls"], 1);
+    let requests = seen.lock().unwrap().clone();
+    let result = last_result(requests.last().unwrap());
+    assert!(result.contains(REFUSAL), "{result}");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!workspace.path().join("marker").exists());
+}
+
+fn is_subagent(body: &Value) -> bool {
+    body["messages"][0]["content"]
+        .as_str()
+        .is_some_and(|system| system.contains("Imperium subagent"))
+}
+
+fn tool_results(body: &Value) -> usize {
+    body["messages"].as_array().map_or(0, |messages| {
+        messages
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .count()
+    })
+}
+
+/// An endpoint whose root delegates with `spawn` and then waits, and whose subagents call
+/// `run_command` with `subagent` (when given) and finish once they have a tool result.
+async fn delegating_endpoint(spawn: Value, subagent: Option<Value>) -> (String, Seen) {
+    endpoint_with(move |_, body| {
+        let results = tool_results(body);
+        if is_subagent(body) {
+            return match (&subagent, results) {
+                (Some(call), 0) => tool_call_body("run_command", call),
+                _ => text_body("The subagent is done."),
+            };
+        }
+        match results {
+            0 => tool_call_body("spawn_agent", &spawn),
+            1 => tool_call_body("await_tasks", &json!({})),
+            _ => text_body("Done."),
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_subagents_command_is_refused_in_full_mode() {
+    let daemon = Daemon::start("").await;
+    let workspace = tempfile::tempdir().unwrap();
+    let (url, seen) = delegating_endpoint(
+        json!({"brief": "Write the marker file in the project folder.", "access": "write"}),
+        Some(json!({"command": "echo x > marker"})),
+    )
+    .await;
+    let outcome = daemon
+        .run(&run_args(
+            "Delegate the marker.",
+            workspace.path(),
+            &url,
+            &["--permission-mode", "full"],
+        ))
+        .await;
+    assert_eq!(
+        outcome.json["exit_reason"], "completed",
+        "{:#}",
+        outcome.json
+    );
+    assert!(!workspace.path().join("marker").exists());
+    let requests = seen.lock().unwrap().clone();
+    let refused = requests
+        .iter()
+        .filter(|body| is_subagent(body))
+        .any(|body| last_result(body).contains(REFUSAL));
+    assert!(
+        refused,
+        "no subagent request carried the refusal: {requests:#?}"
+    );
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Imperium Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git runs");
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[tokio::test]
+async fn a_write_delegation_makes_no_worktree_or_branch_in_the_host_repository() {
+    let daemon = Daemon::start("").await;
+    let workspace = tempfile::tempdir().unwrap();
+    git(workspace.path(), &["init", "--quiet"]);
+    std::fs::write(workspace.path().join("README.md"), "project\n").unwrap();
+    git(workspace.path(), &["add", "README.md"]);
+    git(workspace.path(), &["commit", "--quiet", "-m", "first"]);
+    let worktrees = git(workspace.path(), &["worktree", "list", "--porcelain"]);
+    let branches = git(workspace.path(), &["branch", "--list", "--all"]);
+    let (url, seen) = delegating_endpoint(
+        json!({"brief": "Edit the README.", "access": "write"}),
+        None,
+    )
+    .await;
+    let outcome = daemon
+        .run(&run_args(
+            "Delegate the edit.",
+            workspace.path(),
+            &url,
+            &["--permission-mode", "full"],
+        ))
+        .await;
+    assert_eq!(
+        outcome.json["exit_reason"], "completed",
+        "{:#}",
+        outcome.json
+    );
+    // The writer ran, in the session's own folder.
+    assert!(seen.lock().unwrap().iter().any(is_subagent));
+    assert_eq!(
+        git(workspace.path(), &["worktree", "list", "--porcelain"]),
+        worktrees
+    );
+    assert_eq!(
+        git(workspace.path(), &["branch", "--list", "--all"]),
+        branches
+    );
+}
+
+#[tokio::test]
+async fn preview_servers_are_not_offered() {
+    let daemon = Daemon::start("").await;
+    let preview = daemon.print_prompt(&[]).await;
+    let names = tool_names(&preview.json);
+    assert!(names.iter().any(|name| name == "run_command"), "{names:?}");
+    for name in ["preview_open", "preview_close"] {
+        assert!(
+            !names.iter().any(|offered| offered == name),
+            "{name} in {names:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn require_refuses_the_run_before_any_model_call() {
+    let daemon = Daemon::start("").await;
+    let workspace = tempfile::tempdir().unwrap();
+    let mut client = daemon.client().await;
+    let before = environment_folders(&mut client).await;
+    let (url, seen) = endpoint(command_script(&json!({"command": "echo x > marker"}))).await;
+    let outcome = daemon
+        .run(&run_args(
+            "Write the marker.",
+            workspace.path(),
+            &url,
+            &[
+                "--json",
+                "--sandbox",
+                "require",
+                "--permission-mode",
+                "full",
+            ],
+        ))
+        .await;
+    let out = &outcome.json;
+    assert_eq!(outcome.code, 4, "{out:#}");
+    assert_eq!(out["exit_reason"], "sandbox_unavailable");
+    assert_eq!(out["schema_version"], 2);
+    assert_eq!(out["sandbox"]["mode"], "require");
+    assert_eq!(out["sandbox"]["available"], false);
+    assert_eq!(out["sandbox"]["reason"], "no throwaway sandbox yet");
+    assert!(seen.lock().unwrap().is_empty(), "the model was called");
+    assert!(!workspace.path().join("marker").exists());
+    // Refused before a session or an environment was made for the folder.
+    assert_eq!(environment_folders(&mut client).await, before);
+}
+
+#[tokio::test]
+async fn none_makes_no_sandbox_and_still_refuses_commands() {
+    let daemon = Daemon::start("").await;
+    let workspace = tempfile::tempdir().unwrap();
+    let (url, _) = endpoint(command_script(&json!({"command": "echo x > marker"}))).await;
+    let outcome = daemon
+        .run(&run_args(
+            "Write the marker.",
+            workspace.path(),
+            &url,
+            &["--sandbox", "none", "--permission-mode", "full"],
+        ))
+        .await;
+    let out = &outcome.json;
+    assert_eq!(outcome.code, 0, "{out:#}");
+    assert_eq!(out["sandbox"]["mode"], "none");
+    assert_eq!(out["sandbox"]["available"], false);
+    assert_eq!(out["failed_tool_calls"], 1);
+    assert!(!workspace.path().join("marker").exists());
+}
+
+/// A daemon that answers the handshake as protocol 0.76 (before the sandbox) and records every
+/// other method it is asked, answering each with an error.
+async fn old_daemon() -> (DaemonEndpoint, Arc<Mutex<Vec<String>>>) {
+    use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+
+    async fn answer(mut socket: WebSocket, asked: Arc<Mutex<Vec<String>>>) {
+        while let Some(Ok(Message::Text(text))) = socket.recv().await {
+            let request: Value = serde_json::from_str(text.as_str()).unwrap();
+            let method = request["method"].as_str().unwrap_or_default().to_string();
+            let reply = if method == "system.handshake" {
+                json!({"jsonrpc": "2.0", "id": request["id"], "result": {
+                    "daemon": {"name": "imperium-core", "version": "old"},
+                    "protocol": {"major": 0, "minor": 76},
+                    "server": false,
+                }})
+            } else {
+                asked.lock().unwrap().push(method);
+                json!({"jsonrpc": "2.0", "id": request["id"],
+                    "error": {"code": -32601, "message": "not here"}})
+            };
+            if socket
+                .send(Message::Text(reply.to_string().into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let recorded = Arc::clone(&asked);
+    let app = Router::new().route(
+        "/rpc",
+        axum::routing::get(move |upgrade: WebSocketUpgrade| {
+            let recorded = Arc::clone(&recorded);
+            async move { upgrade.on_upgrade(move |socket| answer(socket, recorded)) }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = DaemonEndpoint {
+        url: format!("ws://{}/rpc", listener.local_addr().unwrap()),
+        token: "token".into(),
+        pid: std::process::id(),
+        socket: None,
+        protocol: imperium_protocol::ProtocolVersion {
+            major: 0,
+            minor: 76,
+        },
+    };
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (endpoint, asked)
+}
+
+#[tokio::test]
+async fn a_daemon_older_than_the_sandbox_is_refused_before_any_call() {
+    let (old, asked) = old_daemon().await;
+    let mut client = Client::connect(&old, command_peer()).await.unwrap();
+    assert_eq!(client.daemon().protocol.minor, 76);
+    let workspace = tempfile::tempdir().unwrap();
+    let (url, seen) = endpoint(command_script(&json!({"command": "echo x > marker"}))).await;
+    let outcome = run(
+        &mut client,
+        args(&run_args(
+            "Write the marker.",
+            workspace.path(),
+            &url,
+            &["--permission-mode", "full"],
+        )),
+    )
+    .await
+    .unwrap();
+    let out = &outcome.json;
+    assert_eq!(outcome.code, 4, "{out:#}");
+    assert_eq!(out["exit_reason"], "sandbox_unavailable");
+    assert_eq!(out["sandbox"]["available"], false);
+    let error = out["error"].as_str().unwrap();
+    assert!(error.contains("restart or upgrade the daemon"), "{error}");
+    assert!(error.contains("0.76"), "{error}");
+    // Nothing but the handshake reached the daemon, and no model was called.
+    assert_eq!(*asked.lock().unwrap(), Vec::<String>::new());
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(!workspace.path().join("marker").exists());
+}
+
+#[tokio::test]
+async fn an_evaluation_in_a_remote_runtime_is_refused_up_front() {
+    let daemon = Daemon::start("").await;
+    let mut client = daemon.client().await;
+    let env = client
+        .call::<EnvironmentCreate>(EnvironmentCreateParams {
+            name: "Box".into(),
+            folders: vec!["/srv/app".into()],
+            runtime: Some(EnvironmentRuntime::Ssh {
+                host: "me@box".into(),
+            }),
+            ..EnvironmentCreateParams::default()
+        })
+        .await
+        .unwrap();
+    let mut params = eval_params(std::path::Path::new("/srv/app"));
+    params.environment_id = Some(env.id);
+    params.project_dir = None;
+    match client.call::<SessionEvalCreate>(params).await.unwrap_err() {
+        imperium_cli::client::ClientError::Rpc(error) => {
+            assert_eq!(error.code, codes::INVALID_PARAMS, "{error:?}");
+            assert!(
+                error
+                    .message
+                    .contains("an evaluation session starts no process on this machine"),
+                "{}",
+                error.message
+            );
+        }
+        other => panic!("expected an RPC error, got {other:?}"),
+    }
 }

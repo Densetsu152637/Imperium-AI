@@ -34,7 +34,8 @@ toml = "1.2.1"
 workspace = true
 
 [dev-dependencies]
-axum = "0.8.9"
+# `ws` for the old daemon a test stands up (imperium-core turns it on in this build anyway).
+axum = { version = "0.8.9", features = ["ws"] }
 imperium-core = { path = "../imperium-core", features = ["testing"] }
 imperium-github = { path = "../imperium-github", features = ["test-host"] }
 imperium-github-fake = { path = "../imperium-github-fake" }

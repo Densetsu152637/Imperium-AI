@@ -461,6 +461,23 @@ impl DaemonState {
             &settings.isolation,
             fixed_rules,
         )?;
+        // An evaluation session (a headless run) never starts a process on this machine, in any
+        // permission mode and any tier: its commands run only in a throwaway sandbox, and none
+        // exists yet (docs/plans/headless-sandbox.md). The flag is on the workspace, so every
+        // subagent's workspace and every background command has it too.
+        if eval.is_some() {
+            workspace = workspace.without_host_processes();
+            // A remote runtime's folders are reached only through its client, a process on
+            // this machine, so every tool would fail mid-run: refused before the session starts.
+            if workspace.runtime().is_some() {
+                return Err(CreateError::Runtime(format!(
+                    "an evaluation session starts no process on this machine, and this \
+                     environment's folders are reached only through one ({}): run the \
+                     evaluation on a local folder",
+                    workspace.isolation_label()
+                )));
+            }
+        }
         // A session bound to an agent is limited by the agent's profile, and fails closed.
         let bound = options.agent_id.as_deref().map(|agent_id| {
             self.agent_profile(
@@ -802,8 +819,10 @@ impl DaemonState {
             .join("sessions")
             .join(format!("{id}.jsonl"));
         // Writer subagents started with `access: "write"` get worktrees of their own (local
-        // folders only, and not for a read-only mount).
-        let workspace = if remote || options.read_only {
+        // folders only, and not for a read-only mount). Not in an evaluation session: making one
+        // runs `git worktree add` (and later `git add -A`) in the host repository, whose filter
+        // drivers git would run; its writers share the session's folder instead.
+        let workspace = if remote || options.read_only || eval.is_some() {
             workspace
         } else {
             workspace.with_writer_trees(Arc::new(crate::writers::GitWriterTrees::new(

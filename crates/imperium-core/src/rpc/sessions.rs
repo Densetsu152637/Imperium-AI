@@ -539,6 +539,11 @@ impl Connection {
         params: SessionEvalCreateParams,
     ) -> Result<(SessionCreateResult, broadcast::Receiver<AgentEvent>), ErrorObject> {
         self.eval_forbidden()?;
+        // `--sandbox require` with no throwaway sandbox: refused before a session (and so a
+        // model call) exists.
+        if let Some(refusal) = crate::eval::sandbox_refusal(&params.options) {
+            return Err(refusal);
+        }
         let prepared = crate::eval::Prepared::new(&params.options, false)
             .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))?;
         let (session, events) = self
