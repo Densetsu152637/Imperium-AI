@@ -214,6 +214,8 @@ pub struct World {
     pub clone: PathBuf,
     pub extra: String,
     pub root: tempfile::TempDir,
+    /// The commit of `origin` GitHub was last told is the pull request's head.
+    synced: std::sync::Mutex<String>,
 }
 
 impl World {
@@ -225,7 +227,8 @@ impl World {
         let model = fake_model(script).await;
         let fake = FakeGithub::start(TOKEN).await;
         fake.add_repo(REPO);
-        fake.add_pr(REPO, 7, "Add the thing", "feature", "abc123");
+        let head = git(&origin, &["rev-parse", "feature"]);
+        fake.add_pr(REPO, 7, "Add the thing", "feature", &head);
         for (login, permission) in [("me", "admin"), ("alice", "write"), ("bob", "read")] {
             fake.set_collaborator(REPO, login, permission);
         }
@@ -239,6 +242,7 @@ impl World {
             clone,
             extra,
             root,
+            synced: std::sync::Mutex::new(head),
         };
         world.daemon.pr_monitor().attach(world.github());
         world
@@ -272,7 +276,19 @@ impl World {
             .0
     }
 
+    /// Tells GitHub the commit `origin` is at when it moved (a push elsewhere, or the daemon's):
+    /// the daemon refuses a branch that is not the commit GitHub reports.
+    pub fn sync_head(&self) {
+        let now = self.origin_head();
+        let mut synced = self.synced.lock().unwrap();
+        if *synced != now {
+            self.fake.set_head_sha(REPO, 7, &now);
+            *synced = now;
+        }
+    }
+
     pub async fn poll(&self, poll: Poll) {
+        self.sync_head();
         match poll {
             Poll::Monitor => {
                 self.daemon.pr_monitor().poll(&self.daemon, true).await;
@@ -427,6 +443,7 @@ impl World {
             clone,
             extra,
             root,
+            synced,
         } = self;
         drop((notices, old));
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -440,6 +457,7 @@ impl World {
             clone,
             extra,
             root,
+            synced,
         };
         world.daemon.pr_monitor().attach(world.github());
         world
