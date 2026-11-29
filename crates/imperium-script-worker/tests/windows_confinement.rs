@@ -271,10 +271,7 @@ async fn a_low_worker_cannot_write_read_the_daemons_files_reach_the_daemon_or_sp
     // the test's own loopback listener (which the kernel would answer without an accept) the
     // container's connection is dropped, so it times out rather than being refused outright;
     // outside the machine it is refused: `WSAEACCES`.
-    assert!(
-        seen["connect"].contains("os error 10013") || seen["connect"].contains("TimedOut"),
-        "loopback: {seen:?}"
-    );
+    assert!(seen["connect"].contains("TimedOut"), "loopback: {seen:?}");
     assert!(
         seen["connect_remote"].contains("os error 10013"),
         "outside the machine: {seen:?}"
