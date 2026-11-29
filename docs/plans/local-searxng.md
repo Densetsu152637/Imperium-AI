@@ -1,10 +1,12 @@
 # Plan: local web search through SearXNG
 
-Revision: 2026-11-29, revision 3, written against `experimental` at `16265aff` (last updated).
-Revision 3 fixes the delta review's two waitress-mode defects and adds its three improvements;
-see [revision 3 changes](#revision-3-changes). Revision 2 folded in the plan-gate critic's
+Revision: 2026-11-29, revision 4, written against `experimental` at `16265aff` (last updated).
+Revision 4 makes two corrections from review round 3: `-I` and the launcher's `sys.path`
+insert, and the launcher refresh from the running binary (D2, D4). Revision 3 fixed the delta
+review's two waitress-mode defects and added its three improvements; see
+[revision 3 changes](#revision-3-changes). Revision 2 folded in the plan-gate critic's
 findings ([revision 2 changes](#revision-2-changes)). Revision 1 was `ebef150a`, revision 2
-`5f896bf7`.
+`5f896bf7`, revision 3 `833eb5a3`.
 Status: planned; no stage started. Roadmap [item 70](../12-roadmap.md#next-in-order).
 
 **User decision (2026-11-29, settled).** "Yeah let's get searxng locally. I do not want any
@@ -170,8 +172,14 @@ The install, which runs only in the daemon and only for the user's own call (D7)
    against `SEARXNG_ARCHIVE_SHA256` and unpacked under the llama.cpp extraction rules (no `..`,
    no absolute names, no devices, bounded size and entry count) into `<commit12>/src`. The
    launcher `runtimes/searxng/imperium_searxng.py`, embedded in the Imperium binary, is written
-   to `<commit12>/imperium_searxng.py`. Its SHA-256 is recorded in `managed.json` and checked
-   before each launch.
+   to `<commit12>/imperium_searxng.py`, and its SHA-256 is recorded in `managed.json`.
+   **Before each launch**, the daemon compares that file against the launcher embedded in the
+   *running* Imperium binary, not against the hash recorded at install. On a mismatch, it
+   rewrites `<commit12>/imperium_searxng.py` from the embedded copy and updates the hash in
+   `managed.json`, then launches. A mismatch means an Imperium update changed the launcher, or
+   the file was altered. The launcher is Imperium's own code, so this needs no download and no
+   new consent. The rewrite goes through a temporary file and a rename, so it is never half
+   written.
 3. **Python and packages.** `uv --no-config venv --python 3.12 <commit12>/venv` (uv may download
    a Python build, which it verifies against checksums in its own download metadata; the prompt
    says so), then
@@ -289,11 +297,14 @@ arrives with an Imperium update and is offered, never applied by itself.**
   - The launch id is random per launch. The launcher accepts it and otherwise ignores it.
   - The launcher is kept per commit, beside `src/` and `venv/`, and not in `run/`. It is copied
     there at install and is covered by the install's record.
-  - `-I` (isolated mode) drops the working folder and the user's site folder from `sys.path`,
-    so `python -I -m imperium_searxng` from `run/` could not import the launcher. Running the
-    script by absolute path puts the script's own folder on `sys.path` and nothing else outside
-    the venv.
-  - The launcher then sets the server's working directory to its own folder (D1). No server
+  - `-I` (isolated mode) implies `-E`, `-P` and `-s`. It ignores `PYTHON*` variables, puts
+    neither the working folder nor the script's folder on `sys.path`, and drops the user's site
+    folder. So the launcher's first statement inserts its own folder
+    (`os.path.dirname(os.path.abspath(__file__))`) at `sys.path[0]`, before it imports anything
+    of its own or starts either server. Nothing else outside the venv is added.
+  - The launcher then sets the server's working directory to its own folder (D1). Granian's
+    spawned workers import `imperium_searxng:app` through that `working_dir`, or through the
+    same `sys.path` insert in the worker; stage 1 confirms which, under `-I`. No server
     CLI sees the marker, so an option a server does not know can never fail the start.
   - The process's working folder is `<data>/runtimes/searxng/run/`, which holds `settings.yml`,
     `instance.json` and `suspensions.json`. The child runs in a cap unit of a new
@@ -766,10 +777,12 @@ Smallest first. Each stage is one PR to `experimental`, CI green ("CI gate") bef
 - Status: pending.
 - Handoff notes: no Rust in this stage. Confirm the signature of Granian's Python API
   (`granian.Granian`, and its `address`, `port`, `interface`, `workers`, `blocking_threads` and
-  `working_dir` parameters and `serve()`) at the pinned Granian version. Confirm that spawned
-  workers import `imperium_searxng:app` with `working_dir` set, on Windows. Confirm that
-  `python -I <absolute path>/imperium_searxng.py` imports the launcher's own folder under both
-  `--serve` values. Check whether
+  `working_dir` parameters and `serve()`) at the pinned Granian version. Confirm that, under
+  `python -I`, Granian's spawned workers import `imperium_searxng:app` on all three OSes
+  (Windows spawns rather than forks). The import works either through `working_dir` or through
+  the launcher's own `sys.path[0]` insert repeated in the worker; record which one works.
+  `-I` puts neither the working folder nor the script's folder on `sys.path`, so the launcher's
+  insert is what makes its own imports work under both `--serve` values. Check whether
   `searx.search.initialize(check_network=True)` makes network requests at start with only
   `json_engine` on. If it does, list them in D7. Stage 2's egress check then enforces the
   result.
@@ -881,6 +894,10 @@ Smallest first. Each stage is one PR to `experimental`, CI green ("CI gate") bef
     with the same name but no marker;
   - the launch command line is golden for both `--serve` values: the venv python, `-I`, the
     launcher's absolute path under `<commit12>/`, and the marker;
+  - **the updated launcher.** An installed `<commit12>/imperium_searxng.py` that differs from
+    the running binary's embedded launcher (an older version, and separately a tampered one) is
+    rewritten from the embedded copy, `managed.json`'s hash is updated, and the fake server then
+    starts from the rewritten file. No download is attempted and no consent is asked;
   - **the suspension test.** An engine is suspended, once by the fake's `/imperium/suspensions`
     and once by the reason text alone. After an idle stop and a restart, the engine is still
     left out of `keep_only` until `until`, and is restored after it. When every engine is
@@ -1055,7 +1072,9 @@ Defects fixed:
    `sys.path`. Both servers now start as
    `<venv python> -I <data>/runtimes/searxng/<commit12>/imperium_searxng.py --serve
    granian|waitress --port <p> --imperium-launch <id>`. The launcher is kept per commit and
-   hash-checked before each launch (D2, D4).
+   checked before each launch (D2, D4). Revision 4 corrects how both work: `-I` itself adds
+   nothing to `sys.path`, so the launcher inserts its own folder there. The check compares
+   against the running binary's embedded launcher and rewrites the file on a mismatch.
 2. **The marker and the sweep work for both servers.** The launcher starts Granian through
    Granian's Python API, with `working_dir` set to its own folder, so no server command line sees
    `--imperium-launch` (D1). Sweep condition 3 is now "the command line contains the launcher
