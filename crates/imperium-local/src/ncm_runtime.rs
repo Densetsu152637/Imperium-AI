@@ -212,9 +212,21 @@ pub fn approve(
 /// nothing holds, so approving builds over time does not pile up executables. Best effort: a
 /// folder in use stays (on Windows the delete fails while a server runs from it; on Linux a
 /// process whose executable or working directory is in the folder keeps it; elsewhere nothing
-/// can tell, so it stays). Only folders named like a SHA-256 are touched.
+/// can tell, so it stays). Only folders named like a SHA-256 are touched, and nothing is pruned
+/// when `runtimes/ncm-server` or its `user` folder is a link, junction or anything but a real
+/// folder, since the deletes would land in the link's target.
 fn prune_stale_copies(data_dir: &Path, keep: &str) {
-    let root = runtime_dir(data_dir).join("user");
+    let runtime = runtime_dir(data_dir);
+    let root = runtime.join("user");
+    for folder in [&runtime, &root] {
+        if !is_real_folder(folder) {
+            tracing::warn!(
+                folder = %folder.display(),
+                "not pruning old ncm-server copies: this is a link or not a folder"
+            );
+            return;
+        }
+    }
     let Ok(entries) = fs::read_dir(&root) else {
         return;
     };
@@ -228,6 +240,22 @@ fn prune_stale_copies(data_dir: &Path, keep: &str) {
             let _ = fs::remove_dir_all(&path);
         }
     }
+}
+
+/// Whether `path` is a real folder, not a symbolic link, junction or other reparse point.
+fn is_real_folder(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = false;
+    meta.is_dir() && !meta.file_type().is_symlink() && !reparse
 }
 
 /// Whether a process runs from `dir` or has it as its working directory (`/proc`); true when that
@@ -837,6 +865,72 @@ mod tests {
         assert!(copy_dir(data.path(), &second.sha256).is_dir());
         assert!(other.is_dir());
         assert!(verify(data.path()).is_ok());
+    }
+
+    /// A symbolic link or junction `link` to the folder `target`; false where the OS or the
+    /// account does not allow one.
+    #[cfg(any(unix, windows))]
+    fn link_dir(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            // A junction needs no privilege; a symbolic link does.
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+                || std::os::windows::fs::symlink_dir(target, link).is_ok()
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn a_linked_user_folder_is_not_pruned() {
+        let data = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let ran = Mutex::new(Vec::new());
+        let stale = "a".repeat(64);
+        let victim = elsewhere.path().join(&stale);
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("keep.txt"), b"mine").unwrap();
+        let runtime = runtime_dir(data.path());
+        fs::create_dir_all(&runtime).unwrap();
+        assert!(
+            link_dir(elsewhere.path(), &runtime.join("user")),
+            "could not make a link"
+        );
+        let source_dir = tempfile::tempdir().unwrap();
+        let build = inspect(&build(source_dir.path(), b"a build"), &[]).unwrap();
+        // The copy itself lands in the target; only the prune must leave the stale folder.
+        let _ = approve_with(data.path(), &build, "ncm-server 0.0.0", &ran);
+        assert!(victim.join("keep.txt").is_file());
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn a_linked_runtime_folder_is_not_pruned() {
+        let data = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let stale = "b".repeat(64);
+        let victim = elsewhere.path().join("user").join(&stale);
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("keep.txt"), b"mine").unwrap();
+        fs::create_dir_all(data.path().join("runtimes")).unwrap();
+        assert!(
+            link_dir(elsewhere.path(), &runtime_dir(data.path())),
+            "could not make a link"
+        );
+        prune_stale_copies(data.path(), &"c".repeat(64));
+        assert!(victim.join("keep.txt").is_file());
+        assert!(!is_real_folder(&runtime_dir(data.path())));
+        assert!(!is_real_folder(&data.path().join("missing")));
     }
 
     #[cfg(windows)]
