@@ -197,8 +197,9 @@ Extraction reads the copy the same way.
 (`crates/imperium-policy/src/permissions.rs`: `.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`,
 `id_ed25519*`, `id_ecdsa*`, `.npmrc`, `.pypirc`, `.netrc`, and the daemon's own record and secret
 files), read from that constant so the two cannot drift, plus five names the floor does not hold:
-`*.p12`, `*.pfx`, `id_dsa*`, `.git-credentials` and `credentials.json`. `.env.example` is kept if
-the floor's matcher keeps it. Each excluded path is listed in the JSON's `sandbox.excluded`.
+`*.p12`, `*.pfx`, `id_dsa*`, `.git-credentials` and `credentials.json`. The floor's `.env.*`
+matches `.env.example`, so it is left out too (copy it with `--sandbox-include-secret` if a task
+needs it). Each excluded path is listed in the JSON's `sandbox.excluded`.
 `--sandbox-include-secret <path>` copies one named file anyway, for example a fixture the user
 chose to include; a glob is refused.
 
@@ -211,22 +212,23 @@ as `target/` or `node_modules/`. Copy-on-write overlays are rejected for now (se
 
 | OS | Backend | Built on | Writable | Network off | Process containment |
 | --- | --- | --- | --- | --- | --- |
-| Linux | `bwrap` (default) | the `os` tier's bubblewrap invocation, with a throwaway argument builder | the run folder, bound at its own path | `--unshare-net` | `--unshare-all` (user, IPC, PID, UTS, cgroup, net), `--die-with-parent`, `--new-session` (no `TIOCSTI`), `--cap-drop ALL`; `imperium-limits` unit (cgroup, else rlimit and poll) |
+| Linux | `bwrap` (default) | the `os` tier's bubblewrap invocation, with a throwaway argument builder | the run's `workspace/` and `home/`, each bound at its own path, and its `tmp/` at `/tmp` (never the run folder itself or its manifest) | `--unshare-net` | `--unshare-all` (user, IPC, PID, UTS, cgroup, net), `--die-with-parent`, `--new-session` (no `TIOCSTI`), `--cap-drop ALL`; `imperium-limits` unit (cgroup, else rlimit and poll) |
 | macOS | `seatbelt` (default) | the `os` tier's `sandbox-exec` profile, rewritten from `(deny default)` | `subpath` of the run folder | `(deny network*)` | `(deny signal (target others))`, no `mach-lookup` beyond a measured list (no `com.apple.SecurityServer`, no pasteboard); `imperium-limits` poll |
 | Windows | `appcontainer` (default) | #341's launch, generalised: restricted token, AppContainer, job, no inherited handles | the run folder, opened to a per-run capability SID | no network capability (#341's probe: loopback times out, outside is `WSAEACCES`) | `imperium-limits` job (memory, process count, kill on close, UI restrictions) |
 | any | `container` (opt in) | the container tier's `container_args`, mounting only the run folder | the run folder | `--network none` | the runtime's flags (L5) |
 
 **Linux.** The throwaway builder does not start from `--ro-bind / /`. It binds the system program
-folders read-only, `--dev /dev`, `--proc /proc`, the run folder writable at its own path, and the
-read grants read-only, and the run's `tmp/` at `/tmp`, then `--chdir` into the copy. Nothing
+folders read-only, `--dev /dev`, `--proc /proc`, the run's `workspace/` and `home/` writable
+each at its own path (never the run folder itself, so the manifest and lock stay out of reach),
+the read grants read-only, and the run's `tmp/` at `/tmp`, then `--chdir` into the copy. Nothing
 else under `/home`, `/root`, `/run`, `/var` or `/tmp` is bound, so the daemon's masks and guards
 are not needed (they stay as a second line if a grant crosses them). The run root defaults to a
 cache folder on disk, `$XDG_CACHE_HOME/imperium-sandbox/` (else `~/.cache/imperium-sandbox/`, mode
 0700), or `sandbox.root`, not the system temporary folder, which is a tmpfs on many distributions
 and would put the copy and its `tmp/` in memory. The run root is outside `<config>` and `<data>`,
-and it is never bound into the sandbox as a whole, only the run's own folder is. Mount order:
-the system folders read-only, then `--dev` and `--proc`, then the run's `workspace/` at its own
-path, then the run's `tmp/` at `/tmp` (a `--bind`, after every other mount, so nothing later
+and it is never bound into the sandbox as a whole, nor is the run folder: only its `workspace/`,
+`home/` and `tmp/`. Mount order: the system folders read-only, then `--dev` and `--proc`, then the
+run's `workspace/` and `home/` each at its own path, then the run's `tmp/` at `/tmp` (a `--bind`, after every other mount, so nothing later
 shadows it), then the read grants read-only. A run root on a tmpfs set by the user is accepted
 with a `warning:` line, since the disk cap then counts memory.
 
@@ -635,7 +637,8 @@ Smallest first. Windows comes before macOS because the evals run on the user's W
   `/proc/<pid>/environ`; line 7's `unshare -U` and disk cap); with bubblewrap off `PATH` (test seam) `imperium sandbox exec`
   exits 125 with `bubblewrap missing`; `imperium sandbox exec --workspace .. -- python3 -m unittest
   -q` passes a sample test in a scratch layout like H1c's and leaves the host scratch unchanged;
-  `os_sandbox.rs` still passes. CI gate green.
+  `$HOME` inside the sandbox is the run's `home/` and is writable, while the run folder's manifest
+  and lock are not visible; `os_sandbox.rs` still passes. CI gate green.
 - Status: pending
 - Outcome:
 - Handoff notes: Ubuntu 24.04's AppArmor restricts unprivileged user namespaces except for
