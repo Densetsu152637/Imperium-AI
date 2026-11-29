@@ -53,6 +53,7 @@ calculator = "mcp__<server>__<tool>"
 ```
 
 Set the same key under `user:consul` for Consul.
+
 - The tool is called with `{ "expression": "<a> <op> <b>" }`, and the first number in its reply is the value. That number is marked with one audited `trust`, because the user's configuration chose the tool.
 - With no setting, or if the tool is absent, refused, fails or gives no number, Ratio computes the value itself. The check therefore never silently disappears, and the stated result is always compared with a computed one.
 - The run records `eval.label("arithmetic", "mcp")` when the tool answered.
