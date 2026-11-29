@@ -730,20 +730,19 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
     run with a method set there runs only those methods;
   - `scripts/ci/check-ratio-pin.sh` fails on a fixture lock with a `branch`, a `[patch]`, a
     Cargo tag that differs from `RATIO_REV`, or a `RATIO_REV` that is not a release tag.
-- Status: in progress (#379). In: the pin and its check, RatioHost in the engine at HOST_API 3
-  (models and the bounded stream, budgets, cards and aliases, frames, approvals, events, clock,
-  seed, timers, Consul's engine operations, `call_tool` refused), the framing helpers and their
-  vectors, `[ratio] enabled` and its narrowing, `<config>/harnesses` on the floor. Still to do:
-  the turn driver seam, the registry, the session key and `ratio_store` envelope, tapes and
-  `--ratio-tape`, `--harness` and `--model-alias`, the protocol events and headless JSON. The
-  coordinator split these out: stage 1a is #379; **1b** (the driver seam, the registry, the
-  `ratio.enabled` gate, `--harness`, `--model-alias`, the protocol and headless JSON) and **1c**
-  (the session key, the store envelope, tapes and `--ratio-tape`) are separate pull requests.
-  Before 1b: decide the `[harness]` naming, since `[harness]` is already the small-model aids
-  table and this plan adds `select`, `offered` and `settings` beside it; when `ratio.*` and
-  `harness.select`, `harness.offered` and `harness.settings` enter the settings registry, add
-  them to `WIDENING_SETTINGS` (`imperium-core` `rpc/access.rs`); file a request with the Ratio
-  session for a public constructor of `Json` values, so `eval.task` can answer the task.
+- Status: 1a merged (#379); 1b in progress (this pull request): the turn driver seam
+  (`agent/turn.rs` runs the root agent's turn as the session's harness), the registry
+  (`imperium-core` `harnesses.rs`: `std`, the shipped `harnesses/` embedded by `build.rs`,
+  `<config>/harnesses/`, path trust on the canonical path with links refused), `EvalOptions`
+  `harness` and `model_aliases` and `EvalResult.harness` (protocol 0.79), `--harness` and
+  `--model-alias`, the `ratio.enabled` gate (the user's own, narrowed by the environment's),
+  headless JSON schema 3 (`harness`, `ratio`), `harness.settings` for `meta.setting`, and the
+  Ratio keys in `WIDENING_SETTINGS`. **The `[harness]` naming, decided:** one `[harness]` table
+  holds the small-model aids and the Ratio keys (`settings` now, `select` and `offered` with
+  stage 4), because Ratio's specification and `harnesses/README.md` already name
+  `[harness.settings."<package>"]` and no key collides; documented in docs 10. Still open for
+  1b's successors: 1c (the session key, the store envelope, tapes and `--ratio-tape`), and the
+  Ratio request for a public `Json` constructor (`eval.task`).
 - Outcome: in progress. Differences from this plan found so far: `harnesses/RATIO_REV` holds the
   release's commit (`889cc32`), not the tag, so `check-ratio-pin.sh` checks that the Cargo tag's
   release is that commit; Consul's program has no `session.info` (and no host can build its
