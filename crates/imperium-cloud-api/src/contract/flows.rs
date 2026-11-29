@@ -57,12 +57,23 @@ async fn revoke(ctx: &Ctx, key: &ApiKey) -> Result<Reply, String> {
     .await
 }
 
+/// The key a 200 answer minted: from a full token response, or, failing that, from any
+/// `access_token` string that is a valid key (so a malformed token response is still revoked).
+fn minted_key(reply: &Reply) -> Option<ApiKey> {
+    if reply.status != 200 {
+        return None;
+    }
+    if let Ok(token) = reply.json::<TokenResponse>() {
+        return Some(token.access_token);
+    }
+    let value: serde_json::Value = serde_json::from_str(&reply.body).ok()?;
+    ApiKey::parse(value.get("access_token")?.as_str()?).ok()
+}
+
 /// If `reply` wrongly carries a token, revokes the key it minted so nothing outlives the case.
 async fn discard_token(ctx: &Ctx, reply: &Reply) {
-    if reply.status == 200
-        && let Ok(token) = reply.json::<TokenResponse>()
-    {
-        let _ = revoke(ctx, &token.access_token).await;
+    if let Some(key) = minted_key(reply) {
+        let _ = revoke(ctx, &key).await;
     }
 }
 
@@ -685,4 +696,37 @@ pub(super) async fn request_id_scoped_per_key(ctx: &Ctx) -> CaseResult {
     let _ = revoke(ctx, &second).await;
     result?;
     pass()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reply(status: u16, body: &str) -> Reply {
+        Reply {
+            status,
+            headers: reqwest::header::HeaderMap::new(),
+            body: body.to_string(),
+            body_error: None,
+        }
+    }
+
+    #[test]
+    fn a_malformed_token_response_still_yields_its_key() {
+        let key = ApiKey::from_body(KeyKind::Test, "aB3dE5gH7jK9mN1pQ3sT5vW7yZ012345").unwrap();
+        let secret = key.expose_secret();
+        // Missing every other field: not a full TokenResponse.
+        let partial = format!("{{\"access_token\":\"{secret}\"}}");
+        assert_eq!(minted_key(&reply(200, &partial)), Some(key.clone()));
+        // Extra junk and a wrong type for another field.
+        let odd = format!("{{\"access_token\":\"{secret}\",\"account\":7}}");
+        assert_eq!(minted_key(&reply(200, &odd)), Some(key));
+        // Nothing to revoke.
+        assert_eq!(
+            minted_key(&reply(400, "{\"error\":\"invalid_grant\"}")),
+            None
+        );
+        assert_eq!(minted_key(&reply(200, "{\"access_token\":\"nope\"}")), None);
+        assert_eq!(minted_key(&reply(200, "not json")), None);
+    }
 }

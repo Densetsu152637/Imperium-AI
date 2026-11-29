@@ -202,6 +202,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_unknown_tier_parses_as_unknown() {
+        assert_eq!(
+            serde_json::from_str::<Tier>("\"paid\"").unwrap(),
+            Tier::Paid
+        );
+        assert_eq!(
+            serde_json::from_str::<Tier>("\"enterprise\"").unwrap(),
+            Tier::Unknown
+        );
+    }
+
+    #[test]
     fn date_shape_is_checked() {
         assert!(is_date("2026-11-29"));
         assert!(!is_date("2026-13-01"));
