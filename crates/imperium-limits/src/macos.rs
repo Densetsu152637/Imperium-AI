@@ -277,9 +277,8 @@ fn signal_checked(pid: i32, start: u64, signal: Signal) {
 /// Whether `pid` is certainly gone: probing it says no such process (a process owned by another
 /// user answers "not permitted", so it is not gone).
 fn gone(pid: i32) -> bool {
-    Pid::from_raw(pid).is_none_or(|pid| {
-        rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
-    })
+    Pid::from_raw(pid)
+        .is_none_or(|pid| rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH))
 }
 
 /// The memory the members use together, or `None` when a memory cap is set and one member that is
@@ -462,8 +461,14 @@ mod tests {
         // Without a memory cap nothing needs reading.
         assert_eq!(total_memory(&members, false, read, |_| false), Some(4096));
         // One that exited meanwhile is not a failure.
-        assert_eq!(total_memory(&members, true, read, |pid| pid == 2), Some(4096));
+        assert_eq!(
+            total_memory(&members, true, read, |pid| pid == 2),
+            Some(4096)
+        );
         // The readable ones add up.
-        assert_eq!(total_memory(&[(1, Some(10))], true, read, |_| false), Some(4096));
+        assert_eq!(
+            total_memory(&[(1, Some(10))], true, read, |_| false),
+            Some(4096)
+        );
     }
 }
