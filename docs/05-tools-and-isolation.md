@@ -1516,19 +1516,23 @@ wired into the engine. Every bundle and CLI package already carries the worker.
     the daemon's pipe and port. The daemon adds the package SID to two access lists only: read and
     execute on the worker's executable (unless something already grants it, as `Program Files`
     does for every container) and read on the worker's empty working folder.
-  - **The labels**: so that a Low process cannot read what Imperium keeps even where an access list
-    lets every container in, the daemon puts one inheritable Medium `NO_READ_UP` label on the data
+  - **The labels**: so that a Low process cannot read what Imperium keeps, the daemon puts one
+    inheritable Medium `NO_READ_UP` label on the data
     folder, the config folder and the environments' working folders (when `workspaces.root` puts
     them elsewhere), and again where the working folders move. It does this only once code mode is
     enabled (from stage 2, when `harness.code_mode` is on at start or is turned on), not on every
     start. Files and environments made later inherit it, and so does a file written beside and
     renamed over (the atomic-write pattern). The label does not stop a process in an AppContainer
     (it read labelled files whose access list let its container in), so the daemon also protects
-    each of these folders' access lists from inheritance and removes every entry that lets an
-    AppContainer in (`ALL APPLICATION PACKAGES`, a package or a capability SID); what they hold,
-    then and later, inherits no such entry. A folder already labelled and closed is only read.
-    When a file in them cannot take the label or still lets a container in, code mode is
-    unavailable and the reason names the file.
+    each of these folders' access lists from inheritance and removes every entry that lets the
+    worker's container in (`ALL APPLICATION PACKAGES`, `ALL RESTRICTED APPLICATION PACKAGES` or
+    the worker's package SID); what they hold, then and later, inherits no such entry. Another
+    container's grant, such as the CAS container's read and execute on its runtime folder under
+    the data folder, is kept. When the daemon sets a folder, a file in it that cannot take the
+    label or still lets the worker's container in makes code mode unavailable, and the reason names
+    the file. A folder already labelled and closed is only read, itself, so an entry added later
+    to a file inside it is not noticed until the folder is set again. While the folders are being
+    labelled (after a move of the working folders, say), no worker starts.
   - **Residual: a file moved in keeps its old descriptor.** A file *moved* (renamed) into a
     labelled folder from elsewhere on the same volume keeps the security descriptor it had: no
     label, and the access list of where it came from. The worker can read it only if that old
