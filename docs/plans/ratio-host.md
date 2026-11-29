@@ -4,7 +4,7 @@ Revision: 2026-11-30, revision 4 (the pin is Ratio v0.5.1 or later through
 `harnesses/RATIO_REV`, after v0.5.0's `context` rendering fix; Imperium never renders a `Prompt`
 itself; revision 3 made the pin shared, moved `meta.setting` into stages 1 and 4 and recorded
 that O3's prompt constants need a Ratio API; revision 2 folded in the plan-gate critique of
-#371, F1 to F8, the O2 gap and three improvements, and the user's decisions on O5, O8 and O11),
+PR #371, F1 to F8, the O2 gap and three improvements, and the user's decisions on O5, O8 and O11),
 written against `experimental` at `16265aff` (last updated). Revision 1 was `96ae76de`,
 revision 2 `5a76d54a`, revision 3 `eda51408`.
 Status: planned; no stage started. Roadmap [item 58](../12-roadmap.md#next-in-order) (the
