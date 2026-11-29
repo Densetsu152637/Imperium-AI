@@ -243,11 +243,13 @@ impl Connection {
             }
             PluginsSetSecret::NAME => {
                 call::<PluginsSetSecret>(c.params.take(), |params: PluginsSetSecretParams| {
+                    self.user_only("save a plugin's secret")?;
                     crate::plugin_install::set_secret(&self.state, params).map_err(refused)
                 })
             }
             PluginsDeleteSecret::NAME => {
                 call::<PluginsDeleteSecret>(c.params.take(), |params: PluginsDeleteSecretParams| {
+                    self.user_only("delete a plugin's secret")?;
                     crate::plugin_install::delete_secret(&self.state, params).map_err(refused)
                 })
             }

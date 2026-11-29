@@ -493,6 +493,41 @@ fn from_wire(config: &McpServerConfig) -> Result<McpServerSettings, ErrorObject>
     })
 }
 
+/// Every secret `server` names (its bearer token and `secret_env`) is its own: an
+/// `mcp.<name>.…` secret, or a reference the saved server already had (one the user wrote in
+/// their own file). Anything else is refused, so a connector saved over the protocol never names
+/// another owner's secret, which its URL or command would carry away; the configuration's own
+/// rule ([`imperium_config::foreign_reference`]) still applies to what is kept.
+fn own_references(
+    name: &str,
+    server: &McpServerSettings,
+    existing: Option<&McpServerSettings>,
+) -> Result<(), ErrorObject> {
+    let references = |server: &McpServerSettings| -> Vec<SecretName> {
+        server
+            .bearer_token
+            .iter()
+            .chain(server.secret_env.values())
+            .map(|reference| reference.secret.clone())
+            .collect()
+    };
+    let had = existing.map(references).unwrap_or_default();
+    for secret in references(server) {
+        if let Some(why) = imperium_config::foreign_reference(
+            imperium_config::SecretUser::Connector(name),
+            &secret,
+        ) {
+            return Err(invalid(why));
+        }
+        if !imperium_config::connector_owns(name, secret.as_str()) && !had.contains(&secret) {
+            return Err(invalid(format!(
+                "{secret} is not {name}'s secret: a connector names only its own secrets, mcp.{name}.…"
+            )));
+        }
+    }
+    Ok(())
+}
+
 // ---- mcp.save, mcp.install, mcp.set_enabled, mcp.remove ----
 
 /// `mcp.save`.
@@ -509,6 +544,7 @@ pub(crate) fn save(
     }
     let mut server = from_wire(&params.config)?;
     let existing = current(state)?.mcp.servers.get(&params.name).cloned();
+    own_references(&params.name, &server, existing.as_ref())?;
     if params.create && existing.is_some() {
         return Err(invalid(format!(
             "a connector named {} already exists",
@@ -521,6 +557,14 @@ pub(crate) fn save(
     let mut secrets = Vec::new();
     for (name, value) in &params.secrets {
         let reference = secret_ref(name)?;
+        if !imperium_config::connector_owns(&params.name, name)
+            || imperium_config::reserved_secret(name)
+        {
+            return Err(invalid(format!(
+                "secret {name} is not {server}'s to store: a connector stores only its own secrets, named mcp.{server}.…",
+                server = params.name
+            )));
+        }
         if value.is_empty() {
             return Err(invalid(format!("secret {name} is empty")));
         }

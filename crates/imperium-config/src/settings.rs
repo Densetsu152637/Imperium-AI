@@ -279,6 +279,7 @@ impl Settings {
     /// that exist in the table.
     pub fn validate(&self) -> Result<(), String> {
         self.budgets.validate()?;
+        self.validate_secret_references()?;
         let mut lowered = std::collections::BTreeSet::new();
         for name in self.plugins.marketplaces.keys() {
             if !crate::valid_marketplace_name(name) {
@@ -2540,6 +2541,58 @@ impl std::str::FromStr for Tier {
                 "unknown tier {other:?}; use basic, standard, strong, or frontier"
             )),
         }
+    }
+}
+
+impl Settings {
+    /// Every secret reference names a secret its holder may use
+    /// ([`crate::foreign_reference`]): an MCP server only its own `mcp.<server>.…` secrets or the
+    /// user's plain-named ones, a setting or an endpoint no server's or plugin's, and nothing
+    /// Imperium's own (`imperium.…`). Otherwise the URL or command beside the reference would
+    /// carry another owner's secret away.
+    fn validate_secret_references(&self) -> Result<(), String> {
+        use crate::{SecretUser, foreign_reference};
+        for (server, settings) in &self.mcp.servers {
+            let user = SecretUser::Connector(server);
+            let references = settings
+                .bearer_token
+                .iter()
+                .map(|reference| ("bearer_token".to_string(), reference))
+                .chain(
+                    settings
+                        .secret_env
+                        .iter()
+                        .map(|(key, reference)| (format!("secret_env.{key}"), reference)),
+                );
+            for (field, reference) in references {
+                if let Some(why) = foreign_reference(user, &reference.secret) {
+                    return Err(format!("mcp.servers.{server}.{field}: {why}"));
+                }
+            }
+        }
+        let web = [
+            ("web.api_key", &self.web.api_key),
+            ("web.brave_key", &self.web.brave_key),
+            ("web.tavily_key", &self.web.tavily_key),
+            ("web.kagi_key", &self.web.kagi_key),
+            ("web.exa_key", &self.web.exa_key),
+        ];
+        let endpoints = self
+            .endpoints
+            .iter()
+            .map(|(id, endpoint)| (format!("endpoints.{id}.api_key"), &endpoint.api_key));
+        for (key, reference) in web
+            .into_iter()
+            .map(|(key, reference)| (key.to_string(), reference))
+            .chain(endpoints)
+        {
+            if let Some(reference) = reference
+                && let Some(why) = foreign_reference(SecretUser::Setting, &reference.secret)
+            {
+                return Err(format!("{key}: {why}"));
+            }
+        }
+        Ok(())
     }
 }
 

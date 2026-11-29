@@ -7,6 +7,10 @@
 //!   size and SHA-256 digests) before it calls;
 //! - Settings → API (`api.set`, `api.token`), which turns the OpenAI-compatible API on, chooses
 //!   where it listens and which hosted models it serves, and shows or rotates its token;
+//! - the Connectors window's changes (`mcp.save`, `mcp.install`, `mcp.set_enabled`, `mcp.remove`,
+//!   `mcp.test`, `mcp.login`, `mcp.logout`): a connector is a command the daemon runs or a URL it
+//!   sends a keychain secret to;
+//! - a plugin's secrets (`plugins.set_secret`, `plugins.delete_secret`);
 //! - `config.set` of a `phone.…` or `api.…` setting from the settings list, and of no other key.
 //!
 //! Only the main window and the detached panels may call this command, and only for those.
@@ -19,12 +23,21 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 5] = [
+const METHODS: [&str; 14] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
     "api.set",
     "api.token",
+    "mcp.save",
+    "mcp.install",
+    "mcp.set_enabled",
+    "mcp.remove",
+    "mcp.test",
+    "mcp.login",
+    "mcp.logout",
+    "plugins.set_secret",
+    "plugins.delete_secret",
 ];
 /// How long the daemon may take to answer (it starts the work and answers at once).
 const LIMIT: Duration = Duration::from_secs(60);
@@ -92,6 +105,11 @@ mod tests {
             "runtime.set_server",
             "api.set",
             "api.token",
+            "mcp.save",
+            "mcp.install",
+            "mcp.test",
+            "mcp.login",
+            "plugins.set_secret",
         ] {
             assert!(allowed(method, &serde_json::json!({})), "{method}");
         }

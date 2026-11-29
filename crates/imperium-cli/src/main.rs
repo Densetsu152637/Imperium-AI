@@ -1522,6 +1522,12 @@ fn warn_if_weaker(secrets: &imperium_config::AutoSecrets) {
 }
 
 fn set_secret(name: &SecretName) -> anyhow::Result<()> {
+    if imperium_config::reserved_secret(name.as_str()) {
+        anyhow::bail!(
+            "{name} is one of Imperium's own secrets (the {} names and api.openai-token): it is not set by hand",
+            imperium_config::RESERVED_SECRET_PREFIX
+        );
+    }
     let value = if std::io::stdin().is_terminal() {
         rpassword::prompt_password(format!("Value for {name}: "))
             .context("could not read the value")?
