@@ -30,7 +30,11 @@ impl Connection {
                 crate::permissions::set(&self.state, params)
             }),
             PermissionsAddRule::NAME => call::<PermissionsAddRule>(c.params.take(), |params| {
-                self.user_only_widening(false, "add a permission rule")?;
+                // Deny wins over ask and ask over allow, so a deny or ask rule only narrows and
+                // anyone may add one; an allow rule is the user's own.
+                if params.rule.action == imperium_protocol::permissions::RuleAction::Allow {
+                    self.user_only_widening(false, "add a permission rule")?;
+                }
                 crate::permissions::add_rule(&self.state, params)
             }),
             InitiativeGet::NAME => call::<InitiativeGet>(c.params.take(), |params| {

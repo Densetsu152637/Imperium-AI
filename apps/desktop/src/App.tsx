@@ -997,7 +997,7 @@ export function App() {
   const answer = (requestId: number, answers: string[]) => {
     if (!client || !selected) return;
     setSessions((all) => ({ ...all, [selected]: markQuestionsAnswered(all[selected], requestId) }));
-    client.call("session.answer", { session_id: selected, request_id: requestId, answers }).catch(report);
+    userCaller.call("session.answer", { session_id: selected, request_id: requestId, answers }).catch(report);
   };
 
   const control = (sessionId: string, params: Partial<Omit<SessionControlParams, "session_id">>) => {

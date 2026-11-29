@@ -1042,6 +1042,216 @@ mod tests {
         refused_as_positional(&inside, "session.list");
     }
 
+    /// Every call by which a caller could approve, escalate or widen what agents may do is the
+    /// user's own: from a command an agent ran (on the local socket, carrying the spawn mark), and
+    /// from a plain token holder (loopback TCP), each gets `-32005` and changes nothing. Narrowing
+    /// stays open (a deny or ask rule, denying a request, declining an approval), and the user's
+    /// own process (here the stand-in for the desktop app) still makes every one of them.
+    #[tokio::test]
+    async fn approving_and_widening_are_the_users_own_calls() {
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let state = Arc::clone(&user.state);
+        let folder = tempfile::tempdir().unwrap();
+        let created = result_of(&user.handle_text(&request(
+            2,
+            SessionCreate::NAME,
+            json!({"project_dir": folder.path()}),
+        )));
+        let session = created["session_id"].as_str().unwrap().to_string();
+        let env = created["environment_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let budgets = result_of(&user.handle_text(&request(3, BudgetsGet::NAME, json!({}))));
+        let rules_before =
+            result_of(&user.handle_text(&request(4, PermissionsGet::NAME, json!({}))));
+        let environments_before = state.environment_list();
+        let file = state.paths().user_config_file();
+        let config_before = std::fs::read_to_string(&file).ok();
+
+        let mut program = if cfg!(windows) {
+            let mut program = std::process::Command::new("ping");
+            program.args(["-n", "8", "127.0.0.1"]);
+            program
+        } else {
+            let mut program = std::process::Command::new("sleep");
+            program.arg("7");
+            program
+        };
+        let mut agent = program
+            .env(imperium_tools::SPAWNED_MARK, "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let now = imperium_api::time::unix_ms() / 1000;
+        let mut marked = Connection::new(Arc::clone(&state)).with_peer(Some((agent.id(), now)));
+        let mut loopback = Connection::new(Arc::clone(&state));
+        for connection in [&mut marked, &mut loopback] {
+            connection.handle_text(&request(
+                1,
+                Handshake::NAME,
+                handshake_params(PROTOCOL_VERSION.major),
+            ));
+        }
+        let widening = [
+            (ApprovalRespond::NAME, json!({"id": 1, "approve": true})),
+            (
+                SessionRespond::NAME,
+                json!({"session_id": session, "request_id": 1, "decision": "allow"}),
+            ),
+            (
+                SessionRespond::NAME,
+                json!({"session_id": session, "request_id": 1, "decision": "allow_for_session"}),
+            ),
+            (
+                SessionAnswer::NAME,
+                json!({"session_id": session, "request_id": 1, "answers": ["yes"]}),
+            ),
+            (
+                SessionControl::NAME,
+                json!({"session_id": session, "action": "set_permission_mode",
+                       "permission_mode": "full"}),
+            ),
+            (PermissionsSet::NAME, json!({"grants": [], "rules": []})),
+            (
+                PermissionsAddRule::NAME,
+                json!({"rule": {"tool": "*", "pattern": "", "action": "allow"}}),
+            ),
+            (BudgetsSet::NAME, budgets["settings"].clone()),
+            (ConfigUndo::NAME, json!({"id": 1})),
+            (
+                ConfigSet::NAME,
+                json!({"key": "permissions.mode", "value": "full"}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "isolation.tier", "value": "policy"}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "mcp.trusted_projects", "value": ["/repo"]}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "extensions.plugin_dirs", "value": ["/p"]}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "web.allow_domains", "value": ["x.example"]}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "github.autofix.push", "value": "auto"}),
+            ),
+            (
+                EnvironmentCreate::NAME,
+                json!({"name": "Wide", "permissions": {"grants": [], "rules": []}}),
+            ),
+            (
+                EnvironmentUpdate::NAME,
+                json!({"id": env, "permissions": {"grants": [], "rules": []}}),
+            ),
+            (
+                EnvironmentAgentCreate::NAME,
+                json!({"environment_id": env, "name": "Mine"}),
+            ),
+            (
+                EnvironmentAgentUpdate::NAME,
+                json!({"environment_id": env, "agent_id": "a", "initiative": "suggest"}),
+            ),
+            (
+                SessionRunTool::NAME,
+                json!({"session_id": session, "tool": "read_file",
+                       "arguments": {"path": "x"}, "allow_write": true}),
+            ),
+        ];
+        for (who, connection) in [
+            ("agent's command", &mut marked),
+            ("loopback", &mut loopback),
+        ] {
+            for (id, (method, params)) in (10..).zip(widening.iter()) {
+                let handled =
+                    settle(connection.handle_text(&request(id, method, params.clone()))).await;
+                assert_eq!(
+                    error_code(&handled),
+                    Some(codes::FORBIDDEN),
+                    "{who}: {method} {params}"
+                );
+            }
+        }
+        let _ = agent.kill();
+        let _ = agent.wait();
+
+        // Nothing widened: the config file, the environments and the session's mode.
+        assert_eq!(std::fs::read_to_string(&file).ok(), config_before);
+        assert_eq!(
+            state.environment_list().environments.len(),
+            environments_before.environments.len()
+        );
+        let rules_after =
+            result_of(&user.handle_text(&request(50, PermissionsGet::NAME, json!({}))));
+        let allows = |rules: &Value| rules.to_string().matches("\"action\":\"allow\"").count();
+        assert_eq!(allows(&rules_after), allows(&rules_before));
+        let listed = result_of(&user.handle_text(&request(51, SessionList::NAME, json!({}))));
+        let mode = listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["session_id"] == session.as_str())
+            .map(|row| row["permission_mode"].clone())
+            .unwrap();
+        assert_ne!(mode, "full");
+
+        // Narrowing stays open to both: a deny rule, a declined approval, a denied request.
+        for (who, connection) in [
+            ("agent's command", &mut marked),
+            ("loopback", &mut loopback),
+        ] {
+            for (method, params) in [
+                (
+                    PermissionsAddRule::NAME,
+                    json!({"rule": {"tool": "bash", "pattern": "rm *", "action": "deny"}}),
+                ),
+                (ApprovalRespond::NAME, json!({"id": 1, "approve": false})),
+                (
+                    SessionRespond::NAME,
+                    json!({"session_id": session, "request_id": 1, "decision": "deny"}),
+                ),
+            ] {
+                let handled = settle(connection.handle_text(&request(40, method, params))).await;
+                assert_ne!(
+                    error_code(&handled),
+                    Some(codes::FORBIDDEN),
+                    "{who}: {method}"
+                );
+            }
+        }
+
+        // The user's own process makes them.
+        let changed = settle(user.handle_text(&request(
+            52,
+            SessionControl::NAME,
+            json!({"session_id": session, "action": "set_permission_mode", "permission_mode": "plan"}),
+        )))
+        .await;
+        assert_eq!(error_code(&changed), None, "{:?}", changed.response);
+        let added = user.handle_text(&request(
+            53,
+            PermissionsAddRule::NAME,
+            json!({"rule": {"tool": "read_file", "pattern": "", "action": "allow"}}),
+        ));
+        assert_eq!(error_code(&added), None, "{:?}", added.response);
+        let set = user.handle_text(&request(
+            54,
+            ConfigSet::NAME,
+            json!({"key": "permissions.mode", "value": "ask"}),
+        ));
+        assert_eq!(error_code(&set), None, "{:?}", set.response);
+    }
+
     /// The user-only access calls: each hands out or changes a way into this machine.
     fn user_only_calls() -> Vec<(&'static str, Value)> {
         vec![
