@@ -543,7 +543,23 @@ pub(crate) fn save(
         )));
     }
     let mut server = from_wire(&params.config)?;
-    let existing = current(state)?.mcp.servers.get(&params.name).cloned();
+    let saved = current(state)?;
+    // `mcp.<name>.…` secrets are matched with `_` and `-` alike, so two servers whose names
+    // differ only there would own each other's secrets.
+    let spelled = |name: &str| name.replace('_', "-");
+    if let Some(other) = saved
+        .mcp
+        .servers
+        .keys()
+        .find(|other| *other != &params.name && spelled(other) == spelled(&params.name))
+    {
+        return Err(invalid(format!(
+            "{:?} cannot name a server: it is {other:?} with '_' and '-' swapped, and the two \
+             would share their secrets",
+            params.name
+        )));
+    }
+    let existing = saved.mcp.servers.get(&params.name).cloned();
     own_references(&params.name, &server, existing.as_ref())?;
     if params.create && existing.is_some() {
         return Err(invalid(format!(
