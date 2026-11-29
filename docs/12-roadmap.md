@@ -1011,7 +1011,10 @@ and `environments.agent_update` (protocol 0.28)
 <!-- markdownlint-disable-next-line MD029 -->
 70. **Local web search through SearXNG** (planned). No server is used for web search (user
     decision 2026-11-29): `web_search` defaults to a SearXNG instance on the user's computer,
-    bound to loopback only, and no hosted search service is used by default. Imperium installs
+    bound to loopback only, and no hosted search service is used by default. The provider stays a
+    user setting: every existing provider remains selectable, local search can be turned off,
+    and its engines (Google, Bing and Brave on by default with upstream's) are switched one by
+    one. Imperium installs
     it only on the user's own action. The install is a pinned upstream commit, checked against a
     SHA-256 pinned in this repository, with hash-locked Python packages, in a managed `uv`
     environment under `<data>/runtimes`. It runs natively on Linux, macOS and Windows (with WSL2

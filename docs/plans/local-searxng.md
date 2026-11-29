@@ -1,12 +1,12 @@
 # Plan: local web search through SearXNG
 
-Revision: 2026-11-29, revision 4, written against `experimental` at `16265aff` (last updated).
-Revision 4 makes two corrections from review round 3: `-I` and the launcher's `sys.path`
+Revision: 2026-11-29, revision 5, written against `experimental` at `16265aff` (last updated).
+Revision 5 records the user's decisions ([decided](#decided-2026-11-29)), including that the search provider stays swappable. Revision 4 made two corrections from review round 3: `-I` and the launcher's `sys.path`
 insert, and the launcher refresh from the running binary (D2, D4). Revision 3 fixed the delta
 review's two waitress-mode defects and added its three improvements; see
 [revision 3 changes](#revision-3-changes). Revision 2 folded in the plan-gate critic's
 findings ([revision 2 changes](#revision-2-changes)). Revision 1 was `ebef150a`, revision 2
-`5f896bf7`, revision 3 `833eb5a3`.
+`5f896bf7`, revision 3 `833eb5a3`, revision 4 `4a720b80`.
 Status: planned; no stage started. Roadmap [item 70](../12-roadmap.md#next-in-order).
 
 **User decision (2026-11-29, settled).** "Yeah let's get searxng locally. I do not want any
@@ -117,8 +117,8 @@ part of this plan.**
      command and what it changes, and the user runs it.
 - Stage 1 proves Granian and waitress on a Windows runner.
 - Upstream fix: making the `pwd` import lazy is a one-line change that would remove the stub.
-  Filing it upstream is the user's decision ([open decisions](#open-decisions)). The plan works
-  without it.
+  The user approved filing it upstream ([decided](#decided-2026-11-29), 5). Root files it as a
+  separate action, outside this plan's stages. The plan works without it.
 
 Rejected:
 
@@ -260,7 +260,8 @@ arrives with an Imperium update and is offered, never applied by itself.**
 - Revisit: if Imperium releases ship less often than default engines break (say, gaps of more
   than two weeks), add a pins manifest published as an Imperium GitHub release asset, checked
   against a key pinned in the app. That is still a download of a verified file, not a search
-  server ([open decisions](#open-decisions)).
+  server. The user decided pins ship only through Imperium releases
+  ([decided](#decided-2026-11-29), 6), so this stays a revisit condition, not a plan.
 
 ### D4. Process lifecycle
 
@@ -361,7 +362,7 @@ It relies on upstream's layering
 ```yaml
 use_default_settings:
   engines:
-    keep_only: [duckduckgo, wikipedia]   # web.local.engines
+    keep_only: [duckduckgo, wikipedia, google, bing, brave]   # web.local.engines (engines.txt + engines-extra.txt)
 general:
   debug: false
   enable_metrics: false
@@ -384,18 +385,37 @@ outgoing:
   request_timeout: 3.0   # web.local.timeout_s
   max_request_timeout: 8.0
   useragent_suffix: ""
-engines:
+engines:            # each kept engine is switched on, upstream's disabled default overridden
   - name: duckduckgo
+    disabled: false
+  - name: google
+    disabled: false
+  - name: bing
+    disabled: false
+  - name: brave
     disabled: false
 ```
 
 - **Engines.** `keep_only` is an allowlist, so an engine that upstream adds in a later pin never
   turns on by itself. `web.local.engines` defaults to the list in `runtimes/searxng/engines.txt`.
-  The pin script writes that list as the general-category engines upstream enables by default at
-  the pin, minus any engine that solves a challenge. At `8fb6347d` upstream enables
-  DuckDuckGo and Wikipedia among others, and disables Google, Bing, Brave and Qwant by default.
-  Settings, Web lists every general-category engine of the pin as a checkbox, with Google, Bing
-  and Brave first. Turning one on is the user's own setting.
+  **Decided (2026-11-29): upstream's defaults plus Google, Bing and Brave, all on by default.**
+  The pin script writes `engines.txt` as the general-category engines upstream enables by
+  default at the pin, minus any engine that solves a challenge. At `8fb6347d` that includes
+  DuckDuckGo and Wikipedia. `runtimes/searxng/engines-extra.txt` adds `google`, `bing` and
+  `brave`, which upstream disables by default (as it does Qwant). The default
+  `web.local.engines` is the union of the two files, and the generator writes `disabled: false`
+  for every kept engine so upstream's default does not switch the extras off. If a later pin
+  renames one of the extras, makes it inactive, or finds that its module uses the challenge
+  solver, the pin script fails and the reviewer decides; it never drops it silently. Settings,
+  Web lists every general-category engine of the pin as a checkbox, and the user can turn any
+  off.
+- **Higher bot-wall risk, by the user's choice.** Upstream leaves Google, Bing and Brave off,
+  and they are the engines most likely to wall searches from a home address: Google's
+  `/sorry/` page raises `SearxEngineCaptchaException` (`searx/engines/google.py`, line 251).
+  The suspension logic below handles this. A walled engine is suspended for upstream's time,
+  persisted across restarts, and left out of `keep_only` until it expires, so it costs one
+  failed search, not one per search. The remaining engines keep answering, and D9 reports
+  which one was walled. Imperium never retries it sooner.
 - **Challenge-solving engines are never enabled.** Upstream has engines that solve a
   proof-of-work CAPTCHA for themselves: `searx/utils.py` has an Anubis solver used by `ayo`,
   `startpage`, `unsplash` and `archlinux`, and `ayo` and `startpage` are marked inactive
@@ -406,7 +426,7 @@ engines:
   contains them.
 - **Safe search.** `web.local.safe_search` = `off` (default), `moderate` or `strict`. `off`
   matches upstream's default and what today's `searxng` provider gets, since it sends no
-  `safesearch` parameter. This is a user choice ([open decisions](#open-decisions)).
+  `safesearch` parameter. Decided (2026-11-29): `off` by default.
 - **Limiter and bot detection: off.** Upstream's limiter rate-limits and blocks clients *of the
   instance*, needs a Valkey database, and reads client addresses from `X-Forwarded-For`
   ([limiter](https://docs.searxng.org/admin/searx.limiter.html)). It protects a public instance
@@ -468,11 +488,35 @@ engines:
   random Firefox `User-Agent` from `searx/data/useragents.json`. So engines see a browser, not
   Imperium. Imperium's own requests keep the honest `User-Agent`. The disclosure (D8) says that
   SearXNG presents itself as a web browser to the engines. Turning impersonation off
-  (`impersonate: none`) would likely get the default engines blocked at once. Whether that is
-  acceptable is a user decision ([open decisions](#open-decisions)); the recommendation is to
-  accept it with the disclosure.
+  (`impersonate: none`) would likely get the default engines blocked at once. Decided
+  (2026-11-29): accepted, with the disclosure in the app (D8). Challenge-solving engines stay
+  refused.
 
 ### D6. The provider chain, fallbacks and migration
+
+**The search provider stays swappable; `local` is the default, never the only option** (user
+requirement, [decided](#decided-2026-11-29), 8):
+
+- The provider is a user setting, `web.search` plus `web.search_fallback`, as it is today.
+  `local` (SearXNG on this computer) is the default value. Every existing provider stays
+  selectable: `searxng` (a SearXNG URL), `brave`, `tavily`, `kagi`, `exa`, and any provider
+  registered later. `none` turns search off. The user can turn local search off entirely by
+  choosing another provider or `none`, and can remove the installation.
+- The engines inside local SearXNG are user settings too (`web.local.engines`). Each one can be
+  switched on or off, Google, Bing and Brave included.
+- No code path hard-wires SearXNG. `local` is one `SearchProviders` registration among the
+  others. The chain is built from `web.search` and `web.search_fallback` only. The supervisor
+  runs the instance only while `local` is in the chain, and starts nothing otherwise. Switching
+  providers takes effect at the next search, with no reinstall, and switching back to `local`
+  reuses the installed instance.
+- Removing the installation (`local_search.remove`) leaves `web.search` as the user set it.
+  When that names `local`, the chain simply has no `local` entry: the user's fallbacks answer,
+  or, with none, `web_search` says that local search is not installed and that another
+  provider can be chosen in Settings, Web. The settings are never rewritten behind the user.
+- The app's Settings, Web page has a provider picker (primary and ordered fallbacks) and the
+  local engine list (stage 5). In a terminal, `imperium config set web.search <provider>` and
+  `imperium config set web.search_fallback …` stay the way to switch. Both are user-only: the
+  floor asks for an agent's command, and the daemon refuses an agent peer's `config.set` (D7).
 
 - **A new provider name, `local`.** It is separate from `searxng`, which stays "a SearXNG
   instance at `web.searxng_url`" (the user's own or a remote one). `local` has no URL. Its
@@ -603,7 +647,8 @@ under the local search card, and in `imperium search local status`:
 
 > **Local search runs SearXNG on this computer.** Your searches do not go to an Imperium server
 > or a search API. SearXNG sends each search directly from this computer, from your internet
-> address, to the search engines you turned on (now: DuckDuckGo, Wikipedia). Those engines see
+> address, to the search engines you turned on (now: DuckDuckGo, Wikipedia, Google, Bing, Brave
+> and the other defaults). Those engines see
 > your address and the search, as when you search in a browser, but no cookies or account.
 > SearXNG presents itself to them as a web browser. An engine can block or limit searches from
 > your address. Imperium reports it and does not try to get around it.
@@ -612,8 +657,10 @@ under the local search card, and in `imperium search local status`:
   suspended with the reason and until when, or erroring), and the pinned commit and licence.
 - `web_search` results that came from `local` end with `Answered by search provider: local
   (SearXNG on this computer: <engines that answered>)`.
-- A one-line notice when an engine is turned on that upstream disables by default: "Upstream
-  SearXNG leaves <engine> off by default. It may block searches from your address."
+- Beside each engine that upstream disables by default (Google, Bing and Brave among them,
+  which Imperium turns on), a one-line note: "Upstream SearXNG leaves <engine> off by default.
+  It may block searches from your address, and Imperium then pauses it for the time upstream
+  sets."
 
 ### D9. Failure modes and how they are reported
 
@@ -657,7 +704,7 @@ user's IP or uses a proxy.
   network.
 - **searxng-live (a new workflow).** It runs on Linux, macOS and Windows when `runtimes/searxng*`,
   the launcher or the local-search code changes, and by hand. It is not in the CI gate until it
-  has been stable for two weeks ([open decisions](#open-decisions)). It does the real install
+  has been stable for two weeks ([decided](#decided-2026-11-29), 7). It does the real install
   through the daemon's code path, with the pip cache keyed on the lock's hash (the only network
   is GitHub and PyPI for the install). It then runs SearXNG with one engine. That engine is
   upstream's generic `json_engine` with `enable_http: true` and a `search_url` pointing at a
@@ -908,7 +955,12 @@ Smallest first. Each stage is one PR to `experimental`, CI green ("CI gate") bef
     class.
   - idle stop; the environment allowlist golden list;
   - `unresponsive_engines` reported; all-blocked gives `Blocked` and falls through the chain;
-    403 maps to misconfigured; pacing.
+    403 maps to misconfigured; pacing;
+  - **switching providers.** With a fake SearXNG running as `local`, setting `web.search` to a
+    fake `brave`, searching, and setting it back to `local` and searching again works. The
+    instance is stopped while unused and started again with no reinstall. After
+    `local_search.remove`, a chain of `local` then a fake `brave` is answered by `brave`, and a
+    chain of `local` alone gives the not-installed message.
 - Status: pending.
 
 ### Stage 4: settings, user-only `web`, RPCs, floor and CLI
@@ -933,7 +985,13 @@ Smallest first. Each stage is one PR to `experimental`, CI green ("CI gate") bef
   `apps/desktop/src-tauri/src/runtime_call.rs`.
 - Acceptance checks (CI):
   - generated settings match a golden file for default and custom settings, and for a
-    suspended engine;
+    suspended engine. The default `keep_only` is `engines.txt` plus `google`, `bing` and
+    `brave`, each with `disabled: false`, and turning any one off drops it;
+  - **switching providers through the settings.** The user's `config.set` of `web.search` to
+    `none`, to each of `searxng`, `brave`, `tavily`, `kagi` and `exa`, and back to `local`
+    gives the expected chain each time, with no install or remove call. An agent peer's
+    `config.set web.search` is refused, and the floor asks for an agent's
+    `imperium config set web.search brave`;
   - `keep_only` never contains a refused engine, and `config.set` refuses one;
   - an agent peer's `config.set` of the bare `web` table, of `web.search` and of
     `web.local.engines` is refused with the widening message, and a user's call passes. The
@@ -949,9 +1007,13 @@ Smallest first. Each stage is one PR to `experimental`, CI green ("CI gate") bef
 ### Stage 5: the app
 
 - Objective: Settings, Web: the local search card, the one-time hosted-provider notice, the
-  first-use card, and onboarding's web step. The card covers:
+  first-use card, and onboarding's web step. The Web page has a **provider picker**: the
+  primary (`local`, `searxng` with a URL, `brave`, `tavily`, `kagi`, `exa` or none), the ordered
+  fallbacks, and key and URL fields for the hosted ones. Below it is the local search card,
+  which covers:
   - install and update, with the D8 disclosure and the download list;
-  - the engines, with their state and *Resume now* for a suspended engine;
+  - the engine list, with a switch for each engine (Google, Bing and Brave included), its
+    state, and *Resume now* for a suspended engine;
   - safe search, the start mode, restart and remove;
   - for Windows in WSL2 mode, the separate WSL consent offer.
 
@@ -997,26 +1059,37 @@ Smallest first. Each stage is one PR to `experimental`, CI green ("CI gate") bef
   100 ms socket polling on macOS and Windows can miss short connections, so those runs are best
   effort and rely on the Linux run of the same pin.
 
-## Open decisions
+## Decided (2026-11-29)
 
-For the user (recommendations first):
+The user decided all seven open decisions on 2026-11-29.
 
-1. **SearXNG's browser presentation** (D5). Recommend: accept SearXNG's Chrome TLS
-   impersonation and browser `User-Agent` for its engine requests, disclosed in D8, while
-   Imperium's own requests stay honest and challenge-solving engines stay refused. The
-   alternative, `impersonate: none`, likely leaves most engines blocked.
-2. **Default engines** (D5). Recommend: upstream's enabled general engines at the pin
-   (DuckDuckGo, Wikipedia and others at `8fb6347d`), with Google, Bing and Brave one click away.
-   The alternative is turning Google, Bing and Brave on by default, against upstream's defaults.
-3. **Safe search default** (D5). Recommend `off`, as upstream and today's `searxng` provider
-   behave. The alternative is `moderate`.
-4. **Existing hosted provider users** (D6). Recommend a one-time notice with a one-click switch.
-   The alternative is switching automatically at the first consented install.
-5. **Upstream fix for `import pwd`** (D1). Whether to file an issue or PR on searxng/searxng.
-   Recommend yes, filed by the user or with their explicit go-ahead.
-6. **Pin channel** (D3). Recommend pins only through Imperium releases for now. The alternative
-   is a signed pins manifest on Imperium's GitHub releases.
-7. **searxng-live in the gate** (D10). Recommend after two stable weeks.
+1. **SearXNG's browser presentation** (D5): accepted. SearXNG's Chrome TLS impersonation and
+   browser `User-Agent` stay for its engine requests, with the disclosure in the app (D8).
+   Imperium's own requests stay honest, and challenge-solving engines are still refused.
+2. **Default engines** (D5): upstream's defaults **plus Google, Bing and Brave**, all enabled by
+   default. This replaces the earlier recommendation, which kept those three off. The bot-wall
+   risk is higher, and the persisted suspensions handle it (D5, D9). Stage 4's generator and
+   tests reflect it.
+3. **Safe search** (D5): `off` by default.
+4. **Existing hosted-provider users** (D6): a one-time notice with a one-click switch. There is
+   no automatic switch.
+5. **The lazy `pwd` import fix upstream** (D1): approved. Root files it on searxng/searxng as a
+   separate action, outside this plan's stages. The `pwd` stub stays until a pin contains the
+   fix.
+6. **Pin channel** (D3): pins ship only through Imperium releases. The signed pins manifest
+   stays a revisit condition.
+7. **searxng-live in the gate** (D10): it joins the CI gate after two stable weeks (stage 6).
+8. **The search engine stays swappable** (D6). The user: "as you design around SearXNG you
+   still make the search engine swappable in the imperium user settings".
+   - The provider is a user setting (`web.search`, `web.search_fallback`). `local` is the
+     default, never the only option. Every existing provider stays selectable, and local
+     search can be turned off entirely.
+   - The engines inside local SearXNG are user-selectable.
+   - The app has a provider picker and an engine list. `imperium config set web.search
+     <provider>` stays user-only.
+   - Nothing hard-wires SearXNG. A switch needs no reinstall, and removing SearXNG falls back
+     to the user's choice, or to none with a clear message.
+   - Stages 3 and 4 test switching away and back.
 
 ## Revision 2 changes
 
