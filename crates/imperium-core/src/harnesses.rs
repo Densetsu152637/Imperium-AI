@@ -57,15 +57,23 @@ fn reparse(_metadata: &std::fs::Metadata) -> bool {
     false
 }
 
+/// Whether the open file has more than one name (a hard link), from its handle.
 #[cfg(unix)]
-fn hard_linked(metadata: &std::fs::Metadata) -> bool {
+fn hard_linked(_file: &std::fs::File, metadata: &std::fs::Metadata) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
-    metadata.nlink() > 1
+    Ok(metadata.nlink() > 1)
 }
 
-#[cfg(not(unix))]
-fn hard_linked(_metadata: &std::fs::Metadata) -> bool {
-    false
+/// Whether the open file has more than one name (a hard link), from its handle
+/// (`GetFileInformationByHandle`'s `nNumberOfLinks`).
+#[cfg(windows)]
+fn hard_linked(file: &std::fs::File, _metadata: &std::fs::Metadata) -> std::io::Result<bool> {
+    Ok(imperium_ipc::link_count(file)? > 1)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn hard_linked(_file: &std::fs::File, _metadata: &std::fs::Metadata) -> std::io::Result<bool> {
+    Ok(false)
 }
 
 fn package_id(source: Source, name: &str) -> Result<PackageId, String> {
@@ -91,9 +99,10 @@ fn harness_folder(config_dir: &Path) -> Result<PathBuf, String> {
 }
 
 /// One package on disk, read lazily through Ratio's loader: only its entry file and the files it
-/// imports are opened. Each file is opened one component at a time from the package's root,
-/// refusing links (and hard links), names that only match case-insensitively, and files over the
-/// loader's limit.
+/// imports are opened. Each file is reached one component at a time from the package's root,
+/// refusing links, names that only match case-insensitively, then opened once without following
+/// a link, and that handle checked (a regular file, not a reparse point, a single name) and read,
+/// up to the loader's limit.
 struct DiskPackage {
     id: PackageId,
     root: PathBuf,
@@ -120,17 +129,28 @@ impl DiskPackage {
                 return Err(RegistryError::Link);
             }
         }
-        let metadata = std::fs::symlink_metadata(&at).map_err(|_| RegistryError::NotFound)?;
+        // Opened once, without following a link at its last part, and every check made on that
+        // handle, so the file cannot be swapped between the checks and the read.
+        let file = crate::plugin_records::open_nofollow(&at).map_err(|_| RegistryError::Link)?;
+        let metadata = file.metadata().map_err(|_| RegistryError::Other)?;
+        if crate::plugin_records::is_link(&metadata) {
+            return Err(RegistryError::Link);
+        }
         if !metadata.is_file() {
             return Err(RegistryError::NotFound);
         }
-        if hard_linked(&metadata) {
+        if hard_linked(&file, &metadata).map_err(|_| RegistryError::Other)? {
             return Err(RegistryError::Link);
         }
         if metadata.len() > max_bytes as u64 {
             return Err(RegistryError::TooLarge);
         }
-        let bytes = std::fs::read(&at).map_err(|_| RegistryError::Other)?;
+        let mut bytes = Vec::new();
+        let limit = u64::try_from(max_bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        std::io::Read::read_to_end(&mut std::io::Read::take(file, limit), &mut bytes)
+            .map_err(|_| RegistryError::Other)?;
         if bytes.len() > max_bytes {
             return Err(RegistryError::TooLarge);
         }

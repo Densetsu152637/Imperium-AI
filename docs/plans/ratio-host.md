@@ -845,6 +845,9 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
   `harness_settings` (`methods = "warrant,defeater"` for Consul) reaches `meta.setting` for that
   agent only and Consul runs only those methods, while a plugin or project profile's is ignored
   with a notice and a value over 4 KiB is refused when the profile loads.
+- Carried from stage 1b's review: a combined registry, so a package loaded by path or from
+  `<config>/harnesses/` can import other `user:` packages (stage 1b's registry serves one package
+  at a time, with `std:` beside it).
 - Carried from stage 1b's review: harness turns emit a `ModelCallCompleted` event per model call
   (stage 1b reports the turn's usage once, in `TurnCompleted`), and a model reached through an
   alias is priced from its own card, not the root model's.
