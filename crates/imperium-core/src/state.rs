@@ -262,7 +262,14 @@ fn protect_extension_dirs(paths: &Paths, settings: &Settings) {
     // data and cache folders are one folder, which also holds the workspaces and worktrees.
     // `harnesses` holds the user's Ratio packages, which run with the user's trust
     // (docs/plans/ratio-host.md, D7).
-    for folder in ["skills", "agents", "commands", "mods", "plugins", "harnesses"] {
+    for folder in [
+        "skills",
+        "agents",
+        "commands",
+        "mods",
+        "plugins",
+        "harnesses",
+    ] {
         refuse_writes_under(&paths.config_dir().join(folder));
     }
     refuse_writes_under(&paths.user_config_file());

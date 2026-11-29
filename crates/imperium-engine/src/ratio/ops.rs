@@ -65,14 +65,14 @@ impl RatioHost {
         match &*op.builtin {
             "context.main" => Ok(Value::int(MAIN_CONVERSATION)),
             "context.append_turn" => {
-                self.main_conversation(op)?;
+                self.check_main(op)?;
                 let turn = arg(op, "turn").ok_or_else(|| invalid("`turn` is missing"))?;
                 let text = turn_text(turn);
                 self.append_main("user", text);
                 Ok(Value::unit())
             }
             "context.append_assistant" => {
-                self.main_conversation(op)?;
+                self.check_main(op)?;
                 let text = text_arg(op, "text").unwrap_or_default();
                 self.append_main("assistant", text);
                 Ok(Value::unit())
@@ -160,7 +160,7 @@ impl RatioHost {
         Ok(Value::text(value))
     }
 
-    fn main_conversation(&self, op: &Operation) -> Result<(), HostError> {
+    fn check_main(&self, op: &Operation) -> Result<(), HostError> {
         match arg(op, "conv").and_then(Value::as_int) {
             Some(MAIN_CONVERSATION) => Ok(()),
             _ => Err(HostError::NotFound {
