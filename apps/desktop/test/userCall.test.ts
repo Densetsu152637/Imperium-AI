@@ -1,5 +1,5 @@
 // The user-only daemon calls (daemon/userCall.ts): inside the app they go through the native
-// `user_call` command with the method and params only; outside it they are ordinary calls.
+// `runtime_user_call` command with the method and params only; outside it they are ordinary calls.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -26,7 +26,7 @@ test("inside the app a settings call goes through the native command, not the da
       },
     },
   );
-  assert.deepEqual(sent, [["user_call", { method: "config.set", params: { key: "runtime.llamacpp.custom_path", value: "/opt/llama-server" } }]]);
+  assert.deepEqual(sent, [["runtime_user_call", { method: "config.set", params: { key: "runtime.llamacpp.custom_path", value: "/opt/llama-server" } }]]);
   assert.deepEqual(direct, []);
   assert.equal(result.ok, true);
 });

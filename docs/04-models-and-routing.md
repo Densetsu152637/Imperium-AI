@@ -357,7 +357,7 @@ llama.cpp has no updater of its own, so Imperium updates it, only when the user 
 - **Who may start it.** `runtime.install`, `runtime.update`, `runtime.update_external` and
   `runtime.set_server` are answered only to a process of the user's own on the local socket (the same check as an
   extension grant, `peer::may_grant`): not an agent's shell, a mod, a paired phone, a connection
-  over TCP, or a server. The desktop app makes these calls itself (`user_call`), and the
+  over TCP, or a server. The desktop app makes these calls itself (`runtime_user_call`), and the
   CLI from the user's own terminal. An agent's `imperium runtime install|update|use` (a path or
   `--build`) and `runtime vllm setup` ask the person through the safety floor. What the user
   approves is a release: the daemon installs exactly that release (`release` in the call) and

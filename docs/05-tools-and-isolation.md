@@ -612,6 +612,24 @@ record `catalog = "<id>"`, the connector it was added from, and `enabled = false
 configured without starting it. Plugins found in the plugin folders can be turned off by name
 with `extensions.disabled_plugins`.
 
+**Who may change a connector, and which secrets it may name (implemented).** A connector is a
+command the daemon runs or a URL it sends a keychain secret to, so `mcp.save`, `mcp.install`,
+`mcp.set_enabled`, `mcp.remove`, `mcp.test`, `mcp.login` and `mcp.logout` (and a plugin's
+`plugins.set_secret` and `plugins.delete_secret`) are answered only to a process of the user's
+own on the local socket (`-32005` for a paired phone, a loopback TCP client such as a mod's page,
+an agent's command, a hook or an MCP server, a client under `sshd`, and anyone on a server); the
+desktop's Connectors window makes them through the app's own connection. `mcp.list` and
+`mcp.catalog` stay open. A secret reference may never name another owner's secret, or the URL or
+command beside it would carry that secret away: `mcp.<server>.…` belongs to that server (its
+form secrets and its OAuth tokens; `_` may be spelled `-`), `plugin.<plugin>.…` to that plugin,
+and `imperium.…` and `api.openai-token` are Imperium's own, which nothing user-facing names or
+stores (`imperium secret set` refuses them). A server, web key or endpoint in the configuration
+naming another owner's secret, or one of Imperium's own, does not load; a plain name
+(`github`, `openrouter`) is the user's own and may be named from the user's own file. A
+connector saved over the protocol stores and names only its own `mcp.<server>.…` secrets, or a
+reference the saved server already had. An HTTP hook's `${secret:name}` header never reads an
+`mcp.…`, `plugin.…` or internal secret.
+
 ### OAuth for remote servers (implemented)
 
 A remote (HTTP) server that protects itself with OAuth answers 401 with a `WWW-Authenticate`
@@ -1081,9 +1099,10 @@ checks are and are not):
   process an agent starts outside its own tree, or a script that does what setup does, is not
   seen. The desktop app's webview is a loopback TCP client, so its settings window,
   the Local models panel's downloads, its *Update* of a package manager's install and "Use this
-  llama-server", and the model dialog's save make these calls through the app's own `user_call`
-  command, which sends them over the local socket (only those six methods, only from the app's
-  own windows). `runtime.check_update` only
+  llama-server", and the model dialog's save make these calls through the app's own
+  `runtime_user_call` command, which sends them over the local socket (only the user-only calls,
+  these included, and `config.set` only of the runtime, phone, API and terminal settings and the
+  trusted projects; only from the app's own windows). `runtime.check_update` only
   reads the latest release and stays open; `imperium runtime status` runs its daily, cached
   check.
 - `imperium env set-runtime …`, which changes an environment's isolation and pulls images.
@@ -1655,22 +1674,62 @@ wired into the engine. Every bundle and CLI package already carries the worker.
   `memory.max` at twice the budget. On macOS it calls `sandbox_init` with a profile that starts from
   `(deny default)` and allows reading its own binary and the system libraries and a few `sysctl`
   keys, so there is no file access, network, process creation or `mach-lookup` (no pasteboard).
-  macOS enforces no memory limit on a process, so the daemon watches the worker's resident memory
-  and kills it past twice the budget (the program ends as out of memory).
+  macOS enforces no memory limit on a process, so the daemon watches the worker's physical
+  footprint (what macOS charges it, compressed and swapped memory included) and kills it past
+  twice the budget (the program ends as out of memory).
 - **On Windows the daemon confines the worker as it launches it**: suspended, with a restricted
-  copy of its own token (no privileges, the Administrators group deny-only) at Low integrity, in a
-  job object (memory at twice the budget, one process, killed when the job closes, every UI
-  restriction), with an empty environment, an empty working folder labelled Low outside Imperium's
-  folders, and only its three pipe ends inherited (a handle list). Only then does its thread run.
-  The worker checks it is at Low integrity, without privileges and in a job, and refuses to run
-  otherwise. So that a Low process cannot read what Imperium keeps, the daemon puts one
-  inheritable Medium `NO_READ_UP` label on the data folder, the config folder and the
-  environments' working folders (when `workspaces.root` puts them elsewhere) at start, and again
-  where the working folders move; files and environments made later inherit it. A folder already
-  labelled is only read. When a file in them cannot take the label, code mode is unavailable and
-  the reason names the file. What remains after an escape from the interpreter on Windows (reading
-  the user's other files, the network) is the accepted risk the plan records
-  ([C9](plans/code-mode.md#windows-confinement-mitigation-and-accepted-risk)).
+  copy of its own token (no privilege but `SeChangeNotifyPrivilege`, bypass traverse checking;
+  the Administrators group deny-only) at Low integrity, in an AppContainer with no capabilities
+  (`Imperium.ScriptWorker`, a profile made once per user), in a job object (memory at twice the
+  budget, one process, no breakaway, killed when the job closes, every UI restriction), with an
+  environment of only the five folder variables an AppContainer launch needs (`APPDATA`,
+  `LOCALAPPDATA`, `TEMP`, `TMP`, `USERPROFILE`, which the launch points at the container's own
+  folder; it fails without them), and an empty working folder labelled Low outside Imperium's
+  folders. It
+  inherits no handle at all: the daemon opens the three pipe ends non-inheritable, duplicates them
+  into the suspended worker and writes them as its standard handles, so no handle the daemon holds
+  is ever inheritable by another process it starts. Only then does its thread run. The worker
+  checks it is at Low integrity, holds no other privilege, is in an AppContainer and in a job, and
+  refuses to run otherwise.
+  - **The AppContainer** closes to the worker everything whose access list does not name its
+    package SID or `ALL APPLICATION PACKAGES`: the user's own files and projects, the user's
+    Credential Manager entries (a Low process outside a container can read them with `CredReadW`;
+    the container cannot, and CI checks it), the network (no capability, loopback included) and
+    the daemon's pipe and port. The daemon adds the package SID to two access lists only: read and
+    execute on the worker's executable (unless something already grants it, as `Program Files`
+    does for every container) and read on the worker's empty working folder.
+  - **The labels**: so that a Low process cannot read what Imperium keeps, the daemon puts one
+    inheritable Medium `NO_READ_UP` label on the data
+    folder, the config folder and the environments' working folders (when `workspaces.root` puts
+    them elsewhere), and again where the working folders move. It does this only once code mode is
+    enabled (from stage 2, when `harness.code_mode` is on at start or is turned on), not on every
+    start. Files and environments made later inherit it, and so does a file written beside and
+    renamed over (the atomic-write pattern). The label does not stop a process in an AppContainer
+    (it read labelled files whose access list let its container in), so the daemon also protects
+    each of these folders' access lists from inheritance and removes every entry that lets the
+    worker's container in (`ALL APPLICATION PACKAGES`, `ALL RESTRICTED APPLICATION PACKAGES` or
+    the worker's package SID); what they hold, then and later, inherits no such entry. Another
+    container's grant, such as the CAS container's read and execute on its runtime folder under
+    the data folder, is kept. When the daemon sets a folder, a file in it that cannot take the
+    label or still lets the worker's container in makes code mode unavailable, and the reason names
+    the file. A folder already labelled and closed is only read, itself, so an entry added later
+    to a file inside it is not noticed until the folder is set again. While the folders are being
+    labelled (after a move of the working folders, say), no worker starts.
+  - **Residual: a file moved in keeps its old descriptor.** A file *moved* (renamed) into a
+    labelled folder from elsewhere on the same volume keeps the security descriptor it had: no
+    label, and the access list of where it came from. The worker can read it only if that old
+    access list lets its container in (a file from under `Program Files` or `Windows`, say); a
+    file from the user's own folders stays closed to it. Copies and new files are covered. The
+    daemon does not sweep its folders to relabel such files before each program: the walk would
+    cost a pass over every file in the data folder per program, and the container already closes
+    the files a move from the user's folders brings.
+  - **Residual: the container's folder is shared.** Every worker runs in the one container, whose
+    folder (`%LOCALAPPDATA%\Packages\imperium.scriptworker\AC`, where the folder variables point)
+    is writable by it and outlives each run, so an escaped program can leave files there for a
+    later program to read. It holds only what escaped programs wrote.
+  What remains after an escape from the interpreter on Windows (reading a file an access list
+  opens to every container, the shared container folder, CPU and memory up to the job's limits)
+  is the accepted risk the plan records ([C9](plans/code-mode.md#windows-confinement-mitigation-and-accepted-risk)).
 - **The driver** is `crates/imperium-script`. It refuses a program that names `eval` or `exec`
   before any worker starts (hygiene, not a boundary: every host effect still passes through
   dispatch). It starts one worker per program, accepts only the events of the plan's allowlist
@@ -1754,7 +1813,7 @@ port (`ssh -N -L <local>.sock:<remote>/ipc/daemon.sock`, the local end mode 0600
 recorded endpoint then has no URL, only that socket
 ([02](02-architecture.md#protocol)). Not yet: installing `imperium-core` on the host,
 `~/.ssh/config` discovery in the app, choosing a remote in the desktop app (its connection form accepts the
-recorded URL and token), and cross-host routing.
+recorded URL and token), and cross-host routing. The calls the daemon answers only to a process of the user's own on its local socket (pairing a phone, the OpenAI-compatible API and its token, connectors, plugin secrets, runtime downloads, the terminal settings) are refused over `imperium --remote` and any other SSH-forwarded connection, and from the app's own Terminal pane (its shell carries the spawn mark): they need a local session on the host itself.
 
 - Hosts are configured from `~/.ssh/config` entries or added manually; keys stay in the user's
   SSH agent. Imperium never stores SSH passwords.
