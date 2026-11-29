@@ -690,7 +690,7 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
     are not in the list, and a `call_tool` answers `Unsupported`; Consul's
     `permissions: { mode: plan }` frame opens with the plan mode met against the session's;
   - headless Consul takes the path without the `precedent` method (its `tools.web_search` call,
-    `harnesses/consul/methods.ratio` line 396, is not made because `eval.is_headless()` is true);
+    `precedent`'s `tools.web_search` in `harnesses/consul/methods.ratio`, is not made because `eval.is_headless()` is true);
     if a package change ever makes that call, the method fails, is listed in the critique's
     `failed` field and is logged, and no tool runs;
   - the same run with `--ratio-tape t.jsonl.zst` then again in replay makes zero requests to the
@@ -867,13 +867,13 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
 - Objective: `memory.*` (private entries as a secret source), `session.*` with pseudo-tools,
   `ratio_approval`, `declassify`, checkpoints, branches, rewinds, and the command rule for secret
   paths.
-- Depends on: stage 3; the "safe_git filter fix" pull request (for the headless twin test).
+- Depends on: stage 3; the "safe_git filter fix" pull request, #373 (for the headless twin test).
 - Owned paths: `ratio/ops.rs`, `imperium-memory`, `imperium-policy` floor parsing; docs 05 and 17.
 - Acceptance checks (CI): one engine test per built-in group; pseudo-tool rules apply;
   `ratio_approval` never approves a floored, `always_asks` or `user_only` call; headless twins:
   checkpoints, branches and rewinds in an eval session act only on the throwaway copy, or are
   denied when there is none (this twin depends on the "safe_git filter fix", the separate pull
-  request that disables `filter.*` drivers in `safe_git`; its number is to be recorded here).
+  request #373 that disables `filter.*` drivers in `safe_git`).
 - Status: pending.
 
 ### Stage 8: Context and tool built-ins [17]
