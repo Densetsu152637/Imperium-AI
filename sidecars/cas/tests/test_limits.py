@@ -178,6 +178,44 @@ def test_default_spawner_on_windows_takes_jobs_only_when_asked():
     assert isinstance(default_spawner({"IMPERIUM_CAS_WINDOWS_JOBS": "1"}), WindowsSpawner)
 
 
+def test_a_failed_resume_closes_the_job_and_stops_the_worker(monkeypatch):
+    if sys.platform != "win32":
+        return
+    from types import SimpleNamespace
+
+    from imperium_cas import pool
+
+    events = []
+
+    class Job:
+        def __init__(self, pid, cpu_seconds, memory_mib):
+            events.append("job")
+
+        def resume(self):
+            raise OSError("NtResumeProcess failed")
+
+        def close(self):
+            events.append("close")
+
+    class Pipe:
+        def close(self):
+            pass
+
+    proc = SimpleNamespace(
+        pid=1,
+        stdin=Pipe(),
+        stdout=Pipe(),
+        kill=lambda: events.append("kill"),
+        wait=lambda *a: 0,
+    )
+    spawner = pool.WindowsSpawner(command=["unused"])
+    monkeypatch.setattr(spawner.posix, "spawn", lambda limits, **kw: proc)
+    monkeypatch.setattr(pool, "WorkerJob", Job)
+    with pytest.raises(OSError, match="NtResumeProcess"):
+        spawner.spawn(Limits())
+    assert events == ["job", "close", "kill"] and not spawner.jobs
+
+
 def test_posix_spawner_refuses_windows_without_the_opt_in():
     if sys.platform == "win32":
         with pytest.raises(RuntimeError, match="broker"):

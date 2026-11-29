@@ -235,7 +235,20 @@ def tool_solve(builder: Builder, args: dict) -> dict:
         kind = "solutions"
     if found.has(ConditionSet):
         return result(found, "unevaluated", domain=domain_name, note="not solved")
+    if kind == "solutions" and domain_name == "real" and not all_real(found):
+        return result(found, kind, domain=domain_name, note=UNFILTERED)
     return result(found, kind, domain=domain_name)
+
+
+UNFILTERED = "not filtered to real values: this form of answer may include non-real solutions"
+
+
+def all_real(found) -> bool:
+    """True when every component of a system's solutions is certainly real, so the real filter
+    decided them all; a Union, an ImageSet or a parametric solution is not."""
+    if not isinstance(found, FiniteSet):
+        return False
+    return all(getattr(part, "is_real", None) is True for s in found for part in s)
 
 
 def solve_system(values: list, unknowns: list, domain_name: str):
@@ -372,7 +385,10 @@ def tool_matrix(builder: Builder, args: dict) -> dict:
         ]
         return result(listed, "list", note="each entry is [eigenvalue, multiplicity, vectors]")
     if operation == "charpoly":
-        return result(value.charpoly(builder.symbol("lambda")).as_expr(), "expression")
+        lam = builder.symbol("lambda")
+        if lam in value.free_symbols:
+            raise MathError("charpoly names its variable lambda, which the matrix already uses")
+        return result(value.charpoly(lam).as_expr(), "expression")
     rhs = column(builder.expression(string(args, "rhs")))
     return result(linsolve((value, rhs)), "solutions")
 

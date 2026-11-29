@@ -503,8 +503,9 @@ when the call arrived, so time spent queued counts). On Linux the worker applies
 memory limits itself; on macOS it applies the CPU limit, and the server polls the worker's memory
 every 50 ms, so a worker can overshoot the memory limit briefly, by at most 2 GiB; on Windows each
 worker runs in its own Job Object with both limits (from the server's sandbox broker in a later
-stage; the tests use Job Objects the server itself creates; the CPU limit there counts user time
-only, so kernel time is bounded by the wall clock). On Linux with Landlock, neither the
+stage; the tests use Job Objects the server itself creates; the server also polls the worker's user
+and kernel CPU time every 50 ms and stops it one second past the limit, because the job's own CPU
+limit counts user time only and acts late). On Linux with Landlock, neither the
 server nor its workers can `execve` a program other than the interpreter (the ELF loader can
 still map other files, so the `bwrap` sandbox is the boundary there). The MCP server offers
 eleven tools: `simplify`, `expand`, `factor`, `solve` (every answer states its domain, complex

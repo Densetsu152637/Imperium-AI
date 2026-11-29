@@ -186,10 +186,13 @@ class WindowsSpawner:
     def spawn(self, limits: Limits) -> WorkerProcess:
         # Started suspended, put in its job, then resumed: it runs no instruction outside it.
         proc = self.posix.spawn(limits, creationflags=CREATE_SUSPENDED)
+        job = None
         try:
             job = WorkerJob(proc.pid, limits.cpu_seconds, limits.memory_mib)
             job.resume()
         except OSError:
+            if job is not None:
+                job.close()
             discard(proc)
             raise
         with self.lock:
