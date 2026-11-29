@@ -1008,6 +1008,22 @@ and `environments.agent_update` (protocol 0.28)
     ([item 67](#next-in-order)). An eval through `imperium run --headless --json` measures
     definition and API-signature accuracy and the unnecessary-call rate, with and without the
     tool; the server stays only if it helps.
+<!-- markdownlint-disable-next-line MD029 -->
+70. **Local web search through SearXNG** (planned). No server is used for web search (user
+    decision 2026-11-29): `web_search` defaults to a SearXNG instance on the user's computer,
+    bound to loopback only, and no hosted search service is used by default. Imperium installs
+    it only on the user's own action. The install is a pinned upstream commit, checked against a
+    SHA-256 pinned in this repository, with hash-locked Python packages, in a managed `uv`
+    environment under `<data>/runtimes`. It runs natively on Linux, macOS and Windows (with WSL2
+    as the Windows fallback). Updates arrive only as new pins in Imperium releases and are
+    offered, never applied by themselves. The daemon starts the instance on demand and stops it
+    when idle. An Imperium launcher in front of it admits only the daemon's per-launch token, on
+    `/healthz`, `/search` and `/config`. Engines that block, rate-limit or CAPTCHA-wall are
+    reported by name and never got around, and engines that solve challenges are never enabled.
+    The app says plainly that SearXNG sends each search from the user's own address to the
+    engines that are on. The `web.*` settings become the user's own on the daemon. CI uses a
+    fake SearXNG and, in a live workflow, the real instance against a fake engine, never a real
+    search engine ([plan](plans/local-searxng.md)).
 
 Custom agents come from Imperium's own open-weight model (Princeps, run under the Emperor and
 Consul harness profiles, [item 67](#next-in-order)), or from agent files
