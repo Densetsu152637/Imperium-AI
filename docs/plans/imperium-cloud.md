@@ -219,7 +219,10 @@ repository, [O10](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/doc
 - `cloud.catalogue` fetches `GET /v1/models` when the panel or the picker opens, at most once per
   hour otherwise, and only while signed in. It is cached in `<data>/cloud/catalogue.json`.
 - Each entry carries the OpenAI fields plus `pricing` (micro-USD per million input, cached
-  input, output and reasoning tokens, as charged to the user, margin included), `context_window`,
+  input, output and reasoning tokens: the provider's own prices, since Imperium's 1 to 2% fee is
+  taken at top-up, not per token, under the cloud plan's
+  [O4](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/docs/plans/imperium-cloud.md#o4-pricing-margin)
+  recommendation), `context_window`,
   `max_output`, capabilities (`tools`, `vision`, `reasoning`, `prompt_caching`), and `data_policy`
   per provider route (`trains_on_data`, `retention_days`, `zdr`, `regions`).
 - **Catalogue rows never enter routing on their own.** The user adds a model to the
@@ -234,7 +237,7 @@ repository, [O10](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/doc
 - **Settings, Imperium Cloud** (desktop): signed-in account and device name; balance; spend this
   day, week and month; the cloud caps (read from `GET /v1/account/limits`) next to the local
   caps; the data policy; a **Top up** button that opens the portal's checkout page in the system
-  browser; **Sign out**; and the disclosure ([1.8](#18-disclosure-in-the-app)).
+  browser (that page itemises the credit, the payment and tax fees at cost, and Imperium's fee); **Sign out**; and the disclosure ([1.8](#18-disclosure-in-the-app)).
 - **Usage panel:** the existing panel ([07](../07-desktop-ui.md)) gains the gateway's charged cost
   per model for `imperium:` rows. Local records stay the source for the charts; the gateway's
   `usage` call reconciles them, and a gap over 2% is shown as a notice.
