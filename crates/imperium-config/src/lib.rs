@@ -22,6 +22,7 @@ mod mcp_servers;
 mod paths;
 mod permissions;
 mod registry;
+mod secret_owners;
 mod secrets;
 mod secrets_file;
 mod settings;
@@ -55,6 +56,9 @@ pub use permissions::{AutoPermissionSettings, PermissionSettings, save_permissio
 pub use registry::{
     SETTINGS, SetError, SettingDef, SettingKind, SettingState, describe, describe_key,
     migrate_local_switch, set_user_setting, setting,
+};
+pub use secret_owners::{
+    RESERVED_SECRET_PREFIX, SecretUser, connector_owns, foreign_reference, reserved_secret,
 };
 pub use secrets::{
     KeychainSecrets, MemorySecrets, SecretError, SecretName, SecretStore, delete_secret,

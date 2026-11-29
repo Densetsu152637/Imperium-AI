@@ -21,8 +21,13 @@ error 421. Paired connections are limited to their scopes (`read`: listing sessi
 schedules, approvals, and projects, following sessions, the pet; `approve`: answering approvals
 and patting the pet); anything else is refused with error `-32005`. `imperium phone devices`
 and `imperium phone revoke <id>` list and unpair phones; a revoked token cannot reconnect.
-`config.set` of a `phone.…` setting is user-only (that gate lands with #363). A connection that
-subscribes to a session again gets its history again but no second stream of its events.
+`phone.pair`, `phone.devices` and `phone.revoke`, and `config.set` of a `phone.…` setting, are
+answered only to a process of the user's own on the local socket (the `imperium` command run
+from the user's own terminal; never an agent's command, a hook, an MCP server, a loopback TCP
+client, a client forwarded over SSH, a paired phone, or anyone on a server), with `-32005`
+otherwise: a pairing code is a way into the machine. Pairing therefore needs a local session
+on the computer itself: `imperium --remote <host> phone pair` over SSH is refused. A connection
+that subscribes to a session again gets its history again but no second stream of its events.
 
 **The phone link is not encrypted yet.** The listener speaks plain HTTP and WebSocket: the
 pairing code, the device token (in the `/pair` reply and in every WebSocket upgrade) and

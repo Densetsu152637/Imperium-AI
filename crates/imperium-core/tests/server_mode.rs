@@ -311,6 +311,115 @@ async fn the_container_tier_is_refused_at_session_start_and_in_config_set() {
     assert!(isolation.starts_with("tier 0"), "{created}");
 }
 
+/// Every gated method takes named params only: its positional form (a JSON array, which serde
+/// would otherwise read as the params struct) and a bare value are refused as invalid params
+/// before the server refusal, the peer checks or the desktop-app check run, from the most
+/// trusted caller short of the desktop app (a local-socket peer), and nothing is changed,
+/// recorded, installed or deleted.
+#[tokio::test]
+async fn positional_params_are_refused_before_every_gate_and_change_nothing() {
+    let (state, home) = daemon(true);
+    plugin(home.path());
+    let config_file = Paths::under(home.path()).user_config_file();
+    let config_before = std::fs::read_to_string(&config_file).ok();
+    let source = tempfile::tempdir().unwrap();
+    std::fs::write(
+        source.path().join("mod.json"),
+        r#"{"id": "grant-demo", "permissions": ["storage"], "main_context": true}"#,
+    )
+    .unwrap();
+    std::fs::write(source.path().join("index.js"), "export default {};").unwrap();
+    let location = source.path().display().to_string();
+    let folder = tempfile::tempdir().unwrap();
+    let mut connection = Connection::new(Arc::clone(&state)).with_peer(Some((
+        std::process::id(),
+        imperium_api::time::unix_ms() / 1000,
+    )));
+    let handshake = json!({"client": {"name": "imperium", "version": "0"},
+                           "protocol": imperium_protocol::PROTOCOL_VERSION});
+    result(call(&mut connection, "system.handshake", handshake).await);
+    let created = result(
+        call(
+            &mut connection,
+            "session.create",
+            json!({"project_dir": folder.path().display().to_string()}),
+        )
+        .await,
+    );
+    let session = created["session_id"].as_str().unwrap().to_string();
+    let workspaces = folder.path().join("moved").display().to_string();
+    let digest = "0".repeat(64);
+    let gated = [
+        ("config.set", json!(["isolation.tier", "container"])),
+        ("config.set", json!(["terminal.shell", ["/tmp/planted"]])),
+        ("config.set", json!(["workspaces.root", workspaces])),
+        ("workspaces.move", json!([workspaces])),
+        ("plugins.approval_challenge", json!(["p", digest, digest])),
+        ("plugins.approve", json!(["p", digest, digest, digest])),
+        (
+            "mods.install",
+            json!([location, digest, ["storage"], true, true]),
+        ),
+        ("session.delete", json!([session, true])),
+        ("session.erase", json!([session])),
+        ("session.browser_control", json!([session])),
+        ("session.browser_act", json!([session, {"action": "back"}])),
+        (
+            "pull_requests.auto_merge_challenge",
+            json!([session, "squash"]),
+        ),
+        ("pull_requests.set_auto_merge", json!([session, true])),
+        ("runtime.set_server", json!(["/tmp/planted/llama-server"])),
+        ("runtime.install", json!(["b1"])),
+        ("runtime.update", json!(["b1"])),
+        ("permissions.set", json!([[], []])),
+        ("permissions.add_rule", json!(["allow", "bash", "*"])),
+        ("phone.pair", json!([])),
+        ("phone.revoke", json!(["d"])),
+        ("api.set", json!([true])),
+        ("api.token", json!([true])),
+        ("session.eval_create", json!([{}])),
+        ("session.run_tool", json!([session, "bash", {}, true])),
+    ];
+    for (method, params) in gated {
+        for params in [params, json!("x"), json!(true)] {
+            let response = call(&mut connection, method, params.clone()).await;
+            let Outcome::Error(error) = response.outcome else {
+                panic!("{method} {params} was accepted");
+            };
+            assert_eq!(
+                error.code,
+                codes::INVALID_PARAMS,
+                "{method} {params}: {}",
+                error.message
+            );
+            assert!(
+                error.message.contains("params must be an object"),
+                "{method} {params}: {}",
+                error.message
+            );
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&config_file).ok(), config_before);
+    assert!(state.settings().workspaces.root.is_none());
+    let installed = std::fs::read_dir(state.mods_dir()).map_or(0, |dir| dir.count());
+    assert_eq!(installed, 0, "nothing is installed");
+    assert_eq!(state.sessions().len(), 1, "the session is still there");
+    let row = plugin_row(&mut connection).await;
+    assert_eq!(row["withheld"], true, "{row}");
+    assert!(row["approval"].is_null(), "{row}");
+    // The named form still reaches the gate, which refuses it on a server as before.
+    unavailable(
+        call(
+            &mut connection,
+            "config.set",
+            json!({"key": "isolation.tier", "value": "container"}),
+        )
+        .await,
+        server_features::CONTAINER_TIER,
+    );
+}
+
 /// Off a server nothing above changes: the same calls fail or pass as they did before.
 #[tokio::test]
 async fn without_server_mode_the_calls_are_judged_as_before() {

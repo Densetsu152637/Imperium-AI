@@ -129,9 +129,11 @@ export const offerCount = (offers: Offers | null): number => (offers ? offers.ma
 
 /**
  * The daemon calls the window makes. Counting an approval is not one of them: that is the app's
- * own `plugin_approve` command (approve.ts), and the webview has no daemon method for it.
+ * own `plugin_approve` command (approve.ts), and the webview has no daemon method for it. A
+ * plugin's secrets are saved and deleted through `user`, the app's own connection
+ * (`userCaller`): the daemon answers those two only to a process of the user's own.
  */
-export function pluginsApi(client: Caller, environment: string | null) {
+export function pluginsApi(client: Caller, environment: string | null, user: Caller) {
   return {
     marketplaces: async (): Promise<MarketplaceInfo[]> =>
       (await client.call<PluginsMarketplaceListResult>("plugins.marketplace_list")).marketplaces,
@@ -158,9 +160,9 @@ export function pluginsApi(client: Caller, environment: string | null) {
     undo: (id: number): Promise<ConfigUndoResult> => client.call<ConfigUndoResult>("config.undo", { id }),
     /** Write-only: the value goes to the daemon and is never read back. */
     setSecret: (name: string, variable: string, value: string): Promise<PluginsSecretResult> =>
-      client.call<PluginsSecretResult>("plugins.set_secret", { name, variable, value }),
+      user.call<PluginsSecretResult>("plugins.set_secret", { name, variable, value }),
     deleteSecret: (name: string, variable: string): Promise<PluginsSecretResult> =>
-      client.call<PluginsSecretResult>("plugins.delete_secret", { name, variable }),
+      user.call<PluginsSecretResult>("plugins.delete_secret", { name, variable }),
     suggestions: (): Promise<PluginsSuggestionsResult | null> =>
       environment ? client.call<PluginsSuggestionsResult>("plugins.suggestions", { environment }) : Promise.resolve(null),
     addMarketplace: (source: string, revision?: string): Promise<MarketplaceInfo> =>
