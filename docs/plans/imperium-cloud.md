@@ -335,6 +335,20 @@ Each stage is one pull request against `experimental`. Client stages run against
 (stage C1), so they do not wait for the cloud. Statuses are all `pending`. The cloud stages K0 to
 K9 are in the cloud plan.
 
+**Security (user directive 2026-11-29: "ensure that encryption and security is triple checked on
+every surface").** Every client stage follows the cloud plan's
+[three-check rule](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/docs/plans/imperium-cloud.md#53-data-protection-and-the-three-check-rule).
+Each change to the gates, key handling, redaction, the loopback listener or the endpoint binding
+gets three checks before merge:
+
+1. **Author tests:** the stage's negative tests.
+2. **Automated scanning:** this repository's existing `cargo-deny` and advisory jobs, plus a
+   fuzz target for every parser of gateway responses and redirects.
+3. **Independent security review:** by a reviewer who did not write the change.
+
+The Imperium key never touches disk outside the OS keychain, and every request to the gateway
+uses TLS with certificate verification on.
+
 ### Stage C1: cloud API types and a fake gateway
 
 - Objective: the wire types of [1.1](#11-the-imperium-endpoint-kind) as a crate, and a fake
