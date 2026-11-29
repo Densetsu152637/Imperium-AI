@@ -253,11 +253,11 @@ The JSON gains a `sandbox` block (schema version 2):
   "applied": true, "conflicts": [], "commands": 12, "commands_denied": 0,
   "limited": [{"limit": "memory", "value_bytes": 4294967296}]
 }
-```text
+```
 
 ### The wrapper: `imperium sandbox exec`
 
-```
+```text
 imperium sandbox exec [--workspace <dir>] [--network off|on] [--read <path>]... [--env <NAME>]...
                       [--exclude <glob>]... [--memory-mb <N>] [--processes <N>] [--timeout-s <N>]
                       [--backend <name>] [--apply] -- <program> [<arg>...]
