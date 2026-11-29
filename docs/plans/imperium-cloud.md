@@ -1,6 +1,7 @@
 # Plan: Imperium Cloud, client side (one key and centralised billing)
 
-Revision: 2026-11-29, revision 2 (client side split out of revision 1; not yet critic-reviewed).
+Revision: 2026-11-29, revision 3 (client side split out of revision 1; revised after the first
+plan-gate critic round).
 Roadmap [item 70](../12-roadmap.md#next-in-order). Status: planned (no stage started).
 
 The user decided (2026-11-29): "I think imperium would greatly benefit from the centralised
@@ -23,18 +24,26 @@ it.
 
 - **Goals** (each boolean, with how it is checked):
   - G1. With no `[endpoints.<name>]` of kind `imperium` and no sign-in, the daemon makes no
-    connection to any Imperium Cloud host. Checked by a test that runs a full session with a
-    deny-all egress recorder (stage C2) and by the CI grep in stage C6.
+    connection to any Imperium Cloud host. The one exception is a revocation queued by a sign-out
+    that happened offline ([1.2](#12-sign-in-and-key-handling)), which contacts only the revoke
+    route. Checked by a test that points the built-in host constant at a recording fake and runs a
+    full session (stage C2 builds the recorder) and by the CI grep in stage C6.
   - G2. A user who signs in can run a session on `imperium:<model>`, with streaming, tools and
     reasoning effort, using only the one Imperium key. Checked by the fake-gateway end-to-end
     test (stages C2 and C3), then the staging smoke test (stage C7).
   - G3. The Imperium key never appears in `config.toml`, a transcript, a log, an event or an
     error. Checked by the redaction tests of stage C3.
-  - G4. No agent can sign in, sign out, raise a cap, buy credits or change a data policy. Checked
-    by the gate tests of stages C3 and C5.
+  - G4. Nothing on the user's machine, an agent included, can raise a **cloud** cap, buy credits,
+    create keys or widen the data policy: those need the portal with passkey presence (cloud
+    plan, stages K1 and K2). The **local** gates stop the plain case: an agent's shell command, a
+    mod frame, a paired phone and a token holder get `-32005` or the floor's `user_only` ask for
+    sign-in, sign-out, raising a local cap and top-up. They are not a boundary against an agent
+    that deliberately evades them (the user-process check in `crates/imperium-core/src/peer.rs`
+    says so; an agent can read the keychain); the cloud caps are the boundary. Checked by the gate
+    tests of stages C3 and C5.
   - G5 (client half). Local caps stop paid calls before the cloud has to, even with many
-    subagents racing. Checked by the client cap tests of stage C5; the cloud half is the cloud
-    plan's ledger test.
+    subagents racing, overrunning by at most one call's worst case. Checked by the client cap
+    tests of stage C5; the cloud half is the cloud plan's ledger test.
 - **Scope:** the `imperium` endpoint kind, sign-in, key handling, catalogue, usage, balance, caps
   and disclosure in the app; the shared wire-type crate and the fake gateway.
 - **Non-goals:** everything the cloud runs; making Imperium Cloud a default or a requirement;
@@ -87,9 +96,15 @@ api_key = { secret = "imperium.cloud" }               # written by sign-in, neve
   `max_tokens`. Reasoning effort goes out as `reasoning: {"effort": ...}` with `max` included, the
   same form as OpenRouter's in the [effort table](../04-models-and-routing.md#reasoning-effort);
   the gateway maps it to each provider. Two Imperium headers are added:
-  `Imperium-Request-Id` (a ULID the daemon makes per call, which the gateway uses as the
-  idempotency key, so a retried call is never charged twice) and `Imperium-Data-Policy` (see
-  [section 3](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/docs/plans/imperium-cloud.md#3-privacy-and-data-handling)).
+  `Imperium-Request-Id` (a ULID the daemon makes per call; the gateway scopes it per key and
+  answers a reused id with `409` while in flight or after a charged result, so a call is never
+  run or charged twice) and `Imperium-Data-Policy` (see
+  [section 3](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/docs/plans/imperium-cloud.md#3-privacy-and-data-handling)),
+  which may only narrow the account's default policy, never widen it.
+- **Retries and ids.** The daemon reuses an id only when it got no answer at all (the connection
+  dropped before any response). A retry after a failure it did receive (`5xx`, `429`, a
+  mid-stream error) uses a new id. A `409` carrying a charge is recorded as that charge and not
+  retried.
 - **What the client reads** besides the stream: the final usage chunk with
   `usage.cost_micro_usd`, the amount the ledger actually charged, which the
   [cost accounting](../04-models-and-routing.md#cost-accounting) records instead of a local price
@@ -103,6 +118,11 @@ api_key = { secret = "imperium.cloud" }               # written by sign-in, neve
 - **One account per daemon.** `valid_endpoint_id` keeps `imperium` usable as an id; an endpoint
   of kind `imperium` under another id is refused at load, so there is one cloud account per
   daemon and one place to look. Multiple accounts are not a goal.
+- **The key is bound to its endpoint.** A `{ secret = "imperium.*" }` reference is accepted only
+  on the `imperium` endpoint, and only with its locked host. Any other endpoint, of any kind,
+  naming an `imperium.*` secret is refused at load, and every consumer of `[endpoints]` (chat,
+  `[media]` services in `crates/imperium-core/src/state/create.rs`, evaluation, onboarding)
+  resolves the key through that one check, so the key can only ever be sent to the Imperium host.
 
 The account calls live in a new crate `imperium-cloud-api` (wire types, shared with the cloud
 repository, [O10](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/docs/plans/imperium-cloud.md#o10-repository-shared-types-and-names)) and a client module in
@@ -133,8 +153,9 @@ repository, [O10](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/doc
   `{ secret = ... }` reference, written by `save_endpoint`), the data folder, or the logs. On
   Linux without a Secret Service the existing encrypted file fallback applies.
 - **Shape.** Keys look like `imk_live_<32 base62>` and `imk_test_<...>`. The fixed prefix lets the
-  daemon redact them: a redaction pass masks the pattern in tool output before it enters a
-  transcript, in every log line and error, and in exported sessions. `Debug` of the key type
+  daemon redact them: a redaction pass masks the pattern in tool output and tool-call arguments
+  before they enter a transcript, in assistant text, in events (`permission_requested` included),
+  in every log line and error, and in exported sessions. `Debug` of the key type
   prints the prefix and last four characters only. The prefix is also what a later secret
   scanning partnership would match (Imperium Cloud would revoke a key found in a public
   repository).
@@ -186,7 +207,7 @@ repository, [O10](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/doc
 - **Settings, Imperium Cloud** (desktop): signed-in account and device name; balance; spend this
   day, week and month; the cloud caps (read from `GET /v1/account/limits`) next to the local
   caps; the data policy; a **Top up** button that opens the portal's checkout page in the system
-  browser; **Sign out**; and the disclosure ([3.5](#18-disclosure-in-the-app)).
+  browser; **Sign out**; and the disclosure ([1.8](#18-disclosure-in-the-app)).
 - **Usage panel:** the existing panel ([07](../07-desktop-ui.md)) gains the gateway's charged cost
   per model for `imperium:` rows. Local records stay the source for the charts; the gateway's
   `usage` call reconciles them, and a gap over 2% is shown as a notice.
@@ -206,11 +227,20 @@ Three layers, each able only to make the others stricter:
 2. **Local hard caps.** `cloud.set_limits` keeps per-day, per-month and per-session spend caps
    for the `imperium` endpoint in `<data>/cloud/limits.json`, written only by the daemon. They are
    not in `config.toml`, because a shell write to that file is not checked by the floor. They are
-   checked in `CallGate` before every model call, compaction and subagent spawn on an
-   `imperium:` model, from the local records plus a worst-case estimate of the call (prompt
-   tokens times the input price plus `max_tokens` times the output price). A used-up local cap
-   blocks, like a `block` budget. Only the gate in [1.2](#12-sign-in-and-key-handling) may raise
-   one.
+   enforced by a **reserve/release** API on the engine's `BudgetGate`
+   (`crates/imperium-engine/src/budget_gate.rs`, which today checks without reserving): before
+   every model call, compaction (which does not pass the gate today) and subagent spawn on an
+   `imperium:` model, the gate reserves the call's worst case (prompt tokens times the input
+   price, plus `max_tokens` times the output price, plus the thinking budget, priced from the
+   cached catalogue, since `imperium` rows carry no local pricing), and the call releases it to
+   the gateway's charge when it ends. A call that ends with no final usage chunk keeps its worst
+   case booked until the `usage` reconciliation corrects it. The API path's existing
+   `reserve_api_call` uses the same catalogue prices. A used-up local cap blocks, like a `block`
+   budget. Only the gate in [1.2](#12-sign-in-and-key-handling) may raise one; a
+   `cloud.set_limits` call that raises any cap is treated as a raise as a whole. A missing or
+   badly signed `limits.json` after sign-in counts as tampering and blocks cloud calls until the
+   user resets the caps through the gate. Like every local control, this stops mistakes and the
+   plain case, not a determined agent (see G4).
 3. **Budgets (existing).** `[budgets]` work as today with `scope = "endpoint", target = "imperium"`
    or `scope = "model", target = "imperium:<id>"`, counting the gateway's charged cost. They keep
    their `warn`, `ask` and `block` actions. They are the user's soft controls. Since they live
@@ -242,7 +272,9 @@ The per-session cap defaults to a small amount, so a runaway loop in one session
 | --- | --- |
 | Call `cloud.sign_in_*`, `sign_out`, raise a limit, `open_top_up` | Desktop-app or user-process gate (`-32005`); no agent tool maps to these |
 | Run `imperium cloud login`, `limits`, `secret set imperium.*` in a shell | Safety floor asks every time, `user_only`, so no harness answers it |
-| Write `<data>/cloud/limits.json` or the catalogue | Floor-protected path; the daemon also signs the file with a key in the keychain and treats a bad signature as "no cloud calls" |
+| Write `<data>/cloud/limits.json` or the catalogue | Floor-protected path; the daemon signs the file with a key in the keychain and treats a bad signature or a missing file as "no cloud calls". An agent that reads the keychain can still forge or roll back the file: the cloud caps are the real limit |
+| Delete the keychain entry with OS tools (a forced sign-out) | Not prevented locally; the key stays valid in the cloud until revoked, and the panel shows "signed out locally" |
+| Point another endpoint (or a `[media]` service) at an attacker host with `api_key = { secret = "imperium.cloud" }` | Refused at load: `imperium.*` secrets resolve only for the `imperium` endpoint and its locked host |
 | Edit `[endpoints.imperium]` or `[budgets]` in `config.toml` by shell | Not reliably caught locally; the cloud caps on the key still hold, and `base_url` changes of an `imperium` endpoint are refused unless they match the built-in host or a host the desktop gate approved |
 | Read the key from the keychain and call the gateway directly | The key's cloud caps hold; spend shows in the portal; the per-request cap bounds each call |
 | Buy credits | Impossible from the app: purchases happen only on the payment processor's hosted page in the system browser, after the user signs in to the portal |
@@ -280,8 +312,11 @@ K9 are in the cloud plan.
 - Acceptance checks: the fake serves `/v1/chat/completions` (streaming with a final usage chunk
   carrying `cost_micro_usd`, tool calls, an injected mid-stream failure), `/v1/models`, the
   account routes, the device flow (approve, deny, expire, `slow_down`) and scripted `401`, `402`,
-  `429` and `451`; it records every request so tests can assert headers and bodies;
-  `cargo test -p imperium-cloud-fake` passes in CI.
+  `429`, `451` and `409` (a reused request id); it records every request so tests can assert
+  headers and bodies; a **contract-test suite** in `imperium-cloud-api` (feature `contract`),
+  parameterised by base URL and test key, runs against the fake here and against the real
+  service in the cloud repository (stages K1, K2, K9); `cargo test -p imperium-cloud-fake`
+  passes in CI.
 - Status: pending. Outcome: none.
 - Handoff notes: keep `imperium-cloud-api` free of app dependencies so the private repository can
   depend on it by git revision ([O10](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/docs/plans/imperium-cloud.md#o10-repository-shared-types-and-names)).
@@ -289,16 +324,21 @@ K9 are in the cloud plan.
 ### Stage C2: the `imperium` endpoint kind
 
 - Objective: model calls to `imperium:<model>` through the existing client, with effort mapping,
-  request ids, error mapping, gateway-charged cost into usage and budgets, and the base-URL lock.
+  request ids, error mapping, gateway-charged cost into usage and budgets, the base-URL lock, the
+  binding of `imperium.*` secrets to the `imperium` endpoint, and an egress recorder for tests.
 - Depends on: C1.
 - Owned paths: `crates/imperium-config/src/settings.rs`, `crates/imperium-config/src/endpoints.rs`,
-  `crates/imperium-models/src/`, `crates/imperium-core/src/openai/`,
-  `crates/imperium-core/src/budgets.rs`, tests beside them.
+  `crates/imperium-config/src/secrets.rs`, `crates/imperium-models/src/`,
+  `crates/imperium-core/src/openai/`, `crates/imperium-core/src/state/create.rs` (the `[media]`
+  key resolution), `crates/imperium-core/src/budgets.rs`, tests beside them.
 - Acceptance checks: a session on `imperium:test/model` against the fake streams text and runs a
-  tool; `reasoning.effort` is sent with `max` intact; a retry reuses `Imperium-Request-Id`; `402`
-  stops the turn with a budget message and triggers no escalation; the usage record holds the
-  fake's charged cost; a changed `base_url` sends no key (T9); with no `imperium` endpoint, a
-  full session makes no connection to the fake's host (G1); CI green.
+  tool; `reasoning.effort` is sent with `max` intact; a connection dropped before any response is
+  retried with the same `Imperium-Request-Id`, and a retry after a received `5xx` uses a new one;
+  `402` stops the turn with a budget message and triggers no escalation; the usage record holds
+  the fake's charged cost; a changed `base_url` sends no key (T9); an `openai` endpoint, and a
+  `[media]` service, whose `api_key` names `imperium.cloud` are refused at load and send nothing
+  (T9); with the built-in Imperium host pointed at a recording fake and no `imperium` endpoint, a
+  full session records no connection (G1); CI green.
 - Status: pending. Outcome: none.
 
 ### Stage C3: sign-in, key handling and gates
@@ -313,9 +353,11 @@ K9 are in the cloud plan.
 - Acceptance checks: sign-in against the fake stores the key under `imperium.cloud` in
   `MemorySecrets` and writes only the reference to `config.toml`; an agent's command, a mod
   frame, a paired phone and a token holder get `-32005` on every write method; the CLI commands
-  hit the floor and the request is `user_only`; a key passed through a tool result, an error, a
-  log line and a session export appears nowhere unmasked (G3, T1); sign-out calls revoke, then
-  deletes the secret; CI green.
+  hit the floor and the request is `user_only`; a key passed through a tool result, a tool-call
+  argument, assistant text, a `permission_requested` event, an error, a log line and a session
+  export appears nowhere unmasked (G3, T1); sign-out calls revoke, then deletes the secret; CI
+  green. These tests show the gates stop the plain case; they do not claim to stop an agent that
+  evades them (G4).
 - Status: pending. Outcome: none.
 
 ### Stage C4: catalogue and model picker
@@ -334,19 +376,24 @@ K9 are in the cloud plan.
 ### Stage C5: usage, balance and local hard caps
 
 - Objective: the Settings panel, the Usage panel's charged costs and reconciliation notice, the
-  low-balance alert, and local caps in `<data>/cloud/limits.json` checked by `CallGate`.
-- Depends on: C3 (C4 for the panel's model names).
+  low-balance alert, and local caps in `<data>/cloud/limits.json` enforced by a reserve/release
+  `BudgetGate` API that also covers compaction.
+- Depends on: C3 and C4 (catalogue prices for the worst case).
 - Owned paths: `crates/imperium-core/src/cloud/`, `crates/imperium-core/src/budgets.rs`,
+  `crates/imperium-engine/src/budget_gate.rs`, `crates/imperium-engine/src/compaction.rs`,
   `apps/desktop/src/` (Settings, Imperium Cloud; Usage).
 - Acceptance checks: a session at its local session cap is stopped before the next call, and 20
-  parallel subagents cannot pass a daily cap by more than one call's worst case (G5); lowering a
-  cap works from any local caller but the phone, raising works only through the gate (G4); a
-  tampered `limits.json` blocks cloud calls; the panel shows the fake's balance; CI green.
+  parallel subagents cannot pass a daily cap by more than one call's worst case (G5); a
+  compaction on an `imperium:` model is reserved and can be blocked; a call ending with no usage
+  chunk keeps its worst case booked; lowering a cap works from any local caller but the phone,
+  raising (alone or mixed with lowering) works only through the gate (G4, plain case); a
+  tampered, rolled-back-signature or missing `limits.json` blocks cloud calls; the panel shows
+  the fake's balance; CI green.
 - Status: pending. Outcome: none.
 
 ### Stage C6: opt-in experience, disclosure and docs
 
-- Objective: the disclosure dialog and text of [3.5](#18-disclosure-in-the-app), the cloud badge,
+- Objective: the disclosure dialog and text of [1.8](#18-disclosure-in-the-app), the cloud badge,
   and the docs: [04](../04-models-and-routing.md) (the kind, the effort row), [05](../05-tools-and-isolation.md)
   (the floor additions), [07](../07-desktop-ui.md) (the panels), [10](../10-configuration.md)
   (the endpoint and secret).
@@ -368,4 +415,3 @@ K9 are in the cloud plan.
   agreeing with the staging ledger within 1%; the workflow never runs on pull requests from
   forks.
 - Status: pending. Outcome: none.
-
