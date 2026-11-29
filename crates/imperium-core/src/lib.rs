@@ -66,6 +66,13 @@ mod worktrees;
 mod writers;
 
 pub use approvals::Approvals;
+
+/// Guards a llama.cpp build `runtime.update` installed beside the user's own folders, as the
+/// daemon does (for the integration test that runs a real OS-tier command against it).
+#[cfg(feature = "testing")]
+pub fn guard_beside_build(server: &std::path::Path) {
+    llama_runtime::guard_beside_build(server);
+}
 #[cfg(feature = "testing")]
 pub use autofix::review::testing as review_testing;
 pub use autofix::{FIX_TOOLS, ci_config_paths, ci_prompt, fix_ci, push_approval};
