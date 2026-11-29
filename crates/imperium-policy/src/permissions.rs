@@ -2425,6 +2425,8 @@ mod tests {
             "/floor-runtime-data/runtimes",
             "/floor-runtime-data/runtimes/llamacpp/b1/llama-server",
             "/floor-runtime-data/runtimes/vllm.env",
+            "/floor-runtime-data/runtimes/ncm-server/user.json",
+            "/floor-runtime-data/runtimes/ncm-server/user/abc123/ncm-server",
         ] {
             assert!(refused_write(refused), "{refused}");
             for mode in PermissionMode::ALL {
