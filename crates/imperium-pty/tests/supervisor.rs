@@ -508,7 +508,10 @@ fn a_vfork_parent_stuck_behind_a_stopped_child_is_ended() {
          int main(int argc, char **argv) {\n\
          \x20   printf(\"VFORK:%d:E\\n\", (int)getpid());\n\
          \x20   fflush(stdout);\n\
-         \x20   while (argc > 1 && access(argv[1], F_OK) != 0) usleep(5000);\n\
+         \x20   for (int waited = 0; argc > 1 && access(argv[1], F_OK) != 0; waited++) {\n\
+         \x20       if (waited > 4000) _exit(2);\n\
+         \x20       usleep(5000);\n\
+         \x20   }\n\
          \x20   pid_t child = vfork();\n\
          \x20   if (child == 0) {\n\
          \x20       kill(getpid(), SIGSTOP);\n\
@@ -547,7 +550,8 @@ fn a_vfork_parent_stuck_behind_a_stopped_child_is_ended() {
     let supervisor = pty.pid().unwrap();
     let parent = wait_for_number(&pty, "VFORK:", ":E");
     wait_until("the handover", || {
-        std::fs::read_to_string(&trace).is_ok_and(|text| text.contains("sigcont"))
+        std::fs::read_to_string(&trace)
+            .is_ok_and(|text| text.lines().any(|line| line == "sigcont: sent"))
     });
     std::fs::write(&go, "").unwrap();
     // The reproduction: a child of the parent stops itself, and the parent waits on it.
