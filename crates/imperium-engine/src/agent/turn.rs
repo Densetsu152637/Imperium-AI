@@ -148,6 +148,111 @@ impl Agent {
         self.ensure_resident().await;
     }
 
+    /// One turn of the session's Ratio harness: the message goes to its `@turn` entry, which
+    /// makes the turn's model calls through a [`crate::ratio::RatioHost`] built from this agent's
+    /// authority now (its model, permission mode, budgets and whether anyone attends). The
+    /// message and the entry's reply join the conversation, so it is saved as a native turn's is.
+    async fn run_ratio_turn(
+        &mut self,
+        harness: &crate::ratio::Harness,
+        text: String,
+        attachments: Vec<Attachment>,
+        recalled: bool,
+    ) -> TurnOutcome {
+        let shown = self.shown.take().unwrap_or_else(|| text.clone());
+        self.note_user_request(&text);
+        let attached = !attachments.is_empty();
+        self.emit(SessionEvent::TurnStarted {
+            text: shown,
+            attachments,
+        });
+        let failed = |agent: &Self, message: String| {
+            agent.emit(SessionEvent::TurnFailed {
+                message: message.clone(),
+            });
+            agent.outcome(message, false, Usage::default())
+        };
+        if attached {
+            self.emit(SessionEvent::Notice {
+                message: "files attached to the message are not given to a Ratio harness yet; \
+                          it read the message's text"
+                    .into(),
+            });
+        }
+        if recalled {
+            self.emit(SessionEvent::Notice {
+                message: "memories recalled for this message are not given to a Ratio harness \
+                          yet; it read the message's text"
+                    .into(),
+            });
+        }
+        if let Some(message) = self.budget_stop().await {
+            return failed(self, message);
+        }
+        if self.model.local {
+            return failed(
+                self,
+                format!(
+                    "the Ratio harness {} needs a model at an endpoint of its own in this stage; \
+                     {} runs on this machine's local runtime",
+                    harness.program.name, self.model.spec
+                ),
+            );
+        }
+        let model = self.model.clone();
+        let holder = self.holder();
+        let client = match self.client_for(&model, &holder, None, false).await {
+            Ok((client, _)) => client,
+            Err(message) => return failed(self, message),
+        };
+        let index = self
+            .messages
+            .iter()
+            .filter(|m| matches!(m, ChatMessage::User { .. }))
+            .count();
+        let side = crate::ratio::AgentSide {
+            runtime: tokio::runtime::Handle::current(),
+            spec: model.spec.clone(),
+            model_id: model.model.clone(),
+            client,
+            local: model.local,
+            mode: self.shared.workspace.permissions().mode(),
+            attended: self.shared.attended,
+            gate: self.shared.budget_gate.clone(),
+        };
+        let (turn, usage) =
+            crate::ratio::run_harness_turn(harness, side, &text, i64::try_from(index).unwrap_or(0))
+                .await;
+        for message in turn.notices {
+            self.emit(SessionEvent::Notice { message });
+        }
+        self.messages.push(ChatMessage::user(text));
+        match turn.reply {
+            Ok(reply) => {
+                self.messages.push(ChatMessage::Assistant {
+                    content: Some(reply.text.clone()),
+                    tool_calls: Vec::new(),
+                });
+                self.emit(SessionEvent::TurnCompleted {
+                    usage: token_usage(&usage),
+                    cost_usd: self.cost(&usage),
+                    steps: 1,
+                });
+                self.outcome(reply.text, true, usage)
+            }
+            Err((kind, message)) => {
+                let message = format!(
+                    "the harness {} raised `{kind}`: {message}",
+                    harness.program.name
+                );
+                self.emit(SessionEvent::TurnFailed {
+                    message: message.clone(),
+                });
+                self.outcome(message, false, usage)
+            }
+        }
+    }
+
     /// Ends a turn early for a pause: the conversation is saved as it stands (every tool call
     /// has its result), and the outcome says how far the turn got.
     pub(super) fn pause_turn(&self, usage: Usage, calls: u32, reply: &str) -> TurnOutcome {
@@ -184,6 +289,17 @@ impl Agent {
         attachments: Vec<Attachment>,
         context: Option<String>,
     ) -> TurnOutcome {
+        // The turn driver seam (docs/plans/ratio-host.md, D2): a session with a Ratio harness
+        // runs its root agent's turns as the harness's `@turn` entry; every other agent, and
+        // every other session, runs the native loop below.
+        if self.can_delegate
+            && self.id == ROOT_AGENT
+            && let Some(harness) = self.shared.ratio_harness.clone()
+        {
+            return self
+                .run_ratio_turn(&harness, text, attachments, context.is_some())
+                .await;
+        }
         let text = if self.can_delegate {
             let window = self.window().await;
             self.guard_input(text, window)

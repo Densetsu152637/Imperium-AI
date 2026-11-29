@@ -21,10 +21,10 @@ use imperium_config::Paths;
 use imperium_protocol::PROTOCOL_VERSION;
 use imperium_protocol::jsonrpc::ErrorObject;
 use imperium_protocol::methods::{
-    EVAL_SANDBOX_PROTOCOL, EvalModel, EvalOptions, EvalReply, EvalResult, EvalSandboxMode,
-    EvalVariant, SANDBOX_UNAVAILABLE, SessionDelete, SessionDeleteParams, SessionEvalCreate,
-    SessionEvalCreateParams, SessionEvalResult, SessionEvalResultParams, SessionPromptPreview,
-    SessionSend, SessionSendParams,
+    EVAL_HARNESS_PROTOCOL, EVAL_SANDBOX_PROTOCOL, EvalModel, EvalModelAlias, EvalOptions,
+    EvalReply, EvalResult, EvalSandboxMode, EvalVariant, SANDBOX_UNAVAILABLE, SessionDelete,
+    SessionDeleteParams, SessionEvalCreate, SessionEvalCreateParams, SessionEvalResult,
+    SessionEvalResultParams, SessionPromptPreview, SessionSend, SessionSendParams,
 };
 use imperium_protocol::session::{
     AgentEvent, Plan, ROOT_AGENT, SESSION_EVENT, SessionEvent, SessionEventParams,
@@ -33,7 +33,9 @@ use serde_json::{Value, json};
 
 /// The version of the JSON this command prints.
 /// Version 2 added the `sandbox` block and the `sandbox_unavailable` exit reason (exit code 4).
-pub const SCHEMA_VERSION: u32 = 2;
+/// Version 3 added `harness` (the Ratio harness that ran, or `{ "name": "native" }`) and `ratio`
+/// (what it recorded), docs/plans/ratio-host.md D8.
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// What `{workspace}` stands for in a prompt that is printed without a real folder.
 const WORKSPACE_PLACEHOLDER: &str = "{workspace}";
@@ -189,6 +191,17 @@ pub struct RunArgs {
     /// subagents). A task file with a `subagent_replay` object is used when this is not given.
     #[arg(long, value_name = "FILE")]
     pub subagent_replay: Option<PathBuf>,
+    /// Run this Ratio harness as the root agent's loop instead of the native one: a package
+    /// (`consul`, `user:consul`, `std:default`) or a `.ratio` file. Needs `ratio.enabled = true`
+    /// in your own configuration. A file under `<config>/harnesses/` has your trust, any other
+    /// file a project's.
+    #[arg(long, value_name = "PACKAGE|FILE", conflicts_with = "print_prompt")]
+    pub harness: Option<String>,
+    /// A model name the harness uses, resolved to this run's own endpoint: `<name>=root` (the
+    /// root model) or `<name>=<base url>#<model id>` (another model at the same endpoint);
+    /// repeatable. Never a model of your catalogue or another endpoint.
+    #[arg(long = "model-alias", value_name = "NAME=TARGET")]
+    pub model_aliases: Vec<String>,
     /// Stop before the next model call once this much has been spent, in US dollars. Needs
     /// prices (`--price-in` and `--price-out`).
     #[arg(long, value_name = "USD")]
@@ -302,6 +315,19 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
         let message = format!("{reason}: restart or upgrade the daemon");
         return Ok(refused(&args, &setup, message, sandbox, started));
     }
+    // A daemon older than Ratio harnesses drops `harness` and `model_aliases` unread and runs the
+    // native loop, which the run would report and score as the harness: refused here.
+    let wants_harness = setup.options.harness.is_some() || !setup.options.model_aliases.is_empty();
+    if wants_harness && !imperium_protocol::methods::runs_eval_harnesses(protocol) {
+        bail!(
+            "the daemon speaks protocol {}.{}, older than {}.{}, and would ignore --harness and \
+             --model-alias and run the native loop: restart or upgrade the daemon",
+            protocol.major,
+            protocol.minor,
+            EVAL_HARNESS_PROTOCOL.major,
+            EVAL_HARNESS_PROTOCOL.minor
+        );
+    }
     let created = match client.call::<SessionEvalCreate>(params).await {
         Ok(created) => created,
         Err(imperium_client::ClientError::Rpc(error)) if sandbox_unavailable(&error) => {
@@ -355,7 +381,40 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
              so they may have run on this machine: restart or upgrade the daemon"
         );
     }
+    // A run that asked for a harness and got a result without one did not run it.
+    if setup.options.harness.is_some() && result.harness.is_none() {
+        exit_reason = "error";
+        error = json!(
+            "the daemon did not report the harness it ran (no `harness` in its result), so the \
+             run may have used the native loop: restart or upgrade the daemon"
+        );
+    }
     let priced = setup.options.model.price_in.is_some() || setup.options.model.price_out.is_some();
+    // A harness's own reply and error stand for the turn's (its model calls are its methods').
+    let (harness, ratio, final_reply) = match &result.harness {
+        Some(h) => {
+            if let Some(message) = &h.error {
+                error = json!(format!("the harness {} raised {message}", h.name));
+            }
+            (
+                json!({
+                    "name": h.name,
+                    "version": h.version,
+                    "hash": h.hash,
+                    "closure_hash": h.closure_hash,
+                    "source": h.source,
+                    "status": h.status,
+                }),
+                json!({ "metrics": h.metrics, "labels": h.labels }),
+                h.reply.as_ref().map_or(Value::Null, |reply| json!(reply)),
+            )
+        }
+        None => (
+            json!({ "name": "native" }),
+            Value::Null,
+            final_reply(&result),
+        ),
+    };
     let json = json!({
         "schema_version": SCHEMA_VERSION,
         "mode": "run",
@@ -369,7 +428,9 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
         "tools": result.first_request.as_ref().map_or_else(Vec::new, |request| request.tools.clone()),
         "tool_loading": result.tool_loading,
         "transcript": transcript(&result),
-        "final_reply": final_reply(&result),
+        "final_reply": final_reply,
+        "harness": harness,
+        "ratio": ratio,
         "plan": result
             .plan
             .clone()
@@ -800,6 +861,8 @@ impl Setup {
                 token_ceiling: args.token_ceiling,
                 timeout_s: Some(args.timeout_s),
                 sandbox: args.sandbox.into(),
+                harness: harness_spec(args.harness.as_deref())?,
+                model_aliases: model_aliases(&args.model_aliases)?,
             },
         })
     }
@@ -828,6 +891,38 @@ fn variant_json(variant: &EvalVariant, config_hash: &str, warnings: &[String]) -
         "overlay": variant.overlay.is_some(),
         "warnings": warnings,
     })
+}
+
+/// `--harness`: a package name as given, or a `.ratio` file as an absolute path (the daemon
+/// reads it, from its own working folder).
+fn harness_spec(spec: Option<&str>) -> anyhow::Result<Option<String>> {
+    let Some(spec) = spec.map(str::trim) else {
+        return Ok(None);
+    };
+    if spec.is_empty() {
+        bail!("--harness is empty");
+    }
+    if spec.ends_with(".ratio") {
+        let path = std::path::absolute(spec).with_context(|| format!("the harness file {spec}"))?;
+        return Ok(Some(path.to_string_lossy().into_owned()));
+    }
+    Ok(Some(spec.to_string()))
+}
+
+/// `--model-alias <name>=<target>`; the daemon checks that every target is the run's own
+/// endpoint.
+fn model_aliases(list: &[String]) -> anyhow::Result<Vec<EvalModelAlias>> {
+    list.iter()
+        .map(|item| {
+            let (name, target) = item
+                .split_once('=')
+                .with_context(|| format!("--model-alias {item}: give <name>=<target>"))?;
+            Ok(EvalModelAlias {
+                name: name.trim().to_string(),
+                target: target.trim().to_string(),
+            })
+        })
+        .collect()
 }
 
 /// The base URL and model id from `--root-model` (`<url>` or `<url>#<id>`) and `--model-id`.

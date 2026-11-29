@@ -1,0 +1,196 @@
+//! A session's Ratio harness: the package its root agent's turns run instead of the native loop
+//! (docs/plans/ratio-host.md, D2), and the driver that runs one turn of it on a [`RatioHost`]
+//! built from the agent's effective authority at that moment.
+//!
+//! Stage 1b runs the root agent of an evaluation session (`imperium run --headless --harness`):
+//! one model, the run's own endpoint, which the names a program uses (`princeps`, `default`)
+//! resolve to through the run's aliases; no tools (`call_tool` answers `Unsupported` until
+//! stage 3).
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ::ratio::frame::{Card, Context, Location, Mode, Scope, ToolSet};
+use ::ratio::host::Usage as RatioUsage;
+use ::ratio::{CancelToken, Limits};
+use imperium_api::{PermissionMode, Usage};
+use imperium_models::ChatClient;
+
+use super::{HostConfig, ModelEntry, Program, RatioHost, Reply, RunRecord, TurnInput, UsageSink};
+use crate::BudgetGate;
+
+/// The name the run's own model has in a harness session; `default` (a frame that names no
+/// model) is always an alias of it.
+pub const ROOT_MODEL: &str = "root";
+
+/// What a session runs as its root agent's loop.
+#[derive(Debug, Clone)]
+pub struct Harness {
+    pub program: Program,
+    /// Where the package came from, as runs report it (`std`, `user (shipped)`, `user`,
+    /// `project`).
+    pub source: String,
+    /// Model names the program uses, each to the run's own model (`None`) or to another model id
+    /// at the run's own endpoint (`--model-alias <name>=root` or `=<base url>#<id>`).
+    pub aliases: BTreeMap<String, Option<String>>,
+    /// `[harness.settings."<package>"]` of the user's configuration (`meta.setting`).
+    pub settings: BTreeMap<String, BTreeMap<String, String>>,
+    /// Whether the session is a headless run (`eval.is_headless`).
+    pub headless: bool,
+    /// The run's cost cap, in micro-units of money (Ratio refuses an unpriced hosted model under
+    /// it); its budgets are checked by the session's budget gate on every call besides.
+    pub cost_cap: Option<u64>,
+    /// The run's token cap.
+    pub token_cap: Option<u64>,
+    /// The card of the run's own model (its window and prices).
+    pub card: Card,
+    /// Told how every turn ended.
+    pub watch: Option<Arc<dyn HarnessWatch>>,
+}
+
+/// How a harness turn ended, for whoever runs the session (an evaluation's result).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HarnessTurn {
+    /// The entry's reply, or the raised error's kind and message.
+    pub reply: Result<Reply, (String, String)>,
+    pub notices: Vec<String>,
+    /// What the program recorded through `eval.label` and `eval.metric`.
+    pub record: RunRecord,
+}
+
+/// Told how each turn of a session's harness ended.
+pub trait HarnessWatch: std::fmt::Debug + Send + Sync {
+    fn turn(&self, turn: &HarnessTurn);
+}
+
+/// What a harness turn needs of its agent.
+pub(crate) struct AgentSide {
+    pub(crate) runtime: tokio::runtime::Handle,
+    pub(crate) spec: String,
+    pub(crate) model_id: String,
+    pub(crate) client: Arc<dyn ChatClient>,
+    pub(crate) local: bool,
+    pub(crate) mode: PermissionMode,
+    pub(crate) attended: bool,
+    pub(crate) gate: Option<Arc<dyn BudgetGate>>,
+}
+
+/// The turn's usage, as the stream charged it.
+#[derive(Debug, Default)]
+struct Spent(Mutex<RatioUsage>);
+
+impl UsageSink for Spent {
+    fn charge(&self, _spec: &str, usage: &RatioUsage) {
+        let mut total = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        total.input_tokens += usage.input_tokens;
+        total.output_tokens += usage.output_tokens;
+        total.cost += usage.cost;
+    }
+}
+
+/// The session's scope for a harness turn: the agent's permission mode, no tools until
+/// dispatch, the main conversation, whether anyone attends and the run's caps.
+fn scope(harness: &Harness, side: &AgentSide) -> Scope {
+    let mut scope = Scope::session();
+    // An unknown mode name falls to the strictest.
+    scope.mode = Mode::named(side.mode.as_str()).unwrap_or(Mode::Plan);
+    scope.tools = ToolSet::none();
+    scope.attended = side.attended;
+    scope.context = Context::Main;
+    scope.location = Location::Any;
+    scope.budget.cost = harness.cost_cap;
+    scope.budget.tokens = harness.token_cap;
+    scope
+}
+
+/// Runs one turn of `harness` for the message `text`.
+pub(crate) async fn run(
+    harness: &Harness,
+    side: AgentSide,
+    text: &str,
+    index: i64,
+) -> (HarnessTurn, Usage) {
+    let spent = Arc::new(Spent::default());
+    let mut config = HostConfig::new(side.runtime.clone(), scope(harness, &side));
+    let location = if side.local {
+        Location::Local
+    } else {
+        Location::Cloud
+    };
+    let card = Card {
+        local: side.local,
+        ..harness.card
+    };
+    let mut models = vec![ModelEntry {
+        name: ROOT_MODEL.to_owned(),
+        model_id: side.model_id.clone(),
+        spec: side.spec.clone(),
+        client: Arc::clone(&side.client),
+        location,
+        card,
+    }];
+    let mut aliases = BTreeMap::new();
+    aliases.insert("default".to_owned(), ROOT_MODEL.to_owned());
+    for (name, other) in &harness.aliases {
+        match other {
+            None => {
+                aliases.insert(name.clone(), ROOT_MODEL.to_owned());
+            }
+            Some(id) => {
+                if !models.iter().any(|m| m.name == *id) {
+                    models.push(ModelEntry {
+                        name: id.clone(),
+                        model_id: id.clone(),
+                        spec: side.spec.clone(),
+                        client: Arc::clone(&side.client),
+                        location,
+                        card,
+                    });
+                }
+                aliases.insert(name.clone(), id.clone());
+            }
+        }
+    }
+    config.models = models;
+    config.aliases = aliases;
+    config.gate = side.gate.clone();
+    config.usage = Some(spent.clone() as Arc<dyn UsageSink>);
+    config.headless = harness.headless;
+    config.harness_settings = harness.settings.clone();
+    let host = RatioHost::new(config);
+    let input = TurnInput {
+        message: text.to_owned(),
+        index,
+        resumed: false,
+    };
+    let outcome = super::run_turn(
+        &host,
+        &harness.program,
+        &input,
+        Limits::default(),
+        CancelToken::new(),
+    )
+    .await;
+    let turn = match outcome {
+        Ok(outcome) => HarnessTurn {
+            reply: outcome.reply,
+            notices: outcome.notices,
+            record: host.run_record(),
+        },
+        Err(message) => HarnessTurn {
+            reply: Err(("Invalid".to_owned(), message)),
+            notices: host.take_notices(),
+            record: host.run_record(),
+        },
+    };
+    if let Some(watch) = &harness.watch {
+        watch.turn(&turn);
+    }
+    let spent = *spent.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let usage = Usage {
+        prompt_tokens: spent.input_tokens,
+        completion_tokens: spent.output_tokens,
+        cached_tokens: 0,
+    };
+    (turn, usage)
+}

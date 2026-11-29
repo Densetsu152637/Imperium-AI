@@ -3914,6 +3914,12 @@ Options:
       --subagent-replay <FILE>
           Answer subagents from this recordings file instead of running them (no model calls for subagents). A task file with a `subagent_replay` object is used when this is not given
 
+      --harness <PACKAGE|FILE>
+          Run this Ratio harness as the root agent's loop instead of the native one: a package (`consul`, `user:consul`, `std:default`) or a `.ratio` file. Needs `ratio.enabled = true` in your own configuration. A file under `<config>/harnesses/` has your trust, any other file a project's
+
+      --model-alias <NAME=TARGET>
+          A model name the harness uses, resolved to this run's own endpoint: `<name>=root` (the root model) or `<name>=<base url>#<model id>` (another model at the same endpoint); repeatable. Never a model of your catalogue or another endpoint
+
       --cost-ceiling <USD>
           Stop before the next model call once this much has been spent, in US dollars. Needs prices (`--price-in` and `--price-out`)
 

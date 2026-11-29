@@ -26,6 +26,10 @@ export const USER_ONLY_SETTINGS = [
   "github.autofix.comment",
   "github.automerge.allowed",
   "github.session_gh",
+  "ratio",
+  "harness.select",
+  "harness.offered",
+  "harness.settings",
 ];
 
 /** Whether `key` is one of `USER_ONLY_SETTINGS` or inside one, or the whole `mcp` table. */
