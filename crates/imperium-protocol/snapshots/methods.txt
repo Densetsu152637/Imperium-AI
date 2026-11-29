@@ -50,6 +50,7 @@ method models.hf_files
 method models.list
 method models.local
 method models.remove_folder
+method models.rescan
 method models.set_config
 method models.test
 method models.unload
@@ -93,9 +94,11 @@ method pull_requests.set_auto_merge
 method pull_requests.set_monitor
 method pull_requests.status
 method pull_requests.unbind
+method runtime.check_update
 method runtime.install
 method runtime.set_server
 method runtime.status
+method runtime.update
 method runtime.update_external
 method schedules.list
 method schedules.run
@@ -116,6 +119,7 @@ method session.compare_pick
 method session.control
 method session.create
 method session.delete
+method session.erase
 method session.eval_create
 method session.eval_result
 method session.export
