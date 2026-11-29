@@ -1033,7 +1033,7 @@ estimates of changed lines, tests included; a stage that grows past about 800 li
     marks a new PTY close-on-exec only after `openpty`; a Linux test runs a command storm while
     terminals open and close and finds no `pts` or `ptmx` among any child's descriptors. An
     atomic close-on-exec PTY open would need replacing `portable-pty`'s spawn and is not done.
-    (2) `config.set` of `terminal.*` (and `terminal`) goes through the same gate. (3) The
+    (2) `config.set` of `terminal.*` (and `terminal`) needs the user's own process (`peer::may_grant`, so `imperium config set` from your terminal works and an agent's command does not), decided on the decoded key with object-only params. (3) The
     real-socket test prints and asserts the refusal's reason; with the app check set aside by a
     test hook, an orphaned helper with the spawn mark is refused by the grant check alone and the
     same helper without it gets terminals (Unix), and a unit test fails if `may_grant` leaves

@@ -289,10 +289,7 @@ impl DaemonState {
                 return Err(TerminalError::SessionLimit);
             }
         }
-        // The shell starts in the folder as people write it: `cmd.exe` takes the verbatim
-        // (`\\?\C:\...`) working folder, which is what the canonical root is on Windows,
-        // for a UNC path, refuses it and starts in the Windows folder instead.
-        let cwd = PathBuf::from(imperium_tools::plain_path(workspace.root()));
+        let cwd = shell_folder(workspace.root());
         let folders: Vec<PathBuf> = workspace
             .roots()
             .into_iter()
@@ -485,5 +482,19 @@ pub mod testing {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+}
+
+/// The folder a shell starts in: the workspace root as people write it, without the verbatim
+/// `\\?\` prefix a canonical Windows path has. `cmd.exe` takes a verbatim working folder
+/// for a UNC path, refuses it and starts in the Windows folder instead. The plain spelling is
+/// used only when it names the very same folder (it canonicalises back to `root`); otherwise
+/// the root is kept as it is.
+fn shell_folder(root: &std::path::Path) -> PathBuf {
+    let plain = PathBuf::from(imperium_tools::plain_path(root));
+    if plain != root && std::fs::canonicalize(&plain).is_ok_and(|same| same == root) {
+        plain
+    } else {
+        root.to_path_buf()
     }
 }

@@ -17,6 +17,7 @@ use super::*;
 
 /// `permission denied`: what every caller but the desktop app gets.
 const FORBIDDEN: i32 = -32005;
+const INVALID_PARAMS: i32 = -32602;
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 /// A connection this far behind is told it lagged.
 const LAG_LIMIT: u64 = 1024 * 1024;
@@ -1023,8 +1024,9 @@ pub(super) async fn no_command_inherits_a_terminal_while_terminals_open() {
 }
 
 /// The terminal settings choose what a terminal runs, outside every isolation tier: a token
-/// holder may not change them with `config.set` (other settings it still may), and a connection
-/// the gate lets in may.
+/// holder may not change them with `config.set` or unset them (other settings it still may), in
+/// any shape of params (a JSON array decodes as the params struct too), and the user's own
+/// process (one the grant check lets in) may.
 pub(super) async fn a_token_holder_cannot_change_the_terminal_settings() {
     let fixture = fixture("");
     let file = imperium_config::Paths::under(fixture.home()).user_config_file();
@@ -1034,6 +1036,9 @@ pub(super) async fn a_token_holder_cannot_change_the_terminal_settings() {
         ("terminal.shell", json!(["/tmp/planted-shell"])),
         ("terminal.enabled", json!(false)),
         ("terminal", json!({"shell": ["/tmp/planted-shell"]})),
+        // Unsetting is `config.set` with a null value.
+        ("terminal.shell", json!(null)),
+        ("terminal.enabled", json!(null)),
     ] {
         let outcome = call(
             &mut token_holder,
@@ -1042,7 +1047,34 @@ pub(super) async fn a_token_holder_cannot_change_the_terminal_settings() {
         )
         .await;
         assert_eq!(code(&outcome), Some(FORBIDDEN), "{key}: {outcome:?}");
+        // The same call with its params as a JSON array: serde reads that as the struct, so the
+        // gate must look at the decoded key, not at a field of an object.
+        let outcome = call(&mut token_holder, "config.set", json!([key, value])).await;
+        assert!(
+            matches!(code(&outcome), Some(FORBIDDEN | INVALID_PARAMS)),
+            "array {key}: {outcome:?}"
+        );
     }
+    // A non-object is refused for every setting, not only the terminal ones.
+    for params in [
+        json!(["pets.fidget", false]),
+        json!(["terminal.shell", ["/tmp/planted-shell"]]),
+        json!("terminal.shell"),
+    ] {
+        let outcome = call(&mut token_holder, "config.set", params.clone()).await;
+        assert_eq!(
+            code(&outcome),
+            Some(INVALID_PARAMS),
+            "{params}: {outcome:?}"
+        );
+    }
+    let planted = call(
+        &mut token_holder,
+        "config.set",
+        json!(["terminal.shell", ["/tmp/planted-shell"]]),
+    )
+    .await;
+    assert_ne!(code(&planted), None, "{planted:?}");
     assert_eq!(std::fs::read_to_string(&file).unwrap_or_default(), before);
     // Another setting is still the token holder's to change.
     ok(
@@ -1051,17 +1083,49 @@ pub(super) async fn a_token_holder_cannot_change_the_terminal_settings() {
         json!({"key": "pets.fidget", "value": false}),
     )
     .await;
-    // The desktop app changes the terminal settings.
-    let mut app = admitted(&fixture.state).await;
-    ok(
-        &mut app,
+    // A peer the grant check lets in (the user's own `imperium config set`) changes them; one it
+    // refuses (an agent's command carries the spawn mark) does not, and a connection that is
+    // not on the local socket never does.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let local = || Connection::new(Arc::clone(&fixture.state)).with_peer(Some((4242, now)));
+    imperium_core::terminal_gate_testing::force_grant_check(Some(false));
+    let mut agent_command = connect(local(), "imperium-cli").await;
+    let outcome = call(
+        &mut agent_command,
         "config.set",
         json!({"key": "terminal.enabled", "value": false}),
     )
     .await;
+    assert_eq!(code(&outcome), Some(FORBIDDEN), "{outcome:?}");
+    imperium_core::terminal_gate_testing::force_grant_check(Some(true));
+    let mut person = connect(local(), "imperium-cli").await;
+    ok(
+        &mut person,
+        "config.set",
+        json!({"key": "terminal.enabled", "value": false}),
+    )
+    .await;
+    let outcome = call(
+        &mut token_holder,
+        "config.set",
+        json!({"key": "terminal.enabled", "value": true}),
+    )
+    .await;
+    imperium_core::terminal_gate_testing::force_grant_check(None);
+    assert_eq!(code(&outcome), Some(FORBIDDEN), "no peer: {outcome:?}");
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(text.contains("[terminal]"), "{text}");
+    assert!(text.contains("enabled = false"), "{text}");
     assert!(!text.contains("planted"), "{text}");
+    ok(
+        &mut person,
+        "config.set",
+        json!({"key": "terminal.enabled", "value": null}),
+    )
+    .await;
 }
 
 /// On a server (`daemon.server`) no connection gets a terminal: the gate's checks are made from
