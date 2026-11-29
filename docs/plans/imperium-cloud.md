@@ -1,7 +1,8 @@
 # Plan: Imperium Cloud, client side (one key and centralised billing)
 
-Revision: 2026-11-29, revision 5 (client side split out of revision 1; revised after critic rounds 1 to 3,
-the in-app sign-up decision and the two account tiers).
+Revision: 2026-11-29, revision 6, security audit round 1 (client side split out of revision 1;
+revised after critic rounds 1 to 3, the in-app sign-up decision, the two account tiers, and the
+accepted findings of an independent security audit).
 Roadmap [item 70](../12-roadmap.md#next-in-order). Status: planned (no stage started).
 
 The user decided (2026-11-29): "I think imperium would greatly benefit from the centralised
@@ -34,8 +35,9 @@ it.
   - G3. The Imperium key never appears in `config.toml`, a transcript, a log, an event or an
     error. Checked by the redaction tests of stage C3.
   - G4. Nothing on the user's machine, an agent included, can raise a **cloud** cap, buy credits,
-    start a subscription, mint or create keys or widen the data policy: those need the user's
-    passkey (cloud plan 2.6, stages K1 to K3); a provider (Google) session alone is never
+    start a subscription, mint or create keys or widen the data policy: those need a passkey
+    assertion with user verification, bound to that one action (cloud plan 2.6, stages K1 to
+    K3); a provider (Google) session alone is never
     enough. The **local** gates stop the plain case: an agent's shell command, a
     mod frame, a paired phone and a token holder get `-32005` or the floor's `user_only` ask for
     sign-in, sign-out, raising a local cap and top-up. They are not a boundary against an agent
@@ -129,6 +131,25 @@ api_key = { secret = "imperium.cloud" }               # written by sign-in, neve
   naming an `imperium.*` secret is refused at load, and every consumer of `[endpoints]` (chat,
   `[media]` services in `crates/imperium-core/src/state/create.rs`, evaluation, onboarding)
   resolves the key through that one check, so the key can only ever be sent to the Imperium host.
+- **The `imperium.*` namespace is reserved at the `SecretStore` boundary**, not only in
+  `[endpoints]`, because other `SecretRef` consumers could otherwise read the key or overwrite
+  it. Those consumers today are MCP servers (`bearer_secret`, `secret_env` and the `secrets` map
+  that `mcp.save` and `mcp.install` write, in `crates/imperium-config/src/mcp_servers.rs` and
+  `crates/imperium-core/src/connectors.rs`), the registry's `secret_ref` settings
+  (`web.api_key`, `web.brave_key`, `web.tavily_key`, `web.kagi_key`, `web.exa_key` in
+  `crates/imperium-config/src/registry.rs`), and any later setting of kind `secret_ref`.
+  - Only two typed handles can load or store an `imperium.*` name: `CloudSecrets`, held by the
+    `cloud` module, and `RemoteSecrets`, held by the remote (relay) module. The general
+    `SecretStore` API refuses those names for both reading and writing.
+  - `secret_ref` parsing, registry `SecretRef` settings, MCP server configuration and config
+    load all refuse an `imperium.*` name with a clear error, so an MCP server, a web search key
+    or a hand-edited config can never resolve, store or replace the Imperium key.
+  - The reserved names are `imperium.cloud` (the device key), `imperium.cloud.limits_key` (the
+    key that signs `limits.json`, [1.5](#15-budgets-and-hard-caps-on-both-sides)) and the remote
+    module's names.
+  - This depends on Imperium-AI's RPC gate audit pull request, which also puts `mcp.save`,
+    `mcp.install` and `mcp.remove` behind the desktop-app gate, so a plain token holder cannot
+    register an MCP server at all.
 
 The account calls live in a new crate `imperium-cloud-api` (wire types, shared with the cloud
 repository, [O10](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/docs/plans/imperium-cloud.md#o10-repository-shared-types-and-names)) and a client module in
@@ -140,6 +161,7 @@ repository, [O10](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/doc
 | Balance | `GET /v1/account/balance` | the panel, the low-balance alert |
 | Usage | `GET /v1/account/usage?from&to&group_by` | the Usage panel |
 | Caps | `GET /v1/account/limits` | showing the cloud caps; there is no write route for a key |
+| Notices | `GET /v1/account/notices` | security notices (recovery attempt, new key or device, cap change, deletion request), [1.4](#14-usage-and-balance-in-the-app) |
 | Sign-up and sign-in | `GET /oauth/authorize` (system browser, loopback redirect with PKCE), `POST /oauth/token` | sign-up and sign-in from the app ([1.2](#12-sign-in-and-key-handling)) |
 | Device sign-in | `POST /oauth/device/code`, `POST /oauth/token` | headless and server sign-in |
 | Revoke | `POST /v1/keys/self/revoke` | sign-out |
@@ -158,11 +180,13 @@ repository, [O10](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/doc
   that both open the processor's hosted page in the system browser; neither has an RPC an agent
   could call.
 - **Account creation** ends with enrolling a passkey; every later sign-in that mints a key for
-  this device shows a consent page and asks for the passkey.
+  this device shows a consent page and asks for a passkey assertion with user verification
+  (a PIN or biometric, not only a touch).
 - **Flow (desktop app and the CLI on a desktop).** Settings, Imperium Cloud, **Create account or
   sign in** (or `imperium cloud login`) starts an OAuth authorization request with PKCE and an
   RFC 8252 loopback redirect: the daemon listens on `127.0.0.1:<random port>` for the one
-  redirect, and the app opens Imperium's authorization page in the **system browser** (never the
+  redirect, to the fixed path `/oauth/callback` (the only redirect URIs the authorization server
+  accepts are that path on `127.0.0.1` or `[::1]`, cloud plan 2.6), and the app opens Imperium's authorization page in the **system browser** (never the
   app's own Browser panel, which an agent can drive). There the user picks **Continue with
   Google** (or another enabled provider, [O6](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/docs/plans/imperium-cloud.md#o6-identity-for-the-portal));
   a first sign-in creates the account. The redirect carries a code that the daemon exchanges,
@@ -171,16 +195,28 @@ repository, [O10](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/doc
   ignores (answers `400` to and keeps waiting after) any request with a wrong `state`, so a local
   process cannot abort the sign-in; it accepts the first request with the right `state` and
   closes then, or after 10 minutes.
+- **Confirm the account before storing the key.** After the code exchange and before anything
+  is written to the keychain or `config.toml`, the desktop app (or the CLI) shows the account the
+  key belongs to, its email and its sign-in provider ("Signed in as `a@example.com` with
+  Google"), read from the token response, and the user confirms it. If the user declines, or the
+  dialog is closed, the key is revoked at once and nothing is stored. This stops an account
+  substitution, where the browser completes the sign-in into an account the user did not mean
+  (another Google account already signed in, or an attacker's), and the user's work would then
+  be billed to and visible in that account.
 - **Flow (servers and headless).** The OAuth 2.0 Device Authorization Grant (RFC 8628,
   [S12](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/docs/plans/imperium-cloud.md#sources)):
   the CLI prints a user code and URL, and the user approves it in any browser where they are
-  signed in, with re-authentication.
+  signed in, with a passkey assertion (user verification) bound to that code. The CLI then shows
+  the account's email and provider and asks the user to confirm, as above.
 - **Storage.** The key goes straight into the OS keychain as the secret `imperium.cloud`
   through the existing `SecretStore`, never into `config.toml` (which holds only the
   `{ secret = ... }` reference, written by `save_endpoint`), the data folder, or the logs. On
   Linux without a Secret Service the existing encrypted file fallback applies.
-- **Shape.** Keys look like `imk_live_<32 base62>` and `imk_test_<...>`. The fixed prefix lets the
-  daemon redact them: a redaction pass masks the pattern in tool output and tool-call arguments
+- **Shape.** Keys look like `imk_live_<32 base62><6 crc>` and `imk_test_<...>`: 32 random base62
+  characters, then a 6-character base62 CRC32 of them (as GitHub's tokens carry), so secret
+  scanners match them with almost no false positives and the daemon rejects a mistyped or
+  truncated key before sending it. A device key unused for 90 days expires in the cloud (a `401`,
+  which prompts sign-in again). The fixed prefix lets the daemon redact them: a redaction pass masks the pattern in tool output and tool-call arguments
   before they enter a transcript, in assistant text, in events (`permission_requested` included),
   in every log line and error, and in exported sessions. `Debug` of the key type
   prints the prefix and last four characters only. The prefix is also what a later secret
@@ -243,6 +279,12 @@ repository, [O10](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/doc
   `usage` call reconciles them, and a gap over 2% is shown as a notice.
 - **Alerts:** a low-balance alert at a user-set amount (default 20% of the last top-up), through
   the existing `notify` path and Settings, Notifications.
+- **Security notices:** while signed in, the daemon reads `GET /v1/account/notices` at start and
+  every 5 minutes, and shows each new notice (a recovery attempt, a new key or device, a cap or
+  auto top-up change, a key frozen after losses, a deletion request) through `notify` and in
+  Settings, Imperium Cloud, with a link to the portal to cancel or revoke. The cloud also emails
+  them, but the app is the channel that still works when the user's email account is the thing
+  compromised (cloud plan 2.6).
 - **CLI:** `imperium cloud status` and `imperium cloud usage`.
 
 ### 1.5 Budgets and hard caps on both sides
@@ -251,7 +293,8 @@ Three layers, each able only to make the others stricter:
 
 1. **Cloud caps (authoritative).** Per account and per key: a monthly spend cap, a daily spend
    cap, a per-request cost cap, and a concurrency cap. They are set only in the web portal,
-   behind the account's own sign-in with a fresh re-authentication. No API key has a scope that
+   behind the account's own sign-in and a passkey assertion with user verification bound to the
+   new cap values (no "recently re-authenticated" window). No API key has a scope that
    can change them. The gateway refuses a request whose worst-case cost would cross any of them
    (`402` with the cap named).
 2. **Local hard caps.** `cloud.set_limits` keeps per-day, per-month and per-session spend caps
@@ -270,7 +313,9 @@ Three layers, each able only to make the others stricter:
    case booked until the `usage` reconciliation corrects it. The API path's existing
    `reserve_api_call` uses the same catalogue prices. A used-up local cap blocks, like a `block`
    budget. Only the gate in [1.2](#12-sign-in-and-key-handling) may raise one; a
-   `cloud.set_limits` call that raises any cap is treated as a raise as a whole. A missing or
+   `cloud.set_limits` call that raises any cap is treated as a raise as a whole. The daemon signs
+   `limits.json` with the key `imperium.cloud.limits_key`, a reserved name only `CloudSecrets`
+   can load ([1.1](#11-the-imperium-endpoint-kind)). A missing or
    badly signed `limits.json` after sign-in counts as tampering and blocks cloud calls until the
    user resets the caps through the gate. Like every local control, this stops mistakes and the
    plain case, not a determined agent (see G4).
@@ -294,8 +339,16 @@ The per-session cap defaults to a small amount, so a runaway loop in one session
   reason for queue-delay skipping or [escalation](../04-models-and-routing.md#routing-extras-implemented)
   to move the task to another paid row: a used-up wallet ends paid work. Escalation stays off by
   default (`routing.escalation_attempts = 0`). A `5xx` follows the existing retry rules.
-- **The OpenAI-compatible local API** (`source = "api"`) may use `imperium:` rows like any other,
-  and its `source` budgets apply. The local API's token never reaches the gateway.
+- **The OpenAI-compatible local API** (`source = "api"`) **cannot use `imperium:` rows unless
+  the user opts in** through the gate of [1.2](#12-sign-in-and-key-handling) (Settings, Imperium
+  Cloud, "Allow the local API to use Imperium Cloud models"). The opt-in is stored in the signed
+  `limits.json`, so it is a raise like any other: only the desktop app or the user's own process
+  can turn it on, and any local caller but a paired phone can turn it off. Without it, a local
+  API request that names or routes to an `imperium:` model gets an error naming the setting, and
+  routing for `source = "api"` skips `imperium:` rows. This matters because a local API token
+  holder is any program the user gave a token to, which should not be able to spend the user's
+  wallet by default. With the opt-in, its `source` budgets apply. The local API's token never
+  reaches the gateway.
 - **Knowledge agents, compaction and titles** count like any call; title calls use the
   session's model as today and are tiny.
 
@@ -308,6 +361,8 @@ The per-session cap defaults to a small amount, so a runaway loop in one session
 | Write `<data>/cloud/limits.json` or the catalogue | Floor-protected path; the daemon signs the file with a key in the keychain and treats a bad signature or a missing file as "no cloud calls". An agent that reads the keychain can still forge or roll back the file: the cloud caps are the real limit |
 | Delete the keychain entry with OS tools (a forced sign-out) | Not prevented locally; the key stays valid in the cloud until revoked, and the panel shows "signed out locally" |
 | Point another endpoint (or a `[media]` service) at an attacker host with `api_key = { secret = "imperium.cloud" }` | Refused at load: `imperium.*` secrets resolve only for the `imperium` endpoint and its locked host |
+| Name `imperium.cloud` in an MCP server's `bearer_secret`, `secret_env` or `secrets`, or in a `web.*_key` setting, to read the key or overwrite it | Refused at the `SecretStore` boundary: only `CloudSecrets` and `RemoteSecrets` can load or store `imperium.*` names; `mcp.save`, `mcp.install` and `mcp.remove` are also behind the desktop-app gate (the RPC gate audit) |
+| Call `imperium:` models through the local OpenAI-compatible API with a token | Refused unless the user opted in through the gate ([1.6](#16-interplay-with-routing-fallback-and-budgets)) |
 | Edit `[endpoints.imperium]` or `[budgets]` in `config.toml` by shell | Not reliably caught locally; the cloud caps on the key still hold, and `base_url` changes of an `imperium` endpoint are refused unless they match the built-in host or a host the desktop gate approved |
 | Read the key from the keychain and call the gateway directly | The key's cloud caps hold; spend shows in the portal; the per-request cap bounds each call |
 | Buy credits | Impossible from the app: purchases happen only on the payment processor's hosted page in the system browser, after the user signs in to the portal |
@@ -344,7 +399,10 @@ gets three checks before merge:
 1. **Author tests:** the stage's negative tests.
 2. **Automated scanning:** this repository's existing `cargo-deny` and advisory jobs, plus a
    fuzz target for every parser of gateway responses and redirects.
-3. **Independent security review:** by a reviewer who did not write the change.
+3. **Independent security review:** by a reviewer who did not write the change, tiered by
+   surface as in the cloud plan: the strongest available reviewer for key handling, sign-in and
+   the endpoint and `SecretStore` binding; a standard independent reviewer for the other gates
+   and redaction. All three checks apply to every one of these surfaces.
 
 The Imperium key never touches disk outside the OS keychain, and every request to the gateway
 uses TLS with certificate verification on.
@@ -358,7 +416,8 @@ uses TLS with certificate verification on.
   `Cargo.toml` (workspace members).
 - Acceptance checks: the fake serves `/v1/chat/completions` (streaming with a final usage chunk
   carrying `cost_micro_usd`, tool calls, an injected mid-stream failure), `/v1/models`, the
-  account routes, the authorization-code flow with PKCE and a loopback redirect (approve, deny,
+  account routes (notices included), a token response naming the account's email and provider,
+  keys in the `imk_test_` format with a valid CRC suffix, the authorization-code flow with PKCE and a loopback redirect (approve, deny,
   wrong `state`, wrong verifier), the device flow (approve, deny, expire, `slow_down`) and
   scripted `401`, `402`, `403`, `429`, `451`, an in-flight `409` and a charged `409` for a reused
   request id; it records every request so tests can assert
@@ -374,10 +433,13 @@ uses TLS with certificate verification on.
 
 - Objective: model calls to `imperium:<model>` through the existing client, with effort mapping,
   request ids, error mapping, gateway-charged cost into usage and budgets, the base-URL lock, the
-  binding of `imperium.*` secrets to the `imperium` endpoint, and an egress recorder for tests.
-- Depends on: C1.
+  binding of `imperium.*` secrets to the `imperium` endpoint, the reserved `imperium.*`
+  namespace at the `SecretStore` boundary, and an egress recorder for tests.
+- Depends on: C1, and Imperium-AI's RPC gate audit pull request (which gates `mcp.save`,
+  `mcp.install` and `mcp.remove`).
 - Owned paths: `crates/imperium-config/src/settings.rs`, `crates/imperium-config/src/endpoints.rs`,
-  `crates/imperium-config/src/secrets.rs`, `crates/imperium-models/src/`,
+  `crates/imperium-config/src/secrets.rs`, `crates/imperium-config/src/mcp_servers.rs`,
+  `crates/imperium-config/src/registry.rs`, `crates/imperium-core/src/connectors.rs`, `crates/imperium-models/src/`,
   `crates/imperium-core/src/openai/`, `crates/imperium-core/src/state/create.rs` (the `[media]`
   key resolution), `crates/imperium-core/src/budgets.rs`, tests beside them.
 - Acceptance checks: a session on `imperium:test/model` against the fake streams text and runs a
@@ -389,7 +451,12 @@ uses TLS with certificate verification on.
   the fake's charged cost; a changed `base_url` sends no key (T9); an `openai` endpoint, and a
   `[media]` service, whose `api_key` names `imperium.cloud` are refused at load and send nothing
   (T9); with the built-in Imperium host pointed at a recording fake and no `imperium` endpoint, a
-  full session records no connection (G1); CI green.
+  full session records no connection (G1); the reserved namespace (security audit round 1): an
+  MCP server whose `bearer_secret`, `secret_env` or `secrets` names `imperium.cloud`, and a
+  `web.api_key` (or any `web.*_key`) setting of `imperium.cloud`, are refused at config load and
+  at `secret_ref` parsing, and the general `SecretStore` API refuses to read or write any
+  `imperium.*` name while `CloudSecrets` can; a key with a wrong CRC suffix is refused before
+  any request; CI green.
 - Status: pending. Outcome: none.
 
 ### Stage C3: sign-in, key handling and gates
@@ -409,8 +476,14 @@ uses TLS with certificate verification on.
   frame, a paired phone and a token holder get `-32005` on every write method; the CLI commands
   hit the floor and the request is `user_only`; a key passed through a tool result, a tool-call
   argument, assistant text, a `permission_requested` event, an error, a log line and a session
-  export appears nowhere unmasked (G3, T1); sign-out calls revoke, then deletes the secret; CI
-  green. These tests show the gates stop the plain case; they do not claim to stop an agent that
+  export appears nowhere unmasked (G3, T1); sign-out calls revoke, then deletes the secret;
+  security audit round 1: after the code exchange nothing is stored until the user confirms the
+  shown email and provider, and declining (or closing the dialog) revokes the key at the fake and
+  leaves the keychain and `config.toml` unchanged, for both the loopback and the device flow; the
+  loopback redirect uses the fixed `/oauth/callback` path; a token holder's `mcp.save` naming an
+  `imperium.*` secret gets `-32005` from the gate and, from the desktop app, a refusal from the
+  reserved namespace; a notice served by the fake's `GET /v1/account/notices` reaches `notify`;
+  CI green. These tests show the gates stop the plain case; they do not claim to stop an agent that
   evades them (G4).
 - Status: pending. Outcome: none.
 
@@ -445,8 +518,12 @@ uses TLS with certificate verification on.
   chunk keeps its worst case booked; lowering a cap works from any local caller but the phone,
   raising (alone or mixed with lowering) works only through the gate (G4, plain case); a
   tampered or missing `limits.json` blocks cloud calls (rollback to an older validly signed copy
-  is not detected locally; the cloud caps cover it); the existing `BudgetGate` implementors
-  compile and pass unchanged; the panel shows the fake's balance; CI green.
+  is not detected locally; the cloud caps cover it); the signing key is stored under the reserved
+  name `imperium.cloud.limits_key` and the general `SecretStore` cannot read it; the local API
+  (`source = "api"`) gets an error on an `imperium:` model and its routing skips `imperium:` rows
+  until the user opts in through the gate, a token holder's attempt to opt in gets `-32005`, and
+  after the opt-in the call runs under its `source` budgets; the existing `BudgetGate`
+  implementors compile and pass unchanged; the panel shows the fake's balance; CI green.
 - Status: pending. Outcome: none.
 
 ### Stage C6: opt-in experience, disclosure and docs
