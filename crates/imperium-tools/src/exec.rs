@@ -1,10 +1,9 @@
-use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::process::Command;
 
-use crate::{ToolError, Workspace};
+use crate::{Sandbox, ToolError, Workspace};
 
 /// Longest stdout or stderr returned to the model, in characters; the tail is kept.
 const MAX_STREAM_CHARS: usize = 30_000;
@@ -47,6 +46,9 @@ pub(crate) async fn run_command(
     command: &str,
     timeout: Duration,
 ) -> Result<String, ToolError> {
+    // A workspace without host processes runs no command at all, in a remote runtime neither
+    // (its client is a process on this machine).
+    workspace.check_host_processes()?;
     if workspace.runtime().is_some() {
         if workspace.is_read_only() {
             return Err(ToolError::Io(
@@ -66,18 +68,7 @@ pub(crate) async fn run_command(
             tail(&String::from_utf8_lossy(&output.stderr)),
         ));
     }
-    let roots = workspace.command_roots();
-    let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
-    let child = workspace
-        .sandbox()
-        .named_command_for(
-            &roots,
-            workspace.grants(),
-            command,
-            None,
-            workspace.is_read_only(),
-            workspace.session_gh(),
-        )?
+    let child = Sandbox::workspace_command(workspace, command, None)?
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

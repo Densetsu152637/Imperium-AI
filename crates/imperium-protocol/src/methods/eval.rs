@@ -119,6 +119,56 @@ pub struct EvalOptions {
     /// client that vanishes leaves nothing running.
     #[serde(default)]
     pub timeout_s: Option<u64>,
+    /// Where the run's commands may run (`imperium run --sandbox`); `auto` when unset. A
+    /// headless run never runs a command on this machine: with no throwaway sandbox, every
+    /// command is refused, and `require` refuses the run itself before the first model call.
+    #[serde(default)]
+    pub sandbox: EvalSandboxMode,
+}
+
+/// `imperium run --sandbox`: whether a run needs the throwaway sandbox its commands run in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvalSandboxMode {
+    /// Commands run in the throwaway sandbox when there is one; otherwise they are refused.
+    #[default]
+    Auto,
+    /// No throwaway sandbox refuses the run, before the first model call.
+    Require,
+    /// No sandbox is made and every command is refused (a plan-only run).
+    None,
+}
+
+/// Where an evaluation session's commands run: the `sandbox` block of a run's result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalSandbox {
+    pub mode: EvalSandboxMode,
+    /// A throwaway sandbox runs the commands. Until one exists, `false`, and every command is
+    /// refused.
+    pub available: bool,
+    /// The sandbox's backend (`bwrap`, `seatbelt`, `appcontainer`, `container`) when there is
+    /// one.
+    pub backend: Option<String>,
+    /// Why there is none, such as `no throwaway sandbox yet`.
+    pub reason: Option<String>,
+}
+
+/// `data.exit_reason` of the `session.eval_create` error that refuses a run with
+/// `sandbox: require` and no throwaway sandbox; `data.sandbox` is its [`EvalSandbox`].
+pub const SANDBOX_UNAVAILABLE: &str = "sandbox_unavailable";
+
+/// The first protocol version whose daemon reads `EvalOptions.sandbox` and keeps an evaluation
+/// session's commands off the host. An older daemon drops the field unread and runs commands on
+/// the host, so `imperium run` refuses one. A renumber of that protocol version changes only
+/// this constant.
+pub const EVAL_SANDBOX_PROTOCOL: crate::ProtocolVersion = crate::ProtocolVersion {
+    major: 0,
+    minor: 77,
+};
+
+/// Whether a daemon speaking `protocol` keeps an evaluation session's commands off the host.
+pub fn keeps_eval_commands_off_the_host(protocol: crate::ProtocolVersion) -> bool {
+    protocol.major == EVAL_SANDBOX_PROTOCOL.major && protocol.minor >= EVAL_SANDBOX_PROTOCOL.minor
 }
 
 /// The root model of an evaluation session: any OpenAI-compatible endpoint, set per session
@@ -307,6 +357,9 @@ pub struct EvalResult {
     /// its first request.
     #[serde(default)]
     pub tool_loading: Option<EvalToolLoading>,
+    /// Where the session's commands run; `None` from a daemon older than the field.
+    #[serde(default)]
+    pub sandbox: Option<EvalSandbox>,
 }
 
 /// Reactive tool loading in one run (docs/plans/reactive-tools.md, R7). Every name is the one the
@@ -405,4 +458,20 @@ pub struct EvalQuestion {
     pub agent: String,
     pub questions: Vec<String>,
     pub answered_with: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PROTOCOL_VERSION, ProtocolVersion};
+
+    #[test]
+    fn this_build_keeps_eval_commands_off_the_host_and_an_older_daemon_does_not() {
+        assert!(keeps_eval_commands_off_the_host(PROTOCOL_VERSION));
+        assert!(keeps_eval_commands_off_the_host(EVAL_SANDBOX_PROTOCOL));
+        assert!(!keeps_eval_commands_off_the_host(ProtocolVersion {
+            major: EVAL_SANDBOX_PROTOCOL.major,
+            minor: EVAL_SANDBOX_PROTOCOL.minor - 1,
+        }));
+    }
 }

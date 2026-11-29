@@ -70,6 +70,20 @@ pub struct Workspace {
     /// The agent whose tool calls this workspace handle runs, so a background command it starts
     /// is reported to it (unset for the session's own workspace).
     owner: Option<String>,
+    /// No tool may start a process on this machine ([`Workspace::without_host_processes`]).
+    no_host_processes: bool,
+}
+
+/// Why a workspace without host processes refuses a command: no throwaway sandbox exists yet
+/// (docs/plans/headless-sandbox.md, stage 1).
+pub const NO_HOST_PROCESSES_REASON: &str = "no throwaway sandbox yet";
+
+/// What a tool that would start a process is told in a workspace without host processes.
+pub fn no_host_processes_message() -> String {
+    format!(
+        "Commands run only in a throwaway sandbox, and none is available here: \
+         {NO_HOST_PROCESSES_REASON}"
+    )
 }
 
 /// A path outside the workspace's folders that the tools may use: canonical on this machine,
@@ -134,6 +148,7 @@ impl Workspace {
             read_only: false,
             session_gh: false,
             owner: None,
+            no_host_processes: false,
         })
     }
 
@@ -185,6 +200,7 @@ impl Workspace {
             read_only: false,
             session_gh: false,
             owner: None,
+            no_host_processes: false,
         })
     }
 
@@ -526,6 +542,33 @@ impl Workspace {
     /// The agent a background command started through this workspace belongs to, if any.
     pub fn owner(&self) -> Option<&str> {
         self.owner.as_deref()
+    }
+
+    /// The same workspace with no process started on this machine: every tool that would start
+    /// one (a command, a background command, a remote runtime's client) refuses before any
+    /// process is built. An evaluation session's workspace has it (a headless run's commands
+    /// run only in a throwaway sandbox, and none exists yet); it lives on the workspace, so
+    /// every copy made from it (a subagent's, a writer's) has it too.
+    pub fn without_host_processes(self) -> Self {
+        Workspace {
+            no_host_processes: true,
+            ..self
+        }
+    }
+
+    /// Whether tools may start processes on this machine ([`Workspace::without_host_processes`]).
+    pub fn host_processes_allowed(&self) -> bool {
+        !self.no_host_processes
+    }
+
+    /// Refuses when tools may not start processes on this machine. Every spawn point in this
+    /// crate calls it before it builds a process (`tests/spawn_points.rs` lists them).
+    pub(crate) fn check_host_processes(&self) -> Result<(), ToolError> {
+        if self.no_host_processes {
+            Err(ToolError::Io(no_host_processes_message()))
+        } else {
+            Ok(())
+        }
     }
 
     /// Whether commands keep `gh`'s login ([`Workspace::with_session_gh`]).

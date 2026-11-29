@@ -32,5 +32,8 @@ pub use sandbox::{
     leave_writable_in_guards, require_present,
 };
 pub use search::{GrepQuery, Scope};
-pub use workspace::{GrantedPath, Workspace, is_link, plain as plain_path};
+pub use workspace::{
+    GrantedPath, NO_HOST_PROCESSES_REASON, Workspace, is_link, no_host_processes_message,
+    plain as plain_path,
+};
 pub use writer_trees::{WriterStart, WriterTrees};
