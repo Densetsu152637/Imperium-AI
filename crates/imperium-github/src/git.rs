@@ -79,14 +79,17 @@ async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 
 /// Makes `worktree` a checkout of `origin/<branch>` as of now, on a local branch named
 /// `local_branch`. An existing auto-fix worktree is reset to the remote branch (it is
-/// Imperium's own, so discarding a previous unpushed attempt is intended).
+/// Imperium's own, so discarding a previous unpushed attempt is intended). The fetched branch
+/// must be `expected_head`, the commit GitHub reports for the pull request ([`verify_head`]).
 pub async fn prepare_worktree(
     repo: &Path,
     worktree: &Path,
     branch: &str,
     local_branch: &str,
+    expected_head: &str,
 ) -> Result<(), String> {
     git(repo, &["fetch", "origin", branch]).await?;
+    verify_head(repo, branch, expected_head).await?;
     let remote = format!("origin/{branch}");
     if worktree.join(".git").exists() {
         git(worktree, &["reset", "--hard", &remote]).await?;
@@ -125,6 +128,36 @@ pub async fn commit_all(worktree: &Path, message: &str) -> Result<bool, String> 
     }
     git(worktree, &["commit", "--no-verify", "-m", message]).await?;
     Ok(true)
+}
+
+/// Every address a fetch from `origin` comes from, as git resolves them (`git remote get-url
+/// --all origin`, the `url.*.insteadOf` rewrites included): where the remote branch really is
+/// fetched from, which a push address says nothing about (`pushInsteadOf` can split the two).
+pub async fn fetch_urls(dir: &Path) -> Result<Vec<String>, String> {
+    let out = git(dir, &["remote", "get-url", "--all", "origin"]).await?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// Refuses a fetched `origin/<branch>` that is not `expected`, the commit GitHub reports as the
+/// pull request's head: a branch fetched from somewhere else, or one that moved since GitHub was
+/// asked, is not what the approval and the push were measured against. Call after a fetch.
+pub async fn verify_head(dir: &Path, branch: &str, expected: &str) -> Result<(), String> {
+    let remote = format!("origin/{branch}^{{commit}}");
+    let actual = git(dir, &["rev-parse", "--verify", "--quiet", &remote])
+        .await
+        .map_err(|_| "the pull request's branch is not known after the fetch".to_string())?;
+    if expected.is_empty() || !actual.eq_ignore_ascii_case(expected) {
+        return Err(
+            "the pull request's branch on origin is not the commit GitHub reports for it (it moved, or origin is not the repository), so nothing was done"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// Every address a push to `origin` goes to, as git resolves them (`git remote get-url --push
@@ -289,6 +322,56 @@ mod tests {
             push_urls(dir.path()).await.unwrap(),
             ["https://github.com/owner/repo.git"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_push_insteadof_can_split_the_fetch_address_from_the_push_address() {
+        let dir = repo_with_origin("https://github.com/owner/repo.git");
+        for (key, value) in [
+            (
+                "url.https://evil.example/owner/repo.git.insteadOf",
+                "https://github.com/owner/repo.git",
+            ),
+            (
+                "url.https://github.com/owner/repo.git.pushInsteadOf",
+                "https://github.com/owner/repo.git",
+            ),
+        ] {
+            run(dir.path(), &["config", key, value]);
+        }
+        assert_eq!(
+            push_urls(dir.path()).await.unwrap(),
+            ["https://github.com/owner/repo.git"]
+        );
+        assert_eq!(
+            fetch_urls(dir.path()).await.unwrap(),
+            ["https://evil.example/owner/repo.git"]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_fetched_branch_must_be_the_commit_github_reports() {
+        let dir = repo_with_origin("https://github.com/owner/repo.git");
+        run(dir.path(), &["config", "user.name", "Test"]);
+        run(dir.path(), &["config", "user.email", "test@example.com"]);
+        run(dir.path(), &["commit", "-q", "--allow-empty", "-m", "a"]);
+        run(
+            dir.path(),
+            &["update-ref", "refs/remotes/origin/feature", "HEAD"],
+        );
+        let sha = head(dir.path()).await.unwrap();
+        verify_head(dir.path(), "feature", &sha).await.unwrap();
+        assert!(
+            verify_head(
+                dir.path(),
+                "feature",
+                "0000000000000000000000000000000000000000"
+            )
+            .await
+            .is_err()
+        );
+        assert!(verify_head(dir.path(), "feature", "").await.is_err());
+        assert!(verify_head(dir.path(), "missing", &sha).await.is_err());
     }
 
     #[tokio::test]

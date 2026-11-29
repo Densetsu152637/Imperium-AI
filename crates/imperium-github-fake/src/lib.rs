@@ -377,6 +377,12 @@ impl FakeGithub {
         world.next_id
     }
 
+    /// Sets the commit GitHub reports as the pull request's head, keeping its checks: for a test
+    /// whose real `origin` moved without a push through the fake.
+    pub fn set_head_sha(&self, repo: &str, number: u64, sha: &str) {
+        self.with_pr(repo, number, |pr| pr.head_sha = sha.to_string());
+    }
+
     /// Moves the head to `sha` and drops its checks, as a push does.
     pub fn force_push(&self, repo: &str, number: u64, sha: &str) {
         self.with_pr(repo, number, |pr| {

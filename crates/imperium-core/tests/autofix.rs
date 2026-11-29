@@ -223,6 +223,91 @@ async fn a_failing_check_is_fixed_and_pushed_after_approval() {
     );
 }
 
+/// A GitHub that says where each pull request's branch lives.
+#[derive(Debug)]
+struct HeadIn(&'static str);
+
+impl GitHub for HeadIn {
+    fn failing_prs<'a>(&'a self, _repo: &'a str) -> GhFuture<'a, Vec<FailingPr>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn failure_log<'a>(&'a self, _repo: &'a str, _url: &'a str) -> GhFuture<'a, String> {
+        Box::pin(async { Ok("lint: greeting.txt must end with a newline".to_string()) })
+    }
+
+    fn pr_state<'a>(&'a self, _repo: &'a str, _number: u64) -> GhFuture<'a, String> {
+        Box::pin(async { Ok("OPEN".to_string()) })
+    }
+
+    fn pr_head_repo<'a>(&'a self, _repo: &'a str, _number: u64) -> GhFuture<'a, Option<String>> {
+        let head = self.0;
+        Box::pin(async move { Ok(Some(head.to_string())) })
+    }
+}
+
+/// Runs Fix CI for `pr` and returns the statuses it announced, up to its first stop.
+async fn statuses_of(
+    fixture: &Fixture,
+    github: impl GitHub + 'static,
+    pr: FailingPr,
+) -> (Vec<String>, String) {
+    let mut announcements = fixture.daemon.announcements();
+    let daemon = Arc::clone(&fixture.daemon);
+    let watch = fixture.watch.clone();
+    let fixing =
+        tokio::spawn(async move { imperium_core::fix_ci(&daemon, &github, &watch, &pr).await });
+    let mut statuses = Vec::new();
+    let mut last = String::new();
+    loop {
+        let notification = tokio::time::timeout(Duration::from_secs(30), announcements.recv())
+            .await
+            .expect("an announcement within 30 s")
+            .unwrap();
+        if notification.method == "autofix.event" {
+            let status = notification.params["status"].as_str().unwrap().to_string();
+            last = notification.params["summary"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            statuses.push(status.clone());
+            if status != "started" {
+                break;
+            }
+        }
+    }
+    fixing.await.unwrap();
+    (statuses, last)
+}
+
+#[tokio::test]
+async fn a_pull_request_from_a_fork_is_not_fixed_in_the_repository() {
+    let fixture = fixture("greeting.txt", "auto").await;
+    let pr = failing_pr(&fixture.before);
+    // A fork's branch named like this repository's: its fix would be pushed to the repository's.
+    let (statuses, said) = statuses_of(&fixture, HeadIn("fork/repo"), pr).await;
+    assert_eq!(statuses, ["started", "stopped"], "{said}");
+    assert!(said.contains("fork"), "{said}");
+    assert_eq!(
+        git(&fixture.origin, &["rev-parse", "feature"]),
+        fixture.before
+    );
+}
+
+#[tokio::test]
+async fn a_branch_that_is_not_the_commit_github_reports_is_not_fixed() {
+    let fixture = fixture("greeting.txt", "auto").await;
+    let mut pr = failing_pr(&fixture.before);
+    pr.head_sha = "0000000000000000000000000000000000000000".to_string();
+    let (statuses, said) = statuses_of(&fixture, HeadIn("owner/repo"), pr).await;
+    assert_eq!(statuses, ["started", "failed"], "{said}");
+    assert!(said.contains("GitHub reports"), "{said}");
+    assert_eq!(
+        git(&fixture.origin, &["rev-parse", "feature"]),
+        fixture.before
+    );
+}
+
 #[test]
 fn the_fix_session_may_not_run_commands_unasked() {
     assert!(imperium_core::FIX_TOOLS.contains(&"write_file"));
