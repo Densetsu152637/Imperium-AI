@@ -2,8 +2,12 @@
 // scripts) use Imperium's local models. Off by default; it listens on this computer only unless
 // the network is allowed, needs a token of its own, and serves hosted models (which spend your
 // keys and money) only when each one is turned on here. Everything goes through `api.get`,
-// `api.set` and `api.token`, which save to the daemon's config file and apply at once.
+// `api.set` and `api.token`, which save to the daemon's config file and apply at once. The
+// daemon answers `api.set` and `api.token` only to a process of the user's own on its local
+// socket, so those two go through the app's own connection (the `runtime_user_call` command),
+// never the webview's.
 
+import { invoke } from "@tauri-apps/api/core";
 import { Copy } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
@@ -57,7 +61,7 @@ export function ApiSection({ client }: { client: DaemonClient }) {
     setBusy(true);
     setError(null);
     try {
-      adopt(await client.call<ApiStatus>("api.set", change(part)));
+      adopt(await invoke<ApiStatus>("runtime_user_call", { method: "api.set", params: change(part) }));
     } catch (failure) {
       setError(message(failure));
     } finally {
@@ -69,7 +73,7 @@ export function ApiSection({ client }: { client: DaemonClient }) {
     setBusy(true);
     setError(null);
     try {
-      const result = await client.call<ApiTokenResult>("api.token", { rotate });
+      const result = await invoke<ApiTokenResult>("runtime_user_call", { method: "api.token", params: { rotate } });
       setToken(result.token);
     } catch (failure) {
       setError(message(failure));

@@ -4,6 +4,7 @@
 // and written through the daemon's config.describe / config.set into its config file. Both
 // persist across versions.
 
+import { invoke } from "@tauri-apps/api/core";
 import { FolderPlus, Plug, Puzzle, Search, SlidersHorizontal, Volume2 } from "lucide-react";
 import { Fragment, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import type { ConfigDescribeResult, ConfigEntry, ConfigSetResult, ModListResult } from "@imperium/protocol";
@@ -32,6 +33,7 @@ import { FieldRow } from "./FieldRow";
 import { WorkspacesRootRow } from "./WorkspacesRootRow";
 import { PersonalityRow } from "./PersonalityRow";
 import { ConfigRow } from "./ConfigRow";
+import { userOnlySetting } from "./userOnlySettings";
 import { ModsSection } from "./ModsSection";
 import { AgentChangesSection } from "./AgentChangesSection";
 import { PermissionsSection } from "./PermissionsSection";
@@ -131,7 +133,12 @@ export function SettingsWindow(props: Props) {
     if (!client) return;
     setConfigError(null);
     try {
-      const result = await client.call<ConfigSetResult>("config.set", { key, value });
+      // The phone listener, API, terminal and runtime settings and the trusted projects are the
+      // user's own to change: the daemon
+      // answers them only on the app's own connection (`runtime_user_call`), not the webview's.
+      const result = userOnlySetting(key)
+        ? await invoke<ConfigSetResult>("runtime_user_call", { method: "config.set", params: { key, value } })
+        : await client.call<ConfigSetResult>("config.set", { key, value });
       setConfig((current) =>
         current && {
           ...current,

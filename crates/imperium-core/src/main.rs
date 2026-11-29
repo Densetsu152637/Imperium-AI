@@ -71,8 +71,8 @@ async fn run() -> anyhow::Result<()> {
         .with_context(|| format!("could not create {}", paths.data_dir().display()))?;
     let _lock = acquire_single_instance_lock(&paths)?;
     end_children_with_daemon();
-    // Windows: the NO_READ_UP labels code mode's Low-integrity worker needs, in the background.
-    imperium_core::code_mode::label_folders(&paths, &settings.workspaces.root(&paths));
+    // Code mode's Windows labels are set only when code mode is enabled
+    // (`imperium_core::code_mode::enable`), not on every start.
 
     let listener = TcpListener::bind(SocketAddr::from((
         Ipv4Addr::LOCALHOST,
@@ -148,13 +148,15 @@ async fn run() -> anyhow::Result<()> {
             "continued sessions from before the restart"
         );
     }
-    if let Some(address) = daemon
-        .start_phone()
-        .await
-        .context("could not start the phone listener")?
-    {
-        imperium_tools::hide_loopback_port(address.port());
-        tracing::info!(%address, "phones can connect");
+    match daemon.start_phone().await {
+        Ok(Some(address)) => {
+            imperium_tools::hide_loopback_port(address.port());
+            tracing::info!(%address, "phones can connect");
+        }
+        Ok(None) => {}
+        // Phones are optional: a refused or failed listener leaves the daemon running without
+        // one, and `imperium phone pair` says the listener is off.
+        Err(error) => tracing::error!(%error, "the phone listener is off"),
     }
     match daemon.start_openai().await {
         Ok(Some(address)) => {

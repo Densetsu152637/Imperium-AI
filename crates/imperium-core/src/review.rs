@@ -645,12 +645,13 @@ pub(crate) const COMMIT_REFUSED: &str =
 
 /// Keys that also make `git push` or `gh` run a program, reach a transport, or answer for
 /// credentials: the commit keys plus these.
-pub(crate) const PUSH_REFUSED: &str = r"^(filter\..+\.(clean|smudge|process)|gpg\..*program|gpg\.ssh\.defaultkeycommand|core\.(hookspath|sshcommand|gitproxy|askpass|fsmonitor|alternaterefscommand)|credential\..*|remote\..+\.(receivepack|uploadpack|vcs)|url\..+\.(insteadof|pushinsteadof)|protocol\..*)$";
+pub(crate) const PUSH_REFUSED: &str = r"^(filter\..+\.(clean|smudge|process)|gpg\..*program|gpg\.ssh\.defaultkeycommand|core\.(hookspath|sshcommand|gitproxy|askpass|fsmonitor|alternaterefscommand)|credential\..*|remote\..+\.(receivepack|uploadpack|vcs|proxy|proxyauthmethod)|url\..+\.(insteadof|pushinsteadof)|protocol\..*|http\..*)$";
 
-/// Keys that make the auto-fix push run a program or answer for credentials. The daemon's git
+/// Keys that make the auto-fix push run a program, answer for credentials or route the transport
+/// through a place the repository chose (`http.*`, `remote.<name>.proxy`). The daemon's git
 /// calls override `core.hooksPath` and `core.fsmonitor` themselves, and the remote is the one the
 /// user's checkout names (its `insteadOf` rewrites included), so those are not refused here.
-pub(crate) const AUTOFIX_PUSH_REFUSED: &str = r"^(filter\..+\.(clean|smudge|process)|gpg\..*program|gpg\.ssh\.defaultkeycommand|core\.(sshcommand|gitproxy|askpass|alternaterefscommand)|credential\..*|remote\..+\.(receivepack|uploadpack|vcs)|protocol\..*)$";
+pub(crate) const AUTOFIX_PUSH_REFUSED: &str = r"^(filter\..+\.(clean|smudge|process)|gpg\..*program|gpg\.ssh\.defaultkeycommand|core\.(sshcommand|gitproxy|askpass|alternaterefscommand)|credential\..*|remote\..+\.(receivepack|uploadpack|vcs|proxy|proxyauthmethod)|protocol\..*|http\..*)$";
 
 /// Which list a step checks.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1164,6 +1165,37 @@ mod tests {
             .unwrap();
         assert!(output.status.success(), "git {args:?}");
         String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn the_auto_fix_push_refuses_transport_settings_that_intercept_it() {
+        // A local proxy with certificate checks off would intercept the push, and the
+        // credential helper would send the GitHub token through it.
+        for (key, value) in [
+            ("http.sslVerify", "false"),
+            ("http.proxy", "http://127.0.0.1:9"),
+            ("http.sslCAInfo", "ca.pem"),
+            ("http.curloptResolve", "github.com:443:127.0.0.1"),
+            ("http.extraHeader", "X-A: b"),
+            ("http.cookieFile", "cookies"),
+            ("http.https://github.com/.sslVerify", "false"),
+            ("remote.origin.proxy", "http://127.0.0.1:9"),
+        ] {
+            let repo = tempfile::tempdir().unwrap();
+            let dir = repo.path();
+            git_in(dir, &["init", "-q", "-b", "main"]);
+            assert!(
+                check_repository_config(dir, Step::AutofixPush, "push it yourself").is_ok(),
+                "a clean repository passes"
+            );
+            git_in(dir, &["config", "--local", key, value]);
+            let refused = check_repository_config(dir, Step::AutofixPush, "push it yourself");
+            assert!(refused.is_err(), "{key} is refused");
+            assert!(
+                check_repository_config(dir, Step::Push, "push it yourself").is_err(),
+                "{key} is refused for a push too"
+            );
+        }
     }
 
     #[test]

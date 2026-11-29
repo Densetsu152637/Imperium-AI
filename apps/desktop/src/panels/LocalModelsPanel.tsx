@@ -59,11 +59,13 @@ const MIB = 1024 ** 2;
 const gib = (bytes: number): string => `${(bytes / GIB).toFixed(1)} GiB`;
 
 /**
- * Downloads and the choice of llama-server go through the app's own connection to the daemon (the
- * `runtime_user_call` command): the daemon answers them only to a process of the user's own on its
- * local socket, never to an agent's, a mod's, a phone's, or one over TCP.
+ * Downloads, a package manager's upgrade of your own llama-server, and the choice of llama-server
+ * (a path, a build, or back to the installed runtime) go
+ * through the app's own connection to the daemon (the `runtime_user_call` command, daemon/userCall.ts): the
+ * daemon answers them only to a process of the user's own on its local socket, never to an
+ * agent's, a mod's, a phone's, or one over TCP.
  */
-const userCall = <T,>(method: "runtime.install" | "runtime.update" | "runtime.set_server", params: unknown): Promise<T> =>
+const userCall = <T,>(method: "runtime.install" | "runtime.update" | "runtime.update_external" | "runtime.set_server", params: unknown): Promise<T> =>
   invoke<T>("runtime_user_call", { method, params });
 
 /**
@@ -375,7 +377,7 @@ function RuntimeCard({ client, onChanged }: { client: DaemonClient; onChanged?: 
     startInstall();
   };
   const startUpdate = () => {
-    client.call<RuntimeUpdateJob>("runtime.update_external").then(setUpdate, (failure) => setError(message(failure)));
+    userCall<RuntimeUpdateJob>("runtime.update_external", {}).then(setUpdate, (failure) => setError(message(failure)));
   };
   // Shows what would be downloaded (reading the release first when its size is not known) and
   // waits for the yes.
@@ -727,6 +729,7 @@ function ModelRows({
             {row.alias && <span className="muted">{row.id}</span>}
             {row.repo && <span className="muted">{row.repo}</span>}
             {row.runtime === "vllm" && <Badge>vLLM</Badge>}
+            {row.runtime === "ncm" && <Badge>NCM</Badge>}
             {row.mmproj && <Badge title={row.mmproj}>vision</Badge>}
             {isDefault && <Badge tone="ok">default</Badge>}
             {offReason !== null && (
@@ -735,12 +738,12 @@ function ModelRows({
               </Badge>
             )}
             <span className="muted spec-inline">
-              {row.quantization ?? (row.runtime === "vllm" ? "safetensors" : "?")} · {gib(row.size_bytes)} · {context(row.context_length)} context{row.context > 0 && row.context !== row.context_length ? ` · ${context(row.context)}/agent` : ""}
+              {row.quantization ?? (row.runtime !== "llamacpp" ? "safetensors" : "?")} · {gib(row.size_bytes)} · {context(row.context_length)} context{row.context > 0 && row.context !== row.context_length ? ` · ${context(row.context)}/agent` : ""}
             </span>
             <span className="muted fit-inline">{fit}</span>
           </span>
         </td>
-        <td role="cell">{row.quantization ?? (row.runtime === "vllm" ? "safetensors" : "?")}</td>
+        <td role="cell">{row.quantization ?? (row.runtime !== "llamacpp" ? "safetensors" : "?")}</td>
         <td role="cell">{gib(row.size_bytes)}</td>
         <td
           role="cell"

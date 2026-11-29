@@ -1,12 +1,117 @@
 use super::*;
+
+/// What a caller is told when a setting only the user's own process may change is not theirs.
+pub(super) const USER_ONLY: &str = "this changes what the daemon launches or trusts (a runtime binary, path, extra arguments, the update policy or the trusted projects), so only a process of your own on the local socket may make the change (not an agent, a mod, a phone or a remote client): the desktop app's settings do this through its own local connection, or run `imperium config set` from your own terminal";
+
+/// Whether the caller behind `peer` is a person's own process on the local socket, never on a
+/// server and never a descendant of the daemon (`daemon_pid`).
+pub(super) async fn local_user(
+    state: Arc<DaemonState>,
+    peer: Option<(u32, u64)>,
+    daemon_pid: u32,
+) -> bool {
+    let Some((pid, accepted_at)) = peer else {
+        return false;
+    };
+    tokio::task::spawn_blocking(move || {
+        !state.settings().daemon.server
+            && crate::peer::may_grant_from(pid, daemon_pid, Some(accepted_at))
+    })
+    .await
+    .unwrap_or(false)
+}
 use imperium_protocol::jsonrpc::server_features;
 
+/// Whether `key` is `terminal` or inside it.
+fn is_terminal_setting(key: &str) -> bool {
+    key == "terminal" || key.starts_with("terminal.")
+}
+
+/// A security-gated method takes an object: refused otherwise, before anything is looked up in
+/// the params by name.
+fn require_object(params: Option<&Value>, method: &str) -> Result<(), ErrorObject> {
+    if matches!(params, Some(Value::Object(_))) {
+        Ok(())
+    } else {
+        Err(ErrorObject::new(
+            codes::INVALID_PARAMS,
+            format!("invalid params for {method}: they must be an object"),
+        ))
+    }
+}
+
+/// Who may change the terminal settings: never a paired device, otherwise the user's own
+/// process on the local socket (`peer::may_grant`: not one an agent's command runs, which
+/// carries the spawn mark, and not loopback TCP or SSH).
+pub(super) fn terminal_setting_verdict(
+    paired: bool,
+    peer: Option<(u32, u64)>,
+    may_grant: impl FnOnce(u32, u64) -> bool,
+) -> Result<(), ErrorObject> {
+    let refuse = |why: &str| {
+        ErrorObject::new(
+            codes::FORBIDDEN,
+            format!("permission denied: the terminal settings are the user's own to change: {why}"),
+        )
+    };
+    if paired {
+        return Err(refuse("a paired device may not"));
+    }
+    let Some((pid, accepted_at)) = peer else {
+        return Err(refuse("the connection did not come in on the local socket"));
+    };
+    if may_grant(pid, accepted_at) {
+        Ok(())
+    } else {
+        Err(refuse(super::terminal::NOT_A_PERSON))
+    }
+}
+
 impl Connection {
+    /// Whether this connection may change the `terminal` settings (see
+    /// [`terminal_setting_verdict`]).
+    fn terminal_setting_admitted(&self) -> Result<(), ErrorObject> {
+        #[cfg(feature = "testing")]
+        if self.desktop_app_for_tests {
+            return Ok(());
+        }
+        terminal_setting_verdict(self.allowed.is_some(), self.peer, |pid, accepted_at| {
+            #[cfg(any(test, feature = "testing"))]
+            if let Some(forced) = super::terminal::testing::grant_forced() {
+                return forced;
+            }
+            crate::peer::may_grant(&self.state, pid, accepted_at).is_ok()
+        })
+    }
+
     /// The `config` methods: `None` for a method of another group.
     pub(super) fn dispatch_config(
         &mut self,
         c: &mut Dispatch<'_>,
     ) -> Option<Result<Value, ErrorObject>> {
+        // `config.set` (which is also how a key is unset, with a null value) is gated on its
+        // *decoded* key. The terminal settings choose the program a terminal runs, outside
+        // every isolation tier, so only the user's own process may change them. The connection
+        // already refuses params that are not an object for every method (`Connection::handle`);
+        // `require_object` stays here as defence, and also refuses absent params for these two.
+        if c.method == ConfigSet::NAME {
+            if let Err(refused) = require_object(c.params.as_ref(), ConfigSet::NAME) {
+                return Some(Err(refused));
+            }
+            let key = match decode::<ConfigSet>(c.params.clone()) {
+                Ok(params) => params.key,
+                Err(invalid) => return Some(Err(invalid)),
+            };
+            if is_terminal_setting(&key)
+                && let Err(refused) = self.terminal_setting_admitted()
+            {
+                return Some(Err(refused));
+            }
+        } else if c.method == ModInstall::NAME
+            && let Err(refused) = require_object(c.params.as_ref(), ModInstall::NAME)
+        {
+            return Some(Err(refused));
+        }
         Some(match c.method {
             ConfigDescribe::NAME => {
                 call::<ConfigDescribe>(c.params.take(), |_: ConfigDescribeParams| {
@@ -54,9 +159,45 @@ impl Connection {
                     }
                 })
             }
+            // A setting that names a runtime binary, path, arguments or update policy is what the
+            // daemon launches or fetches, and `mcp.trusted_projects` says which folders may start
+            // MCP servers: only a person's own process on the local socket may change it (the
+            // desktop app calls through its own local connection), not an agent, a mod, a
+            // phone or a client over TCP. Whatever the value, null (unset) included.
+            ConfigSet::NAME
+                if c.params
+                    .as_ref()
+                    .and_then(|params| params.get("key"))
+                    .and_then(Value::as_str)
+                    .is_some_and(imperium_policy::permissions::user_only_setting) =>
+            {
+                match self.peer {
+                    None => call::<ConfigSet>(c.params.take(), |_: ConfigSetParams| {
+                        Err(ErrorObject::new(codes::INVALID_PARAMS, USER_ONLY))
+                    }),
+                    peer => call_later::<ConfigSet, _>(c.params.take(), c.later, |params| {
+                        let state = Arc::clone(&self.state);
+                        let daemon_pid = self.daemon_pid;
+                        async move {
+                            if !local_user(Arc::clone(&state), peer, daemon_pid).await {
+                                return Err(ErrorObject::new(codes::INVALID_PARAMS, USER_ONLY));
+                            }
+                            tokio::task::spawn_blocking(move || crate::config::set(&state, params))
+                                .await
+                                .map_err(|error| refused(error.to_string()))?
+                        }
+                    }),
+                }
+            }
             ConfigSet::NAME => call::<ConfigSet>(c.params.take(), |params: ConfigSetParams| {
                 if params.key == "isolation.tier" && params.value.as_str() == Some("container") {
                     self.refuse_on_server(server_features::CONTAINER_TIER)?;
+                }
+                // The phone listener and the OpenAI-compatible API are ways into this machine:
+                // setting or unsetting them is the user's own call, as `phone.*` and `api.*`
+                // are (judged on the decoded key; `workspaces.root`, routed above, is neither).
+                if super::access::user_only_setting(&params.key) {
+                    self.user_only(&format!("change {}", params.key))?;
                 }
                 crate::config::set(&self.state, params)
             }),
@@ -237,11 +378,13 @@ impl Connection {
             }
             PluginsSetSecret::NAME => {
                 call::<PluginsSetSecret>(c.params.take(), |params: PluginsSetSecretParams| {
+                    self.user_only("save a plugin's secret")?;
                     crate::plugin_install::set_secret(&self.state, params).map_err(refused)
                 })
             }
             PluginsDeleteSecret::NAME => {
                 call::<PluginsDeleteSecret>(c.params.take(), |params: PluginsDeleteSecretParams| {
+                    self.user_only("delete a plugin's secret")?;
                     crate::plugin_install::delete_secret(&self.state, params).map_err(refused)
                 })
             }
@@ -374,5 +517,37 @@ impl Connection {
             Ok(to_value(&crate::app_identity::answer(outcome)))
         }));
         Ok(Value::Null)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_terminal_setting_gate_is_the_grant_check_and_nothing_else() {
+        let verdict =
+            |paired, peer, grant| terminal_setting_verdict(paired, peer, move |_, _| grant);
+        assert!(verdict(false, Some((1, 0)), true).is_ok());
+        for refused in [
+            verdict(false, Some((1, 0)), false),
+            verdict(false, None, true),
+            verdict(true, Some((1, 0)), true),
+        ] {
+            assert_eq!(refused.unwrap_err().code, codes::FORBIDDEN);
+        }
+        // The grant check is not asked for a connection that is off the local socket.
+        assert!(terminal_setting_verdict(false, None, |_, _| panic!("asked")).is_err());
+    }
+
+    #[test]
+    fn a_gated_method_takes_an_object() {
+        assert!(require_object(Some(&json!({"key": "a"})), "config.set").is_ok());
+        for params in [None, Some(json!(["terminal.shell", []])), Some(json!("x"))] {
+            let error = require_object(params.as_ref(), "config.set").unwrap_err();
+            assert_eq!(error.code, codes::INVALID_PARAMS);
+        }
+        assert!(is_terminal_setting("terminal") && is_terminal_setting("terminal.shell"));
+        assert!(!is_terminal_setting("terminals") && !is_terminal_setting("pets.fidget"));
     }
 }

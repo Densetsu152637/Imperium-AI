@@ -12,6 +12,7 @@ mod local;
 mod mcp_login;
 mod memory;
 mod mods;
+mod ncm;
 mod pack;
 mod phone;
 mod plugins;
@@ -793,6 +794,24 @@ enum RuntimeCommand {
         #[command(subcommand)]
         command: VllmCommand,
     },
+    /// The ncm-server for NCM (Princeps) models (`ncm:<id>`). There are no release builds yet:
+    /// build it (`cargo build --release -p ncm-server --features cuda` in Imperium-Models
+    /// models/ncm) and approve it with `use`. Nothing is searched for on PATH or downloaded.
+    Ncm {
+        #[command(subcommand)]
+        command: NcmCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum NcmCommand {
+    /// Approve an ncm-server you built, at a terminal (there is no --yes): shows its path,
+    /// size and SHA-256 without running it, then copies it into Imperium's data folder (the copy
+    /// is what runs, re-checked at every launch), records whether it has CUDA, and sets
+    /// runtime.ncm.custom_path.
+    Use { path: PathBuf },
+    /// Show the approved ncm-server and whether its copy is intact.
+    Status,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1133,6 +1152,18 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     command: VllmCommand::Remove { yes },
                 },
         } => vllm::remove(yes),
+        Command::Runtime {
+            command:
+                RuntimeCommand::Ncm {
+                    command: NcmCommand::Use { path },
+                },
+        } => ncm::use_server(path),
+        Command::Runtime {
+            command:
+                RuntimeCommand::Ncm {
+                    command: NcmCommand::Status,
+                },
+        } => ncm::status(),
         Command::Run(args) => {
             let outcome = block_on(async {
                 let (mut client, _) = connect().await?;
@@ -1521,6 +1552,8 @@ fn warn_if_weaker(secrets: &imperium_config::AutoSecrets) {
     }
 }
 
+/// Stores a secret. `name` was parsed, which refuses Imperium's own names (`imperium.…`,
+/// `api.openai-token`), so this command cannot overwrite them.
 fn set_secret(name: &SecretName) -> anyhow::Result<()> {
     let value = if std::io::stdin().is_terminal() {
         rpassword::prompt_password(format!("Value for {name}: "))
@@ -1546,6 +1579,32 @@ fn delete_secret(name: &SecretName) -> anyhow::Result<()> {
         println!("{name} was not stored");
     }
     Ok(())
+}
+
+/// `imperium secret set|delete` writes the keychain itself, not through the daemon, so the
+/// reservation of Imperium's own names is in the name's parse, which refuses the argument.
+#[cfg(test)]
+mod reserved_secrets {
+    use clap::Parser;
+
+    use super::Cli;
+
+    #[test]
+    fn imperium_secret_set_refuses_imperiums_own_names() {
+        for name in [
+            "imperium.cloud",
+            "imperium.keychain-probe",
+            "api.openai-token",
+        ] {
+            for verb in ["set", "delete"] {
+                let error = Cli::try_parse_from(["imperium", "secret", verb, name])
+                    .expect_err(name)
+                    .to_string();
+                assert!(error.contains("Imperium's own"), "{verb} {name}: {error}");
+            }
+        }
+        assert!(Cli::try_parse_from(["imperium", "secret", "set", "openrouter"]).is_ok());
+    }
 }
 
 /// Auto-merge lands code without another look, so the command line must have no way to turn it
