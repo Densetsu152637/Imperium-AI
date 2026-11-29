@@ -1256,8 +1256,8 @@ mod tests {
     /// user's rules, and every answer in it is the user's own), and a mode or profile named in
     /// the request is ignored. One in an environment whose own permissions allow more (an allow
     /// rule, a path grant) is the user's own call: a token holder gets `-32005` and no session.
-    #[test]
-    fn a_session_in_a_wider_environment_is_the_users_own() {
+    #[tokio::test]
+    async fn a_session_in_a_wider_environment_is_the_users_own() {
         let mut user = handshaken().as_desktop_app_for_tests();
         let state = Arc::clone(&user.state);
         let mut loopback = Connection::new(Arc::clone(&state));
