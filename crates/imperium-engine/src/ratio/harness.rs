@@ -16,7 +16,10 @@ use ::ratio::{CancelToken, Limits};
 use imperium_api::{PermissionMode, Usage};
 use imperium_models::ChatClient;
 
-use super::{HostConfig, ModelEntry, Program, RatioHost, Reply, RunRecord, TurnInput, UsageSink};
+use super::{
+    AgentStore, HostConfig, Keys, ModelEntry, Program, RatioHost, Reply, RunRecord, StoreJournal,
+    TapeMode, TurnExtras, TurnInput, UsageSink,
+};
 use crate::BudgetGate;
 
 /// The name the run's own model has in a harness session; `default` (a frame that names no
@@ -46,7 +49,26 @@ pub struct Harness {
     pub card: Card,
     /// Told how every turn ended.
     pub watch: Option<Arc<dyn HarnessWatch>>,
+    /// The session's purpose keys (from its secret key, docs/plans/ratio-host.md D6).
+    pub keys: Keys,
+    /// Where the root agent's store is journalled and its head kept.
+    pub journal: Arc<dyn StoreJournal>,
+    /// A tape to record each turn on, or to replay the first turn from.
+    pub tape: Option<HarnessTape>,
+    /// The root agent's store, opened (and restored) on its first turn.
+    pub store: Arc<Mutex<Option<AgentStore>>>,
 }
+
+/// A run's tape (`imperium run --ratio-tape`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HarnessTape {
+    Record,
+    /// The tape's text, as recorded.
+    Replay(String),
+}
+
+/// The agent a session's harness runs as.
+const ROOT: &str = "root";
 
 /// How a harness turn ended, for whoever runs the session (an evaluation's result).
 #[derive(Debug, Clone, PartialEq)]
@@ -56,6 +78,8 @@ pub struct HarnessTurn {
     pub notices: Vec<String>,
     /// What the program recorded through `eval.label` and `eval.metric`.
     pub record: RunRecord,
+    /// The turn's tape, when it was recorded.
+    pub tape: Option<String>,
 }
 
 /// Told how each turn of a session's harness ended.
@@ -163,26 +187,65 @@ pub(crate) async fn run(
         index,
         resumed: false,
     };
-    let outcome = super::run_turn(
+    let mut opened = Vec::new();
+    let store = {
+        let mut slot = harness.store.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.is_none() {
+            match AgentStore::open(&harness.keys, Arc::clone(&harness.journal), ROOT) {
+                Ok((store, notice)) => {
+                    opened.extend(notice);
+                    *slot = Some(store);
+                }
+                Err(message) => opened.push(format!("the harness has no store: {message}")),
+            }
+        }
+        slot.as_ref().map(AgentStore::store)
+    };
+    let tape = harness.tape.as_ref().map(|tape| match tape {
+        HarnessTape::Record => TapeMode::Record {
+            key: harness.keys.tape(),
+        },
+        HarnessTape::Replay(text) => TapeMode::Replay {
+            tape: text.clone(),
+            key: harness.keys.tape(),
+        },
+    });
+    let outcome = super::run_turn_with(
         &host,
         &harness.program,
         &input,
         Limits::default(),
         CancelToken::new(),
+        TurnExtras { store, tape },
     )
     .await;
-    let turn = match outcome {
+    let mut turn = match outcome {
         Ok(outcome) => HarnessTurn {
             reply: outcome.reply,
             notices: outcome.notices,
             record: host.run_record(),
+            tape: outcome.tape,
         },
         Err(message) => HarnessTurn {
             reply: Err(("Invalid".to_owned(), message)),
             notices: host.take_notices(),
             record: host.run_record(),
+            tape: None,
         },
     };
+    // After every turn, completed or not: the store's records as one batch (D6).
+    if let Some(store) = harness
+        .store
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_mut()
+        && let Err(message) = store.commit()
+    {
+        turn.notices
+            .push(format!("the harness's state was not journalled: {message}"));
+    }
+    opened.append(&mut turn.notices);
+    turn.notices = opened;
     if let Some(watch) = &harness.watch {
         watch.turn(&turn);
     }

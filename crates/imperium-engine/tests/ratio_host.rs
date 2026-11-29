@@ -12,8 +12,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use imperium_engine::ratio::{
-    Answer, HostConfig, LastUsage, MAX_SETTING_BYTES, ModelEntry, Program, RatioHost, TurnInput,
-    UsageSink, compile, run_turn,
+    AgentStore, Answer, Batch, DISCARDED, Head, HostConfig, Keys, LastUsage, MAX_SETTING_BYTES,
+    MemoryJournal, ModelEntry, Program, RatioHost, StoreJournal, TurnExtras, TurnInput, UsageSink,
+    compile, run_turn, run_turn_with,
 };
 use imperium_models::{ChatClient, ChatFuture, ChatRequest, Completion};
 use ratio::frame::{
@@ -1106,4 +1107,155 @@ fn imperiums_framing_helpers_pass_ratios_vectors() {
             "no `{kind}` vector ran"
         );
     }
+}
+
+// ---- the store journal (docs/plans/ratio-host.md, D6) ----
+
+const KEEPER: &str = r#"meta { name: "keeper", version: "0.1.0", description: "RatioHost test probe: package state and a session cache" }
+
+state: { count: Int } = { count: 0 }
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main }
+{
+  let s = state.update(|s| { count: s.count + 1 })
+  let big = cached("big{s.count}", || text.join(["xxxxxxxxxx" for i in 0..60000], ""), scope: session)
+  { text: "{s.count} {text.len(big)}", status: ReplyStatus.done }
+}
+"#;
+
+/// Runs KEEPER's turn on `store` and journals the batch.
+fn keep(rt: &tokio::runtime::Runtime, program: &Program, store: &mut AgentStore) -> String {
+    let host = host_with(rt, session_scope(), Vec::new());
+    let input = TurnInput {
+        message: "again".to_owned(),
+        index: 0,
+        resumed: false,
+    };
+    let outcome = ratio::block_on(run_turn_with(
+        &host,
+        program,
+        &input,
+        Limits::default(),
+        CancelToken::new(),
+        TurnExtras {
+            store: Some(store.store()),
+            tape: None,
+        },
+    ))
+    .expect("the turn starts");
+    store.commit().expect("journalled");
+    outcome.reply.expect("replies").text
+}
+
+fn sorted(mut lines: Vec<String>) -> Vec<String> {
+    lines.sort();
+    lines
+}
+
+/// A journal holding these batches and head.
+fn journal_of(batches: &[Batch], head: Option<&Head>) -> Arc<MemoryJournal> {
+    let journal = Arc::new(MemoryJournal::default());
+    for b in batches {
+        journal.append(b).unwrap();
+    }
+    if let Some(head) = head {
+        journal.set_head("root", head).unwrap();
+    }
+    journal
+}
+
+/// Two turns that write state and a cached entry the 1 MiB cap forces out: both batches are
+/// journalled, the second with the `evict` record; a resumed store equals the original's
+/// snapshot; and a journal that does not match its head restores nothing.
+#[test]
+fn the_store_journal_restores_what_it_held_and_nothing_once_tampered() {
+    let rt = runtime();
+    let program = probe("keeper", KEEPER);
+    let keys = Keys::derive(&[7; 32]);
+    let journal = Arc::new(MemoryJournal::default());
+    let (mut store, notice) =
+        AgentStore::open(&keys, journal.clone() as Arc<dyn StoreJournal>, "root").unwrap();
+    assert_eq!(notice, None, "a fresh store");
+    assert_eq!(keep(&rt, &program, &mut store), "1 600000");
+    assert_eq!(keep(&rt, &program, &mut store), "2 600000");
+    let batches = journal.lines().clone();
+    assert_eq!(batches.len(), 2);
+    assert_eq!((batches[0].epoch, batches[1].epoch), (1, 2));
+    assert!(
+        batches[1]
+            .records
+            .iter()
+            .any(|r| r.contains(r#""ratio":"evict""#)),
+        "the second batch evicts the first entry: {:?}",
+        batches[1]
+            .records
+            .iter()
+            .map(|r| &r[..r.len().min(80)])
+            .collect::<Vec<_>>()
+    );
+    let head = journal.head("root").expect("a head");
+    assert_eq!(head.epoch, 2);
+    let original = sorted(store.store().snapshot());
+
+    // Resumed from the journal: the same store.
+    let (resumed, notice) =
+        AgentStore::open(&keys, journal_of(&batches, Some(&head)), "root").unwrap();
+    assert_eq!(notice, None);
+    assert_eq!(sorted(resumed.store().snapshot()), original);
+
+    // A crash between the journal write and the head update: one batch past the head.
+    let behind = Head {
+        chain: head.chain.clone(),
+        epoch: 1,
+        mac: batches[0].mac.clone(),
+    };
+    let crashed = journal_of(&batches, Some(&behind));
+    let (resumed, notice) =
+        AgentStore::open(&keys, crashed.clone() as Arc<dyn StoreJournal>, "root").unwrap();
+    assert_eq!(notice, None);
+    assert_eq!(sorted(resumed.store().snapshot()), original);
+    assert_eq!(
+        crashed.head("root").map(|h| h.epoch),
+        Some(2),
+        "the head advanced"
+    );
+
+    // Every other mismatch restores nothing.
+    let mut replaced = batches.clone();
+    replaced[1].records.pop();
+    let cases: Vec<(&str, Vec<Batch>, Option<Head>)> = vec![
+        (
+            "a dropped batch",
+            vec![batches[1].clone()],
+            Some(head.clone()),
+        ),
+        (
+            "reordered batches",
+            vec![batches[1].clone(), batches[0].clone()],
+            Some(head.clone()),
+        ),
+        ("a replaced batch", replaced, Some(head.clone())),
+        (
+            "a journal truncated to its first batch",
+            vec![batches[0].clone()],
+            Some(head.clone()),
+        ),
+        ("the head deleted", batches.clone(), None),
+    ];
+    for (case, kept, head) in cases {
+        let (resumed, notice) =
+            AgentStore::open(&keys, journal_of(&kept, head.as_ref()), "root").unwrap();
+        assert_eq!(notice.as_deref(), Some(DISCARDED), "{case}");
+        assert!(resumed.store().snapshot().is_empty(), "{case}");
+    }
+    // Another session's key verifies nothing.
+    let (_, notice) = AgentStore::open(
+        &Keys::derive(&[8; 32]),
+        journal_of(&batches, Some(&head)),
+        "root",
+    )
+    .unwrap();
+    assert_eq!(notice.as_deref(), Some(DISCARDED));
 }

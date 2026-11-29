@@ -21,10 +21,11 @@ use imperium_config::Paths;
 use imperium_protocol::PROTOCOL_VERSION;
 use imperium_protocol::jsonrpc::ErrorObject;
 use imperium_protocol::methods::{
-    EVAL_HARNESS_PROTOCOL, EVAL_SANDBOX_PROTOCOL, EvalModel, EvalModelAlias, EvalOptions,
-    EvalReply, EvalResult, EvalSandboxMode, EvalVariant, SANDBOX_UNAVAILABLE, SessionDelete,
-    SessionDeleteParams, SessionEvalCreate, SessionEvalCreateParams, SessionEvalResult,
-    SessionEvalResultParams, SessionPromptPreview, SessionSend, SessionSendParams,
+    EVAL_HARNESS_PROTOCOL, EVAL_SANDBOX_PROTOCOL, EVAL_TAPE_PROTOCOL, EvalModel, EvalModelAlias,
+    EvalOptions, EvalRatioTape, EvalReply, EvalResult, EvalSandboxMode, EvalTapeMode, EvalVariant,
+    SANDBOX_UNAVAILABLE, SessionDelete, SessionDeleteParams, SessionEvalCreate,
+    SessionEvalCreateParams, SessionEvalResult, SessionEvalResultParams, SessionPromptPreview,
+    SessionSend, SessionSendParams,
 };
 use imperium_protocol::session::{
     AgentEvent, Plan, ROOT_AGENT, SESSION_EVENT, SessionEvent, SessionEventParams,
@@ -109,6 +110,63 @@ impl From<SandboxMode> for EvalSandboxMode {
             SandboxMode::None => EvalSandboxMode::None,
         }
     }
+}
+
+/// `--ratio-tape-mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TapeModeArg {
+    Record,
+    Replay,
+}
+
+/// The first line of a tape file: what it holds and the digest of the tape after it, so a file
+/// edited by even one byte is refused before the daemon reads it.
+const TAPE_FORMAT: &str = "imperium-ratio-tape";
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(text.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Reads a tape file: its header, then the tape, whose digest must match the header's.
+fn read_tape(path: &Path) -> anyhow::Result<String> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("could not read the tape {}", path.display()))?;
+    let (header, tape) = text
+        .split_once('\n')
+        .with_context(|| format!("{} is not a tape file", path.display()))?;
+    let header: Value = serde_json::from_str(header)
+        .with_context(|| format!("{} is not a tape file", path.display()))?;
+    if header["format"] != TAPE_FORMAT {
+        bail!("{} is not an Imperium Ratio tape", path.display());
+    }
+    if header["sha256"].as_str() != Some(sha256_hex(tape).as_str()) {
+        bail!(
+            "the tape {} was refused: its contents changed since it was recorded",
+            path.display()
+        );
+    }
+    Ok(tape.to_string())
+}
+
+/// Writes a recorded tape with its header.
+fn write_tape(
+    path: &Path,
+    tape: &str,
+    harness: &imperium_protocol::methods::EvalHarness,
+) -> anyhow::Result<()> {
+    let header = json!({
+        "format": TAPE_FORMAT,
+        "sha256": sha256_hex(tape),
+        "harness": harness.name,
+        "hash": harness.hash,
+        "ratio": harness.ratio_version,
+        "ir": harness.ir_version,
+        "tape": harness.tape_version,
+    });
+    std::fs::write(path, format!("{header}\n{tape}"))
+        .with_context(|| format!("could not write the tape {}", path.display()))
 }
 
 /// An on/off switch on the command line.
@@ -202,6 +260,14 @@ pub struct RunArgs {
     /// repeatable. Never a model of your catalogue or another endpoint.
     #[arg(long = "model-alias", value_name = "NAME=TARGET")]
     pub model_aliases: Vec<String>,
+    /// Record the harness's turn to this tape file, or replay it from the file
+    /// (`--ratio-tape-mode`). A replay calls no model and answers every effect from the tape; a
+    /// tape whose contents changed since it was written is refused.
+    #[arg(long, value_name = "FILE", requires = "harness")]
+    pub ratio_tape: Option<PathBuf>,
+    /// What `--ratio-tape` does: record the turn, or replay it.
+    #[arg(long, value_enum, default_value_t = TapeModeArg::Record, requires = "ratio_tape")]
+    pub ratio_tape_mode: TapeModeArg,
     /// Stop before the next model call once this much has been spent, in US dollars. Needs
     /// prices (`--price-in` and `--price-out`).
     #[arg(long, value_name = "USD")]
@@ -317,6 +383,18 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
     }
     // A daemon older than Ratio harnesses drops `harness` and `model_aliases` unread and runs the
     // native loop, which the run would report and score as the harness: refused here.
+    if setup.options.ratio_tape.is_some()
+        && !imperium_protocol::methods::records_eval_tapes(protocol)
+    {
+        bail!(
+            "the daemon speaks protocol {}.{}, older than {}.{}, and would ignore --ratio-tape: \
+             restart or upgrade the daemon",
+            protocol.major,
+            protocol.minor,
+            EVAL_TAPE_PROTOCOL.major,
+            EVAL_TAPE_PROTOCOL.minor
+        );
+    }
     let wants_harness = setup.options.harness.is_some() || !setup.options.model_aliases.is_empty();
     if wants_harness && !imperium_protocol::methods::runs_eval_harnesses(protocol) {
         bail!(
@@ -388,6 +466,20 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
             "the daemon did not report the harness it ran (no `harness` in its result), so the \
              run may have used the native loop: restart or upgrade the daemon"
         );
+    }
+    // A recorded tape goes to its file, with its header.
+    if let (Some(path), TapeModeArg::Record) = (&args.ratio_tape, args.ratio_tape_mode) {
+        match result
+            .harness
+            .as_ref()
+            .and_then(|h| h.tape.as_ref().map(|t| (h, t)))
+        {
+            Some((harness, tape)) => write_tape(path, tape, harness)?,
+            None => {
+                exit_reason = "error";
+                error = json!("the harness's turn recorded no tape");
+            }
+        }
     }
     let priced = setup.options.model.price_in.is_some() || setup.options.model.price_out.is_some();
     // A harness's own reply and error stand for the turn's (its model calls are its methods').
@@ -863,6 +955,17 @@ impl Setup {
                 sandbox: args.sandbox.into(),
                 harness: harness_spec(args.harness.as_deref())?,
                 model_aliases: model_aliases(&args.model_aliases)?,
+                ratio_tape: match (&args.ratio_tape, args.ratio_tape_mode) {
+                    (None, _) => None,
+                    (Some(_), TapeModeArg::Record) => Some(EvalRatioTape {
+                        mode: EvalTapeMode::Record,
+                        tape: None,
+                    }),
+                    (Some(path), TapeModeArg::Replay) => Some(EvalRatioTape {
+                        mode: EvalTapeMode::Replay,
+                        tape: Some(read_tape(path)?),
+                    }),
+                },
             },
         })
     }
