@@ -279,7 +279,17 @@ jobs:
         if: steps.ratio-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
-          cargo install --locked --git https://github.com/Densetsu152637/Ratio             --rev "$(cat harnesses/RATIO_REV)" ratio-cli --root "$RUNNER_TEMP/ratio"
+          cargo install --locked --git https://github.com/Densetsu152637/Ratio \
+            --rev "$(cat harnesses/RATIO_REV)" ratio-cli --root "$RUNNER_TEMP/ratio"
+          # Stamp the build with its commit, so a cache hit can prove what it holds.
+          cp harnesses/RATIO_REV "$RUNNER_TEMP/ratio/REV"
+      - name: The ratio binary is the pinned commit
+        shell: bash
+        run: |
+          if ! cmp -s harnesses/RATIO_REV "$RUNNER_TEMP/ratio/REV"; then
+            echo "::error::the cached ratio binary was built from another commit than harnesses/RATIO_REV"
+            exit 1
+          fi
       # Advisories, licences and sources of the driver's dependencies (its own Cargo workspace).
       - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
