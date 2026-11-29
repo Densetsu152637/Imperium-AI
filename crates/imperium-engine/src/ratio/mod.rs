@@ -1,0 +1,747 @@
+//! RatioHost: Imperium as a host of Ratio, the language the Emperor, Consul and worker
+//! harnesses are written in (docs/plans/ratio-host.md). [`RatioHost`] implements Ratio's
+//! [`Host`] trait over the engine, so a Ratio package can be an agent's loop while Imperium keeps
+//! every authority decision: the frame records (`open_frame` checks every child against
+//! Imperium's own record of its parent), the budgets ([`BudgetGate`] before every model call),
+//! the approvals (refused unattended) and the secrecy sinks.
+//!
+//! Stage 1 is the smallest slice that runs Consul end to end: models (`generate` and `stream`
+//! over the rendered request, with the stream bounds and the usage of a cancelled request),
+//! token counting, model cards, frames, approvals, events, the clock, the seed and timers, and
+//! the engine operations of Consul's prepared program (`ops.rs`). Tool calls answer
+//! `Unsupported` until dispatch arrives in stage 3, so no command can run before the headless
+//! sandbox exists. Conversations beyond an append-only main one, `chat` and the main system
+//! prompt are stage 2's: an entry that sets `system` or `system_append` is refused when its
+//! frame opens, before any model call.
+//!
+//! **Executors.** Ratio polls host futures from its own scheduler, with no tokio context, so
+//! every asynchronous call runs as a task on Imperium's runtime and the returned future only
+//! awaits it.
+
+// The host this module is written for (Ratio chapter 10, "Versions").
+const _: () = assert!(::ratio::HOST_API_VERSION == 3);
+
+mod approvals;
+mod frames;
+mod models;
+mod ops;
+mod program;
+mod turn;
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
+
+use ::ratio::frame::{FrameCtx, FrameKind, FrameOrigin, Location, Mode, Scope};
+use ::ratio::host::{
+    ApprovalKind, ApprovalRequest, ChatRequest as RatioChatRequest, ConvId, ConvSelector,
+    Countable, DeniedBy, Digest, EffectCtx, FrameOutcome, Host, HostError, HostFuture, Labelled,
+    ModelCard, ModelRef, ModelRequest, ModelResponse, ModelStream, Operation, RatioEvent, SinkRule,
+    StreamItem, ToolClass, ToolInvocation, ToolOutcome, WallClock, operation_rule,
+};
+use ::ratio::{Labels, Prepared, Value};
+
+use crate::{BudgetGate, BudgetVerdict};
+
+pub use approvals::{Answer, ApprovalDesk, ApprovalInfo};
+pub use models::{LastUsage, ModelEntry, UsageSink, chat_messages, estimate_tokens};
+pub use ops::{MAX_SETTING_BYTES, MainMessage, RunRecord};
+pub use program::{Program, ProgramError, compile};
+pub use turn::{Reply, TurnInput, TurnOutcome, run_turn};
+
+use approvals::Pending;
+use frames::FrameRecords;
+use models::{StreamRequest, Task, sleep_until};
+
+/// The handle `context.main()` answers: the agent's main conversation.
+pub const MAIN_CONVERSATION: i64 = 1;
+
+/// The most output-only events a host keeps for its session's notices and logs.
+const MAX_EVENTS: usize = 4096;
+
+/// How a session's `RatioHost` is built.
+pub struct HostConfig {
+    /// Imperium's runtime: every asynchronous call runs as a task on it.
+    pub runtime: tokio::runtime::Handle,
+    /// The root of the session's frame paths (`turn` for a `@turn` entry).
+    pub root: String,
+    /// The session's scope: the agent's effective authority (its tools, mode, rules, paths,
+    /// location, budgets and whether anyone attends).
+    pub scope: Scope,
+    /// The models a program may name.
+    pub models: Vec<ModelEntry>,
+    /// Names that stand for one of `models` (`princeps` for the run's own endpoint).
+    pub aliases: BTreeMap<String, String>,
+    /// Asked before every model call.
+    pub gate: Option<Arc<dyn BudgetGate>>,
+    /// Charged with the usage of every model call.
+    pub usage: Option<Arc<dyn UsageSink>>,
+    /// Whether the session is a headless run (`eval.is_headless`).
+    pub headless: bool,
+    /// `[harness.settings."<package>"]` of the user's configuration (`meta.setting`).
+    pub harness_settings: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl HostConfig {
+    /// A session with no models, rooted at `turn`.
+    pub fn new(runtime: tokio::runtime::Handle, scope: Scope) -> HostConfig {
+        HostConfig {
+            runtime,
+            root: "turn".to_owned(),
+            scope,
+            models: Vec::new(),
+            aliases: BTreeMap::new(),
+            gate: None,
+            usage: None,
+            headless: false,
+            harness_settings: BTreeMap::new(),
+        }
+    }
+}
+
+/// Imperium's host for Ratio turns.
+pub struct RatioHost {
+    runtime: tokio::runtime::Handle,
+    root: String,
+    scope: Scope,
+    frames: FrameRecords,
+    models: Vec<ModelEntry>,
+    aliases: BTreeMap<String, String>,
+    gate: Option<Arc<dyn BudgetGate>>,
+    usage: Option<Arc<dyn UsageSink>>,
+    headless: bool,
+    settings: ops::Settings,
+    desk: ApprovalDesk,
+    seed: Mutex<[u8; 32]>,
+    events: Mutex<Vec<String>>,
+    notices: Mutex<Vec<String>>,
+    record: Mutex<RunRecord>,
+    main: Mutex<Vec<MainMessage>>,
+    prepared: Mutex<Option<Arc<Prepared>>>,
+}
+
+impl std::fmt::Debug for RatioHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RatioHost")
+            .field("models", &self.models)
+            .field("headless", &self.headless)
+            .finish_non_exhaustive()
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 32 bytes from the operating system's generator.
+fn fresh_seed() -> [u8; 32] {
+    let mut seed = [0u8; 32];
+    // A failed draw leaves zeros, and the seed carries no authority (it is on the tape).
+    let _ = getrandom::fill(&mut seed);
+    seed
+}
+
+/// The text a labelled value is shown as, naming its label sources.
+pub fn placeholder(labels: Labels) -> String {
+    let sources: Vec<String> = (0..32u32)
+        .filter(|i| labels.contains(Labels::source(*i)))
+        .map(|i| i.to_string())
+        .collect();
+    format!("[secret: source {}]", sources.join(", "))
+}
+
+fn ready<T: Send + 'static>(r: Result<T, HostError>) -> HostFuture<Result<T, HostError>> {
+    Box::pin(std::future::ready(r))
+}
+
+fn labelled_args(args: &[(Arc<str>, Value)]) -> bool {
+    args.iter().any(|(_, v)| !v.scan().is_empty())
+}
+
+/// What stage 1 answers for a tool call: tools run only with dispatch (stage 3).
+fn no_tools(tool: &str) -> HostError {
+    HostError::unsupported(format!(
+        "`{tool}`: a Ratio program's tool calls run only with dispatch (RatioHost stage 3); no \
+         tool runs before then"
+    ))
+}
+
+impl RatioHost {
+    pub fn new(config: HostConfig) -> Arc<RatioHost> {
+        Arc::new(RatioHost {
+            runtime: config.runtime,
+            frames: FrameRecords::new(&config.root, config.scope.clone()),
+            root: config.root,
+            scope: config.scope,
+            models: config.models,
+            aliases: config.aliases,
+            gate: config.gate,
+            usage: config.usage,
+            headless: config.headless,
+            settings: Arc::new(config.harness_settings),
+            desk: ApprovalDesk::default(),
+            seed: Mutex::new(fresh_seed()),
+            events: Mutex::new(Vec::new()),
+            notices: Mutex::new(Vec::new()),
+            record: Mutex::new(RunRecord::default()),
+            main: Mutex::new(Vec::new()),
+            prepared: Mutex::new(None),
+        })
+    }
+
+    /// The session's scope, as the host was made with it.
+    pub fn session_scope(&self) -> Scope {
+        self.scope.clone()
+    }
+
+    /// The root of the session's frame paths.
+    pub fn root(&self) -> &str {
+        &self.root
+    }
+
+    /// The session's approvals, for its clients.
+    pub fn desk(&self) -> &ApprovalDesk {
+        &self.desk
+    }
+
+    /// Imperium pins what it loaded: packages by name and IR hash (imports included), the
+    /// harnesses their frames may enter and their `with` block sites. Only these open harness
+    /// and block frames.
+    pub fn load_packages(
+        &self,
+        packages: impl IntoIterator<Item = (Arc<str>, [u8; 32])>,
+        harnesses: impl IntoIterator<Item = FrameOrigin>,
+        blocks: impl IntoIterator<Item = ([u8; 32], u32)>,
+    ) {
+        self.frames.load(packages, harnesses, blocks);
+    }
+
+    /// Pins everything a prepared program loads (`Prepared::loaded`).
+    pub fn load(&self, prepared: &Arc<Prepared>) {
+        let loaded = prepared.loaded();
+        self.load_packages(loaded.packages, loaded.harnesses, loaded.blocks);
+        *lock(&self.prepared) = Some(Arc::clone(prepared));
+    }
+
+    /// Imperium starts a harness entry (the turn's): its frame, which opens on the evaluation's
+    /// first step, is accepted once, at the session's path.
+    pub fn start_entry(&self, origin: FrameOrigin) {
+        self.frames.start_entry(origin);
+    }
+
+    /// A new turn: a fresh seed from the operating system's generator.
+    pub fn new_turn(&self) {
+        *lock(&self.seed) = fresh_seed();
+    }
+
+    /// Every frame opened so far, with the permission mode it opened with.
+    pub fn opened_frames(&self) -> Vec<(String, Mode)> {
+        self.frames.opened()
+    }
+
+    /// The output-only events shown so far (logs, traces), labelled parts redacted.
+    pub fn events(&self) -> Vec<String> {
+        lock(&self.events).clone()
+    }
+
+    /// The notices the host left for the session (a refused main system prompt).
+    pub fn notices(&self) -> Vec<String> {
+        lock(&self.notices).clone()
+    }
+
+    /// What the program recorded through `eval.label` and `eval.metric`.
+    pub fn run_record(&self) -> RunRecord {
+        lock(&self.record).clone()
+    }
+
+    /// The main conversation as the program appended to it.
+    pub fn main_conversation(&self) -> Vec<MainMessage> {
+        lock(&self.main).clone()
+    }
+
+    fn record(&self) -> MutexGuard<'_, RunRecord> {
+        lock(&self.record)
+    }
+
+    fn append_main(&self, role: &'static str, text: String) {
+        lock(&self.main).push(MainMessage { role, text });
+    }
+
+    fn notice(&self, message: String) {
+        let mut notices = lock(&self.notices);
+        if notices.len() < MAX_EVENTS {
+            notices.push(message);
+        }
+    }
+
+    /// The entry a program names, by its name or an alias of it.
+    fn model(&self, name: &str) -> Result<&ModelEntry, HostError> {
+        let name = self.aliases.get(name).map_or(name, String::as_str);
+        self.models
+            .iter()
+            .find(|m| m.name == name)
+            .ok_or_else(|| HostError::NotFound {
+                message: format!("no model `{name}` in this session"),
+            })
+    }
+
+    /// A model's name from a `ModelRef` value (its text, or a `Named { id }`).
+    fn model_name(&self, value: &Value) -> Option<String> {
+        if let Some(text) = value.as_text() {
+            return Some(text.to_owned());
+        }
+        let prepared = lock(&self.prepared).clone()?;
+        let json = ::ratio::interp::to_json_text(&prepared, value);
+        serde_json::from_str::<serde_json::Value>(&json)
+            .ok()
+            .as_ref()
+            .and_then(ops::model_name_of)
+    }
+
+    /// The frame's model, else the session's first.
+    fn frame_model(&self, frame: &FrameCtx) -> Option<&ModelEntry> {
+        frame
+            .settings
+            .model
+            .as_ref()
+            .and_then(|v| self.model_name(v))
+            .and_then(|n| self.model(&n).ok())
+            .or_else(|| self.models.first())
+    }
+
+    /// Whether the frame at `path` has someone to ask, by Imperium's record.
+    fn attended(&self, frame: &FrameCtx) -> bool {
+        self.frames
+            .scope_of(&frame.path)
+            .is_some_and(|s| s.attended)
+    }
+
+    /// The session's budgets, asked before a model call.
+    fn admit(&self, frame: &FrameCtx, entry: &ModelEntry) -> Result<(), HostError> {
+        let Some(gate) = &self.gate else {
+            return Ok(());
+        };
+        match gate.check(&entry.spec) {
+            BudgetVerdict::Go => Ok(()),
+            BudgetVerdict::Blocked(message) => Err(HostError::Denied {
+                by: DeniedBy::Rule,
+                message,
+            }),
+            BudgetVerdict::Ask { message, .. } => Err(HostError::Denied {
+                by: if self.attended(frame) {
+                    DeniedBy::User
+                } else {
+                    DeniedBy::Unattended
+                },
+                message: format!("{message} (a Ratio turn cannot wait for the approval)"),
+            }),
+        }
+    }
+
+    /// Starts a model request through the stream every model call takes.
+    fn open_stream(
+        &self,
+        frame: &FrameCtx,
+        cx: EffectCtx,
+        req: &ModelRequest,
+    ) -> Result<models::HostStream, HostError> {
+        let entry = self.model(&req.model.0)?.clone();
+        let labels = req
+            .options
+            .iter()
+            .fold(req.rendered.labels(), |acc, (_, v)| acc | v.scan());
+        if (req.secret || !labels.is_empty()) && entry.location != Location::Local {
+            return Err(HostError::secrecy(format!(
+                "Imperium refuses a secret to the hosted model `{}`",
+                req.model.0
+            )));
+        }
+        if req.raw {
+            return Err(HostError::unsupported(
+                "`model.complete` (a raw completion) needs the completions route, which arrives \
+                 with the model request seam in RatioHost stage 2",
+            ));
+        }
+        self.admit(frame, &entry)?;
+        let messages = models::chat_messages(&req.rendered)?;
+        let input_estimate = estimate_tokens(&models::rendered_text(&req.rendered));
+        Ok(models::start(
+            &self.runtime,
+            cx,
+            StreamRequest {
+                entry,
+                messages,
+                max_tokens: req.max_tokens,
+                input_estimate,
+                labels,
+                usage: self.usage.clone(),
+            },
+        ))
+    }
+
+    fn spawn<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = Result<T, HostError>> + Send + 'static,
+    ) -> HostFuture<Result<T, HostError>> {
+        let task = Task {
+            handle: self.runtime.spawn(work),
+            abort_on_drop: true,
+        };
+        Box::pin(async move {
+            task.await.unwrap_or_else(|e| {
+                Err(HostError::Invalid {
+                    message: format!("the host's task ended: {e}"),
+                })
+            })
+        })
+    }
+
+    /// Waits for the user's answer, or withdraws the request (atomically with the answer)
+    /// when the token fires or the deadline passes.
+    async fn wait_for_answer(
+        &self,
+        pending: Pending,
+        cx: &EffectCtx,
+        what: &str,
+    ) -> Result<Answer, HostError> {
+        let Pending { id, mut receiver } = pending;
+        let answered = tokio::select! {
+            a = &mut receiver => Some(a.ok()),
+            () = cx.cancel.cancelled() => None,
+            () = sleep_until(cx.deadline) => None,
+        };
+        let answer = match answered {
+            Some(a) => a,
+            None if self.desk.withdraw(id) => {
+                return Err(if cx.cancel.is_cancelled() {
+                    HostError::Cancelled(::ratio::host::CancelOutcome::Withdrawn)
+                } else {
+                    HostError::Timeout {
+                        message: format!("`{what}` passed its deadline"),
+                    }
+                });
+            }
+            // The answer won the race.
+            None => receiver.await.ok(),
+        };
+        answer.ok_or_else(|| HostError::Denied {
+            by: DeniedBy::User,
+            message: format!("the approval of `{what}` was dropped"),
+        })
+    }
+}
+
+/// The chained digest of the main conversation: `d(k) = H(d(k-1), H(message k))`.
+fn chain(messages: &[MainMessage]) -> Digest {
+    messages.iter().fold(Digest([0; 32]), |prev, m| {
+        let message = ::ratio::tape::value_digest(&Value::text(&format!("{}\n{}", m.role, m.text)));
+        ::ratio::tape::value_digest(&Value::text(&format!("{}{}", prev.hex(), message.hex())))
+    })
+}
+
+impl Host for RatioHost {
+    fn generate(
+        self: Arc<Self>,
+        frame: FrameCtx,
+        cx: EffectCtx,
+        req: ModelRequest,
+    ) -> HostFuture<Result<ModelResponse, HostError>> {
+        let remote = self
+            .model(&req.model.0)
+            .is_ok_and(|e| e.location != Location::Local);
+        let labels = req.rendered.labels();
+        let mut stream = match self.open_stream(&frame, cx, &req) {
+            Ok(s) => s,
+            Err(e) => return ready(Err(e)),
+        };
+        // The same path as `stream`, collected: a cancelled `generate` spends what it reports.
+        Box::pin(async move {
+            let mut text = String::new();
+            loop {
+                match std::future::poll_fn(|cx| stream.poll_next(cx)).await {
+                    StreamItem::Delta(d) => text.push_str(&d.value),
+                    StreamItem::End(end) if end.finish == ::ratio::host::Finish::Cancelled => {
+                        return Err(HostError::Cancelled(if remote {
+                            ::ratio::host::CancelOutcome::Abandoned
+                        } else {
+                            ::ratio::host::CancelOutcome::Aborted
+                        }));
+                    }
+                    StreamItem::End(end) => {
+                        return Ok(ModelResponse {
+                            // A secret request reaches a local model only, and its reply is
+                            // secret.
+                            text: Labelled::new(text, labels),
+                            usage: end.usage,
+                            tokens: None,
+                            finish: end.finish,
+                        });
+                    }
+                    StreamItem::Failed(e, _) => return Err(e),
+                }
+            }
+        })
+    }
+
+    fn stream(
+        self: Arc<Self>,
+        frame: FrameCtx,
+        cx: EffectCtx,
+        req: ModelRequest,
+    ) -> Box<dyn ModelStream> {
+        match self.open_stream(&frame, cx, &req) {
+            Ok(s) => Box::new(s),
+            Err(e) => Box::new(Refused(Some(e))),
+        }
+    }
+
+    fn embed(
+        self: Arc<Self>,
+        _frame: FrameCtx,
+        _cx: EffectCtx,
+        _texts: Vec<Labelled<String>>,
+        _model: Option<ModelRef>,
+    ) -> HostFuture<Result<Vec<Vec<f32>>, HostError>> {
+        ready(Err(HostError::unsupported(
+            "`model.embed` is not answered by RatioHost yet (memory, stage 7)",
+        )))
+    }
+
+    fn count_tokens(
+        self: Arc<Self>,
+        frame: FrameCtx,
+        what: Countable,
+    ) -> HostFuture<Result<u64, HostError>> {
+        let (text, labelled) = match what {
+            Countable::Text(t) => {
+                let labelled = t.is_labelled();
+                (t.value, labelled)
+            }
+            Countable::Rendered(r) => (models::rendered_text(&r), !r.labels().is_empty()),
+        };
+        let Some(entry) = self.frame_model(&frame).cloned() else {
+            return ready(Ok(estimate_tokens(&text)));
+        };
+        // A secret is never sent to a hosted model's tokenizer: it is estimated instead.
+        if labelled && entry.location != Location::Local {
+            return ready(Ok(estimate_tokens(&text)));
+        }
+        self.spawn(async move {
+            match entry.client.tokenizer() {
+                Some(tokenizer) => match tokenizer.count_tokens(&text).await {
+                    Ok(n) => Ok(n),
+                    // The server could not count: the estimate, as the engine does.
+                    Err(_) => Ok(estimate_tokens(&text)),
+                },
+                None => Ok(estimate_tokens(&text)),
+            }
+        })
+    }
+
+    fn resolve_model(&self, _frame: &FrameCtx, model: &ModelRef) -> Result<ModelCard, HostError> {
+        let entry = self.model(&model.0)?;
+        Ok(ModelCard {
+            name: Arc::from(entry.name.as_str()),
+            location: entry.location,
+            card: entry.card,
+        })
+    }
+
+    fn call_tool(
+        self: Arc<Self>,
+        _frame: FrameCtx,
+        _cx: EffectCtx,
+        call: ToolInvocation,
+    ) -> HostFuture<Result<ToolOutcome, HostError>> {
+        ready(Err(no_tools(&call.tool)))
+    }
+
+    fn tool_class(&self, _frame: &FrameCtx, _tool: &str) -> ToolClass {
+        ToolClass::UNLISTED
+    }
+
+    fn is_secret_path(&self, _frame: &FrameCtx, _path: &str) -> bool {
+        // `ratio.secrets` is off (docs/plans/ratio-host.md, D14): no value is labelled.
+        false
+    }
+
+    fn source_labels(
+        &self,
+        _frame: &FrameCtx,
+        _builtin: &str,
+        _args: &[(Arc<str>, Value)],
+    ) -> Labels {
+        Labels::NONE
+    }
+
+    fn conversation(&self, _frame: &FrameCtx, which: ConvSelector) -> Result<ConvId, HostError> {
+        match which {
+            ConvSelector::Main => Ok(ConvId(MAIN_CONVERSATION as u64)),
+            ConvSelector::Current => Err(HostError::unsupported(
+                "conversations other than the main one arrive in RatioHost stage 2",
+            )),
+        }
+    }
+
+    fn conversation_digest(&self, _frame: &FrameCtx, conv: ConvId) -> Result<Digest, HostError> {
+        if conv.0 != MAIN_CONVERSATION as u64 {
+            return Err(HostError::NotFound {
+                message: format!("no conversation {}", conv.0),
+            });
+        }
+        Ok(chain(&lock(&self.main)))
+    }
+
+    fn conversation_labels(&self, _frame: &FrameCtx, conv: ConvId) -> Result<Labels, HostError> {
+        if conv.0 != MAIN_CONVERSATION as u64 {
+            return Err(HostError::NotFound {
+                message: format!("no conversation {}", conv.0),
+            });
+        }
+        Ok(Labels::NONE)
+    }
+
+    fn chat(
+        self: Arc<Self>,
+        _frame: FrameCtx,
+        _cx: EffectCtx,
+        _conv: ConvId,
+        req: RatioChatRequest,
+    ) -> HostFuture<Result<ModelResponse, HostError>> {
+        ready(Err(HostError::unsupported(format!(
+            "`{}` on a conversation arrives in RatioHost stage 2",
+            req.builtin
+        ))))
+    }
+
+    fn open_frame(&self, parent: &FrameCtx, child: &FrameCtx) -> Result<(), HostError> {
+        if child.kind == FrameKind::Entry
+            && let Some(system) = &child.main_system
+        {
+            // No prompt is silently left unapplied: the turn fails before any model call.
+            let kind = if system.is_append() {
+                "system_append"
+            } else {
+                "system"
+            };
+            let message = format!(
+                "the harness entry sets `{kind}` for the main conversation, which Imperium \
+                 applies from RatioHost stage 2; the turn did not run"
+            );
+            self.notice(message.clone());
+            return Err(HostError::unsupported(message));
+        }
+        self.frames.open(parent, child)
+    }
+
+    fn close_frame(&self, frame: &FrameCtx, _outcome: FrameOutcome) {
+        self.frames.close(&frame.path);
+    }
+
+    fn operate(
+        self: Arc<Self>,
+        frame: FrameCtx,
+        _cx: EffectCtx,
+        op: Operation,
+    ) -> HostFuture<Result<Value, HostError>> {
+        ready(self.answer(&frame, &op))
+    }
+
+    fn approve(
+        self: Arc<Self>,
+        frame: FrameCtx,
+        cx: EffectCtx,
+        req: ApprovalRequest,
+    ) -> HostFuture<Result<bool, HostError>> {
+        if !self.attended(&frame) {
+            return ready(Err(HostError::Denied {
+                by: DeniedBy::Unattended,
+                message: "no one to ask in an unattended frame".to_owned(),
+            }));
+        }
+        let kind = match req.kind {
+            ApprovalKind::Declassify => "declassify",
+            ApprovalKind::Request => "request",
+        };
+        // The user is asked, but Imperium shows no secret.
+        let summary = if req.summary.is_labelled() {
+            placeholder(req.summary.labels)
+        } else {
+            req.summary.value.clone()
+        };
+        let pending = self.desk.request(kind, summary);
+        let host = Arc::clone(&self);
+        self.spawn(async move {
+            let answer = host.wait_for_answer(pending, &cx, kind).await?;
+            Ok(answer.approve)
+        })
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn wall_clock(&self) -> WallClock {
+        let now = chrono::Local::now();
+        WallClock {
+            utc_micros: now.timestamp_micros(),
+            offset_minutes: now.offset().local_minus_utc() / 60,
+        }
+    }
+
+    fn seed(&self) -> [u8; 32] {
+        *lock(&self.seed)
+    }
+
+    fn timer(&self, at: Instant) -> HostFuture<()> {
+        // Fires on Imperium's runtime, whoever polls it: tokio's sleep is made inside the task,
+        // since `timer` is called from Ratio's scheduler with no tokio context.
+        let task = Task {
+            handle: self.runtime.spawn(sleep_until(Some(at))),
+            abort_on_drop: true,
+        };
+        Box::pin(async move {
+            let _ = task.await;
+        })
+    }
+
+    fn emit(&self, _frame: &FrameCtx, event: RatioEvent) -> Result<(), HostError> {
+        if (event.secret || labelled_args(&event.args))
+            && operation_rule(&event.builtin) == SinkRule::Refuse
+        {
+            return Err(HostError::secrecy(format!(
+                "Imperium refuses a secret to `{}`",
+                event.builtin
+            )));
+        }
+        let shown: Vec<String> = event
+            .args
+            .iter()
+            .map(|(n, v)| {
+                let labels = v.scan();
+                if labels.is_empty() {
+                    format!("{n}={}", v.as_text().unwrap_or(v.kind_name()))
+                } else {
+                    format!("{n}={}", placeholder(labels))
+                }
+            })
+            .collect();
+        let mut events = lock(&self.events);
+        if events.len() < MAX_EVENTS {
+            events.push(format!("{} {}", event.builtin, shown.join(" ")));
+        }
+        Ok(())
+    }
+}
+
+/// The stream of a request refused before it started.
+struct Refused(Option<HostError>);
+
+impl ModelStream for Refused {
+    fn poll_next(&mut self, _cx: &mut std::task::Context<'_>) -> std::task::Poll<StreamItem> {
+        match self.0.take() {
+            Some(e) => std::task::Poll::Ready(StreamItem::Failed(e, None)),
+            None => std::task::Poll::Pending,
+        }
+    }
+}

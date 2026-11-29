@@ -25,6 +25,7 @@ mod model;
 mod plan;
 mod queue;
 mod quiet;
+pub mod ratio;
 #[cfg(feature = "testing")]
 mod read_gate;
 mod replay;
