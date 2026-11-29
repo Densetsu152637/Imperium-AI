@@ -63,6 +63,8 @@ migrate --dry-run` report (see [migration](#migration)).
     [what Imperium keeps](#what-imperium-keeps-on-top), and never apply from a repository the
     user has not trusted for its current rules. Check: the tests of
     [stage 3b](#stage-3b-repository-trust) and [stage 3c](#stage-3c-hooks-that-may-allow).
+  - G9. No session starts in, or stays in, a default `auto` on an unmeasured classifier or the
+    `policy` tier. Check: the F3 and U2 tests of [stage 9](#stage-9-auto-as-the-default-mode).
 - **Scope:** the policy crate's rules and modes, the engine's approval flow and auto mode, the
   configuration shape and its migration, the approval prompt in the desktop app and
   `imperium chat`, and the protocol fields those need.
@@ -346,11 +348,15 @@ starts in `auto` shows a one-time notice saying so, with the way back (`/mode de
 
 **Leaving auto when a condition stops holding ([F3](#decided-2026-11-29)).** A session that
 entered `auto` under this default rule (not by the user's own `/mode auto` or an approval's
-switch) is checked again whenever its classifier model re-resolves (its model changes, a
-Princeps build is installed or removed) or its tier changes. If the classifier is now a model
-the gate's list does not name, or the tier is now `policy` (neither `os` nor `container`), the
-session moves to `default` from the next call, with a notice saying why. A session the user put
-in `auto` themselves stays there and uses the model order as it resolves.
+switch) is checked on **every verdict**, not only on a list of triggers: the check is tied to
+the model that gives each verdict. A verdict from a model the gate's list does not name is not
+used; before the call is decided, the session moves to `default` with a notice saying why, and
+the call is then decided as in `default` (it asks). This covers every way a measured model can
+drop out while staying installed: `ncm-server` down or stopped (by anyone, the agent included),
+a fit change, a probe refusal, a model change, or Princeps removed, each of which makes the
+order resolve to a fallback. The tier is checked the same way: if it is now `policy` (neither
+`os` nor `container`), the session moves to `default` before the next call is decided. A
+session the user put in `auto` themselves stays there and uses the model order as it resolves.
 
 ### Opt-in settings
 
@@ -1271,7 +1277,9 @@ classifies and whether it is measured.
   F3: a session that entered `auto` by default moves to `default` with the notice when its
   classifier re-resolves to an unlisted model (Princeps removed, the session's model now
   classifies) or its tier becomes `policy`, and stays in `auto` when its tier changes between
-  `os` and `container`; a session the user switched to `auto` by hand stays
+  `os` and `container`; N2: with the scripted Princeps endpoint stopped mid-session (Princeps
+  still installed), the next call that reaches the classifier gets no verdict from the unlisted
+  fallback, asks the user, and the session reports `default` with the notice; a session the user switched to `auto` by hand stays
   in `auto` in both cases.
 - Acceptance checks: CI green; the gate's passing run is linked from the pull request.
 - Status: pending
