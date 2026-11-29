@@ -1,7 +1,7 @@
 // The few daemon calls only the user's own process may make (docs/05-tools-and-isolation.md):
 // `config.set` of a runtime binary, path, argument or update-policy key or of
-// `mcp.trusted_projects`, `runtime.set_server` with a path, and `models.set_config` with
-// `extra_args`. The webview's own connection is loopback TCP, which the daemon treats like a
+// `mcp.trusted_projects`, `runtime.set_server`, `runtime.install`, `runtime.update`, and
+// `models.set_config` with `extra_args`. The webview's own connection is loopback TCP, which the daemon treats like a
 // remote client for these, so inside the desktop app they go through the app's native
 // `user_call` command, which makes them over the daemon's local socket. Anywhere else (a browser
 // preview, a test) they are ordinary calls.

@@ -99,6 +99,9 @@ impl Connection {
                     crate::onboarding::remove_folder(Arc::clone(&self.state), params)
                 })
             }
+            ModelRescan::NAME => call_later::<ModelRescan, _>(c.params.take(), c.later, |_| {
+                crate::onboarding::rescan_models(Arc::clone(&self.state))
+            }),
             ModelUse::NAME => call::<ModelUse>(c.params.take(), |params: ModelUseParams| {
                 crate::onboarding::use_model(&self.state, params)
             }),
@@ -114,48 +117,62 @@ impl Connection {
                 let state = Arc::clone(&self.state);
                 async move { Ok(crate::onboarding::runtime_status(state).await) }
             }),
-            // Naming a `llama-server` to launch is the user's own call; going back to the
-            // installed runtime (no path) is not.
-            RuntimeSetServer::NAME
-                if c.params
-                    .as_ref()
-                    .and_then(|params| params.get("path"))
-                    .is_some_and(|path| !path.is_null()) =>
-            {
-                match self.peer {
-                    None => call::<RuntimeSetServer>(c.params.take(), |_| {
-                        Err(ErrorObject::new(
-                            codes::INVALID_PARAMS,
-                            super::config::USER_ONLY,
-                        ))
-                    }),
-                    peer => call_later::<RuntimeSetServer, _>(c.params.take(), c.later, |params| {
-                        let state = Arc::clone(&self.state);
-                        let daemon_pid = self.daemon_pid;
-                        async move {
-                            if !super::config::local_user(Arc::clone(&state), peer, daemon_pid)
-                                .await
-                            {
-                                return Err(ErrorObject::new(
-                                    codes::INVALID_PARAMS,
-                                    super::config::USER_ONLY,
-                                ));
-                            }
-                            crate::onboarding::set_server(state, params).await
-                        }
-                    }),
-                }
-            }
+            // Choosing the binary models are started with (a path, a build, or back to the
+            // installed runtime), and downloads, are a person's own calls: only a process of the
+            // user's own on the local socket makes them (not an agent's, a mod's, a phone's, or
+            // one over TCP).
             RuntimeSetServer::NAME => {
                 call_later::<RuntimeSetServer, _>(c.params.take(), c.later, |params| {
-                    crate::onboarding::set_server(Arc::clone(&self.state), params)
+                    let state = Arc::clone(&self.state);
+                    let peer = self.peer;
+                    let daemon_pid = self.daemon_pid;
+                    async move {
+                        local_user(&state, peer, daemon_pid, "choosing a llama-server").await?;
+                        crate::onboarding::set_server(state, params).await
+                    }
                 })
             }
-            RuntimeInstall::NAME => {
-                call_later::<RuntimeInstall, _>(c.params.take(), c.later, |_| {
-                    crate::onboarding::install_runtime(Arc::clone(&self.state))
-                })
-            }
+            RuntimeInstall::NAME => call_later::<RuntimeInstall, _>(
+                c.params.take(),
+                c.later,
+                |params: RuntimeInstallParams| {
+                    let state = Arc::clone(&self.state);
+                    let peer = self.peer;
+                    let daemon_pid = self.daemon_pid;
+                    async move {
+                        crate::onboarding::require_local_on(
+                            &state,
+                            "installing the llama.cpp runtime",
+                        )?;
+                        local_user(&state, peer, daemon_pid, "installing llama.cpp").await?;
+                        crate::onboarding::install_runtime(state, params.release).await
+                    }
+                },
+            ),
+            RuntimeCheckUpdate::NAME => call_later::<RuntimeCheckUpdate, _>(
+                c.params.take(),
+                c.later,
+                |params: RuntimeCheckUpdateParams| {
+                    crate::llama_runtime::check_update(Arc::clone(&self.state), params.force)
+                },
+            ),
+            RuntimeUpdate::NAME => call_later::<RuntimeUpdate, _>(
+                c.params.take(),
+                c.later,
+                |params: RuntimeUpdateParams| {
+                    let state = Arc::clone(&self.state);
+                    let peer = self.peer;
+                    let daemon_pid = self.daemon_pid;
+                    async move {
+                        crate::onboarding::require_local_on(
+                            &state,
+                            "updating the llama.cpp runtime",
+                        )?;
+                        local_user(&state, peer, daemon_pid, "updating llama.cpp").await?;
+                        crate::llama_runtime::update(state, params.release).await
+                    }
+                },
+            ),
             RuntimeUpdateExternal::NAME => {
                 call_later::<RuntimeUpdateExternal, _>(c.params.take(), c.later, |_| {
                     crate::llama_runtime::update_external(Arc::clone(&self.state))
@@ -201,4 +218,27 @@ impl Connection {
             _ => return None,
         })
     }
+}
+
+/// Refuses `what` unless the caller is a person's own process on the local socket
+/// ([`super::config::local_user`]); never on a server, over TCP, or from an agent's shell, a mod
+/// or a paired phone.
+async fn local_user(
+    state: &Arc<crate::DaemonState>,
+    peer: Option<(u32, u64)>,
+    daemon_pid: u32,
+    what: &str,
+) -> Result<(), imperium_protocol::jsonrpc::ErrorObject> {
+    let may = super::config::local_user(Arc::clone(state), peer, daemon_pid).await;
+    if may {
+        return Ok(());
+    }
+    Err(imperium_protocol::jsonrpc::ErrorObject::new(
+        imperium_protocol::jsonrpc::codes::INVALID_PARAMS,
+        format!(
+            "{what} needs a process of your own on the local socket (not one an agent ran, not \
+             over TCP or SSH, not a server): use the Local models panel in the app, or run the \
+             `imperium runtime` command from your own terminal"
+        ),
+    ))
 }
