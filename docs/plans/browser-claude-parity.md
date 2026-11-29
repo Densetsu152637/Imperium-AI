@@ -1,12 +1,20 @@
 # Plan: a browser that works like Claude's
 
-Revision: 2026-11-29, revision 3 (critic round 2 folded in: WebRTC UDP blocked and tested, the
+Revision: 2026-11-29, revision 5 (the plan-gate critic's findings F1 and F5 to F9 on #361 and
+two adopted improvements folded in; see [decided](#decided-2026-11-29)); revision 4 (the user's
+decisions of 2026-11-29 folded in: every open
+decision answered and moved to [decided](#decided-2026-11-29), with `shared` cookies as the
+default and their [mitigations](#what-shared-cookies-expose-and-how-it-is-bounded), the
+classifier on writes in every mode, `browser_find`'s model fallback, the `web.allow_domains`
+migration, cookie import last, and a pointer to a separate extension plan; revision 3 folded in
+critic round 2: WebRTC UDP blocked and tested, the
 proxy's invariant and bounds, worker resume after `Fetch`, the nonce on the closing tag; revision
 2 folded in critic round 1: stage 0 hotfix, private networks
 blocked at a daemon proxy, the popup mechanism, `browser_eval` limited to cookie-less contexts,
 the permissions seam of [#355](https://github.com/Densetsu152637/Imperium-AI/pull/355), engine
 ownership, and minor fixes; revision 1 was the first draft), written against `experimental` at
-`0d444fe9` (last updated). Extends roadmap [item 32](../12-roadmap.md#next-in-order) (web and browser) and
+`0d444fe9`; revision 4 against `6ea464bb`, where the permissions plan
+([permissions-claude-parity.md](permissions-claude-parity.md), #355) has merged. Extends roadmap [item 32](../12-roadmap.md#next-in-order) (web and browser) and
 depends on [item 68](resource-caps.md) (resource caps). Status: planned (no stage started).
 
 The user's request: "the native web browser is not good. Rework that entire feature to work like
@@ -62,6 +70,18 @@ harness" means the desktop browser-check harness of
 9. **The `web_fetch` and `web_search` path is untouched.** Check: `git diff` of the stages over
    `crates/imperium-web/src/{lib.rs,cache.rs,robots.rs,search.rs,html.rs}` is empty (see
    [the fetch path](#relation-to-web_fetch-and-web_search)).
+10. **Shared sign-ins are visible, escapable and out of the agent's file reach.** With the default
+    `shared` cookie mode, every client that shows the session shows the shared-sign-ins
+    indicator, the user can opt one session out (and its children inherit that), no file tool
+    reads `<data>/browser/**` in any tier, no command reads it in the `os` tier, and a session
+    nobody attends (or a child of one) gets no signed-in state. On the `policy` tier a command
+    reaches the profile only past the floor's ask, which is a best effort there; that is a stated
+    residual risk, not part of this goal ([F6](#decided-2026-11-29)). Check: the stage 8 tests
+    listed under [shared cookies](#what-shared-cookies-expose-and-how-it-is-bounded), including
+    an `os`-tier test on Linux and macOS in which
+    `run_command cat <data>/browser/shared/Default/Cookies` fails.
+11. **Every browser write is checked by the classifier, in every mode.** Check: the stage 5a
+    classifier tests ([D2](#decided-2026-11-29)).
 
 ## Sources (Claude's model)
 
@@ -176,9 +196,9 @@ What those sources establish:
 | Who runs the browser | The desktop app (the pane) [C1] or the user's Chrome [C2] | The daemon, one process per session, all sharing `<data>/browser` | The daemon's `BrowserService`: one process per profile and one browser context per session |
 | What the user sees | A live, interactive pane with tabs [C1, C6] | One JPEG after each action, headless by default | A live screencast in the pane, with tabs, always available |
 | Takeover | The user interacts in the pane directly [C1] | An explicit *Take over* mode; input is sent as fractions of the viewport, with coarse keys | Any input takes control, with full mouse, keyboard, IME and paste; *Give back* ends it; the agent can hand off with `browser_handoff` |
-| Profile and sign-in | A clean profile apart from the user's browser; Keep cookies off, Shared or Per session; Clear browsing data [C1, C2] | One persistent profile, used without a choice | Three cookie modes (`off`, `shared`, `per_session`) and *Clear browsing data* in the pane |
-| Sign-in flow | The user signs in, popups included [C1]; per-site cookie import [C6] | Nothing (no guidance, no import) | The agent hands off to the user to sign in; optional import of one site's cookies (stage 11) |
-| Page reading | `read_page` accessibility tree with refs, `find`, `get_page_text` [C3] | `innerText`, 20,000 characters, hidden text included | `browser_read_page`, `browser_find` and `browser_get_text`, built from the rendered tree only |
+| Profile and sign-in | A clean profile apart from the user's browser; Keep cookies off, Shared or Per session; Clear browsing data [C1, C2] | One persistent profile, used without a choice | Three cookie modes (`off`, `shared`, `per_session`), `shared` by default ([D1](#decided-2026-11-29)) with an indicator and a per-session opt-out, and *Clear browsing data* in the pane |
+| Sign-in flow | The user signs in, popups included [C1]; per-site cookie import [C6] | Nothing (no guidance, no import) | The agent hands off to the user to sign in; import of one site's cookies, built last after a security review (stage 11, [D5](#decided-2026-11-29)) |
+| Page reading | `read_page` accessibility tree with refs, `find`, `get_page_text` [C3] | `innerText`, 20,000 characters, hidden text included | `browser_read_page`, `browser_find` (substring first, the session's model when that finds nothing usable, [D3](#decided-2026-11-29)) and `browser_get_text`, built from the rendered tree only |
 | Targeting | Ref or viewport coordinate [C3] | The first match of a CSS selector | Ref or coordinate; no selectors |
 | Input | Real pointer and key events, `form_input` [C3] | `el.click()` and setting `el.value` from JS | CDP `Input.*` events and `browser_form_input` |
 | Vision | `screenshot` and `zoom` image results [C3] | None for the model | `browser_screenshot` and `browser_zoom`, with an image tool result (stage 4) |
@@ -187,7 +207,7 @@ What those sources establish:
 | Site permission | Per site: Allow once, Always allow or Deny; local dev servers free; revocable in Settings [C1] | `web.allow_domains` is shared with `web_fetch`; click and type always ask | Per-site grants in the permission store, revocable in Settings; loopback follows the preview rule |
 | What still asks | Downloads, sensitive info, authorizations [C4]; private-network actions [C2] | Downloads | Downloads, credential fields and consequential actions; private networks are blocked outright, which is stricter than [C2] |
 | Downloads | Ask before downloading [C4] | Refused by the browser; `browser_download` asks each time and has no cookies | Still refused, and still asked each time; may carry the approved site's cookies (stage 9) |
-| Injection | Page data is untrusted, hidden text excluded, classifiers [C3, C5] | Tab titles and notices framed; page text not framed | All page output framed with a nonce, hidden text excluded, writes reviewed by the classifier (stage 5a) |
+| Injection | Page data is untrusted, hidden text excluded, classifiers [C3, C5] | Tab titles and notices framed; page text not framed | All page output framed with a nonce, hidden text excluded, writes reviewed by the classifier in every mode (stage 5a, [D2](#decided-2026-11-29)) |
 | Credentials | Never entered; fields masked in reads [C2, C5] | No rule | Refused and masked by the daemon |
 | CAPTCHA | Never bypassed [C1, C5] | No rule | Detected and refused; control handed to the user |
 | Irreversible actions | Confirmed by a human before each call [C3, C7] | Every click asks, which is coarse | Consequential actions always ask, other actions follow the site grant |
@@ -236,10 +256,27 @@ What those sources establish:
   `DOM.getBoxModel`, inside the viewport unless `filter = "all"`), and assigns `ref_N` to each
   node's `backendDOMNodeId`. The map is per tab and is cleared on navigation (`Page.frameNavigated`
   for the main frame). A material DOM change (`DOM.documentUpdated`) also clears it. A ref is never
-  renumbered while its tab stays on the same document [C3]. `browser_find` matches the query
-  case-insensitively against role, name and value, and returns up to 20 nodes. It uses no model
-  ([decision D3](#open-decisions)). `browser_get_text` walks the same visible tree and prefers
-  `main` and `article`.
+  renumbered while its tab stays on the same document [C3]. `browser_get_text` walks the same
+  visible tree and prefers `main` and `article`.
+- **`browser_find`** ([D3](#decided-2026-11-29)) prefers deterministic matching and falls back to
+  a model:
+  1. **Substring first.** The query is matched case-insensitively, with whitespace collapsed and
+     diacritics folded, against each visible node's role, name and value. Up to 20 nodes return,
+     interactive ones first, marked `match: "substring"`.
+  2. **Nothing usable** means no node matched, or every match is hidden from the visible tree
+     (so none could be acted on). Only then does the model run.
+  3. **Model fallback.** The session's own model (the one running the agent that called) gets
+     the query and the visible tree (the `interactive` filter, capped at 50,000 characters),
+     both framed as data in a `<page-content>` frame with its nonce, and must answer one JSON
+     object `{"refs": ["ref_N", ...]}` with at most 20 refs. Every ref is checked against the
+     tab's current map, so the model cannot invent one; unknown refs are dropped and a reply that
+     is not the object returns no matches with a note. The result is marked `match: "model"`.
+     The call counts toward the session's usage, is bounded by a 20 s timeout, and runs with no
+     tools. It is still a read: whatever refs it picks, acting on one goes through the site
+     grant, the guards and the classifier like any other write, so a page that steers the
+     fallback can at most point the agent at an element on that page.
+  4. If the fallback fails (no reply, a timeout, a model that refuses), `browser_find` returns no
+     matches and says the agent may read the page instead.
 - **Input** (`browser/input.rs`). A ref resolves to its box centre after
   `DOM.scrollIntoViewIfNeeded`. Coordinates are viewport CSS pixels of the screenshot the model
   last saw, scaled back when the image was downscaled. Clicks use `Input.dispatchMouseEvent`
@@ -283,26 +320,100 @@ What those sources establish:
 ### Profiles and the sign-in store
 
 - **Setting:** `browser.cookies = "off" | "shared" | "per_session"`, user layer only (projects
-  cannot widen it). The default is open ([D1](#open-decisions)). `Clear browsing data` in the pane
-  (`browser.clear_data`) wipes the chosen profile or context, after the user confirms in the app.
+  cannot widen it), and `user_only` in the settings API (the permissions plan's
+  [stage 0b](permissions-claude-parity.md#stage-0b-user-only-settings)), so an agent cannot change
+  it. The default is **`shared`** ([D1](#decided-2026-11-29)), against this plan's earlier
+  proposal of `off`; the mitigations are in
+  [shared cookies](#what-shared-cookies-expose-and-how-it-is-bounded). `Clear browsing data` in
+  the pane (`browser.clear_data`) wipes the chosen profile or context, after the user confirms in
+  the app.
 - **The user signs in themselves.** The agent never types into a credential field (stage 6
   guards). When a page needs a sign-in, the agent calls `browser_handoff`. The browser-use
   instructions tell it to do that, and never to ask the user for a password in chat.
 - **The profile is data that must never leak.** Stage 0 makes `<data>/browser/**` a secret path
   on the safety floor (the file tools and commands ask for it every time, as for `~/.ssh`) and
   excludes it from session export and logs. Every new profile folder this plan adds lives under
-  that path, so it inherits the rule.
-- **Cookie import** (stage 11, optional, [D5](#open-decisions)). The user starts it in the desktop
-  app, never the agent. It imports one site's cookies (one registrable domain, eTLD+1, with its
+  that path, so it inherits the rule. Stage 8 tightens the file tools from asking to **refusing**
+  (below), because with `shared` as the default the profile holds every session's sign-ins.
+- **Cookie import** (stage 11, built last after a security review, [D5](#decided-2026-11-29)).
+  The user starts it in the desktop app, never the agent. It imports one site's cookies (one registrable domain, eTLD+1, with its
   subdomains) per import, from a browser profile the user chooses, into the chosen Imperium
   profile, after showing the site and the cookie count. It is refused for a profile in `off` mode.
+
+### What shared cookies expose and how it is bounded
+
+The user chose `shared` as the default ([D1](#decided-2026-11-29)); this plan had proposed `off`.
+The choice stands. This section states what it exposes and the mitigations it needs.
+
+- **What `shared` exposes across sessions.** Every attended session that browses uses the one
+  `shared` profile's default context: cookies, local storage, IndexedDB, service workers and
+  cached credentials (HTTP auth, client certificates chosen in the profile). Tabs stay per
+  session, but a sign-in the user made in one session is live in every other. So an agent in any
+  session, including one steered by a page's injected text, acts with the user's accounts on every
+  site the profile is signed in to, wherever a site grant lets it act. A page in one session can
+  also read state another session's page stored on the same site.
+- **Indicator in the pane.** While a session uses the `shared` profile, the pane shows a
+  *Shared sign-ins* badge beside the address bar, with the number of sites holding cookies and a
+  menu listing them (from `Network.getAllCookies`, names of sites only, never values), plus
+  *Clear browsing data* and the opt-out below. The first time a session uses the shared profile,
+  a one-time notice explains the mode and the choices. A remote or phone client that shows the
+  session (watching frames, or only the transcript) shows the same state: a *Shared sign-ins*
+  marker on the session and on each browser result it displays, carried as a field of the
+  session's browser state, so nobody watches a signed-in browser without knowing it
+  ([F5](#decided-2026-11-29)).
+- **Per-session opt-out.** The pane menu and the session footer offer *Don't use my sign-ins in
+  this session*, which moves the session to a fresh `off` context (in memory, discarded at the
+  end) from the next browser call; tabs open in the shared context are closed. It only narrows,
+  it is the user's action (the desktop app, through `require_desktop_app`; `session.browser_*`
+  callers without the gate are refused), and an agent cannot undo it: going back to `shared` in
+  that session is also the user's action alone.
+- **Children follow their root ([F5](#decided-2026-11-29)).** A subagent, and a child session an
+  initiative or project agent starts, uses its root session's context choice: the root's
+  `shared` context if the root uses it, and `off` if the root opted out, so an opt-out is
+  inherited and a child cannot reach the sign-ins its root gave up. A child cannot widen its
+  root's choice.
+- **Sessions nobody attends get no sign-ins.** Headless runs and sessions the daemon starts
+  unattended (schedules, project agents, auto-fix, initiative work), every child of such a root
+  ([F5](#decided-2026-11-29)), and any turn the permissions plan caps (a review-comment wake),
+  always use an `off` context, whatever `browser.cookies` says. Nobody is there to watch the
+  pane, so nobody should be acting as the user.
+- **No cookie access from file tools.** `read_file`, `list_dir`, `glob`, `grep`, `write_file` and
+  `edit_file` **refuse** (not ask) every path under `<data>/browser/**` in every mode, through the
+  same configuration-refusal step that guards `config.toml` (step 1 of the permissions plan's
+  [order](permissions-claude-parity.md#what-imperium-keeps-on-top)). Commands keep stage 0's floor
+  ask, and in the `os` tier (the default where supported, permissions plan
+  [stage 0c](permissions-claude-parity.md#stage-0c-the-os-tier-as-the-default)) the folder is
+  hidden from commands altogether (a test on Linux and macOS shows
+  `run_command cat <data>/browser/shared/Default/Cookies` fails there). On the `policy` tier
+  (Windows for now) a command runs with the user's rights, so the floor's ask is a best effort:
+  a command the floor does not read as naming the folder can read the cookie store. That is a
+  known residual risk of `shared` cookies on the `policy` tier ([F6](#decided-2026-11-29)), which
+  docs 05 states with the mode; there sessions also do not start in `auto` by default (the
+  permissions plan's U2). Cookie values never appear in a tool result, a log, an export
+  or a `browser_network` line; stage 9 sends one site's cookies in the download request only.
+- **How injection risk is bounded.** A signed-in profile raises what a steered agent can do; these
+  bound it:
+  - per-site grants: a site the user has not granted is never acted on, signed in or not;
+  - the classifier checks every write in every mode ([D2](#decided-2026-11-29)), and a block
+    refuses;
+  - the `always_asks` set: downloads, consequential actions (R4) and `browser_eval` ask every
+    call, even on an `always` site and in `full` mode;
+  - the credential guard (R2): the agent never types a password, code or card number, so it
+    cannot sign in to a new account by itself;
+  - `browser_eval` is never offered in a `shared` context (R9);
+  - framing (R1): page text arrives as data with a nonce;
+  - the private-network proxy (R7): a signed-in page cannot be used to reach the user's network;
+  - unattended sessions and capped turns get no sign-ins (above).
+- **Residual risk.** It is not zero: a steered agent on a granted, signed-in site can still take
+  ordinary actions the lexicon and the classifier miss, and on the `policy` tier a command may
+  read the cookie store (above). Docs 05 states both with the mode.
 
 ### The site-permission model
 
 The permissions redesign is planned in
 [#355](https://github.com/Densetsu152637/Imperium-AI/pull/355)
-(`docs/plans/permissions-claude-parity.md`, in review, not on `experimental` at `0d444fe9`). This
-plan defines the interface it needs from that plan, so the two meet at one seam:
+([permissions-claude-parity.md](permissions-claude-parity.md), merged). This plan defines the
+interface it needs from that plan, so the two meet at one seam:
 
 - **One store, one judge.** Every `browser_*` tool is argument-dependent: whether it asks depends
   on the site the call reaches, not on the tool. No browser tool gets a session allowance
@@ -317,15 +428,21 @@ plan defines the interface it needs from that plan, so the two meet at one seam:
   the URL parser produces (lower case, ASCII, no trailing dot), as `WebTools::allows` does today.
 - **Decisions:** `allow_once`, `always` (stored in the user layer with the time and the session
   that granted it, revocable in Settings, listed per site) and `deny` (stored, refuses before
-  asking).
+  asking). An `always` grant is either full (navigate, read and actions) or **read-only**
+  (navigate and read; actions ask), which is what the `web.allow_domains` migration creates.
+  Here **actions** are exactly the classifier's write list ([D2](#decided-2026-11-29): navigate,
+  click, drag, type, key, form input, a new tab with a URL) minus navigate and a new tab with a
+  URL, that is click, drag, type, key and form input. The check runs for each `browser_batch`
+  item on its own, so a batch on a read-only site asks for every action item in it (N3).
 - **`allow_once` scope, a deliberate choice.** It covers the asking call and later calls in the
   same tab while that tab's top-level page stays on the same site. It ends when the tab navigates
   to another site, when the tab closes, or when the user takes over. It is not tied to one call
   because one task on a site is a run of reads and clicks, and asking for each would train the
   user to click through. It is not tied to the session either, because a later visit to the site
   is a new decision. Other tabs on the same site do not inherit it.
-- **What a grant covers:** navigating to the site, reading its pages and ordinary actions on them
-  (click, type, scroll, form input). The site is the top-level page's site. A frame inherits the
+- **What a grant covers:** navigating to the site, reading its pages and, for a full grant,
+  ordinary actions on them (click, type, scroll, form input); a read-only grant covers the first
+  two. The site is the top-level page's site. A frame inherits the
   top page's grant only when its own target is a public `http(s)` address on a site that is not
   blocked. A frame whose target is private, loopback, link-local, blocked or not `http(s)` never
   inherits it, and the proxy and the `Fetch` check refuse it whatever the top page's grant. A
@@ -364,13 +481,42 @@ plan defines the interface it needs from that plan, so the two meet at one seam:
   denies it. While the user drives, user navigations are not judged (as in [C2]); the agent's next
   call is judged on the page it finds.
 - **Modes:** plan mode refuses every write action. `full` mode skips the site ask but never the
-  `always_asks` set, the proxy's block or the blocked-sites list. In `auto` mode the classifier
-  ([05, auto mode](../05-tools-and-isolation.md#auto-mode-implemented)) may turn a site ask into a
-  run. Whether a write action on an external site also goes to the classifier in other modes, as
-  Claude does [C1, C2], is [D2](#open-decisions).
-- **`web.allow_domains`** stays the `web_fetch` list. If the user agrees ([D4](#open-decisions)),
-  each listed domain is migrated once into an `always` browser grant, so today's behaviour carries
-  over.
+  `always_asks` set, the proxy's block, the blocked-sites list or the classifier on writes. In
+  `auto` mode the classifier ([05, auto mode](../05-tools-and-isolation.md#auto-mode-implemented))
+  may turn a site ask into a run.
+- **The classifier checks browser writes in every mode** ([D2](#decided-2026-11-29)), as Claude
+  does [C1, C2]. A write action is one that can send a request or change a page's state:
+  navigate, click, drag, type, key, form input, a new tab with a URL, and each of those inside a
+  batch. Reads, hover, scroll, `scroll_to`, `browser_wait`, `browser_tabs`, `browser_switch`,
+  `browser_close` and `browser_handoff` are not writes. After the site grant
+  and the guards let a write through (and when it is not in the `always_asks` set, which asks the
+  user anyway), the call goes to the permissions plan's classifier, with the model that plan's
+  [classifier model](permissions-claude-parity.md#the-classifier-model) order resolves (Princeps
+  first, else the session's model). `allow` runs it; `block` refuses it, the agent is told why and
+  carries on, and the call joins **Recently blocked**, where the user can approve one retry, the
+  same in every mode (the permissions plan's D2). No verdict asks the user when attended and
+  refuses when not. Plan mode never reaches the classifier, since it refuses writes first. What
+  the classifier sees is the call (tool, target element's role and name, typed text) and the
+  user's messages, never page content as instructions. For `browser_navigate` and
+  `browser_tab_new` it gets the **full URL** (scheme, host, path and query), not only the site,
+  so data carried out in a query string or a path is visible to it ([F7](#decided-2026-11-29));
+  the permissions plan's eval set has cases for both.
+- **Pipeline and model, whatever the auto setting ([F8](#decided-2026-11-29)).** Browser writes
+  use the permissions plan's v2 pipeline and its [D7 model order](permissions-claude-parity.md#the-classifier-model)
+  whatever `permissions.auto.classifier` is set to, from stage 5a on: the v1 classifier is never
+  used for a browser write. Stage 5a therefore depends on the permissions plan's stage 6 (the v2
+  classifier and the model order) and stage 8 (the **Recently blocked** tab).
+- **`web.allow_domains`** stays the `web_fetch` list. Each entry in the user layer is migrated
+  **once** into an `always` browser grant ([D4](#decided-2026-11-29)), so today's behaviour
+  carries over: `browser_open` honours only `web.allow_domains`, which defaults to empty, so a
+  user who never set it gets no grants. A project layer's entries are never migrated (projects
+  cannot widen). A migrated grant is **navigate and read only** until the user widens it
+  (improvement 2): it covers what `browser_open` allowed (opening and reading the site), and a
+  click, typing, a key or form input there asks as on an ungranted site until the user chooses
+  *Allow actions too* on the grant in Settings or in the prompt. It records its source
+  (*migrated from `web.allow_domains`*), is listed and revocable in Settings like any grant, and a
+  one-time notice names them. Later changes to `web.allow_domains` affect only `web_fetch`; the
+  migration does not run again.
 
 ## Tool surface
 
@@ -382,7 +528,7 @@ everywhere, defaults to the active tab, and is a short id string. `Target` is
 | --- | --- | --- | --- |
 | `browser_navigate` | `url` (or `"back"`, `"forward"`, `"reload"`), `tab?` | Ack, title, URL and state footer | Site grant |
 | `browser_read_page` | `filter?` (`"interactive"` or `"all"`), `depth?` (1 to 40, default 15), `ref?`, `tab?` | Framed tree, at most 50,000 characters, with a truncation note | Site grant (reading a page already open on a granted site does not ask) |
-| `browser_find` | `query` (at most 200 characters), `tab?` | Up to 20 framed nodes | As read |
+| `browser_find` | `query` (at most 200 characters), `tab?` | Up to 20 framed nodes, each marked `substring` or `model` | As read (the model fallback adds no check: it only reads) |
 | `browser_get_text` | `tab?` | Framed visible text, at most 50,000 characters | As read |
 | `browser_screenshot` | `tab?` | Image result (stage 4) | As read |
 | `browser_zoom` | `region: [x0,y0,x1,y1]`, `tab?` | Image result | As read |
@@ -481,7 +627,8 @@ evals.
   accept, agree, sign up, create account), or that submits a form containing a credential or
   payment field, asks every time, naming the element's text and the site. The lexicon has
   translations for the app's interface languages. A miss is possible, so the instructions also
-  say to ask before an irreversible step, and in `auto` mode the classifier sees the call.
+  say to ask before an irreversible step, and the classifier sees every write in every mode
+  ([D2](#decided-2026-11-29)).
 - **R5. Downloads need permission.** The browser still refuses every download by itself.
   `browser_download` asks on every call, as today. Stage 9 lets it attach the cookies of the
   approved URL's site, and only that site's, from the session's context.
@@ -524,6 +671,13 @@ evals.
   does return text, and an approved popup does reach the server.
 - Seam tests (#355): a session allowance and a whole-tool allow rule for every `browser_*` name
   are set, and no decision changes. An `always` grant for one site does not cover another.
+- Classifier tests ([D2](#decided-2026-11-29)), with the engine's scripted classifier: in
+  `default`, `acceptEdits`, `auto`, `dontAsk` and `full`, a click on an `always` site that the
+  classifier blocks is refused and appears in Recently blocked, and one it allows runs; a scroll
+  or a read never reaches the classifier; plan mode refuses before it; no verdict asks when
+  attended and refuses unattended. **Positive control:** the same click with an allowing
+  classifier runs in every one of those modes.
+- Shared-cookie tests ([D1](#decided-2026-11-29)): see stage 8.
 - Proxy tests: a fixture page loads, from a public-looking test host, a document, an image, a
   `fetch`, an XHR and a WebSocket aimed at `127.0.0.1`, `10.0.0.1`, `169.254.169.254` and `[::1]`.
   Every one is refused at connect, and a listener on each records zero connections. A DNS-rebinding
@@ -569,7 +723,8 @@ more resilient. To keep the two from overlapping:
 
 - In scope: the daemon's browser, its tools, the pane, profiles, site permissions, guards and
   docs 05, 07 and 10.
-- Not in scope: driving the user's own Chrome (a Claude-in-Chrome-style extension: [D6](#open-decisions));
+- Not in scope: driving the user's own Chrome (a Claude-in-Chrome-style extension: planned next,
+  in a separate plan that will follow; [D6](#decided-2026-11-29));
   `file_upload` (left off, as [C3] advises, until a staged upload folder exists); a hosted site
   safety list like [C2]'s (Imperium has no such service; the blocklist is the user's); any change
   to `web_fetch` or `web_search`; caps themselves (resource caps owns them); and the stage 0
@@ -582,9 +737,9 @@ more resilient. To keep the two from overlapping:
 - The Chrome, Chromium or Edge build on users' machines and CI runners supports
   `Target.createBrowserContext`, `Accessibility.getFullAXTree`, `Fetch.enable` and
   `Page.startScreencast` (all stable CDP domains).
-- The permissions redesign (#355) will accept a `Site` target with once, always and deny
-  decisions, and the rule that `browser_*` calls are judged only by `SiteGrants`. If it lands
-  later than stage 5a, stage 5a stores grants in a `browser.sites` user-layer table behind the same
+- The permissions redesign (#355, merged as a plan) accepts a `Site` target with once, always and
+  deny decisions, and the rule that `browser_*` calls are judged only by `SiteGrants`; its
+  classifier (stage 6 there) is what checks browser writes. If its code lands later than stage 5a, stage 5a stores grants in a `browser.sites` user-layer table behind the same
   `SiteGrants` trait, and the redesign migrates them. Either way there is one store.
 - Stage 0 (`require_desktop_app`, the debugging pipe, the secret profile path) merges before
   stage 1.
@@ -673,14 +828,28 @@ the permission store once it merges, except that `browser_*` calls stay judged o
   `browser_open` become aliases.
 - Depends on: stage 1.
 - Owned paths: `browser/{page_model.rs,tools.rs}`, `crates/imperium-web/tests/fixtures/browser/**`,
-  the protocol tool definitions, `docs/05-tools-and-isolation.md`.
+  the protocol tool definitions, `docs/05-tools-and-isolation.md`. The `browser_find` fallback's
+  model call (improvement 3): a side-model handle the engine passes to a tool call
+  (`crates/imperium-api/src/tools.rs`, on the invocation), implemented in
+  `crates/imperium-engine/src/agent/` the way the auto-mode classifier's call is in `auto.rs`
+  (`budget_allows` before the call, `client_for` for the session's model, no tools, a timeout),
+  and recorded as the session's usage under the calling agent, like the classifier's call, so it
+  shows in the session's usage and counts against its budget.
 - Acceptance checks: on real-browser fixture pages, the refs match the expected roles and names;
   hidden text in every way R1 lists is absent; a positive control returns visible text; the
   50,000-character cap carries its note; a ref goes stale after navigation and the error says to
-  read again; masked fields read as `•••`; the framing and escaping tests pass.
+  read again; masked fields read as `•••`; the framing and escaping tests pass. `browser_find`
+  ([D3](#decided-2026-11-29)): a query that matches a node by substring never calls the model (a
+  scripted model counts zero calls); a query with no substring match calls the scripted model
+  once, and its reply's refs come back marked `model`; a reply naming a ref not in the map, or a
+  hidden node, is dropped; a prose reply or a timeout returns no matches with the note; the
+  page tree reaches the model inside a `<page-content>` frame with a nonce; the fallback call's
+  tokens appear in the session's usage, and a session whose budget is spent gets no fallback call
+  and the note.
 - Status: pending
 - Outcome: -
-- Handoff notes: `find` is substring matching ([D3](#open-decisions)).
+- Handoff notes: `find` is substring first with the session's model as the fallback
+  ([D3](#decided-2026-11-29)).
 
 ### Stage 3: Input by reference and coordinate
 
@@ -729,8 +898,17 @@ the permission store once it merges, except that `browser_*` calls stay judged o
   shared workers are auto-attached the same way and resumed only after `Fetch` is on for them,
   so their requests are judged too and they are not left paused. The stage also adds
   scheme refusal, the frame-inheritance rule, `browser.blocked_sites`, Settings that list and
-  revoke grants, and the one-time migration of `web.allow_domains` if D4 says so.
-- Depends on: stage 3; the #355 interface (or the fallback table under Assumptions).
+  revoke grants, the one-time migration of the user layer's `web.allow_domains` into read-only
+  `always` grants ([D4](#decided-2026-11-29), improvement 2), and the classifier on every browser
+  write in every mode ([D2](#decided-2026-11-29)), through the v2 pipeline and the D7 model order
+  whatever `permissions.auto.classifier` says ([F8](#decided-2026-11-29)), with the full URL for
+  navigations and new tabs ([F7](#decided-2026-11-29)).
+- Depends on: stage 3; the #355 interface (or the fallback table under Assumptions); the
+  permissions plan's [stage 6](permissions-claude-parity.md#stage-6-auto-mode-classifier-version-2)
+  (the v2 classifier and the model order) and
+  [stage 8](permissions-claude-parity.md#stage-8-desktop-permissions-page) (the **Recently
+  blocked** tab) for the write check ([F8](#decided-2026-11-29)). Until those land, a write the
+  site grant allows asks the user, as stage 3 left it.
 - Owned paths: `crates/imperium-policy/src/permissions.rs`, `browser/sites.rs`,
   `crates/imperium-core` (approvals and Settings RPC), Settings UI, docs 05 and 10.
 - Acceptance checks:
@@ -748,10 +926,28 @@ the permission store once it merges, except that `browser_*` calls stay judged o
   - `file:`, `chrome:`, `data:` and `javascript:` navigations are refused; a frame to a blocked or
     non-`http(s)` target on a granted page is refused;
   - a revoked grant asks again; a blocked site refuses the agent but not the user's own
-    navigation; plan mode refuses writes.
+    navigation; plan mode refuses writes;
+  - the classifier tests under [security requirements](#security-requirements), with their
+    positive control;
+  - migration: a user-layer `web.allow_domains = ["docs.rs", "*.example.org"]` becomes two
+    read-only `always` grants marked as migrated; an empty (default) `web.allow_domains` creates
+    none; a project-layer entry is not migrated; running the daemon again migrates nothing new; a
+    later edit of `web.allow_domains` adds no grant; on a migrated site navigation and reads run
+    while a click asks, until the user widens the grant, after which the click runs (subject to
+    the guards and the classifier); N3: a `browser_batch` on a migrated site holding a click and
+    a drag asks for each of the two items on its own, and a batch of only reads and a navigation
+    on that site asks for none;
+  - F7: the scripted classifier receives the full URL, query and path included, for
+    `browser_navigate` and `browser_tab_new` (a navigation to
+    `https://unknown.example/p/<text>?d=<text>` shows both parts in the classifier's request),
+    and blocking it refuses the navigation before any request reaches the fixture host;
+  - F8: with `permissions.auto.classifier = "v1"` (or unset before the v2 default), a browser
+    write still goes through the v2 pipeline and the D7 model order (a scripted v1 classifier
+    records zero calls).
 - Status: pending
 - Outcome: -
-- Handoff notes: settle D2 (the classifier on writes) before this stage starts.
+- Handoff notes: D2 is settled (every mode); keep the classifier call after the guards, so a
+  guard refusal never costs a classifier call.
 
 ### Stage 5b: The private-network proxy
 
@@ -830,19 +1026,54 @@ the permission store once it merges, except that `browser_*` calls stay judged o
 
 ### Stage 8: Profiles, cookies and sign-in
 
-- Objective: `browser.cookies` (off, shared, per session), *Clear browsing data*, OAuth popups as
+- Objective: `browser.cookies` (off, shared, per session), with **`shared` as the default**
+  ([D1](#decided-2026-11-29)) and every mitigation in
+  [shared cookies](#what-shared-cookies-expose-and-how-it-is-bounded): the *Shared sign-ins*
+  indicator (in every client that shows the session), the per-session opt-out and its
+  inheritance by children, `off` contexts for unattended sessions, their children and capped
+  turns, and the file tools' refusal of `<data>/browser/**`. Also *Clear browsing data*, OAuth popups as
   tabs, the context's "signed-in state" flag that R9 reads, and handoff guidance for sign-in. The
   secret path and the export and log exclusion are stage 0's, and every new profile folder lives
   under `<data>/browser`.
-- Depends on: stages 1 and 7.
-- Owned paths: `browser/profiles.rs`, Settings, the pane menu, docs 05, 07 and 10.
-- Acceptance checks: each mode's cookie lifetime (real browser: a cookie survives a daemon restart
-  only in `shared` and `per_session` modes); a `per_session` profile is deleted with its session;
-  each new profile folder is under `<data>/browser` (so stage 0's tests cover it); a takeover
-  sets the signed-in flag.
+- Depends on: stages 1 and 7; the permissions plan's
+  [stage 0b](permissions-claude-parity.md#stage-0b-user-only-settings) (`browser.*` is
+  `user_only`) and [stage 0c](permissions-claude-parity.md#stage-0c-the-os-tier-as-the-default)
+  (the `os` tier that hides the profile from commands, [F1](#decided-2026-11-29)).
+- Owned paths: `browser/profiles.rs`, Settings, the pane menu and indicator, the session footer
+  (the opt-out), `crates/imperium-policy` (the file-tool refusal of `<data>/browser/**`), docs 05,
+  07 and 10.
+- Acceptance checks:
+  - each mode's cookie lifetime (real browser: a cookie survives a daemon restart only in `shared`
+    and `per_session` modes); a `per_session` profile is deleted with its session; each new
+    profile folder is under `<data>/browser` (so stage 0's tests cover it); a takeover sets the
+    signed-in flag;
+  - a fresh configuration resolves `browser.cookies` to `shared`, and two attended sessions see
+    the same fixture cookie;
+  - the indicator: with a fixture cookie set, the pane's badge shows one site and its menu lists
+    the site's name and no cookie value (harness scenario `browser-shared-indicator`);
+  - the opt-out: after the user opts a session out, its next call runs in an `off` context that
+    does not see the fixture cookie, other sessions still do, and an agent or a caller without
+    `require_desktop_app` cannot switch it back;
+  - unattended: a scheduled session, a headless run and a capped turn do not see the fixture
+    cookie whatever `browser.cookies` says;
+  - file tools: `read_file`, `list_dir`, `glob` and `grep` of `<data>/browser/shared/Default/Cookies`
+    and of the folder are refused in every mode, `full` included, with no question asked, and
+    `write_file` there is refused; **positive control:** `read_file` of a file outside
+    `<data>/browser` in the same session runs;
+  - an agent's `config set browser.cookies off` and `... shared` are refused (`user_only`);
+  - F5: a subagent of an attended root that uses `shared` sees the fixture cookie; after the user
+    opts the root out, the root and a new subagent (and an initiative child it starts) do not; a
+    child of a scheduled or headless root does not see it; a phone client attached to a `shared`
+    session receives the shared-sign-ins marker in the session's browser state, and one attached
+    to an opted-out session does not;
+  - F6: on the Linux and macOS runners, in a session on the default `os` tier,
+    `run_command cat <data>/browser/shared/Default/Cookies` fails and prints nothing of the file;
+    docs 05 states that on the `policy` tier a command can still reach the profile past the
+    floor's best-effort ask.
 - Status: pending
 - Outcome: -
-- Handoff notes: the default mode is D1.
+- Handoff notes: the default is `shared` (D1, decided); docs 05 states the residual risks with
+  it, the `policy`-tier one included.
 
 ### Stage 9: Downloads with permission and the site's cookies
 
@@ -876,20 +1107,28 @@ the permission store once it merges, except that `browser_*` calls stay judged o
 - Outcome: -
 - Handoff notes: -
 
-### Stage 11: Cookie import for one site (optional)
+### Stage 11: Cookie import for one site (last, after a security review)
 
 - Objective: from the desktop app only, import one registrable domain's cookies from a profile of
   Chrome, Edge, Brave, Chromium or Firefox that the user chooses, into the chosen Imperium profile,
-  after a confirmation that shows the site and the count.
-- Depends on: stage 8; D5.
+  after a confirmation that shows the site and the count. Built **last**, after every other stage
+  of this plan (stage 12 included), and merged only after a security review
+  ([D5](#decided-2026-11-29)). With `shared` as the default cookie mode, an import lands in the
+  profile every attended session uses, so the confirmation says so and offers the session's
+  `per_session` profile instead.
+- Depends on: stages 8 and 12 (built last); a security review of the design before coding starts,
+  and of the code before merge.
 - Owned paths: `browser/import.rs`, the desktop dialog, docs 07.
 - Acceptance checks: fixture cookie databases per browser (encrypted forms where the OS allows in
   CI); only the chosen domain and its subdomains are imported; an agent or protocol caller without
-  the gate is refused.
+  the gate is refused; the importer reads the source store only (opened read-only, never written)
+  and holds decrypted values only in memory; an import marks the context as signed in (R9); the
+  security review's findings are fixed or recorded as accepted on the pull request before merge.
 - Status: pending
 - Outcome: -
-- Handoff notes: decrypting another browser's store touches OS credential APIs, so it needs a
-  security review before merge.
+- Handoff notes: decrypting another browser's store touches OS credential APIs (DPAPI with
+  app-bound encryption on Windows, the Keychain on macOS, the Secret Service on Linux); the
+  review covers that, the dialog's gate and where the values travel.
 
 ### Stage 12: Remove the aliases and finish the docs
 
@@ -908,9 +1147,23 @@ the permission store once it merges, except that `browser_*` calls stay judged o
 - **Detection gaps.** The credential, CAPTCHA and consequential-action detectors are heuristics.
   The always-ask set and handoff narrow the risk but cannot close it. The instructions repeat the
   rules, and the residual risk is stated in docs 05, as [C5, C8] state theirs.
-- **Signed-in profiles raise the stakes of injection.** `shared` cookies plus an always-allowed
-  site give a manipulated agent the user's account on that site. Mitigations: per-site grants,
-  the always-ask set, and `off` as a possible default (D1).
+- **Signed-in profiles raise the stakes of injection.** `shared` cookies, now the default (D1),
+  plus an always-allowed site give a manipulated agent the user's account on that site, from any
+  attended session. Mitigations: those in
+  [shared cookies](#what-shared-cookies-expose-and-how-it-is-bounded) (per-site grants, the
+  classifier on every write, the always-ask set, the credential guard, no `browser_eval`, the
+  indicator, the per-session opt-out, no sign-ins for unattended sessions, file tools refused).
+- **The classifier on every write costs a call per write.** With Princeps local this is latency,
+  not money; with the session's hosted model as the fallback it is also usage. Reads, scrolls and
+  hovers are not sent, and a guard refusal is decided before the classifier is called.
+- **`browser_find`'s fallback reads page text with a model.** The page can steer what refs come
+  back, but only refs on that page, and acting on one is judged like any other write.
+- **Migrated grants could widen `web.allow_domains`' meaning.** They do not: a migrated grant is
+  navigate and read only, as `browser_open` was, until the user widens it; the notice names every
+  migrated grant.
+- **`shared` cookies on the `policy` tier.** Where the `os` tier is not available (Windows for
+  now), a command can reach the cookie store past the floor's best-effort ask. A known residual
+  risk, stated in docs 05 (F6).
 - **The image results stage touches the engine's tool-result path,** which many features share.
   Stage 4 is isolated so the rest can ship without it.
 - **The proxy is on every request's path.** A proxy bug breaks browsing. It also adds latency,
@@ -931,17 +1184,51 @@ the permission store once it merges, except that `browser_*` calls stay judged o
   and it alone marks them inheritable and starts the browser), or a job object with handle
   restrictions. Documented in [05](../05-tools-and-isolation.md#the-browsers-debugger-pipe-and-profile-implemented).
 
+## Decided (2026-11-29)
+
+The user answered every open decision on 2026-11-29. Each answer is quoted as decided; where it
+goes against this plan's earlier proposal, the mitigations and checks are in the section named.
+
+- **D1. The cookie mode defaults to `shared`.** Against the proposal (`off`). Mitigations: what
+  it exposes across sessions, the *Shared sign-ins* indicator in the pane, a per-session opt-out,
+  no sign-ins for unattended sessions and capped turns, no cookie access from file tools, and the
+  bounds on injection risk, all in
+  [shared cookies](#what-shared-cookies-expose-and-how-it-is-bounded); built and checked in
+  [stage 8](#stage-8-profiles-cookies-and-sign-in).
+- **D2. The classifier checks browser writes in every mode.** As proposed, now without the "when
+  a classifier model is configured" condition: the permissions plan's
+  [classifier model](permissions-claude-parity.md#the-classifier-model) order always resolves one
+  or takes its no-verdict path. Where: [the site-permission model](#the-site-permission-model),
+  [stage 5a](#stage-5a-site-grants).
+- **D3. `browser_find` prefers deterministic substring matching and falls back to a model (the
+  session's model) when substring finds nothing usable.** Where:
+  [how agents drive it](#how-agents-drive-it), [stage 2](#stage-2-page-model-and-the-read-tools).
+- **D4. Migrate `web.allow_domains` into always-allow grants.** As proposed; user-layer
+  entries only (the setting defaults to empty), and each migrated grant is navigate and read
+  only until the user widens it (improvement 2). Where:
+  [the site-permission model](#the-site-permission-model), [stage 5a](#stage-5a-site-grants).
+- **D5. Build cookie import last, after a security review.** As proposed. Where:
+  [stage 11](#stage-11-cookie-import-for-one-site-last-after-a-security-review).
+- **D6. Plan a Claude-in-Chrome-style extension next.** A separate plan will follow; this plan
+  does not cover it.
+
+Review findings accepted for revision 5 (plan-gate critic on #361), referred to above by number:
+
+- **F1.** Stage 8 depends on the permissions plan's stage 0c.
+- **F5.** Subagents and initiative children use their root's context choice and inherit its
+  opt-out; children of unattended roots get `off`; remote and phone clients show an equivalent
+  indicator ([shared cookies](#what-shared-cookies-expose-and-how-it-is-bounded), stage 8).
+- **F6.** Goal 10 is narrowed for the `policy` tier, an `os`-tier test shows a command cannot
+  read the cookie store, and the `policy`-tier residual risk is stated for docs 05.
+- **F7.** The classifier gets the full URL for navigate and new-tab writes; tests in stage 5a and
+  eval cases in the permissions plan's set.
+- **F8.** Browser writes use the v2 pipeline and the D7 model order whatever the auto setting
+  says, from stage 5a on, which depends on the permissions plan's stages 6 and 8.
+- **F9.** No built-in documentation domains: `web.allow_domains` defaults to empty.
+- **Improvements adopted:** migrated grants are navigate and read only until widened; stage 2
+  names the `browser_find` fallback's model-call path and usage accounting.
+
 ## Open decisions
 
-- **D1. Default cookie mode.** The options are `off` (as Claude Code's default [C1]) and `shared`
-  (as Cowork [C2]). The proposal is `off`.
-- **D2. The classifier on browser writes in every mode** (as [C1, C2] do), or in `auto` mode only.
-  The proposal is every mode when a classifier model is configured.
-- **D3. `browser_find`:** deterministic substring matching (proposed), or a small model for
-  natural-language queries as [C3] describes.
-- **D4. Migrate `web.allow_domains` into `always` browser grants** (proposed), or start the
-  browser with no grants.
-- **D5. Build cookie import (stage 11) at all,** or leave sign-in to the user in the pane
-  (proposed: build it last, after a security review).
-- **D6. A Claude-in-Chrome-style extension for the user's own browser:** out of scope here
-  (proposed), and a separate plan if wanted.
+None here. The Claude-in-Chrome-style extension for the user's own browser (D6) is planned next,
+in a separate plan that will follow.
