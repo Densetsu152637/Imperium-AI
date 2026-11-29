@@ -578,8 +578,9 @@ Implemented:
 - **SSH remotes.** `crates/imperium-cli/src/remote.rs`: `remote connect` runs
   `imperium daemon endpoint` (starting the host's daemon if needed) and forwards the port or,
   with `--socket`, the Unix socket; the endpoint is recorded in `<data>/remotes/<name>.json`.
-- **Other listeners.** The phone listener (`phone.bind`, plaintext, paired device tokens with
-  scopes, [15](../15-mobile-and-remote.md)) and the OpenAI-compatible API (`allow_lan` opt-in,
+- **Other listeners.** The phone listener (`phone.bind`, plaintext, loopback unless
+  `phone.allow_lan`, paired device tokens with scopes, [15](../15-mobile-and-remote.md),
+  [transport plan](phone-transport.md)) and the OpenAI-compatible API (`allow_lan` opt-in,
   its own token in the secret store). Neither is TLS.
 - **Secrets.** `SecretStore` (`load`, `store`, `delete`) with the keychain and, on Linux without
   one, the encrypted `secrets.enc` ([10](../10-configuration.md#encrypted-file-fallback-implemented)).

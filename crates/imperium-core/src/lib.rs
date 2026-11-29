@@ -86,7 +86,7 @@ pub use load::{LoadMonitor, ManualLoad, Sample, classify};
 pub use local::LocalRuntime;
 pub use openai::OpenAiApi;
 pub use pets::PetEngine;
-pub use phone::Devices;
+pub use phone::{Devices, MAX_PAIR_FAILURES};
 pub use pr_monitor::{PrMonitor, disable_before_push as disable_auto_merge_before_push};
 pub use project_agent::ProjectAgents;
 pub use resources::{ResourceMonitor, Watch as ResourceWatch};
