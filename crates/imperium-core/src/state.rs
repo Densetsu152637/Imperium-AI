@@ -820,7 +820,9 @@ impl DaemonState {
         if !bound.ip().is_loopback() {
             tracing::warn!(
                 address = %bound,
-                "the phone listener is reachable from the network without encryption                  (phone.allow_lan): anyone on that network can read what phones are shown and                  capture their pairing codes and tokens"
+                "the phone listener is reachable from the network without encryption \
+                 (phone.allow_lan): anyone on that network can read what phones are shown and \
+                 capture their pairing codes and tokens"
             );
         }
         let _ = self.phone_address.set(bound);
