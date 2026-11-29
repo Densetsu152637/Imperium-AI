@@ -962,33 +962,27 @@ fn the_timer_fires_outside_a_runtime_context() {
 
 // ---- framing ----
 
-/// The pinned `ratio-lang` source Cargo fetched (its `conformance/` folder).
+/// The pinned `ratio-lang` source Cargo fetched: its git checkout of the commit in
+/// `harnesses/RATIO_REV`, under Cargo's home (`$CARGO_HOME`, else `~/.cargo`).
 fn ratio_source() -> PathBuf {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let out = std::process::Command::new(cargo)
-        .args(["metadata", "--format-version", "1", "--offline"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .output()
-        .expect("cargo metadata runs");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let meta: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
-    let manifest = meta["packages"]
-        .as_array()
-        .expect("packages")
-        .iter()
-        .find(|p| p["name"] == "ratio-lang")
-        .and_then(|p| p["manifest_path"].as_str())
-        .expect("ratio-lang is a dependency");
-    // `<checkout>/crates/ratio/Cargo.toml`.
-    Path::new(manifest)
-        .ancestors()
-        .nth(3)
-        .expect("the checkout")
-        .to_path_buf()
+    let rev = std::fs::read_to_string(harnesses_dir().join("RATIO_REV")).expect("RATIO_REV");
+    let short: String = rev.trim().chars().take(7).collect();
+    let home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|h| PathBuf::from(h).join(".cargo"))
+        })
+        .expect("Cargo's home");
+    let checkouts = home.join("git").join("checkouts");
+    std::fs::read_dir(&checkouts)
+        .expect("Cargo's git checkouts")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("ratio-"))
+        .map(|e| e.path().join(&short))
+        .find(|dir| dir.join("conformance/framing/vectors.jsonl").is_file())
+        .unwrap_or_else(|| panic!("no checkout of Ratio {short} under {}", checkouts.display()))
 }
 
 /// Every vector of the kinds Imperium's helpers implement (`defuse`, `label`, `data`, `task`)
