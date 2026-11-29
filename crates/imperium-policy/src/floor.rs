@@ -674,9 +674,10 @@ fn dangerous_program(name: &str, args: &[String]) -> bool {
 /// and `config set|unset` of `extensions.disabled_plugins` or `extensions.plugin_dirs` bring
 /// plugin code in, or turn it on, or point the daemon at a folder of it, so a person decides
 /// those too (a plugin with code still needs the desktop app's approval, which no command line
-/// gives); `config set models.local.enabled` to anything but false turns local models on, which
-/// a person decides; browsing, inspecting, listing, disabling and uninstalling change nothing
-/// that runs. `imperium runtime install|update|upgrade|remove|uninstall|use|setup …` of any
+/// gives); `config set|unset terminal.*` changes the program the user's terminal runs, which a
+/// person decides; `config set models.local.enabled` to anything but false turns local models
+/// on, which a person decides; browsing, inspecting, listing, disabling and uninstalling change
+/// nothing that runs. `imperium runtime install|update|upgrade|remove|uninstall|use|setup …` of any
 /// backend and `config set|unset` of a `runtime.*` key that names a binary, a path, extra
 /// arguments, a version, an image or the update policy install, switch or point at a binary the
 /// daemon will launch; `imperium env set-runtime …` changes an environment's isolation and pulls
@@ -941,8 +942,10 @@ fn plugin_marketplace_add(args: &[String]) -> bool {
         })
 }
 
-/// `config [--remote x] set|unset extensions.disabled_plugins|extensions.plugin_dirs …`: the
-/// group word, a verb, and one of the two keys anywhere after it (a false alarm only asks).
+/// `config [--remote x] set|unset extensions.disabled_plugins|extensions.plugin_dirs|terminal…`:
+/// the group word, a verb, and one of those keys anywhere after it (a false alarm only asks).
+/// The `terminal` settings choose the program the user's terminal panes run, outside every
+/// isolation tier, so a person decides them.
 fn changes_plugin_setting(args: &[String]) -> bool {
     args.iter()
         .position(|word| word == "config")
@@ -954,6 +957,8 @@ fn changes_plugin_setting(args: &[String]) -> bool {
                     let word = word.to_ascii_lowercase();
                     word.starts_with("extensions.disabled_plugins")
                         || word.starts_with("extensions.plugin_dirs")
+                        || word == "terminal"
+                        || word.starts_with("terminal.")
                 })
         })
 }
@@ -1273,6 +1278,10 @@ mod tests {
             "imperium config set extensions.plugin_dirs '[\"/tmp/x\"]'",
             "imperium config unset extensions.plugin_dirs",
             "imperium config unset extensions.disabled_plugins",
+            "imperium config set terminal.shell '[\"/tmp/x\"]'",
+            "imperium config unset terminal.shell",
+            "imperium --remote box config set terminal.enabled true",
+            "imperium config set Terminal '{}'",
             "imperium --remote box config set extensions.plugin_dirs []",
             "/usr/bin/imperium config set Extensions.Plugin_Dirs []",
             "imperium config set models.local.enabled true",
@@ -1346,6 +1355,8 @@ mod tests {
             "imperium config set model.default x",
             "imperium config unset model.default",
             "imperium config explain extensions.plugin_dirs",
+            "imperium config explain terminal.shell",
+            "imperium config get terminal.shell",
             "imperium config set permissions.mode ask",
             "imperium config set models.local.enabled false",
             "imperium config set models.local.enabled=false",
