@@ -120,15 +120,12 @@ fn main() -> std::process::ExitCode {
         report("system_root", set_system_root());
         report(
             "connect",
-            denied(std::net::TcpStream::connect(("127.0.0.1", port))),
+            connect(std::net::SocketAddr::from(([127, 0, 0, 1], port))),
         );
         // Not only loopback: an address outside the machine (a public resolver's HTTPS port).
         report(
             "connect_remote",
-            denied(std::net::TcpStream::connect_timeout(
-                &std::net::SocketAddr::from(([1, 1, 1, 1], 443)),
-                std::time::Duration::from_secs(10),
-            )),
+            connect(std::net::SocketAddr::from(([1, 1, 1, 1], 443))),
         );
     }
     let _ = std::io::stdout().flush();
@@ -219,6 +216,15 @@ fn handle_state(raw: usize, expected_len: u64) -> String {
     }
 }
 
+/// A TCP connection to `address` within five seconds: `allowed`, or `denied (error; kind)`.
+#[cfg(windows)]
+fn connect(address: std::net::SocketAddr) -> String {
+    match std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(5)) {
+        Ok(_) => "allowed".to_owned(),
+        Err(err) => format!("denied ({err}; {:?})", err.kind()),
+    }
+}
+
 /// Sets `SystemRoot` to the Windows folder (`GetWindowsDirectoryW`); reports the value or why not.
 #[cfg(windows)]
 fn set_system_root() -> String {
@@ -282,7 +288,7 @@ fn file_handles() -> (String, String) {
             )
         } as usize;
         let name = if len == 0 || len >= path.len() {
-            format!("{value:#x}")
+            format!("{value:#x} {}", object_name(*value))
         } else {
             String::from_utf16_lossy(&path[..len])
         };
@@ -296,6 +302,48 @@ fn file_handles() -> (String, String) {
         others.join("|")
     };
     (count.to_string(), others)
+}
+
+/// The kernel name of the object behind the open handle `value` (`NtQueryObject`), asked on a
+/// thread of its own because the query can block on some pipes.
+#[cfg(windows)]
+fn object_name(value: usize) -> String {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let _ = std::thread::spawn(move || {
+        use windows_sys::Wdk::Foundation::{NtQueryObject, OBJECT_NAME_INFORMATION};
+        let mut buffer = vec![0_u64; 512];
+        let mut returned = 0_u32;
+        // SAFETY: an open handle of this process; `buffer` holds 4096 bytes, aligned for the
+        // structure; class 1 is ObjectNameInformation.
+        let status = unsafe {
+            NtQueryObject(
+                value as windows_sys::Win32::Foundation::HANDLE,
+                1,
+                buffer.as_mut_ptr().cast(),
+                4096,
+                &raw mut returned,
+            )
+        };
+        let name = if status < 0 {
+            format!("(NtQueryObject {status:#x})")
+        } else {
+            // SAFETY: on success the buffer starts with the name's UNICODE_STRING, whose
+            // characters lie inside the buffer.
+            unsafe {
+                let info = &*buffer.as_ptr().cast::<OBJECT_NAME_INFORMATION>();
+                let units = usize::from(info.Name.Length) / 2;
+                if info.Name.Buffer.is_null() || units == 0 {
+                    "(unnamed)".to_owned()
+                } else {
+                    String::from_utf16_lossy(std::slice::from_raw_parts(info.Name.Buffer, units))
+                }
+            }
+        };
+        let _ = sender.send(name);
+    });
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap_or_else(|_| "(the name query blocked)".to_owned())
 }
 
 /// The value and object type index of every handle this process holds
