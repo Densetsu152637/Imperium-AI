@@ -157,6 +157,7 @@ impl Agent {
         harness: &crate::ratio::Harness,
         text: String,
         attachments: Vec<Attachment>,
+        recalled: bool,
     ) -> TurnOutcome {
         let shown = self.shown.take().unwrap_or_else(|| text.clone());
         self.note_user_request(&text);
@@ -175,6 +176,13 @@ impl Agent {
             self.emit(SessionEvent::Notice {
                 message: "files attached to the message are not given to a Ratio harness yet; \
                           it read the message's text"
+                    .into(),
+            });
+        }
+        if recalled {
+            self.emit(SessionEvent::Notice {
+                message: "memories recalled for this message are not given to a Ratio harness \
+                          yet; it read the message's text"
                     .into(),
             });
         }
@@ -288,7 +296,9 @@ impl Agent {
             && self.id == ROOT_AGENT
             && let Some(harness) = self.shared.ratio_harness.clone()
         {
-            return self.run_ratio_turn(&harness, text, attachments).await;
+            return self
+                .run_ratio_turn(&harness, text, attachments, context.is_some())
+                .await;
         }
         let text = if self.can_delegate {
             let window = self.window().await;

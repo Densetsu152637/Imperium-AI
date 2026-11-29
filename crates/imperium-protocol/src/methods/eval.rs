@@ -218,6 +218,18 @@ pub const EVAL_SANDBOX_PROTOCOL: crate::ProtocolVersion = crate::ProtocolVersion
     minor: 77,
 };
 
+/// The first protocol whose daemon reads `EvalOptions::harness` and `model_aliases`: an older one
+/// drops them unread and runs the native loop, which a run would score as the harness's.
+pub const EVAL_HARNESS_PROTOCOL: crate::ProtocolVersion = crate::ProtocolVersion {
+    major: 0,
+    minor: 79,
+};
+
+/// Whether a daemon speaking `protocol` runs an evaluation's Ratio harness.
+pub fn runs_eval_harnesses(protocol: crate::ProtocolVersion) -> bool {
+    protocol.major == EVAL_HARNESS_PROTOCOL.major && protocol.minor >= EVAL_HARNESS_PROTOCOL.minor
+}
+
 /// Whether a daemon speaking `protocol` keeps an evaluation session's commands off the host.
 pub fn keeps_eval_commands_off_the_host(protocol: crate::ProtocolVersion) -> bool {
     protocol.major == EVAL_SANDBOX_PROTOCOL.major && protocol.minor >= EVAL_SANDBOX_PROTOCOL.minor
@@ -524,6 +536,11 @@ mod tests {
     #[test]
     fn this_build_keeps_eval_commands_off_the_host_and_an_older_daemon_does_not() {
         assert!(keeps_eval_commands_off_the_host(PROTOCOL_VERSION));
+        assert!(runs_eval_harnesses(EVAL_HARNESS_PROTOCOL));
+        assert!(!runs_eval_harnesses(ProtocolVersion {
+            major: EVAL_HARNESS_PROTOCOL.major,
+            minor: EVAL_HARNESS_PROTOCOL.minor - 1,
+        }));
         assert!(keeps_eval_commands_off_the_host(EVAL_SANDBOX_PROTOCOL));
         assert!(!keeps_eval_commands_off_the_host(ProtocolVersion {
             major: EVAL_SANDBOX_PROTOCOL.major,
