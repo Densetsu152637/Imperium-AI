@@ -634,14 +634,20 @@ async fn the_port_is_chosen_once_kept_and_disabling_stops_the_server() {
     // The server task has ended when `api.set` returns, but Windows closes a listening socket
     // asynchronously (the kernel keeps accepting until the reactor has cancelled its pending
     // poll), so wait, bounded, for the port to actually refuse connections.
+    // A short per-request timeout keeps a half-open connection from stalling one poll; only a
+    // refused connection counts as "nothing listens", a timeout is polled again.
+    let probe = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .unwrap();
     let mut gone = false;
     for _ in 0..100 {
-        let reply = reqwest::Client::new()
+        let reply = probe
             .get(format!("{base}/models"))
             .bearer_auth(&token)
             .send()
             .await;
-        if reply.is_err() {
+        if matches!(&reply, Err(error) if error.is_connect()) {
             gone = true;
             break;
         }
