@@ -744,6 +744,12 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
   discarded store starts a new chain; the tape file is plain JSON Lines with a digest header, not
   zstd; the resumable-session path (`ratio_state.rs`) is built and tested but reached only when a
   harness can be selected for a session (stage 4).
+  **Found against Ratio v0.5.1 (reported to the Ratio session):** a replay of Consul's H2 turn
+  diverges at the fifth method's frame ("opened with other budgets than on the tape", on every
+  OS): the frame opens after sibling model calls finished, and the replay's budget room differs
+  from the recording's, apparently because a replayed call's usage is not restored to the
+  ledger. The tape acceptance check therefore runs on a one-call harness until Ratio fixes it;
+  Consul's record and replay is re-added with that release.
 - Outcome: in progress. Differences from this plan found so far: `harnesses/RATIO_REV` holds the
   release's commit (`889cc32`), not the tag, so `check-ratio-pin.sh` checks that the Cargo tag's
   release is that commit; Consul's program has no `session.info` (and no host can build its
