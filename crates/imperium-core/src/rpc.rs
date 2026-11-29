@@ -1574,12 +1574,22 @@ mod tests {
                 None,
                 crate::SessionOptions {
                     launcher: Some(Arc::new(NoLauncher)),
+                    may_wait_for_model: true,
                     ..crate::SessionOptions::default()
                 },
             )
             .unwrap();
         let agent = agent.id().to_string();
-        let (plain, _) = state.create_session(&dir, None).unwrap();
+        let (plain, _) = state
+            .create_session_with(
+                &dir,
+                None,
+                crate::SessionOptions {
+                    may_wait_for_model: true,
+                    ..crate::SessionOptions::default()
+                },
+            )
+            .unwrap();
         let plain = plain.id().to_string();
 
         let listed = result_of(&user.handle_text(&request(2, SessionList::NAME, json!({}))));
