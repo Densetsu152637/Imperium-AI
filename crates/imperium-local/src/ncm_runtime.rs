@@ -218,6 +218,8 @@ pub fn approve(
 fn prune_stale_copies(data_dir: &Path, keep: &str) {
     let runtime = runtime_dir(data_dir);
     let root = runtime.join("user");
+    // The ancestors of `runtimes` (the data folder) are trusted: only `runtimes/ncm-server` and
+    // `user` are checked, as agents cannot write above them.
     for folder in [&runtime, &root] {
         if !is_real_folder(folder) {
             tracing::warn!(
@@ -909,7 +911,7 @@ mod tests {
         let source_dir = tempfile::tempdir().unwrap();
         let build = inspect(&build(source_dir.path(), b"a build"), &[]).unwrap();
         // The copy itself lands in the target; only the prune must leave the stale folder.
-        let _ = approve_with(data.path(), &build, "ncm-server 0.0.0", &ran);
+        approve_with(data.path(), &build, "ncm-server 0.0.0", &ran).unwrap();
         assert!(victim.join("keep.txt").is_file());
     }
 
