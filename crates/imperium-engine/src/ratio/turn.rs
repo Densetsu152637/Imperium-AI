@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use ::ratio::frame::Session;
 use ::ratio::host::Host;
-use ::ratio::{CancelToken, Limits, Outcome, Value};
+use ::ratio::tape::{RecordOptions, ReplayOptions, Tape, TapeHost};
+use ::ratio::{CancelToken, Limits, Outcome, SessionStore, Value};
 
 use super::{Program, RatioHost};
 
@@ -36,6 +37,30 @@ pub struct TurnOutcome {
     /// `Finished::notices` and the host's own, for the session.
     pub notices: Vec<String>,
     pub steps: u64,
+    /// The turn's tape, when it was recorded.
+    pub tape: Option<String>,
+}
+
+/// Whether a turn records its effects, or replays them from a tape (docs/plans/ratio-host.md,
+/// D12), and the session's tape key (redaction digests of labelled data are keyed with it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TapeMode {
+    Record {
+        key: [u8; 32],
+    },
+    /// Every effect answered from `tape`, verified against it: no model is called.
+    Replay {
+        tape: String,
+        key: [u8; 32],
+    },
+}
+
+/// What a turn runs with beyond its host and program.
+#[derive(Debug, Clone, Default)]
+pub struct TurnExtras {
+    /// The agent's persistent store (`Evaluation::with_store`).
+    pub store: Option<Arc<SessionStore>>,
+    pub tape: Option<TapeMode>,
 }
 
 fn turn_value(input: &TurnInput) -> Result<Value, String> {
@@ -65,6 +90,23 @@ pub async fn run_turn(
     limits: Limits,
     cancel: CancelToken,
 ) -> Result<TurnOutcome, String> {
+    run_turn_with(host, program, input, limits, cancel, TurnExtras::default()).await
+}
+
+/// [`run_turn`] with the agent's store and a tape to record or replay.
+///
+/// # Errors
+///
+/// As [`run_turn`], and a tape Ratio refuses (malformed, over a bound, another version, a blob
+/// that does not match its digest).
+pub async fn run_turn_with(
+    host: &Arc<RatioHost>,
+    program: &Program,
+    input: &TurnInput,
+    limits: Limits,
+    cancel: CancelToken,
+    extras: TurnExtras,
+) -> Result<TurnOutcome, String> {
     let (entry, origin) = program
         .turn_entry()
         .ok_or_else(|| format!("{} has no `@turn` entry", program.name))?;
@@ -75,18 +117,50 @@ pub async fn run_turn(
         scope: host.session_scope(),
         root: Arc::from(host.root()),
     };
-    let dyn_host: Arc<dyn Host> = Arc::clone(host) as Arc<dyn Host>;
-    let evaluation = ::ratio::evaluate_with(
+    let inner: Arc<dyn Host> = Arc::clone(host) as Arc<dyn Host>;
+    let tape = match &extras.tape {
+        None => None,
+        Some(TapeMode::Record { key }) => {
+            let options = RecordOptions::new(*key)
+                .map_err(|e| format!("the tape cannot be recorded: {}", e.0))?
+                .headless(true);
+            Some(Arc::new(TapeHost::record(Arc::clone(&inner), options)))
+        }
+        Some(TapeMode::Replay { tape, key }) => {
+            let options = ReplayOptions {
+                redaction_key: Some(*key),
+                ..ReplayOptions::default()
+            };
+            let replay = TapeHost::replay(Arc::clone(&inner), tape, options)
+                .map_err(|e| format!("the tape was refused: {}", e.0))?;
+            Some(Arc::new(replay))
+        }
+    };
+    let evaluated: Arc<dyn Host> = match &tape {
+        Some(tape) => Arc::clone(tape) as Arc<dyn Host>,
+        None => inner,
+    };
+    let mut evaluation = ::ratio::evaluate_with(
         Arc::clone(&program.prepared),
         entry,
         vec![turn_value(input)?],
         limits,
         cancel,
         &session,
-        dyn_host,
+        evaluated,
     )
     .map_err(|e| format!("{}: the turn could not start: {e}", program.name))?;
+    if let Some(store) = &extras.store {
+        evaluation = evaluation.with_store(Arc::clone(store));
+    }
+    if let Some(tape) = &tape {
+        evaluation = evaluation.with_tape(Arc::clone(tape) as Arc<dyn Tape>);
+    }
     let finished = evaluation.await;
+    let recorded = match (&extras.tape, &tape) {
+        (Some(TapeMode::Record { .. }), Some(tape)) => Some(tape.tape()),
+        _ => None,
+    };
     let mut notices = finished.notices.clone();
     notices.extend(host.take_notices());
     let reply = match &finished.outcome {
@@ -105,5 +179,6 @@ pub async fn run_turn(
         reply,
         notices,
         steps: finished.steps,
+        tape: recorded,
     })
 }

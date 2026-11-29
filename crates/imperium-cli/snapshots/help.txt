@@ -3920,6 +3920,15 @@ Options:
       --model-alias <NAME=TARGET>
           A model name the harness uses, resolved to this run's own endpoint: `<name>=root` (the root model) or `<name>=<base url>#<model id>` (another model at the same endpoint); repeatable. Never a model of your catalogue or another endpoint
 
+      --ratio-tape <FILE>
+          Record the harness's turn to this tape file, or replay it from the file (`--ratio-tape-mode`). A replay calls no model and answers every effect from the tape; a tape whose contents changed since it was written is refused
+
+      --ratio-tape-mode <RATIO_TAPE_MODE>
+          What `--ratio-tape` does: record the turn, or replay it
+          
+          [default: record]
+          [possible values: record, replay]
+
       --cost-ceiling <USD>
           Stop before the next model call once this much has been spent, in US dollars. Needs prices (`--price-in` and `--price-out`)
 

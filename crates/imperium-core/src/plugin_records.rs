@@ -385,7 +385,7 @@ fn walk(
 /// Opens `path` for reading without following a link at its last part: `O_NOFOLLOW` on Unix, and on
 /// Windows the reparse point itself (which is then refused), so a file swapped for a link after the
 /// walk is an error rather than a read of what it points to.
-fn open_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
