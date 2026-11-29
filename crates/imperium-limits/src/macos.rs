@@ -161,8 +161,11 @@ impl Monitor {
     }
 
     /// The unit's processes: its group, every process seen in it before that still runs (same
-    /// start time), and the descendants of all of them.
-    fn members(&mut self) -> Vec<(i32, u64)> {
+    /// start time), and the descendants of all of them. A process whose start time cannot be read
+    /// (one owned by another user, say) is still a member, with no start time: it is counted and
+    /// its memory must be read, but it is not tracked across polls or signalled on its own, since
+    /// a reused id could not be told from it.
+    fn members(&mut self) -> Vec<(i32, Option<u64>)> {
         let mut seeds: Vec<i32> = group_pids(self.os.pgid);
         seeds.extend(
             self.known
@@ -182,28 +185,27 @@ impl Monitor {
                 break;
             }
         }
-        let members: Vec<(i32, u64)> = set
+        let members: Vec<(i32, Option<u64>)> = set
             .into_iter()
-            .filter_map(|pid| Some((pid, started(pid)?)))
+            .filter_map(|pid| {
+                let start = started(pid);
+                (start.is_some() || !gone(pid)).then_some((pid, start))
+            })
             .collect();
-        self.known = members.iter().copied().collect();
+        self.known = members
+            .iter()
+            .filter_map(|&(pid, start)| Some((pid, start?)))
+            .collect();
         members
     }
 
     pub(crate) fn check(&mut self) -> Option<(Limit, u64)> {
         let members = self.members();
         let caps = self.os.caps;
-        let mut memory = 0_u64;
-        for &(pid, _) in &members {
-            match footprint(pid) {
-                Some(bytes) => memory += bytes,
-                // Listed and still running but unreadable: stopped, not left unmeasured.
-                None if caps.memory_bytes.is_some() && exists(pid) => {
-                    return Some((Limit::Unmeasured, 0));
-                }
-                None => {}
-            }
-        }
+        let Some(memory) = total_memory(&members, caps.memory_bytes.is_some(), footprint, gone)
+        else {
+            return Some((Limit::Unmeasured, 0));
+        };
         let processes = u32::try_from(members.len()).unwrap_or(u32::MAX);
         self.os.shared.sample(memory, processes, 0);
         if let Some(cap) = caps.memory_bytes.filter(|&cap| memory > cap) {
@@ -229,7 +231,9 @@ impl Monitor {
                 let _ = rustix::process::kill_process_group(pgid, signal);
             }
             for &(pid, start) in &members {
-                signal_checked(pid, start, signal);
+                if let Some(start) = start {
+                    signal_checked(pid, start, signal);
+                }
             }
         }
     }
@@ -253,7 +257,9 @@ impl Monitor {
                 break;
             }
             for (pid, start) in members {
-                signal_checked(pid, start, Signal::KILL);
+                if let Some(start) = start {
+                    signal_checked(pid, start, Signal::KILL);
+                }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -268,8 +274,33 @@ fn signal_checked(pid: i32, start: u64, signal: Signal) {
     }
 }
 
-fn exists(pid: i32) -> bool {
-    Pid::from_raw(pid).is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
+/// Whether `pid` is certainly gone: probing it says no such process (a process owned by another
+/// user answers "not permitted", so it is not gone).
+fn gone(pid: i32) -> bool {
+    Pid::from_raw(pid).is_none_or(|pid| {
+        rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
+    })
+}
+
+/// The memory the members use together, or `None` when a memory cap is set and one member that is
+/// not gone cannot be read: the unit is then stopped, not left unmeasured. A member with no start
+/// time is such a member whenever its use cannot be read. `read` gives a member's footprint and
+/// `gone` whether it has exited.
+fn total_memory(
+    members: &[(i32, Option<u64>)],
+    capped: bool,
+    read: impl Fn(i32) -> Option<u64>,
+    gone: impl Fn(i32) -> bool,
+) -> Option<u64> {
+    let mut memory = 0_u64;
+    for &(pid, _) in members {
+        match read(pid) {
+            Some(bytes) => memory += bytes,
+            None if capped && !gone(pid) => return None,
+            None => {}
+        }
+    }
+    Some(memory)
 }
 
 /// When `pid` started (microseconds since the epoch), or `None` when it is gone.
@@ -420,5 +451,19 @@ mod tests {
         assert!(resident_bytes(me).is_some_and(|bytes| bytes > 0));
         let pgid = rustix::process::getpgid(None).unwrap();
         assert!(group_pids(pgid.as_raw_nonzero().get()).contains(&me));
+    }
+
+    #[test]
+    fn a_member_whose_info_cannot_be_read_is_unmeasured_under_a_memory_cap() {
+        // Pid 2 has no start time and no readable footprint, as a process of another user.
+        let members = [(1, Some(10)), (2, None)];
+        let read = |pid| (pid == 1).then_some(4096);
+        assert_eq!(total_memory(&members, true, read, |_| false), None);
+        // Without a memory cap nothing needs reading.
+        assert_eq!(total_memory(&members, false, read, |_| false), Some(4096));
+        // One that exited meanwhile is not a failure.
+        assert_eq!(total_memory(&members, true, read, |pid| pid == 2), Some(4096));
+        // The readable ones add up.
+        assert_eq!(total_memory(&[(1, Some(10))], true, read, |_| false), Some(4096));
     }
 }
