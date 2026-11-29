@@ -268,6 +268,8 @@ mod platform {
             let mut command = wide(OsStr::new(command));
             let mut info = PROCESS_INFORMATION::default();
             set_inherit(handles, true)?;
+            #[cfg(test)]
+            tests::before_create(handles);
             // SAFETY: every pointer is valid and outlives the call; `command` is writable as the
             // call requires; the attribute list names only inheritable handles we own.
             let created = unsafe {
@@ -344,7 +346,100 @@ mod platform {
     #[cfg(test)]
     mod tests {
         use super::quote;
-        use std::ffi::OsStr;
+        use std::cell::{Cell, RefCell};
+        use std::ffi::{OsStr, OsString};
+        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::CommandExt;
+        use std::path::PathBuf;
+        use std::ptr;
+
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
+        };
+        use windows_sys::Win32::System::Threading::{
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess,
+        };
+
+        thread_local! {
+            /// Whether `before_create` starts its unrelated child (only for the test below, on
+            /// its own thread; other tests launching browsers are not touched).
+            static PROBING: Cell<bool> = const { Cell::new(false) };
+            /// The daemon's handles it checked, and those the unrelated child also held.
+            static CHECKED: Cell<usize> = const { Cell::new(0) };
+            static LEAKED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+        }
+
+        fn cmd() -> PathBuf {
+            let root =
+                std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
+            PathBuf::from(root).join("System32").join("cmd.exe")
+        }
+
+        /// Called just before the browser's `CreateProcessW` with the daemon's handles to the
+        /// browser's pipe ends and log: the moment another thread's spawn would race it. Starts
+        /// an unrelated child the way the rest of the daemon does (Rust's `Command`, which
+        /// inherits every inheritable handle), suspended, and records which of `handles` it
+        /// holds: a handle it inherited has the same value and names the same object.
+        pub(super) fn before_create(handles: &[HANDLE]) {
+            if !PROBING.get() {
+                return;
+            }
+            let mut child = std::process::Command::new(cmd())
+                .args(["/c", "exit"])
+                .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
+                .spawn()
+                .expect("the unrelated child starts");
+            let process = child.as_raw_handle();
+            for handle in handles {
+                let mut copy: HANDLE = ptr::null_mut();
+                // SAFETY: `process` is the child's handle (full access), `copy` a valid
+                // out-pointer; a value the child does not hold fails harmlessly.
+                let held = unsafe {
+                    DuplicateHandle(
+                        process,
+                        *handle,
+                        GetCurrentProcess(),
+                        &raw mut copy,
+                        0,
+                        0,
+                        DUPLICATE_SAME_ACCESS,
+                    )
+                } != 0;
+                if held {
+                    // SAFETY: two open handles.
+                    let same = unsafe { CompareObjectHandles(copy, *handle) } != 0;
+                    // SAFETY: `copy` was just made here and is closed once.
+                    unsafe { CloseHandle(copy) };
+                    if same {
+                        LEAKED.with_borrow_mut(|leaked| leaked.push(*handle as usize));
+                    }
+                }
+                CHECKED.set(CHECKED.get() + 1);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        #[test]
+        fn a_child_started_while_the_browser_starts_inherits_none_of_its_pipe() {
+            let dir = tempfile::tempdir().unwrap();
+            let log = std::fs::File::create(dir.path().join("log")).unwrap();
+            PROBING.set(true);
+            let launched = super::super::spawn(&cmd(), &["/c".into(), "exit".into()], log);
+            PROBING.set(false);
+            let (process, pipe) = launched.expect("the stand-in browser starts");
+            drop((process, pipe));
+            assert_eq!(
+                CHECKED.get(),
+                3,
+                "the probe did not run before the browser's start"
+            );
+            let leaked = LEAKED.take();
+            assert!(
+                leaked.is_empty(),
+                "a child started meanwhile inherited the browser's pipe or log handles {leaked:?}"
+            );
+        }
 
         #[test]
         fn arguments_are_quoted_for_the_c_runtime() {
