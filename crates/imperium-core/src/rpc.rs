@@ -135,6 +135,7 @@ use imperium_protocol::workspaces::{
 mod access;
 #[cfg(any(test, feature = "testing"))]
 pub use access::treat_every_caller_as_the_user_for_tests;
+pub(crate) use sessions::widening_permissions;
 mod config;
 mod connectors;
 mod environments;
@@ -1324,6 +1325,111 @@ mod tests {
             json!({"environment_id": env_id}),
         ));
         assert_eq!(error_code(&mine), None, "{:?}", mine.response);
+    }
+
+    /// The session.create gate cannot be stepped around: a token holder may not start or steer a
+    /// turn in an existing session that reaches further than a plain one (here, one in an
+    /// environment with an allow rule of its own), nor resume it, nor start an agent's suggested
+    /// work, run a schedule or message a project agent; it still may in a plain session. Server
+    /// mode cannot be set over the protocol (it is read only from the environment).
+    #[tokio::test]
+    async fn turns_in_a_wider_session_are_the_users_own() {
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let state = Arc::clone(&user.state);
+        let wide = tempfile::tempdir().unwrap();
+        let env = result_of(&user.handle_text(&request(
+            2,
+            EnvironmentCreate::NAME,
+            json!({"name": "Wide", "folders": [wide.path()],
+                   "permissions": {"grants": [], "rules": [{"tool": "read_file", "action": "allow"}]}}),
+        )));
+        let env_id = env["id"].as_str().unwrap().to_string();
+        let created = result_of(&user.handle_text(&request(
+            3,
+            SessionCreate::NAME,
+            json!({"environment_id": env_id}),
+        )));
+        let session = created["session_id"].as_str().unwrap().to_string();
+        let plain_dir = tempfile::tempdir().unwrap();
+        let plain = result_of(&user.handle_text(&request(
+            4,
+            SessionCreate::NAME,
+            json!({"project_dir": plain_dir.path()}),
+        )));
+        let plain = plain["session_id"].as_str().unwrap().to_string();
+
+        let mut loopback = Connection::new(Arc::clone(&state));
+        loopback.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        for (id, (method, params)) in (10..).zip([
+            (
+                SessionSend::NAME,
+                json!({"session_id": session, "text": "go"}),
+            ),
+            (
+                SessionBuiltin::NAME,
+                json!({"session_id": session, "command": "init"}),
+            ),
+            (
+                SessionControl::NAME,
+                json!({"session_id": session, "action": "resume_now"}),
+            ),
+            (
+                SessionControl::NAME,
+                json!({"session_id": session, "action": "resume"}),
+            ),
+            (
+                InitiativeStart::NAME,
+                json!({"environment_id": env_id, "agent_id": "a", "suggestion_id": "s"}),
+            ),
+            (ScheduleRun::NAME, json!({"id": "nightly"})),
+            (
+                ProjectMessage::NAME,
+                json!({"project": wide.path(), "text": "go"}),
+            ),
+        ]) {
+            let handled = settle(loopback.handle_text(&request(id, method, params.clone()))).await;
+            assert_eq!(
+                error_code(&handled),
+                Some(codes::FORBIDDEN),
+                "{method} {params}"
+            );
+        }
+        // A plain session is anyone's to message, as before.
+        let sent = loopback.handle_text(&request(
+            30,
+            SessionSend::NAME,
+            json!({"session_id": plain, "text": "hello"}),
+        ));
+        assert_ne!(
+            error_code(&sent),
+            Some(codes::FORBIDDEN),
+            "{:?}",
+            sent.response
+        );
+        // The user's own process still messages the wider one.
+        let mine = user.handle_text(&request(
+            31,
+            SessionSend::NAME,
+            json!({"session_id": session, "text": "go"}),
+        ));
+        assert_ne!(
+            error_code(&mine),
+            Some(codes::FORBIDDEN),
+            "{:?}",
+            mine.response
+        );
+        // Server mode is not a setting the protocol can change.
+        let server = user.handle_text(&request(
+            32,
+            ConfigSet::NAME,
+            json!({"key": "daemon.server", "value": true}),
+        ));
+        assert_eq!(error_code(&server), Some(codes::INVALID_PARAMS));
+        assert!(!state.settings().daemon.server);
     }
 
     /// The user-only access calls: each hands out or changes a way into this machine.

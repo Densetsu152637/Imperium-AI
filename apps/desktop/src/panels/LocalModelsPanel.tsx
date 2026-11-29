@@ -5,7 +5,7 @@
 // switch at the top turns them on, and until then everything stays listed, shown as off, and
 // nothing downloads, installs or starts (models/localModels.ts).
 
-import { invoke } from "@tauri-apps/api/core";
+import { userCaller } from "../daemon/userCall";
 import { Check, Download, FlaskConical, RefreshCw, Search, SlidersHorizontal, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent, type RefObject } from "react";
 import type {
@@ -66,7 +66,7 @@ const gib = (bytes: number): string => `${(bytes / GIB).toFixed(1)} GiB`;
  * agent's, a mod's, a phone's, or one over TCP.
  */
 const userCall = <T,>(method: "runtime.install" | "runtime.update" | "runtime.update_external" | "runtime.set_server", params: unknown): Promise<T> =>
-  invoke<T>("runtime_user_call", { method, params });
+  userCaller.call<T>(method, params);
 
 /**
  * How the model runs, from the daemon's plan under its settings (live values while loaded):

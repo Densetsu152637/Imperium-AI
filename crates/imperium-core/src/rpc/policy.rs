@@ -40,7 +40,9 @@ impl Connection {
             InitiativeGet::NAME => call::<InitiativeGet>(c.params.take(), |params| {
                 crate::initiative::get(&self.state, params)
             }),
+            // Starting an agent's suggested work runs that persistent agent: the user's own call.
             InitiativeStart::NAME => call::<InitiativeStart>(c.params.take(), |params| {
+                self.user_only_widening(false, "start an agent's suggested work")?;
                 crate::initiative::start_suggestion(&self.state, params)
             }),
             InitiativeDismiss::NAME => call::<InitiativeDismiss>(c.params.take(), |params| {
@@ -65,6 +67,8 @@ impl Connection {
             }),
             ProjectMessage::NAME => {
                 call::<ProjectMessage>(c.params.take(), |params: ProjectMessageParams| {
+                    // A project agent runs on its own: telling it what to do is the user's call.
+                    self.user_only_widening(false, "message a project agent")?;
                     Ok(ProjectMessageResult {
                         delivered: self
                             .state
@@ -115,6 +119,9 @@ impl Connection {
             }),
             ScheduleRun::NAME => {
                 call::<ScheduleRun>(c.params.take(), |params: ScheduleRunParams| {
+                    // A schedule runs unattended, with what it was set up to do: running one now
+                    // is the user's own call.
+                    self.user_only_widening(false, "run a schedule now")?;
                     let scheduler = self.state.scheduler().ok_or_else(|| {
                         ErrorObject::new(codes::INTERNAL_ERROR, "the scheduler is not running")
                     })?;

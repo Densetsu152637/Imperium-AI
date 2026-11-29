@@ -446,6 +446,15 @@ pub fn set_user_setting(
     env: impl IntoIterator<Item = (String, String)>,
 ) -> Result<SettingState, SetError> {
     let def = setting(key).ok_or_else(|| SetError::UnknownKey(key.to_string()))?;
+    if crate::layers::ENVIRONMENT_ONLY_SETTINGS.contains(&key) {
+        return Err(SetError::InvalidValue {
+            key: key.to_string(),
+            message: format!(
+                "{key} is read only from the environment (IMPERIUM_{}), never from a file, so it                  cannot be set here",
+                key.to_ascii_uppercase().replace('.', "__")
+            ),
+        });
+    }
     let new = match value {
         Json::Null => None,
         value => Some(
@@ -684,6 +693,42 @@ mod tests {
     fn entry(paths: &Paths, key: &str, env: &[(&str, &str)]) -> SettingState {
         let config = load(paths, None, owned(env)).unwrap();
         describe_key(&config, key).unwrap()
+    }
+
+    /// Server mode is read only from the environment: a user file turning it on is ignored (and
+    /// named in the warnings), `config.set` of it is refused, and the environment still turns it
+    /// on whatever the file says.
+    #[test]
+    fn server_mode_is_read_only_from_the_environment() {
+        let (_home, paths) = home();
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(
+            paths.user_config_file(),
+            "[daemon]
+server = true
+",
+        )
+        .unwrap();
+        let config = load(&paths, None, owned(&[])).unwrap();
+        assert!(!config.settings().unwrap().daemon.server);
+        assert!(
+            config
+                .warnings()
+                .iter()
+                .any(|warning| warning.contains("daemon.server") && warning.contains("environment")),
+            "{:?}",
+            config.warnings()
+        );
+        let refused = set_user_setting(&paths, "daemon.server", &Json::from(true), []).unwrap_err();
+        assert!(refused.to_string().contains("environment"), "{refused}");
+        assert_eq!(
+            std::fs::read_to_string(paths.user_config_file()).unwrap(),
+            "[daemon]
+server = true
+"
+        );
+        let config = load(&paths, None, owned(&[("IMPERIUM_DAEMON__SERVER", "true")])).unwrap();
+        assert!(config.settings().unwrap().daemon.server);
     }
 
     fn owned(env: &[(&str, &str)]) -> Vec<(String, String)> {

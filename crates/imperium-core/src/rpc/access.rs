@@ -24,6 +24,7 @@ pub(super) const WIDENING_SETTINGS: &[&str] = &[
     "github.autofix.push",
     "github.autofix.comment",
     "github.automerge.allowed",
+    "github.session_gh",
 ];
 
 /// Whether `key` is one of `groups` or inside one. Setting keys are matched exactly by the
@@ -128,6 +129,18 @@ impl Connection {
     /// finishes "a paired device cannot ...".
     pub(super) fn user_only(&self, what: &str) -> Result<(), ErrorObject> {
         self.user_or_phone(false, what)
+    }
+
+    /// [`Self::user_only_widening`] for a call that starts or steers a turn in session `id`, when
+    /// that session reaches further than a plain one
+    /// ([`crate::DaemonState::session_reaches_further`]): a persistent or project agent's session,
+    /// one bound to an agent, or one in an environment whose own permissions allow more. A plain
+    /// session stays open, since every answer in it is the user's own.
+    pub(super) fn steering_gate(&self, id: &str, what: &str) -> Result<(), ErrorObject> {
+        if self.state.session_reaches_further(id) {
+            self.user_only_widening(false, what)?;
+        }
+        Ok(())
     }
 
     /// The gate of every call that approves, escalates or widens what agents may do (a

@@ -158,7 +158,7 @@ import { useLaunchFocus, useWindows } from "./shared/useWindows";
 import { Badge } from "./components/Badge";
 import { IconButton } from "./components/IconButton";
 import { Menu } from "./components/Menu";
-import { userCaller, widensRules } from "./daemon/userCall";
+import { attachDaemon, userCaller, widensRules } from "./daemon/userCall";
 
 let migrating: Promise<EnvironmentInfo[]> | null = null;
 
@@ -345,6 +345,7 @@ export function App() {
     const attempt = ++generation.current;
     current.current?.close();
     current.current = null;
+    attachDaemon(null);
     setStatus({ kind: "connecting" });
     try {
       const target = connection ?? (await findDaemon(!isDetached && loadSettings().autoStartDaemon));
@@ -358,6 +359,8 @@ export function App() {
         return;
       }
       current.current = client;
+      // The app's own connection makes the user-only calls; it names this daemon on each one.
+      attachDaemon(target);
       if (connection) rememberDevConnection(connection);
       // Events that arrive while sessions are being restored wait here, then apply in order.
       let pending: SessionEventParams[] | null = [];
@@ -834,11 +837,12 @@ export function App() {
   const runBuiltin = (command: BuiltinCommand, args: string) => {
     if (!client || !selected) return;
     const params = builtinParams(selected, command, args);
-    client.call("session.builtin", params).catch((error: unknown) => {
+    const caller = turnCaller(selected, client);
+    caller.call("session.builtin", params).catch((error: unknown) => {
       const stop = budgetStop(error);
       // A used-up budget that asks first: go ahead only when the user confirms.
       if (stop?.action === "ask" && window.confirm(stop.message)) {
-        client.call("session.builtin", { ...params, confirm_budget: true }).catch(report);
+        caller.call("session.builtin", { ...params, confirm_budget: true }).catch(report);
       } else if (!stop || stop.action === "block") {
         report(error);
       }
@@ -854,6 +858,19 @@ export function App() {
    * first output (waits.ts); when a used-up budget asks first, that line asks instead and
    * [`answerBudget`] sends it again confirmed or drops it. A blocking budget is reported.
    */
+  /**
+   * The connection a turn in `sessionId` is started or steered on: the app's own (`userCaller`)
+   * for a session that reaches further than a plain one (a persistent or agent-started session, or
+   * one in an environment whose own permissions allow more), which the daemon answers only to the
+   * user's own process; else the webview's.
+   */
+  const turnCaller = (sessionId: string, daemon: Pick<DaemonClient, "call">) => {
+    const summary = sessionsRef.current[sessionId]?.summary;
+    const env = summary ? environmentById(environments, summary.environment_id ?? "") : null;
+    const further = !!summary && (summary.persistent || !!summary.started_by || widensRules(env?.permissions));
+    return further ? userCaller : daemon;
+  };
+
   const sendWithBudget = async (daemon: DaemonClient, params: SessionSendParams) => {
     const id = params.session_id;
     const current = sessionsRef.current[id];
@@ -861,7 +878,7 @@ export function App() {
     const starts = params.mode !== "steer" && (!current || !current.busy);
     if (starts) changeSession(id, (session) => markSent(session, params.text));
     try {
-      await daemon.call("session.send", params);
+      await turnCaller(id, daemon).call("session.send", params);
     } catch (error) {
       const stop = budgetStop(error);
       if (stop?.action === "ask") {
@@ -884,7 +901,7 @@ export function App() {
     }
     changeSession(id, (session) => updateSent(session, null));
     const params: SessionSendParams = { session_id: id, text: sent.text, mode: "queue", confirm_budget: true };
-    client.call("session.send", params).catch((error: unknown) => {
+    turnCaller(id, client).call("session.send", params).catch((error: unknown) => {
       changeSession(id, (session) => updateSent(session, undefined));
       report(error);
     });
@@ -927,7 +944,7 @@ export function App() {
       agent_id: agentId,
       ...(attachments.length > 0 ? { attachments } : {}),
     };
-    client.call("session.send", params).catch((error: unknown) => {
+    turnCaller(selected, client).call("session.send", params).catch((error: unknown) => {
       if (finishedMeanwhile(error)) void followUp();
       else report(error);
     });
@@ -953,7 +970,7 @@ export function App() {
   const resumeAgent = (agentId: string, text: string): Promise<unknown> => {
     if (!client || !selected) return Promise.reject(new Error("Not connected to imperium-core."));
     const params: SessionAgentResumeParams = { session_id: selected, agent_id: agentId, text };
-    return client.call("session.agent_resume", params).catch((error: unknown) => {
+    return turnCaller(params.session_id, client).call("session.agent_resume", params).catch((error: unknown) => {
       report(error);
       throw error;
     });
@@ -976,7 +993,7 @@ export function App() {
   const askAgent = (agentId: string, question: string): Promise<unknown> => {
     if (!client || !selected) return Promise.reject(new Error("Not connected to imperium-core."));
     const params: SessionAgentAskParams = { session_id: selected, agent_id: agentId, question };
-    return client.call("session.agent_ask", params).catch((error: unknown) => {
+    return turnCaller(params.session_id, client).call("session.agent_ask", params).catch((error: unknown) => {
       report(error);
       throw error;
     });
@@ -1018,10 +1035,14 @@ export function App() {
       model: null,
       ...params,
     };
-    // A permission mode change is the user's own call (the app's own connection); the rest is not.
+    // A permission mode change is the user's own call (the app's own connection), and so is
+    // resuming a session that reaches further than a plain one; the rest is not.
+    const resumes = full.action === "resume" || full.action === "resume_now" || full.action === "unarchive";
     return full.action === "set_permission_mode"
       ? userCaller.call<SessionControlResult>("session.control", full)
-      : client.call<SessionControlResult>("session.control", full);
+      : resumes
+        ? turnCaller(sessionId, client).call<SessionControlResult>("session.control", full)
+        : client.call<SessionControlResult>("session.control", full);
   };
 
   const setResumePolicy = async (policy: ResumePolicy) => {

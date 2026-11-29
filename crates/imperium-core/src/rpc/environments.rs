@@ -64,6 +64,10 @@ impl Connection {
                     if p.permissions.is_some() {
                         self.user_only_widening(false, "set an environment's permission rules")?;
                     }
+                    // The deprecated `persistent_agent` adds an agent, as `agent_create` does.
+                    if p.persistent_agent == Some(true) {
+                        self.user_only_widening(false, "add a persistent agent")?;
+                    }
                     let env = envs.create(p).map_err(failed)?;
                     self.state.sync_environment_agent(&env.id);
                     Ok(envs.get(&env.id).unwrap_or(env))
@@ -73,6 +77,9 @@ impl Connection {
                 call::<EnvironmentUpdate>(params, |p: EnvironmentUpdateParams| {
                     if p.permissions.is_some() {
                         self.user_only_widening(false, "change an environment's permission rules")?;
+                    }
+                    if p.persistent_agent == Some(true) {
+                        self.user_only_widening(false, "add a persistent agent")?;
                     }
                     let id = p.id.clone();
                     let renamed = p.name.is_some();

@@ -70,10 +70,15 @@ impl Connection {
                 call_later::<SessionControl, _>(c.params.take(), c.later, |params| {
                     // A session's permission mode says what it may do without asking: changing
                     // it (to `full`, say) is the user's own call. The other actions stay open.
-                    let admitted = if params.action == "set_permission_mode" {
-                        self.user_only_widening(false, "change a session's permission mode")
-                    } else {
-                        Ok(())
+                    let admitted = match params.action.as_str() {
+                        "set_permission_mode" => {
+                            self.user_only_widening(false, "change a session's permission mode")
+                        }
+                        // Resuming starts the session's turns again, as a message would.
+                        "resume" | "resume_now" | "unarchive" => {
+                            self.steering_gate(&params.session_id, "resume this session")
+                        }
+                        _ => Ok(()),
                     };
                     let work = self.control(params);
                     async move {
@@ -189,6 +194,7 @@ impl Connection {
             }
             SessionAgentResume::NAME => {
                 call::<SessionAgentResume>(c.params.take(), |params: SessionAgentResumeParams| {
+                    self.steering_gate(&params.session_id, "give a subagent a follow-up")?;
                     let model = self
                         .session(&params.session_id)?
                         .resume_agent(&params.agent_id, params.text)
@@ -296,7 +302,8 @@ impl Connection {
                 c.params.take(),
                 c.later,
                 |params: SessionAgentAskParams| {
-                    let session = self.session(&params.session_id);
+                    let admitted = self.steering_gate(&params.session_id, "ask an agent");
+                    let session = admitted.and_then(|()| self.session(&params.session_id));
                     async move {
                         let answer = session?
                             .ask_knowledge(&params.agent_id, &params.question, params.timeout_s)
@@ -925,6 +932,7 @@ impl Connection {
         args: &str,
         confirm_budget: Option<bool>,
     ) -> Result<SessionSendResult, ErrorObject> {
+        self.steering_gate(&session_id, "start a turn in this session")?;
         let text = builtin_text(command, args);
         self.send_message(SessionSendParams {
             session_id,
@@ -938,6 +946,9 @@ impl Connection {
 
     /// `session.send`, also what `session.init` sends.
     fn send_message(&self, params: SessionSendParams) -> Result<SessionSendResult, ErrorObject> {
+        // A turn in a persistent agent's session, an agent-bound one or one in an environment
+        // whose own permissions allow more is the user's own to start or steer.
+        self.steering_gate(&params.session_id, "send a message to this session")?;
         let session = self.session(&params.session_id)?;
         // A message that starts a turn waits on the session's budgets; steering
         // joins a running turn, which always finishes.
@@ -989,7 +1000,9 @@ pub(super) fn builtin_text(command: BuiltinCommand, args: &str) -> String {
 
 /// Whether an environment's own permissions allow more than the user's rules alone: a path grant
 /// or an allow rule (deny and ask rules only narrow).
-fn widening_permissions(permissions: &imperium_protocol::permissions::PermissionSet) -> bool {
+pub(crate) fn widening_permissions(
+    permissions: &imperium_protocol::permissions::PermissionSet,
+) -> bool {
     !permissions.grants.is_empty()
         || permissions
             .rules
