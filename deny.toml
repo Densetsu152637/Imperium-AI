@@ -76,4 +76,6 @@ wildcards = "allow"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+# Ratio (the harness language) is not on crates.io: its release tag, pinned by
+# scripts/ci/check-ratio-pin.sh to harnesses/RATIO_REV (docs/plans/ratio-host.md, D1).
+allow-git = ["https://github.com/Densetsu152637/Ratio"]
