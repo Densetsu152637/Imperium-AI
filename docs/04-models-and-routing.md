@@ -213,6 +213,28 @@ desktop shows a card ([07](07-desktop-ui.md)); `imperium chat` prints the sugges
 
 ## Runtimes
 
+**Agents cannot install, update or switch a runtime on their own.** Run by an agent, `imperium
+runtime install|update|remove|use` (also `runtime vllm setup|remove`) and `imperium config
+set|unset` of the `runtime.*` keys that name a binary, a path, extra arguments, a version, an
+image or the update policy are on the [safety floor](05-tools-and-isolation.md): they ask the
+user every time in every permission mode, and an allow rule does not lift it. File tools asking
+to write under `<data>/runtimes` (the installed builds and the managed vLLM environment), or
+under a build `runtime.update` installed beside a `llama-server` the user keeps outside
+Imperium's folders, are refused outright, and a command that names either folder asks every
+time (written as an absolute path: a relative path, `~`, `%APPDATA%` or a variable is not seen);
+the OS and container tiers mount that build read-only. `imperium runtime install|update|use`
+write nothing themselves: the daemon downloads, installs and switches (`--build` included), and
+only for the user's own process, so a script, an alias or a copied `imperium` run by an agent
+gets the same refusal. `imperium runtime vllm setup|remove` run in the command's own process and
+refuse when it, or a process it descends from, carries the daemon's spawned mark. Under the `policy` tier the floor's reading of command text is a best-effort speed bump that a command obfuscated far enough can get past. The daemon's user-only checks above read no command text, so spelling tricks do not pass them, but they are guards that decide from process ancestry and the spawned mark, not boundaries: a process an agent detaches outside its own tree with the mark cleared is not caught. The only boundary is the OS or container isolation tier, which becomes the default (see [what holds](05-tools-and-isolation.md#what-holds-and-what-is-a-speed-bump)). Limits: interpreters and scripts (`python -c "import subprocess; …"`) are unseen by the
+floor; the daemon RPC through a `run_command` that reads the endpoint file under the policy tier
+is a residual; and a launch-time hash check of the binary against its install record is a
+residual too (roadmap: a manifest of the executable plus the libraries it loads). `status`,
+`candidates`, `vllm status` and `ncm status` stay unfloored (`status` also runs the daily,
+cached `runtime.check_update`, which downloads nothing). The daemon's `config.set` of those keys,
+and `runtime.install`, `runtime.update` and `runtime.set_server`, are refused unless the caller
+is a process of the user's own on the local socket.
+
 **Implemented:** `imperium runtime install [--pack <id>] [--yes]` (and `runtime.install`,
 *Install llama.cpp* in the app) installs llama.cpp's own release build from
 [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp/releases): the latest release, or,
@@ -332,22 +354,24 @@ llama.cpp has no updater of its own, so Imperium updates it, only when the user 
   keep the old build; new loads use the new one. The old build stays for rollback
   (`imperium runtime use --build <old>`, which switches back without downloading) and at most
   two builds are kept: the one in use and the one before it.
-- **Who may start it.** `runtime.install`, `runtime.update` and `runtime.set_server` are
-  answered only to a process of the user's own on the local socket (the same check as an
+- **Who may start it.** `runtime.install`, `runtime.update`, `runtime.update_external` and
+  `runtime.set_server` are answered only to a process of the user's own on the local socket (the same check as an
   extension grant, `peer::may_grant`): not an agent's shell, a mod, a paired phone, a connection
   over TCP, or a server. The desktop app makes these calls itself (`runtime_user_call`), and the
   CLI from the user's own terminal. An agent's `imperium runtime install|update|use` (a path or
   `--build`) and `runtime vllm setup` ask the person through the safety floor. What the user
   approves is a release: the daemon installs exactly that release (`release` in the call) and
   refuses when the latest has changed since the approval, and the prompt shows each file's
-  SHA-256 as the release lists it. (#330 overlaps here; this gate stays when it lands.)
+  SHA-256 as the release lists it.
 - **A `llama-server` of the user's own** (`runtime.llamacpp.custom_path`, outside Imperium's
   folders, in a folder named like `b12823` or `llama-...`): `runtime.update` downloads the
   latest verified release into a *sibling* folder in the same parent (for
   `D:/AI-Models/llama.cpp/b12823/bin/llama-server.exe` that is
   `D:/AI-Models/llama.cpp/b12900/bin/llama-server.exe`), smoke-tests it as above, and only then
   points `custom_path` at it. The folder the user named is never written to, replaced or
-  deleted, and a sibling that already exists is never replaced (the update stops). A
+  deleted, and a sibling that already exists is never replaced (the update stops). The new
+  build is Imperium's own from then on: file tools never write into it and a command that names
+  it asks, as for `<data>/runtimes`. A
   `llama-server` in a folder not named like a llama.cpp build has no sibling to use; the
   refusal says to run `imperium runtime use` (no path) to go back to Imperium's own build.
 - **Package-manager installs** (winget `ggml.llamacpp`, scoop, Chocolatey, Homebrew): when the
