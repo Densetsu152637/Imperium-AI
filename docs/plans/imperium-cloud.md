@@ -290,10 +290,9 @@ repository, [O10](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/doc
   day, week and month; the cloud caps (read from `GET /v1/account/limits`) next to the local
   caps; the data policy; a **Top up** button that opens the portal's checkout page in the system
   browser (that page itemises the credit, the payment and tax fees at cost, and Imperium's fee,
-  with a minimum top-up of A$25 or US$25, and at the first top-up offers auto top-up
-  pre-selected with a US$50 or account-currency-equivalent monthly maximum, which the user can
-  untick, a form the research of 2026-11-29 finds likely non-compliant and which awaits the
-  owner's answer, cloud plan O12; cloud plan 2.7); **Sign out**; and the disclosure ([1.8](#18-disclosure-in-the-app)).
+  with a minimum top-up of A$25 or US$25, and at the first top-up offers auto top-up as an
+  explicit, unticked opt-in with a pre-filled US$50 or account-currency-equivalent monthly
+  maximum, cloud plan O12 and 2.7); **Sign out**; and the disclosure ([1.8](#18-disclosure-in-the-app)).
 - **Subscription:** the relay tier is monthly only and starts with a 7-day free trial; Settings,
   Imperium Cloud shows the trial's end date and a one-click **Cancel trial** button that opens
   the processor's customer portal on its cancel step in the system browser, and the trial
