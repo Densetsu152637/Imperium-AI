@@ -187,10 +187,7 @@ impl Monitor {
         }
         let members: Vec<(i32, Option<u64>)> = set
             .into_iter()
-            .filter_map(|pid| {
-                let start = started(pid);
-                (start.is_some() || !gone(pid)).then_some((pid, start))
-            })
+            .filter_map(|pid| member(pid, started, gone))
             .collect();
         self.known = members
             .iter()
@@ -242,19 +239,25 @@ impl Monitor {
         None
     }
 
-    /// Whether any process of the unit is left.
+    /// Whether any process of the unit is left. A live member that cannot be read or signalled
+    /// (another user's process, say) keeps this true until the unit is stopped or a cap trips
+    /// (the L14 design): the unit is not finished while it runs.
     pub(crate) fn alive(&mut self) -> bool {
         !self.members().is_empty()
     }
 
     /// After the leader is reaped: kills every member whose start time still matches. Darwin has
     /// no pidfd, so a reuse between the check and the signal is a residual; a process that left
-    /// the group and was reparented before a poll saw it escapes (L4).
+    /// the group and was reparented before a poll saw it escapes (L4). Members with no start
+    /// time are reached through the group, whose id stays valid while any member exists.
     pub(crate) async fn kill_remaining(&mut self) {
         for _ in 0..50 {
             let members = self.members();
             if members.is_empty() {
                 break;
+            }
+            if let Some(pgid) = Pid::from_raw(self.os.pgid) {
+                let _ = rustix::process::kill_process_group(pgid, Signal::KILL);
             }
             for (pid, start) in members {
                 if let Some(start) = start {
@@ -275,10 +278,12 @@ fn signal_checked(pid: i32, start: u64, signal: Signal) {
 }
 
 /// Whether `pid` is certainly gone: probing it says no such process (a process owned by another
-/// user answers "not permitted", so it is not gone).
+/// user answers "not permitted", so it is not gone). A zombie has exited and holds no memory, so
+/// it counts as gone.
 fn gone(pid: i32) -> bool {
     Pid::from_raw(pid)
         .is_none_or(|pid| rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH))
+        || bsd_info(pid).is_some_and(|info| info.pbi_status == ZOMBIE)
 }
 
 /// The memory the members use together, or `None` when a memory cap is set and one member that is
@@ -302,8 +307,8 @@ fn total_memory(
     Some(memory)
 }
 
-/// When `pid` started (microseconds since the epoch), or `None` when it is gone.
-fn started(pid: i32) -> Option<u64> {
+/// `proc_pidinfo`'s BSD info for `pid`, or `None` when it cannot be read.
+fn bsd_info(pid: i32) -> Option<libc::proc_bsdinfo> {
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
     let size = libc::c_int::try_from(size_of::<libc::proc_bsdinfo>()).ok()?;
     // SAFETY: `info` is a buffer of exactly `size` bytes for the structure the call fills in.
@@ -320,12 +325,31 @@ fn started(pid: i32) -> Option<u64> {
         return None;
     }
     // SAFETY: the call filled the whole structure.
-    let info = unsafe { info.assume_init() };
+    Some(unsafe { info.assume_init() })
+}
+
+/// When `pid` started (microseconds since the epoch), or `None` when it cannot be read.
+fn started(pid: i32) -> Option<u64> {
+    let info = bsd_info(pid)?;
     Some(
         info.pbi_start_tvsec
             .saturating_mul(1_000_000)
             .saturating_add(info.pbi_start_tvusec),
     )
+}
+
+/// `pbi_status` of a zombie (`SZOMB` in `<sys/proc.h>`): exited, not yet reaped.
+const ZOMBIE: u32 = 5;
+
+/// The unit member for `pid` with its start time, or `None` when it is gone: a process whose
+/// start time cannot be read stays a member unless it is certainly gone.
+fn member(
+    pid: i32,
+    started: impl Fn(i32) -> Option<u64>,
+    gone: impl Fn(i32) -> bool,
+) -> Option<(i32, Option<u64>)> {
+    let start = started(pid);
+    (start.is_some() || !gone(pid)).then_some((pid, start))
 }
 
 /// Lists process ids with one of libproc's listing calls into a zeroed buffer. The calls return a
@@ -450,6 +474,14 @@ mod tests {
         assert!(resident_bytes(me).is_some_and(|bytes| bytes > 0));
         let pgid = rustix::process::getpgid(None).unwrap();
         assert!(group_pids(pgid.as_raw_nonzero().get()).contains(&me));
+    }
+
+    #[test]
+    fn a_member_with_no_start_time_stays_unless_it_is_gone() {
+        let none = |_| None;
+        assert_eq!(member(7, |_| Some(3), |_| false), Some((7, Some(3))));
+        assert_eq!(member(7, none, |_| false), Some((7, None)));
+        assert_eq!(member(7, none, |_| true), None);
     }
 
     #[test]
