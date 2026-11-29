@@ -1551,9 +1551,12 @@ async fn a_replacement_wake_that_times_out_on_a_pending_write_stops_and_runs_not
     world.arm(&session).await;
     drop(session);
     world.daemon.delete_session(&id, false).unwrap();
+    // The replacement's timeout also covers starting its session (checkpoints and the
+    // daemon's other git calls), which takes over a second on a slow Windows runner: the
+    // write must have asked before it runs out.
     imperium_core::review_testing::set_wake_timeout(
         &format!("replacement:{REPO}#7"),
-        Duration::from_secs(1),
+        Duration::from_secs(5),
     );
     comment(&world, "Add a newline.");
     while world.notices.try_recv().is_ok() {}
