@@ -40,10 +40,10 @@ pub struct ModelEntry {
 
 impl ModelEntry {
     /// Whether some route of the model can serve a request under `policy`: `zdr` needs a
-    /// zero-retention route, `no_training` a route that does not train, `standard` any route.
+    /// zero-retention route that does not train, `no_training` a route that does not train, `standard` any route.
     pub fn serves(&self, policy: DataPolicy) -> bool {
         self.data_policy.iter().any(|route| match policy {
-            DataPolicy::Zdr => route.zdr,
+            DataPolicy::Zdr => route.zdr && !route.trains_on_data,
             DataPolicy::NoTraining => !route.trains_on_data,
             DataPolicy::Standard => true,
         })
@@ -145,5 +145,8 @@ mod tests {
         let private = entry(vec![route(false, false), route(false, true)]);
         assert!(private.serves(DataPolicy::NoTraining));
         assert!(private.serves(DataPolicy::Zdr));
+        // A route that trains on data is never zero-retention, whatever it claims.
+        let contradictory = entry(vec![route(true, true)]);
+        assert!(!contradictory.serves(DataPolicy::Zdr));
     }
 }

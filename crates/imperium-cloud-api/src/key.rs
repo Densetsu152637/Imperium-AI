@@ -13,7 +13,9 @@
 use std::fmt;
 use std::str::FromStr;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::borrow::Cow;
+
+use serde::{Deserialize, Deserializer, Serializer};
 
 /// Prefix of a live key.
 pub const LIVE_PREFIX: &str = "imk_live_";
@@ -180,11 +182,49 @@ impl FromStr for ApiKey {
     }
 }
 
-impl Serialize for ApiKey {
-    /// Writes the full key: only the token response should serialise one.
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.raw)
+/// `serialize_with` helper that writes the full key. `ApiKey` deliberately has no `Serialize`
+/// impl, so a key can only be written where this is named: on the token response's
+/// `access_token`, and nowhere else.
+pub fn expose_for_token_response<S: Serializer>(
+    key: &ApiKey,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&key.raw)
+}
+
+/// Masks every key-shaped substring (`imk_live_` or `imk_test_` followed by 38 base62
+/// characters) to its prefix and last four characters, for error messages and logs.
+pub fn redact(text: &str) -> Cow<'_, str> {
+    let tail = BODY_LEN + CHECKSUM_LEN;
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut search = 0;
+    while let Some(found) = [LIVE_PREFIX, TEST_PREFIX]
+        .iter()
+        .filter_map(|prefix| text[search..].find(prefix).map(|at| search + at))
+        .min()
+    {
+        let start = found + LIVE_PREFIX.len();
+        let end = start + tail;
+        let is_key = text
+            .as_bytes()
+            .get(start..end)
+            .is_some_and(|bytes| bytes.iter().all(u8::is_ascii_alphanumeric));
+        if is_key {
+            out.push_str(&text[copied..start]);
+            out.push_str("...");
+            out.push_str(&text[end - 4..end]);
+            copied = end;
+            search = end;
+        } else {
+            search = start;
+        }
     }
+    if copied == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[copied..]);
+    Cow::Owned(out)
 }
 
 impl<'de> Deserialize<'de> for ApiKey {
@@ -293,10 +333,26 @@ mod tests {
     }
 
     #[test]
-    fn serde_round_trips_and_validates() {
+    fn deserialising_validates() {
         let key = ApiKey::parse(&key_text(TEST_PREFIX)).unwrap();
-        let json = serde_json::to_string(&key).unwrap();
+        let json = format!("\"{}\"", key.expose_secret());
         assert_eq!(serde_json::from_str::<ApiKey>(&json).unwrap(), key);
         assert!(serde_json::from_str::<ApiKey>("\"imk_test_nope\"").is_err());
+    }
+
+    #[test]
+    fn redact_masks_every_key_and_nothing_else() {
+        let live = key_text(LIVE_PREFIX);
+        let test = key_text(TEST_PREFIX);
+        let text = format!("a {live} b {test}, \"{test}\" c imk_live_short imk_test_");
+        let shown = redact(&text);
+        assert!(!shown.contains(&BODY[..8]), "{shown}");
+        assert!(shown.contains("imk_live_...") && shown.contains("imk_test_..."));
+        assert!(shown.contains("imk_live_short imk_test_"), "{shown}");
+        assert_eq!(redact("nothing to hide"), "nothing to hide");
+        assert!(matches!(redact("nothing to hide"), Cow::Borrowed(_)));
+        // The masked form is what Display prints.
+        let key = ApiKey::parse(&live).unwrap();
+        assert_eq!(redact(&live), key.to_string());
     }
 }

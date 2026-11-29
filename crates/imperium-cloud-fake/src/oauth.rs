@@ -93,7 +93,6 @@ pub async fn authorize(
     let outcome = match scenario_of(key.as_ref(), &headers) {
         Some(Scenario::OauthApprove) => AuthorizeOutcome::Approve,
         Some(Scenario::OauthDeny) => AuthorizeOutcome::Deny,
-        Some(Scenario::OauthWrongState) => AuthorizeOutcome::WrongState,
         _ => w
             .authorize_script
             .pop_front()
@@ -110,6 +109,7 @@ pub async fn authorize(
     w.codes.insert(
         code.clone(),
         AuthCode {
+            client_id: query.client_id.clone(),
             challenge: query.code_challenge.clone(),
             redirect_uri: query.redirect_uri.clone(),
             created: Instant::now(),
@@ -142,13 +142,19 @@ pub async fn token(
             code,
             redirect_uri,
             code_verifier,
-            ..
-        } => exchange_code(&mut w, &code, &redirect_uri, &code_verifier),
+            client_id,
+        } => exchange_code(&mut w, &code, &client_id, &redirect_uri, &code_verifier),
         TokenRequest::DeviceCode { device_code, .. } => poll_device(&mut w, &device_code),
     }
 }
 
-fn exchange_code(w: &mut World, code: &str, redirect_uri: &str, verifier: &str) -> Response {
+fn exchange_code(
+    w: &mut World,
+    code: &str,
+    client_id: &str,
+    redirect_uri: &str,
+    verifier: &str,
+) -> Response {
     if !is_valid_verifier(verifier) {
         return invalid("code_verifier is not a legal PKCE verifier");
     }
@@ -166,6 +172,12 @@ fn exchange_code(w: &mut World, code: &str, redirect_uri: &str, verifier: &str) 
     }
     if entry.created.elapsed() > Duration::from_secs(AUTH_CODE_TTL_SECS) {
         return failure(OAuthErrorCode::InvalidGrant, "authorization code expired");
+    }
+    if entry.client_id != client_id {
+        return failure(
+            OAuthErrorCode::InvalidGrant,
+            "the code was issued to another client",
+        );
     }
     if entry.redirect_uri != redirect_uri {
         return failure(OAuthErrorCode::InvalidGrant, "redirect_uri does not match");

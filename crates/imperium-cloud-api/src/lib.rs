@@ -32,6 +32,13 @@ pub mod sse;
 #[cfg(feature = "contract")]
 pub mod contract;
 
+/// The service origin for a base URL: a trailing `/` and a trailing `/v1` are dropped, because
+/// the OAuth routes sit outside `/v1`.
+pub fn origin(base_url: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    base.strip_suffix("/v1").unwrap_or(base).to_string()
+}
+
 /// Paths of the gateway's routes. The base URL is the service origin (no `/v1` suffix).
 pub mod routes {
     /// `POST`: chat completions (streaming and not).

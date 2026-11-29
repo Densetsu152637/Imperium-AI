@@ -246,12 +246,18 @@ pub(super) async fn non_streaming_tool_call(ctx: &Ctx) -> CaseResult {
     pass()
 }
 
+/// A failure after the stream began is charged (settled on the provider's usage, or on the full
+/// hold, flagged `estimated`): the id becomes `request_charged` and the balance falls by exactly
+/// the reported charge.
 pub(super) async fn mid_stream_failure(ctx: &Ctx) -> CaseResult {
+    let id = fresh_request_id();
     let request = ctx.request("Stream, then fail.").streaming();
     let call = ChatCall {
+        request_id: Some(&id),
         scenario: Some(Scenario::MidStreamFailure),
         ..ChatCall::default()
     };
+    let before = balance_micro(ctx).await?;
     let reply = ctx.chat(&request, call).await?;
     // The status was already sent when the failure came.
     reply.expect(200)?;
@@ -260,20 +266,40 @@ pub(super) async fn mid_stream_failure(ctx: &Ctx) -> CaseResult {
         !events.contains(&StreamEvent::Done),
         "a failed stream still ends with [DONE]"
     );
-    let has_error_event = events
-        .iter()
-        .any(|event| matches!(event, StreamEvent::Error(_)));
+    let reported = events.iter().find_map(|event| match event {
+        StreamEvent::Error(body) => Some(body.error.clone()),
+        _ => None,
+    });
+    // A live connection must carry the error event; a dropped one is only a transport failure.
     ensure!(
-        has_error_event || reply.body_error.is_some(),
+        reported.is_some() || reply.body_error.is_some(),
         "the stream neither carried an error event nor broke off: {}",
         reply.excerpt()
     );
-    let finished_usage = events
-        .iter()
-        .any(|event| matches!(event, StreamEvent::Chunk(chunk) if chunk.usage.is_some()));
+    // The id is spent: reusing it meets the charge.
+    let again = ChatCall {
+        request_id: Some(&id),
+        ..ChatCall::default()
+    };
+    let conflict = ctx.chat(&ctx.request("again"), again).await?;
+    let body = conflict.expect_error(409, &[ErrorCode::RequestCharged])?;
+    let charge = body
+        .error
+        .charge
+        .ok_or("the 409 after a failed stream carries no charge")?;
+    if let Some(detail) = &reported {
+        ensure!(
+            detail.charge == Some(charge),
+            "the error event reports {:?}, the 409 says {charge:?}",
+            detail.charge
+        );
+    }
+    let after = balance_micro(ctx).await?;
     ensure!(
-        !finished_usage,
-        "a failed stream reports a final usage chunk"
+        before - after == charge.cost_micro,
+        "balance fell by {} but the reported charge is {}",
+        before - after,
+        charge.cost_micro
     );
     pass()
 }

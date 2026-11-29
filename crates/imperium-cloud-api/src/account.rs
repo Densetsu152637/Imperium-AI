@@ -18,6 +18,9 @@ pub enum Tier {
     Paid,
     /// Granted, not bought.
     Developer,
+    /// A tier this crate does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// `GET /v1/account/balance`.

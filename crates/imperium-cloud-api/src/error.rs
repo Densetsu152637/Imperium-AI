@@ -105,6 +105,9 @@ pub enum CapKind {
     Monthly,
     /// The concurrent-request cap.
     Concurrency,
+    /// A cap this crate does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// What a request was charged: the amount in micro-units of the account's currency.
@@ -136,9 +139,13 @@ pub struct ErrorDetail {
     /// Which cap a `402` hit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap: Option<CapKind>,
-    /// The charge of a `request_charged` `409`.
+    /// The charge: of a `request_charged` `409`, or of a stream that failed after it began
+    /// (settled on the provider's usage, or on the full hold when `estimated`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charge: Option<Charge>,
+    /// Whether `charge` is the full hold because the provider reported no usage.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub estimated: bool,
 }
 
 impl ErrorBody {
@@ -151,6 +158,7 @@ impl ErrorBody {
                 code,
                 cap: None,
                 charge: None,
+                estimated: false,
             },
         }
     }
@@ -161,9 +169,15 @@ impl ErrorBody {
         self
     }
 
-    /// Attaches the charge of a `request_charged` `409`.
+    /// Attaches the charge of a `request_charged` `409` or of a failed stream.
     pub fn with_charge(mut self, charge: Charge) -> Self {
         self.error.charge = Some(charge);
+        self
+    }
+
+    /// Marks the attached charge as the full hold (no provider usage was reported).
+    pub fn estimated(mut self) -> Self {
+        self.error.estimated = true;
         self
     }
 }

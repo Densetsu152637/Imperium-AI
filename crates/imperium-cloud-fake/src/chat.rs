@@ -246,17 +246,6 @@ fn settle(world: &Shared, plan: &Plan) {
     });
 }
 
-/// A failed answer is released: no charge, and the id may run again.
-fn release(world: &Shared, plan: &Plan) {
-    if let Some(id) = &plan.request_id {
-        world
-            .lock()
-            .expect("fake world lock")
-            .ids
-            .remove(&(plan.key_secret.clone(), id.clone()));
-    }
-}
-
 fn usage(charge: Charge) -> Usage {
     Usage {
         prompt_tokens: PROMPT_TOKENS,
@@ -447,13 +436,15 @@ fn stream_response(world: Shared, plan: Plan) -> Response {
     response
 }
 
-/// The injected failure: an error event or a dropped connection, with no charge.
+/// The injected failure: an error event or a dropped connection. The request was dispatched, so
+/// it is settled like a client disconnect: at the full hold, flagged `estimated`, and the id
+/// becomes `request_charged`.
 async fn fail_mid_stream(
     world: &Shared,
     plan: &Plan,
     tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
 ) {
-    release(world, plan);
+    settle(world, plan);
     match plan.mid.map(|(_, kind)| kind) {
         Some(MidStreamKind::Disconnect) => {
             let _ = tx
@@ -461,7 +452,9 @@ async fn fail_mid_stream(
                 .await;
         }
         _ => {
-            let body = ErrorBody::new(ErrorCode::ProviderError, "the provider failed mid-stream");
+            let body = ErrorBody::new(ErrorCode::ProviderError, "the provider failed mid-stream")
+                .with_charge(plan.charge)
+                .estimated();
             let _ = tx.send(Ok(Bytes::from(encode_event(&body)))).await;
         }
     }

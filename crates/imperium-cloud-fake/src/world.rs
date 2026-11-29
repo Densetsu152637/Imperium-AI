@@ -131,6 +131,7 @@ pub struct KeyInfo {
 
 #[derive(Debug)]
 pub struct AuthCode {
+    pub client_id: String,
     pub challenge: String,
     pub redirect_uri: String,
     pub created: Instant,

@@ -2699,6 +2699,7 @@ name = "imperium-cloud-api"
 version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
+ "getrandom 0.4.3",
  "reqwest",
  "serde",
  "serde_json",
