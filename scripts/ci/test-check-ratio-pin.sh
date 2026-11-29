@@ -86,4 +86,66 @@ fresh
 sed -i.bak "s/rev = \"$rev\"/rev = \"$other\"/" "$work/t/harnesses/driver/Cargo.toml"
 fails "a driver pinned to another commit"
 
+# A manifest of its own, added beside the engine's, for the forms below.
+extra="$work/t/crates/extra/Cargo.toml"
+manifest() {
+  mkdir -p "$(dirname "$extra")"
+  printf '[package]\nname = "extra"\n\n%s\n' "$1" >"$extra"
+}
+good="git = \"https://github.com/Densetsu152637/Ratio\", tag = \"$(sed -nE '0,/^ratio-lang = /s/.*tag = "([^"]+)".*/\1/p' "$source_root/crates/imperium-engine/Cargo.toml")\""
+
+fresh
+manifest "[dependencies]
+ratio = { package = \"ratio-lang\", ${good} }"
+passes "a renamed dependency at the tag"
+
+fresh
+manifest "[dependencies]
+ratio = { package = \"ratio-lang\", git = \"https://github.com/Densetsu152637/Ratio\", branch = \"main\" }"
+fails "a renamed dependency on a branch"
+
+fresh
+manifest "[dependencies.ratio-lang]
+git = \"https://github.com/Densetsu152637/Ratio\"
+branch = \"main\""
+fails "a [dependencies.ratio-lang] table on a branch"
+
+fresh
+manifest "[dev-dependencies.ratio]
+package = \"ratio-lang\"
+git = \"https://github.com/Densetsu152637/Ratio\"
+rev = \"$rev\""
+fails "a renamed dependency table by rev"
+
+fresh
+manifest "[dependencies]
+ratio-lang.git = \"https://github.com/Densetsu152637/Ratio\""
+fails "a dotted ratio-lang key"
+
+fresh
+manifest "[dependencies]
+ratio-lang = { workspace = true }"
+passes "a workspace = true dependency"
+
+fresh
+mkdir -p "$work/t/.cargo"
+printf '[patch."https://github.com/Densetsu152637/Ratio"]\nratio-eval = { path = "x" }\n' >"$work/t/.cargo/config"
+fails "a [patch] in the legacy .cargo/config"
+
+fresh
+printf '\npatch."https://github.com/Densetsu152637/Ratio".ratio-eval = { path = "x" }\n' >>"$work/t/Cargo.toml"
+fails "a dotted patch key"
+
+fresh
+printf '\n[ patch."https://github.com/Densetsu152637/Ratio" ]\nratio-eval = { path = "x" }\n' >>"$work/t/Cargo.toml"
+fails "a [ patch ] header with spaces"
+
+fresh
+awk -v rev="$rev" '
+  /^name = "ratio-syntax"$/ { print; skip = 1; next }
+  skip && /^source = / { skip = 0; next }
+  { print }
+' "$source_root/Cargo.lock" >"$work/t/Cargo.lock"
+fails "a Ratio crate in the lock with no source"
+
 echo "check-ratio-pin.sh: all cases pass."
