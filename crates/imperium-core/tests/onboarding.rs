@@ -609,6 +609,8 @@ async fn downloads_and_the_choice_of_binary_are_a_persons_own_call() {
         ("runtime.update", json!({"release": "b12900"})),
         ("runtime.install", json!({"release": "b12900"})),
         ("runtime.set_server", json!({"path": null})),
+        // A package manager's upgrade replaces the user's own llama-server: refused the same way.
+        ("runtime.update_external", json!({})),
     ] {
         let error = call(&mut socket, method, params).await.unwrap_err();
         assert_eq!(error["code"], -32602, "{method}: {error}");

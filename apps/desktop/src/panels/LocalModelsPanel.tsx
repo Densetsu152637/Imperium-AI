@@ -59,12 +59,13 @@ const MIB = 1024 ** 2;
 const gib = (bytes: number): string => `${(bytes / GIB).toFixed(1)} GiB`;
 
 /**
- * Downloads and the choice of llama-server (a path, a build, or back to the installed runtime) go
+ * Downloads, a package manager's upgrade of your own llama-server, and the choice of llama-server
+ * (a path, a build, or back to the installed runtime) go
  * through the app's own connection to the daemon (the `user_call` command, daemon/userCall.ts): the
  * daemon answers them only to a process of the user's own on its local socket, never to an
  * agent's, a mod's, a phone's, or one over TCP.
  */
-const userCall = <T,>(method: "runtime.install" | "runtime.update" | "runtime.set_server", params: unknown): Promise<T> =>
+const userCall = <T,>(method: "runtime.install" | "runtime.update" | "runtime.update_external" | "runtime.set_server", params: unknown): Promise<T> =>
   invoke<T>("user_call", { method, params });
 
 /**
@@ -376,7 +377,7 @@ function RuntimeCard({ client, onChanged }: { client: DaemonClient; onChanged?: 
     startInstall();
   };
   const startUpdate = () => {
-    client.call<RuntimeUpdateJob>("runtime.update_external").then(setUpdate, (failure) => setError(message(failure)));
+    userCall<RuntimeUpdateJob>("runtime.update_external", {}).then(setUpdate, (failure) => setError(message(failure)));
   };
   // Shows what would be downloaded (reading the release first when its size is not known) and
   // waits for the yes.

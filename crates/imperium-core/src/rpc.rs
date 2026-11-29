@@ -1172,6 +1172,32 @@ mod tests {
         assert!(!refused_as_not_the_users(&plain));
     }
 
+    #[tokio::test]
+    async fn a_package_managers_upgrade_of_the_users_server_needs_the_users_own_process() {
+        let home = tempfile::tempdir().unwrap();
+        let mut settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        // Local models on, so the refusal is about the caller and not the switch.
+        settings.models.local.enabled = true;
+        let mut connection =
+            Connection::new(DaemonState::new(Paths::under(home.path()), settings, None));
+        connection.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        let handled = connection.handle_text(&request(2, RuntimeUpdateExternal::NAME, json!({})));
+        match handled.deferred.expect("a deferred reply").await.outcome {
+            Outcome::Error(error) => {
+                assert!(
+                    error.message.contains("process of your own"),
+                    "{}",
+                    error.message
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
     /// A process that lives a few seconds, as a child of this one (a stand-in for a person's
     /// terminal when the daemon is judged to be some other process).
     fn bystander() -> std::process::Child {
