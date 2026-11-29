@@ -383,14 +383,19 @@ fn unreadable_program(word: &str) -> bool {
 }
 
 /// Whether a command runs what a group answers (`& (Get-Command imperi*) runtime install`,
-/// PowerShell): its program word opens a `(` that closes before more words follow. A plain
-/// subshell (`(cd x && make)`) is read as the commands inside it.
+/// PowerShell): its program word opens a `(` whose `)` is followed by more, in the same word
+/// (`(gcm imperi*).Source …`) or as further words. A plain subshell (`(cd x && make)`) is read
+/// as the commands inside it.
 fn runs_a_group(words: &[String]) -> bool {
-    words.first().is_some_and(|first| first.starts_with('('))
-        && words
-            .iter()
-            .position(|word| word.ends_with(')'))
-            .is_some_and(|at| at + 1 < words.len())
+    if !words.first().is_some_and(|first| first.starts_with('(')) {
+        return false;
+    }
+    // The first `)`, not counting the `(` that opens the group.
+    let closing = words.iter().enumerate().find_map(|(at, word)| {
+        let from = usize::from(at == 0);
+        word[from..].find(')').map(|offset| (at, from + offset))
+    });
+    closing.is_some_and(|(at, offset)| offset + 1 < words[at].len() || at + 1 < words.len())
 }
 
 fn dangerous_words(words: &[String], depth: usize) -> bool {
@@ -1236,6 +1241,8 @@ mod tests {
             "& (Get-Command imperi*) runtime install",
             "/bin/r? -rf ~",
             "/bin/$(printf r)m -rf ~",
+            "(gcm imperi*).Source pack accept x --hash h",
+            ". (Get-Command imperi*).Path secret set k",
             "imperium runtime {install,}",
             "imperium runtime {,install}",
             "imperium config set {mcp.trusted_projects,} []",
