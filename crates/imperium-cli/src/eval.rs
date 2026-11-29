@@ -21,8 +21,8 @@ use imperium_config::Paths;
 use imperium_protocol::PROTOCOL_VERSION;
 use imperium_protocol::jsonrpc::ErrorObject;
 use imperium_protocol::methods::{
-    EvalModel, EvalOptions, EvalReply, EvalResult, EvalSandboxMode, EvalVariant,
-    SANDBOX_UNAVAILABLE, SessionDelete, SessionDeleteParams, SessionEvalCreate,
+    EVAL_SANDBOX_PROTOCOL, EvalModel, EvalOptions, EvalReply, EvalResult, EvalSandboxMode,
+    EvalVariant, SANDBOX_UNAVAILABLE, SessionDelete, SessionDeleteParams, SessionEvalCreate,
     SessionEvalCreateParams, SessionEvalResult, SessionEvalResultParams, SessionPromptPreview,
     SessionSend, SessionSendParams,
 };
@@ -281,10 +281,35 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
     }
 
     let started = std::time::Instant::now();
+    // A daemon older than the sandbox drops `sandbox` unread and would run the commands on the
+    // host: refused before anything is asked of it.
+    let protocol = client.daemon().protocol;
+    if !imperium_protocol::methods::keeps_eval_commands_off_the_host(protocol) {
+        let reason = format!(
+            "the daemon speaks protocol {}.{}, older than {}.{}, and would run the agent's \
+             commands on this machine",
+            protocol.major,
+            protocol.minor,
+            EVAL_SANDBOX_PROTOCOL.major,
+            EVAL_SANDBOX_PROTOCOL.minor
+        );
+        let sandbox = json!({
+            "mode": setup.options.sandbox,
+            "available": false,
+            "backend": null,
+            "reason": reason,
+        });
+        let message = format!("{reason}: restart or upgrade the daemon");
+        return Ok(refused(&args, &setup, message, sandbox, started));
+    }
     let created = match client.call::<SessionEvalCreate>(params).await {
         Ok(created) => created,
         Err(imperium_client::ClientError::Rpc(error)) if sandbox_unavailable(&error) => {
-            return Ok(sandbox_refused(&args, &setup, &error, started));
+            let sandbox = error
+                .data
+                .as_ref()
+                .map_or(Value::Null, |data| data["sandbox"].clone());
+            return Ok(refused(&args, &setup, error.message, sandbox, started));
         }
         Err(error) => return Err(error.into()),
     };
@@ -319,7 +344,17 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
     for warning in &result.warnings {
         eprintln!("warning: variant {}: {warning}", setup.options.variant.id);
     }
-    let exit_reason = exit_reason(&end, &result);
+    let mut exit_reason = exit_reason(&end, &result);
+    let mut error = end.error();
+    // A result that does not say where commands ran came from a daemon that may have run them
+    // on the host: the run failed, whatever the agent did.
+    if result.sandbox.is_none() {
+        exit_reason = "error";
+        error = json!(
+            "the daemon did not say where the run's commands ran (no `sandbox` in its result), \
+             so they may have run on this machine: restart or upgrade the daemon"
+        );
+    }
     let priced = setup.options.model.price_in.is_some() || setup.options.model.price_out.is_some();
     let json = json!({
         "schema_version": SCHEMA_VERSION,
@@ -352,7 +387,7 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
         },
         "wall_time_ms": wall_time_ms,
         "exit_reason": exit_reason,
-        "error": end.error(),
+        "error": error,
         "root_tool_calls": log.tool_calls,
         "failed_tool_calls": log.failed_tool_calls,
         "permission_requests": result.permissions,
@@ -375,17 +410,15 @@ fn sandbox_unavailable(error: &ErrorObject) -> bool {
 }
 
 /// The result of a run refused before it started (`--sandbox require` with no throwaway
-/// sandbox): no session was made and no model called, so it has only these keys. Exit code 4.
-fn sandbox_refused(
+/// sandbox, or a daemon too old to keep commands off the host): no session was made and no
+/// model called, so it has only these keys. Exit code 4.
+fn refused(
     args: &RunArgs,
     setup: &Setup,
-    error: &ErrorObject,
+    message: String,
+    sandbox: Value,
     started: std::time::Instant,
 ) -> Outcome {
-    let sandbox = error
-        .data
-        .as_ref()
-        .map_or(Value::Null, |data| data["sandbox"].clone());
     Outcome {
         json: json!({
             "schema_version": SCHEMA_VERSION,
@@ -396,7 +429,7 @@ fn sandbox_refused(
             "model": setup.model_json(),
             "wall_time_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             "exit_reason": SANDBOX_UNAVAILABLE,
-            "error": error.message,
+            "error": message,
             "sandbox": sandbox,
         }),
         code: 4,

@@ -157,6 +157,20 @@ pub struct EvalSandbox {
 /// `sandbox: require` and no throwaway sandbox; `data.sandbox` is its [`EvalSandbox`].
 pub const SANDBOX_UNAVAILABLE: &str = "sandbox_unavailable";
 
+/// The first protocol version whose daemon reads `EvalOptions.sandbox` and keeps an evaluation
+/// session's commands off the host. An older daemon drops the field unread and runs commands on
+/// the host, so `imperium run` refuses one. A renumber of that protocol version changes only
+/// this constant.
+pub const EVAL_SANDBOX_PROTOCOL: crate::ProtocolVersion = crate::ProtocolVersion {
+    major: 0,
+    minor: 77,
+};
+
+/// Whether a daemon speaking `protocol` keeps an evaluation session's commands off the host.
+pub fn keeps_eval_commands_off_the_host(protocol: crate::ProtocolVersion) -> bool {
+    protocol.major == EVAL_SANDBOX_PROTOCOL.major && protocol.minor >= EVAL_SANDBOX_PROTOCOL.minor
+}
+
 /// The root model of an evaluation session: any OpenAI-compatible endpoint, set per session
 /// without touching the daemon's configuration.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -444,4 +458,20 @@ pub struct EvalQuestion {
     pub agent: String,
     pub questions: Vec<String>,
     pub answered_with: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PROTOCOL_VERSION, ProtocolVersion};
+
+    #[test]
+    fn this_build_keeps_eval_commands_off_the_host_and_an_older_daemon_does_not() {
+        assert!(keeps_eval_commands_off_the_host(PROTOCOL_VERSION));
+        assert!(keeps_eval_commands_off_the_host(EVAL_SANDBOX_PROTOCOL));
+        assert!(!keeps_eval_commands_off_the_host(ProtocolVersion {
+            major: EVAL_SANDBOX_PROTOCOL.major,
+            minor: EVAL_SANDBOX_PROTOCOL.minor - 1,
+        }));
+    }
 }

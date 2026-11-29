@@ -1404,6 +1404,12 @@ in headless runs until it runs inside the throwaway sandbox (an obligation on
 [code mode stage 2](plans/code-mode.md#stage-2-the-tool-the-driver-and-dispatch)). File
 tools on local folders are unchanged. The `sandbox` block of the output says so:
 `{"mode": "auto", "available": false, "backend": null, "reason": "no throwaway sandbox yet"}`.
+An evaluation in an environment reached through a runtime's client (a Docker container
+through `docker exec`, WSL or SSH) is refused when the session is made, since every tool would
+fail. `imperium run` checks the daemon's protocol in the handshake first: a daemon older than
+0.77 would drop `--sandbox` unread and run commands on the host, so the run is refused with
+exit code 4 (`sandbox_unavailable`, "restart or upgrade the daemon") before anything else is
+asked of it, and a result without a `sandbox` block fails the run (`exit_reason` `error`).
 The throwaway sandbox itself comes in later stages of the
 [headless sandbox plan](plans/headless-sandbox.md).
 

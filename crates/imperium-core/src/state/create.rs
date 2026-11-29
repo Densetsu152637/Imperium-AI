@@ -467,6 +467,16 @@ impl DaemonState {
         // subagent's workspace and every background command has it too.
         if eval.is_some() {
             workspace = workspace.without_host_processes();
+            // A remote runtime's folders are reached only through its client, a process on
+            // this machine, so every tool would fail mid-run: refused before the session starts.
+            if workspace.runtime().is_some() {
+                return Err(CreateError::Runtime(format!(
+                    "an evaluation session starts no process on this machine, and this \
+                     environment's folders are reached only through one ({}): run the \
+                     evaluation on a local folder",
+                    workspace.isolation_label()
+                )));
+            }
         }
         // A session bound to an agent is limited by the agent's profile, and fails closed.
         let bound = options.agent_id.as_deref().map(|agent_id| {
