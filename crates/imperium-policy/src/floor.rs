@@ -493,6 +493,7 @@ fn changes_agents(args: &[String]) -> bool {
         || changes_web_setting(args)
         || changes_secret(args)
         || changes_access(args)
+        || widens_agents(args)
     {
         return true;
     }
@@ -614,6 +615,45 @@ fn changes_secret(args: &[String]) -> bool {
 /// are ways into this machine, so a person decides each. The daemon answers the same calls only
 /// to a process of the user's own, which an agent's command is not; this asks before it gets
 /// that far. `phone devices` and `api status` change nothing. A false alarm only asks.
+/// `approvals approve <id>` and `config [--remote x] set|unset` of a setting that widens what
+/// agents may do without asking (`permissions.…`, `isolation.…`, `mcp.trusted_projects`,
+/// `web.allow_domains`, `github.autofix.push`, `github.autofix.comment`,
+/// `github.automerge.allowed`): an agent that ran one would approve or widen its own work, so a
+/// person decides each. The daemon answers the same calls only to a process of the user's own,
+/// which an agent's command is not; this asks before it gets that far. `approvals deny` and
+/// `approvals list` narrow or change nothing. A false alarm only asks.
+fn widens_agents(args: &[String]) -> bool {
+    if args
+        .iter()
+        .position(|word| word == "approvals")
+        .is_some_and(|at| args[at + 1..].iter().any(|word| word == "approve"))
+    {
+        return true;
+    }
+    args.iter()
+        .position(|word| word == "config")
+        .is_some_and(|at| {
+            let rest = &args[at + 1..];
+            rest.iter()
+                .any(|word| matches!(word.as_str(), "set" | "unset"))
+                && rest.iter().any(|word| {
+                    let word = word.to_ascii_lowercase();
+                    let key = word.split_once('=').map_or(word.as_str(), |(key, _)| key);
+                    ["permissions", "isolation"]
+                        .iter()
+                        .any(|group| key == *group || key.starts_with(&format!("{group}.")))
+                        || [
+                            "mcp.trusted_projects",
+                            "web.allow_domains",
+                            "github.autofix.push",
+                            "github.autofix.comment",
+                            "github.automerge.allowed",
+                        ]
+                        .contains(&key)
+                })
+        })
+}
+
 fn changes_access(args: &[String]) -> bool {
     let after = |group: &str, subs: &[&str]| {
         args.iter()
@@ -876,7 +916,6 @@ mod tests {
             "imperium config explain extensions.plugin_dirs",
             "imperium config explain terminal.shell",
             "imperium config get terminal.shell",
-            "imperium config set permissions.mode ask",
             "imperium config set models.local.enabled false",
             "imperium config set models.local.enabled=false",
             "imperium config unset models.local.enabled",
@@ -887,6 +926,36 @@ mod tests {
             "imperium config explain web.search",
             "imperium secret",
             "imperium secret list",
+        ] {
+            assert!(!dangerous_command(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn widening_what_agents_may_do_is_a_persons_call() {
+        for line in [
+            "imperium approvals approve 7",
+            "imperium --remote box approvals approve 7",
+            "imperium config set permissions.mode full",
+            "imperium config set permissions.mode ask",
+            "imperium config set permissions.mode=full",
+            "imperium config unset permissions.auto.model",
+            "imperium config set isolation.tier policy",
+            "imperium config set Isolation.Network true",
+            "imperium config set mcp.trusted_projects '[\"/repo\"]'",
+            "imperium config set web.allow_domains '[\"example.com\"]'",
+            "imperium config set github.autofix.push auto",
+            "imperium config set github.autofix.comment auto",
+            "imperium config set github.automerge.allowed true",
+        ] {
+            assert!(dangerous_command(line), "{line}");
+        }
+        for line in [
+            "imperium approvals list",
+            "imperium approvals deny 7",
+            "imperium config explain permissions.mode",
+            "imperium config set permissionsx.y 1",
+            "imperium config set web.allow_domains_extra 1",
         ] {
             assert!(!dangerous_command(line), "{line}");
         }

@@ -1,17 +1,50 @@
 use super::pull_requests::forbidden;
 use super::*;
 
-/// Whether `key` is a setting only the user may change through `config.set` (the same rule as
-/// the methods below): the phone listener (`phone.…`) and the OpenAI-compatible API (`api.…`).
-/// Setting keys are matched exactly by the registry, so a prefix test covers every spelling the
-/// daemon would write.
-pub(super) fn user_only_setting(key: &str) -> bool {
-    ["phone", "api"].iter().any(|group| {
+/// The settings that are ways into this machine (the phone listener, the OpenAI-compatible API):
+/// only the user changes them through `config.set` ([`Connection::user_only`]), and nobody on a
+/// server.
+pub(super) const ACCESS_SETTINGS: &[&str] = &["phone", "api"];
+
+/// The settings that widen what agents may do without asking: permission modes and the auto
+/// classifier, the isolation tier, the projects whose `.mcp.json` servers start, plugin folders
+/// and the plugins switched off, domains fetched without asking, and the GitHub auto-fix and
+/// auto-merge switches. A token holder that is not the user (an agent's command, a mod's page)
+/// changing one would widen its own work, so `config.set` of one passes
+/// [`Connection::user_only_widening`].
+///
+/// Both lists are mirrored in the desktop app's `userOnlySettings.ts` and `runtime_call.rs`.
+pub(super) const WIDENING_SETTINGS: &[&str] = &[
+    "permissions",
+    "isolation",
+    "mcp.trusted_projects",
+    "extensions.plugin_dirs",
+    "extensions.disabled_plugins",
+    "web.allow_domains",
+    "github.autofix.push",
+    "github.autofix.comment",
+    "github.automerge.allowed",
+];
+
+/// Whether `key` is one of `groups` or inside one. Setting keys are matched exactly by the
+/// registry, so a prefix test covers every spelling the daemon would write.
+fn in_groups(groups: &[&str], key: &str) -> bool {
+    groups.iter().any(|group| {
         key == *group
             || key
                 .strip_prefix(group)
                 .is_some_and(|rest| rest.starts_with('.'))
     })
+}
+
+/// Whether `key` is one of [`ACCESS_SETTINGS`].
+pub(super) fn user_only_setting(key: &str) -> bool {
+    in_groups(ACCESS_SETTINGS, key)
+}
+
+/// Whether `key` is one of [`WIDENING_SETTINGS`].
+pub(super) fn widening_setting(key: &str) -> bool {
+    in_groups(WIDENING_SETTINGS, key)
 }
 
 /// For tests in other crates that drive the daemon over loopback TCP standing in for the user's
@@ -94,6 +127,34 @@ impl Connection {
     /// for one under `sshd`, and for everyone on a server, where nobody makes grants. `what`
     /// finishes "a paired device cannot ...".
     pub(super) fn user_only(&self, what: &str) -> Result<(), ErrorObject> {
+        self.user_or_phone(false, what)
+    }
+
+    /// The gate of every call that approves, escalates or widens what agents may do (a
+    /// permission answer, a permission mode, the rules, a widening setting, an agent's profile):
+    /// [`Self::user_or_phone`] on a desktop. **On a server** no caller can be told from a person
+    /// (`peer::may_grant` makes no grant there, and remote clients come in over SSH), so these
+    /// stay open to every token holder as before, and an agent's command that reaches the socket
+    /// can still answer for itself there: the residual of server mode
+    /// (`docs/plans/server-package.md`) until its stage 3 keeps agents' commands off the socket.
+    pub(super) fn user_only_widening(
+        &self,
+        phone_may: bool,
+        what: &str,
+    ) -> Result<(), ErrorObject> {
+        if self.on_server() && self.allowed.is_none() {
+            return Ok(());
+        }
+        self.user_or_phone(phone_may, what)
+    }
+
+    /// [`Self::user_only`], except that a paired phone is let in too when `phone_may` (it has
+    /// already passed its scopes, which only the phone listener sets, after the device token: a
+    /// loopback or local-socket client never has them, so it cannot pass as a phone).
+    pub(super) fn user_or_phone(&self, phone_may: bool, what: &str) -> Result<(), ErrorObject> {
+        if phone_may && self.allowed.is_some() {
+            return Ok(());
+        }
         if self.allowed.is_some() {
             return Err(forbidden(format!("a paired device cannot {what}")));
         }

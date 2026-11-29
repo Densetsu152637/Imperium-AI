@@ -68,7 +68,18 @@ impl Connection {
             ),
             SessionControl::NAME => {
                 call_later::<SessionControl, _>(c.params.take(), c.later, |params| {
-                    self.control(params)
+                    // A session's permission mode says what it may do without asking: changing
+                    // it (to `full`, say) is the user's own call. The other actions stay open.
+                    let admitted = if params.action == "set_permission_mode" {
+                        self.user_only_widening(false, "change a session's permission mode")
+                    } else {
+                        Ok(())
+                    };
+                    let work = self.control(params);
+                    async move {
+                        admitted?;
+                        work.await
+                    }
                 })
             }
             SessionList::NAME => call::<SessionList>(c.params.take(), |_: SessionListParams| {
@@ -468,6 +479,12 @@ impl Connection {
             ),
             SessionRespond::NAME => {
                 call::<SessionRespond>(c.params.take(), |params: SessionRespondParams| {
+                    // Allowing a permission request is the user's own call, so an agent's command
+                    // cannot approve its own; denying narrows, so anyone may (the MCP bridge
+                    // denies what nobody answered in time).
+                    if params.decision != imperium_protocol::session::PermissionDecision::Deny {
+                        self.user_only_widening(false, "allow a permission request")?;
+                    }
                     self.session(&params.session_id)?
                         .respond(params.request_id, params.decision)
                         .map_err(stopped)?;

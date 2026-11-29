@@ -158,6 +158,7 @@ import { useLaunchFocus, useWindows } from "./shared/useWindows";
 import { Badge } from "./components/Badge";
 import { IconButton } from "./components/IconButton";
 import { Menu } from "./components/Menu";
+import { userCaller } from "./daemon/userCall";
 
 let migrating: Promise<EnvironmentInfo[]> | null = null;
 
@@ -606,8 +607,10 @@ export function App() {
   const report = (error: unknown) => window.alert(message(error));
 
   const respondToApproval = (id: number, approve: boolean) => {
-    client
-      ?.call("approvals.respond", { id, approve })
+    // Approving is the user's own call: the daemon answers it only on the app's own connection.
+    if (!client) return;
+    userCaller
+      .call("approvals.respond", { id, approve })
       .then(() => setApprovals((all) => all.filter((a) => a.id !== id)), report);
   };
 
@@ -975,18 +978,18 @@ export function App() {
   const respond = (requestId: number, decision: PermissionDecision) => {
     if (!client || !selected) return;
     setSessions((all) => ({ ...all, [selected]: markAnswered(all[selected], requestId) }));
-    client.call("session.respond", { session_id: selected, request_id: requestId, decision }).catch(report);
+    userCaller.call("session.respond", { session_id: selected, request_id: requestId, decision }).catch(report);
   };
 
   /** "Always allow": saves the suggested rule (in the session's environment), then allows the request. */
   const alwaysAllow = (requestId: number, rule: PermissionRule) => {
     if (!client || !selected) return;
     const sessionId = selected;
-    client
+    userCaller
       .call("permissions.add_rule", { session_id: sessionId, rule })
       .then(() => {
         setSessions((all) => ({ ...all, [sessionId]: markAnswered(all[sessionId], requestId) }));
-        return client.call("session.respond", { session_id: sessionId, request_id: requestId, decision: "allow" });
+        return userCaller.call("session.respond", { session_id: sessionId, request_id: requestId, decision: "allow" });
       })
       .catch(report);
   };
@@ -1008,7 +1011,10 @@ export function App() {
       model: null,
       ...params,
     };
-    return client.call<SessionControlResult>("session.control", full);
+    // A permission mode change is the user's own call (the app's own connection); the rest is not.
+    return full.action === "set_permission_mode"
+      ? userCaller.call<SessionControlResult>("session.control", full)
+      : client.call<SessionControlResult>("session.control", full);
   };
 
   const setResumePolicy = async (policy: ResumePolicy) => {

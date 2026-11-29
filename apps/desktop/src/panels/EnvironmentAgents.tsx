@@ -39,6 +39,7 @@ import { Select } from "../components/Select";
 import { Row } from "../components/SettingsRow";
 import { Switch } from "../components/Switch";
 import type { DaemonClient } from "../daemon/client";
+import { userCaller } from "../daemon/userCall";
 import { AgentInitiative } from "./AgentInitiative";
 
 type Props = {
@@ -160,16 +161,16 @@ export function EnvironmentAgents({ environment, client, disabled, onOpenSession
     setNotice(null);
     const permissions = permissionsChanged(draft.initial, draft.access) ? permissionsOfDraft(draft.access) : undefined;
     const outcome: { created: EnvironmentAgentCreated | null; saved: boolean } = { created: null, saved: false };
-    const done = await run(async (c, environment_id) => {
+    const done = await run(async (_c, environment_id) => {
       if (draft.id === null) {
-        outcome.created = await c.call<EnvironmentAgentCreated>("environments.agent_create", {
+        outcome.created = await userCaller.call<EnvironmentAgentCreated>("environments.agent_create", {
           environment_id,
           name,
           role: draft.role.trim(),
           permissions,
         });
       } else {
-        outcome.created = await c.call<EnvironmentAgentCreated>("environments.agent_update", {
+        outcome.created = await userCaller.call<EnvironmentAgentCreated>("environments.agent_update", {
           environment_id,
           agent_id: draft.id,
           name,

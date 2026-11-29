@@ -165,7 +165,7 @@ export function ConnectorsWindow({
     if (!client || !installed) return;
     const disabled = installed.plugins.filter((p) => (p.name === plugin.name ? !enabled : !p.enabled)).map((p) => p.name);
     try {
-      const result = await client.call<ConfigSetResult>("config.set", {
+      const result = await userCaller.call<ConfigSetResult>("config.set", {
         key: "extensions.disabled_plugins",
         value: disabled.length > 0 ? disabled : null,
       });
