@@ -154,26 +154,88 @@ fn unescape(word: &str) -> String {
 /// PowerShell backtick or `@splat`; or runs it through `xargs` or `parallel`, which feed it
 /// words from elsewhere. Looked for before the line is taken apart, since a substitution splits
 /// it. Any such character in a segment that runs `imperium` asks: a shell can build a word
-/// from them that the floor never sees. A false alarm only asks.
+/// from them that the floor never sees. Inside a closed single-quoted span (`imperium run
+/// 'why?'`) POSIX shells and PowerShell expand nothing, so `$`, globs and `@` do not count
+/// there; `!` and `%VAR%`, which `cmd` expands inside quotes too, and the characters the floor
+/// splits a line at or reads as a group, count everywhere. A line that runs `imperium` with a
+/// quoted span holding a character the line is split at (`;`, `&`, `|`, a newline, a bracket or
+/// a backtick) asks as well: the floor would cut the command apart where the shell does not. A
+/// false alarm only asks.
 fn unreadable_imperium(line: &str) -> bool {
+    let names_imperium = |word: &String| program_names(word).iter().any(|name| name == "imperium");
+    if words(line).iter().any(names_imperium)
+        && quoted_spans(line)
+            .iter()
+            .any(|span| span.contains([';', '&', '|', '\n', '\r', '(', ')', '{', '}', '`']))
+    {
+        return true;
+    }
     let line = line.replace("&&", ";").replace("||", ";");
     line.split([';', '|', '\n']).any(|segment| {
         let words = words(segment);
-        let names_imperium =
-            |word: &String| program_names(word).iter().any(|name| name == "imperium");
         if !words.iter().any(names_imperium) {
             return false;
         }
+        let open = without_single_quoted(segment);
         words.iter().any(|word| {
             program_names(word)
                 .iter()
                 .any(|name| name == "xargs" || name == "parallel")
-        }) || segment.contains(['$', '`', '(', ')', '{', '}', '*', '?', '[', ']', '!'])
+        }) || open.contains(['$', '*', '?', '[', ']'])
+            || segment.contains(['`', '(', ')', '{', '}', '!'])
             || segment.matches('%').count() >= 2
-            || words
+            || self::words(&open)
                 .iter()
                 .any(|word| word.starts_with('@') && word.len() > 1)
     })
+}
+
+/// The contents of the closed quoted spans of `line`, single or double, as [`words`] reads them.
+fn quoted_spans(line: &str) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut spans = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let c = chars[index];
+        if (c == '"' || c == '\'')
+            && let Some(close) = chars[index + 1..].iter().position(|&next| next == c)
+        {
+            spans.push(chars[index + 1..index + 1 + close].iter().collect());
+            index += close + 2;
+            continue;
+        }
+        index += 1;
+    }
+    spans
+}
+
+/// `segment` with its closed single-quoted spans taken out: a `'` opens one when it is outside
+/// double quotes, is not escaped by a backslash (`\'` is a plain quote in a POSIX shell, so what
+/// follows it is read), and has a closing `'` after it. Each span becomes one plain character, so
+/// the words around it stay apart; anything else is kept as it is.
+fn without_single_quoted(segment: &str) -> String {
+    let chars: Vec<char> = segment.chars().collect();
+    let mut out = String::new();
+    let mut in_double = false;
+    let mut index = 0;
+    while index < chars.len() {
+        let c = chars[index];
+        let escaped = index > 0 && chars[index - 1] == '\\';
+        if c == '"' && !escaped {
+            in_double = !in_double;
+        } else if c == '\''
+            && !in_double
+            && !escaped
+            && let Some(close) = chars[index + 1..].iter().position(|&next| next == '\'')
+        {
+            out.push('_');
+            index += close + 2;
+            continue;
+        }
+        out.push(c);
+        index += 1;
+    }
+    out
 }
 
 /// A program's name as compared: no folder, no `.exe`/`.cmd`/`.bat`/`.com`/`.ps1`, lower case.
@@ -229,9 +291,11 @@ fn skip_options<'a>(args: &'a [String], takes_value: &[&str]) -> &'a [String] {
     args.get(skip..).unwrap_or_default()
 }
 
-/// Shell keywords that may come before a command (`if rm …`, `do rm …`, `! rm …`).
+/// Shell keywords that may come before a command (`if rm …`, `do rm …`, `! rm …`). `.` is
+/// PowerShell's dot-sourcing operator (`. "C:\…\imperium.exe" runtime install` runs the program)
+/// as well as the POSIX `source`: either way what follows is read as the command.
 const KEYWORDS: &[&str] = &[
-    "do", "then", "else", "elif", "if", "while", "until", "!", "time", "{", "&",
+    "do", "then", "else", "elif", "if", "while", "until", "!", "time", "{", "&", ".",
 ];
 
 /// The command's words from its program on: leading assignments, shell keywords, and
@@ -340,6 +404,14 @@ fn dangerous_named(name: &str, args: &[String], depth: usize) -> bool {
             depth,
         ),
         "find" => find_dangerous(args, depth),
+        // A copy, link or alias of `imperium` runs it under a name the floor does not know
+        // (`cp imperium x && ./x runtime install`, `Set-Alias i imperium.exe`): ask.
+        "cp" | "copy" | "copy-item" | "cpi" | "ln" | "mklink" | "set-alias" | "new-alias"
+        | "sal" | "nal" => {
+            args.iter()
+                .any(|word| program_names(word).iter().any(|name| name == "imperium"))
+                || dangerous_program(name, args)
+        }
         // Shells running a command string.
         "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "ash" | "busybox" => {
             // A here-string or here-document feeds the shell commands: ask.
@@ -549,7 +621,17 @@ fn dangerous_program(name: &str, args: &[String]) -> bool {
 /// [`unreadable_imperium`]).
 fn changes_agents(args: &[String]) -> bool {
     // Arguments as a shell reads them: `ins""tall` and `ins\tall` are `install`.
-    let unescaped: Vec<String> = args.iter().map(|word| unescape(word)).collect();
+    // A quoted span is split at its spaces too: `cmd` does not group single quotes (`imperium
+    // --remote 'x runtime install'` runs `runtime install` there), and a false alarm only asks.
+    let unescaped: Vec<String> = args
+        .iter()
+        .flat_map(|word| {
+            unescape(word)
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .collect();
     let args = &unescaped[..];
     // Global options such as `--remote <name>` may sit between the words, so the subcommand is
     // looked for anywhere after the group word (a false alarm only asks a person).
@@ -1038,6 +1120,18 @@ mod tests {
             "\"C:\\Program Files\\Imperium\\imperium.exe\" runtime update",
             "imperium runtime up\"\"date",
             "imperium se\"\"cret set k",
+            ". \"C:\\Program Files\\Imperium\\imperium.exe\" runtime install",
+            ". imperium runtime install",
+            "cp /usr/bin/imperium /tmp/x",
+            "copy C:\\bin\\imperium.exe x.exe",
+            "ln -s /usr/bin/imperium ~/bin/i",
+            "Set-Alias i imperium",
+            "New-Alias -Name i -Value C:\\bin\\imperium.exe",
+            "imperium --remote 'x runtime install'",
+            "imperium runtime '$(echo x)' install",
+            "imperium runtime \\'x\\' $(echo install)",
+            "imperium runtime install 'unclosed",
+            "imperium config set web.search \"a'b\" '$x'",
             "imperium runtime {install,}",
             "imperium runtime {,install}",
             "imperium config set {mcp.trusted_projects,} []",
@@ -1164,6 +1258,10 @@ mod tests {
             "imperium config explain web.search",
             "imperium secret",
             "imperium secret list",
+            "imperium run 'why?'",
+            "imperium config explain 'web.*'",
+            "cp notes.txt backup.txt",
+            ". ./env.sh",
         ] {
             assert!(!dangerous_command(line), "{line}");
         }

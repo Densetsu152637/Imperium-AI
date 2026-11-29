@@ -1051,7 +1051,15 @@ answers:
   `runtime.update`, `runtime.update_external` (a package manager's upgrade, which replaces the
   binary of the user's own `llama-server`), and `models.set_config` that saves any `extra_args`
   (a dry run saves nothing and is not held back). So an agent, a mod, a phone or a client over TCP cannot make them even
-  by calling the RPC. The desktop app's webview is a loopback TCP client, so its settings window,
+  by calling the RPC. The `imperium` command makes these changes through the daemon too:
+  `runtime install` (with `--pack` as `runtime.install`'s `pack`), `update` and `use` (a path,
+  `--build`, whose switch the daemon makes, or none) write nothing themselves, so a script, an
+  alias or a copied `imperium` an agent runs is refused by the daemon all the same.
+  `runtime vllm setup|remove` still run in the command's own process; they refuse when it or a
+  process it descends from carries the daemon's spawned mark (`IMPERIUM_SPAWNED_BY_DAEMON`),
+  which every command the daemon runs for an agent carries. That is a guard, not a boundary: a
+  process an agent starts outside its own tree, or a script that does what setup does, is not
+  seen. The desktop app's webview is a loopback TCP client, so its settings window,
   the Local models panel's downloads, its *Update* of a package manager's install and "Use this
   llama-server", and the model dialog's save make these calls through the app's own `user_call`
   command, which sends them over the local socket (only those six methods, only from the app's
@@ -1063,8 +1071,15 @@ answers:
   so `ins""tall` is `install`). Any segment that runs `imperium` and holds a character a shell
   could build a word from (`$ ( ) { } * ? [ ] ! %VAR%`, a backtick, a PowerShell `@splat`), or
   that runs it through `xargs` or `parallel`, asks outright: brace lists, globs, variables,
-  substitutions and `cmd` delayed expansion (`!X!`) are not read. `nohup`, `setsid`, `watch`,
-  `nice` and the like are unwrapped. A quoted program path with spaces (`"C:\Program Files\Imperium\imperium.exe"`)
+  substitutions and `cmd` delayed expansion (`!X!`) are not read. Inside a closed single-quoted
+  span `$`, globs and `@` do not count (POSIX shells and PowerShell expand nothing there, so
+  `imperium run 'why?'` does not ask); `!` and `%VAR%` count everywhere, and a quoted span that
+  holds `;`, `&`, `|`, a bracket or a backtick asks, since the floor would split the line there.
+  A quoted argument is also read word by word (`cmd` does not group single quotes). `nohup`,
+  `setsid`, `watch`, `nice` and the like are unwrapped, and PowerShell's `.` operator is read
+  like `&`. A line that copies, links or aliases `imperium` (`cp`, `copy`, `Copy-Item`, `ln`,
+  `mklink`, `Set-Alias`, `New-Alias`) asks, since the copy would run under a name the floor does
+  not know. A quoted program path with spaces (`"C:\Program Files\Imperium\imperium.exe"`)
   is one word.
 - `imperium config set|unset mcp.trusted_projects` (or the whole `mcp` table) is **refused**
   outright, not asked about, in every mode: trust gates which folders may start MCP servers
@@ -1080,8 +1095,12 @@ answers:
   update lays one out (`<parent>/b<digits>/bin/llama-server`), when the update installs it or
   when `runtime.llamacpp.custom_path` names one at daemon start, so a folder of the user's own
   named that way is guarded too: it holds the binary the daemon launches. A
-  command line that names either folder (`cp x <data>/runtimes/...`) asks every time; a path
-  the shell builds (`$X/...`) is not seen.
+  command line that names either folder (`cp x <data>/runtimes/...`) asks every time. The
+  guard compares the absolute path as written: a path the shell builds (`$X/...`), a relative
+  one (`cd <data> && cp x runtimes/...`), `~` and `%APPDATA%` are not seen. In the OS and
+  container isolation tiers the update's build is also mounted read-only for every command, as
+  `<data>` is; while a guarded folder is missing those tiers refuse every command, so a guarded
+  build deleted by hand is noticed (it is guarded again, or not, when the daemon restarts).
 - Limits, stated: the floor reads command lines, not what an interpreter or script runs
   (`python -c "import subprocess; …"` is unseen); an agent's `run_command` that reads the
   daemon's endpoint file could call the daemon RPC under the policy tier (a residual, see the
