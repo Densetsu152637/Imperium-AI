@@ -631,12 +631,23 @@ async fn the_port_is_chosen_once_kept_and_disabling_stops_the_server() {
     let off = fixture.call("api.set", json!({"enabled": false})).await;
     assert_eq!(off["running"], false);
     assert_eq!(off["enabled"], false);
-    let gone = reqwest::Client::new()
-        .get(format!("{base}/models"))
-        .bearer_auth(&token)
-        .send()
-        .await;
-    assert!(gone.is_err(), "nothing listens after disabling");
+    // The server task has ended when `api.set` returns, but Windows closes a listening socket
+    // asynchronously (the kernel keeps accepting until the reactor has cancelled its pending
+    // poll), so wait, bounded, for the port to actually refuse connections.
+    let mut gone = false;
+    for _ in 0..100 {
+        let reply = reqwest::Client::new()
+            .get(format!("{base}/models"))
+            .bearer_auth(&token)
+            .send()
+            .await;
+        if reply.is_err() {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(gone, "nothing listens after disabling");
 
     // Enabling again takes the same port.
     let on = fixture.call("api.set", json!({"enabled": true})).await;
