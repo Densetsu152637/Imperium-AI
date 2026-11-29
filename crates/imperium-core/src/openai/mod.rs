@@ -239,7 +239,7 @@ async fn apply(state: &Arc<DaemonState>) -> Result<Option<SocketAddr>, String> {
     let listener = if config.port == 0 {
         bind_first_free(ip).await
     } else {
-        TcpListener::bind((ip, config.port)).await
+        bind_exact(ip, config.port).await
     }
     .map_err(|error| {
         format!(
@@ -301,6 +301,22 @@ fn listen_ip(bind: &str, allow_lan: bool) -> Result<IpAddr, String> {
         ));
     }
     Ok(ip)
+}
+
+/// Binds the port the user (or the first enable) chose. Right after our own server stopped,
+/// Windows can still report the port in use for a moment, so a refusal for that reason is
+/// retried briefly; any other error, or a port that stays taken, is reported as it is.
+async fn bind_exact(ip: IpAddr, port: u16) -> std::io::Result<TcpListener> {
+    let mut attempts = 0;
+    loop {
+        match TcpListener::bind((ip, port)).await {
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && attempts < 40 => {
+                attempts += 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            other => return other,
+        }
+    }
 }
 
 async fn bind_first_free(ip: IpAddr) -> std::io::Result<TcpListener> {
