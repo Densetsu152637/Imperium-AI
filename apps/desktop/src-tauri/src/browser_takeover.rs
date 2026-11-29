@@ -31,6 +31,7 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use tokio::sync::Mutex;
 
 use crate::plugin_approval::{Guard, ask, connect, own_window};
+use crate::runtime_call::attached_daemon_is_local;
 
 /// How long taking the browser over may take: the daemon may start the browser first.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(150);
@@ -98,8 +99,10 @@ pub async fn browser_control<R: Runtime>(
     takeover: tauri::State<'_, Takeover>,
     session: String,
     user: bool,
+    daemon: String,
 ) -> Result<BrowserControlResult, String> {
     check(window.label(), &guard, &session)?;
+    attached_daemon_is_local(&daemon)?;
     takeover
         .call::<SessionBrowserControl>(
             app.package_info().version.to_string(),
@@ -121,8 +124,10 @@ pub async fn browser_act<R: Runtime>(
     takeover: tauri::State<'_, Takeover>,
     session: String,
     action: BrowserAction,
+    daemon: String,
 ) -> Result<BrowserActResult, String> {
     check(window.label(), &guard, &session)?;
+    attached_daemon_is_local(&daemon)?;
     takeover
         .call::<SessionBrowserAct>(
             app.package_info().version.to_string(),

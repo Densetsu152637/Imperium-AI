@@ -118,6 +118,15 @@ impl DaemonState {
             started_by: serde_json::from_value(meta["started_by"].clone()).ok(),
             pull_request_url: meta["pull_request_url"].as_str().map(str::to_string),
             capped: meta["capped"].as_bool().filter(|capped| *capped),
+            // Its placement may be gone while it is archived: its recorded environment and
+            // starter count too, so the client unarchives it on the user's own connection
+            // whenever the daemon might ask for that.
+            reaches_further: self.session_reaches_further(id)
+                || meta["started_by"].is_object()
+                || meta["environment_id"]
+                    .as_str()
+                    .and_then(|env| self.environments().get(env))
+                    .is_some_and(|env| crate::rpc::widening_permissions(&env.permissions)),
         };
         self.archived_map().insert(id.to_string(), summary);
     }

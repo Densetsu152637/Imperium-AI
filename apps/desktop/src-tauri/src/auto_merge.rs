@@ -33,6 +33,7 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 use crate::plugin_approval::{Guard, ask, connect, own_window, show};
+use crate::runtime_call::attached_daemon_is_local;
 
 /// How long a quick call (status, challenge) may take.
 const QUICK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -198,6 +199,7 @@ pub async fn auto_merge_enable<R: Runtime>(
     session: String,
     head: String,
     method: PrMergeMethod,
+    daemon: String,
 ) -> Result<Outcome, String> {
     if !own_window(window.label()) {
         return Err("auto-merge is turned on only from the app's own windows".into());
@@ -215,6 +217,9 @@ pub async fn auto_merge_enable<R: Runtime>(
     if head.is_empty() || head.chars().count() > 64 || !head.chars().all(|c| c.is_ascii_hexdigit())
     {
         return Err("the commit must be a hexadecimal id".into());
+    }
+    if let Err(reason) = attached_daemon_is_local(&daemon) {
+        return Ok(Outcome::refused(reason));
     }
     flow(&app, &window, &session, &head, method).await
 }

@@ -787,6 +787,7 @@ pub async fn plugin_approve<R: Runtime>(
     action: Action,
     environment: Option<String>,
     kind: Option<String>,
+    daemon: String,
 ) -> Result<Outcome, String> {
     if !own_window(window.label()) {
         return Err("plugins are approved only from the app's own windows".into());
@@ -806,6 +807,9 @@ pub async fn plugin_approve<R: Runtime>(
         Some("skill") => true,
         Some(_) => return Err("kind must be plugin or skill".into()),
     };
+    if let Err(reason) = crate::runtime_call::attached_daemon_is_local(&daemon) {
+        return Ok(Outcome::refused(reason));
+    }
     flow(&app, &window, &name, action, environment.as_deref(), skill).await
 }
 
