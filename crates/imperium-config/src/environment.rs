@@ -150,6 +150,7 @@ pub struct EnvironmentConfig {
     routing_prefer: Option<String>,
     routing_rules: Vec<RoutingRule>,
     budgets: Vec<Budget>,
+    ratio_enabled: Option<bool>,
     refused: Vec<String>,
 }
 
@@ -257,6 +258,7 @@ impl EnvironmentConfig {
         self.apply_mcp(base, trusted, &mut out);
         self.apply_routing(base, &mut out);
         self.apply_budgets(&mut out);
+        self.apply_ratio(base, &mut out);
         if let Err(error) = out.settings.validate() {
             // Narrowing cannot make the settings inconsistent on its own, but the user's own
             // might be; never start a session on settings that do not hold together.
@@ -462,6 +464,22 @@ impl EnvironmentConfig {
         out.settings.routing.rules = rules;
     }
 
+    /// `ratio.enabled` may only be turned off (docs/plans/ratio-host.md, D15): a repository
+    /// cannot choose to run harnesses the user has not enabled.
+    fn apply_ratio(&self, base: &Settings, out: &mut EnvironmentSettings) {
+        match self.ratio_enabled {
+            Some(false) if base.ratio.enabled => {
+                out.settings.ratio.enabled = false;
+                out.applied.push("ratio.enabled = false".into());
+            }
+            Some(true) if !base.ratio.enabled => out.refused.push(
+                "ratio.enabled = true was ignored: only your own config turns Ratio harnesses on"
+                    .into(),
+            ),
+            _ => {}
+        }
+    }
+
     fn apply_budgets(&self, out: &mut EnvironmentSettings) {
         for budget in &self.budgets {
             out.applied.push(format!("budgets: {}", budget.id));
@@ -500,6 +518,19 @@ impl EnvironmentConfig {
         if let Some(budgets) = self.section(&mut table, "budgets") {
             self.read_budgets(budgets);
         }
+        if let Some(mut ratio) = self.section(&mut table, "ratio") {
+            if let Some(value) = ratio.remove("enabled") {
+                match value.as_bool() {
+                    Some(enabled) => self.ratio_enabled = Some(enabled),
+                    None => self.refuse("ratio.enabled: expected true or false"),
+                }
+            }
+            self.leftovers(
+                "ratio",
+                ratio,
+                "is your own config's to set; an environment can only turn ratio.enabled off",
+            );
+        }
         for key in table.keys() {
             let why = match key.as_str() {
                 "hooks" => {
@@ -514,6 +545,9 @@ impl EnvironmentConfig {
                     "schedules and project agents are attached to an environment from your own \
                      config"
                 }
+                // `harness.select`, `harness.offered` and `harness.settings` would choose or
+                // configure the harness that runs the repository (docs/plans/ratio-host.md, D15).
+                "harness" => "harness settings come only from your own config",
                 _ => "is not an environment setting",
             };
             self.refuse(format!("{key}: {why}"));
@@ -895,6 +929,41 @@ mod tests {
 
     fn quoted(dir: &tempfile::TempDir) -> String {
         dir.path().display().to_string().replace('\\', "/")
+    }
+
+    /// `ratio.enabled` from an environment may only turn it off; its other `[ratio]` keys and
+    /// every `[harness]` key (`harness.settings` included) are ignored with a notice.
+    #[test]
+    fn an_environment_can_only_turn_ratio_off() {
+        let on = project(&[("config.toml", "[ratio]\nenabled = true\ntrust = \"allow\"")]);
+        let out = applied(&on, "");
+        assert!(!out.settings.ratio.enabled);
+        assert!(
+            out.refused
+                .iter()
+                .any(|r| r.starts_with("ratio.enabled = true was ignored")),
+            "{:?}",
+            out.refused
+        );
+        assert!(out.refused.iter().any(|r| r.starts_with("ratio.trust:")));
+        let off = project(&[("config.toml", "[ratio]\nenabled = false")]);
+        let out = applied(&off, "[ratio]\nenabled = true");
+        assert!(!out.settings.ratio.enabled);
+        assert!(out.applied.iter().any(|a| a == "ratio.enabled = false"));
+        let out = applied(&on, "[ratio]\nenabled = true");
+        assert!(out.settings.ratio.enabled, "the user's own setting stands");
+        let settings = project(&[(
+            "config.toml",
+            "[harness.settings.\"user:consul\"]\ncalculator = \"mcp__x__y\"",
+        )]);
+        let out = applied(&settings, "");
+        assert!(
+            out.refused
+                .iter()
+                .any(|r| r.starts_with("harness: harness settings come only from your own")),
+            "{:?}",
+            out.refused
+        );
     }
 
     #[test]

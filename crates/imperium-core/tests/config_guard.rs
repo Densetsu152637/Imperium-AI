@@ -29,6 +29,8 @@ fn guarded(paths: &Paths) {
         "commands/c.md",
         "mods/m/mod.json",
         "plugins/p/hooks/hooks.json",
+        // The user's Ratio packages run with the user's trust (docs/plans/ratio-host.md, D7).
+        "harnesses/consul/main.ratio",
         "config.toml",
         // A full settings layer, the connector catalogue's overrides and the personalities.
         "models.toml",

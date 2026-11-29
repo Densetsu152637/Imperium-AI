@@ -191,6 +191,10 @@ pub struct Settings {
     /// `[harness]`: aids for small models (see docs/03-agent-engine.md#harness-aids-for-small-models).
     #[serde(default)]
     pub harness: HarnessSettings,
+    /// `[ratio]`: harnesses written in Ratio (docs/plans/ratio-host.md). Off unless the user's
+    /// own config turns it on; an environment's config can only turn it off.
+    #[serde(default)]
+    pub ratio: RatioSettings,
     /// `[knowledge]`: knowledge agents, subagents kept so others can ask them questions (see
     /// docs/21-knowledge-agents.md).
     #[serde(default)]
@@ -853,6 +857,16 @@ impl Default for AttachmentSettings {
             describe_max_chars: 6000,
         }
     }
+}
+
+/// `[ratio]`: Ratio harnesses (docs/plans/ratio-host.md, D8). Every key is the user's to set:
+/// an environment's `.imperium/config.toml` can only narrow it (D15).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RatioSettings {
+    /// Whether a non-native harness may run at all, headless runs included. Off by default
+    /// until the security review of RatioHost stage 14.
+    pub enabled: bool,
 }
 
 /// `[sessions]`: how sessions are started, and when they are archived on their own (see
