@@ -629,7 +629,7 @@ fn collect_text(agent: &Agent, out: &mut String) {
 /// What credential `text` seems to hold, judged by the shapes real ones have (a known prefix
 /// and a long enough body, a private key header, a JWT). Anything else, a git commit hash
 /// included, does not count; a clean result is not a promise that nothing secret is there.
-fn credential_in(text: &str) -> Option<&'static str> {
+pub(crate) fn credential_in(text: &str) -> Option<&'static str> {
     /// Which bytes the body after the prefix may hold.
     #[derive(Clone, Copy)]
     enum Body {
@@ -641,18 +641,23 @@ fn credential_in(text: &str) -> Option<&'static str> {
         Upper,
     }
     // (prefix, reason, shortest body, body shape, exact body length when the format has one)
-    const PREFIXES: [(&str, &str, usize, Body, Option<usize>); 16] = [
+    const PREFIXES: &[(&str, &str, usize, Body, Option<usize>)] = &[
         ("sk-ant-", "an Anthropic API key", 16, Body::Any, None),
         ("sk-", "an API key", 16, Body::Any, None),
         ("sk_live_", "a Stripe key", 16, Body::Alnum, None),
         ("sk_test_", "a Stripe key", 16, Body::Alnum, None),
+        ("rk_live_", "a Stripe key", 16, Body::Alnum, None),
         ("ghp_", "a GitHub token", 16, Body::Any, None),
         ("gho_", "a GitHub token", 16, Body::Any, None),
         ("ghs_", "a GitHub token", 16, Body::Any, None),
+        ("ghu_", "a GitHub token", 16, Body::Any, None),
+        ("ghr_", "a GitHub token", 16, Body::Any, None),
         ("github_pat_", "a GitHub token", 16, Body::Any, None),
         ("glpat-", "a GitLab token", 16, Body::Any, None),
         ("xoxb-", "a Slack token", 16, Body::Any, None),
         ("xoxp-", "a Slack token", 16, Body::Any, None),
+        ("xoxa-", "a Slack token", 16, Body::Any, None),
+        ("xoxs-", "a Slack token", 16, Body::Any, None),
         ("AKIA", "an AWS key", 16, Body::Upper, Some(16)),
         ("ASIA", "an AWS key", 16, Body::Upper, Some(16)),
         ("AIza", "a Google API key", 16, Body::Any, None),
@@ -663,7 +668,7 @@ fn credential_in(text: &str) -> Option<&'static str> {
         return Some("a private key");
     }
     for word in text.split(|c: char| c.is_whitespace() || "\"'`=:,;()[]{}<>".contains(c)) {
-        for (prefix, reason, shortest, shape, exact) in PREFIXES {
+        for &(prefix, reason, shortest, shape, exact) in PREFIXES {
             if let Some(body) = word.strip_prefix(prefix)
                 && body.len() >= shortest
                 && exact.is_none_or(|len| body.len() == len)
@@ -678,7 +683,7 @@ fn credential_in(text: &str) -> Option<&'static str> {
         }
         // A JWT: three base64url parts, the first a JSON header ("eyJ").
         if word.starts_with("eyJ") {
-            let parts: Vec<&str> = word.split('.').collect();
+            let parts: Vec<&str> = word.trim_end_matches('.').split('.').collect();
             if parts.len() == 3 && parts.iter().all(|part| part.len() >= 8) {
                 return Some("a JSON web token");
             }
