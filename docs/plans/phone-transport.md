@@ -98,9 +98,22 @@ Each stage is one pull request against `experimental`.
 - Pairing: one live code at a time (a new code replaces the old one), valid for two minutes
   instead of five. Five wrong codes in total (`MAX_PAIR_FAILURES`, counted across all sources,
   which is stricter than a per-source count) withdraw it, so a guesser gets at most five tries per
-  code issued, odds of 5 in 10^8. Codes are compared in constant time. A
-  network attacker with `allow_lan` can still withdraw codes to stop pairing (a nuisance, not a
-  breach).
+  code issued, odds of 5 in 10^8. Codes are compared in constant time. The withdrawal that
+  reaches the limit is logged with the peer address, the `Host` header and `X-Forwarded-For`
+  (behind `tailscale serve` the peer is loopback, so the forwarded header, when the proxy sets
+  it, is what points at the tailnet device).
+- Who can block pairing by spending those five tries (availability only: it never pairs the
+  attacker, and the user makes a new code): any device on the tailnet when the listener is behind
+  `tailscale serve`; any process on this computer, which can reach loopback; a web page in the
+  desktop's browser using DNS rebinding, which the `Host` check below now refuses before its
+  tries count; and, with `allow_lan`, anyone on that network.
+- `Host` check: `/pair` and `/rpc` answer only to a `Host` that is an IP literal, `localhost` or
+  a `*.ts.net` name (what `tailscale serve` forwards), and refuse anything else with 421 before a
+  code or token is looked at. That turns away DNS rebinding; a MagicDNS short name without
+  `.ts.net` is refused too.
+- Warnings are milder for Tailscale addresses (100.64.0.0/10, fd7a:115c:a1e0::/48), where
+  WireGuard encrypts the link; the IPv4 range is also carrier-grade NAT, so the note says the
+  listener itself still adds nothing.
 - `session.subscribe`: one forwarder per session per connection; forwarders stop with the
   connection.
 - Docs: [15](../15-mobile-and-remote.md) states that the link is unencrypted and how to protect
@@ -108,7 +121,8 @@ Each stage is one pull request against `experimental`.
 - Tests (`crates/imperium-core/tests/phone.rs`, unit tests in `phone.rs`): a reachable bind is
   refused by default and accepted with `allow_lan`; guessing over `POST /pair` withdraws the code;
   the bytes the daemon sends on a phone connection (upgrade response and first frames) never
-  contain the token; a session subscribed three times delivers an event once.
+  contain the token; a session subscribed three times delivers an event once; a rebound `Host`
+  gets 421 on `/pair` and `/rpc` and spends none of the five tries.
 
 Residual after stage 1: with `allow_lan` on a shared LAN everything is still cleartext (the
 user opted in, warned twice). Behind `tailscale serve`, the token still travels as a bearer
@@ -144,8 +158,21 @@ credential, but only inside HTTPS.
 - Pairing: Noise `XXpsk3` with the pairing secret as the PSK; the daemon stores the phone's
   static public key in `devices.json` in place of a token hash, the phone pins the daemon's.
   Without a camera, the eight-digit code cannot be the PSK (a recorded handshake could be
-  brute-forced offline), so pairing then runs plain `XX` and both screens show a six-digit check
-  derived from the handshake hash for the user to compare.
+  brute-forced offline). Nor can pairing run plain `XX` and have both screens show a short
+  check derived from the handshake hash: nothing is committed first, so a man in the middle
+  tries about 10^6 ephemeral keys offline until one of its two handshakes yields the same
+  six digits, and the user's comparison passes. Instead the code goes through a PAKE:
+  **CPace** (the CFRG's recommended balanced PAKE) over the eight-digit code, whose output key
+  is then the PSK of `XXpsk3`. A PAKE gives an active attacker exactly one online guess per
+  run (here, one in 10^8, and a failed run withdraws the code as in stage 1) and a passive one
+  nothing to brute-force offline, with no extra step for the user. Commit-then-reveal (as ZRTP
+  and Bluetooth numeric comparison do: one side commits to its key before seeing the other's,
+  then both compare a short string) would also defeat the search, but it needs the user to
+  compare strings on two screens and an extra round trip, and it protects only when the user
+  really compares; the PAKE needs only the code the user already types. CPace over
+  Ristretto255 needs a vetted crate (for example `pake-cpace`, or SPAKE2 via the RustCrypto
+  `spake2` crate if CPace has none acceptable to `cargo deny`); the choice is made when stage 3
+  starts.
 - Reconnects: Noise `IK`. Transport messages ride in WebSocket binary frames, each at most 65535
   bytes, so larger replies are split. A relay ([15](../15-mobile-and-remote.md#connectivity))
   then forwards ciphertext only.
@@ -158,9 +185,8 @@ are no longer issued to clients that can do Noise.
 
 ## Also noted
 
-- DNS rebinding: a web page in the desktop's browser can reach a loopback listener under a
-  name it controls and `POST /pair`; stage 1's limit leaves it five guesses per code. A `Host`
-  allow-list (IP literals, `localhost`, and the configured proxy name) would close it; it needs a
-  setting for `tailscale serve` names, so it waits for stage 2.
+- DNS rebinding is handled in stage 1 by the `Host` check. Names other than `*.ts.net`
+  (another proxy's name, a MagicDNS short name) are refused; a `phone.allowed_hosts` setting can
+  add them if anyone needs one.
 - The phone keeps its token in `localStorage`; an injection into the phone page would expose it.
   The page escapes everything it renders.
