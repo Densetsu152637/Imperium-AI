@@ -382,6 +382,9 @@ project = \"{clone}\"
         "{prompt}"
     );
     assert_eq!(world.status(&id).await["untrusted_handled"], true);
+    // The daemon's push moved the branch, and a push drops the checks of the commit before it,
+    // as on GitHub: the old failing check is not the new commit failing.
+    world.fake.force_push(REPO, 7, &world.origin_head());
     // The same failing commit is not handled again.
     world.quiet(Poll::Monitor).await;
 }

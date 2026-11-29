@@ -1392,6 +1392,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_secret_is_saved_without_being_printed() {
+        // The test's daemon is reached over loopback TCP; the real command is the user's own
+        // process on the local socket, which `plugins.set_secret` is answered to.
+        imperium_core::treat_every_caller_as_the_user_for_tests(true);
         let mut setup = setup().await;
         add_market(&mut setup).await;
         let (result, _) = go(

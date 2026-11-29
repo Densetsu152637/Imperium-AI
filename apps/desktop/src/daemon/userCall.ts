@@ -1,10 +1,11 @@
-// The few daemon calls only the user's own process may make (docs/05-tools-and-isolation.md):
-// `config.set` of a runtime binary, path, argument or update-policy key or of
-// `mcp.trusted_projects`, `runtime.set_server`, `runtime.install`, `runtime.update`,
-// `runtime.update_external`, and `models.set_config` with `extra_args`. The webview's own connection is loopback TCP, which the daemon treats like a
-// remote client for these, so inside the desktop app they go through the app's native
-// `user_call` command, which makes them over the daemon's local socket. Anywhere else (a browser
-// preview, a test) they are ordinary calls.
+// The daemon calls it answers only to a process of the user's own on its local socket (pairing,
+// the API, connectors, plugin secrets, runtime downloads and the choice of llama-server, a
+// model's saved `extra_args`, and `config.set` of the runtime binary keys, `mcp.trusted_projects`
+// and the phone, API and terminal settings; docs/05-tools-and-isolation.md): the webview's own
+// connection is the loopback socket with the token, which a mod's page could open too, so inside
+// the desktop app these go through the app's own connection, the `runtime_user_call` command
+// (src-tauri/src/runtime_call.rs), which makes only those calls. Anywhere else (a browser
+// preview, a test) `callAsUser` makes them as ordinary calls.
 
 import { invoke, isTauri } from "@tauri-apps/api/core";
 
@@ -17,8 +18,14 @@ export type Caller = { call<Result>(method: string, params?: unknown): Promise<R
 /** The real bridge: native inside the desktop app. */
 export const appBridge = (): Bridge => ({ inside: isTauri(), invoke });
 
-/** Makes `method` as the user: through the app's `user_call` command inside the app, else directly. */
+/** Makes `method` as the user: through the app's `runtime_user_call` command inside the app, else directly. */
 export async function callAsUser<Result>(client: Caller, method: string, params: unknown, bridge: Bridge = appBridge()): Promise<Result> {
   if (!bridge.inside) return client.call<Result>(method, params);
-  return (await bridge.invoke("user_call", { method, params })) as Result;
+  return (await bridge.invoke("runtime_user_call", { method, params })) as Result;
 }
+
+/** A caller that sends each call through the app's own connection. */
+export const userCaller = {
+  call: <Result,>(method: string, params: unknown = {}): Promise<Result> =>
+    invoke<Result>("runtime_user_call", { method, params }),
+};

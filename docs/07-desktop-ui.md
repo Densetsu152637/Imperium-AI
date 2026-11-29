@@ -1957,7 +1957,7 @@ to the running daemon at once ([04](04-models-and-routing.md#setting-up-models-f
   a yes, so the button (and *Install official build*, and every *Update*) first shows what it
   would download, from where (`github.com/ggml-org/llama.cpp`), how many MiB and the SHA-256 of
   each file, with *Download and install* and *Cancel*, and only then starts (through the app's
-  own `user_call` command, so the daemon knows it is the user's own process), with a progress bar from
+  own `runtime_user_call` command, so the daemon knows it is the user's own process), with a progress bar from
   `runtime.install_progress`; a vLLM model folder with no vLLM set up shows its offer with the
   command that sets it up (`imperium runtime vllm setup`). *Use detected…* is a choice list of
   the other `llama-server` executables found on this computer, with *Use this*; *Install
@@ -1970,7 +1970,7 @@ to the running daemon at once ([04](04-models-and-routing.md#setting-up-models-f
   a custom server. When an update is available
   ([llama.cpp updates](04-models-and-routing.md#llamacpp-updates)) the card says so: *Update*
   runs the package manager's upgrade (`runtime.update_external`, through the app's own
-  `user_call` command, since only the user's own process may replace that binary) and shows its
+  `runtime_user_call` command, since only the user's own process may replace that binary) and shows its
   output (`runtime.update_progress`); *Use
   Imperium's build instead* installs the official build for a folder Imperium does not modify.
   When the server in use changes, the model listing is read again.

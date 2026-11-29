@@ -133,7 +133,7 @@ test("marketplaces: adding, refreshing and removing call the daemon with exactly
     "plugins.marketplace_remove": { name: "mine", disabled: false },
     "plugins.marketplace_list": { marketplaces: [market({})] },
   });
-  const api = pluginsApi(client, "env1");
+  const api = pluginsApi(client, "env1", client);
   assert.equal((await api.addMarketplace(" owner/repo ", " main ")).name, "mine");
   assert.deepEqual(calls.at(-1), { method: "plugins.marketplace_add", params: { source: "owner/repo", revision: "main" } });
   await api.addMarketplace("owner/repo", "");
@@ -165,7 +165,7 @@ test("suggestions are read for the environment, and dismissing sends the key or 
     plugins: [{ key: "plugin:x@a", id: "x@a", file: "/p/.imperium/config.toml", marketplace_added: false, installed: false }],
   };
   const { client, calls } = mock({ "plugins.suggestions": offers, "plugins.dismiss_suggestion": { dismissed: true, muted: false } });
-  const api = pluginsApi(client, "env1");
+  const api = pluginsApi(client, "env1", client);
   assert.deepEqual(await api.suggestions(), offers);
   assert.deepEqual(calls.at(-1), { method: "plugins.suggestions", params: { environment: "env1" } });
   await api.dismissOffer("plugin:x@a");
@@ -180,7 +180,7 @@ test("suggestions are read for the environment, and dismissing sends the key or 
 
 test("with no environment there are no offers to read and none to dismiss", async () => {
   const { client, calls } = mock({ "plugins.list": { plugins: [], problems: [] } });
-  const api = pluginsApi(client, null);
+  const api = pluginsApi(client, null, client);
   assert.equal(await api.suggestions(), null);
   await assert.rejects(api.dismissOffer("k"), /environment/i);
   await api.installed();
@@ -213,7 +213,7 @@ test("add, refresh and remove each read the list and the listings again, and nam
     "plugins.browse": { plugins: [], problems: [] },
     "plugins.suggestions": { source_folder: null, trusted: false, muted: false, marketplaces: [], plugins: [] },
   });
-  const api = pluginsApi(client, "e");
+  const api = pluginsApi(client, "e", client);
   const added = await addSequence(api, { source: "a/b", revision: "" });
   assert.deepEqual(added.notes, ["Added mine."]);
   assert.deepEqual(calls.map((c) => c.method), ["plugins.marketplace_add", "plugins.marketplace_list", "plugins.browse", "plugins.suggestions"]);
@@ -225,7 +225,7 @@ test("add, refresh and remove each read the list and the listings again, and nam
 
 test("a failed browse after an add leaves an empty listing and says why", async () => {
   const { client } = mock({ "plugins.marketplace_add": market({}), "plugins.marketplace_list": { marketplaces: [] }, "plugins.suggestions": null });
-  const result = await addSequence(pluginsApi(client, "e"), { source: "a/b", revision: "" });
+  const result = await addSequence(pluginsApi(client, "e", client), { source: "a/b", revision: "" });
   assert.deepEqual(result.browse, { plugins: [], problems: [] });
   assert.match(result.browseError ?? "", /unexpected plugins.browse/);
 });
@@ -252,7 +252,7 @@ test("the window calls only the allow-listed methods, and none that counts an ap
     "plugins.delete_secret": {},
     "mcp.list": { skills: [{ name: "held", withheld_reason: "an agent installed it" }, { name: "fine", withheld_reason: null }] },
   });
-  const api = pluginsApi(client, "e");
+  const api = pluginsApi(client, "e", client);
   await api.marketplaces();
   await api.browse();
   await api.installed();
@@ -304,7 +304,7 @@ test("the window calls only the allow-listed methods, and none that counts an ap
 
 test("scope: an environment is named only when the switch or the list is for it", async () => {
   const { client, calls } = mock({ "plugins.set_enabled": {}, "plugins.list": { plugins: [], problems: [] } });
-  const api = pluginsApi(client, "env1");
+  const api = pluginsApi(client, "env1", client);
   await api.setEnabled("p", false);
   assert.deepEqual(calls.at(-1)?.params, { name: "p", enabled: false });
   await api.setEnabled("p", false, "env1");
