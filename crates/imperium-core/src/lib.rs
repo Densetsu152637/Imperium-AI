@@ -84,8 +84,13 @@ pub use pr_monitor::{PrMonitor, disable_before_push as disable_auto_merge_before
 pub use project_agent::ProjectAgents;
 pub use resources::{ResourceMonitor, Watch as ResourceWatch};
 #[cfg(feature = "testing")]
+pub use rpc::terminal_gate_testing;
+#[cfg(feature = "testing")]
 pub use rpc::treat_every_caller_as_the_user_for_tests;
-pub use rpc::{Connection, Deferred, Handled, Subscription, next_event};
+pub use rpc::{
+    Connection, Deferred, Handled, Subscription, TerminalCaller, TerminalFrames, TerminalGate,
+    next_event,
+};
 pub use scheduler::Scheduler;
 pub use server::{serve, serve_ipc};
 pub use state::{CreateError, DaemonState, SessionOptions};
