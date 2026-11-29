@@ -1,8 +1,10 @@
 # Plan: RatioHost, Ratio harnesses driving Imperium's agent loop
 
-Revision: 2026-11-29, revision 2 (plan-gate critique of #371: F1 to F8, the O2 gap and three
-improvements; the user's decisions on O5, O8 and O11), written against `experimental` at `16265aff`
-(last updated). Revision 1 was `96ae76de`.
+Revision: 2026-11-29, revision 3 (the shared Ratio pin in `harnesses/RATIO_REV`, v0.5.0 once
+cut, with `meta.setting` moved into stages 1 and 4; O3's prompt constants need a Ratio API;
+revision 2 folded in the plan-gate critique of #371, F1 to F8, the O2 gap and three
+improvements, and the user's decisions on O5, O8 and O11), written against `experimental` at
+`16265aff` (last updated). Revision 1 was `96ae76de`, revision 2 `5a76d54a`.
 Status: planned; no stage started. Roadmap [item 58](../12-roadmap.md#next-in-order) (the
 harness switch), with [item 64](../12-roadmap.md#next-in-order) (Consul escalation) and
 [item 67](../12-roadmap.md#next-in-order) (Princeps and harness profiles). In Ratio's own
@@ -35,9 +37,15 @@ surface ships.
 
 These were decided before this plan and are not reopened here.
 
-- **The pin.** `ratio-lang = { git = "https://github.com/Densetsu152637/Ratio", tag = "v0.4.0" }`,
-  commit `73104e6`: `HOST_API_VERSION` 3, `TAPE_VERSION` 3, `IR_VERSION` 2, specification draft
-  0.26 (`ratio::STAGE` 23).
+- **The pin** (revised 2026-11-29 at the Harnesses session's request). One shared pin: the tag
+  in `harnesses/RATIO_REV`, which must be a Ratio release tag, and the same tag in
+  `ratio-lang = { git = "https://github.com/Densetsu152637/Ratio", tag = "<RATIO_REV>" }`. It is
+  to be v0.5.0 once Ratio cuts it (specification draft 0.29 or later, with `meta.setting`). The
+  user asked for the harnesses in Ratio's functional syntax with `meta.setting`, which v0.4.0
+  (`73104e6`, draft 0.26) has neither of, so #367 now pins Ratio `449f70e` (draft 0.29) and the
+  Harnesses session has asked Ratio to tag v0.5.0. At `449f70e` the versions are unchanged from
+  v0.4.0: `HOST_API_VERSION` 3, `TAPE_VERSION` 3, `IR_VERSION` 2 (`ratio::STAGE` 23), so the
+  trait requirements below hold. If v0.5.0 changes any of them, stage 1 adapts to that release.
 - **What host trait version 3 requires of Imperium:**
   - `Host::wall_clock()` overridden (the default reports UTC as local time).
   - `Suspend::Control` (answered by Ratio's scheduler; a host that runs evaluations through
@@ -63,11 +71,12 @@ These were decided before this plan and are not reopened here.
     `is_authored`).
 - **Ratio's critic's integration test:** a trusted `meta.harness` caller that loads an authored
   harness sees rewritten errors and untrusted results.
-- **Coming in Ratio's next release (draft 0.27):** `meta.setting`, an engine operation
+- **`meta.setting`, in the pin** (draft 0.27, present at draft 0.29): an engine operation
   (`Host::operate`, `OpFamily::Meta`, builtin `"meta.setting"`, arguments `key` and `package`)
-  that returns text of at most 4 KiB or none, read from `[harness.settings."<package>"]` in the
-  user's and the environment's configuration only, and never for an authored package. Planned
-  here as a later stage.
+  that returns trusted text of at most 4 KiB, or none, read from `[harness.settings."<package>"]`
+  in the user's and the environment's configuration only, and never for an authored package.
+  Revision 1 planned it as a later stage; with the shared pin, stage 1 answers it (Imperium reads
+  the user's configuration only, [D15](#d15-ratio-and-harness-keys-in-an-environments-config)).
 - **Open joint item:** the session store's seal has no epoch, so whoever can edit the journal can
   roll the store back (not strip labels). The Imperium side is proposed in [D6](#d6-the-store-journal-and-rollback).
 - **The spike.** Branch `spike/ratiohost-11a` (draft PR #343, closed, never merged, head
@@ -182,8 +191,8 @@ Found on `experimental` at `16265aff`:
 - `imperium run` (`imperium-cli` `eval.rs`, JSON schema version 1) has `--agent`, `--variant`,
   `--flag`, `--print-prompt` and `--subagent-replay`; its `--flag harness=…` is the harness
   aids switch, not a harness choice.
-- `harnesses/` is not on `experimental` yet: PR #367 moves it here. It pins Ratio v0.3.0
-  (`harnesses/RATIO_REV`, `8573803`), one release behind this plan's pin. Consul runs on Ratio's
+- `harnesses/` is not on `experimental` yet: PR #367 moves it here. `harnesses/RATIO_REV` now
+  pins Ratio `449f70e` (draft 0.29, not yet a release; v0.5.0 requested). Consul runs on Ratio's
   `ScriptedHost` through `harnesses/driver`; Emperor's and the workers' loops wait for this plan.
 - The spike's `RatioHost` was accepted against Ratio `a0f7719` (`HOST_API_VERSION` 1 at the time);
   it renders text prompts only, answers no conversation operation, and keeps no session store.
@@ -205,7 +214,7 @@ spike's engine-free parts as submodules that depend only on `ratio` and `imperiu
 | `ratio/store.rs` | (new) | The per-agent `SessionStore`, the journal envelope and restore ([D6](#d6-the-store-journal-and-rollback)) |
 | `ratio/tape.rs` | `tape.rs` | Tape files, record and replay |
 | `ratio/driver.rs` | (new) | The `TurnDriver` that runs an entry for a turn |
-| `ratio/ops.rs` | `operate` | The engine operations (`context.*`, `eval.*`, `session.*`, `model.window`, later `meta.setting`) |
+| `ratio/ops.rs` | `operate` | The engine operations (`context.*`, `eval.*`, `session.*`, `model.window`, `meta.setting`) |
 
 The daemon side (registry, sources, pinning, settings, protocol) lives in a new
 `crates/imperium-core/src/harnesses/`, and the CLI flags in `imperium-cli`.
@@ -230,9 +239,10 @@ Rejected:
 **Dependency hygiene.** `deny.toml` allows exactly `https://github.com/Densetsu152637/Ratio` as a
 git source. A new CI script, `scripts/ci/check-ratio-pin.sh` (like `check-monty-pin.sh`), fails
 unless `ratio-lang` resolves from a `tag` of that repository with a GitHub release for the tag,
-no `[patch]` entry names it, `Cargo.lock` holds the tag's commit, and `harnesses/RATIO_REV`
-equals that commit (one pin for the host and the packages: [D11](#d11-one-ratio-pin)). A draft
-pull request may use `rev = "…"` (Ratio's pre-release rule); a ready one may not.
+no `[patch]` entry names it, `Cargo.lock` holds the tag's commit, and Cargo's `ratio-lang` tag
+equals the tag in `harnesses/RATIO_REV` (one pin for the host and the packages:
+[D11](#d11-one-ratio-pin)). A draft pull request may use `rev = "…"` equal to `RATIO_REV`'s
+commit while the tag is not cut (Ratio's pre-release rule); a ready one may not.
 
 ### D2. How the host maps onto the agent loop
 
@@ -466,13 +476,17 @@ their baselines again after stage 2 merges; the research sessions are told when 
   conversation's system prompt as the entry would see it (the engine's assembled prompt with the
   entry's `main_system` applied, which the checker's constant evaluation gives for a constant
   `system` or `system_append`), the offered tools, the package's name, version, IR hash and closure
-  hash, and the built-in prompt texts the package uses (the IR's `prompts` lines). A package's own
-  prompt constants that are not the entry's system prompt (Consul's `FINDING_RULES`, `PERSONA`)
-  are printed only if Ratio exposes constant values to hosts ([open decision O3](#open-decisions)).
-- **Request (b), method sets from a profile.** Two steps. For evals now: a headless task file may
-  carry the method set, and the package reads it with `eval.task()` (Consul already reads
-  `persona` this way), with no host change. For profiles: when Ratio 0.27 ships `meta.setting`,
-  a profile gains `harness_settings` (a table of short text values), merged into
+  hash, and the built-in prompt texts the package uses (the IR's `prompts` lines). **The Harnesses
+  session needs more:** the package's own prompt constants, each of Consul's per-method system
+  prompts included (`*_SYSTEM`, `FINDING_RULES`, `PERSONA`, `ROLE`), for Princeps fine-tuning
+  data. Hosts cannot read a package's constant values today, so this needs a Ratio API (a
+  follow-up request to the Ratio session, [O3](#open-decisions)); once a release has it, the
+  printout adds a `prompts.constants` list (name, site, text). Interim: the Harnesses session
+  exports them from its scripted-host driver (`harnesses/driver`).
+- **Request (b), method sets from a profile.** For evals: the run's user configuration
+  (`[harness.settings."user:consul"]` under `--config-home`), answered by `meta.setting` from
+  stage 1, or a task-file field read with `eval.task()` (as Consul reads `persona`). For
+  profiles (stage 4): a profile gains `harness_settings` (a table of short text values), merged into
   `[harness.settings."<package>"]` for that agent **only when the profile comes from the user's
   own configuration or the built-in source**, never from a plugin or project file, and never for an
   authored package (Ratio refuses that itself). Each value is at most 4 KiB. The package must treat
@@ -517,15 +531,17 @@ narrows each key against the user's value and never widens it:
 Every other `[ratio]` key (`secrets`, `log_level`, `live_view_rate`) is ignored from an
 environment in the same way unless a later decision lists it here. Tests: `enabled` in stage 1;
 `trust`, `limits`, the secret lists and the ignored keys in stage 4; `harness.settings` in stage
-11.
+1 (where `meta.setting` is answered).
 
 ### D11. One Ratio pin
 
-`harnesses/RATIO_REV` names the Ratio commit the packages are checked against and `Cargo.lock`
-the one the host runs; they must be the same commit, so a package checked by `ratio check` is the
-package the daemon runs. Stage 1 depends on the Harnesses session bumping `RATIO_REV` to v0.4.0
-(`73104e6`) and on `check-ratio-pin.sh` enforcing equality from then on. A later bump changes both
-in one pull request, opened with the Harnesses session.
+`harnesses/RATIO_REV` is the shared pin: the Ratio release tag the packages are checked against,
+and the tag Cargo's `ratio-lang` dependency names, so a package checked by `ratio check` is the
+package the daemon runs. It must be a release tag; it is to be v0.5.0 once Ratio cuts it (draft
+0.29 or later, with `meta.setting`). `check-ratio-pin.sh` enforces that Cargo's tag equals
+`RATIO_REV` and that `Cargo.lock` holds that tag's commit. Stage 1 depends on the tag being cut
+and `RATIO_REV` naming it (today `RATIO_REV` holds commit `449f70e`, which is not a release). A
+later bump changes both in one pull request, opened with the Harnesses session.
 
 ### D12. Tapes are files, the journal refers to them
 
@@ -597,7 +613,8 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
   runs Consul's `@turn` entry through the agent loop against a scripted endpoint. No tool runs in
   this stage: `call_tool` answers `Unsupported` until stage 3, so no command can run before the
   headless sandbox exists.
-  - The `ratio-lang` v0.4.0 dependency, `deny.toml`'s single allowed git source,
+  - The `ratio-lang` dependency at the shared pin (the release tag in `harnesses/RATIO_REV`),
+    `deny.toml`'s single allowed git source,
     `scripts/ci/check-ratio-pin.sh` and its CI step ([D1](#d1-where-the-host-lives), [D11](#d11-one-ratio-pin)).
   - `imperium-engine/src/ratio/` from the spike, updated to `HOST_API_VERSION` 3: `generate` and
     `stream` over `Rendered` with the stream bounds and cancel usage of [D3](#d3-models-rendering-and-streaming),
@@ -610,8 +627,11 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
     `context.main`, `context.append_turn` and `context.append_assistant` (an append-only main
     conversation, no `model.chat` yet), `eval.task`, `eval.label`, `eval.metric`
     (`main.ratio`, line 95), `eval.is_headless`, `session.info`, `tools.has` and `model.window`
-    (request d). A built-in the program names and this stage does not answer fails the stage's
-    test, not a run.
+    (request d), and, at the shared pin, `meta.setting` (request b): answered from
+    `[harness.settings."<package>"]` of the user's configuration only (an environment's is ignored,
+    [D15](#d15-ratio-and-harness-keys-in-an-environments-config)), at most 4 KiB, `none` when unset,
+    never for an authored package, recorded on the tape. A built-in the program names and this
+    stage does not answer fails the stage's test, not a run.
   - The `TurnDriver` seam with the Ratio driver for the root agent ([D2](#d2-how-the-host-maps-onto-the-agent-loop)).
     An entry whose frame has `main_system` fails the turn before any model call, with a notice
     that the main system prompt arrives in stage 2 (no prompt is silently left unapplied).
@@ -630,7 +650,9 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
     it may only turn it off.
   - `Finished::notices` as session notices; headless JSON schema version 2 (`harness`, `ratio`).
   - The framing helpers `defuse`, `label`, `data` and `task` ([D5](#d5-framing)).
-- Depends on: PR #367 merged; `harnesses/RATIO_REV` at v0.4.0 (Harnesses session).
+- Depends on: PR #367 merged; Ratio's v0.5.0 tag cut and `harnesses/RATIO_REV` naming it
+  (Harnesses session). Until the tag exists, stage 1 may be built as a draft pull request on
+  `rev = "449f70e"` (D1's pre-release rule), never merged on it.
 - Owned paths: `Cargo.toml`, `Cargo.lock`, `deny.toml`, `scripts/ci/check-ratio-pin.sh`,
   `.github/workflows/ci.yml` (the step only), `crates/imperium-engine/src/ratio/`,
   `crates/imperium-engine/src/agent/turn.rs` (the seam), `crates/imperium-api/src/framing.rs`,
@@ -672,8 +694,12 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
   - under `--cost-ceiling` a hosted model without a price is refused with `Budget { which: cost }`
     and one priced at 0 is admitted;
   - `model.window` for a model with a reported window returns it, and `none` with nothing known;
-  - `scripts/ci/check-ratio-pin.sh` fails on a fixture lock with a `branch`, a `[patch]` or a
-    `RATIO_REV` that differs.
+  - `meta.setting`: a key in the user's `[harness.settings."user:consul"]` is answered, the same
+    key set only in an environment's config gets `none` and a notice, a value over 4 KiB is
+    refused when read, an authored package gets `none`, and replay answers from the tape; Consul
+    run with a method set there runs only those methods;
+  - `scripts/ci/check-ratio-pin.sh` fails on a fixture lock with a `branch`, a `[patch]`, a
+    Cargo tag that differs from `RATIO_REV`, or a `RATIO_REV` that is not a release tag.
 - Status: pending.
 - Outcome:
 - Handoff notes: measure the clean release build time of `imperium-core` with and without the
@@ -741,7 +767,8 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
   and re-selection with the diff; `[harness]` and `[ratio]` settings, all `user_only`;
   `harnesses.list`, `check`, `source`; `--print-prompt --harness` (request c); redaction at the
   daemon boundary with `k_redact`; `SessionSummary.harness`; hooks' `harness` field; the CLI's
-  `imperium harness list | check | test`.
+  `imperium harness list | check | test`; profiles' `harness_settings` for `meta.setting`
+  (request b, moved here from stage 11).
 - Depends on: stage 2 (`--print-prompt --harness` and profiles need the main system prompt);
   Princeps plan stage 4 (or carries its mechanism, see assumptions); permissions plan stage 0b for
   the `user_only` class.
@@ -759,7 +786,10 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
   config ([D15](#d15-ratio-and-harness-keys-in-an-environments-config)) can make `ratio.trust`
   stricter but not looser, lower a limit but not raise one, add to `secret_paths` and
   `secret_commands` but not remove an entry, and its `harness.select`, `harness.offered`,
-  `ratio.trusted_projects` and `ratio.authored` are ignored with a notice.
+  `ratio.trusted_projects` and `ratio.authored` are ignored with a notice; a user profile's
+  `harness_settings` (`methods = "warrant,defeater"` for Consul) reaches `meta.setting` for that
+  agent only and Consul runs only those methods, while a plugin or project profile's is ignored
+  with a notice and a value over 4 KiB is refused when the profile loads.
 - Status: pending.
 
 ### Stage 5: Headless evaluation, complete [19]
@@ -858,23 +888,15 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
   sees that harness's errors rewritten and its results untrusted (a trusted sink refuses them).
 - Status: pending.
 
-### Stage 11: `meta.setting` and profile harness settings [after Ratio 0.27]
+### Stage 11: `meta.setting` and profile harness settings (folded into stages 1 and 4)
 
-- Objective: bump `ratio-lang` to the release that ships `meta.setting` (with the Harnesses
-  session's `RATIO_REV`); answer `operate` `meta.setting` (`key`, `package`) from
-  `[harness.settings."<package>"]` in the user's and the environment's configuration only, at most
-  4 KiB, `none` when unset, never for an authored package; profiles' `harness_settings` merged for
-  that agent only from the user's own or built-in profiles (request b).
-- Depends on: stage 4; the Ratio release.
-- Owned paths: `Cargo.toml`, `Cargo.lock`, `ratio/ops.rs`, `imperium-config`, `imperium-core`
-  profiles; docs 06 and 10.
-- Acceptance checks (CI): an environment's (the repository's) or a plugin's `harness.settings` is
-  ignored with a notice ([D15](#d15-ratio-and-harness-keys-in-an-environments-config)), so in
-  Imperium `meta.setting` answers from the user's configuration and profiles only; a plugin or project profile's `harness_settings` is ignored; a value over 4 KiB is
-  refused when the setting is written; an authored package gets `none`; the answer is on the tape
-  and replays; Consul run with `methods = "warrant,defeater"` in a user profile runs only those
-  methods.
-- Status: pending (waits for the release).
+- Objective: none left. Revision 1 planned this stage for after the Ratio release that ships
+  `meta.setting`. The shared pin brings it (draft 0.29), so the check asked for moves it earlier:
+  the `meta.setting` answer and its tests are in [stage 1](#stage-1-consul-headless-on-a-scripted-model-13-first-slice),
+  and profiles' `harness_settings` (merged only from the user's own or built-in profiles, never
+  plugin or project ones) are in [stage 4](#stage-4-harness-profiles-selection-and-the-daemon-surface-18).
+  The number is kept so later stages keep theirs.
+- Status: folded (revision 3).
 
 ### Stage 12: Security-relevant clients and the live view [22]
 
@@ -980,11 +1002,16 @@ otherwise. O5, O8 and O11 were decided by the user on 2026-11-29.
   batches in the journal restores nothing, like any other mismatch.
 - **O3. What `--print-prompt --harness` prints.** Recommendation: the entry's system prompt as
   applied, the tools, the hashes and the IR's `prompts` lines ([D8](#d8-harness-profiles-the-cli-and-the-rpc-surface)).
-  Ask the Harnesses session whether that suffices for the hand-off to Princeps; if it also needs
-  the package's own prompt constants, ask Ratio for a host API that lists a package's constant
-  text values (a language change, so a Ratio pull request first).
-- **O4. Method sets (request b).** Recommendation: the task file's field through `eval.task()` for
-  evals now, `meta.setting` from user and built-in profiles once 0.27 ships (stage 11).
+  **Answered by the Harnesses session (2026-11-29): not enough.** It needs the package's own
+  prompt constants too, each of Consul's per-method system prompts included, for Princeps
+  fine-tuning data. That needs a Ratio API that lists a package's constant text values (a
+  library change, so a follow-up request to the Ratio session, then a release and a bump here);
+  `--print-prompt --harness` adds them when it lands. Interim: the Harnesses session exports them
+  from its scripted-host driver.
+- **O4. Method sets (request b).** Recommendation: `meta.setting`, in the shared pin, answered from
+  the user's configuration from stage 1 (evals set it under `--config-home`, or keep using a
+  task-file field through `eval.task()`), and from user and built-in profiles' `harness_settings`
+  from stage 4.
 - **O5. `Replace` from plugin and project packages.** **Decided (user, 2026-11-29):** refused. Only
   `std` and `user` packages may `Replace`; others may only `Append`, or the turn fails with a
   notice ([D9](#d9-replace-from-less-trusted-sources)). No `agents.root_trusted` alternative.
