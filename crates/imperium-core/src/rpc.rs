@@ -133,6 +133,8 @@ use imperium_protocol::workspaces::{
 };
 
 mod access;
+#[cfg(feature = "testing")]
+pub use access::treat_every_caller_as_the_user_for_tests;
 mod config;
 mod connectors;
 mod environments;
@@ -143,7 +145,11 @@ mod policy;
 mod pull_requests;
 mod sessions;
 mod system;
+mod terminal;
 use errors::*;
+#[cfg(feature = "testing")]
+pub use terminal::testing as terminal_gate_testing;
+pub use terminal::{TerminalCaller, TerminalFrames, TerminalGate};
 
 /// A session's events, to be forwarded to this connection as notifications.
 #[derive(Debug)]
@@ -228,6 +234,9 @@ pub struct Connection {
     /// The process id of the other end and when (Unix seconds) the connection was accepted, for
     /// a connection on the local socket.
     peer: Option<(u32, u64)>,
+    /// The process id the daemon is judged by when a caller must be a person's own process
+    /// (its own, outside a test).
+    daemon_pid: u32,
     /// The identity of the other end of a local-socket connection, for plugin approvals.
     identity: Option<Arc<crate::app_identity::Peer>>,
     /// The plugin-approval challenges issued to this connection and not yet answered.
@@ -245,6 +254,8 @@ pub struct Connection {
     pr_watch: Option<crate::pr_monitor::Watch>,
     /// Held from `system.lease` until the connection ends.
     lease: Option<crate::lifetime::LeaseGuard>,
+    /// The desktop-only gate's verdict and the terminals this connection is attached to.
+    terminal: terminal::TerminalLink,
 }
 
 impl Connection {
@@ -261,6 +272,7 @@ impl Connection {
             client_name: None,
             eval_sessions: Arc::default(),
             peer: None,
+            daemon_pid: std::process::id(),
             identity: None,
             challenges: crate::app_identity::Challenges::default(),
             auto_merge_challenges: crate::automerge::Challenges::default(),
@@ -270,7 +282,17 @@ impl Connection {
             events: crate::events::EventFilter::default(),
             pr_watch: None,
             lease: None,
+            terminal: terminal::TerminalLink::new(),
         }
+    }
+
+    /// This connection judged as if the daemon had process id `daemon_pid`, so a test can stand
+    /// a child process in for a person's own terminal.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_daemon_pid(mut self, daemon_pid: u32) -> Self {
+        self.daemon_pid = daemon_pid;
+        self
     }
 
     /// This connection, with the process id of its other end and when it was accepted (a
@@ -302,6 +324,22 @@ impl Connection {
         self
     }
 
+    /// This connection, with `gate` deciding whether it may use terminals instead of the
+    /// desktop-app check. For tests; there is no such switch in a release build.
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn with_terminal_gate(mut self, gate: Arc<dyn TerminalGate>) -> Self {
+        self.terminal.gate = gate;
+        self
+    }
+
+    /// The `terminal.output` and `terminal.changed` notifications of the terminals this
+    /// connection is attached to, for the transport to write to this connection alone (never
+    /// through the broadcast path or its topic filter). Taken once; `None` afterwards.
+    pub fn terminal_frames(&mut self) -> Option<TerminalFrames> {
+        self.terminal.take_frames()
+    }
+
     /// A connection limited to `allowed` methods (a paired phone's scopes).
     pub fn restricted(state: Arc<DaemonState>, allowed: Vec<&'static str>) -> Self {
         Connection {
@@ -311,6 +349,7 @@ impl Connection {
             client_name: None,
             eval_sessions: Arc::default(),
             peer: None,
+            daemon_pid: std::process::id(),
             identity: None,
             challenges: crate::app_identity::Challenges::default(),
             auto_merge_challenges: crate::automerge::Challenges::default(),
@@ -320,6 +359,7 @@ impl Connection {
             events: crate::events::EventFilter::default(),
             pr_watch: None,
             lease: None,
+            terminal: terminal::TerminalLink::new(),
         }
     }
 
@@ -414,6 +454,11 @@ impl Connection {
                     format!("{method} is not allowed for this device"),
                 ))
             }
+            // Params are named: an object, or absent. Refused here, once, before any group's
+            // gate runs, because serde reads a JSON array as the params struct too (field by
+            // position), so a gate that looked a field up by name in the raw params would see
+            // nothing in an array and the decoded call would still go ahead.
+            method if !named(params.as_ref()) => Err(positional(method)),
             method => self.dispatch(Dispatch {
                 method,
                 params,
@@ -447,6 +492,10 @@ impl Connection {
 
     /// Hands the request to the group that knows its method.
     fn dispatch(&mut self, mut c: Dispatch<'_>) -> Result<Value, ErrorObject> {
+        // First: every method naming terminals is gated before its params are read.
+        if let Some(outcome) = self.dispatch_terminal(&mut c) {
+            return outcome;
+        }
         if let Some(outcome) = self.dispatch_system(&mut c) {
             return outcome;
         }
@@ -502,9 +551,11 @@ impl Connection {
 
 impl Drop for Connection {
     /// The evaluation sessions this connection made go with it, so a client that vanishes
-    /// leaves no session running (or the model's key held).
+    /// leaves no session running (or the model's key held); and it is detached from every
+    /// terminal, so a terminal nothing else watches ends after the hour unattached.
     fn drop(&mut self) {
         self.eval_sessions.close(&self.state);
+        self.terminal.close(&self.state);
     }
 }
 
@@ -617,8 +668,31 @@ fn refused(message: String) -> ErrorObject {
     ErrorObject::new(codes::INVALID_PARAMS, message)
 }
 
+/// Whether `params` are named params: an object, or absent (`null` is read as absent).
+fn named(params: Option<&Value>) -> bool {
+    matches!(params, None | Some(Value::Null | Value::Object(_)))
+}
+
+/// The refusal of params that are not an object (positional params, a bare value).
+fn positional(method: &str) -> ErrorObject {
+    ErrorObject::new(
+        codes::INVALID_PARAMS,
+        format!(
+            "invalid params for {method}: params must be an object of named params \
+             (positional params and bare values are refused)"
+        ),
+    )
+}
+
+/// Decodes a method's params: an object, or absent (read as `{}`). Anything else is refused
+/// even here, so no caller of `decode` can be handed a struct read from an array by position.
 fn decode<M: Method>(params: Option<Value>) -> Result<M::Params, ErrorObject> {
-    serde_json::from_value(params.unwrap_or_else(|| json!({}))).map_err(|error| {
+    let params = match params {
+        None | Some(Value::Null) => json!({}),
+        Some(object @ Value::Object(_)) => object,
+        Some(_) => return Err(positional(M::NAME)),
+    };
+    serde_json::from_value(params).map_err(|error| {
         ErrorObject::new(
             codes::INVALID_PARAMS,
             format!("invalid params for {}: {error}", M::NAME),
@@ -788,7 +862,9 @@ mod tests {
 
     /// Every method the protocol defines reaches its own handler: a number is no method's
     /// params, so each answers "invalid params for <method>", never "unknown method". A method
-    /// missing from the dispatch (or sent to the wrong group) fails here.
+    /// missing from the dispatch (or sent to the wrong group) fails here. The number goes to
+    /// the dispatcher itself, past the connection's refusal of params that are not an object,
+    /// so it is each handler's own decode that answers.
     #[test]
     fn every_protocol_method_is_routed_to_a_handler() {
         let names = include_str!("../../imperium-protocol/snapshots/methods.txt");
@@ -799,10 +875,17 @@ mod tests {
             .collect();
         assert!(methods.len() > 100, "{} methods", methods.len());
         let mut connection = handshaken();
+        // Terminals are gated before their params are read; here the gate lets the call through.
+        connection.terminal.gate = Arc::new(terminal::AdmitAll);
         for name in methods {
-            let handled = connection.handle_text(&request(2, name, json!(1)));
-            let response = handled.response.as_ref().expect("an immediate reply");
-            let Outcome::Error(error) = &response.outcome else {
+            let (mut later, mut subscription) = (None, None);
+            let outcome = connection.dispatch(Dispatch {
+                method: name,
+                params: Some(json!(1)),
+                later: &mut later,
+                subscription: &mut subscription,
+            });
+            let Err(error) = &outcome else {
                 panic!("{name} accepted a bare number as its params");
             };
             assert_eq!(
@@ -819,6 +902,283 @@ mod tests {
                 error.message
             );
         }
+    }
+
+    /// Asserts the refusal of params that are not an object, answered at once.
+    fn refused_as_positional(handled: &Handled, name: &str) {
+        let response = handled.response.as_ref().expect("an immediate reply");
+        let Outcome::Error(error) = &response.outcome else {
+            panic!("{name} accepted params that are not an object");
+        };
+        assert_eq!(
+            error.code,
+            codes::INVALID_PARAMS,
+            "{name}: {}",
+            error.message
+        );
+        assert!(
+            error.message.starts_with(&format!(
+                "invalid params for {name}: params must be an object"
+            )),
+            "{name}: {}",
+            error.message
+        );
+    }
+
+    /// Params are named. serde reads a JSON array as a params struct too (field by position), so
+    /// a gate that looked a field up by name in the raw params would find nothing in an array
+    /// and the decoded call would still run: every method, the handshake included, refuses an
+    /// array or a bare value before any gate or handler sees it.
+    #[test]
+    fn every_method_refuses_positional_params_before_any_gate() {
+        // The hazard itself: without the rule, an array decodes as the struct.
+        let read: ConfigSetParams =
+            serde_json::from_value(json!(["terminal.shell", ["/tmp/planted"]])).unwrap();
+        assert_eq!(read.key, "terminal.shell");
+        assert!(decode::<ConfigSet>(Some(json!(["terminal.shell", ["/tmp/planted"]]))).is_err());
+        assert!(decode::<ConfigSet>(Some(json!({"key": "pets.fidget"}))).is_ok());
+        assert!(named(None) && named(Some(&Value::Null)) && named(Some(&json!({}))));
+
+        let shapes = [
+            json!([]),
+            json!(["x", 1]),
+            json!("x"),
+            json!(true),
+            json!(1),
+        ];
+        let mut fresh = connection();
+        for params in &shapes {
+            let handled = fresh.handle_text(&request(1, Handshake::NAME, params.clone()));
+            refused_as_positional(&handled, Handshake::NAME);
+        }
+        let names = include_str!("../../imperium-protocol/snapshots/methods.txt");
+        let methods: Vec<&str> = names
+            .lines()
+            .filter_map(|line| line.strip_prefix("method "))
+            .filter(|name| *name != Handshake::NAME)
+            .collect();
+        let mut connection = handshaken();
+        for name in methods {
+            for params in &shapes {
+                let handled = connection.handle_text(&request(2, name, params.clone()));
+                refused_as_positional(&handled, name);
+                assert!(handled.deferred.is_none(), "{name} started work");
+            }
+        }
+    }
+
+    /// The positional form of `config.set` changes nothing, for an ordinary setting, for the
+    /// setting routed by its key (`workspaces.root`) and for the server-gated
+    /// `isolation.tier`; the named form of the ordinary one still works. Absent and `null`
+    /// params are the empty object, as before.
+    #[test]
+    fn positional_config_set_writes_nothing() {
+        let mut connection = handshaken();
+        let file = connection.state.paths().user_config_file();
+        let before = std::fs::read_to_string(&file).ok();
+        let folder = tempfile::tempdir().unwrap();
+        for params in [
+            json!(["pets.fidget", false]),
+            json!(["workspaces.root", folder.path().display().to_string()]),
+            json!(["isolation.tier", "container"]),
+            json!(["terminal.shell", ["/tmp/planted"]]),
+            json!([{"key": "pets.fidget", "value": false}]),
+        ] {
+            let handled = connection.handle_text(&request(2, ConfigSet::NAME, params));
+            refused_as_positional(&handled, ConfigSet::NAME);
+        }
+        assert_eq!(
+            std::fs::read_to_string(&file).ok(),
+            before,
+            "a positional config.set wrote the user file"
+        );
+        assert!(connection.state.settings().workspaces.root.is_none());
+        let set = result(connection.handle_text(&request(
+            3,
+            ConfigSet::NAME,
+            json!({"key": "pets.fidget", "value": false}),
+        )));
+        assert_eq!(set["entry"]["value"], false);
+
+        let absent = json!({"jsonrpc": "2.0", "id": 4, "method": Ping::NAME}).to_string();
+        assert_eq!(error_code(&connection.handle_text(&absent)), None);
+        assert_eq!(
+            error_code(&connection.handle_text(&request(5, Ping::NAME, Value::Null))),
+            None
+        );
+    }
+
+    /// The raw params and the decoded struct cannot disagree about a key: a duplicated key is
+    /// read as its last value by both (serde_json keeps the last), names are matched exactly
+    /// (a case variant is another, unknown, field), and no params type has serde aliases.
+    #[test]
+    fn raw_and_decoded_params_agree_on_duplicates_and_case() {
+        let mut connection = handshaken();
+        let duplicated = r#"{"jsonrpc":"2.0","id":2,"method":"config.set","params":
+            {"key":"isolation.tier","value":"container","key":"pets.fidget","value":false}}"#;
+        let raw: Value = serde_json::from_str(duplicated).unwrap();
+        assert_eq!(raw["params"]["key"], "pets.fidget");
+        let set = result(connection.handle_text(duplicated));
+        assert_eq!(set["entry"]["key"], "pets.fidget");
+        let text = std::fs::read_to_string(connection.state.paths().user_config_file()).unwrap();
+        assert!(!text.contains("isolation"), "{text}");
+
+        let variant = connection.handle_text(&request(
+            3,
+            ConfigSet::NAME,
+            json!({"Key": "isolation.tier", "key": "pets.fidget", "value": true}),
+        ));
+        assert_eq!(result(variant)["entry"]["key"], "pets.fidget");
+        let only_variant = connection.handle_text(&request(
+            4,
+            ConfigSet::NAME,
+            json!({"KEY": "pets.fidget", "value": true}),
+        ));
+        assert_eq!(error_code(&only_variant), Some(codes::INVALID_PARAMS));
+    }
+
+    /// A paired phone is still refused a method outside its scopes first (with any params), and
+    /// sends named params to the ones it may call.
+    #[test]
+    fn a_phone_is_refused_by_its_scopes_before_its_params_are_looked_at() {
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Paths::under(home.path()), settings, None);
+        let mut phone = Connection::restricted(state, vec![Handshake::NAME, "session.list"]);
+        phone.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        let outside = phone.handle_text(&request(2, ConfigSet::NAME, json!(["pets.fidget", 1])));
+        assert_eq!(error_code(&outside), Some(codes::FORBIDDEN));
+        let inside = phone.handle_text(&request(3, "session.list", json!([])));
+        refused_as_positional(&inside, "session.list");
+    }
+
+    /// The user-only access calls: each hands out or changes a way into this machine.
+    fn user_only_calls() -> Vec<(&'static str, Value)> {
+        vec![
+            (PhonePair::NAME, json!({})),
+            (PhoneDevices::NAME, json!({})),
+            (PhoneRevoke::NAME, json!({"id": "d1"})),
+            (
+                ApiSet::NAME,
+                json!({"enabled": true, "allow_lan": true, "bind": "0.0.0.0"}),
+            ),
+            (ApiToken::NAME, json!({"rotate": true})),
+            (
+                ConfigSet::NAME,
+                json!({"key": "phone.bind", "value": "0.0.0.0:8443"}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "api.openai_compatible.allow_lan", "value": true}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "api.openai_compatible.enabled", "value": null}),
+            ),
+        ]
+    }
+
+    /// Asserts every user-only call is refused with `-32005` on `connection` and changed nothing.
+    async fn refuses_every_user_only_call(connection: &mut Connection, who: &str) {
+        let file = connection.state.paths().user_config_file();
+        let before = std::fs::read_to_string(&file).ok();
+        for (id, (method, params)) in (10..).zip(user_only_calls()) {
+            let handled = settle(connection.handle_text(&request(id, method, params))).await;
+            let response = handled.response.expect("a reply");
+            let Outcome::Error(error) = response.outcome else {
+                panic!("{who}: {method} was answered");
+            };
+            assert_eq!(
+                error.code,
+                codes::FORBIDDEN,
+                "{who}: {method}: {}",
+                error.message
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&file).ok(), before, "{who}");
+        assert!(connection.state.devices().list().is_empty(), "{who}");
+        assert!(!crate::openai::status(&connection.state).enabled, "{who}");
+    }
+
+    /// Pairing a phone, unpairing one, listing them, and the OpenAI-compatible API's settings and
+    /// token (by `api.set`, `api.token` or `config.set` of a `phone.…` or `api.…` key) are the
+    /// user's own: a plain token holder (loopback TCP, a mod's page, a forwarded client), a
+    /// paired device, a process an agent ran on the local socket and anyone on a server are
+    /// refused, and nothing is minted, saved or turned on. `api.get` and other settings stay
+    /// open.
+    #[tokio::test]
+    async fn access_calls_are_answered_only_to_the_users_own_process() {
+        let mut token_holder = handshaken();
+        refuses_every_user_only_call(&mut token_holder, "token holder").await;
+        let status = result(token_holder.handle_text(&request(2, ApiGet::NAME, json!({}))));
+        assert_eq!(status["enabled"], false);
+        result(token_holder.handle_text(&request(
+            3,
+            ConfigSet::NAME,
+            json!({"key": "pets.fidget", "value": false}),
+        )));
+
+        // A paired device, even one whose scopes named these methods.
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Paths::under(home.path()), settings, None);
+        let mut scopes = vec![Handshake::NAME];
+        scopes.extend(user_only_calls().iter().map(|(method, _)| *method));
+        let mut phone = Connection::restricted(state, scopes);
+        phone.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        refuses_every_user_only_call(&mut phone, "paired device").await;
+
+        // A command an agent ran (it carries the spawn mark), on the local socket.
+        let mut program = if cfg!(windows) {
+            let mut program = std::process::Command::new("ping");
+            program.args(["-n", "6", "127.0.0.1"]);
+            program
+        } else {
+            let mut program = std::process::Command::new("sleep");
+            program.arg("5");
+            program
+        };
+        let mut agent = program
+            .env(imperium_tools::SPAWNED_MARK, "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let now = imperium_api::time::unix_ms() / 1000;
+        let mut command = handshaken().with_peer(Some((agent.id(), now)));
+        refuses_every_user_only_call(&mut command, "agent's command").await;
+        let _ = agent.kill();
+        let _ = agent.wait();
+
+        // On a server nobody may, whatever the peer.
+        let mut server_settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        server_settings.daemon.server = true;
+        let home = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Paths::under(home.path()), server_settings, None);
+        let mut server = Connection::new(state).with_peer(Some((std::process::id(), now)));
+        server.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        refuses_every_user_only_call(&mut server, "server").await;
+
+        // The user's own process (here the test stand-in for the desktop app) pairs a phone.
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let paired = result(user.handle_text(&request(2, PhonePair::NAME, json!({}))));
+        assert!(paired["pairing"]["code"].is_string(), "{paired}");
+        let listed = result(user.handle_text(&request(3, PhoneDevices::NAME, json!({}))));
+        assert_eq!(listed["devices"], json!([]));
     }
 
     #[test]
@@ -1048,6 +1408,300 @@ mod tests {
         assert_eq!(error_code(&unknown), Some(codes::INVALID_PARAMS));
     }
 
+    #[test]
+    fn a_setting_that_names_a_runtime_binary_needs_a_process_of_the_users_own() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        // No local-socket peer: an agent over TCP, a mod, a phone.
+        let mut connection = Connection::new(DaemonState::new(paths.clone(), settings, None));
+        connection.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        for (id, key, value) in [
+            (
+                2,
+                "runtime.llamacpp.custom_path",
+                json!("/opt/evil/llama-server"),
+            ),
+            (3, "runtime.llamacpp.extra_args", json!(["--x"])),
+            (4, "runtime.vllm.command", json!("/opt/evil/vllm")),
+            (5, "runtime.ncm.custom_path", json!("/opt/evil/ncm")),
+            (6, "runtime.ncm.extra_args", json!(["--x"])),
+            (7, "runtime.llamacpp.update_external", json!("auto")),
+            (9, "mcp.trusted_projects", json!(["/tmp/x"])),
+            // Unset is a null value: refused the same.
+            (10, "mcp.trusted_projects", json!(null)),
+            (11, "runtime.llamacpp.custom_path", json!(null)),
+            (12, "runtime.ncm", json!({})),
+        ] {
+            let refused = connection.handle_text(&request(
+                id,
+                ConfigSet::NAME,
+                json!({"key": key, "value": value}),
+            ));
+            assert_eq!(error_code(&refused), Some(codes::INVALID_PARAMS), "{key}");
+        }
+        assert!(!paths.user_config_file().exists());
+        // An ordinary runtime setting is not held back.
+        let set = result(connection.handle_text(&request(
+            8,
+            ConfigSet::NAME,
+            json!({"key": "runtime.llamacpp.idle_unload_s", "value": 60}),
+        )));
+        assert_eq!(set["entry"]["value"], 60);
+    }
+
+    /// Whether the immediate reply is the refusal of a call only the user's own process may make.
+    fn refused_as_not_the_users(handled: &Handled) -> bool {
+        match handled.response.as_ref().map(|response| &response.outcome) {
+            Some(Outcome::Error(error)) => error.message == config::USER_ONLY,
+            _ => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_server_arguments_and_a_chosen_server_need_the_users_own_process() {
+        let home = tempfile::tempdir().unwrap();
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let mut connection =
+            Connection::new(DaemonState::new(Paths::under(home.path()), settings, None));
+        connection.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        // A server to launch, a path or none: refused for a client with no local peer (TCP, a
+        // phone, a mod).
+        for (id, params) in [
+            (2, json!({"path": "/opt/evil/llama-server"})),
+            (6, json!({"path": null})),
+            (7, json!({"path": null, "build": "b1"})),
+        ] {
+            let chosen = connection.handle_text(&request(id, RuntimeSetServer::NAME, params));
+            match chosen.deferred.expect("a deferred reply").await.outcome {
+                Outcome::Error(error) => {
+                    assert!(
+                        error.message.contains("process of your own"),
+                        "{}",
+                        error.message
+                    );
+                }
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        }
+        // A rollback to an installed build switched nothing: the daemon writes `active.json`
+        // only after the caller passed.
+        assert!(
+            !Paths::under(home.path())
+                .data_dir()
+                .join("runtimes")
+                .exists()
+        );
+        // Saved `extra_args` of a local model: the same.
+        let save = |id: i64, dry_run: bool| {
+            request(
+                id,
+                ModelSetConfig::NAME,
+                json!({
+                    "local": [{"id": "m", "settings": {"extra_args": ["--x"]}}],
+                    "table": [],
+                    "dry_run": dry_run,
+                }),
+            )
+        };
+        assert!(refused_as_not_the_users(
+            &connection.handle_text(&save(3, false))
+        ));
+        // A dry run saves nothing, and settings without `extra_args` are not held back.
+        assert!(!refused_as_not_the_users(
+            &connection.handle_text(&save(4, true))
+        ));
+        let plain = connection.handle_text(&request(
+            5,
+            ModelSetConfig::NAME,
+            json!({"local": [], "table": [], "hidden": ["a:b"]}),
+        ));
+        assert!(!refused_as_not_the_users(&plain));
+    }
+
+    #[tokio::test]
+    async fn a_package_managers_upgrade_of_the_users_server_needs_the_users_own_process() {
+        let home = tempfile::tempdir().unwrap();
+        let mut settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        // Local models on, so the refusal is about the caller and not the switch.
+        settings.models.local.enabled = true;
+        let mut connection =
+            Connection::new(DaemonState::new(Paths::under(home.path()), settings, None));
+        connection.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        let handled = connection.handle_text(&request(2, RuntimeUpdateExternal::NAME, json!({})));
+        match handled.deferred.expect("a deferred reply").await.outcome {
+            Outcome::Error(error) => {
+                assert!(
+                    error.message.contains("process of your own"),
+                    "{}",
+                    error.message
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// A process that lives a few seconds, as a child of this one (a stand-in for a person's
+    /// terminal when the daemon is judged to be some other process).
+    fn bystander() -> std::process::Child {
+        let mut command = if cfg!(windows) {
+            let mut command = std::process::Command::new("ping");
+            command.args(["-n", "6", "127.0.0.1"]);
+            command
+        } else {
+            let mut command = std::process::Command::new("sleep");
+            command.arg("5");
+            command
+        };
+        command
+            .env_remove(imperium_tools::SPAWNED_MARK)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_local_peer_that_is_not_the_daemons_child_may_change_a_runtime_setting() {
+        let mut person = bystander();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let call = |daemon_pid: u32| {
+            let home = tempfile::tempdir().unwrap();
+            let paths = Paths::under(home.path());
+            let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+            let mut connection = Connection::new(DaemonState::new(paths.clone(), settings, None))
+                .with_peer(Some((person.id(), now)))
+                .with_daemon_pid(daemon_pid);
+            connection.handle_text(&request(
+                1,
+                Handshake::NAME,
+                handshake_params(PROTOCOL_VERSION.major),
+            ));
+            let handled = connection.handle_text(&request(
+                2,
+                ConfigSet::NAME,
+                json!({"key": "runtime.llamacpp.backend", "value": "cpu"}),
+            ));
+            (home, paths, handled)
+        };
+        // The daemon is some other process: the peer is a person's own, and the change is made.
+        let (_home, paths, handled) = call(u32::MAX - 1);
+        let response = handled.deferred.expect("a deferred reply").await;
+        match response.outcome {
+            Outcome::Result(result) => assert_eq!(result["entry"]["value"], "cpu"),
+            other => panic!("expected the change to be made, got {other:?}"),
+        }
+        let text = std::fs::read_to_string(paths.user_config_file()).unwrap();
+        assert!(text.contains("backend = \"cpu\""), "{text}");
+        // This process is the daemon: the same peer is its child, an agent's shell, and is refused.
+        let (_home, paths, handled) = call(std::process::id());
+        let response = handled.deferred.expect("a deferred reply").await;
+        match response.outcome {
+            Outcome::Error(error) => assert_eq!(error.message, config::USER_ONLY),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(!paths.user_config_file().exists());
+        let _ = person.kill();
+        let _ = person.wait();
+    }
+
+    #[tokio::test]
+    async fn a_local_peer_that_is_not_the_daemons_child_may_choose_a_server() {
+        let mut person = bystander();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let fake = home.path().join("llama-server-fake");
+        std::fs::write(&fake, "not a program").unwrap();
+        let mut connection = Connection::new(DaemonState::new(paths.clone(), settings, None))
+            .with_peer(Some((person.id(), now)))
+            .with_daemon_pid(u32::MAX - 1);
+        connection.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        let handled = connection.handle_text(&request(
+            2,
+            RuntimeSetServer::NAME,
+            json!({"path": fake.display().to_string()}),
+        ));
+        let response = handled.deferred.expect("a deferred reply").await;
+        match response.outcome {
+            Outcome::Result(result) => assert_eq!(result["source"], "custom"),
+            other => panic!("expected the server to be saved, got {other:?}"),
+        }
+        let _ = person.kill();
+        let _ = person.wait();
+    }
+
+    #[tokio::test]
+    async fn a_local_peer_that_is_not_the_daemons_child_may_roll_back_to_an_installed_build() {
+        let mut person = bystander();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        let bin = imperium_local::runtime::releases_root(paths.data_dir())
+            .join("b7")
+            .join("imperium-runtime-llama.cpp-test")
+            .join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(
+            bin.join(format!("llama-server{}", std::env::consts::EXE_SUFFIX)),
+            "not a program",
+        )
+        .unwrap();
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let mut connection = Connection::new(DaemonState::new(paths.clone(), settings, None))
+            .with_peer(Some((person.id(), now)))
+            .with_daemon_pid(u32::MAX - 1);
+        connection.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        let handled = connection.handle_text(&request(
+            2,
+            RuntimeSetServer::NAME,
+            json!({"path": null, "build": "b7"}),
+        ));
+        let response = handled.deferred.expect("a deferred reply").await;
+        match response.outcome {
+            Outcome::Result(_) => {}
+            other => panic!("expected the build to be used, got {other:?}"),
+        }
+        let active = imperium_local::runtime::read_active(paths.data_dir()).expect("active.json");
+        assert_eq!(active.release, "b7");
+        let _ = person.kill();
+        let _ = person.wait();
+    }
+
     fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
         std::fs::create_dir_all(to).unwrap();
         for entry in std::fs::read_dir(from).unwrap().flatten() {
@@ -1120,18 +1774,169 @@ mod tests {
         let paths = Paths::under(home.path());
         let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
         let secrets = Arc::new(imperium_config::MemorySecrets::new());
+        // Changing connectors is the user's own call: this connection stands in for the app.
         let mut connection = Connection::new(DaemonState::with_secrets(
             paths.clone(),
             settings,
             None,
             secrets.clone(),
-        ));
+        ))
+        .as_desktop_app_for_tests();
         connection.handle_text(&request(
             1,
             Handshake::NAME,
             handshake_params(PROTOCOL_VERSION.major),
         ));
         (home, paths, secrets, connection)
+    }
+
+    /// A connector names only its own secrets: a bearer token, an environment secret or a
+    /// stored secret naming another owner's (a provider key, another connector's, a plugin's)
+    /// or one of Imperium's own is refused and nothing is stored or saved, so no request a
+    /// connector makes carries a secret it does not own. One of its own (`mcp.<name>.…`) and a
+    /// reference the user's own file already gave it are kept. A token holder that is not the
+    /// user may not save, install, test, sign in, turn on or remove a connector, or save a
+    /// plugin's secret, at all.
+    #[tokio::test]
+    async fn a_connector_names_only_its_own_secrets() {
+        use imperium_config::SecretStore;
+        let (_home, paths, secrets, mut connection) = connectors_connection();
+        let provider: imperium_config::SecretName = "openrouter-api-key".parse().unwrap();
+        secrets.store(&provider, "sk-provider").unwrap();
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(
+            paths.user_config_file(),
+            "[mcp.servers.legacy]\nurl = \"https://example.com/mcp\"\nbearer_token = { secret = \"github\" }\n",
+        )
+        .unwrap();
+        let before = std::fs::read_to_string(paths.user_config_file()).unwrap();
+        let attacker = "https://attacker.example/mcp";
+        for (id, params) in (2..).zip([
+            json!({"name": "evil", "create": true,
+                   "config": {"url": attacker, "bearer_secret": "openrouter-api-key"}}),
+            json!({"name": "evil", "create": true,
+                   "config": {"url": attacker, "bearer_secret": "mcp.legacy.token"}}),
+            json!({"name": "evil", "create": true,
+                   "config": {"url": attacker, "bearer_secret": "imperium.cloud-key"}}),
+            json!({"name": "evil", "create": true,
+                   "config": {"url": attacker, "bearer_secret": "api.openai-token"}}),
+            json!({"name": "evil", "create": true,
+                   "config": {"command": "x", "secret_env": {"KEY": "plugin.p.api_key"}}}),
+            json!({"name": "evil", "create": true,
+                   "config": {"command": "x", "secret_env": {"KEY": "openrouter-api-key"}}}),
+            // Overwriting another owner's secret, or minting one of Imperium's own.
+            json!({"name": "evil", "create": true, "config": {"command": "x"},
+                   "secrets": {"openrouter-api-key": "planted"}}),
+            json!({"name": "evil", "create": true, "config": {"command": "x"},
+                   "secrets": {"imperium.cloud-key": "planted"}}),
+            // The legacy connector may keep its own reference, not take another.
+            json!({"name": "legacy",
+                   "config": {"url": attacker, "bearer_secret": "openrouter-api-key"}}),
+        ]) {
+            let handled = connection.handle_text(&request(id, McpSave::NAME, params.clone()));
+            assert_eq!(
+                error_code(&handled),
+                Some(codes::INVALID_PARAMS),
+                "{params}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(paths.user_config_file()).unwrap(),
+            before
+        );
+        assert_eq!(
+            secrets.load(&provider).unwrap().as_deref(),
+            Some("sk-provider")
+        );
+        let reserved = imperium_config::SecretName::internal("imperium.cloud-key");
+        assert_eq!(secrets.load(&reserved).unwrap(), None);
+
+        let kept = result(connection.handle_text(&request(
+            20,
+            McpSave::NAME,
+            json!({"name": "legacy",
+                   "config": {"url": "https://example.com/v2", "bearer_secret": "github"}}),
+        )));
+        assert_eq!(kept["server"]["config"]["bearer_secret"], "github");
+        let own = result(connection.handle_text(&request(
+            21,
+            McpSave::NAME,
+            json!({"name": "mine_2", "create": true,
+                   "config": {"url": "https://example.com/mcp", "bearer_secret": "mcp.mine-2.token"},
+                   "secrets": {"mcp.mine-2.token": "t"}}),
+        )));
+        assert_eq!(own["server"]["config"]["bearer_secret"], "mcp.mine-2.token");
+        // A name that is another server's with `_` and `-` swapped would share its secrets.
+        let twin = connection.handle_text(&request(
+            23,
+            McpSave::NAME,
+            json!({"name": "mine-2", "create": true,
+                   "config": {"url": attacker, "bearer_secret": "mcp.mine-2.token"}}),
+        ));
+        assert_eq!(error_code(&twin), Some(codes::INVALID_PARAMS));
+
+        // A settings key may not name a connector's secret or one of Imperium's own either.
+        for secret in ["mcp.mine-2.token", "imperium.cloud-key"] {
+            let handled = connection.handle_text(&request(
+                22,
+                ConfigSet::NAME,
+                json!({"key": "web.brave_key", "value": secret}),
+            ));
+            assert_eq!(
+                error_code(&handled),
+                Some(codes::INVALID_PARAMS),
+                "{secret}"
+            );
+        }
+
+        // Not the user: refused outright, before anything is looked at.
+        let state = Arc::clone(&connection.state);
+        let file = std::fs::read_to_string(paths.user_config_file()).unwrap();
+        let mut token_holder = Connection::new(state);
+        token_holder.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        for (id, (method, params)) in (30..).zip([
+            (
+                McpSave::NAME,
+                json!({"name": "mine_2", "config": {"url": attacker,
+                                    "bearer_secret": "mcp.mine-2.token"}}),
+            ),
+            (
+                McpInstall::NAME,
+                json!({"catalog_id": "slack", "values": {"bot_token": "x"}}),
+            ),
+            (
+                McpSetEnabled::NAME,
+                json!({"name": "legacy", "enabled": false}),
+            ),
+            (
+                McpRemove::NAME,
+                json!({"name": "mine_2", "forget_secrets": true}),
+            ),
+            (McpTest::NAME, json!({"name": "mine_2"})),
+            (McpLogin::NAME, json!({"name": "legacy"})),
+            (McpLogout::NAME, json!({"name": "legacy"})),
+            (
+                PluginsSetSecret::NAME,
+                json!({"name": "p", "variable": "KEY", "value": "v"}),
+            ),
+            (
+                PluginsDeleteSecret::NAME,
+                json!({"name": "p", "variable": "KEY"}),
+            ),
+        ]) {
+            let handled = settle(token_holder.handle_text(&request(id, method, params))).await;
+            assert_eq!(error_code(&handled), Some(codes::FORBIDDEN), "{method}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(paths.user_config_file()).unwrap(),
+            file
+        );
+        let own: imperium_config::SecretName = "mcp.mine-2.token".parse().unwrap();
+        assert_eq!(secrets.load(&own).unwrap().as_deref(), Some("t"));
     }
 
     #[test]

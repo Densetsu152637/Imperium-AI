@@ -170,10 +170,9 @@ impl OpenAiApi {
     }
 }
 
+/// The token's secret: one of Imperium's own, which nothing user-facing may name.
 fn secret_name() -> SecretName {
-    TOKEN_SECRET
-        .parse()
-        .expect("the token's secret name is valid")
+    SecretName::internal(TOKEN_SECRET)
 }
 
 impl DaemonState {

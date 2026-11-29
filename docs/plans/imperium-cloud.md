@@ -5,7 +5,7 @@ its display, the relay trial, the minimum top-up and auto top-up default); revis
 security audit round 1 (client side split out of revision 1; revised after critic rounds 1 to 3,
 the in-app sign-up decision, the two account tiers, and the accepted findings of an independent
 security audit).
-Roadmap [item 70](../12-roadmap.md#next-in-order). Status: planned (no stage started).
+Roadmap [item 71](../12-roadmap.md#next-in-order). Status: planned (no stage started).
 
 The user decided (2026-11-29): "I think imperium would greatly benefit from the centralised
 billing model and single-key usage. Plan for this to be consolidated." **Imperium Cloud** is an

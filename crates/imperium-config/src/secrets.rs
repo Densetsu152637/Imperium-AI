@@ -12,6 +12,13 @@ const MAX_NAME_LEN: usize = 64;
 
 /// A secret's name: 1–64 characters of lowercase ASCII letters, digits, `.`, `_`, or `-`,
 /// starting with a letter or digit.
+///
+/// Parsing a name (`FromStr`, and so a configuration reference, a protocol param or the
+/// `imperium secret` command's argument) refuses Imperium's own secrets
+/// ([`crate::reserved_secret`]: `imperium.…` and `api.openai-token`) with
+/// [`SecretError::Reserved`], so nothing user-facing can name, store or delete them, in the daemon
+/// or in the CLI, which writes the keychain itself. Imperium's own code names them with
+/// [`SecretName::internal`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SecretName(String);
 
@@ -22,26 +29,59 @@ impl SecretName {
 }
 
 impl SecretName {
-    /// For names fixed in code, which are known to be valid.
-    pub(crate) fn from_valid(name: &str) -> Self {
-        debug_assert!(name.parse::<SecretName>().is_ok(), "{name}");
+    /// One of Imperium's own secrets (the OpenAI-compatible API token, the keychain probe, the
+    /// Imperium Cloud key), named in Imperium's code. Never call it with a name that came from
+    /// outside: user-facing names are parsed, which refuses these.
+    ///
+    /// # Panics
+    ///
+    /// When `name` is not a valid name or not a reserved one: a bug in the caller.
+    pub fn internal(name: &'static str) -> Self {
+        assert!(
+            well_formed(name) && crate::reserved_secret(name),
+            "{name} is not one of Imperium's own secret names"
+        );
         SecretName(name.to_string())
     }
+
+    /// A name read back from a store (the encrypted file's keys), which may be one of
+    /// Imperium's own: only its form is checked.
+    pub(crate) fn stored(name: &str) -> Option<Self> {
+        well_formed(name).then(|| SecretName(name.to_string()))
+    }
+}
+
+/// A configuration file's secret name, read by its form alone (see [`SecretName::stored`]): a
+/// reference to one of Imperium's own secrets is left out later, with a warning, instead of
+/// failing the whole file.
+pub(crate) fn deserialize_stored<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<SecretName, D::Error> {
+    let name = <String as serde::Deserialize>::deserialize(deserializer)?;
+    SecretName::stored(&name)
+        .ok_or_else(|| serde::de::Error::custom(SecretError::InvalidName(name)))
+}
+
+/// Whether `name` has a secret name's form (see [`SecretName`]).
+fn well_formed(name: &str) -> bool {
+    let allowed = |c: char| matches!(c, 'a'..='z' | '0'..='9' | '.' | '_' | '-');
+    let starts_well = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    starts_well && name.len() <= MAX_NAME_LEN && name.chars().all(allowed)
 }
 
 impl FromStr for SecretName {
     type Err = SecretError;
 
     fn from_str(name: &str) -> Result<Self, Self::Err> {
-        let allowed = |c: char| matches!(c, 'a'..='z' | '0'..='9' | '.' | '_' | '-');
-        let starts_well = name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
-        if starts_well && name.len() <= MAX_NAME_LEN && name.chars().all(allowed) {
-            Ok(SecretName(name.to_string()))
-        } else {
+        if !well_formed(name) {
             Err(SecretError::InvalidName(name.to_string()))
+        } else if crate::reserved_secret(name) {
+            Err(SecretError::Reserved(name.to_string()))
+        } else {
+            Ok(SecretName(name.to_string()))
         }
     }
 }
@@ -72,6 +112,11 @@ pub enum SecretError {
         "invalid secret name {0:?}: use 1-64 lowercase letters, digits, '.', '_' or '-', starting with a letter or digit"
     )]
     InvalidName(String),
+    #[error(
+        "{0} is one of Imperium's own secrets (imperium.… and api.openai-token): no setting, \
+         connector or command may name, store or delete it"
+    )]
+    Reserved(String),
     #[error("a secret value cannot be empty")]
     EmptyValue,
     #[error("keychain error: {0}")]
@@ -224,6 +269,36 @@ mod tests {
                 "{name:?} should be invalid"
             );
         }
+    }
+
+    /// Imperium's own secrets cannot be named from outside (the `imperium secret` command, a
+    /// configuration reference, a protocol param all parse), only by Imperium's own code.
+    #[test]
+    fn internal_names_are_refused_when_parsed() {
+        for name in [
+            "imperium.cloud",
+            "imperium.keychain-probe",
+            "api.openai-token",
+        ] {
+            assert!(
+                matches!(name.parse::<SecretName>(), Err(SecretError::Reserved(_))),
+                "{name}"
+            );
+            assert_eq!(SecretName::internal(name).as_str(), name);
+            assert_eq!(SecretName::stored(name).unwrap().as_str(), name);
+        }
+        assert!("imperiums".parse::<SecretName>().is_ok());
+        assert!(SecretName::stored("Bad Name").is_none());
+        let store = MemorySecrets::new();
+        let own = SecretName::internal("imperium.cloud");
+        store.store(&own, "k").unwrap();
+        assert_eq!(store.load(&own).unwrap().as_deref(), Some("k"));
+    }
+
+    #[test]
+    #[should_panic(expected = "not one of Imperium's own")]
+    fn internal_takes_only_reserved_names() {
+        let _ = SecretName::internal("openrouter");
     }
 
     #[test]

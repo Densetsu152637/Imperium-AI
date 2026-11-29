@@ -170,6 +170,13 @@ pub static SETTINGS: &[SettingDef] = &[
     def("runtime.vllm.version", "vLLM version", STRING, "The vLLM release the managed environment installs (`imperium runtime vllm setup`); empty is the one Imperium pins."),
     def("runtime.vllm.docker_image", "vLLM Docker image", STRING, "The Docker image the managed environment pulls (`imperium runtime vllm setup --docker`); empty is the one Imperium pins."),
     def("runtime.vllm.wsl_distro", "vLLM WSL distribution", STRING, "On Windows, the WSL2 distribution vLLM runs in (`imperium runtime vllm setup --wsl`); empty is WSL's default distribution."),
+    def("runtime.ncm.custom_path", "ncm-server", PathKind, "The ncm-server you built (cargo build --release -p ncm-server --features cuda in Imperium-Models models/ncm), for Princeps (ncm:) models. Set it with `imperium runtime ncm use <path>` at a terminal, which shows its SHA-256 without running it and, once you confirm, copies it into Imperium's data folder and records whether it has CUDA; that copy is what runs. There are no ncm-server releases yet, and none is looked for on PATH."),
+    choice("runtime.ncm.device", "NCM device", &["auto", "cuda", "cpu"], "Where ncm-server runs a model: auto (CUDA when the approved build has it and the model fits on the GPU, else the CPU), cuda, or cpu."),
+    // TODO: `runtime.ncm.quant` (--quant) and `runtime.ncm.speculate` (--speculate) return once a
+    // published ncm-server (Imperium-Models main) takes those flags; until then either one would
+    // make every NCM load fail on an unknown argument.
+    def("runtime.ncm.context", "NCM context per call", STRING, "Most tokens one call to an NCM model may use: auto (the model's ceiling, capped to what fits) or a number of tokens. Default 32768: prefill, not memory, is what a long context costs."),
+    def("runtime.ncm.extra_args", "Extra ncm-server arguments", StringList, "Arguments added to every ncm-server. --host and --port are refused: it always listens on 127.0.0.1."),
     def("hardware.vram_mb", "VRAM override (MB)", Integer, "Overrides the probed GPU memory; empty uses the probe."),
     def("hardware.ram_mb", "RAM override (MB)", Integer, "Overrides the probed system memory; empty uses the probe."),
     def("mcp.trusted_projects", "Trusted MCP projects", PathList, "Project folders whose .mcp.json servers may start."),
@@ -250,7 +257,8 @@ pub static SETTINGS: &[SettingDef] = &[
     def("voice.local.start_timeout_s", "Whisper start timeout (seconds)", Integer, "Seconds whisper-server may take to load its model before starting is abandoned."),
     def("voice.local.convert", "Decode recordings with ffmpeg", Bool, "Start whisper-server with --convert so the app's WebM/Opus recordings are decoded by ffmpeg, which must be installed."),
     def("voice.local.extra_args", "Whisper extra arguments", StringList, "Extra command-line arguments for whisper-server."),
-    def("phone.bind", "Phone listener address", STRING, "Address to serve paired phones on, such as a Tailscale address with a port; empty is off."),
+    def("phone.bind", "Phone listener address", STRING, "Address and port to serve paired phones on, such as 127.0.0.1:7681; empty is off. Only loopback addresses are accepted unless the next setting allows more: reach it from a phone through an encrypting proxy such as tailscale serve."),
+    def("phone.allow_lan", "Allow the phone listener on the network", Bool, "Lets the phone address be one that other computers can reach. Risky: the listener uses plain HTTP, so anyone on that network can read what the phone is shown and capture its pairing code and token."),
     live(def("api.openai_compatible.enabled", "OpenAI-compatible API", Bool, "Serve your local models to other tools as an OpenAI-compatible API on this computer. Requests need the API token shown in Settings → API; the server starts and stops at once.")),
     live(def("api.openai_compatible.port", "API port", Integer, "Port of the API server; 0 picks a free one the first time the API is enabled and keeps it.")),
     live(def("api.openai_compatible.bind", "API address", STRING, "Address the API server listens on. Only loopback addresses (127.0.0.1) are accepted unless the next setting allows more.")),
@@ -565,7 +573,7 @@ fn to_toml(def: &SettingDef, value: &Json) -> Result<toml_edit::Value, String> {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(toml_edit::Array::from_iter(items).into())
     };
-    if def.key == "runtime.llamacpp.context" {
+    if def.key == "runtime.llamacpp.context" || def.key == "runtime.ncm.context" {
         // `auto` or a whole number, written as the number.
         let limit = match value {
             Json::String(text) => crate::ContextLimit::parse(text)?,
@@ -605,8 +613,12 @@ fn to_toml(def: &SettingDef, value: &Json) -> Result<toml_edit::Value, String> {
         SettingKind::PathList | SettingKind::StringList => list()?,
         SettingKind::SecretRef => {
             let name = text()?;
-            name.parse::<SecretName>()
+            let parsed = name
+                .parse::<SecretName>()
                 .map_err(|error| error.to_string())?;
+            if let Some(why) = crate::foreign_reference(crate::SecretUser::Setting, &parsed) {
+                return Err(why);
+            }
             let mut table = toml_edit::InlineTable::new();
             table.insert("secret", name.into());
             toml_edit::Value::InlineTable(table)
@@ -799,6 +811,10 @@ mod tests {
                 SettingKind::Bool => default.is_boolean(),
                 SettingKind::Integer => default.is_i64() || default.is_u64(),
                 SettingKind::Number => default.is_number(),
+                // A context limit is `auto` or a number of tokens.
+                SettingKind::String if def.key.ends_with(".context") => {
+                    default.is_string() || default.is_u64()
+                }
                 SettingKind::String | SettingKind::Path => default.is_string(),
                 SettingKind::Enum => default.as_str().is_some_and(|v| def.options.contains(&v)),
                 SettingKind::PathList | SettingKind::StringList => default.is_array(),

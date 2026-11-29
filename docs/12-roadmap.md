@@ -1009,21 +1009,41 @@ and `environments.agent_update` (protocol 0.28)
     definition and API-signature accuracy and the unnecessary-call rate, with and without the
     tool; the server stays only if it helps.
 <!-- markdownlint-disable-next-line MD029 -->
-70. **Imperium Cloud: one key, centralised billing** (planned). An opt-in hosted service (user
-    decision 2026-11-29): one Imperium key and one prepaid balance reach hosted models from many
+70. **Local web search through SearXNG** (planned). No server is used for web search (user
+    decision 2026-11-29): `web_search` defaults to a SearXNG instance on the user's computer,
+    bound to loopback only, and no hosted search service is used by default. The provider stays a
+    user setting: every existing provider remains selectable, local search can be turned off,
+    and its engines (Google, Bing and Brave on by default with upstream's) are switched one by
+    one. Imperium installs
+    it only on the user's own action. The install is a pinned upstream commit, checked against a
+    SHA-256 pinned in this repository, with hash-locked Python packages, in a managed `uv`
+    environment under `<data>/runtimes`. It runs natively on Linux, macOS and Windows (with WSL2
+    as the Windows fallback). Updates arrive only as new pins in Imperium releases and are
+    offered, never applied by themselves. The daemon starts the instance on demand and stops it
+    when idle. An Imperium launcher in front of it admits only the daemon's per-launch token, on
+    `/healthz`, `/search` and `/config`. Engines that block, rate-limit or CAPTCHA-wall are
+    reported by name and never got around, and engines that solve challenges are never enabled.
+    The app says plainly that SearXNG sends each search from the user's own address to the
+    engines that are on. The `web.*` settings become the user's own on the daemon. CI uses a
+    fake SearXNG and, in a live workflow, the real instance against a fake engine, never a real
+    search engine ([plan](plans/local-searxng.md)).
+<!-- markdownlint-disable-next-line MD029 -->
+71. **Imperium Cloud: one key, centralised billing** (planned). An opt-in hosted service (user
+    decisions 2026-11-29): one Imperium key and one prepaid wallet reach hosted models from many
     providers through an OpenAI-compatible gateway, as OpenRouter does. Local models stay the
-    default, and nothing contacts the cloud until the user signs in. The app adds an `imperium`
-    endpoint kind on the existing Chat Completions client, device sign-in with the key kept only
-    in the OS keychain (redacted everywhere else), a catalogue whose models enter routing only
-    when the user adds them, usage and balance panels, and hard caps on both sides: local caps
-    checked before every call, and cloud caps on the key that nothing on the machine can raise.
-    Sign-in, sign-out, raising caps and top-ups are for the desktop app or the user's own
-    process alone; agents may only lower caps. The cloud side, in a new private repository,
-    starts as one Rust service (gateway, append-only ledger with reservations, accounts,
-    hosted-checkout payments, abuse limits, admin console) and splits later. No prompt or
-    response is stored; a no-training data policy is the default and zero data retention is
-    opt-in. Client stages run against a fake gateway. The paid launch waits on the user's
-    business and legal decisions, provider resale terms first
+    default, and nothing contacts the cloud until the user signs in. The user creates an account
+    in the app with Google or a similar provider plus a required passkey; the key is kept only in
+    the OS keychain (redacted everywhere else). The app adds an `imperium` endpoint kind on the
+    existing Chat Completions client, a catalogue whose models enter routing only when the user
+    adds them, usage and balance panels in the account's currency (A$ or US$), and hard caps on
+    both sides: local caps checked before every call, and cloud caps that nothing on the machine
+    can raise. Sign-in, sign-out, raising caps, top-ups and subscribing are for the desktop app or
+    the user's own process alone; agents may only lower caps. A free tier is the wallet; a paid
+    tier (a monthly subscription) adds the hosted phone relay. The cloud side, in the private
+    Imperium-Cloud repository, is one Rust service on Postgres and Redis. No prompt or response
+    is stored; a no-training data policy is the default and zero data retention is opt-in. Stage
+    C1 (wire types, fake gateway, contract suite) is in progress; the paid launch waits on the
+    user's business and legal decisions, provider resale terms first
     ([plan](plans/imperium-cloud.md)).
 
 Custom agents come from Imperium's own open-weight model (Princeps, run under the Emperor and

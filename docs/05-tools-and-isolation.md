@@ -78,9 +78,9 @@ request carries the same honest `User-Agent` (`Imperium/<version> (AI agent web 
 - *Who can change this.* The file tools never write `config.toml` and no app-config tool changes
   `[web]`. The agent floor makes an agent's direct `imperium config set|unset web.*` and
   `imperium secret set|delete` commands ask the user (also wrapped in a shell, or with
-  `--remote`). Under the policy tier that is a speed bump, not a boundary: a quoted executable
-  path containing spaces is not caught yet (the quote-aware tokenizer lands with PR #330), and a
-  shell write to `config.toml` is not checked. For real protection use the OS or container
+  `--remote`, a quoted executable path with spaces, or quoted or escaped words, which the floor
+  reads as a shell does). Under the policy tier that is a speed bump, not a boundary: a shell
+  write to `config.toml` is not checked. For real protection use the OS or container
   isolation tier, or an ask rule on `run_command`. Turning a provider on stays the user's
   decision.
 
@@ -271,10 +271,19 @@ they run in the daemon and never go through these calls.
   placed at fds 3 (it reads) and 4 (it writes) between `fork` and `exec`; every other descriptor
   stays close-on-exec. On Windows the browser is told the handle values
   (`--remote-debugging-io-pipes=<read>,<write>`, read by Chrome and Edge alongside
-  `--remote-debugging-pipe`) and is created with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` naming only
-  those two handles and its log file. The pipes are made by `CreatePipe`, which no process can
-  open by name, and are inheritable only during the `CreateProcessW` call. A test asserts that
-  no process of the browser's tree listens on a TCP port and that it writes no
+  `--remote-debugging-pipe`). The pipes are made by `CreatePipe`, which no process can open by
+  name, and the daemon's handles to them are never inheritable, so no other process the daemon
+  starts inherits them, whatever the route (Rust's own `Command` inherits every inheritable
+  handle). Their inheritable copies are made only in a holder: the browser's program created
+  suspended, inheriting nothing, and never run. The browser is created with the holder as its
+  parent (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`) and `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` naming
+  only those two copies and its log file's, so it inherits exactly them from the holder, which
+  is then ended. Naming another process as a child's parent is also a known attack technique
+  (parent process spoofing), so endpoint security software may report the browser's start; the
+  holder is Imperium's own suspended copy of the browser, created moments earlier by the same
+  user. A test starts an unrelated child through `Command` at the moment just before the
+  browser's creation and asserts it holds none of the three handles. Another asserts that no
+  process of the browser's tree listens on a TCP port and that it writes no
   `DevToolsActivePort` file. The start-up warm-up's throwaway page loads an empty page the daemon
   serves on a loopback port for the moment of the warm-up only.
 - **No direct WebRTC traffic.** The browser is started with
@@ -292,9 +301,7 @@ they run in the daemon and never go through these calls.
   tail with the debugging endpoint redacted.
 - **Limits.** The command check reads the command line, like the rest of the floor: a script that
   builds the path is not seen, and on Windows (no OS tier) that check is all a tier-0 command
-  meets. On Windows, a process the daemon starts by another route during the brief moment the
-  pipe handles are inheritable could inherit them too (Rust's own `Command` inherits every
-  inheritable handle); the browser itself inherits nothing else. Closing it is a follow-up in the [browser plan's risks](plans/browser-claude-parity.md#risks). A Chrome or Edge too old to read
+  meets. A Chrome or Edge too old to read
   `--remote-debugging-io-pipes` does not answer on its pipe and fails to start.
 
 ### Live preview (implemented)
@@ -488,21 +495,33 @@ sampling is refused unless enabled (below). A remote server that wants an OAuth 
 reported as needing one, and the user signs in to it on purpose
 ([OAuth for remote servers](#oauth-for-remote-servers-implemented)).
 
-**Planned (roadmap item 62, stage 2 of the [CAS plan](plans/cas-mcp.md) in progress):** a built-in
+**Planned (roadmap item 62, stage 3 of the [CAS plan](plans/cas-mcp.md) in progress):** a built-in
 computer algebra server, `imperium_cas`, backed by SymPy and started per session like any stdio
 server. Agent text never reaches `sympify`, `parse_expr` or `eval`: a hand-written parser reads a
 small infix language, a size guard refuses runaway numbers before anything is computed, and a
-fixed table builds the result into SymPy objects. Each call is meant to run in a fresh worker
+fixed table builds the result into SymPy objects. A second, heuristic estimate refuses obvious
+blow-ups before a tool expands anything (more than 10,000 terms, such as `(x+y+z)^5000`, or an expanded
+form far over the 64 KiB result cap), and matrix operations whose cost grows like n! have a size
+cap. Each call is meant to run in a fresh worker
 process that has already imported SymPy, answers one call and exits; an audit hook ends the
 worker if anything opens a file, starts a process, compiles code or imports a module. Each call
 has a CPU limit (15 s by default), a memory limit (1 GiB) and a wall clock (20 s, counted from
 when the call arrived, so time spent queued counts). On Linux the worker applies the CPU and
 memory limits itself; on macOS it applies the CPU limit, and the server polls the worker's memory
-every 50 ms, so a worker can overshoot the memory limit briefly, by at most 2 GiB; on Windows the
-limits come with the server's sandbox (a later stage). On Linux with Landlock, neither the server
-nor its workers can start programs outside the interpreter's installation. The parser, guard,
-builder, worker, limits and worker pool exist so far, as the `sidecars/cas/` project and its
-`python-cas` CI job; the MCP server, its sandbox and its setup are later stages.
+every 50 ms, so a worker can overshoot the memory limit briefly, by at most 2 GiB; on Windows each
+worker runs in its own Job Object with both limits (from the server's sandbox broker in a later
+stage; the tests use Job Objects the server itself creates; the server also polls the worker's user
+and kernel CPU time every 50 ms and stops it one second past the limit, because the job's own CPU
+limit counts user time only and acts late). On Linux with Landlock, neither the
+server nor its workers can `execve` a program other than the interpreter (the ELF loader can
+still map other files, so the `bwrap` sandbox is the boundary there). The MCP server offers
+eleven tools: `simplify`, `expand`, `factor`, `solve` (every answer states its domain, complex
+or real), `differentiate`, `integrate`, `limit`, `series`, `matrix`, `evaluate` (the only
+decimal results) and `equal` (true only when proved; false with a point where the two differ;
+otherwise unknown). Each result is one text item with the plain answer and its LaTeX, plus
+structured content. The parser, guard, builder, worker, limits, pool and MCP server exist so
+far, as the `sidecars/cas/` project and its `python-cas` CI job; the sandbox, the managed
+environment and the daemon wiring are later stages.
 
 ### Resources, prompts, and sampling (implemented)
 
@@ -592,6 +611,24 @@ the server starts, so the config file never holds them:
 record `catalog = "<id>"`, the connector it was added from, and `enabled = false` keeps it
 configured without starting it. Plugins found in the plugin folders can be turned off by name
 with `extensions.disabled_plugins`.
+
+**Who may change a connector, and which secrets it may name (implemented).** A connector is a
+command the daemon runs or a URL it sends a keychain secret to, so `mcp.save`, `mcp.install`,
+`mcp.set_enabled`, `mcp.remove`, `mcp.test`, `mcp.login` and `mcp.logout` (and a plugin's
+`plugins.set_secret` and `plugins.delete_secret`) are answered only to a process of the user's
+own on the local socket (`-32005` for a paired phone, a loopback TCP client such as a mod's page,
+an agent's command, a hook or an MCP server, a client under `sshd`, and anyone on a server); the
+desktop's Connectors window makes them through the app's own connection. `mcp.list` and
+`mcp.catalog` stay open. A secret reference may never name another owner's secret, or the URL or
+command beside it would carry that secret away: `mcp.<server>.…` belongs to that server (its
+form secrets and its OAuth tokens; `_` may be spelled `-`), `plugin.<plugin>.…` to that plugin,
+and `imperium.…` and `api.openai-token` are Imperium's own, which nothing user-facing names or
+stores (`imperium secret set` refuses them). A server, web key or endpoint in the configuration
+naming another owner's secret, or one of Imperium's own, does not load; a plain name
+(`github`, `openrouter`) is the user's own and may be named from the user's own file. A
+connector saved over the protocol stores and names only its own `mcp.<server>.…` secrets, or a
+reference the saved server already had. An HTTP hook's `${secret:name}` header never reads an
+`mcp.…`, `plugin.…` or internal secret.
 
 ### OAuth for remote servers (implemented)
 
@@ -993,7 +1030,8 @@ acknowledged.
 approval, or unattended session's pre-approved tools lift it (plan mode refuses the call
 anyway). Each call it covers asks every time; in an unattended session (auto-fix, schedules,
 project agents) the request waits in the approval queue, with a notification, until the user
-answers:
+answers (see [what holds](#what-holds-and-what-is-a-speed-bump) below for what the command-text
+checks are and are not):
 
 - Commands that delete recursively or by force (`rm` with `-r`, `-R`, `-f`, `--recursive`,
   `--force` anywhere in its arguments; `rmdir` / `rd` / `del` / `erase` with `/s` or `/q`;
@@ -1035,6 +1073,80 @@ answers:
   ([06](06-extensibility.md#plugin-marketplaces)). Browsing, inspecting, listing, disabling and
   uninstalling, and `plugin secret set|delete`, do not ask. There is no command that approves a
   plugin; that is the desktop app's dialog alone.
+- `imperium runtime install|update|remove|use` (any backend, and `runtime vllm setup|remove`),
+  and `imperium config set|unset` of a `runtime.*` key that names a binary, a path, extra
+  arguments, a version, an image or the update policy (`custom_path`, `command`, `extra_args`,
+  `update_external`, `auto_install`, `find_existing`, `backend`, `version`, `docker_image`,
+  `wsl_distro`, or a whole `runtime` table): they download and install software or point the
+  daemon at a binary it will launch ([04](04-models-and-routing.md#runtimes)). Like every
+  floored call they ask in every permission mode, every time, and no allow rule or "always
+  this session" answer lifts it. This covers every backend, `runtime ncm use`
+  and `runtime.ncm.*` included. `runtime status|candidates`, `runtime vllm status` and `runtime ncm
+  status` do not ask. The daemon refuses the same changes unless the caller is a process of the
+  user's own on the local socket (not a descendant of the daemon, not marked as one, never on a
+  server): `config.set` of those `runtime.*` keys (a null value, which unsets, included),
+  `runtime.set_server` (a path, or back to the installed runtime), `runtime.install`,
+  `runtime.update`, `runtime.update_external` (a package manager's upgrade, which replaces the
+  binary of the user's own `llama-server`), and `models.set_config` that saves any `extra_args`
+  (a dry run saves nothing and is not held back). So an agent, a mod, a phone or a client over TCP cannot make them even
+  by calling the RPC. The `imperium` command makes these changes through the daemon too:
+  `runtime install` (with `--pack` as `runtime.install`'s `pack`), `update` and `use` (a path,
+  `--build`, whose switch the daemon makes, or none) write nothing themselves, so a script, an
+  alias or a copied `imperium` an agent runs is refused by the daemon all the same.
+  `runtime vllm setup|remove` still run in the command's own process; they refuse when it or a
+  process it descends from carries the daemon's spawned mark (`IMPERIUM_SPAWNED_BY_DAEMON`),
+  which every command the daemon runs for an agent carries. That is a guard, not a boundary: a
+  process an agent starts outside its own tree, or a script that does what setup does, is not
+  seen. The desktop app's webview is a loopback TCP client, so its settings window,
+  the Local models panel's downloads, its *Update* of a package manager's install and "Use this
+  llama-server", and the model dialog's save make these calls through the app's own
+  `runtime_user_call` command, which sends them over the local socket (only the user-only calls,
+  these included, and `config.set` only of the runtime, phone, API and terminal settings and the
+  trusted projects; only from the app's own windows). `runtime.check_update` only
+  reads the latest release and stays open; `imperium runtime status` runs its daily, cached
+  check.
+- `imperium env set-runtime …`, which changes an environment's isolation and pulls images.
+- Arguments of `imperium` are read as a shell reads them (quotes, backslashes and `^` removed,
+  so `ins""tall` is `install`). Any segment that runs `imperium` and holds a character a shell
+  could build a word from (`$ ( ) { } * ? [ ] ! %VAR%`, a backtick, a PowerShell `@splat`), or
+  that runs it through `xargs` or `parallel`, asks outright: brace lists, globs, variables,
+  substitutions and `cmd` delayed expansion (`!X!`) are not read. Inside a closed single-quoted
+  span `$`, globs and `@` do not count (POSIX shells and PowerShell expand nothing there, so
+  `imperium run 'why?'` does not ask); `!` and `%VAR%` count everywhere, and a quoted span that
+  holds `;`, `&`, `|`, a bracket or a backtick asks, since the floor would split the line there.
+  A quoted argument is also read word by word (`cmd` does not group single quotes). `nohup`,
+  `setsid`, `watch`, `nice` and the like are unwrapped, and PowerShell's `.` operator is read
+  like `&`. A line that copies, links or aliases `imperium` (`cp`, `copy`, `Copy-Item`, `ln`,
+  `mklink`, `Set-Alias`, `New-Alias`) asks, since the copy would run under a name the floor does
+  not know. A quoted program path with spaces (`"C:\Program Files\Imperium\imperium.exe"`)
+  is one word.
+- A command whose program word the shell builds asks, whatever it is: a variable or substitution anywhere in it (`/bin/$(printf r)m`), a glob (`/bin/r?`, `imperi*`; the test commands `[` and `[[` are read), a brace list, or a PowerShell group whose answer is run (`& (Get-Command imperi*) …`; a plain subshell such as `(cd x && make)` is read as the commands in it). A shell's `-c` string (also `cmd /c` and `powershell -Command`) is read as written as well, so `bash -c "$(printf imp)erium …"` asks. Expected false asks: a program named through a glob or a variable, such as `./build/*.sh`, `$EDITOR file` or `"$(which tool)" …`, asks every time.
+- `imperium config set|unset mcp.trusted_projects` (or the whole `mcp` table) is **refused**
+  outright, not asked about, in every mode: trust gates which folders may start MCP servers
+  (and later language servers). It is read after removing quotes, escapes and PowerShell
+  backticks and expanding brace lists and globs. Known false positive: a read-only command that
+  names `imperium`, `config`, `set` or `unset` and the key together is refused too. The daemon's
+  `config.set` of it is likewise refused unless the caller is a process of the user's own on the
+  local socket.
+- Writing into the installed runtimes (`<data>/runtimes`) with a file tool is **refused**
+  without asking, in every mode, and so is writing into a llama.cpp build `runtime.update` put
+  beside a `llama-server` the user keeps outside Imperium's folders
+  ([04](04-models-and-routing.md#runtimes)). That is any build folder laid out as such an
+  update lays one out (`<parent>/b<digits>/bin/llama-server`), when the update installs it or
+  when `runtime.llamacpp.custom_path` names one at daemon start, so a folder of the user's own
+  named that way is guarded too: it holds the binary the daemon launches. A
+  command line that names either folder (`cp x <data>/runtimes/...`) asks every time. The
+  guard compares the absolute path as written: a path the shell builds (`$X/...`), a relative
+  one (`cd <data> && cp x runtimes/...`), `~` and `%APPDATA%` are not seen. In the OS and
+  container isolation tiers the update's build is also mounted read-only for every command, as
+  `<data>` is; while a guarded folder is missing those tiers refuse every command, so a guarded
+  build deleted by hand is noticed (it is guarded again, or not, when the daemon restarts).
+- Limits, stated (see the next paragraph): the floor reads command lines, not what an
+  interpreter or script runs
+  (`python -c "import subprocess; …"` is unseen); an agent's `run_command` that reads the
+  daemon's endpoint file could call the daemon RPC under the policy tier (a residual, see the
+  credential list above). A launch-time hash check of the runtime binary is not done: it is a
+  residual, on the roadmap as a manifest of the executable plus the libraries it loads.
 - Writing into the installed mods (`<config>/mods`) and the daemon's approvals file
   (`mod-approvals.json`), which a mod approval vouches for; and into the installed plugins
   (`<config>/plugins`), the marketplace clones (`<data>/marketplaces`) and the plugin records
@@ -1046,6 +1158,10 @@ answers:
   `id_ed25519*`, `id_ecdsa*`, `.npmrc`, `.pypirc`, `.netrc`, `mod-approvals.json`,
   `plugin-installs.json`, `plugin-migration.json`, `marketplaces.json`) or anything with a `.git` folder
   in its absolute path, such as a linked worktree's main repository's hooks.
+
+#### What holds, and what is a speed bump
+
+Under the `policy` tier the command-text part of the floor (the command lines it reads, `imperium` and its arguments included) is best effort: a speed bump against an agent's mistakes, not a boundary. A command obfuscated far enough (built by an interpreter or a script, or spelled in a way the reader does not take apart) can get past it. Stronger than the text floor are the daemon's own checks, which do not read command text, so no spelling trick gets past them: the runtime RPCs (`runtime.install`, `runtime.update`, `runtime.update_external`, `runtime.set_server`), `config.set` of the runtime binary keys, `mcp.trusted_projects` and the `terminal` settings, and `models.set_config` with `extra_args` are answered only to a process of the user's own on the local socket, and `imperium runtime vllm setup|remove` refuse in a process an agent's command started (`refuse_for_agents`). These are **guards, not boundaries**: both decide from the caller's process ancestry and the daemon's spawned mark, so they stop an agent's ordinary shell, but a process the agent detaches outside its own tree with the mark cleared (through WMI or the Task Scheduler, a double fork left under init, or, on Windows, a parent that has already exited) is not caught. The only boundary against an agent trying to evade them is the OS or container isolation tier, which the user has decided becomes the default where it is supported ([permissions plan, stage 0c](plans/permissions-claude-parity.md#stage-0c-the-os-tier-as-the-default)). A way past the text floor is a follow-up to fix, not a hole in that boundary.
 
 The floor is a **best-effort guard against an agent's mistakes, not a security boundary**: it
 reads the command line, so a script, an alias, or a program that deletes files itself passes
@@ -1254,6 +1370,72 @@ change anything are that mutation and `disablePullRequestAutoMerge`.
   refuses every request when `false`; `default_method` is the method the card preselects when the
   repository allows it. Both are read from the user's own config only (a project's `.imperium`
   files are never merged as settings) and neither turns anything on.
+
+### The user's terminals (implemented)
+
+The desktop app's terminal panes ([plan](plans/terminal-file-panes.md)) run the user's own shell
+in a session's working folder. That shell is the user's, not an agent's: it runs **outside every
+isolation tier and permission rule**, keeps `GH_TOKEN` and the like, and has no resource caps. So
+no agent reaches it: no tool, hook, MCP bridge method, mod or export touches a terminal, and the
+daemon answers `terminal.*` only to the installed desktop app on the local socket, run by a
+person (`app_identity::InstalledApp` and `peer::may_grant`; see
+[02](02-architecture.md#protocol)). A command an agent runs at any tier holds the daemon's
+token, but fails that gate: it is not the app, and it carries the spawn mark.
+
+What the shell inherits from the daemon is cleaned (decision D6 of the plan): the start-up and
+loader variables (`ENV`, `BASH_ENV`, `ZDOTDIR`, `PROMPT_COMMAND`, `NODE_OPTIONS`,
+`PYTHONSTARTUP`, `PERL5OPT`, `RUBYOPT`, `JAVA_TOOL_OPTIONS`, `LD_*`, `DYLD_*`, `GIT_CONFIG*`)
+and the daemon's own `IMPERIUM_*` are dropped, `PATH` keeps only its absolute entries, and on
+Windows `NoDefaultCurrentDirectoryInExePath=1` keeps `cmd` from running a program of that name
+from the repository. The list is **not exhaustive**: it guards against what the daemon itself
+inherited, and the user's own start-up files (direnv, prompt hooks) do in a repository what they
+do in any terminal opened there.
+
+**Residual risks at tier 0.** A command at isolation tier 0 runs as the user with the user's
+full rights, so the gate is not a boundary against it, and neither are resource caps (a tier-0
+command can start whatever it likes outside them). What it can still do:
+
+- open the terminal's device itself (`/dev/pts/<n>` on Linux, `/dev/ttys<n>` on macOS,
+  `AttachConsole` and `WriteConsoleInput` on Windows), read what is typed and write to it;
+- on Linux, pass the app check by running the desktop app's own executable: it opens
+  `/proc/<pid>/exe` of the running app (or the installed file) lazily, forks, calls `setsid`
+  to leave the daemon's session, clears the spawn mark and `exec`s the app with arguments or an
+  environment of its choosing, and the peer the daemon sees is then the installed app outside
+  the daemon's tree;
+- on Windows, `DuplicateHandle` the desktop app's own connection (the named pipe the app
+  holds) out of the app's process, which runs as the same user, and speak on it;
+- with a per-user install (the AppImage or a folder in the user's home, a per-user Windows
+  install), replace the app's binary, which the identity check then accepts.
+
+These are why the plan narrows its goals at tier 0 to the plain case: an agent's shell or an
+`imperium` command reaching for a terminal is refused; a command set on evading the check is
+not stopped. The OS sandbox tier keeps a command from the terminal devices (tested, below);
+how far it and the container tier stop the other three is not claimed here.
+
+What a connection can make the daemon hold is bounded: there are at most sixteen terminals
+(four per session), each with a 1 MiB ring, and for each terminal it is attached to a connection
+has at most 1 MiB of output queued (what its transport has not taken yet, plus what waits to be
+sent) before it is told it lagged and nothing more is queued for it, so at most 16 × 1 MiB per
+connection.
+
+Every command the daemon starts for an agent (every tier's `run_command` and background
+commands, hooks, scheduled commands, MCP servers and remote-runtime clients) inherits no
+descriptor beyond stdin, stdout and stderr: between `fork` and `exec` everything from 3 up is
+made close-on-exec (`close_range` with `CLOSE_RANGE_CLOEXEC` on Linux, a loop up to the
+descriptor limit elsewhere; `imperium_ipc::close_inherited_on_exec`). `portable-pty` marks a new
+pseudo terminal close-on-exec only after `openpty` returns, so without this a command forked in
+that moment would hold the user's terminal (a test runs a storm of commands while terminals open
+and close and checks none holds one). Opening the pseudo terminal with close-on-exec in one step
+would need replacing `portable-pty`'s spawn; it is not done.
+
+The OS sandbox tier hides the device: bubblewrap mounts a fresh `/dev` (`--dev /dev`, with a
+devpts of its own), so the host's `/dev/pts/<n>` is not there, and the
+Seatbelt profile refuses reading, writing and `ioctl` on every `/dev/tty...` but `/dev/tty`
+itself (the command's own controlling terminal), every `/dev/pty...` and `/dev/ptmx`, after every
+allow (`/dev/null`, `/dev/zero` and `/dev/urandom` stay). A test opens a terminal, runs a
+command at that tier (bubblewrap on Linux, Seatbelt on macOS) that tries to open the terminal's
+device for reading and for writing, and fails if either succeeds, while the same command outside
+the sandbox opens it.
 
 ## Isolation tiers
 
@@ -1492,22 +1674,62 @@ wired into the engine. Every bundle and CLI package already carries the worker.
   `memory.max` at twice the budget. On macOS it calls `sandbox_init` with a profile that starts from
   `(deny default)` and allows reading its own binary and the system libraries and a few `sysctl`
   keys, so there is no file access, network, process creation or `mach-lookup` (no pasteboard).
-  macOS enforces no memory limit on a process, so the daemon watches the worker's resident memory
-  and kills it past twice the budget (the program ends as out of memory).
+  macOS enforces no memory limit on a process, so the daemon watches the worker's physical
+  footprint (what macOS charges it, compressed and swapped memory included) and kills it past
+  twice the budget (the program ends as out of memory).
 - **On Windows the daemon confines the worker as it launches it**: suspended, with a restricted
-  copy of its own token (no privileges, the Administrators group deny-only) at Low integrity, in a
-  job object (memory at twice the budget, one process, killed when the job closes, every UI
-  restriction), with an empty environment, an empty working folder labelled Low outside Imperium's
-  folders, and only its three pipe ends inherited (a handle list). Only then does its thread run.
-  The worker checks it is at Low integrity, without privileges and in a job, and refuses to run
-  otherwise. So that a Low process cannot read what Imperium keeps, the daemon puts one
-  inheritable Medium `NO_READ_UP` label on the data folder, the config folder and the
-  environments' working folders (when `workspaces.root` puts them elsewhere) at start, and again
-  where the working folders move; files and environments made later inherit it. A folder already
-  labelled is only read. When a file in them cannot take the label, code mode is unavailable and
-  the reason names the file. What remains after an escape from the interpreter on Windows (reading
-  the user's other files, the network) is the accepted risk the plan records
-  ([C9](plans/code-mode.md#windows-confinement-mitigation-and-accepted-risk)).
+  copy of its own token (no privilege but `SeChangeNotifyPrivilege`, bypass traverse checking;
+  the Administrators group deny-only) at Low integrity, in an AppContainer with no capabilities
+  (`Imperium.ScriptWorker`, a profile made once per user), in a job object (memory at twice the
+  budget, one process, no breakaway, killed when the job closes, every UI restriction), with an
+  environment of only the five folder variables an AppContainer launch needs (`APPDATA`,
+  `LOCALAPPDATA`, `TEMP`, `TMP`, `USERPROFILE`, which the launch points at the container's own
+  folder; it fails without them), and an empty working folder labelled Low outside Imperium's
+  folders. It
+  inherits no handle at all: the daemon opens the three pipe ends non-inheritable, duplicates them
+  into the suspended worker and writes them as its standard handles, so no handle the daemon holds
+  is ever inheritable by another process it starts. Only then does its thread run. The worker
+  checks it is at Low integrity, holds no other privilege, is in an AppContainer and in a job, and
+  refuses to run otherwise.
+  - **The AppContainer** closes to the worker everything whose access list does not name its
+    package SID or `ALL APPLICATION PACKAGES`: the user's own files and projects, the user's
+    Credential Manager entries (a Low process outside a container can read them with `CredReadW`;
+    the container cannot, and CI checks it), the network (no capability, loopback included) and
+    the daemon's pipe and port. The daemon adds the package SID to two access lists only: read and
+    execute on the worker's executable (unless something already grants it, as `Program Files`
+    does for every container) and read on the worker's empty working folder.
+  - **The labels**: so that a Low process cannot read what Imperium keeps, the daemon puts one
+    inheritable Medium `NO_READ_UP` label on the data
+    folder, the config folder and the environments' working folders (when `workspaces.root` puts
+    them elsewhere), and again where the working folders move. It does this only once code mode is
+    enabled (from stage 2, when `harness.code_mode` is on at start or is turned on), not on every
+    start. Files and environments made later inherit it, and so does a file written beside and
+    renamed over (the atomic-write pattern). The label does not stop a process in an AppContainer
+    (it read labelled files whose access list let its container in), so the daemon also protects
+    each of these folders' access lists from inheritance and removes every entry that lets the
+    worker's container in (`ALL APPLICATION PACKAGES`, `ALL RESTRICTED APPLICATION PACKAGES` or
+    the worker's package SID); what they hold, then and later, inherits no such entry. Another
+    container's grant, such as the CAS container's read and execute on its runtime folder under
+    the data folder, is kept. When the daemon sets a folder, a file in it that cannot take the
+    label or still lets the worker's container in makes code mode unavailable, and the reason names
+    the file. A folder already labelled and closed is only read, itself, so an entry added later
+    to a file inside it is not noticed until the folder is set again. While the folders are being
+    labelled (after a move of the working folders, say), no worker starts.
+  - **Residual: a file moved in keeps its old descriptor.** A file *moved* (renamed) into a
+    labelled folder from elsewhere on the same volume keeps the security descriptor it had: no
+    label, and the access list of where it came from. The worker can read it only if that old
+    access list lets its container in (a file from under `Program Files` or `Windows`, say); a
+    file from the user's own folders stays closed to it. Copies and new files are covered. The
+    daemon does not sweep its folders to relabel such files before each program: the walk would
+    cost a pass over every file in the data folder per program, and the container already closes
+    the files a move from the user's folders brings.
+  - **Residual: the container's folder is shared.** Every worker runs in the one container, whose
+    folder (`%LOCALAPPDATA%\Packages\imperium.scriptworker\AC`, where the folder variables point)
+    is writable by it and outlives each run, so an escaped program can leave files there for a
+    later program to read. It holds only what escaped programs wrote.
+  What remains after an escape from the interpreter on Windows (reading a file an access list
+  opens to every container, the shared container folder, CPU and memory up to the job's limits)
+  is the accepted risk the plan records ([C9](plans/code-mode.md#windows-confinement-mitigation-and-accepted-risk)).
 - **The driver** is `crates/imperium-script`. It refuses a program that names `eval` or `exec`
   before any worker starts (hygiene, not a boundary: every host effect still passes through
   dispatch). It starts one worker per program, accepts only the events of the plan's allowlist
@@ -1591,7 +1813,7 @@ port (`ssh -N -L <local>.sock:<remote>/ipc/daemon.sock`, the local end mode 0600
 recorded endpoint then has no URL, only that socket
 ([02](02-architecture.md#protocol)). Not yet: installing `imperium-core` on the host,
 `~/.ssh/config` discovery in the app, choosing a remote in the desktop app (its connection form accepts the
-recorded URL and token), and cross-host routing.
+recorded URL and token), and cross-host routing. The calls the daemon answers only to a process of the user's own on its local socket (pairing a phone, the OpenAI-compatible API and its token, connectors, plugin secrets, runtime downloads, the terminal settings) are refused over `imperium --remote` and any other SSH-forwarded connection, and from the app's own Terminal pane (its shell carries the spawn mark): they need a local session on the host itself.
 
 - Hosts are configured from `~/.ssh/config` entries or added manually; keys stay in the user's
   SSH agent. Imperium never stores SSH passwords.

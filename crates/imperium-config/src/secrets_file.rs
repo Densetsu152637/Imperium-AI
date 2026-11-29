@@ -226,7 +226,7 @@ impl FileSecrets {
         Ok(self
             .read()?
             .into_keys()
-            .filter_map(|name| name.parse().ok())
+            .filter_map(|name| SecretName::stored(&name))
             .collect())
     }
 
@@ -238,7 +238,7 @@ impl FileSecrets {
         let mut moved = 0;
         let mut failure = None;
         for (name, value) in map.clone() {
-            let Ok(secret_name) = name.parse::<SecretName>() else {
+            let Some(secret_name) = SecretName::stored(&name) else {
                 continue;
             };
             // The file's copy is the newer one, so it replaces whatever the target holds.
@@ -733,13 +733,17 @@ impl fmt::Debug for AutoSecrets {
     }
 }
 
+/// The name the backend detection reads, which nobody writes: one of Imperium's own, so no
+/// user-facing name can collide with it.
+const KEYCHAIN_PROBE: &str = "imperium.keychain-probe";
+
 /// Decides which store to use: on Linux, the keychain when reading a name nobody writes does not
 /// report the keychain as missing; on every other platform, always the keychain.
 pub(crate) fn detect_backend(keychain: &dyn SecretStore) -> SecretBackend {
     if !cfg!(target_os = "linux") {
         return SecretBackend::Keychain;
     }
-    match keychain.load(&SecretName::from_valid("imperium.keychain-probe")) {
+    match keychain.load(&SecretName::internal(KEYCHAIN_PROBE)) {
         Err(error) if error.is_keychain_unavailable() => SecretBackend::EncryptedFile,
         _ => SecretBackend::Keychain,
     }
@@ -1311,6 +1315,29 @@ mod tests {
         assert_eq!(detect_backend(&keychain), expected);
         keychain.0.on.store(true, Ordering::SeqCst);
         assert_eq!(detect_backend(&keychain), SecretBackend::Keychain);
+    }
+
+    /// The probe and the API token are Imperium's own names, which no user-facing parse
+    /// accepts: the probe still reads through the store, and a file holding the token still
+    /// lists it and moves it to the keychain.
+    #[test]
+    fn imperiums_own_secrets_still_work_inside_the_stores() {
+        assert!(KEYCHAIN_PROBE.parse::<SecretName>().is_err());
+        assert_eq!(
+            detect_backend(&MemorySecrets::new()),
+            SecretBackend::Keychain
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = key_file_store(dir.path());
+        let token = SecretName::internal("api.openai-token");
+        file.store(&token, "sk-own").unwrap();
+        file.store(&name("a"), "value").unwrap();
+        let mut names = file.names().unwrap();
+        names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        assert_eq!(names, [name("a"), token.clone()]);
+        let keychain = MemorySecrets::new();
+        assert_eq!(file.drain_into(&keychain).unwrap(), 2);
+        assert_eq!(keychain.load(&token).unwrap().as_deref(), Some("sk-own"));
     }
 
     #[test]

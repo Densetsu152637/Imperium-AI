@@ -116,8 +116,8 @@ pub struct LocalModelRow {
     /// thinking switch, think tags, or `reasoning_effort`), else its name.
     #[serde(default)]
     pub reasoning: bool,
-    /// `llamacpp` for GGUF files, `vllm` for Hugging Face folders.
-    #[ts(type = "\"llamacpp\" | \"vllm\"")]
+    /// `llamacpp` for GGUF files, `vllm` for Hugging Face folders, `ncm` for NCM safetensors.
+    #[ts(type = "\"llamacpp\" | \"vllm\" | \"ncm\"")]
     pub runtime: String,
     pub path: String,
     /// The repository it came from, such as `unsloth/Qwen3-8B-GGUF`, from the Hugging Face
@@ -431,8 +431,8 @@ impl Method for RuntimeStatus {
 pub struct RuntimeStatusParams {}
 
 /// `runtime.set_server`: uses an existing `llama-server` (`runtime.llamacpp.custom_path` in
-/// the user's config file), or the runtime pack again when `path` is null. Applies to models
-/// loaded from then on.
+/// the user's config file), or the runtime pack again when `path` is null; with `build`, that
+/// installed llama.cpp build of Imperium's (a rollback). Applies to models loaded from then on.
 #[derive(Debug)]
 pub struct RuntimeSetServer;
 
@@ -448,6 +448,11 @@ pub struct RuntimeSetServerParams {
     /// The `llama-server` executable; null to go back to the runtime pack.
     #[serde(default)]
     pub path: Option<String>,
+    /// An installed llama.cpp build of Imperium's to use, such as `b12180` (`imperium runtime use
+    /// --build`, a rollback to the one kept before an update); refused together with `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub build: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -704,6 +709,11 @@ pub struct RuntimeInstallParams {
     /// the latest has changed since; an empty value is refused.
     #[serde(default)]
     pub release: String,
+    /// The one build to install, such as `windows-x64-vulkan` (`imperium runtime install
+    /// --pack`); left out, the builds of `runtime.llamacpp.backend` are tried, best first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pack: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -770,7 +780,7 @@ pub struct HfFilesResult {
 pub struct HfVariant {
     /// The quantisation, such as `Q4_K_M`, or `safetensors`.
     pub name: String,
-    #[ts(type = "\"llamacpp\" | \"vllm\"")]
+    #[ts(type = "\"llamacpp\" | \"vllm\" | \"ncm\"")]
     pub runtime: String,
     /// The id the model will have in `models.local`.
     pub model_id: String,
@@ -1111,7 +1121,7 @@ pub struct ModelConfigResult {
 pub struct LocalModelConfig {
     /// The id in `models.local`.
     pub id: String,
-    #[ts(type = "\"llamacpp\" | \"vllm\"")]
+    #[ts(type = "\"llamacpp\" | \"vllm\" | \"ncm\"")]
     pub runtime: String,
     /// What the app's settings file sets; null fields take the effective value from elsewhere.
     pub saved: LocalLaunchSettings,
