@@ -80,8 +80,8 @@ pub harness consul(
 
   // Each method in its own frame, in parallel within the width. A method that fails is logged and
   // listed in `failed`: the critique is then incomplete, and no caller may take it as an accept.
-  let first = list.filter(methods, |x| not (x is delta))
-  let settled = par_map_settled(first, |x| run(x, b), limit: METHOD_WIDTH)
+  let first = [x for x in methods if not (x is delta)]
+  let settled = par_map_settled(first, run(_, b), limit: METHOD_WIDTH)
   var found: [Finding] = []
   var failed: [Method] = []
   for (x, r) in list.zip(first, settled) {
@@ -106,7 +106,7 @@ pub harness consul(
     match result(|| m.delta(b, p)) {
       Ok { value } => {
         let (new, fixed) = value
-        resolved = list.filter(fixed, |id| list.any(p.findings, |x| x.id == id))
+        resolved = [id for id in fixed if list.any(p.findings, _.id == id)]
         found = list.concat(found, new)
       },
       Err { error } => {
@@ -114,7 +114,7 @@ pub harness consul(
         log.warn("consul delta review failed", data: text.show(error))
       },
     }
-    standing = list.filter(p.findings, |x| not list.contains(resolved, x.id))
+    standing = [x for x in p.findings if not list.contains(resolved, x.id)]
   }
 
   // Stop rule (design.md, flow step 4), version 1: every chosen method runs once. A low-confidence
@@ -126,7 +126,7 @@ pub harness consul(
       x
     }
   })
-  let fresh = list.filter(weighed, |x| not list.any(standing, |y| same_finding(x, y)))
+  let fresh = [x for x in weighed if not list.any(standing, same_finding(x, _))]
   let findings = cap(list.concat(standing, merge(fresh, round: round)))
   eval.metric("consul_methods", math.to_float(list.len(methods)))
   eval.metric("consul_findings", math.to_float(list.len(findings)))
@@ -155,12 +155,12 @@ pub harness critic(work: Untrusted<Str>, goals: Untrusted<Str>, kind: Str) -> Un
   with { context: none, title: "consul: critic" }
 {
   let artifact_kind = if kind == "plan" { ArtifactKind.plan } else { ArtifactKind.report }
-  let window = model.window(PRINCEPS) ?? FALLBACK_WINDOW
+  let window = model.window(PRINCEPS).unwrap_or(FALLBACK_WINDOW)
   let c = consul(work, artifact_kind, goals) with { budget: review_budget(window) }
-  let issues = list.map(c.findings, |f| issue_of(f))
+  let issues = [issue_of(f) for f in c.findings]
   let failed_note = if list.is_empty(c.failed) { "" } else { " Incomplete: some methods failed." }
   {
-    pass: list.is_empty(c.failed) and c.verdict is accept and not list.any(issues, |i| not (i.severity is minor)),
+    pass: list.is_empty(c.failed) and c.verdict is accept and not list.any(issues, not (_.severity is minor)),
     issues: issues,
     summary: "{c.summary}{failed_note}",
   }
@@ -231,7 +231,7 @@ pub fn parse_request(message: Untrusted<Str>) -> Request {
 fn goals_of(artifact: Untrusted<Str>) -> Untrusted<Str> {
   let lines = text.lines(artifact)
   let marked = list.find(lines, |l| text.starts_with(text.trim(l), "Goal:") or text.starts_with(text.trim(l), "Brief:"))
-  text.trim(marked ?? (list.first(lines) ?? artifact))
+  text.trim(marked.unwrap_or(list.first(lines).unwrap_or(artifact)))
 }
 
 /// Consul as a root harness, for headless runs (eval H2): one turn is one review, and the reply
@@ -246,12 +246,12 @@ pub harness turn(turn: Turn) -> Reply
   let req = parse_request(turn.message)
   let persona = if let t = eval.task() { json.get(t.raw, "/persona") != json.parse("false") } else { true }
   eval.label("consul_persona", if persona { "on" } else { "off" })
-  let window = model.window(PRINCEPS) ?? FALLBACK_WINDOW
+  let window = model.window(PRINCEPS).unwrap_or(FALLBACK_WINDOW)
   let c = consul(req.artifact, req.kind, req.goals, sources: req.sources, persona: persona) with { budget: review_budget(window) }
   if not list.is_empty(c.failed) {
     // An incomplete review is a failed run, never an answer to score (the H2 runner counts it in
     // tasks_failed).
-    let names = text.join(list.map(c.failed, |x| method_name(x)), ", ")
+    let names = text.join([method_name(x) for x in c.failed], ", ")
     raise fail("consul_incomplete", "Consul's review is incomplete: these methods failed: {names}")
   }
   let reply = json.stringify(c)
@@ -306,7 +306,7 @@ pub fn script_quiet() {
 
 fn fixture_request(name: Str) -> Request {
   let fx = eval.fixture(name)
-  parse_request(json.decode::<Str>(json.get(fx, "/message") ?? json.parse("null")))
+  parse_request(json.decode::<Str>(json.get(fx, "/message").unwrap_or(json.parse("null"))))
 }
 
 test "a clean plan is accepted with no findings and no failed method" {
@@ -342,7 +342,7 @@ test "a report's cited source followed by punctuation is not a grounding finding
   script_quiet()
   let req = fixture_request("h2-report")
   let c = consul(req.artifact, req.kind, req.goals, sources: req.sources)
-  assert(not list.any(c.findings, |x| x.method is grounding), "every cited URL is a given source")
+  assert(not list.any(c.findings, _.method is grounding), "every cited URL is a given source")
 }
 
 test "a cited URL outside the sources is a grounding finding at its claim" {
@@ -370,7 +370,7 @@ test "a citation the model invents is dropped from its finding" {
   script_quiet()
   let req = fixture_request("h2-plan-clean")
   let c = consul(req.artifact, req.kind, req.goals, sources: req.sources)
-  let f = ensure(list.find(c.findings, |x| x.method is defeaters), "the finding is kept")
+  let f = ensure(list.find(c.findings, _.method is defeaters), "the finding is kept")
   assert_eq(f.sources, [])
   assert(f.basis is judgement, "a source finding left with no source is judgement")
 }
@@ -389,10 +389,10 @@ test "the persona slot reaches every model-pass method's prompt" {
   script_quiet()
   let req = fixture_request("h2-diff")
   let on = consul(req.artifact, req.kind, req.goals, sources: req.sources, persona: true)
-  assert(list.any(on.findings, |x| x.impact == "Marker."), "the persona text was in a request")
+  assert(list.any(on.findings, _.impact == "Marker."), "the persona text was in a request")
   script_quiet()
   let off = consul(req.artifact, req.kind, req.goals, sources: req.sources, persona: false)
-  assert(not list.any(off.findings, |x| x.impact == "Marker."), "no request held the persona text")
+  assert(not list.any(off.findings, _.impact == "Marker."), "no request held the persona text")
 }
 
 test "a delta review keeps standing findings and never reuses a resolved id" {
@@ -426,7 +426,7 @@ test "a delta review keeps standing findings and never reuses a resolved id" {
   let c = consul(req.artifact, req.kind, req.goals, sources: req.sources, prior: prior)
   assert_eq(c.round, 2)
   assert_eq(c.resolved, ["f1"])
-  assert(not list.any(c.findings, |x| x.id == "f1"), "a resolved id is not reported again")
-  assert(list.any(c.findings, |x| x.id == "f2"), "a standing finding keeps its id")
+  assert(not list.any(c.findings, _.id == "f1"), "a resolved id is not reported again")
+  assert(list.any(c.findings, _.id == "f2"), "a standing finding keeps its id")
   assert(c.verdict is revise, "a standing acceptance-changing finding still blocks")
 }

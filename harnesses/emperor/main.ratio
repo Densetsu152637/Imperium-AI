@@ -58,11 +58,11 @@ const BRIEF_FIELDS = ["/brief", "/prompt", "/message", "/text", "/instructions"]
 
 /// A plan change holds every call that is not a read; a too-long brief is refused at any time.
 pub fn dispose(name: Untrusted<Str>, arguments: Json, plan_changing: Bool) -> Disposition {
-  if name == "update_plan" or list.any(READ_ONLY, |r| name == r) {
+  if name == "update_plan" or list.any(READ_ONLY, name == _) {
     Disposition.run
   } else if plan_changing {
     Disposition.hold
-  } else if list.any(BRIEF_TOOLS, |t| name == t) and brief_chars(arguments) > MAX_BRIEF_CHARS {
+  } else if list.any(BRIEF_TOOLS, name == _) and brief_chars(arguments) > MAX_BRIEF_CHARS {
     Disposition.refuse_brief
   } else {
     Disposition.run
@@ -80,7 +80,7 @@ fn brief_chars(arguments: Json) -> Int {
 /// F6). An update that drops the goal, a dependency or a check does change it.
 pub fn shape(p: Untrusted<Plan>?) -> Str {
   if let plan = p {
-    let steps = list.map(plan.steps, |s| { title: s.title, depends_on: s.depends_on, acceptance: s.acceptance })
+    let steps = [{ title: s.title, depends_on: s.depends_on, acceptance: s.acceptance } for s in plan.steps]
     shape_of(plan.goal, steps, plan.assumptions)
   } else {
     hash.stable(none)
@@ -108,8 +108,8 @@ type PlanArgs = {
 fn call_shape(c: ToolCall) -> Str? {
   match result(|| json.decode::<PlanArgs>(c.arguments)) {
     Ok { value } => {
-      let steps = list.map(value.steps, |s| { title: s.title, depends_on: s.depends_on ?? [], acceptance: s.acceptance })
-      shape_of(value.goal ?? "", steps, value.assumptions ?? [])
+      let steps = [{ title: s.title, depends_on: s.depends_on.unwrap_or([]), acceptance: s.acceptance } for s in value.steps]
+      shape_of(value.goal.unwrap_or(""), steps, value.assumptions.unwrap_or([]))
     },
     Err { .. } => none,
   }
@@ -118,7 +118,7 @@ fn call_shape(c: ToolCall) -> Str? {
 /// Whether a reply's plan updates change the plan's shape: the last `update_plan` call is the one
 /// that stays.
 pub fn reply_changes_plan(calls: [ToolCall], current: Str) -> Bool {
-  if let last = list.last(list.filter(calls, |c| c.name == "update_plan")) {
+  if let last = list.last([c for c in calls if c.name == "update_plan"]) {
     if let h = call_shape(last) { h != current } else { true }
   } else {
     false
@@ -157,7 +157,7 @@ pub harness turn(turn: Turn) -> Reply
 {
   let conv = context.main()
   context.append_turn(conv, turn)
-  let window = model.window(PRINCEPS) ?? FALLBACK_WINDOW
+  let window = model.window(PRINCEPS).unwrap_or(FALLBACK_WINDOW)
   let max_steps = session.info().max_steps
   var steps = 0
   var failures = 0
@@ -173,7 +173,7 @@ pub harness turn(turn: Turn) -> Reply
     steps += 1
     let calls = reply.tool_calls
     if list.is_empty(calls) {
-      if list.any(context.pending(conv), |p| p.kind is steering) {
+      if list.any(context.pending(conv), _.kind is steering) {
         continue
       }
       if gate.open {
@@ -189,9 +189,9 @@ pub harness turn(turn: Turn) -> Reply
     // judged from the call's own arguments under Imperium's replace semantics, so every call is
     // still dispatched in order and each result follows its call (critic findings D1, E2).
     let plan_changing = gate_holds(gate) and reply_changes_plan(calls, last_plan)
-    let plan = list.map(calls, |c| dispose(c.name, c.arguments, plan_changing))
+    let plan = [dispose(c.name, c.arguments, plan_changing) for c in calls]
     var results: [ToolResult] = []
-    if list.all(plan, |d| d is run) {
+    if list.all(plan, _ is run) {
       results = tools.dispatch_all(conv, calls)
     } else {
       for (c, d) in list.zip(calls, plan) {
@@ -202,7 +202,7 @@ pub harness turn(turn: Turn) -> Reply
         }
         results = list.push(results, r)
       }
-      eval.metric("emperor_held_calls", math.to_float(list.count(plan, |d| d is hold)))
+      eval.metric("emperor_held_calls", math.to_float(list.count(plan, _ is hold)))
     }
 
     // Step 7, impasse: failures and refusals in a row (held calls are the gate's, not failures).
@@ -221,7 +221,7 @@ pub harness turn(turn: Turn) -> Reply
     // Only a reply's own update_plan can start a review: a plan rewritten by compaction (the
     // carried plan block is shortened) is not a plan change. When the update was refused, the
     // held calls get no critique, so the model is told to re-issue them.
-    if list.any(calls, |c| c.name == "update_plan") {
+    if list.any(calls, _.name == "update_plan") {
       let h = shape(session.plan())
       if h != last_plan {
         last_plan = h

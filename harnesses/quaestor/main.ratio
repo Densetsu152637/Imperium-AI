@@ -31,21 +31,53 @@ pub enum Op { add, sub, mul, div }
 pub type Step = { left: Float, op: Op, right: Float, result: Float, result_text: Untrusted<Str> }
 type Steps = { steps: [Step] }
 
+/// The arithmetic tool, when one is configured: an MCP tool that evaluates an expression, named
+/// by the package's `calculator` setting (`[harness.settings."<package>"] calculator =
+/// "mcp__<server>__<tool>"`, user or environment configuration only). It is called with
+/// `{ "expression": "<a> <op> <b>" }` and its reply's first number is the value. With no such
+/// setting, or when the tool is absent, refused, fails or answers without a number, Ratio computes
+/// the value itself, so a check never silently disappears. Either way the stated result is
+/// compared with a computed one, never taken on the model's word.
+/// The operands are the model's copy of the arithmetic; the call only computes, and the user's
+/// configuration chose the tool.
+@allow(model_guard)
+fn calculated(left: Float, op: Op, right: Float) -> Float? {
+  if let tool = meta.setting("calculator") {
+    if tools.has(tool) {
+      let expression = "{left} {op_text(op)} {right}"
+      if let Ok { value } = result(|| tools.call_tool(tool, json.encode({ expression: expression }))) {
+        if let m = re.find(r"-?\d+(\.\d+)?([eE][-+]?\d+)?", value.text) {
+          if let v = text.parse_float(m.text) {
+            eval.label("arithmetic", "mcp")
+            return trust(v, "a number parsed from the configured calculator tool's reply")
+          }
+        }
+      }
+      log.warn("the calculator tool did not give a number; Ratio computes the value instead")
+    }
+  }
+  local_value(left, op, right)
+}
+
+fn local_value(left: Float, op: Op, right: Float) -> Float? {
+  match op {
+    add => left + right,
+    sub => left - right,
+    mul => left * right,
+    div => if right == 0.0 { none } else { left / right },
+  }
+}
+
 /// The value of a step, recomputed; `none` for division by zero.
 pub fn compute(s: Step) -> Float? {
-  match s.op {
-    add => s.left + s.right,
-    sub => s.left - s.right,
-    mul => s.left * s.right,
-    div => if s.right == 0.0 { none } else { s.left / s.right },
-  }
+  calculated(s.left, s.op, s.right)
 }
 
 /// The decimals a written number states: "3.30" has 2, "2,001,000" has 0.
 pub fn decimals(written: Untrusted<Str>) -> Int {
   let t = text.trim(written)
   if let (_, frac) = text.split_once(t, ".") {
-    list.len(list.filter(text.chars(frac), |c| re.is_match(r"\d", c)))
+    list.count(text.chars(frac), re.is_match(r"\d", _))
   } else {
     0
   }
