@@ -279,9 +279,7 @@ impl World {
         let now = self.origin_head();
         let mut synced = self.synced.lock().unwrap();
         if *synced != now {
-            // A push to the branch drops the checks of the commit before it, as on GitHub: a
-            // check kept across it would be the new commit failing, and wake the fix again.
-            self.fake.force_push(REPO, 7, &now);
+            self.fake.set_head_sha(REPO, 7, &now);
             *synced = now;
         }
     }
