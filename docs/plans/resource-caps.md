@@ -211,7 +211,7 @@ network bandwidth, and processes the user starts outside Imperium.
 the three platforms. Every spawn site builds a `UnitSpec` and spawns through it.**
 
 ```rust
-pub enum Class { Command, Terminal /* no caps, S2 */, Mcp, Hook, Cas, Script, Browser, Internal, Model }
+pub enum Class { Command, Terminal /* no caps, S2 */, Mcp, Hook, Cas, Script, Browser, Search, Internal, Model }
 
 pub struct Caps {
     memory_bytes: Option<u64>,
@@ -518,6 +518,7 @@ headless Chromium session in CI and adjusts the task numbers before any class en
 | `cas` | the CAS server tree (outer unit only) | D4's formula: twice D3's per-call memory + 512 MiB | 2.5 GiB | D4's measured limit (3 on Windows), 8 on macOS | 256 | D3's per-call CPU time stays |
 | `script` | the code-mode worker | twice `script_memory_mb` (C5) | 512 MiB | 1 | 64 | C5's budgets stay |
 | `browser` | the CDP browser | 4 GiB | 4 GiB | 512 | 4,096 | none |
+| `search` | the local SearXNG instance ([local search](local-searxng.md#d4-process-lifecycle)); its `uv` and pip installs are `command` | 1 GiB | 1 GiB | 32 | 512 | none; below-normal |
 | `internal` | git, `gh`, probes, the updater (installs are `command`) | 2 GiB | 2 GiB | 128 | 1,024 | none |
 | `model` | llama.cpp, whisper, vLLM, the planned `ncm-server`, the media sidecar | 1.5 × the planner's RAM estimate + 2 GiB, at most RAM − the reserve | per model | 128 | 8,192 | none |
 | session aggregate | every capped unit of one session (not models, not terminals) | 50% of RAM, at most 48 GiB | 32 GiB | 4,096 | 32,768 | none |
