@@ -2,6 +2,9 @@
 //! Each function here makes the tags of one such framing inert inside `text`, so the text
 //! can neither close the block early nor fake one of its own. The four use different
 //! spellings and are kept apart on purpose: each output is pinned byte for byte by its tests.
+//! [`ratio`] holds Ratio's framing rules, which a Ratio turn's text is framed with.
+
+pub mod ratio;
 
 /// The tag a tool's output is wrapped in.
 pub const TOOL_RESULT_FRAME: &str = "imperium_tool_result";
