@@ -176,7 +176,10 @@ async fn ok<T: serde::de::DeserializeOwned>(
     serde_json::from_value(value).unwrap()
 }
 
+/// The test drives the daemon as the user, whose own confirmation a confirmed commit or pull
+/// request is (a token holder gets `-32005` for it).
 async fn connect(state: &Arc<DaemonState>) -> Connection {
+    imperium_core::treat_every_caller_as_the_user_for_tests(true);
     let mut connection = Connection::new(Arc::clone(state));
     call(
         &mut connection,
