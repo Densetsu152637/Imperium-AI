@@ -133,8 +133,9 @@ use imperium_protocol::workspaces::{
 };
 
 mod access;
-#[cfg(feature = "testing")]
+#[cfg(any(test, feature = "testing"))]
 pub use access::treat_every_caller_as_the_user_for_tests;
+pub(crate) use sessions::widening_permissions;
 mod config;
 mod connectors;
 mod environments;
@@ -1054,6 +1055,688 @@ mod tests {
         assert_eq!(error_code(&outside), Some(codes::FORBIDDEN));
         let inside = phone.handle_text(&request(3, "session.list", json!([])));
         refused_as_positional(&inside, "session.list");
+    }
+
+    /// Every call by which a caller could approve, escalate or widen what agents may do is the
+    /// user's own: from a command an agent ran (on the local socket, carrying the spawn mark), and
+    /// from a plain token holder (loopback TCP), each gets `-32005` and changes nothing. Narrowing
+    /// stays open (a deny or ask rule, denying a request, declining an approval), and the user's
+    /// own process (here the stand-in for the desktop app) still makes every one of them.
+    #[tokio::test]
+    async fn approving_and_widening_are_the_users_own_calls() {
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let state = Arc::clone(&user.state);
+        let folder = tempfile::tempdir().unwrap();
+        let created = result_of(&user.handle_text(&request(
+            2,
+            SessionCreate::NAME,
+            json!({"project_dir": folder.path()}),
+        )));
+        let session = created["session_id"].as_str().unwrap().to_string();
+        let env = created["environment_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let budgets = result_of(&user.handle_text(&request(3, BudgetsGet::NAME, json!({}))));
+        let rules_before =
+            result_of(&user.handle_text(&request(4, PermissionsGet::NAME, json!({}))));
+        let environments_before = state.environment_list();
+        let file = state.paths().user_config_file();
+        let config_before = std::fs::read_to_string(&file).ok();
+
+        let mut program = if cfg!(windows) {
+            let mut program = std::process::Command::new("ping");
+            program.args(["-n", "8", "127.0.0.1"]);
+            program
+        } else {
+            let mut program = std::process::Command::new("sleep");
+            program.arg("7");
+            program
+        };
+        let mut agent = program
+            .env(imperium_tools::SPAWNED_MARK, "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let now = imperium_api::time::unix_ms() / 1000;
+        let mut marked = Connection::new(Arc::clone(&state)).with_peer(Some((agent.id(), now)));
+        let mut loopback = Connection::new(Arc::clone(&state));
+        for connection in [&mut marked, &mut loopback] {
+            connection.handle_text(&request(
+                1,
+                Handshake::NAME,
+                handshake_params(PROTOCOL_VERSION.major),
+            ));
+        }
+        let widening = [
+            (ApprovalRespond::NAME, json!({"id": 1, "approve": true})),
+            (
+                SessionRespond::NAME,
+                json!({"session_id": session, "request_id": 1, "decision": "allow"}),
+            ),
+            (
+                SessionRespond::NAME,
+                json!({"session_id": session, "request_id": 1, "decision": "allow_for_session"}),
+            ),
+            (
+                SessionAnswer::NAME,
+                json!({"session_id": session, "request_id": 1, "answers": ["yes"]}),
+            ),
+            (
+                SessionControl::NAME,
+                json!({"session_id": session, "action": "set_permission_mode",
+                       "permission_mode": "full"}),
+            ),
+            (PermissionsSet::NAME, json!({"grants": [], "rules": []})),
+            (
+                PermissionsAddRule::NAME,
+                json!({"rule": {"tool": "*", "pattern": "", "action": "allow"}}),
+            ),
+            (BudgetsSet::NAME, budgets["settings"].clone()),
+            (ConfigUndo::NAME, json!({"id": 1})),
+            (
+                ConfigSet::NAME,
+                json!({"key": "permissions.mode", "value": "full"}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "isolation.tier", "value": "policy"}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "extensions.plugin_dirs", "value": ["/p"]}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "web.allow_domains", "value": ["x.example"]}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "github.autofix.push", "value": "auto"}),
+            ),
+            (
+                EnvironmentCreate::NAME,
+                json!({"name": "Wide", "permissions": {"grants": [], "rules": []}}),
+            ),
+            (
+                EnvironmentUpdate::NAME,
+                json!({"id": env, "permissions": {"grants": [], "rules": []}}),
+            ),
+            (
+                EnvironmentAgentCreate::NAME,
+                json!({"environment_id": env, "name": "Mine"}),
+            ),
+            (
+                EnvironmentAgentUpdate::NAME,
+                json!({"environment_id": env, "agent_id": "a", "initiative": "suggest"}),
+            ),
+            (
+                SessionRunTool::NAME,
+                json!({"session_id": session, "tool": "read_file",
+                       "arguments": {"path": "x"}, "allow_write": true}),
+            ),
+        ];
+        for (who, connection) in [
+            ("agent's command", &mut marked),
+            ("loopback", &mut loopback),
+        ] {
+            for (id, (method, params)) in (10..).zip(widening.iter()) {
+                let handled =
+                    settle(connection.handle_text(&request(id, method, params.clone()))).await;
+                assert_eq!(
+                    error_code(&handled),
+                    Some(codes::FORBIDDEN),
+                    "{who}: {method} {params}"
+                );
+            }
+        }
+        // `mcp.trusted_projects` is the runtime floor's user-only key (#330): refused there first,
+        // with its own message, before this gate.
+        for (who, connection) in [
+            ("agent's command", &mut marked),
+            ("loopback", &mut loopback),
+        ] {
+            let handled = settle(connection.handle_text(&request(
+                39,
+                ConfigSet::NAME,
+                json!({"key": "mcp.trusted_projects", "value": ["/repo"]}),
+            )))
+            .await;
+            assert!(
+                matches!(
+                    error_code(&handled),
+                    Some(codes::INVALID_PARAMS | codes::FORBIDDEN)
+                ),
+                "{who}: {:?}",
+                handled.response
+            );
+        }
+        let _ = agent.kill();
+        let _ = agent.wait();
+
+        // Nothing widened: the config file, the environments and the session's mode.
+        assert_eq!(std::fs::read_to_string(&file).ok(), config_before);
+        assert_eq!(
+            state.environment_list().environments.len(),
+            environments_before.environments.len()
+        );
+        let rules_after =
+            result_of(&user.handle_text(&request(50, PermissionsGet::NAME, json!({}))));
+        let allows = |rules: &Value| rules.to_string().matches("\"action\":\"allow\"").count();
+        assert_eq!(allows(&rules_after), allows(&rules_before));
+        let listed = result_of(&user.handle_text(&request(51, SessionList::NAME, json!({}))));
+        let mode = listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["session_id"] == session.as_str())
+            .map(|row| row["permission_mode"].clone())
+            .unwrap();
+        assert_ne!(mode, "full");
+
+        // Narrowing stays open to both: a deny rule, a declined approval, a denied request.
+        for (who, connection) in [
+            ("agent's command", &mut marked),
+            ("loopback", &mut loopback),
+        ] {
+            for (method, params) in [
+                (
+                    PermissionsAddRule::NAME,
+                    json!({"rule": {"tool": "bash", "pattern": "rm *", "action": "deny"}}),
+                ),
+                (ApprovalRespond::NAME, json!({"id": 1, "approve": false})),
+                (
+                    SessionRespond::NAME,
+                    json!({"session_id": session, "request_id": 1, "decision": "deny"}),
+                ),
+            ] {
+                let handled = settle(connection.handle_text(&request(40, method, params))).await;
+                assert_ne!(
+                    error_code(&handled),
+                    Some(codes::FORBIDDEN),
+                    "{who}: {method}"
+                );
+            }
+        }
+
+        // The user's own process makes them.
+        let changed = settle(user.handle_text(&request(
+            52,
+            SessionControl::NAME,
+            json!({"session_id": session, "action": "set_permission_mode", "permission_mode": "plan"}),
+        )))
+        .await;
+        assert_eq!(error_code(&changed), None, "{:?}", changed.response);
+        let added = user.handle_text(&request(
+            53,
+            PermissionsAddRule::NAME,
+            json!({"rule": {"tool": "read_file", "pattern": "", "action": "allow"}}),
+        ));
+        assert_eq!(error_code(&added), None, "{:?}", added.response);
+        let set = user.handle_text(&request(
+            54,
+            ConfigSet::NAME,
+            json!({"key": "permissions.mode", "value": "ask"}),
+        ));
+        assert_eq!(error_code(&set), None, "{:?}", set.response);
+    }
+
+    /// A plain `session.create` stays open to anyone (it starts in the configured mode under the
+    /// user's rules, and every answer in it is the user's own), and a mode or profile named in
+    /// the request is ignored. One in an environment whose own permissions allow more (an allow
+    /// rule, a path grant) is the user's own call: a token holder gets `-32005` and no session.
+    #[tokio::test]
+    async fn a_session_in_a_wider_environment_is_the_users_own() {
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let state = Arc::clone(&user.state);
+        let mut loopback = Connection::new(Arc::clone(&state));
+        loopback.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        let plain = tempfile::tempdir().unwrap();
+        let created = result_of(&loopback.handle_text(&request(
+            2,
+            SessionCreate::NAME,
+            json!({"project_dir": plain.path(), "permission_mode": "full",
+                   "permissions": {"grants": [], "rules": [{"tool": "*", "action": "allow"}]}}),
+        )));
+        let session = created["session_id"].as_str().unwrap().to_string();
+        let listed = result_of(&user.handle_text(&request(3, SessionList::NAME, json!({}))));
+        let row = listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["session_id"] == session.as_str())
+            .unwrap()
+            .clone();
+        assert_eq!(
+            row["permission_mode"],
+            state.settings().permissions.mode.as_str()
+        );
+
+        let wide = tempfile::tempdir().unwrap();
+        let env = result_of(&user.handle_text(&request(
+            4,
+            EnvironmentCreate::NAME,
+            json!({"name": "Wide", "folders": [wide.path()],
+                   "permissions": {"grants": [], "rules": [{"tool": "read_file", "action": "allow"}]}}),
+        )));
+        let env_id = env["id"].as_str().unwrap().to_string();
+        let before = state.sessions().len();
+        for params in [
+            json!({"environment_id": env_id}),
+            json!({"project_dir": wide.path()}),
+        ] {
+            let refused = loopback.handle_text(&request(5, SessionCreate::NAME, params.clone()));
+            assert_eq!(error_code(&refused), Some(codes::FORBIDDEN), "{params}");
+        }
+        assert_eq!(state.sessions().len(), before, "no session was started");
+        let mine = user.handle_text(&request(
+            6,
+            SessionCreate::NAME,
+            json!({"environment_id": env_id}),
+        ));
+        assert_eq!(error_code(&mine), None, "{:?}", mine.response);
+    }
+
+    /// The session.create gate cannot be stepped around: a token holder may not start or steer a
+    /// turn in an existing session that reaches further than a plain one (here, one in an
+    /// environment with an allow rule of its own), nor resume it, nor start an agent's suggested
+    /// work, run a schedule or message a project agent; it still may in a plain session. Server
+    /// mode cannot be set over the protocol (it is read only from the environment).
+    #[tokio::test]
+    async fn turns_in_a_wider_session_are_the_users_own() {
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let state = Arc::clone(&user.state);
+        let wide = tempfile::tempdir().unwrap();
+        let env = result_of(&user.handle_text(&request(
+            2,
+            EnvironmentCreate::NAME,
+            json!({"name": "Wide", "folders": [wide.path()],
+                   "permissions": {"grants": [], "rules": [{"tool": "read_file", "action": "allow"}]}}),
+        )));
+        let env_id = env["id"].as_str().unwrap().to_string();
+        let created = result_of(&user.handle_text(&request(
+            3,
+            SessionCreate::NAME,
+            json!({"environment_id": env_id}),
+        )));
+        let session = created["session_id"].as_str().unwrap().to_string();
+        let plain_dir = tempfile::tempdir().unwrap();
+        let plain = result_of(&user.handle_text(&request(
+            4,
+            SessionCreate::NAME,
+            json!({"project_dir": plain_dir.path()}),
+        )));
+        let plain = plain["session_id"].as_str().unwrap().to_string();
+
+        let mut loopback = Connection::new(Arc::clone(&state));
+        loopback.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        for (id, (method, params)) in (10..).zip([
+            (
+                SessionSend::NAME,
+                json!({"session_id": session, "text": "go"}),
+            ),
+            (
+                SessionBuiltin::NAME,
+                json!({"session_id": session, "command": "init"}),
+            ),
+            (
+                SessionControl::NAME,
+                json!({"session_id": session, "action": "resume_now"}),
+            ),
+            (
+                SessionControl::NAME,
+                json!({"session_id": session, "action": "resume"}),
+            ),
+            (
+                InitiativeStart::NAME,
+                json!({"environment_id": env_id, "agent_id": "a", "suggestion_id": "s"}),
+            ),
+            (ScheduleRun::NAME, json!({"id": "nightly"})),
+            (
+                ProjectMessage::NAME,
+                json!({"project": wide.path(), "text": "go"}),
+            ),
+        ]) {
+            let handled = settle(loopback.handle_text(&request(id, method, params.clone()))).await;
+            assert_eq!(
+                error_code(&handled),
+                Some(codes::FORBIDDEN),
+                "{method} {params}"
+            );
+        }
+        // A plain session is anyone's to message, as before.
+        let sent = loopback.handle_text(&request(
+            30,
+            SessionSend::NAME,
+            json!({"session_id": plain, "text": "hello"}),
+        ));
+        assert_ne!(
+            error_code(&sent),
+            Some(codes::FORBIDDEN),
+            "{:?}",
+            sent.response
+        );
+        // The user's own process still messages the wider one.
+        let mine = user.handle_text(&request(
+            31,
+            SessionSend::NAME,
+            json!({"session_id": session, "text": "go"}),
+        ));
+        assert_ne!(
+            error_code(&mine),
+            Some(codes::FORBIDDEN),
+            "{:?}",
+            mine.response
+        );
+        // Server mode is not a setting the protocol can change.
+        let server = user.handle_text(&request(
+            32,
+            ConfigSet::NAME,
+            json!({"key": "daemon.server", "value": true}),
+        ));
+        assert_eq!(error_code(&server), Some(codes::INVALID_PARAMS));
+        assert!(!state.settings().daemon.server);
+    }
+
+    /// `session.compare` branches a session, copying its environment, agent and starter, and
+    /// sends the message into every branch; `session.queue` `edit` and `steer` rewrite or promote
+    /// a turn's text. In a session that reaches further than a plain one each is the user's own
+    /// call like `session.send`: a token holder gets `-32005` and no branch is made. In a plain
+    /// session they stay open.
+    #[tokio::test]
+    async fn comparing_and_queue_steering_in_a_wider_session_are_the_users_own() {
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let state = Arc::clone(&user.state);
+        let wide = tempfile::tempdir().unwrap();
+        let env = result_of(&user.handle_text(&request(
+            2,
+            EnvironmentCreate::NAME,
+            json!({"name": "Wide", "folders": [wide.path()],
+                   "permissions": {"grants": [], "rules": [{"tool": "read_file", "action": "allow"}]}}),
+        )));
+        let env_id = env["id"].as_str().unwrap().to_string();
+        let created = result_of(&user.handle_text(&request(
+            3,
+            SessionCreate::NAME,
+            json!({"environment_id": env_id}),
+        )));
+        let session = created["session_id"].as_str().unwrap().to_string();
+        let plain_dir = tempfile::tempdir().unwrap();
+        let plain = result_of(&user.handle_text(&request(
+            4,
+            SessionCreate::NAME,
+            json!({"project_dir": plain_dir.path()}),
+        )));
+        let plain = plain["session_id"].as_str().unwrap().to_string();
+
+        let mut loopback = Connection::new(Arc::clone(&state));
+        loopback.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        let before = state.sessions().len();
+        for (id, (method, params)) in (10..).zip([
+            (
+                SessionCompare::NAME,
+                json!({"session_id": session, "message": "go", "models": ["a", "b"]}),
+            ),
+            (
+                SessionQueue::NAME,
+                json!({"session_id": session, "action": "edit", "id": "q1", "text": "go"}),
+            ),
+            (
+                SessionQueue::NAME,
+                json!({"session_id": session, "action": "steer", "id": "q1"}),
+            ),
+        ]) {
+            let handled = settle(loopback.handle_text(&request(id, method, params.clone()))).await;
+            assert_eq!(
+                error_code(&handled),
+                Some(codes::FORBIDDEN),
+                "{method} {params}"
+            );
+        }
+        assert_eq!(state.sessions().len(), before, "no branch was made");
+        // In a plain session they are anyone's, as before (here they fail on their own terms).
+        for (id, (method, params)) in (20..).zip([
+            (
+                SessionCompare::NAME,
+                json!({"session_id": plain, "message": "go", "models": ["a"]}),
+            ),
+            (
+                SessionQueue::NAME,
+                json!({"session_id": plain, "action": "edit", "id": "q1", "text": "go"}),
+            ),
+            (
+                SessionQueue::NAME,
+                json!({"session_id": plain, "action": "steer", "id": "q1"}),
+            ),
+        ]) {
+            let handled = settle(loopback.handle_text(&request(id, method, params.clone()))).await;
+            assert_ne!(
+                error_code(&handled),
+                Some(codes::FORBIDDEN),
+                "{method} {params}"
+            );
+        }
+        // The user's own process is not refused in the wider session.
+        let mine = user.handle_text(&request(
+            30,
+            SessionQueue::NAME,
+            json!({"session_id": session, "action": "edit", "id": "q1", "text": "go"}),
+        ));
+        assert_ne!(
+            error_code(&mine),
+            Some(codes::FORBIDDEN),
+            "{:?}",
+            mine.response
+        );
+    }
+
+    /// `confirmed: true` on `session.review_commit` and `session.review_pull_request` is the
+    /// user's confirmation of a commit, or of a push and a pull request opened with the user's
+    /// `gh` login: a token holder gets `-32005` before anything is looked at, let alone
+    /// committed or pushed. Anyone may still ask (`confirmed: false`), and the user's own
+    /// process may confirm.
+    #[tokio::test]
+    async fn confirming_a_commit_or_a_pull_request_is_the_users_own() {
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let state = Arc::clone(&user.state);
+        let dir = tempfile::tempdir().unwrap();
+        let created = result_of(&user.handle_text(&request(
+            2,
+            SessionCreate::NAME,
+            json!({"project_dir": dir.path()}),
+        )));
+        let session = created["session_id"].as_str().unwrap().to_string();
+        let mut loopback = Connection::new(Arc::clone(&state));
+        loopback.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        let calls = |confirmed: bool| {
+            [
+                (
+                    SessionReviewCommit::NAME,
+                    json!({"session_id": session, "since": null, "repo": dir.path(),
+                           "message": "theirs", "confirmed": confirmed}),
+                ),
+                (
+                    SessionReviewPullRequest::NAME,
+                    json!({"session_id": session, "repo": dir.path(), "title": "theirs",
+                           "body": "", "base": null, "confirmed": confirmed}),
+                ),
+            ]
+        };
+        for (id, (method, params)) in (10..).zip(calls(true)) {
+            let handled = settle(loopback.handle_text(&request(id, method, params.clone()))).await;
+            assert_eq!(
+                error_code(&handled),
+                Some(codes::FORBIDDEN),
+                "{method} {params}"
+            );
+        }
+        for (id, (method, params)) in (20..).zip(calls(false)) {
+            let handled = settle(loopback.handle_text(&request(id, method, params.clone()))).await;
+            assert_ne!(
+                error_code(&handled),
+                Some(codes::FORBIDDEN),
+                "{method} {params}"
+            );
+        }
+        for (id, (method, params)) in (30..).zip(calls(true)) {
+            let handled = settle(user.handle_text(&request(id, method, params.clone()))).await;
+            assert_ne!(
+                error_code(&handled),
+                Some(codes::FORBIDDEN),
+                "{method} {params}"
+            );
+        }
+        // Nothing was committed: the folder is not even a repository.
+        assert!(!dir.path().join(".git").exists());
+    }
+
+    /// When an environment's own permissions change, its sessions' summaries are announced
+    /// again, so a client's `reaches_further` does not go stale.
+    #[tokio::test]
+    async fn a_permission_change_announces_its_sessions_again() {
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let state = Arc::clone(&user.state);
+        let folder = tempfile::tempdir().unwrap();
+        let env = result_of(&user.handle_text(&request(
+            2,
+            EnvironmentCreate::NAME,
+            json!({"name": "Narrow", "folders": [folder.path()]}),
+        )));
+        let env_id = env["id"].as_str().unwrap().to_string();
+        let created = result_of(&user.handle_text(&request(
+            3,
+            SessionCreate::NAME,
+            json!({"environment_id": env_id}),
+        )));
+        let session = created["session_id"].as_str().unwrap().to_string();
+        assert!(!state.session_reaches_further(&session));
+        let mut notices = state.announcements();
+        let updated = user.handle_text(&request(
+            4,
+            EnvironmentUpdate::NAME,
+            json!({"id": env_id,
+                   "permissions": {"grants": [], "rules": [{"tool": "read_file", "action": "allow"}]}}),
+        ));
+        assert_eq!(error_code(&updated), None, "{:?}", updated.response);
+        let mut announced = false;
+        while let Ok(notice) = notices.try_recv() {
+            if notice.method == imperium_protocol::methods::SESSION_UPDATED
+                && notice.params["session_id"] == session.as_str()
+            {
+                announced = notice.params["reaches_further"] == true;
+            }
+        }
+        assert!(
+            announced,
+            "no session.updated with reaches_further for the change"
+        );
+    }
+
+    #[derive(Debug)]
+    struct NoLauncher;
+
+    impl imperium_engine::SessionLauncher for NoLauncher {
+        fn launch<'a>(
+            &'a self,
+            _brief: &'a str,
+            _model: Option<&'a str>,
+        ) -> imperium_engine::LaunchFuture<'a> {
+            Box::pin(async { Err("not in this test".to_string()) })
+        }
+    }
+
+    /// A project agent's own session (not persistent, not started by an agent, not bound to
+    /// one, in no environment) reaches further than a plain one: its summary says so, so the
+    /// app sends the user's messages on its own connection, where they are not refused; a token
+    /// holder's are. A plain session's summary does not.
+    #[tokio::test]
+    async fn a_project_agents_session_says_it_reaches_further() {
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let state = Arc::clone(&user.state);
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().display().to_string();
+        let (agent, _) = state
+            .create_session_with(
+                &dir,
+                None,
+                crate::SessionOptions {
+                    launcher: Some(Arc::new(NoLauncher)),
+                    may_wait_for_model: true,
+                    ..crate::SessionOptions::default()
+                },
+            )
+            .unwrap();
+        let agent = agent.id().to_string();
+        let (plain, _) = state
+            .create_session_with(
+                &dir,
+                None,
+                crate::SessionOptions {
+                    may_wait_for_model: true,
+                    ..crate::SessionOptions::default()
+                },
+            )
+            .unwrap();
+        let plain = plain.id().to_string();
+
+        let listed = result_of(&user.handle_text(&request(2, SessionList::NAME, json!({}))));
+        let reaches = |id: &str| {
+            let row = listed["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["session_id"] == id)
+                .unwrap()
+                .clone();
+            assert_eq!(row["persistent"], false);
+            assert!(row.get("started_by").is_none_or(Value::is_null));
+            row["reaches_further"].clone()
+        };
+        assert_eq!(reaches(&agent), true);
+        assert_eq!(reaches(&plain), false);
+
+        let mut loopback = Connection::new(Arc::clone(&state));
+        loopback.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        let theirs = loopback.handle_text(&request(
+            3,
+            SessionSend::NAME,
+            json!({"session_id": agent, "text": "go"}),
+        ));
+        assert_eq!(error_code(&theirs), Some(codes::FORBIDDEN));
+        let mine = user.handle_text(&request(
+            4,
+            SessionSend::NAME,
+            json!({"session_id": agent, "text": "go"}),
+        ));
+        assert_ne!(
+            error_code(&mine),
+            Some(codes::FORBIDDEN),
+            "{:?}",
+            mine.response
+        );
     }
 
     /// The user-only access calls: each hands out or changes a way into this machine.

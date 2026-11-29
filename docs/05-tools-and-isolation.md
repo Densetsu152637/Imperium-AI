@@ -612,6 +612,59 @@ record `catalog = "<id>"`, the connector it was added from, and `enabled = false
 configured without starting it. Plugins found in the plugin folders can be turned off by name
 with `extensions.disabled_plugins`.
 
+**Approving and widening are the user's own (implemented).** Every call by which a caller could
+approve, escalate or widen what agents may do is answered only to a process of the user's own on
+the local socket (`peer::may_grant`; `-32005` for an agent's command, a hook or an MCP server,
+which carry the spawn mark, for a loopback TCP client such as a mod's page or a script holding the
+token, for `imperium --remote`/SSH, and for the app's own Terminal pane): allowing a permission
+request (`session.respond` with `allow` or `allow_for_session`), answering an agent's questions
+(`session.answer`), approving a request (`approvals.respond` with `approve`, which a paired phone
+with the `approve` scope still may), a session's permission mode (`session.control`
+`set_permission_mode`, in either direction: narrowing to `plan` or `ask` is the user's call too),
+starting or steering a turn in a session that reaches further than a plain one (a persistent or
+project agent's session, one bound to an agent, or one in an environment whose own permissions
+allow more, with a path grant or an allow rule: `session.create` there, and `session.send`,
+`session.builtin`, `session.init`, `session.agent_resume`, `session.agent_ask`,
+`session.compare` (each branch copies the session's environment, agent and starter, and gets the
+message), `session.queue` `edit` or `steer` (a queued message is a turn's text), and
+`session.control` `resume`, `resume_now` or `unarchive` of such a session; `SessionSummary`
+`reaches_further` says which sessions these are, so a client knows which connection to use
+without copying the rule, and the daemon announces an environment's sessions again
+(`session.updated`) when its own permissions change; a plain session, which
+starts in the configured mode under the user's rules, stays open, and a mode or profile named in
+`session.create` is ignored), the triggers that run agents' work (`initiative.start`,
+`schedules.run`, `projects.message`), confirming a commit or a pull request the permission rules
+do not already allow (`session.review_commit` or `session.review_pull_request` with `confirmed`:
+the commit, or the push and the pull request opened with the user's `gh` login; asking, with
+`confirmed` false, stays open and answers `needs_confirmation`), the permission rules (`permissions.set`, and `permissions.add_rule` of an
+`allow` rule), the budgets (`budgets.set`), undoing an agent's change (`config.undo`), an
+environment's permission rules (`environments.create` or `update` with `permissions`), adding a
+persistent agent or changing its profile or initiative (`environments.agent_create`, the
+deprecated `persistent_agent` of `environments.create` and `update`, `agent_update` with
+`permissions` or `initiative`), running a tool in a session
+(`session.run_tool`, which the `imperium mcp-serve --tools` bridge the user runs still may), and
+`config.set` of `permissions.…`, `isolation.…`, `mcp.trusted_projects`, `extensions.plugin_dirs`,
+`extensions.disabled_plugins`, `web.allow_domains`, `github.autofix.push`,
+`github.autofix.comment`, `github.automerge.allowed` or `github.session_gh`. Narrowing stays open to everyone: a `deny`
+or `ask` rule, denying a request (the MCP bridge denies what nobody answered in time), declining an
+approval. The desktop app makes these calls on its own connection; the `imperium` command run from
+the user's own terminal (and the Claude harness the user runs) passes; the agent floor asks before
+an agent runs `imperium approvals approve` or `imperium config set` of one of those settings, and
+before a command writes an `IMPERIUM_…` variable into the user's lasting environment (`setx`,
+`[Environment]::SetEnvironmentVariable`, the registry's `Environment` key, `launchctl setenv`,
+fish's `set -U`, or a write into a shell profile or `/etc/environment`), since some settings are
+read only from there. **On
+a server** nobody can be told from a person, so these stay open to every token holder there, as
+before (the server residual until its stage 3 keeps agents' commands off the socket); server mode
+(`daemon.server`) is read only from the environment (`IMPERIUM_DAEMON__SERVER`), never from a file
+or `config.set`, so no agent can turn it on to open them. The desktop app makes these calls on its
+own connection only to the daemon on its own computer: a window attached to another daemon (a URL
+and token typed in) is refused them, and nothing is sent. The app's other own commands that act on
+the local daemon for a window (`session_erase`, `plugin_approve`, `auto_merge_enable`,
+`browser_control`, `browser_act`) make the same check: the window names the daemon it is attached
+to, and a session, plugin or pull request named for another daemon is refused before anything is
+sent.
+
 **Who may change a connector, and which secrets it may name (implemented).** A connector is a
 command the daemon runs or a URL it sends a keychain secret to, so `mcp.save`, `mcp.install`,
 `mcp.set_enabled`, `mcp.remove`, `mcp.test`, `mcp.login` and `mcp.logout` (and a plugin's
@@ -624,7 +677,9 @@ command beside it would carry that secret away: `mcp.<server>.…` belongs to th
 form secrets and its OAuth tokens; `_` may be spelled `-`), `plugin.<plugin>.…` to that plugin,
 and `imperium.…` and `api.openai-token` are Imperium's own, which nothing user-facing names or
 stores (`imperium secret set` refuses them). A server, web key or endpoint in the configuration
-naming another owner's secret, or one of Imperium's own, does not load; a plain name
+naming another owner's secret, or one of Imperium's own, is left out with a warning (the server
+stays, turned off and without its secret references, so no project's or environment's server of
+the same name takes its place or its OAuth tokens), and the rest loads; a plain name
 (`github`, `openrouter`) is the user's own and may be named from the user's own file. A
 connector saved over the protocol stores and names only its own `mcp.<server>.…` secrets, or a
 reference the saved server already had. An HTTP hook's `${secret:name}` header never reads an

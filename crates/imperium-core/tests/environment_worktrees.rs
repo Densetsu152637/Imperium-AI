@@ -164,6 +164,9 @@ async fn an_environments_sessions_get_its_project_worktrees_unless_turned_off() 
     let url = fake_model(calls).await;
 
     let state = daemon(home.path(), &url);
+    // These tests drive the daemon as the user would: answers, rules, profiles and modes are
+    // the user's own calls now, so every caller here stands in for the user's own process.
+    imperium_core::treat_every_caller_as_the_user_for_tests(true);
     let mut connection = Connection::new(Arc::clone(&state));
     call(
         &mut connection,

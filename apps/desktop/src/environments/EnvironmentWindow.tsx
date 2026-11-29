@@ -47,6 +47,7 @@ import { Select } from "../components/Select";
 import { DialogNavGroup, DialogNavItem, Dialog } from "../components/Dialog";
 import { Row, RowNote } from "../components/SettingsRow";
 import type { DaemonClient } from "../daemon/client";
+import { userCaller } from "../daemon/userCall";
 import { pickFolder } from "../daemon/connection";
 import {
   closeAction,
@@ -267,9 +268,9 @@ export function EnvironmentWindow({
       setError(chosen);
       return;
     }
-    const env = await attempt((c) =>
+    const env = await attempt(() =>
       creating
-        ? c.call<EnvironmentInfo>("environments.create", {
+        ? userCaller.call<EnvironmentInfo>("environments.create", {
             name: trimmed,
             icon: choice.icon,
             color: choice.color,
@@ -280,7 +281,7 @@ export function EnvironmentWindow({
             ...(pet ? { pet } : {}),
             permissions: cleaned(permissions),
           })
-        : c.call<EnvironmentInfo>("environments.update", {
+        : userCaller.call<EnvironmentInfo>("environments.update", {
             id: environment.id,
             name: trimmed,
             icon: choice.icon,

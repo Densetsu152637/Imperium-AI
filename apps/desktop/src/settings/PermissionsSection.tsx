@@ -7,6 +7,7 @@ import { LoadingState } from "../components/LoadingState";
 import { Notice } from "../components/Notice";
 import { Row } from "../components/SettingsRow";
 import type { DaemonClient } from "../daemon/client";
+import { userCaller } from "../daemon/userCall";
 
 /** Global path grants and permission rules (`permissions.get` / `permissions.set`), saved to the config file. */
 export function PermissionsSection({ client }: { client: DaemonClient }) {
@@ -39,7 +40,7 @@ export function PermissionsSection({ client }: { client: DaemonClient }) {
     setError(null);
     setNotice(null);
     try {
-      const result = await client.call<PermissionsResult>("permissions.set", {
+      const result = await userCaller.call<PermissionsResult>("permissions.set", {
         grants: draft.grants,
         rules: draft.rules.filter((rule) => rule.tool.trim()),
       });

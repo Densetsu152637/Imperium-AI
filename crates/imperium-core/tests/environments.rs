@@ -96,6 +96,9 @@ async fn a_session_uses_every_folder_of_its_environment_and_nothing_else() {
     .await;
 
     let state = daemon(home.path(), &url);
+    // These tests drive the daemon as the user would: answers, rules, profiles and modes are
+    // the user's own calls now, so every caller here stands in for the user's own process.
+    imperium_core::treat_every_caller_as_the_user_for_tests(true);
     let mut connection = Connection::new(Arc::clone(&state));
     call(
         &mut connection,
@@ -155,6 +158,9 @@ async fn a_session_uses_every_folder_of_its_environment_and_nothing_else() {
     drop(state);
     let state = daemon(home.path(), &url);
     assert_eq!(state.resume_sessions(), 1);
+    // These tests drive the daemon as the user would: answers, rules, profiles and modes are
+    // the user's own calls now, so every caller here stands in for the user's own process.
+    imperium_core::treat_every_caller_as_the_user_for_tests(true);
     let mut connection = Connection::new(Arc::clone(&state));
     call(
         &mut connection,
@@ -175,6 +181,9 @@ async fn a_bare_project_folder_becomes_an_environment() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let state = daemon(home.path(), "http://127.0.0.1:9/v1");
+    // These tests drive the daemon as the user would: answers, rules, profiles and modes are
+    // the user's own calls now, so every caller here stands in for the user's own process.
+    imperium_core::treat_every_caller_as_the_user_for_tests(true);
     let mut connection = Connection::new(Arc::clone(&state));
     call(
         &mut connection,
@@ -211,6 +220,9 @@ async fn pins_on_environments_and_sessions_survive_a_restart() {
     let handshake =
         json!({"client": {"name": "test", "version": "0"}, "protocol": {"major": 0, "minor": 2}});
     let state = daemon(home.path(), "http://127.0.0.1:9/v1");
+    // These tests drive the daemon as the user would: answers, rules, profiles and modes are
+    // the user's own calls now, so every caller here stands in for the user's own process.
+    imperium_core::treat_every_caller_as_the_user_for_tests(true);
     let mut connection = Connection::new(Arc::clone(&state));
     call(&mut connection, 1, "system.handshake", handshake.clone());
     let env = call(
@@ -288,6 +300,9 @@ async fn pins_on_environments_and_sessions_survive_a_restart() {
     drop(state);
     let state = daemon(home.path(), "http://127.0.0.1:9/v1");
     assert_eq!(state.resume_sessions(), 1);
+    // These tests drive the daemon as the user would: answers, rules, profiles and modes are
+    // the user's own calls now, so every caller here stands in for the user's own process.
+    imperium_core::treat_every_caller_as_the_user_for_tests(true);
     let mut connection = Connection::new(Arc::clone(&state));
     call(&mut connection, 1, "system.handshake", handshake);
     let envs = call(&mut connection, 2, "environments.list", json!({}));
@@ -311,6 +326,9 @@ async fn environment_grants_open_paths_and_rules_deny_calls() {
     .await;
 
     let state = daemon(home.path(), &url);
+    // These tests drive the daemon as the user would: answers, rules, profiles and modes are
+    // the user's own calls now, so every caller here stands in for the user's own process.
+    imperium_core::treat_every_caller_as_the_user_for_tests(true);
     let mut connection = Connection::new(Arc::clone(&state));
     call(
         &mut connection,

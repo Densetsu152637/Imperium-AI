@@ -10,7 +10,9 @@ impl Connection {
             BudgetsGet::NAME => call::<BudgetsGet>(c.params.take(), |_: BudgetsGetParams| {
                 crate::budgets::get(&self.state)
             }),
+            // Budgets cap what agents spend: raising one is the user's own call.
             BudgetsSet::NAME => call::<BudgetsSet>(c.params.take(), |params| {
+                self.user_only_widening(false, "change the budgets")?;
                 crate::budgets::set(&self.state, params)
             }),
             BudgetsUsage::NAME => call::<BudgetsUsage>(c.params.take(), |params| {
@@ -21,16 +23,26 @@ impl Connection {
                     crate::permissions::get(&self.state)
                 })
             }
+            // The permission rules say what agents may do without asking: changing them is the
+            // user's own call, never an agent's command that holds the token.
             PermissionsSet::NAME => call::<PermissionsSet>(c.params.take(), |params| {
+                self.user_only_widening(false, "change the permission rules")?;
                 crate::permissions::set(&self.state, params)
             }),
             PermissionsAddRule::NAME => call::<PermissionsAddRule>(c.params.take(), |params| {
+                // Deny wins over ask and ask over allow, so a deny or ask rule only narrows and
+                // anyone may add one; an allow rule is the user's own.
+                if params.rule.action == imperium_protocol::permissions::RuleAction::Allow {
+                    self.user_only_widening(false, "add a permission rule")?;
+                }
                 crate::permissions::add_rule(&self.state, params)
             }),
             InitiativeGet::NAME => call::<InitiativeGet>(c.params.take(), |params| {
                 crate::initiative::get(&self.state, params)
             }),
+            // Starting an agent's suggested work runs that persistent agent: the user's own call.
             InitiativeStart::NAME => call::<InitiativeStart>(c.params.take(), |params| {
+                self.user_only_widening(false, "start an agent's suggested work")?;
                 crate::initiative::start_suggestion(&self.state, params)
             }),
             InitiativeDismiss::NAME => call::<InitiativeDismiss>(c.params.take(), |params| {
@@ -55,6 +67,8 @@ impl Connection {
             }),
             ProjectMessage::NAME => {
                 call::<ProjectMessage>(c.params.take(), |params: ProjectMessageParams| {
+                    // A project agent runs on its own: telling it what to do is the user's call.
+                    self.user_only_widening(false, "message a project agent")?;
                     Ok(ProjectMessageResult {
                         delivered: self
                             .state
@@ -69,6 +83,11 @@ impl Connection {
             }),
             ApprovalRespond::NAME => {
                 call::<ApprovalRespond>(c.params.take(), |params: ApprovalRespondParams| {
+                    // Approving is the user's own call, or a paired phone's (its `approve`
+                    // scope); declining narrows, so anyone may.
+                    if params.approve {
+                        self.user_only_widening(true, "approve a request")?;
+                    }
                     // A paired phone may approve or decline a reply, not write its text.
                     if params.text.is_some() && self.allowed.is_some() {
                         return Err(ErrorObject::new(
@@ -100,6 +119,9 @@ impl Connection {
             }),
             ScheduleRun::NAME => {
                 call::<ScheduleRun>(c.params.take(), |params: ScheduleRunParams| {
+                    // A schedule runs unattended, with what it was set up to do: running one now
+                    // is the user's own call.
+                    self.user_only_widening(false, "run a schedule now")?;
                     let scheduler = self.state.scheduler().ok_or_else(|| {
                         ErrorObject::new(codes::INTERNAL_ERROR, "the scheduler is not running")
                     })?;

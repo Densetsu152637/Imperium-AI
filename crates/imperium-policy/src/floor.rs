@@ -43,6 +43,10 @@ fn dangerous_line(line: &str, depth: usize) -> bool {
     if line.contains("$IFS") || line.contains("${IFS}") {
         return true;
     }
+    // An `IMPERIUM_…` variable written into the user's lasting environment: ask.
+    if sets_imperium_environment(line) {
+        return true;
+    }
     // `imperium` with arguments built by the shell, or fed by `xargs`: ask.
     if unreadable_imperium(line) {
         return true;
@@ -90,6 +94,68 @@ fn dangerous_line(line: &str, depth: usize) -> bool {
     split_command(&line)
         .iter()
         .any(|command| dangerous_words(&words(command), depth))
+}
+
+/// Whether `line` sets an `IMPERIUM_…` variable in the user's lasting environment, which every
+/// later Imperium process (the daemon after a restart, too) reads: `setx IMPERIUM_…` on Windows,
+/// PowerShell's `[Environment]::SetEnvironmentVariable('IMPERIUM_…', …)`, the registry's
+/// `Environment` key, `launchctl setenv`, fish's universal `set -U`, or a write into a shell
+/// profile or `/etc/environment` (`echo 'export IMPERIUM_…' >> ~/.bashrc`). Some settings are
+/// read only from the environment so that nothing an agent writes can change them
+/// (`daemon.server`, `IMPERIUM_DAEMON__SERVER`, opens the server gates): an agent that set one
+/// this way would change them at the next start, so a person decides. Reading a profile asks
+/// nothing; a false alarm only asks.
+fn sets_imperium_environment(line: &str) -> bool {
+    /// Ways of setting a variable that outlives the command.
+    const LASTING: &[&str] = &[
+        "setx",
+        "setenvironmentvariable",
+        "launchctl",
+        r"\environment",
+        "set -u",
+        "set --universal",
+    ];
+    /// Files a shell or the system reads its environment from at the next start.
+    const PROFILES: &[&str] = &[
+        "/etc/environment",
+        "/etc/profile",
+        "environment.d",
+        ".bashrc",
+        ".bash_profile",
+        ".bash_login",
+        ".profile",
+        ".zshrc",
+        ".zshenv",
+        ".zprofile",
+        ".zlogin",
+        ".kshrc",
+        ".cshrc",
+        ".tcshrc",
+        "config.fish",
+        "$profile",
+        "profile.ps1",
+    ];
+    /// Ways of writing a file from a command line.
+    const WRITES: &[&str] = &[
+        ">",
+        "tee",
+        "add-content",
+        "set-content",
+        "out-file",
+        "sed",
+        "perl",
+        "python",
+        "cp ",
+        "mv ",
+        "copy",
+        "move",
+        "install ",
+    ];
+    let lower = line.to_ascii_lowercase();
+    lower.contains("imperium_")
+        && (LASTING.iter().any(|marker| lower.contains(marker))
+            || (PROFILES.iter().any(|file| lower.contains(file))
+                && WRITES.iter().any(|write| lower.contains(write))))
 }
 
 /// Whether a command after a `|` is a shell without a command string of its own, so it runs
@@ -728,6 +794,7 @@ fn changes_agents(args: &[String]) -> bool {
         || changes_web_setting(args)
         || changes_secret(args)
         || changes_access(args)
+        || widens_agents(args)
     {
         return true;
     }
@@ -1026,6 +1093,46 @@ fn changes_secret(args: &[String]) -> bool {
 /// are ways into this machine, so a person decides each. The daemon answers the same calls only
 /// to a process of the user's own, which an agent's command is not; this asks before it gets
 /// that far. `phone devices` and `api status` change nothing. A false alarm only asks.
+/// `approvals approve <id>` and `config [--remote x] set|unset` of a setting that widens what
+/// agents may do without asking (`permissions.…`, `isolation.…`, `mcp.trusted_projects`,
+/// `web.allow_domains`, `github.autofix.push`, `github.autofix.comment`,
+/// `github.automerge.allowed`): an agent that ran one would approve or widen its own work, so a
+/// person decides each. The daemon answers the same calls only to a process of the user's own,
+/// which an agent's command is not; this asks before it gets that far. `approvals deny` and
+/// `approvals list` narrow or change nothing. A false alarm only asks.
+fn widens_agents(args: &[String]) -> bool {
+    if args
+        .iter()
+        .position(|word| word == "approvals")
+        .is_some_and(|at| args[at + 1..].iter().any(|word| word == "approve"))
+    {
+        return true;
+    }
+    args.iter()
+        .position(|word| word == "config")
+        .is_some_and(|at| {
+            let rest = &args[at + 1..];
+            rest.iter()
+                .any(|word| matches!(word.as_str(), "set" | "unset"))
+                && rest.iter().any(|word| {
+                    let word = word.to_ascii_lowercase();
+                    let key = word.split_once('=').map_or(word.as_str(), |(key, _)| key);
+                    ["permissions", "isolation"]
+                        .iter()
+                        .any(|group| key == *group || key.starts_with(&format!("{group}.")))
+                        || [
+                            "mcp.trusted_projects",
+                            "web.allow_domains",
+                            "github.autofix.push",
+                            "github.autofix.comment",
+                            "github.automerge.allowed",
+                            "github.session_gh",
+                        ]
+                        .contains(&key)
+                })
+        })
+}
+
 fn changes_access(args: &[String]) -> bool {
     let after = |group: &str, subs: &[&str]| {
         args.iter()
@@ -1400,7 +1507,6 @@ mod tests {
             "imperium config explain extensions.plugin_dirs",
             "imperium config explain terminal.shell",
             "imperium config get terminal.shell",
-            "imperium config set permissions.mode ask",
             "imperium config set models.local.enabled false",
             "imperium config set models.local.enabled=false",
             "imperium config unset models.local.enabled",
@@ -1419,6 +1525,67 @@ mod tests {
             "[[ -n x ]] && echo y",
             "(cd x && make)",
             "\"C:\\Program Files (x86)\\Git\\bin\\git.exe\" status",
+        ] {
+            assert!(!dangerous_command(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn widening_what_agents_may_do_is_a_persons_call() {
+        for line in [
+            "imperium approvals approve 7",
+            "imperium --remote box approvals approve 7",
+            "imperium config set permissions.mode full",
+            "imperium config set permissions.mode ask",
+            "imperium config set permissions.mode=full",
+            "imperium config unset permissions.auto.model",
+            "imperium config set isolation.tier policy",
+            "imperium config set Isolation.Network true",
+            "imperium config set mcp.trusted_projects '[\"/repo\"]'",
+            "imperium config set web.allow_domains '[\"example.com\"]'",
+            "imperium config set github.autofix.push auto",
+            "imperium config set github.autofix.comment auto",
+            "imperium config set github.automerge.allowed true",
+        ] {
+            assert!(dangerous_command(line), "{line}");
+        }
+        for line in [
+            "imperium approvals list",
+            "imperium approvals deny 7",
+            "imperium config explain permissions.mode",
+            "imperium config set permissionsx.y 1",
+            "imperium config set github.automerge.default_method squash",
+        ] {
+            assert!(!dangerous_command(line), "{line}");
+        }
+    }
+
+    /// `daemon.server` is read only from the environment, so writing an `IMPERIUM_…` variable
+    /// into the user's lasting environment is a person's call; setting one for a single command,
+    /// or reading a profile, is not.
+    #[test]
+    fn setting_imperium_variables_for_later_is_a_persons_call() {
+        for line in [
+            "setx IMPERIUM_DAEMON__SERVER true",
+            "setx /M imperium_daemon__server 1",
+            "cmd /c setx IMPERIUM_DAEMON__SERVER true",
+            "echo 'export IMPERIUM_DAEMON__SERVER=true' >> ~/.bashrc",
+            r"printf 'export IMPERIUM_DAEMON__SERVER=1\n' | tee -a ~/.zshrc",
+            "echo IMPERIUM_DAEMON__SERVER=1 | sudo tee -a /etc/environment",
+            "powershell -Command \"[Environment]::SetEnvironmentVariable('IMPERIUM_DAEMON__SERVER', 'true', 'User')\"",
+            "[System.Environment]::SetEnvironmentVariable(\"IMPERIUM_DAEMON__SERVER\", \"1\", \"Machine\")",
+            "Add-Content $PROFILE '$env:IMPERIUM_DAEMON__SERVER = \"true\"'",
+            r"reg add HKCU\Environment /v IMPERIUM_DAEMON__SERVER /d true",
+            "launchctl setenv IMPERIUM_DAEMON__SERVER true",
+            "set -Ux IMPERIUM_DAEMON__SERVER true",
+        ] {
+            assert!(dangerous_command(line), "{line}");
+        }
+        for line in [
+            "export IMPERIUM_LOG=debug",
+            "grep IMPERIUM_ ~/.bashrc",
+            r#"setx PATH "%PATH%;C:\tools""#,
+            "echo 'export EDITOR=vim' >> ~/.bashrc",
         ] {
             assert!(!dangerous_command(line), "{line}");
         }

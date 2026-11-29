@@ -81,6 +81,9 @@ async fn start_daemon(daemon: Arc<DaemonState>) -> DaemonEndpoint {
         socket: None,
         protocol: PROTOCOL_VERSION,
     };
+    // These tests drive the daemon as the user would: answers, rules, profiles and modes are
+    // the user's own calls now, so every caller here stands in for the user's own process.
+    imperium_core::treat_every_caller_as_the_user_for_tests(true);
     tokio::spawn(imperium_core::serve(
         listener,
         token,

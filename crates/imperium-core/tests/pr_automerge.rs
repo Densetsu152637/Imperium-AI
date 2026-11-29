@@ -520,7 +520,8 @@ async fn no_agent_tool_turns_it_on_and_run_tool_refuses_the_method() {
         }
     }
 
-    // The bridge runs only the tools it lists, with writes allowed or not.
+    // The bridge runs only the tools it lists, with writes allowed or not; and a caller that is
+    // not the user's own process (this one is on loopback TCP) cannot run a tool at all.
     let mut agent = world.other("imperium").await;
     for tool in [
         "pull_requests.set_auto_merge",
@@ -536,7 +537,7 @@ async fn no_agent_tool_turns_it_on_and_run_tool_refuses_the_method() {
             )
             .await,
         );
-        assert_eq!(code, codes::INVALID_PARAMS, "{message}");
+        assert_eq!(code, codes::FORBIDDEN, "{message}");
     }
     assert!(world.fake.mutations().is_empty());
 }

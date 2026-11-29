@@ -68,7 +68,23 @@ impl Connection {
             ),
             SessionControl::NAME => {
                 call_later::<SessionControl, _>(c.params.take(), c.later, |params| {
-                    self.control(params)
+                    // A session's permission mode says what it may do without asking: changing
+                    // it (to `full`, say) is the user's own call. The other actions stay open.
+                    let admitted = match params.action.as_str() {
+                        "set_permission_mode" => {
+                            self.user_only_widening(false, "change a session's permission mode")
+                        }
+                        // Resuming starts the session's turns again, as a message would.
+                        "resume" | "resume_now" | "unarchive" => {
+                            self.steering_gate(&params.session_id, "resume this session")
+                        }
+                        _ => Ok(()),
+                    };
+                    let work = self.control(params);
+                    async move {
+                        admitted?;
+                        work.await
+                    }
                 })
             }
             SessionList::NAME => call::<SessionList>(c.params.take(), |_: SessionListParams| {
@@ -178,6 +194,7 @@ impl Connection {
             }
             SessionAgentResume::NAME => {
                 call::<SessionAgentResume>(c.params.take(), |params: SessionAgentResumeParams| {
+                    self.steering_gate(&params.session_id, "give a subagent a follow-up")?;
                     let model = self
                         .session(&params.session_id)?
                         .resume_agent(&params.agent_id, params.text)
@@ -218,8 +235,13 @@ impl Connection {
                 c.params.take(),
                 c.later,
                 |params: SessionCompareParams| {
+                    // Each branch copies the session's environment, agent and starter, and gets
+                    // the message: a turn there is the user's own as in the session itself.
+                    let admitted =
+                        self.steering_gate(&params.session_id, "compare in this session");
                     let state = Arc::clone(&self.state);
                     async move {
+                        admitted?;
                         state
                             .compare(params)
                             .await
@@ -254,17 +276,33 @@ impl Connection {
                 c.params.take(),
                 c.later,
                 |params: SessionReviewCommitParams| {
+                    let admitted = self.review_confirmation_gate(
+                        params.confirmed,
+                        &params.session_id,
+                        crate::review::COMMIT_TOOL,
+                        "confirm a commit",
+                    );
                     let state = Arc::clone(&self.state);
-                    async move { blocking(move || crate::review::commit(&state, &params)).await }
+                    async move {
+                        admitted?;
+                        blocking(move || crate::review::commit(&state, &params)).await
+                    }
                 },
             ),
             SessionReviewPullRequest::NAME => call_later::<SessionReviewPullRequest, _>(
                 c.params.take(),
                 c.later,
                 |params: SessionReviewPullRequestParams| {
+                    let admitted = self.review_confirmation_gate(
+                        params.confirmed,
+                        &params.session_id,
+                        crate::review::PULL_REQUEST_TOOL,
+                        "confirm a pull request",
+                    );
                     let state = Arc::clone(&self.state);
                     let runtime = tokio::runtime::Handle::current();
                     async move {
+                        admitted?;
                         blocking(move || {
                             // A push to a branch with a pull request bound turns its auto-merge
                             // off first; if that cannot be done, nothing is pushed.
@@ -285,7 +323,8 @@ impl Connection {
                 c.params.take(),
                 c.later,
                 |params: SessionAgentAskParams| {
-                    let session = self.session(&params.session_id);
+                    let admitted = self.steering_gate(&params.session_id, "ask an agent");
+                    let session = admitted.and_then(|()| self.session(&params.session_id));
                     async move {
                         let answer = session?
                             .ask_knowledge(&params.agent_id, &params.question, params.timeout_s)
@@ -391,6 +430,10 @@ impl Connection {
             ),
             SessionAnswer::NAME => {
                 call::<SessionAnswer>(c.params.take(), |params: SessionAnswerParams| {
+                    // An agent's questions are answered by the user: a token holder answering
+                    // them (an agent's own command polling for them) could tell an agent "yes" to
+                    // anything it asked, a floor question included.
+                    self.user_only_widening(false, "answer an agent's questions")?;
                     self.session(&params.session_id)?
                         .answer(params.request_id, params.answers)
                         .map_err(stopped)?;
@@ -412,6 +455,12 @@ impl Connection {
             }),
             SessionRunTool::NAME => {
                 call::<SessionRunTool>(c.params.take(), |params: SessionRunToolParams| {
+                    // Runs one of Imperium's tools in any session named, with writes when asked:
+                    // from a token holder that is not the user (an agent's command) it would run a
+                    // tool in another session's folders, past the caller's own profile and rules,
+                    // so only the user's own process (the `imperium mcp-serve --tools` bridge the
+                    // user runs) may.
+                    self.user_only_widening(false, "run a tool in a session")?;
                     let arguments = match params.arguments {
                         Value::Null => "{}".to_string(),
                         arguments @ Value::Object(_) => arguments.to_string(),
@@ -468,6 +517,12 @@ impl Connection {
             ),
             SessionRespond::NAME => {
                 call::<SessionRespond>(c.params.take(), |params: SessionRespondParams| {
+                    // Allowing a permission request is the user's own call, so an agent's command
+                    // cannot approve its own; denying narrows, so anyone may (the MCP bridge
+                    // denies what nobody answered in time).
+                    if params.decision != imperium_protocol::session::PermissionDecision::Deny {
+                        self.user_only_widening(false, "allow a permission request")?;
+                    }
                     self.session(&params.session_id)?
                         .respond(params.request_id, params.decision)
                         .map_err(stopped)?;
@@ -585,6 +640,27 @@ impl Connection {
         &self,
         params: SessionCreateParams,
     ) -> Result<(SessionCreateResult, broadcast::Receiver<AgentEvent>), ErrorObject> {
+        // A plain session starts in the configured mode, under the user's rules, and every
+        // answer in it is the user's own, so anyone may start one. A session in an environment
+        // whose own permissions allow more (path grants, allow rules) is the user's own call: an
+        // agent's command starting one would run under rules wider than its own. The request
+        // itself names no mode or profile (unknown fields are ignored).
+        let target = match (&params.environment_id, &params.project_dir) {
+            (Some(env), _) => self.state.environments().get(env),
+            (None, Some(dir)) => self
+                .state
+                .environments()
+                .existing_for_folder(dir)
+                .ok()
+                .flatten(),
+            (None, None) => self.state.environments().get(crate::environments::HOME_ID),
+        };
+        if target.is_some_and(|env| widening_permissions(&env.permissions)) {
+            self.user_only_widening(
+                false,
+                "start a session in an environment whose own permissions allow more",
+            )?;
+        }
         let model = params.model.as_deref();
         // A model picked for the session is checked without loading it; its first turn loads it.
         if model.is_some()
@@ -835,6 +911,25 @@ impl Connection {
         }
     }
 
+    /// The gate of `confirmed: true` on `session.review_commit` and `session.review_pull_request`:
+    /// the user's confirmation of a commit, or of a push and a pull request opened with the
+    /// user's `gh` login, which the permission rules do not already allow. Only the user gives
+    /// it ([`Self::user_only_widening`]); anyone may still ask (`confirmed: false` answers
+    /// `needs_confirmation`), and a call the rules allow needs no confirmation. A rule that
+    /// denies the tool, or a session that is not running, is the call's own error, after this.
+    fn review_confirmation_gate(
+        &self,
+        confirmed: bool,
+        session_id: &str,
+        tool: &str,
+        what: &str,
+    ) -> Result<(), ErrorObject> {
+        if confirmed && !crate::review::permitted(&self.state, session_id, tool).unwrap_or(false) {
+            self.user_only_widening(false, what)?;
+        }
+        Ok(())
+    }
+
     /// `session.queue`: lists, edits, removes, or steers an agent's queued messages.
     pub(super) fn queue(
         &self,
@@ -851,8 +946,14 @@ impl Connection {
         match params.action.as_str() {
             "list" => {}
             "remove" => session.remove_queued(agent, id()?).map_err(queue_error)?,
-            "steer" => session.steer_queued(agent, id()?).map_err(queue_error)?,
+            // Steering a queued message into the running turn, or rewriting one, is a turn's
+            // text like `session.send`'s: the same gate.
+            "steer" => {
+                self.steering_gate(&params.session_id, "steer a queued message in this session")?;
+                session.steer_queued(agent, id()?).map_err(queue_error)?;
+            }
             "edit" => {
+                self.steering_gate(&params.session_id, "edit a queued message in this session")?;
                 let text = params
                     .text
                     .clone()
@@ -882,6 +983,7 @@ impl Connection {
         args: &str,
         confirm_budget: Option<bool>,
     ) -> Result<SessionSendResult, ErrorObject> {
+        self.steering_gate(&session_id, "start a turn in this session")?;
         let text = builtin_text(command, args);
         self.send_message(SessionSendParams {
             session_id,
@@ -895,6 +997,9 @@ impl Connection {
 
     /// `session.send`, also what `session.init` sends.
     fn send_message(&self, params: SessionSendParams) -> Result<SessionSendResult, ErrorObject> {
+        // A turn in a persistent agent's session, an agent-bound one or one in an environment
+        // whose own permissions allow more is the user's own to start or steer.
+        self.steering_gate(&params.session_id, "send a message to this session")?;
         let session = self.session(&params.session_id)?;
         // A message that starts a turn waits on the session's budgets; steering
         // joins a running turn, which always finishes.
@@ -942,4 +1047,16 @@ pub(super) fn builtin_text(command: BuiltinCommand, args: &str) -> String {
             imperium_engine::review_prompt(imperium_engine::ReviewKind::Security, args)
         }
     }
+}
+
+/// Whether an environment's own permissions allow more than the user's rules alone: a path grant
+/// or an allow rule (deny and ask rules only narrow).
+pub(crate) fn widening_permissions(
+    permissions: &imperium_protocol::permissions::PermissionSet,
+) -> bool {
+    !permissions.grants.is_empty()
+        || permissions
+            .rules
+            .iter()
+            .any(|rule| rule.action == imperium_protocol::permissions::RuleAction::Allow)
 }

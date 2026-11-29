@@ -622,7 +622,7 @@ fn idle(state: &DaemonState, session_id: &str) -> Result<(), String> {
 }
 
 /// What the permission rules say about `tool` for the session: `None` when they say ask.
-fn permitted(state: &DaemonState, session_id: &str, tool: &str) -> Result<bool, String> {
+pub(crate) fn permitted(state: &DaemonState, session_id: &str, tool: &str) -> Result<bool, String> {
     let session = state
         .session(session_id)
         .ok_or_else(|| format!("no running session {session_id}"))?;

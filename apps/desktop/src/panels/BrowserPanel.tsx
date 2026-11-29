@@ -17,6 +17,7 @@ import { IconButton } from "../components/IconButton";
 import { Notice } from "../components/Notice";
 import { type TabItem, Tabs, tabPanelProps } from "../components/Tabs";
 import type { DaemonClient } from "../daemon/client";
+import { withAttachedDaemon } from "../daemon/userCall";
 import { actInBrowser, controlBrowser } from "../sessions/browserTakeover";
 import { browserAddress, clickFraction, keyAction, shownTab } from "../sessions/preview";
 import type { SessionState } from "../sessions/sessions";
@@ -28,7 +29,7 @@ const message = (failure: unknown): string => (failure instanceof Error ? failur
 
 /** The app's own command bridge; outside the desktop app (a plain browser) there is none. */
 const appInvoke = (command: string, args: Record<string, unknown>): Promise<unknown> =>
-  isTauri() ? invoke(command, args) : Promise.reject(new Error("The browser can be taken over only in the desktop app."));
+  isTauri() ? withAttachedDaemon(invoke)(command, args) : Promise.reject(new Error("The browser can be taken over only in the desktop app."));
 
 export function BrowserPanel({ session, client }: { session: SessionState | null; client: DaemonClient | null }) {
   const sessionId = session?.summary.session_id ?? null;

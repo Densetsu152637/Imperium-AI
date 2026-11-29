@@ -8,7 +8,7 @@ import { Puzzle, Search, X } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { InstalledPlugin, MarketplaceInfo, PluginsBrowseResult, PluginsListResult, SkillInfo, SuggestedMarketplace } from "@imperium/protocol";
 import { Dialog } from "../components/Dialog";
-import { userCaller } from "../daemon/userCall";
+import { userCaller, withAttachedDaemon } from "../daemon/userCall";
 import { EmptyState } from "../components/EmptyState";
 import { LoadingState } from "../components/LoadingState";
 import { IconButton } from "../components/IconButton";
@@ -271,7 +271,7 @@ export function PluginsWindow({
   const approve = () =>
     act(
       "trust",
-      () => approvePlugin(invoke, trust!.id, trust!.action, undefined, trust!.kind),
+      () => approvePlugin(withAttachedDaemon(invoke), trust!.id, trust!.action, undefined, trust!.kind),
       (outcome) => {
         setTold(describeOutcome(outcome));
         if (cannotApprove(outcome.reason)) setBlocked(plain(outcome.reason));

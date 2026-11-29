@@ -118,4 +118,14 @@ pull_request_url?: string,
  * whole life, and the user cannot lift it: start a new session or branch to work
  * uncapped), or a session during a turn woken by such comments.
  */
-capped?: boolean, };
+capped?: boolean, 
+/**
+ * Whether a turn in the session runs with more than a plain session's rights: a persistent
+ * or project agent's session, one bound to an agent, or one in an environment whose own
+ * permissions allow more (a path grant or an allow rule). Starting or steering a turn in it
+ * (`session.send`, `session.builtin`, `session.agent_resume`, `session.agent_ask`,
+ * `session.compare`, `session.queue` `edit`/`steer`, `session.control`
+ * `resume`/`resume_now`/`unarchive`) is the user's own call (`-32005` to anyone else), so a
+ * client makes it on the user's own connection. Absent from daemons that predate it.
+ */
+reaches_further: boolean, };

@@ -6,8 +6,28 @@
 // The settings list sends them through the app's own connection (the `runtime_user_call`
 // command, which makes `config.set` for these keys and no other), never the webview's.
 
-/** Whether `key` is a `phone`, `api`, `terminal` or `runtime` setting, or the trusted projects. */
+/**
+ * The settings the daemon lets only the user change: ways into the machine (`phone`, `api`), the
+ * terminal and runtime settings, and the settings that widen what agents may do without asking
+ * (imperium-core `rpc/access.rs` `ACCESS_SETTINGS` and `WIDENING_SETTINGS`, `rpc/config.rs`).
+ */
+export const USER_ONLY_SETTINGS = [
+  "phone",
+  "api",
+  "terminal",
+  "runtime",
+  "permissions",
+  "isolation",
+  "mcp.trusted_projects",
+  "extensions.plugin_dirs",
+  "extensions.disabled_plugins",
+  "web.allow_domains",
+  "github.autofix.push",
+  "github.autofix.comment",
+  "github.automerge.allowed",
+  "github.session_gh",
+];
+
+/** Whether `key` is one of `USER_ONLY_SETTINGS` or inside one, or the whole `mcp` table. */
 export const userOnlySetting = (key: string): boolean =>
-  key === "mcp" ||
-  key === "mcp.trusted_projects" ||
-  ["phone", "api", "terminal", "runtime"].some((group) => key === group || key.startsWith(`${group}.`));
+  key === "mcp" || USER_ONLY_SETTINGS.some((group) => key === group || key.startsWith(`${group}.`));

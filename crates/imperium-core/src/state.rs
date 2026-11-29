@@ -1424,6 +1424,7 @@ fn summary(session: &Session) -> SessionSummary {
         started_by: None,
         pull_request_url: None,
         capped: None,
+        reaches_further: false,
     }
 }
 
