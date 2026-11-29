@@ -252,6 +252,7 @@ listed; edit them in the file.
 | `github.autofix.comment_replies_per_hour` | `6` | Replies per pull request per hour; more are held (not posted) |
 | `github.autofix.budget_usd_per_day` | `0` (no limit) | What auto-fix wakes and the sessions auto-fix starts may spend per local day on models with prices; once spent, nothing is woken until the next day |
 | `hooks` | none | `[[hooks]]` entries with `event`, optional `matcher`, `timeout_s`, and either `command` or `url` (an HTTP hook, with optional `headers` whose values may use `${secret:name}` from the keychain); see [hooks](06-extensibility.md#hooks) |
+| `ratio.enabled` | `false` | Whether an agent may run a harness written in Ratio instead of the native loop ([RatioHost](plans/ratio-host.md)), headless runs included. Off until RatioHost's security review. Only your own config turns it on: an environment's `.imperium/config.toml` can only turn it off, and its other `[ratio]` keys and every `[harness]` key (`harness.settings` included) are ignored with a notice ([D15](plans/ratio-host.md#d15-ratio-and-harness-keys-in-an-environments-config)). The Ratio packages in `<config>/harnesses/` run with your trust, so file tools never write there and a command that names the folder is asked about |
 
 Configuration is read when the daemon starts; restart it after editing.
 
