@@ -1,10 +1,25 @@
-//! The Local models panel's downloads and its choice of `llama-server` (`runtime.install`,
-//! `runtime.update`, `runtime.set_server`) go through the app's own connection to the daemon on
-//! its local socket, not through the webview's own: the daemon answers those three methods only
-//! to a process of the user's own on that socket (not an agent's shell, a mod, a phone, or
-//! anything over TCP). Only the main window and the detached panels may call this command,
-//! and only for those three methods; the panel shows what will be downloaded (source, size and
-//! SHA-256 digests) before it calls.
+//! The calls the daemon answers only to a process of the user's own on its local socket (not an
+//! agent's shell, a mod, a phone, or anything over TCP) go through the app's own connection to
+//! the daemon on that socket, not through the webview's own:
+//!
+//! - the Local models panel's downloads, its choice of `llama-server` and a package manager's
+//!   upgrade of the user's own (`runtime.install`, `runtime.update`, `runtime.set_server`,
+//!   `runtime.update_external`); the panel shows what will be downloaded (source, size and
+//!   SHA-256 digests) before it calls;
+//! - the model dialog's save of a local model's `extra_args` (`models.set_config`), a command-line
+//!   tail the daemon starts a model server with;
+//! - Settings → API (`api.set`, `api.token`), which turns the OpenAI-compatible API on, chooses
+//!   where it listens and which hosted models it serves, and shows or rotates its token;
+//! - the Connectors window's changes (`mcp.save`, `mcp.install`, `mcp.set_enabled`, `mcp.remove`,
+//!   `mcp.test`, `mcp.login`, `mcp.logout`): a connector is a command the daemon runs or a URL it
+//!   sends a keychain secret to;
+//! - a plugin's secrets (`plugins.set_secret`, `plugins.delete_secret`);
+//! - `config.set` of a `phone.…`, `api.…`, `terminal.…` or `runtime.…` setting or of
+//!   `mcp.trusted_projects` from the settings list, and of no other key (the daemon still decides
+//!   which `runtime.…` keys are the user's own: those that name a binary, a path, arguments, a
+//!   version, an image or the update policy).
+//!
+//! Only the main window and the detached panels may call this command, and only for those.
 
 use std::time::Duration;
 
@@ -13,13 +28,53 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 
 use crate::plugin_approval::{Guard, connect, own_window};
 
-/// The daemon methods this command makes.
-const METHODS: [&str; 3] = ["runtime.install", "runtime.update", "runtime.set_server"];
+/// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
+const METHODS: [&str; 16] = [
+    "runtime.install",
+    "runtime.update",
+    "runtime.set_server",
+    "runtime.update_external",
+    "models.set_config",
+    "api.set",
+    "api.token",
+    "mcp.save",
+    "mcp.install",
+    "mcp.set_enabled",
+    "mcp.remove",
+    "mcp.test",
+    "mcp.login",
+    "mcp.logout",
+    "plugins.set_secret",
+    "plugins.delete_secret",
+];
 /// How long the daemon may take to answer (it starts the work and answers at once).
 const LIMIT: Duration = Duration::from_secs(60);
 
-/// Whether `method` is one this command may make.
-fn allowed(method: &str) -> bool {
+/// Whether `key` is a setting the daemon lets only the user change: the phone listener and the
+/// OpenAI-compatible API (`user_only_setting` in imperium-core's `rpc/access.rs`), the
+/// terminal settings (`is_terminal_setting` in its `rpc/config.rs`), the runtime settings
+/// (`runtime_binary_key` in imperium-policy decides which of them) and
+/// `mcp.trusted_projects` (or the whole `mcp` table).
+fn user_only_setting(key: &str) -> bool {
+    key == "mcp"
+        || key == "mcp.trusted_projects"
+        || ["phone", "api", "terminal", "runtime"].iter().any(|group| {
+            key == *group
+                || key
+                    .strip_prefix(group)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
+}
+
+/// Whether `method` with `params` is a call this command may make.
+fn allowed(method: &str, params: &Value) -> bool {
+    if method == "config.set" {
+        return params
+            .get("key")
+            .and_then(Value::as_str)
+            .is_some_and(user_only_setting)
+            && params.is_object();
+    }
     METHODS.contains(&method)
 }
 
@@ -32,7 +87,7 @@ pub async fn runtime_user_call<R: Runtime>(
     params: Value,
 ) -> Result<Value, String> {
     if !own_window(window.label()) {
-        return Err("runtime downloads are started only from the app's own windows".into());
+        return Err("these calls are made only from the app's own windows".into());
     }
     if let Some(variable) = guard.refused() {
         return Err(format!(
@@ -40,7 +95,7 @@ pub async fn runtime_user_call<R: Runtime>(
              start Imperium without it. Nothing was sent."
         ));
     }
-    if !allowed(&method) {
+    if !allowed(&method, &params) {
         return Err(format!("{method} is not a call the app makes this way"));
     }
     let mut client = connect(app.package_info().version.to_string()).await?;
@@ -55,20 +110,102 @@ pub async fn runtime_user_call<R: Runtime>(
 mod tests {
     use super::*;
 
+    /// Tauri's access control lets a page call a command only through a capability that names
+    /// its window and, for anything but the app's own pages, its origin (`remote`). Every
+    /// capability that grants this command names only the main window and the detached panels
+    /// and no remote origin, so a page on the `imperium-mod:` protocol (a mod frame, which is
+    /// also sandboxed to an opaque origin, without `allow-same-origin`) is refused; this test
+    /// fails if a capability ever opens it to another window, a webview or an origin.
     #[test]
-    fn only_the_three_runtime_calls_are_made() {
-        for method in ["runtime.install", "runtime.update", "runtime.set_server"] {
-            assert!(allowed(method), "{method}");
+    fn a_mod_frame_cannot_reach_this_command() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
+        let mut granting = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|extension| extension != "json") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let capability: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let grants = capability["permissions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|permission| permission.as_str() == Some("allow-runtime-user-call"));
+            if !grants {
+                continue;
+            }
+            granting += 1;
+            let windows: Vec<&str> = capability["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect();
+            assert_eq!(windows, ["main", "panel-*"], "{}", path.display());
+            assert!(capability.get("remote").is_none(), "{}", path.display());
+            assert!(capability.get("webviews").is_none(), "{}", path.display());
+            assert!(
+                !text.contains(crate::mod_frames::SCHEME),
+                "{}",
+                path.display()
+            );
+        }
+        assert_eq!(granting, 1);
+        assert_eq!(crate::mod_frames::SCHEME, "imperium-mod");
+        let frame = include_str!("../../src/mods/ModFrame.tsx");
+        assert!(frame.contains(r#"sandbox="allow-scripts""#));
+        assert!(!own_window("imperium-mod"));
+    }
+
+    #[test]
+    fn only_the_user_only_calls_are_made() {
+        for method in [
+            "runtime.install",
+            "runtime.update",
+            "runtime.set_server",
+            "api.set",
+            "api.token",
+            "mcp.save",
+            "mcp.install",
+            "mcp.test",
+            "mcp.login",
+            "plugins.set_secret",
+            "runtime.update_external",
+            "models.set_config",
+        ] {
+            assert!(allowed(method, &serde_json::json!({})), "{method}");
+        }
+        for key in [
+            "phone.bind",
+            "api.openai_compatible.allow_lan",
+            "terminal.shell",
+            "runtime.llamacpp.custom_path",
+            "mcp.trusted_projects",
+        ] {
+            let params = serde_json::json!({"key": key, "value": null});
+            assert!(allowed("config.set", &params), "{key}");
+        }
+        for params in [
+            serde_json::json!({"key": "terminals.x", "value": ["/tmp/x"]}),
+            serde_json::json!({"key": "pets.fidget", "value": false}),
+            serde_json::json!({"key": "phonebook", "value": 1}),
+            serde_json::json!({"key": "runtimes.x", "value": 1}),
+            serde_json::json!({"key": "mcp.servers", "value": 1}),
+            serde_json::json!(["phone.bind", "0.0.0.0:1"]),
+            serde_json::json!({}),
+        ] {
+            assert!(!allowed("config.set", &params), "{params}");
         }
         for method in [
             "runtime.status",
             "config.set",
             "models.download",
             "plugins.approve",
-            "runtime.update_external",
+            "runtime.check_update",
             "",
         ] {
-            assert!(!allowed(method), "{method}");
+            assert!(!allowed(method, &serde_json::json!({})), "{method}");
         }
     }
 }

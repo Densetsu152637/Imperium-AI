@@ -250,7 +250,8 @@ pub static SETTINGS: &[SettingDef] = &[
     def("voice.local.start_timeout_s", "Whisper start timeout (seconds)", Integer, "Seconds whisper-server may take to load its model before starting is abandoned."),
     def("voice.local.convert", "Decode recordings with ffmpeg", Bool, "Start whisper-server with --convert so the app's WebM/Opus recordings are decoded by ffmpeg, which must be installed."),
     def("voice.local.extra_args", "Whisper extra arguments", StringList, "Extra command-line arguments for whisper-server."),
-    def("phone.bind", "Phone listener address", STRING, "Address to serve paired phones on, such as a Tailscale address with a port; empty is off."),
+    def("phone.bind", "Phone listener address", STRING, "Address and port to serve paired phones on, such as 127.0.0.1:7681; empty is off. Only loopback addresses are accepted unless the next setting allows more: reach it from a phone through an encrypting proxy such as tailscale serve."),
+    def("phone.allow_lan", "Allow the phone listener on the network", Bool, "Lets the phone address be one that other computers can reach. Risky: the listener uses plain HTTP, so anyone on that network can read what the phone is shown and capture its pairing code and token."),
     live(def("api.openai_compatible.enabled", "OpenAI-compatible API", Bool, "Serve your local models to other tools as an OpenAI-compatible API on this computer. Requests need the API token shown in Settings → API; the server starts and stops at once.")),
     live(def("api.openai_compatible.port", "API port", Integer, "Port of the API server; 0 picks a free one the first time the API is enabled and keeps it.")),
     live(def("api.openai_compatible.bind", "API address", STRING, "Address the API server listens on. Only loopback addresses (127.0.0.1) are accepted unless the next setting allows more.")),
@@ -605,8 +606,12 @@ fn to_toml(def: &SettingDef, value: &Json) -> Result<toml_edit::Value, String> {
         SettingKind::PathList | SettingKind::StringList => list()?,
         SettingKind::SecretRef => {
             let name = text()?;
-            name.parse::<SecretName>()
+            let parsed = name
+                .parse::<SecretName>()
                 .map_err(|error| error.to_string())?;
+            if let Some(why) = crate::foreign_reference(crate::SecretUser::Setting, &parsed) {
+                return Err(why);
+            }
             let mut table = toml_edit::InlineTable::new();
             table.insert("secret", name.into());
             toml_edit::Value::InlineTable(table)

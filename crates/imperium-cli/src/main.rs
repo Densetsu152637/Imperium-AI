@@ -1521,6 +1521,8 @@ fn warn_if_weaker(secrets: &imperium_config::AutoSecrets) {
     }
 }
 
+/// Stores a secret. `name` was parsed, which refuses Imperium's own names (`imperium.…`,
+/// `api.openai-token`), so this command cannot overwrite them.
 fn set_secret(name: &SecretName) -> anyhow::Result<()> {
     let value = if std::io::stdin().is_terminal() {
         rpassword::prompt_password(format!("Value for {name}: "))
@@ -1546,6 +1548,32 @@ fn delete_secret(name: &SecretName) -> anyhow::Result<()> {
         println!("{name} was not stored");
     }
     Ok(())
+}
+
+/// `imperium secret set|delete` writes the keychain itself, not through the daemon, so the
+/// reservation of Imperium's own names is in the name's parse, which refuses the argument.
+#[cfg(test)]
+mod reserved_secrets {
+    use clap::Parser;
+
+    use super::Cli;
+
+    #[test]
+    fn imperium_secret_set_refuses_imperiums_own_names() {
+        for name in [
+            "imperium.cloud",
+            "imperium.keychain-probe",
+            "api.openai-token",
+        ] {
+            for verb in ["set", "delete"] {
+                let error = Cli::try_parse_from(["imperium", "secret", verb, name])
+                    .expect_err(name)
+                    .to_string();
+                assert!(error.contains("Imperium's own"), "{verb} {name}: {error}");
+            }
+        }
+        assert!(Cli::try_parse_from(["imperium", "secret", "set", "openrouter"]).is_ok());
+    }
 }
 
 /// Auto-merge lands code without another look, so the command line must have no way to turn it

@@ -66,6 +66,13 @@ mod worktrees;
 mod writers;
 
 pub use approvals::Approvals;
+
+/// Guards a llama.cpp build `runtime.update` installed beside the user's own folders, as the
+/// daemon does (for the integration test that runs a real OS-tier command against it).
+#[cfg(feature = "testing")]
+pub fn guard_beside_build(server: &std::path::Path) {
+    llama_runtime::guard_beside_build(server);
+}
 #[cfg(feature = "testing")]
 pub use autofix::review::testing as review_testing;
 pub use autofix::{FIX_TOOLS, ci_config_paths, ci_prompt, fix_ci, push_approval};
@@ -79,12 +86,14 @@ pub use load::{LoadMonitor, ManualLoad, Sample, classify};
 pub use local::LocalRuntime;
 pub use openai::OpenAiApi;
 pub use pets::PetEngine;
-pub use phone::Devices;
+pub use phone::{Devices, MAX_PAIR_FAILURES};
 pub use pr_monitor::{PrMonitor, disable_before_push as disable_auto_merge_before_push};
 pub use project_agent::ProjectAgents;
 pub use resources::{ResourceMonitor, Watch as ResourceWatch};
 #[cfg(feature = "testing")]
 pub use rpc::terminal_gate_testing;
+#[cfg(feature = "testing")]
+pub use rpc::treat_every_caller_as_the_user_for_tests;
 pub use rpc::{
     Connection, Deferred, Handled, Subscription, TerminalCaller, TerminalFrames, TerminalGate,
     next_event,
