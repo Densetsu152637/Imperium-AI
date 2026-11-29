@@ -53,9 +53,24 @@ fn dangerous_line(line: &str, depth: usize) -> bool {
     }
     // A program the floor cannot read, before groups and substitutions are split apart.
     if split_command(line).iter().any(|command| {
-        command_start(&words(command))
+        let words = words(command);
+        let start = command_start(&words);
+        start
             .first()
             .is_some_and(|program| unreadable_program(program))
+            || runs_a_group(start)
+    }) {
+        return true;
+    }
+    // A shell's command string as written, before brackets are read as separators below:
+    // `bash -c "$(printf imp)erium …"` keeps `$(printf imp)erium` as the inner program word.
+    if split_command(line).iter().any(|command| {
+        let words = words(command);
+        command_start(&words).first().is_some_and(|program| {
+            program_names(program)
+                .iter()
+                .any(|name| SHELLS.contains(&name.as_str()))
+        }) && dangerous_words(&words, depth)
     }) {
         return true;
     }
@@ -355,14 +370,27 @@ fn command_start(words: &[String]) -> &[String] {
     rest
 }
 
-/// A program word the floor cannot read: a variable or substitution (`$x`, `` `…` ``), a brace
-/// expansion (`{r,}m`), or one with a redirection glued to it (`rm>out`, `bash<<<…`).
+/// A program word the floor cannot read: a variable or substitution anywhere in it (`$x`,
+/// `/bin/$(printf r)m`, `` `…` ``), a glob (`/bin/r?`, `imperi*`; the test commands `[` and `[[`
+/// are read), a brace expansion (`{r,}m`), or one with a redirection glued to it (`rm>out`,
+/// `bash<<<…`).
 fn unreadable_program(word: &str) -> bool {
-    word.starts_with('$')
-        || word.starts_with('`')
+    word.contains(['$', '`', '*', '?'])
+        || (word.contains('[') && word != "[" && word != "[[")
         || (word.contains('{') && word.contains(',') && word.contains('}'))
         || word.contains('<')
         || word.contains('>')
+}
+
+/// Whether a command runs what a group answers (`& (Get-Command imperi*) runtime install`,
+/// PowerShell): its program word opens a `(` that closes before more words follow. A plain
+/// subshell (`(cd x && make)`) is read as the commands inside it.
+fn runs_a_group(words: &[String]) -> bool {
+    words.first().is_some_and(|first| first.starts_with('('))
+        && words
+            .iter()
+            .position(|word| word.ends_with(')'))
+            .is_some_and(|at| at + 1 < words.len())
 }
 
 fn dangerous_words(words: &[String], depth: usize) -> bool {
@@ -1196,6 +1224,13 @@ mod tests {
             "cp \"$(command -v imperium)\" x",
             "cp /usr/bin/imperi* x",
             "ln -s /opt/bin/imperium.e?e x",
+            "/usr/local/bin/$(printf imp)erium runtime install",
+            "/usr/bin/imperi? pack accept x --hash h",
+            "bash -c \"$(printf imp)erium secret set k\"",
+            "bash -c 'X=imp; ${X}erium runtime install'",
+            "& (Get-Command imperi*) runtime install",
+            "/bin/r? -rf ~",
+            "/bin/$(printf r)m -rf ~",
             "imperium runtime {install,}",
             "imperium runtime {,install}",
             "imperium config set {mcp.trusted_projects,} []",
@@ -1326,6 +1361,10 @@ mod tests {
             "imperium config explain 'web.*'",
             "cp notes.txt backup.txt",
             ". ./env.sh",
+            "[ -f x ] && echo y",
+            "[[ -n x ]] && echo y",
+            "(cd x && make)",
+            "\"C:\\Program Files (x86)\\Git\\bin\\git.exe\" status",
         ] {
             assert!(!dangerous_command(line), "{line}");
         }
