@@ -78,10 +78,11 @@ pub use settings::{
     McpSettings, MediaServiceSettings, MediaSettings, MemorySettings, MemoryWrite, ModelPlacement,
     ModelSettings, NCM_DEFAULT_CONTEXT, NCM_ENDPOINT, NcmSettings, OFFICIAL_MARKETPLACE,
     OFFICIAL_MARKETPLACE_SOURCE, OpenAiApiSettings, PetSettings, PhoneSettings, PluginSettings,
-    PolicySettings, Preference, ProjectSettings, ResumeSettings, RoutingRule, RoutingSettings,
-    RuntimeSettings, ScheduleSettings, SecretRef, SessionSearchScope, SessionSettings, Settings,
-    TerminalSettings, Tier, TriggerSettings, VLLM_ENDPOINT, VllmSettings, VoiceSettings,
-    VoiceTranscription, WebSettings, WorkflowSettings, WorkspacesSettings, WritePolicy,
-    default_workspaces_root, is_local_endpoint, moves_listener, same_marketplace_source,
+    PolicySettings, Preference, ProjectSettings, RatioSettings, ResumeSettings, RoutingRule,
+    RoutingSettings, RuntimeSettings, ScheduleSettings, SecretRef, SessionSearchScope,
+    SessionSettings, Settings, TerminalSettings, Tier, TriggerSettings, VLLM_ENDPOINT,
+    VllmSettings, VoiceSettings, VoiceTranscription, WebSettings, WorkflowSettings,
+    WorkspacesSettings, WritePolicy, default_workspaces_root, is_local_endpoint, moves_listener,
+    same_marketplace_source,
 };
 pub use settings::{SuggestionCandidate, default_suggestions, is_local_spec};

@@ -249,8 +249,8 @@ struct Placement {
 }
 
 /// Asks the safety floor to guard the folders whose files the daemon runs or vouches for: the
-/// installed mods (an approval vouches for their files) and the plugin folders (the user's own
-/// can carry hooks that rewrite calls), the pinned policy packs in `<data>/packs`,
+/// installed mods (an approval vouches for their files), the plugin folders (the user's own
+/// can carry hooks that rewrite calls) and the user's Ratio harnesses, the pinned policy packs in `<data>/packs`,
 /// `<data>/runtimes`, `<config>/plugins`, the marketplace clones in `<data>/marketplaces` and `extensions.plugin_dirs`
 /// of the user's settings. A writer agent that can reach one of those folders could otherwise plant a
 /// plugin, so a write there is always asked about.
@@ -260,7 +260,9 @@ fn protect_extension_dirs(paths: &Paths, settings: &Settings) {
     // tool: `write_file` and `edit_file` refuse (they do not ask) in every mode, whatever a rule
     // or an answer says. Only these paths, not the whole config folder: on macOS the config,
     // data and cache folders are one folder, which also holds the workspaces and worktrees.
-    for folder in ["skills", "agents", "commands", "mods", "plugins"] {
+    // `harnesses` holds the user's Ratio packages, which run with the user's trust
+    // (docs/plans/ratio-host.md, D7).
+    for folder in ["skills", "agents", "commands", "mods", "plugins", "harnesses"] {
         refuse_writes_under(&paths.config_dir().join(folder));
     }
     refuse_writes_under(&paths.user_config_file());
@@ -294,6 +296,7 @@ fn protect_extension_dirs(paths: &Paths, settings: &Settings) {
     imperium_policy::permissions::refuse_access_under(&paths.browser_profile_dir());
     protect_dir(&paths.config_dir().join("mods"));
     protect_dir(&paths.config_dir().join("plugins"));
+    protect_dir(&paths.config_dir().join("harnesses"));
     // Pinned policy packs: agents read their files as instructions, so a write is always asked.
     protect_dir(&paths.data_dir().join("packs"));
     // The marketplaces' clones: a plugin installed from one is copied out of its folder.
