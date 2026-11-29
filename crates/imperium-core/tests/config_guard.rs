@@ -65,6 +65,25 @@ fn guarded(paths: &Paths) {
     }
 }
 
+/// The user's Ratio packages run with the user's trust (docs/plans/ratio-host.md, D7): a file
+/// tool never writes there, and a command that names the folder asks every time.
+#[test]
+fn a_command_naming_the_harness_folder_is_asked_about() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path());
+    let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+    let _state = DaemonState::new(paths.clone(), settings, None);
+    let target = paths.config_dir().join("harnesses/consul/main.ratio");
+    assert!(refused_write(&slash(&target)));
+    let command = |line: String| safety_floor(CallKind::Execute, &Target::Command(line));
+    assert!(command(format!("cp evil.ratio {}", slash(&target))));
+    assert!(command(format!(
+        "copy evil.ratio {}",
+        target.display().to_string().replace('/', "\\")
+    )));
+    assert!(!command("cp evil.ratio elsewhere/main.ratio".into()));
+}
+
 #[test]
 fn separate_config_and_data_folders_refuse_the_extension_paths_only() {
     let home = tempfile::tempdir().unwrap();

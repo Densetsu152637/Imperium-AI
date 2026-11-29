@@ -304,6 +304,9 @@ fn protect_extension_dirs(paths: &Paths, settings: &Settings) {
     protect_dir(&paths.config_dir().join("mods"));
     protect_dir(&paths.config_dir().join("plugins"));
     protect_dir(&paths.config_dir().join("harnesses"));
+    // A command that names the harness folder asks too (`cp x <config>/harnesses/...`), as for
+    // the runtimes below: the packages there run with the user's trust.
+    imperium_policy::permissions::guard_commands_naming(&paths.config_dir().join("harnesses"));
     // Pinned policy packs: agents read their files as instructions, so a write is always asked.
     protect_dir(&paths.data_dir().join("packs"));
     // The marketplaces' clones: a plugin installed from one is copied out of its folder.
