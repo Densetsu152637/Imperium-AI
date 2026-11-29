@@ -23,6 +23,7 @@ jobs:
       python: ${{ steps.detect.outputs.python }}
       python_cas: ${{ steps.detect.outputs.python_cas }}
       presence: ${{ steps.detect.outputs.presence }}
+      harnesses: ${{ steps.detect.outputs.harnesses }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -207,10 +208,35 @@ jobs:
             exit 1
           fi
 
+  # The Emperor, Consul and worker harnesses (Ratio source): Ratio's checker and the
+  # scripted-host driver tests, at the Ratio commit pinned in harnesses/RATIO_REV.
+  harnesses:
+    needs: detect
+    if: needs.detect.outputs.harnesses == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: harnesses/driver
+      - name: Build ratio at the pinned commit
+        shell: bash
+        run: |
+          cargo install --locked --git https://github.com/Densetsu152637/Ratio             --rev "$(cat harnesses/RATIO_REV)" ratio-cli --root "$RUNNER_TEMP/ratio"
+      - name: Harness checks and scripted-host tests
+        shell: bash
+        run: RATIO="$RUNNER_TEMP/ratio/bin/ratio" bash harnesses/scripts/check.sh
+
   gate:
     name: CI gate
     if: always()
-    needs: [detect, docs, workflows, rust, deny, script-worker, web, python, python-cas, presence-e2e, source]
+    needs: [detect, docs, workflows, rust, deny, script-worker, web, python, python-cas, presence-e2e, harnesses, source]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
