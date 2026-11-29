@@ -200,10 +200,20 @@ fn mac(
     redaction_digest(&keys.chain, &data).hex()
 }
 
-fn new_chain() -> String {
+/// A new chain's id, from the operating system's generator; never a fixed one.
+fn new_chain() -> Result<String, String> {
     let mut id = [0u8; 16];
-    let _ = getrandom::fill(&mut id);
-    hex(&id)
+    getrandom::fill(&mut id).map_err(|e| format!("no chain id: {e}"))?;
+    Ok(hex(&id))
+}
+
+/// Whether two MACs are equal, in time that depends on their length only.
+fn same_mac(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// Whether `batches` form a chain that verifies from epoch 1, all of `chain`.
@@ -215,7 +225,7 @@ fn verifies(keys: &Keys, agent: &str, chain: &str, batches: &[Batch]) -> bool {
             || b.chain != chain
             || b.epoch != epoch
             || b.prev != prev
-            || b.mac != mac(keys, agent, chain, epoch, &prev, &b.records)
+            || !same_mac(&b.mac, &mac(keys, agent, chain, epoch, &prev, &b.records))
         {
             return false;
         }
@@ -264,7 +274,7 @@ impl AgentStore {
                     store: Arc::new(make()?),
                     keys: keys.clone(),
                     journal: Arc::clone(&journal),
-                    chain: new_chain(),
+                    chain: new_chain()?,
                     epoch: 0,
                     last: ZERO.to_owned(),
                 },
@@ -284,8 +294,8 @@ impl AgentStore {
         let Some(last) = chain.last() else {
             return fresh(Some(DISCARDED.to_owned()));
         };
-        let at_head = last.epoch == head.epoch && last.mac == head.mac;
-        let one_past = last.epoch == head.epoch + 1 && last.prev == head.mac;
+        let at_head = last.epoch == head.epoch && same_mac(&last.mac, &head.mac);
+        let one_past = last.epoch == head.epoch + 1 && same_mac(&last.prev, &head.mac);
         if !verifies(keys, agent, &head.chain, &chain) || !(at_head || one_past) {
             return fresh(Some(DISCARDED.to_owned()));
         }
