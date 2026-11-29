@@ -919,17 +919,19 @@ the permission store once it merges, except that `browser_*` calls stay judged o
   dropped under backpressure.
 - **CDP drift across Chrome versions.** Stay on stable domains, and keep the real-browser tests on
   the CI matrix.
-- **The Windows pipe-handle inheritance race (stage 0 residual, follow-up).** Stage 0 makes the
-  browser's two pipe handles inheritable only for its `CreateProcessW` call, and its handle list
-  keeps the browser from inheriting anything else. Any other process the daemon starts in that
-  moment through Rust's `Command` (which inherits every inheritable handle) can inherit the pipe
-  ends too, and with them the debugger. A spawn lock cannot close this: Rust's own process lock is
-  private, and spawns from other crates and threads would not take ours. Duplicating the handles
-  into the browser after it is created cannot close it either: the browser reads the handle values
-  from its command line, which is fixed at creation. Candidates: start Chromium through a tiny
-  dedicated launcher process that holds no other handles (the daemon hands it only the pipe ends,
-  and it alone marks them inheritable and starts the browser), or a job object with handle
-  restrictions. Documented in [05](../05-tools-and-isolation.md#the-browsers-debugger-pipe-and-profile-implemented).
+- **The Windows pipe-handle inheritance race (stage 0 residual, closed).** Stage 0 made the
+  browser's two pipe handles inheritable for the moment of its `CreateProcessW` call, so any
+  other process the daemon started in that moment through Rust's `Command` (which inherits every
+  inheritable handle) could inherit the pipe ends too, and with them the debugger. A spawn lock
+  could not close this (Rust's own process lock is private, and spawns from other crates and
+  threads would not take ours), nor could duplicating the handles into the browser after its
+  creation (it reads their values from its command line, fixed at creation). Closed by the
+  launcher candidate without a launcher binary: the daemon's handles are never inheritable;
+  their inheritable copies are made in a holder (the browser's program, created suspended and
+  inheriting nothing, never run), and the browser is created with the holder as its parent
+  (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`) and a handle list naming only those copies. A
+  regression test starts an unrelated `Command` child at the moment before the browser's
+  creation and asserts it holds none of the handles. Documented in [05](../05-tools-and-isolation.md#the-browsers-debugger-pipe-and-profile-implemented).
 
 ## Open decisions
 

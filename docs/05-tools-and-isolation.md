@@ -271,10 +271,16 @@ they run in the daemon and never go through these calls.
   placed at fds 3 (it reads) and 4 (it writes) between `fork` and `exec`; every other descriptor
   stays close-on-exec. On Windows the browser is told the handle values
   (`--remote-debugging-io-pipes=<read>,<write>`, read by Chrome and Edge alongside
-  `--remote-debugging-pipe`) and is created with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` naming only
-  those two handles and its log file. The pipes are made by `CreatePipe`, which no process can
-  open by name, and are inheritable only during the `CreateProcessW` call. A test asserts that
-  no process of the browser's tree listens on a TCP port and that it writes no
+  `--remote-debugging-pipe`). The pipes are made by `CreatePipe`, which no process can open by
+  name, and the daemon's handles to them are never inheritable, so no other process the daemon
+  starts inherits them, whatever the route (Rust's own `Command` inherits every inheritable
+  handle). Their inheritable copies are made only in a holder: the browser's program created
+  suspended, inheriting nothing, and never run. The browser is created with the holder as its
+  parent (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`) and `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` naming
+  only those two copies and its log file's, so it inherits exactly them from the holder, which
+  is then ended. A test starts an unrelated child through `Command` at the moment just before the
+  browser's creation and asserts it holds none of the three handles. Another asserts that no
+  process of the browser's tree listens on a TCP port and that it writes no
   `DevToolsActivePort` file. The start-up warm-up's throwaway page loads an empty page the daemon
   serves on a loopback port for the moment of the warm-up only.
 - **No direct WebRTC traffic.** The browser is started with
@@ -292,9 +298,7 @@ they run in the daemon and never go through these calls.
   tail with the debugging endpoint redacted.
 - **Limits.** The command check reads the command line, like the rest of the floor: a script that
   builds the path is not seen, and on Windows (no OS tier) that check is all a tier-0 command
-  meets. On Windows, a process the daemon starts by another route during the brief moment the
-  pipe handles are inheritable could inherit them too (Rust's own `Command` inherits every
-  inheritable handle); the browser itself inherits nothing else. Closing it is a follow-up in the [browser plan's risks](plans/browser-claude-parity.md#risks). A Chrome or Edge too old to read
+  meets. A Chrome or Edge too old to read
   `--remote-debugging-io-pipes` does not answer on its pipe and fails to start.
 
 ### Live preview (implemented)
