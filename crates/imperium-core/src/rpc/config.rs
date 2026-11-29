@@ -70,9 +70,9 @@ impl Connection {
     ) -> Option<Result<Value, ErrorObject>> {
         // `config.set` (which is also how a key is unset, with a null value) is gated on its
         // *decoded* key. The terminal settings choose the program a terminal runs, outside
-        // every isolation tier, so only the user's own process may change them. The params
-        // must be an object: serde would also read a JSON array as the struct, and a gate that
-        // looked the key up by name in an array would see nothing and let it through.
+        // every isolation tier, so only the user's own process may change them. The connection
+        // already refuses params that are not an object for every method (`Connection::handle`);
+        // `require_object` stays here as defence, and also refuses absent params for these two.
         if c.method == ConfigSet::NAME {
             if let Err(refused) = require_object(c.params.as_ref(), ConfigSet::NAME) {
                 return Some(Err(refused));
@@ -141,6 +141,12 @@ impl Connection {
             ConfigSet::NAME => call::<ConfigSet>(c.params.take(), |params: ConfigSetParams| {
                 if params.key == "isolation.tier" && params.value.as_str() == Some("container") {
                     self.refuse_on_server(server_features::CONTAINER_TIER)?;
+                }
+                // The phone listener and the OpenAI-compatible API are ways into this machine:
+                // setting or unsetting them is the user's own call, as `phone.*` and `api.*`
+                // are (judged on the decoded key; `workspaces.root`, routed above, is neither).
+                if super::access::user_only_setting(&params.key) {
+                    self.user_only(&format!("change {}", params.key))?;
                 }
                 crate::config::set(&self.state, params)
             }),
@@ -321,11 +327,13 @@ impl Connection {
             }
             PluginsSetSecret::NAME => {
                 call::<PluginsSetSecret>(c.params.take(), |params: PluginsSetSecretParams| {
+                    self.user_only("save a plugin's secret")?;
                     crate::plugin_install::set_secret(&self.state, params).map_err(refused)
                 })
             }
             PluginsDeleteSecret::NAME => {
                 call::<PluginsDeleteSecret>(c.params.take(), |params: PluginsDeleteSecretParams| {
+                    self.user_only("delete a plugin's secret")?;
                     crate::plugin_install::delete_secret(&self.state, params).map_err(refused)
                 })
             }

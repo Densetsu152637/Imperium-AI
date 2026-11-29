@@ -6,7 +6,7 @@ import type { McpSaveResult, McpServerConfig, McpServerInfo } from "@imperium/pr
 import { Field } from "../components/Field";
 import { IconButton } from "../components/IconButton";
 import { Select } from "../components/Select";
-import type { DaemonClient } from "../daemon/client";
+import { userCaller } from "../daemon/userCall";
 import { message, missingSecretIndex, nameProblem, urlProblem } from "./common";
 import { FormShell, FieldGroup, focusField } from "./FormParts";
 
@@ -40,13 +40,11 @@ const secretName = (server: string, key: string) =>
 
 export function CustomForm({
   editing,
-  client,
   taken,
   onBack,
   onSaved,
 }: {
   editing: McpServerInfo | null;
-  client: DaemonClient;
   taken: Set<string>;
   onBack: () => void;
   onSaved: (server: McpServerInfo) => void;
@@ -127,7 +125,7 @@ export function CustomForm({
     };
     setBusy(true);
     try {
-      const result = await client.call<McpSaveResult>("mcp.save", { name, config: next, secrets, create: !editing });
+      const result = await userCaller.call<McpSaveResult>("mcp.save", { name, config: next, secrets, create: !editing });
       onSaved(result.server);
     } catch (failure) {
       setError(message(failure));

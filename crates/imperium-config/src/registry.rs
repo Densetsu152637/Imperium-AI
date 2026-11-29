@@ -606,8 +606,12 @@ fn to_toml(def: &SettingDef, value: &Json) -> Result<toml_edit::Value, String> {
         SettingKind::PathList | SettingKind::StringList => list()?,
         SettingKind::SecretRef => {
             let name = text()?;
-            name.parse::<SecretName>()
+            let parsed = name
+                .parse::<SecretName>()
                 .map_err(|error| error.to_string())?;
+            if let Some(why) = crate::foreign_reference(crate::SecretUser::Setting, &parsed) {
+                return Err(why);
+            }
             let mut table = toml_edit::InlineTable::new();
             table.insert("secret", name.into());
             toml_edit::Value::InlineTable(table)

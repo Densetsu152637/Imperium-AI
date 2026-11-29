@@ -190,7 +190,9 @@ async fn fixture(home: &Path, extra: &str) -> Fixture {
     imperium_config::SecretStore::store(&*secrets, &"fake-key".parse().unwrap(), "sk-hosted-key")
         .unwrap();
     let state = DaemonState::with_secrets(paths, settings, Some(local), secrets.clone());
-    let connection = Connection::new(Arc::clone(&state));
+    // `api.set` and `api.token` are answered only to the user's own process; this connection
+    // stands in for the desktop app, which makes them on its own connection.
+    let connection = Connection::new(Arc::clone(&state)).as_desktop_app_for_tests();
     let mut fixture = Fixture {
         state,
         connection,
@@ -805,9 +807,11 @@ async fn the_token_is_never_written_to_the_config_the_data_folder_or_the_logs() 
     let described = fixture.call("config.describe", json!({})).await;
 
     // The token is in the secret store, and only there.
-    let stored =
-        imperium_config::SecretStore::load(&*fixture.secrets, &"api.openai-token".parse().unwrap())
-            .unwrap();
+    let stored = imperium_config::SecretStore::load(
+        &*fixture.secrets,
+        &imperium_config::SecretName::internal("api.openai-token"),
+    )
+    .unwrap();
     assert_eq!(stored.as_deref(), Some(rotated.as_str()));
     let mut files = Vec::new();
     files_under(home.path(), &mut files);
