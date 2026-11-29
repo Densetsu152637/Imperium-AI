@@ -612,8 +612,10 @@ what guards them is exact and less than a wall:
   `imperium mcp-serve` harness refuses to answer a request carrying it (it reads the flag, not
   the summary, which holds the model's spelling of the path). Plugin folders an environment's
   merged settings list are registered as refused at daemon start, whenever the environments
-  change and whenever the user's settings change (a project newly added to
-  `mcp.trusted_projects` is guarded at once), as well as when a session loads, so the name rule
+  change and whenever the daemon replaces its settings, as well as when a session loads. Today no
+  in-process settings change touches `mcp.trusted_projects` or `extensions.plugin_dirs`: those take
+  effect when the daemon restarts, which is guarded at start; the re-run on replacement keeps a
+  future live change guarded at once. The name rule
   above also covers the gap before that. The same rule asks for writes to the daemon's other records in `<data>` (`plugin-migration.json`,
   `marketplaces.json`), the pinned packs and the marketplace clones.
   **Warning on `extensions.plugin_dirs`:** every folder listed there, in the user's settings or
