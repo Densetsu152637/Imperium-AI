@@ -265,6 +265,13 @@ fn consul_reviews_the_h2_plan_on_ratio_host() {
     assert_eq!(program.version.as_deref(), Some("0.1.0"));
     assert_eq!(program.hash.len(), 64);
     let outcome = run(&host, &program, &h2_plan_message());
+    // Consul's `sampling` is not sent before stage 2: one notice says so, once per session.
+    let sampling = outcome
+        .notices
+        .iter()
+        .filter(|n| n.contains("asked for sampling"))
+        .count();
+    assert_eq!(sampling, 1, "{:?}", outcome.notices);
     let reply = outcome.reply.expect("Consul replies");
     assert_eq!(reply.status, "done");
     let critique: serde_json::Value = serde_json::from_str(&reply.text).expect("a JSON critique");
@@ -719,6 +726,35 @@ fn a_stream_cancelled_after_its_third_delta_ends_with_the_usage_it_spent() {
     );
 }
 
+/// A stream dropped mid-reply (its future dropped, its task aborted) still charges the usage
+/// it spent: the input's estimate and the text received.
+#[test]
+fn a_dropped_stream_still_charges_its_usage() {
+    let rt = runtime();
+    let (host, usage) = flood_host(
+        &rt,
+        Flood {
+            deltas: 2,
+            size: 8,
+            hang: true,
+        },
+    );
+    let cancel = CancelToken::new();
+    let mut stream =
+        Arc::clone(&host).stream(root_frame(&session_scope()), effect(&cancel), request("m"));
+    for _ in 0..2 {
+        assert!(matches!(next(&mut stream), StreamItem::Delta(_)));
+    }
+    drop(stream);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while usage.charges().is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let charges = usage.charges();
+    assert_eq!(charges.len(), 1, "charged once: {charges:?}");
+    assert_eq!(charges[0].1.output_tokens, 4, "16 characters received");
+}
+
 // ---- the main system prompt, budgets ----
 
 const PROBE: &str = r#"meta { name: "probe", version: "0.1.0", description: "RatioHost test probe: one model call" }
@@ -772,6 +808,17 @@ fn an_entry_with_a_main_system_prompt_fails_before_any_model_call() {
         "{outcome:?}"
     );
     assert!(lock(&seen).is_empty(), "no model was called");
+    // A turn's outcome carries only its own notices.
+    let again = run(&host, &probe("probe_system", PROBE_SYSTEM), "Is it on?");
+    assert_eq!(
+        again
+            .notices
+            .iter()
+            .filter(|n| n.contains("system_append"))
+            .count(),
+        1,
+        "{again:?}"
+    );
 }
 
 /// Under a cost cap a hosted model without a configured price is refused (`Budget { which:
@@ -918,6 +965,32 @@ fn an_approval_is_refused_unattended() {
             ..
         })
     ));
+}
+
+/// An approval whose call is dropped before the answer leaves the desk.
+#[test]
+fn a_dropped_approval_leaves_the_desk() {
+    let rt = runtime();
+    let mut scope = session_scope();
+    scope.attended = true;
+    let host = host_with(&rt, scope.clone(), Vec::new());
+    let cancel = CancelToken::new();
+    let asked = Arc::clone(&host).approve(
+        root_frame(&scope),
+        effect(&cancel),
+        ratio::host::ApprovalRequest {
+            kind: ratio::host::ApprovalKind::Request,
+            summary: ratio::host::Labelled::plain("go?".to_owned()),
+            detail: None,
+        },
+    );
+    assert_eq!(host.desk().list().len(), 1);
+    drop(asked);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !host.desk().list().is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(host.desk().list().is_empty());
 }
 
 /// The wall clock reports the local zone's offset (Ratio's default reports UTC as local).

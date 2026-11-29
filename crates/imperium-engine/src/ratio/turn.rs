@@ -88,7 +88,7 @@ pub async fn run_turn(
     .map_err(|e| format!("{}: the turn could not start: {e}", program.name))?;
     let finished = evaluation.await;
     let mut notices = finished.notices.clone();
-    notices.extend(host.notices());
+    notices.extend(host.take_notices());
     let reply = match &finished.outcome {
         Outcome::Returned(v) => {
             let json = ::ratio::interp::to_json_text(&program.prepared, v);
