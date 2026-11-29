@@ -629,10 +629,14 @@ allow more, with a path grant or an allow rule: `session.create` there, and `ses
 message), `session.queue` `edit` or `steer` (a queued message is a turn's text), and
 `session.control` `resume`, `resume_now` or `unarchive` of such a session; `SessionSummary`
 `reaches_further` says which sessions these are, so a client knows which connection to use
-without copying the rule; a plain session, which
+without copying the rule, and the daemon announces an environment's sessions again
+(`session.updated`) when its own permissions change; a plain session, which
 starts in the configured mode under the user's rules, stays open, and a mode or profile named in
 `session.create` is ignored), the triggers that run agents' work (`initiative.start`,
-`schedules.run`, `projects.message`), the permission rules (`permissions.set`, and `permissions.add_rule` of an
+`schedules.run`, `projects.message`), confirming a commit or a pull request the permission rules
+do not already allow (`session.review_commit` or `session.review_pull_request` with `confirmed`:
+the commit, or the push and the pull request opened with the user's `gh` login; asking, with
+`confirmed` false, stays open and answers `needs_confirmation`), the permission rules (`permissions.set`, and `permissions.add_rule` of an
 `allow` rule), the budgets (`budgets.set`), undoing an agent's change (`config.undo`), an
 environment's permission rules (`environments.create` or `update` with `permissions`), adding a
 persistent agent or changing its profile or initiative (`environments.agent_create`, the

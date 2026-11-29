@@ -276,17 +276,33 @@ impl Connection {
                 c.params.take(),
                 c.later,
                 |params: SessionReviewCommitParams| {
+                    let admitted = self.review_confirmation_gate(
+                        params.confirmed,
+                        &params.session_id,
+                        crate::review::COMMIT_TOOL,
+                        "confirm a commit",
+                    );
                     let state = Arc::clone(&self.state);
-                    async move { blocking(move || crate::review::commit(&state, &params)).await }
+                    async move {
+                        admitted?;
+                        blocking(move || crate::review::commit(&state, &params)).await
+                    }
                 },
             ),
             SessionReviewPullRequest::NAME => call_later::<SessionReviewPullRequest, _>(
                 c.params.take(),
                 c.later,
                 |params: SessionReviewPullRequestParams| {
+                    let admitted = self.review_confirmation_gate(
+                        params.confirmed,
+                        &params.session_id,
+                        crate::review::PULL_REQUEST_TOOL,
+                        "confirm a pull request",
+                    );
                     let state = Arc::clone(&self.state);
                     let runtime = tokio::runtime::Handle::current();
                     async move {
+                        admitted?;
                         blocking(move || {
                             // A push to a branch with a pull request bound turns its auto-merge
                             // off first; if that cannot be done, nothing is pushed.
@@ -888,6 +904,25 @@ impl Connection {
                 None => SessionControlResult::default(),
             })
         }
+    }
+
+    /// The gate of `confirmed: true` on `session.review_commit` and `session.review_pull_request`:
+    /// the user's confirmation of a commit, or of a push and a pull request opened with the
+    /// user's `gh` login, which the permission rules do not already allow. Only the user gives
+    /// it ([`Self::user_only_widening`]); anyone may still ask (`confirmed: false` answers
+    /// `needs_confirmation`), and a call the rules allow needs no confirmation. A rule that
+    /// denies the tool, or a session that is not running, is the call's own error, after this.
+    fn review_confirmation_gate(
+        &self,
+        confirmed: bool,
+        session_id: &str,
+        tool: &str,
+        what: &str,
+    ) -> Result<(), ErrorObject> {
+        if confirmed && !crate::review::permitted(&self.state, session_id, tool).unwrap_or(false) {
+            self.user_only_widening(false, what)?;
+        }
+        Ok(())
     }
 
     /// `session.queue`: lists, edits, removes, or steers an agent's queued messages.

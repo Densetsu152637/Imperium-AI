@@ -25,6 +25,7 @@ import { Menu } from "../components/Menu";
 import { Notice, type NoticeTone } from "../components/Notice";
 import { Select } from "../components/Select";
 import type { DaemonClient } from "../daemon/client";
+import { type Caller, userCaller } from "../daemon/userCall";
 import { checkpointLabel, filesIn, lineCounts, lineKind, repoName } from "../review/review";
 import type { SessionState } from "../sessions/sessions";
 
@@ -137,7 +138,9 @@ export function ReviewPanel({
   const commit = (confirmed: boolean) =>
     run(async () => {
       if (!chosenRepo) return;
-      const result = await client!.call<SessionReviewCommitResult>("session.review_commit", {
+      // Confirming is the user's own call (the app's own connection); asking is anyone's.
+      const caller: Caller = confirmed ? userCaller : client!;
+      const result = await caller.call<SessionReviewCommitResult>("session.review_commit", {
         session_id: sessionId,
         since: review?.since ?? null,
         repo: chosenRepo,
@@ -161,7 +164,9 @@ export function ReviewPanel({
     run(async () => {
       if (!chosenRepo) return;
       const [title, ...body] = commitMessage.split("\n");
-      const result = await client!.call<SessionReviewPullRequestResult>("session.review_pull_request", {
+      // Confirming pushes and opens the pull request with the user's gh login: the user's own call.
+      const caller: Caller = confirmed ? userCaller : client!;
+      const result = await caller.call<SessionReviewPullRequestResult>("session.review_pull_request", {
         session_id: sessionId,
         repo: chosenRepo,
         title: title ?? "",

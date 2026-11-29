@@ -1545,6 +1545,112 @@ mod tests {
         );
     }
 
+    /// `confirmed: true` on `session.review_commit` and `session.review_pull_request` is the
+    /// user's confirmation of a commit, or of a push and a pull request opened with the user's
+    /// `gh` login: a token holder gets `-32005` before anything is looked at, let alone
+    /// committed or pushed. Anyone may still ask (`confirmed: false`), and the user's own
+    /// process may confirm.
+    #[tokio::test]
+    async fn confirming_a_commit_or_a_pull_request_is_the_users_own() {
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let state = Arc::clone(&user.state);
+        let dir = tempfile::tempdir().unwrap();
+        let created = result_of(&user.handle_text(&request(
+            2,
+            SessionCreate::NAME,
+            json!({"project_dir": dir.path()}),
+        )));
+        let session = created["session_id"].as_str().unwrap().to_string();
+        let mut loopback = Connection::new(Arc::clone(&state));
+        loopback.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        let calls = |confirmed: bool| {
+            [
+                (
+                    SessionReviewCommit::NAME,
+                    json!({"session_id": session, "since": null, "repo": dir.path(),
+                           "message": "theirs", "confirmed": confirmed}),
+                ),
+                (
+                    SessionReviewPullRequest::NAME,
+                    json!({"session_id": session, "repo": dir.path(), "title": "theirs",
+                           "body": "", "base": null, "confirmed": confirmed}),
+                ),
+            ]
+        };
+        for (id, (method, params)) in (10..).zip(calls(true)) {
+            let handled = settle(loopback.handle_text(&request(id, method, params.clone()))).await;
+            assert_eq!(
+                error_code(&handled),
+                Some(codes::FORBIDDEN),
+                "{method} {params}"
+            );
+        }
+        for (id, (method, params)) in (20..).zip(calls(false)) {
+            let handled = settle(loopback.handle_text(&request(id, method, params.clone()))).await;
+            assert_ne!(
+                error_code(&handled),
+                Some(codes::FORBIDDEN),
+                "{method} {params}"
+            );
+        }
+        for (id, (method, params)) in (30..).zip(calls(true)) {
+            let handled = settle(user.handle_text(&request(id, method, params.clone()))).await;
+            assert_ne!(
+                error_code(&handled),
+                Some(codes::FORBIDDEN),
+                "{method} {params}"
+            );
+        }
+        // Nothing was committed: the folder is not even a repository.
+        assert!(!dir.path().join(".git").exists());
+    }
+
+    /// When an environment's own permissions change, its sessions' summaries are announced
+    /// again, so a client's `reaches_further` does not go stale.
+    #[tokio::test]
+    async fn a_permission_change_announces_its_sessions_again() {
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let state = Arc::clone(&user.state);
+        let folder = tempfile::tempdir().unwrap();
+        let env = result_of(&user.handle_text(&request(
+            2,
+            EnvironmentCreate::NAME,
+            json!({"name": "Narrow", "folders": [folder.path()]}),
+        )));
+        let env_id = env["id"].as_str().unwrap().to_string();
+        let created = result_of(&user.handle_text(&request(
+            3,
+            SessionCreate::NAME,
+            json!({"environment_id": env_id}),
+        )));
+        let session = created["session_id"].as_str().unwrap().to_string();
+        assert!(!state.session_reaches_further(&session));
+        let mut notices = state.announcements();
+        let updated = user.handle_text(&request(
+            4,
+            EnvironmentUpdate::NAME,
+            json!({"id": env_id,
+                   "permissions": {"grants": [], "rules": [{"tool": "read_file", "action": "allow"}]}}),
+        ));
+        assert_eq!(error_code(&updated), None, "{:?}", updated.response);
+        let mut announced = false;
+        while let Ok(notice) = notices.try_recv() {
+            if notice.method == imperium_protocol::methods::SESSION_UPDATED
+                && notice.params["session_id"] == session.as_str()
+            {
+                announced = notice.params["reaches_further"] == true;
+            }
+        }
+        assert!(
+            announced,
+            "no session.updated with reaches_further for the change"
+        );
+    }
+
     #[derive(Debug)]
     struct NoLauncher;
 

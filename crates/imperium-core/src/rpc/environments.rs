@@ -91,6 +91,8 @@ impl Connection {
                         self.state
                             .permissions()
                             .set_environment(&id, &env.permissions.rules);
+                        // Whether its sessions reach further may have changed with them.
+                        self.state.announce_environment_sessions(&id);
                     }
                     if runtime_changed {
                         // The agents' tools follow the new runtime from their next start.
