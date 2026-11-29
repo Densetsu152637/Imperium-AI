@@ -8,7 +8,7 @@
 //! group sums PSS and counts processes and threads, stopping the group past a cap.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     os::fd::OwnedFd,
     sync::{Arc, Mutex},
@@ -82,6 +82,25 @@ impl Limits {
         match self.mode {
             Mode::Cgroup(_) => Mechanism::Cgroup,
             Mode::Fallback => Mechanism::RlimitPoll,
+        }
+    }
+
+    /// A subtree's session and total cgroups carry `memory.max`, `pids.max` and (with the `cpu`
+    /// controller) `cpu.max`; they count tasks, not processes. The fallback has no group at all.
+    pub(crate) fn group_support(&self) -> crate::GroupSupport {
+        match &self.mode {
+            Mode::Cgroup(tree) => crate::GroupSupport {
+                memory: true,
+                processes: false,
+                tasks: true,
+                cpu: tree.cpu,
+            },
+            Mode::Fallback => crate::GroupSupport {
+                memory: false,
+                processes: false,
+                tasks: false,
+                cpu: false,
+            },
         }
     }
 
@@ -262,6 +281,7 @@ impl UnitOs {
         Monitor {
             os: Arc::clone(self),
             watch,
+            known: HashMap::new(),
         }
     }
 }
@@ -269,6 +289,10 @@ impl UnitOs {
 pub(crate) struct Monitor {
     os: Arc<UnitOs>,
     watch: Option<AsyncFd<OwnedFd>>,
+    /// The fallback's view of the unit: every process seen in it, with its start time. A
+    /// descendant that left the group (`setsid`, `setpgid`) or outlived its parent stays tracked
+    /// through it, and a reused process id (another start time) is not mistaken for it.
+    known: HashMap<i32, u64>,
 }
 
 impl Monitor {
@@ -281,36 +305,109 @@ impl Monitor {
 
     pub(crate) fn check(&mut self) -> Option<(Limit, u64)> {
         let caps = self.os.caps;
-        match &self.os.kind {
+        let os = Arc::clone(&self.os);
+        match &os.kind {
             Kind::Cgroup(cgroup) => {
+                // A unit whose use cannot be read is stopped, not left unmeasured.
+                if cgroup.read("memory.current").is_err() {
+                    return Some((Limit::Unmeasured, 0));
+                }
                 let _ = self.os.usage();
                 // The kernel stops a memory overrun itself (oom.group); a refused fork only fails
                 // the fork, so the daemon stops the unit.
-                let refused = cgroup
-                    .read("pids.events")
-                    .ok()
-                    .and_then(|text| field(&text, "max"))
-                    .unwrap_or(0);
-                (refused > 0).then(|| (Limit::Tasks, caps.tasks.map(u64::from).unwrap_or(0)))
+                self.cgroup_limit(cgroup)
             }
             Kind::Fallback { pgid } => {
-                let tree = group_members(*pgid);
-                let memory: u64 = tree.iter().map(|member| member.pss).sum();
+                let pgid = *pgid;
+                let tree = self.members(pgid);
+                let mut memory = 0_u64;
+                for member in &tree {
+                    match member.memory {
+                        Some(bytes) => memory += bytes,
+                        None if caps.memory_bytes.is_some() => return Some((Limit::Unmeasured, 0)),
+                        None => {}
+                    }
+                }
                 let processes = u32::try_from(tree.len()).unwrap_or(u32::MAX);
                 let tasks: u32 = tree.iter().map(|member| member.threads).sum();
                 self.os.shared.sample(memory, processes, tasks);
-                if caps.memory_bytes.is_some_and(|cap| memory > cap) {
-                    return Some((Limit::Memory, caps.memory_bytes.unwrap_or(0)));
+                if let Some(cap) = caps.memory_bytes.filter(|&cap| memory > cap) {
+                    return Some((Limit::Memory, cap));
                 }
-                if caps.processes.is_some_and(|cap| processes > cap) {
-                    return Some((Limit::Processes, caps.processes.map(u64::from).unwrap_or(0)));
+                if let Some(cap) = caps.processes.filter(|&cap| processes > cap) {
+                    return Some((Limit::Processes, u64::from(cap)));
                 }
-                if caps.tasks.is_some_and(|cap| tasks > cap) {
-                    return Some((Limit::Tasks, caps.tasks.map(u64::from).unwrap_or(0)));
+                if let Some(cap) = caps.tasks.filter(|&cap| tasks > cap) {
+                    return Some((Limit::Tasks, u64::from(cap)));
                 }
                 None
             }
         }
+    }
+
+    /// What the unit's event counters show stopped it, if anything.
+    fn cgroup_limit(&self, cgroup: &UnitCgroup) -> Option<(Limit, u64)> {
+        let caps = self.os.caps;
+        let memory = cgroup.read("memory.events").unwrap_or_default();
+        if field(&memory, "oom_kill").unwrap_or(0) > 0 {
+            // The unit's own limit counts in its `oom`; an ancestor's (the session or the total)
+            // does not.
+            return Some(if field(&memory, "oom").unwrap_or(0) > 0 {
+                (Limit::Memory, caps.memory_bytes.unwrap_or(0))
+            } else if self.os.in_session {
+                (Limit::SessionMemory, 0)
+            } else {
+                (Limit::TotalMemory, 0)
+            });
+        }
+        let refused = cgroup
+            .read("pids.events")
+            .ok()
+            .and_then(|text| field(&text, "max"))
+            .unwrap_or(0);
+        (refused > 0).then(|| (Limit::Tasks, caps.tasks.map(u64::from).unwrap_or(0)))
+    }
+
+    /// The fallback unit's processes: its group, every process seen in it before that still
+    /// runs, and all their descendants (by parent id).
+    fn members(&mut self, pgid: i32) -> Vec<Member> {
+        let table = proc_table();
+        let mut set: HashSet<i32> = table
+            .iter()
+            .filter(|(_, stat)| stat.pgrp == pgid)
+            .map(|(&pid, _)| pid)
+            .collect();
+        for (pid, start) in &self.known {
+            if table.get(pid).is_some_and(|stat| stat.start == *start) {
+                set.insert(*pid);
+            }
+        }
+        loop {
+            let before = set.len();
+            for (&pid, stat) in &table {
+                if set.contains(&stat.ppid) {
+                    set.insert(pid);
+                }
+            }
+            if set.len() == before {
+                break;
+            }
+        }
+        self.known = set
+            .iter()
+            .filter_map(|pid| Some((*pid, table.get(pid)?.start)))
+            .collect();
+        set.into_iter()
+            .filter_map(|pid| {
+                let stat = table.get(&pid)?;
+                Some(Member {
+                    pid,
+                    start: stat.start,
+                    threads: stat.threads,
+                    memory: memory_of(pid),
+                })
+            })
+            .collect()
     }
 
     pub(crate) async fn changed(&mut self) {
@@ -334,45 +431,47 @@ impl Monitor {
     }
 
     pub(crate) fn kill(&mut self) {
-        match &self.os.kind {
+        let os = Arc::clone(&self.os);
+        match &os.kind {
             Kind::Cgroup(cgroup) => cgroup.kill(),
             Kind::Fallback { pgid } => {
+                let pgid = *pgid;
                 // Called only while the leader is unreaped: the group id is still its own.
-                if let Some(pgid) = Pid::from_raw(*pgid) {
-                    let _ = rustix::process::kill_process_group(pgid, Signal::KILL);
+                if let Some(group) = Pid::from_raw(pgid) {
+                    let _ = rustix::process::kill_process_group(group, Signal::KILL);
+                }
+                // And the members that left the group.
+                for member in self.members(pgid) {
+                    kill_checked(member.pid, member.start);
                 }
             }
         }
     }
 
     pub(crate) fn after_exit(&mut self) -> Option<(Limit, u64)> {
-        let Kind::Cgroup(cgroup) = &self.os.kind else {
+        let os = Arc::clone(&self.os);
+        let Kind::Cgroup(cgroup) = &os.kind else {
             return None;
         };
         let _ = self.os.usage();
-        let caps = self.os.caps;
-        let memory = cgroup.read("memory.events").unwrap_or_default();
-        if field(&memory, "oom_kill").unwrap_or(0) > 0 {
-            // The unit's own limit counts in its `oom`; an ancestor's (the session or the total)
-            // does not.
-            return Some(if field(&memory, "oom").unwrap_or(0) > 0 {
-                (Limit::Memory, caps.memory_bytes.unwrap_or(0))
-            } else if self.os.in_session {
-                (Limit::SessionMemory, 0)
-            } else {
-                (Limit::TotalMemory, 0)
-            });
+        self.cgroup_limit(cgroup)
+    }
+
+    /// Whether any process of the unit is left.
+    pub(crate) fn alive(&mut self) -> bool {
+        let os = Arc::clone(&self.os);
+        match &os.kind {
+            Kind::Cgroup(cgroup) => !cgroup.procs().is_empty(),
+            Kind::Fallback { pgid } => {
+                let pgid = *pgid;
+                !self.members(pgid).is_empty()
+            }
         }
-        let refused = cgroup
-            .read("pids.events")
-            .ok()
-            .and_then(|text| field(&text, "max"))
-            .unwrap_or(0);
-        (refused > 0).then(|| (Limit::Tasks, caps.tasks.map(u64::from).unwrap_or(0)))
     }
 
     pub(crate) async fn kill_remaining(&mut self) {
-        match &self.os.kind {
+        let os = Arc::clone(&self.os);
+        match &os.kind {
             Kind::Cgroup(cgroup) => {
                 cgroup.kill();
                 for _ in 0..100 {
@@ -383,61 +482,108 @@ impl Monitor {
                 }
             }
             Kind::Fallback { pgid } => {
-                // The leader is reaped, so the group id could in principle be reused: signal each
-                // member found now whose group is still this one.
-                for member in group_members(*pgid) {
-                    if let Some(pid) = Pid::from_raw(member.pid)
-                        && rustix::process::getpgid(Some(pid)).ok() == Pid::from_raw(*pgid)
-                    {
-                        let _ = rustix::process::kill_process(pid, Signal::KILL);
+                // The leader is reaped, so ids could in principle be reused: each member is
+                // signalled through a pidfd whose start time still matches (L3).
+                let pgid = *pgid;
+                for _ in 0..50 {
+                    let members = self.members(pgid);
+                    if members.is_empty() {
+                        break;
                     }
+                    for member in members {
+                        kill_checked(member.pid, member.start);
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }
         }
     }
 }
 
+/// Kills `pid` through a pidfd, only if it is still the process that started at `start`.
+fn kill_checked(pid: i32, start: u64) {
+    let Some(id) = Pid::from_raw(pid) else {
+        return;
+    };
+    let Ok(fd) = rustix::process::pidfd_open(id, rustix::process::PidfdFlags::empty()) else {
+        return;
+    };
+    // The pidfd pins this process: if its start time matches now, the signal reaches it.
+    if proc_stat(pid).is_some_and(|stat| stat.start == start) {
+        let _ = rustix::process::pidfd_send_signal(&fd, Signal::KILL);
+    }
+}
+
 struct Member {
     pid: i32,
-    pss: u64,
+    start: u64,
+    threads: u32,
+    /// PSS, or RSS where PSS cannot be read; `None` when neither can, for a running process.
+    memory: Option<u64>,
+}
+
+struct Stat {
+    ppid: i32,
+    pgrp: i32,
+    start: u64,
     threads: u32,
 }
 
-/// The processes of group `pgid`, from `/proc/<pid>/stat`, with their PSS and threads.
-fn group_members(pgid: i32) -> Vec<Member> {
+/// One process's `/proc/<pid>/stat`: parent, group, start time and threads.
+fn proc_stat(pid: i32) -> Option<Stat> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Fields after the command name (which may hold spaces): state (field 3), ppid, pgrp, ...
+    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    Some(Stat {
+        ppid: fields.get(1)?.parse().ok()?,
+        pgrp: fields.get(2)?.parse().ok()?,
+        // `num_threads` is field 20 and `starttime` field 22: the 18th and 20th after the name.
+        threads: fields.get(17)?.parse().ok()?,
+        start: fields.get(19)?.parse().ok()?,
+    })
+}
+
+/// Every process on the machine, by id.
+fn proc_table() -> HashMap<i32, Stat> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
+        return HashMap::new();
     };
     entries
         .flatten()
         .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
-        .filter_map(|pid| {
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-            // Fields after the command name (which may hold spaces): state, ppid, pgrp, ...
-            let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
-            if fields.get(2)?.parse::<i32>().ok()? != pgid {
-                return None;
-            }
-            // `num_threads` is the stat file's 20th field, the 18th after the name.
-            let threads = fields.get(17)?.parse().ok()?;
-            let pss = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
-                .ok()
-                .and_then(|text| {
-                    text.lines()
-                        .find_map(|line| line.strip_prefix("Pss:"))
-                        .and_then(|rest| {
-                            rest.trim()
-                                .trim_end_matches("kB")
-                                .trim()
-                                .parse::<u64>()
-                                .ok()
-                        })
-                })
-                .unwrap_or(0)
-                * 1024;
-            Some(Member { pid, pss, threads })
-        })
+        .filter_map(|pid| Some((pid, proc_stat(pid)?)))
         .collect()
+}
+
+/// The memory of `pid`: PSS from `smaps_rollup`, else RSS from `statm`. `None` when neither can
+/// be read while the process still exists; a process that is gone counts as 0.
+fn memory_of(pid: i32) -> Option<u64> {
+    let kib = |text: &str| -> Option<u64> {
+        text.lines()
+            .find_map(|line| line.strip_prefix("Pss:"))?
+            .trim()
+            .trim_end_matches("kB")
+            .trim()
+            .parse()
+            .ok()
+    };
+    if let Some(pss) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
+        .ok()
+        .and_then(|text| kib(&text))
+    {
+        return Some(pss * 1024);
+    }
+    if let Some(pages) = std::fs::read_to_string(format!("/proc/{pid}/statm"))
+        .ok()
+        .and_then(|text| text.split_whitespace().nth(1)?.parse::<u64>().ok())
+    {
+        return Some(pages * rustix::param::page_size() as u64);
+    }
+    if std::path::Path::new(&format!("/proc/{pid}")).exists() {
+        None
+    } else {
+        Some(0)
+    }
 }
 
 #[cfg(test)]
@@ -450,15 +596,18 @@ mod tests {
     }
 
     #[test]
-    fn this_process_is_found_in_its_group() {
-        let pgid = rustix::process::getpgid(None)
-            .unwrap()
-            .as_raw_nonzero()
-            .get();
+    fn this_process_is_in_the_table_with_its_memory() {
         let me = i32::try_from(std::process::id()).unwrap();
-        let members = group_members(pgid);
-        let own = members.iter().find(|member| member.pid == me).unwrap();
+        let table = proc_table();
+        let own = table.get(&me).unwrap();
         assert!(own.threads >= 1);
-        assert!(own.pss > 0);
+        assert_eq!(
+            own.pgrp,
+            rustix::process::getpgid(None)
+                .unwrap()
+                .as_raw_nonzero()
+                .get()
+        );
+        assert!(memory_of(me).is_some_and(|bytes| bytes > 0));
     }
 }

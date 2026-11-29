@@ -459,6 +459,159 @@ async fn the_fallback_poll_stops_a_tree_past_its_cap() {
     }
 }
 
+/// Group caps a mechanism cannot enforce are reported, never dropped silently.
+#[tokio::test]
+async fn unenforced_group_caps_are_reported() {
+    let caps = Caps {
+        memory_bytes: Some(1 << 30),
+        processes: Some(64),
+        tasks: Some(512),
+        ..Caps::default()
+    };
+    let mut all = vec![limits("groups")];
+    #[cfg(target_os = "linux")]
+    all.push(Some(fallback(caps)));
+    for limits in all.into_iter().flatten() {
+        limits.set_session("s", caps).unwrap();
+        let kinds: &[Limit] = match limits.mechanism() {
+            imperium_limits::Mechanism::Job => &[Limit::Tasks],
+            imperium_limits::Mechanism::Cgroup => &[Limit::Processes],
+            _ => &[Limit::Memory, Limit::Processes, Limit::Tasks],
+        };
+        let mut expected = Vec::new();
+        for group in ["session:s", "total"] {
+            for kind in kinds {
+                expected.push((group.to_owned(), *kind));
+            }
+        }
+        let mut found = limits.not_enforced_groups();
+        found.sort_by_key(|(group, kind)| (group.clone(), kind.as_str()));
+        expected.sort_by_key(|(group, kind)| (group.clone(), kind.as_str()));
+        assert_eq!(found, expected, "{}", limits.mechanism().as_str());
+    }
+}
+
+/// The fallback's limits (Linux without a subtree), with `total` as the total's caps.
+#[cfg(target_os = "linux")]
+fn fallback(total: Caps) -> Limits {
+    Limits::new(Config {
+        total,
+        launcher: Some(launcher()),
+        ..Config::default()
+    })
+    .unwrap()
+}
+
+/// Every Unix mechanism this host has: the cgroup (when the subtree is there) and the fallback
+/// on Linux, the poll on macOS.
+#[cfg(unix)]
+fn unix_mechanisms(test: &str) -> Vec<Limits> {
+    let mut all: Vec<Limits> = limits(test).into_iter().collect();
+    #[cfg(target_os = "linux")]
+    all.push(fallback(Caps::default()));
+    all
+}
+
+/// F2: descendants stay capped after the main process exits (`cmd & exit`). Two 192 MiB holders
+/// outlive their shell under a 256 MiB cap; the unit's tree is stopped and `finished` says so.
+#[cfg(unix)]
+#[tokio::test]
+async fn descendants_stay_capped_after_the_main_process_exits() {
+    let _serial = SERIAL.lock().await;
+    for limits in unix_mechanisms("linger") {
+        let caps = Caps {
+            memory_bytes: Some(256 * MIB),
+            ..Caps::default()
+        };
+        let script =
+            format!("{PROBE} alloc 32 192 --hold 30 & {PROBE} alloc 32 192 --hold 30 & exit 0");
+        let mut command = limits.command(spec(caps), "sh").unwrap();
+        command.args(["-c", &script]);
+        let mut unit = command.spawn().unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(10), unit.ended())
+            .await
+            .expect("the shell ended");
+        // The cgroup may stop the tree before the shell is reaped; otherwise the shell exits 0.
+        assert!(
+            matches!(ended, Ending::Exited(status) if status.success())
+                || matches!(ended, Ending::Limited { .. }),
+            "{ended:?}"
+        );
+        let finished = tokio::time::timeout(Duration::from_secs(30), unit.finished())
+            .await
+            .expect("the lingering tree was stopped");
+        assert!(
+            matches!(
+                finished,
+                Ending::Limited {
+                    limit: Limit::Memory,
+                    ..
+                }
+            ),
+            "{}: {finished:?}",
+            limits.mechanism().as_str()
+        );
+    }
+}
+
+/// F3: a descendant that leaves the process group (`setsid`) is still counted by the polls.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_descendant_that_leaves_the_group_is_still_counted() {
+    let _serial = SERIAL.lock().await;
+    for limits in unix_mechanisms("setsid") {
+        let caps = Caps {
+            memory_bytes: Some(256 * MIB),
+            ..Caps::default()
+        };
+        let script = format!(
+            "{PROBE} alloc 32 192 --setsid --hold 30 & {PROBE} alloc 32 192 --setsid --hold 30 & wait"
+        );
+        let mut command = limits.command(spec(caps), "sh").unwrap();
+        command.args(["-c", &script]);
+        let mut unit = command.spawn().unwrap();
+        let finished = tokio::time::timeout(Duration::from_secs(30), unit.finished())
+            .await
+            .expect("the tree was stopped");
+        assert!(
+            matches!(
+                finished,
+                Ending::Limited {
+                    limit: Limit::Memory,
+                    ..
+                }
+            ),
+            "{}: {finished:?}",
+            limits.mechanism().as_str()
+        );
+    }
+}
+
+/// F4: two units prepared in one root before either starts both start (the sweep of empty unit
+/// cgroups leaves this daemon's own alone).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn units_prepared_together_both_start() {
+    let _serial = SERIAL.lock().await;
+    let Some(limits) = limits("prepared") else {
+        return;
+    };
+    let mut first = limits.command(spec(Caps::default()), PROBE).unwrap();
+    first.args(["sleep", "0"]);
+    let mut second = limits.command(spec(Caps::default()), PROBE).unwrap();
+    second.args(["sleep", "0"]);
+    let mut units = vec![second.spawn().unwrap(), first.spawn().unwrap()];
+    for unit in &mut units {
+        let ending = tokio::time::timeout(Duration::from_secs(10), unit.ended())
+            .await
+            .unwrap();
+        assert!(
+            matches!(ending, Ending::Exited(status) if status.success()),
+            "{ending:?}"
+        );
+    }
+}
+
 #[cfg(windows)]
 mod windows {
     use super::*;
@@ -530,6 +683,38 @@ mod windows {
         kill(pid);
         assert!(!inside.unwrap(), "the control's child did not break away");
         println!("MEASURE breakaway control=broke_away");
+    }
+
+    /// Nested-job attribution: two units in the total; the one past its own cap is stopped as
+    /// `memory`, and the other goes on.
+    #[tokio::test]
+    async fn a_unit_limit_stops_only_that_unit() {
+        let _serial = SERIAL.lock().await;
+        let limits = limits("attribution").unwrap();
+        let mut other = Probe::start(
+            &limits,
+            spec(Caps::default()),
+            &["alloc", "16", "64", "--hold", "60"],
+        );
+        other.wait_for("holding", Duration::from_secs(30)).await;
+        let caps = Caps {
+            memory_bytes: Some(256 * MIB),
+            ..Caps::default()
+        };
+        let mut bomb = Probe::start(&limits, spec(caps), &["alloc", "64", "1024"]);
+        let ending = bomb.ended(Duration::from_secs(60)).await;
+        assert!(
+            matches!(ending, Ending::Limited { limit: Limit::Memory, value, .. } if value == 256 * MIB),
+            "{ending:?}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), other.unit.ended())
+                .await
+                .is_err(),
+            "the other unit was stopped too"
+        );
+        other.unit.stop();
+        let _ = other.ended(Duration::from_secs(10)).await;
     }
 
     /// L2: the nesting order holds (a unit's process is in its unit, session and total jobs),
