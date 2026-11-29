@@ -231,8 +231,12 @@ next program takes; it is still used once. Stage 1 measures cold start (A4).
   `SeChangeNotifyPrivilege`) at **Low** integrity, in an **AppContainer** with no capabilities
   (stage 1c), assigns it to a Job Object (memory limit at twice `script_memory_mb`,
   active-process limit 1, kill-on-job-close, no breakaway, UI restrictions), and only then resumes
-  it. Its environment is empty and its working folder an empty low-integrity folder the container
-  may read. It inherits nothing: the daemon opens the three pipe ends (stdin, stdout and stderr)
+  it. Its environment holds only the five folder variables an AppContainer launch needs
+  (`APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP`, `USERPROFILE`; without them `CreateProcessAsUserW`
+  fails with `ERROR_ENVVAR_NOT_FOUND`), which the launch rewrites to the container's own folder
+  under `%LOCALAPPDATA%\Packages`; they name folders, not secrets, and nothing else of the
+  daemon's environment is passed (stage 1c; 1b's environment was empty). Its working folder is an
+  empty low-integrity folder the container may read. It inherits nothing: the daemon opens the three pipe ends (stdin, stdout and stderr)
   non-inheritable, duplicates them into the suspended worker with `DuplicateHandle` and writes them
   as its standard handles (stage 1c, replacing 1b's inheritable ends and handle list, N6), so no
   handle the daemon holds is ever inheritable.
@@ -246,7 +250,11 @@ next program takes; it is still used once. Stage 1 measures cold start (A4).
   the config files that hold MCP servers' environment variables and headers in plain text. The
   label is applied when a new environment is added. The daemon reads each folder's own label
   first and sets the inheritable label (and re-propagates it to existing children) only when it
-  is missing or different, so a normal start costs a few reads. The worker's Low working folder
+  is missing or different, so a normal start costs a few reads. Because the label does not stop
+  an AppContainer process (stage 1c, below), the daemon also **closes each of these folders' access
+  lists to every container**: the list is protected from inheritance, keeps its entries and drops
+  every allow entry for a container SID (`ALL APPLICATION PACKAGES`, a package or a capability
+  SID), so nothing in them, created now or later, names the worker's container. The worker's Low working folder
   is created outside the labelled folders (under the user's Low temporary folder) and carries an
   explicit Low label. If a file or folder in the labelled folders cannot be labelled (one the user
   does not own), code mode fails closed and the setting names the path. The daemon's named pipe
@@ -585,7 +593,7 @@ boundaries as `tool_loading` does. The default is `off` until stage 6, then `aut
 | Capability through the bindings | Every inner call is `run_tool`: same refusals, rules, hooks, approvals as direct calls; script-refused set (C4) | A program chains read-then-send in one model step (read a secret, `web_fetch` a URL with it in the query). Today the model can do the same in two steps; code mode removes the pause between them, not a check. Auto mode does not settle inner sends, writes or commands (C4); the desktop shows each inner call live |
 | Prompt injection from tool results | **The control is per-call dispatch**: whatever a program does, each call it makes is judged on its own name and actual arguments by the same rules, hooks and approvals as a direct call, and the stricter auto-mode rule for inner sends, writes and commands (C4). Removing `eval` and `exec` (A2) is hygiene, not a boundary: without them a program can still pass tool output on as data. The printed output enters the context as a tool result with the existing untrusted-data framing | **Data to arguments**: a value from one result (an injected URL, path or command) can become a later call's argument without the model reading it. Each such call is still judged, and in auto mode it is asked rather than classified, but a person approving it sees only the final arguments. The tests that a renamed or aliased tool cannot bypass a refusal stay (stage 2, stage 5) |
 | Resource exhaustion | C5 budgets; memory limit in the worker plus an OS limit (Linux, Windows; none on macOS, C1); at most `script_workers` workers; code length cap; output cap; `request_timeout` | Many programs at once queue for workers, bounded by each wall budget |
-| Secrets | Worker environment cleared, so no `GH_TOKEN`, API keys or daemon token; no file access on Linux and macOS; on Windows an AppContainer (stage 1c), so nothing the user's access lists do not open to every container, and an inheritable `NO_READ_UP` label on the data, config, sessions and scratch folders; files reach the program only through `read_file` and its path checks | Windows: a file whose access list opens it to every AppContainer (`ALL APPLICATION PACKAGES`, as under `Program Files` and `Windows`) is readable after an escape, including one moved into a labelled folder from such a place (below). The keyring is closed: the stage 1c test shows the container's `CredReadW` fails |
+| Secrets | Worker environment cleared (on Windows only the five folder variables the AppContainer launch needs, pointed at the container's folder), so no `GH_TOKEN`, API keys or daemon token; no file access on Linux and macOS; on Windows an AppContainer (stage 1c), so nothing the user's access lists do not open to every container, and an inheritable `NO_READ_UP` label on the data, config, sessions and scratch folders; files reach the program only through `read_file` and its path checks | Windows: a file whose access list opens it to every AppContainer (`ALL APPLICATION PACKAGES`, as under `Program Files` and `Windows`) is readable after an escape, including one moved into a labelled folder from such a place (below). The keyring is closed: the stage 1c test shows the container's `CredReadW` fails |
 | Network | None inside the interpreter; Linux and macOS confinement deny it; on Windows the AppContainer has no network capability (loopback included); web tools go through their own rules | None beyond a container escape |
 | Denial through approvals | A program that asks 40 times is bounded by `script_calls`, and a denial is an ordinary error the program sees | The user sees up to 40 prompts. Approve-for-session works as today |
 
@@ -595,11 +603,15 @@ Mitigation (C1, root decisions on F3 and N2; stage 1c): a restricted, Low-integr
 AppContainer with no capabilities, so the worker cannot write the user's files, registry or
 medium-integrity processes, and cannot read or open anything whose access list does not name its
 package SID or `ALL APPLICATION PACKAGES`; a Job Object (memory, one process, no breakaway, kill on
-close, UI limits); an empty environment and folder; only its three pipes (stdin, stdout, stderr),
+close, UI limits); an environment of only the five folder variables an AppContainer launch needs
+(`APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP`, `USERPROFILE`, which the launch points at the
+container's own folder) and an empty working folder; only its three pipes (stdin, stdout, stderr),
 duplicated into it while it is suspended (N6, stage 1c; on Linux and macOS the worker closes every
 other descriptor, F1); and one inheritable Medium `NO_READ_UP` label on the data folder, the config
-folder and every environment's sessions and scratch folders, set once code mode is enabled.
-Everything Imperium keeps there is unreadable to a Low process whatever its name or age: the
+folder and every environment's sessions and scratch folders, set once code mode is enabled, with
+those folders' access lists protected and closed to every container SID (the label alone does not
+stop an AppContainer process, stage 1c). Everything Imperium keeps there is unreadable to the
+worker whatever its name or age: the
 endpoint file and token, the encrypted secret store and its key, journals, results, history, logs,
 memory, attachments, and the plaintext MCP environment variables and headers in the config files.
 The daemon's named pipe keeps its Medium `NO_WRITE_UP` label, so a Low process cannot connect, and
@@ -607,8 +619,9 @@ the loopback listener needs the token it cannot read and is closed to the contai
 
 **The OS keyring.** On Windows the keychain backend is Credential Manager. Stage 1b found that a
 Low worker outside a container *can* `CredReadW` the user's entries. Stage 1c moved the worker
-into an AppContainer, and its test shows the container's `CredReadW` of a test entry in the CI
-runner's own store fails, so Imperium's keyring secrets are out of the worker's reach. The
+into an AppContainer, and its test asserts that the container's `CredReadW` of a generic test
+entry written into the CI runner's own store fails (CI on `windows-latest`: `cred_read=denied
+(Access is denied. (os error 5))`, `KEYRING container_read=denied`), so Imperium's keyring secrets are out of the worker's reach. The
 condition this section set on the stage 6 default change ("until the secrets are moved out of
 reach of Low processes or the worker moves to an AppContainer") is met. **What still blocks the
 stage 6 default change** is only S2: the stage 4 independent security review must pass, and
@@ -628,7 +641,14 @@ moved into its folders from such a place (a moved file keeps its old descriptor,
 cannot read the user's documents, projects, SSH keys, browser profiles or other tools' tokens,
 Imperium's labelled folders or its keyring entries; it cannot write the user's files, start
 processes, reach the network or drive the daemon. It can use CPU and memory up to the job's
-limits. The risk is accepted because:
+limits. **The container's own folder is shared**: every worker runs in the one AppContainer
+`Imperium.ScriptWorker`, and the folder variables point it at that container's folder
+(`%LOCALAPPDATA%\Packages\imperium.scriptworker\AC`, with its `Temp`), which Windows makes
+writable by the container and which outlives each run. An escaped program can leave files there
+that a later program reads (another session's, another model's): a channel between programs and a
+place to persist across runs, holding only what escaped programs wrote; the daemon writes nothing
+there. The variable values also show the user's profile path (and so the account name). The risk
+is accepted because:
 
 1. An escape needs a memory-safety bug in Monty's VM followed by native code execution. Monty has
    no C dependencies and no FFI, implements no file, network or process operation, and has a
@@ -641,7 +661,9 @@ limits. The risk is accepted because:
    fails closed when any of them cannot be applied.
 
 Revisit (an LPAC worker, or Monty's WebAssembly runtime under wasmtime on Windows) if the stage 4
-review finds a practical escape or asks for LPAC, or if a Monty escape advisory is published.
+review finds a practical escape or asks for LPAC, or if a Monty escape advisory is published. The
+shared container folder can be closed later by a container per program (a fresh name, its profile
+deleted when the program ends) or by emptying the folder before each launch; stage 4 decides.
 
 ### C10. Evaluations
 
@@ -1049,6 +1071,19 @@ Built:
   it was. Nothing calls `enable` yet: stage 2 calls it at start when `harness.code_mode` is not
   `off`, and when the setting is turned on. Until then `labels::status` reports the folders
   unlabelled, which no caller reaches, since nothing starts a worker.
+- **The folder variables** (`windows/launch.rs`, `CONTAINER_VARIABLES`). An AppContainer launch
+  needs `APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP` and `USERPROFILE` in the block (it fails with
+  `ERROR_ENVVAR_NOT_FOUND` without them, so 1b's empty environment no longer works) and rewrites
+  the folder variables to the container's folder (in CI the probe sees `LOCALAPPDATA` as
+  `...\Packages\imperium.scriptworker\AC` and `TEMP` as its `Temp`). The block holds those five,
+  with the daemon's values, and nothing else; the probe asserts that every variable it sees is
+  one of them. They name folders, not secrets, but show the user's profile path.
+- **The daemon's folders closed to containers** (`windows/labels.rs`, `windows/appcontainer.rs`
+  `close_to_containers`). Labelling a folder also protects its access list from inheritance,
+  keeps its entries (inherited ones made its own) and drops every allow entry for a container SID;
+  `labels::apply` then reads every file and folder back and fails, naming the path, when one lacks
+  the label or still has an entry that lets a container in. A folder that already carries both is
+  only read.
 - **The moved-in residual** is documented in 05 and C9; no re-label sweep was added (below).
 
 Tests (Windows, `tests/windows_confinement.rs` and `tests/confinement.rs`, CI): the probe reports
@@ -1065,11 +1100,28 @@ footprint. `imperium-core`: nothing is labelled until code mode is enabled.
 
 Findings and decisions:
 
-- **The keyring is closed (C9).** The container's `CredReadW` fails, so the stage 6 condition on
-  the keyring is met; what still blocks the default change is S2 (the stage 4 review) and stages
+- **The label does not stop the AppContainer.** In CI the container, at Low, read every file under
+  the Medium `NO_READ_UP` label when the files' access lists granted its package SID (the label
+  tests grant it on the folder above, as a folder open to every container would), while a plain
+  Low process was refused the same files in stage 1b. An inheritable entry denying `ALL
+  APPLICATION PACKAGES` all access, tried next, did not stop it either. What the container is
+  refused is any file whose access list names no container SID, so the daemon's folders now name
+  none (built above), and the label stays for a Low process outside a container. The label tests
+  are unchanged and pass.
+- **The container runs with strict handle checks** (`strict_handles=yes` in the probe). Using a
+  value that is not an open handle raises `STATUS_INVALID_HANDLE`, which the job's
+  die-on-unhandled-exception limit turns into the process's exit code: the probe's check that it
+  holds no handle the test made inheritable exited `0xC0000008` until it looked the value up in its
+  own handle table first. The duplicated pipe ends were not the cause: the probe's standard output
+  reached the test in full in the failing runs. The worker needs no change (it uses only its
+  standard handles), and an escaped program that guesses at handle values ends itself.
+- **The keyring is closed (C9).** The container's `CredReadW` fails (asserted in CI), so the stage
+  6 condition on the keyring is met; what still blocks the default change is S2 (the stage 4 review) and stages
   2 to 5.
 - **Restricting SIDs were not tried**: the AppContainer, first in preference, works with the
   existing launch. LPAC was not adopted (system grants that vary by release); stage 4 decides.
+- **The container's folder is shared between programs** (C9's accepted residual): one container
+  name for every worker, whose folder outlives each run and is writable by the container.
 - **No re-label sweep at launch.** A file moved into a labelled folder keeps its old descriptor.
   With the container, such a file is readable by an escaped worker only if its old access list
   opened it to every AppContainer; one moved from the user's own folders stays closed. A sweep

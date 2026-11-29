@@ -1500,7 +1500,10 @@ wired into the engine. Every bundle and CLI package already carries the worker.
   the Administrators group deny-only) at Low integrity, in an AppContainer with no capabilities
   (`Imperium.ScriptWorker`, a profile made once per user), in a job object (memory at twice the
   budget, one process, no breakaway, killed when the job closes, every UI restriction), with an
-  empty environment and an empty working folder labelled Low outside Imperium's folders. It
+  environment of only the five folder variables an AppContainer launch needs (`APPDATA`,
+  `LOCALAPPDATA`, `TEMP`, `TMP`, `USERPROFILE`, which the launch points at the container's own
+  folder; it fails without them), and an empty working folder labelled Low outside Imperium's
+  folders. It
   inherits no handle at all: the daemon opens the three pipe ends non-inheritable, duplicates them
   into the suspended worker and writes them as its standard handles, so no handle the daemon holds
   is ever inheritable by another process it starts. Only then does its thread run. The worker
@@ -1519,8 +1522,13 @@ wired into the engine. Every bundle and CLI package already carries the worker.
     them elsewhere), and again where the working folders move. It does this only once code mode is
     enabled (from stage 2, when `harness.code_mode` is on at start or is turned on), not on every
     start. Files and environments made later inherit it, and so does a file written beside and
-    renamed over (the atomic-write pattern). A folder already labelled is only read. When a file in
-    them cannot take the label, code mode is unavailable and the reason names the file.
+    renamed over (the atomic-write pattern). The label does not stop a process in an AppContainer
+    (it read labelled files whose access list let its container in), so the daemon also protects
+    each of these folders' access lists from inheritance and removes every entry that lets an
+    AppContainer in (`ALL APPLICATION PACKAGES`, a package or a capability SID); what they hold,
+    then and later, inherits no such entry. A folder already labelled and closed is only read.
+    When a file in them cannot take the label or still lets a container in, code mode is
+    unavailable and the reason names the file.
   - **Residual: a file moved in keeps its old descriptor.** A file *moved* (renamed) into a
     labelled folder from elsewhere on the same volume keeps the security descriptor it had: no
     label, and the access list of where it came from. The worker can read it only if that old
@@ -1529,9 +1537,13 @@ wired into the engine. Every bundle and CLI package already carries the worker.
     daemon does not sweep its folders to relabel such files before each program: the walk would
     cost a pass over every file in the data folder per program, and the container already closes
     the files a move from the user's folders brings.
+  - **Residual: the container's folder is shared.** Every worker runs in the one container, whose
+    folder (`%LOCALAPPDATA%\Packages\imperium.scriptworker\AC`, where the folder variables point)
+    is writable by it and outlives each run, so an escaped program can leave files there for a
+    later program to read. It holds only what escaped programs wrote.
   What remains after an escape from the interpreter on Windows (reading a file an access list
-  opens to every container, CPU and memory up to the job's limits) is the accepted risk the plan
-  records ([C9](plans/code-mode.md#windows-confinement-mitigation-and-accepted-risk)).
+  opens to every container, the shared container folder, CPU and memory up to the job's limits)
+  is the accepted risk the plan records ([C9](plans/code-mode.md#windows-confinement-mitigation-and-accepted-risk)).
 - **The driver** is `crates/imperium-script`. It refuses a program that names `eval` or `exec`
   before any worker starts (hygiene, not a boundary: every host effect still passes through
   dispatch). It starts one worker per program, accepts only the events of the plan's allowlist
