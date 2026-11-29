@@ -252,9 +252,11 @@ next program takes; it is still used once. Stage 1 measures cold start (A4).
   first and sets the inheritable label (and re-propagates it to existing children) only when it
   is missing or different, so a normal start costs a few reads. Because the label does not stop
   an AppContainer process (stage 1c, below), the daemon also **closes each of these folders' access
-  lists to every container**: the list is protected from inheritance, keeps its entries and drops
-  every allow entry for a container SID (`ALL APPLICATION PACKAGES`, a package or a capability
-  SID), so nothing in them, created now or later, names the worker's container. The worker's Low working folder
+  lists to the worker's container**: the list is protected from inheritance, keeps its entries and
+  drops every allow entry for `ALL APPLICATION PACKAGES`, `ALL RESTRICTED APPLICATION PACKAGES` or the worker's own package SID, so nothing in them, created
+  now or later, lets the worker in. Another container's grant is kept: the CAS container's read
+  and execute on its runtime folder under the data folder (plan cas-mcp) does not reach the
+  worker, and stripping it would make CAS depend on which was set up first. The worker's Low working folder
   is created outside the labelled folders (under the user's Low temporary folder) and carries an
   explicit Low label. If a file or folder in the labelled folders cannot be labelled (one the user
   does not own), code mode fails closed and the setting names the path. The daemon's named pipe
@@ -609,9 +611,10 @@ container's own folder) and an empty working folder; only its three pipes (stdin
 duplicated into it while it is suspended (N6, stage 1c; on Linux and macOS the worker closes every
 other descriptor, F1); and one inheritable Medium `NO_READ_UP` label on the data folder, the config
 folder and every environment's sessions and scratch folders, set once code mode is enabled, with
-those folders' access lists protected and closed to every container SID (the label alone does not
-stop an AppContainer process, stage 1c). Everything Imperium keeps there is unreadable to the
-worker whatever its name or age: the
+those folders' access lists protected and closed to the worker's container (the label alone does
+not stop an AppContainer process, stage 1c). Everything Imperium writes or copies there is
+unreadable to the worker whatever its name or age (a file *moved* in keeps its old descriptor,
+below): the
 endpoint file and token, the encrypted secret store and its key, journals, results, history, logs,
 memory, attachments, and the plaintext MCP environment variables and headers in the config files.
 The daemon's named pipe keeps its Medium `NO_WRITE_UP` label, so a Low process cannot connect, and
@@ -1080,20 +1083,32 @@ Built:
   one of them. They name folders, not secrets, but show the user's profile path.
 - **The daemon's folders closed to containers** (`windows/labels.rs`, `windows/appcontainer.rs`
   `close_to_containers`). Labelling a folder also protects its access list from inheritance,
-  keeps its entries (inherited ones made its own) and drops every allow entry for a container SID;
-  `labels::apply` then reads every file and folder back and fails, naming the path, when one lacks
-  the label or still has an entry that lets a container in. A folder that already carries both is
-  only read.
+  keeps its entries (inherited ones made its own) and drops every allow entry for `ALL APPLICATION PACKAGES`, `ALL RESTRICTED APPLICATION PACKAGES` or the worker's own package SID
+  (another container's, such as the CAS container's grant on its runtime folder, is
+  kept); with no access list at all, or nothing left, the list becomes full control for the owner,
+  `SYSTEM`, the Administrators and the daemon's user, so nobody is locked out. When it sets a
+  folder, `labels::apply` reads every file and folder back and fails, naming the path, when one
+  lacks the label or still lets the worker's container in. A folder whose own label and access
+  list are already set is only read, itself: an entry added later to a file inside it (by hand,
+  say) is not noticed until the folder is set again, and stage 4 decides whether a start should
+  walk the folders. `code_mode` marks labelling as under way (`labels::begin`) before its thread
+  starts, so `labels::status` refuses workers while a moved root is being labelled.
+- **The worker refuses capabilities**: besides `TokenIsAppContainer`, it checks that
+  `TokenCapabilities` is empty (`capabilities=0`).
 - **The moved-in residual** is documented in 05 and C9; no re-label sweep was added (below).
 
 Tests (Windows, `tests/windows_confinement.rs` and `tests/confinement.rs`, CI): the probe reports
-`appcontainer=yes` and `privileges=change-notify-only`; it cannot read a user-only file outside
-the labelled folders, while a control file opened to the container is readable; its
+`appcontainer=yes`, `capabilities=0` and `privileges=change-notify-only`; its only file handles
+at start are its three pipe ends (and its working folder's); it cannot read a user-only file
+outside the labelled folders, while a control file opened to the container is readable; its
 `CredReadW` of a generic test entry written into the CI runner's own Credential Manager fails;
-its loopback `connect` fails; `CREATE_BREAKAWAY_FROM_JOB` fails with `ERROR_ACCESS_DENIED` and its
-job's limits allow no breakaway (N1); it holds no handle the test made inheritable before the
-launch. The label tests open their folders to the container first, so their denials are the
-label's. A user-only file moved into a labelled folder is not readable; a file moved in from a
+with `SystemRoot` set (so Winsock starts, as an escaped program could arrange) its `connect` fails
+with `WSAEACCES` (10013), both to the test's loopback listener and to an address outside the
+machine; `CREATE_BREAKAWAY_FROM_JOB` fails with `ERROR_ACCESS_DENIED` and its job's limits allow no
+breakaway (N1); it holds no handle the test made inheritable before the launch. The label tests
+open their folders to the container first, as a folder open to every container would be; their
+denials come from the access lists `labels::apply` closes, not from the label (below). A user-only
+file moved into a labelled folder is not readable; a file moved in from a
 folder opened to the container is, and is logged as the residual. The forced-failure test covers
 the two new launch stages and the new worker check. macOS: the watchdog test runs against the
 footprint. `imperium-core`: nothing is labelled until code mode is enabled.
@@ -1105,8 +1120,8 @@ Findings and decisions:
   tests grant it on the folder above, as a folder open to every container would), while a plain
   Low process was refused the same files in stage 1b. An inheritable entry denying `ALL
   APPLICATION PACKAGES` all access, tried next, did not stop it either. What the container is
-  refused is any file whose access list names no container SID, so the daemon's folders now name
-  none (built above), and the label stays for a Low process outside a container. The label tests
+  refused is any file whose access list names none of its SIDs, so the daemon's folders now name
+  none of them (built above), and the label stays for a Low process outside a container. The label tests
   are unchanged and pass.
 - **The container runs with strict handle checks** (`strict_handles=yes` in the probe). Using a
   value that is not an open handle raises `STATUS_INVALID_HANDLE`, which the job's
@@ -1120,6 +1135,10 @@ Findings and decisions:
   2 to 5.
 - **Restricting SIDs were not tried**: the AppContainer, first in preference, works with the
   existing launch. LPAC was not adopted (system grants that vary by release); stage 4 decides.
+- **The network evidence of 1b was not a refusal.** 1b's `connect` failed with
+  `WSAEPROVIDERFAILEDINIT` (10106): Winsock did not start because the environment had no
+  `SystemRoot`, which an escaped program can set itself. The probe now sets it first, and the test
+  requires `WSAEACCES` (10013), the container's own refusal.
 - **The container's folder is shared between programs** (C9's accepted residual): one container
   name for every worker, whose folder outlives each run and is writable by the container.
 - **No re-label sweep at launch.** A file moved into a labelled folder keeps its old descriptor.

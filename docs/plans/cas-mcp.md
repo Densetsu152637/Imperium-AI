@@ -495,7 +495,11 @@ is denied.
 
 Killing the launcher (`kill_on_drop` in `imperium-mcp`) closes the job and kills the tree. File
 access is granted at setup by ACL: read and execute on the environment root for the container's
-SID only. User folders grant nothing to AppContainers, so the home folder, workspaces and `<data>`
+SID only. The environment root is under `<data>`, which code mode closes to its own worker's
+container (code-mode plan, stage 1c): code mode strips only `ALL APPLICATION PACKAGES`, `ALL
+RESTRICTED APPLICATION PACKAGES` and the worker's package SID, so this grant to the CAS
+container's SID survives whichever is set up first; it must stay a grant to that SID, not to
+`ALL APPLICATION PACKAGES`. User folders grant nothing to AppContainers, so the home folder, workspaces and `<data>`
 are unreadable.
 
 **Where the unsafe code lives (F1).** The workspace forbids `unsafe` (`Cargo.toml`,
