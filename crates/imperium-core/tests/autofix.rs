@@ -258,7 +258,7 @@ async fn statuses_of(
     let fixing =
         tokio::spawn(async move { imperium_core::fix_ci(&daemon, &github, &watch, &pr).await });
     let mut statuses = Vec::new();
-    let mut last = String::new();
+    let mut last: String;
     loop {
         let notification = tokio::time::timeout(Duration::from_secs(30), announcements.recv())
             .await
