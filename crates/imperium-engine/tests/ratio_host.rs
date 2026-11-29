@@ -432,9 +432,12 @@ fn every_engine_operation_of_consuls_program_is_answered() {
 
 // ---- Ratio's frame cases ----
 
+/// A host the fixture made, as the suite holds it and as it is.
+type Made = (Arc<dyn Host>, Arc<RatioHost>);
+
 struct ImperiumFixture {
     runtime: tokio::runtime::Runtime,
-    made: Mutex<Vec<(Arc<dyn Host>, Arc<RatioHost>)>>,
+    made: Mutex<Vec<Made>>,
 }
 
 impl ImperiumFixture {
