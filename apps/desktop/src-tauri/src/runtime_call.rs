@@ -33,7 +33,7 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 26] = [
+const METHODS: [&str; 27] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
@@ -51,6 +51,7 @@ const METHODS: [&str; 26] = [
     "approvals.respond",
     "session.respond",
     "session.answer",
+    "session.create",
     "session.control",
     "permissions.set",
     "permissions.add_rule",

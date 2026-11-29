@@ -133,7 +133,7 @@ use imperium_protocol::workspaces::{
 };
 
 mod access;
-#[cfg(feature = "testing")]
+#[cfg(any(test, feature = "testing"))]
 pub use access::treat_every_caller_as_the_user_for_tests;
 mod config;
 mod connectors;
@@ -1250,6 +1250,66 @@ mod tests {
             json!({"key": "permissions.mode", "value": "ask"}),
         ));
         assert_eq!(error_code(&set), None, "{:?}", set.response);
+    }
+
+    /// A plain `session.create` stays open to anyone (it starts in the configured mode under the
+    /// user's rules, and every answer in it is the user's own), and a mode or profile named in
+    /// the request is ignored. One in an environment whose own permissions allow more (an allow
+    /// rule, a path grant) is the user's own call: a token holder gets `-32005` and no session.
+    #[test]
+    fn a_session_in_a_wider_environment_is_the_users_own() {
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let state = Arc::clone(&user.state);
+        let mut loopback = Connection::new(Arc::clone(&state));
+        loopback.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        let plain = tempfile::tempdir().unwrap();
+        let created = result_of(&loopback.handle_text(&request(
+            2,
+            SessionCreate::NAME,
+            json!({"project_dir": plain.path(), "permission_mode": "full",
+                   "permissions": {"grants": [], "rules": [{"tool": "*", "action": "allow"}]}}),
+        )));
+        let session = created["session_id"].as_str().unwrap().to_string();
+        let listed = result_of(&user.handle_text(&request(3, SessionList::NAME, json!({}))));
+        let row = listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["session_id"] == session.as_str())
+            .unwrap()
+            .clone();
+        assert_eq!(
+            row["permission_mode"],
+            state.settings().permissions.mode.as_str()
+        );
+
+        let wide = tempfile::tempdir().unwrap();
+        let env = result_of(&user.handle_text(&request(
+            4,
+            EnvironmentCreate::NAME,
+            json!({"name": "Wide", "folders": [wide.path()],
+                   "permissions": {"grants": [], "rules": [{"tool": "*", "action": "allow"}]}}),
+        )));
+        let env_id = env["id"].as_str().unwrap().to_string();
+        let before = state.sessions().len();
+        for params in [
+            json!({"environment_id": env_id}),
+            json!({"project_dir": wide.path()}),
+        ] {
+            let refused = loopback.handle_text(&request(5, SessionCreate::NAME, params.clone()));
+            assert_eq!(error_code(&refused), Some(codes::FORBIDDEN), "{params}");
+        }
+        assert_eq!(state.sessions().len(), before, "no session was started");
+        let mine = user.handle_text(&request(
+            6,
+            SessionCreate::NAME,
+            json!({"environment_id": env_id}),
+        ));
+        assert_eq!(error_code(&mine), None, "{:?}", mine.response);
     }
 
     /// The user-only access calls: each hands out or changes a way into this machine.

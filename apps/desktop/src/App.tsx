@@ -158,7 +158,7 @@ import { useLaunchFocus, useWindows } from "./shared/useWindows";
 import { Badge } from "./components/Badge";
 import { IconButton } from "./components/IconButton";
 import { Menu } from "./components/Menu";
-import { userCaller } from "./daemon/userCall";
+import { userCaller, widensRules } from "./daemon/userCall";
 
 let migrating: Promise<EnvironmentInfo[]> | null = null;
 
@@ -694,7 +694,14 @@ export function App() {
       ...(subfolder ? { subfolder } : {}),
       ...(readOnly ? { read_only: true } : {}),
     };
-    const created = await client.call<SessionCreateResult>("session.create", params);
+    // A session in an environment whose own permissions allow more is the user's own call: the
+    // daemon answers it only on the app's own connection, which does not stay subscribed, so the
+    // webview subscribes itself afterwards.
+    const wide = widensRules(env.permissions);
+    const created = wide
+      ? await userCaller.call<SessionCreateResult>("session.create", params)
+      : await client.call<SessionCreateResult>("session.create", params);
+    if (wide) await client.call<SessionSubscribeResult>("session.subscribe", { session_id: created.session_id });
     known.current.add(created.session_id);
     // The rest of the summary arrives with the daemon's session.created notice.
     const summary: SessionSummary = {

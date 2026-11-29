@@ -50,12 +50,12 @@ pub(super) fn widening_setting(key: &str) -> bool {
 /// For tests in other crates that drive the daemon over loopback TCP standing in for the user's
 /// own command (the CLI's): every caller passes [`Connection::user_only`]. There is no such
 /// switch in a release build.
-#[cfg(feature = "testing")]
+#[cfg(any(test, feature = "testing"))]
 static EVERY_CALLER_IS_THE_USER: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Turns [`EVERY_CALLER_IS_THE_USER`] on or off, for the whole process.
-#[cfg(feature = "testing")]
+#[cfg(any(test, feature = "testing"))]
 pub fn treat_every_caller_as_the_user_for_tests(on: bool) {
     EVERY_CALLER_IS_THE_USER.store(on, std::sync::atomic::Ordering::SeqCst);
 }
