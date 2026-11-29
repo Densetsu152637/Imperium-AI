@@ -1,6 +1,8 @@
 # Plan: RatioHost, Ratio harnesses driving Imperium's agent loop
 
-Revision: 2026-11-29, revision 1, written against `experimental` at `16265aff` (last updated).
+Revision: 2026-11-29, revision 2 (plan-gate critique of #371: F1 to F8, the O2 gap and three
+improvements; the user's decisions on O5, O8 and O11), written against `experimental` at `16265aff`
+(last updated). Revision 1 was `96ae76de`.
 Status: planned; no stage started. Roadmap [item 58](../12-roadmap.md#next-in-order) (the
 harness switch), with [item 64](../12-roadmap.md#next-in-order) (Consul escalation) and
 [item 67](../12-roadmap.md#next-in-order) (Princeps and harness profiles). In Ratio's own
@@ -95,7 +97,8 @@ workspace inside the test, never against the user's files.
    Check: CI test (stage 1).
 3. Ratio's host contract suite (`ratio::host_tests`, feature `host-tests`) passes against
    `RatioHost`, and the framing vectors pass against Imperium's own framing helpers. Check: CI
-   (stages 1 to 3).
+   (`host_tests::frames` from stage 1, `run_all` from stage 3; the vectors of the helpers each
+   stage builds).
 4. No Ratio program reaches a tool, model or setting the native loop's agent could not reach in
    the same session: every call passes the frame's `CallScope`, the safety floor, deny rules,
    `user_only` checks, the mode and the isolation tier. Check: the twin tests of stage 3 (one per
@@ -327,8 +330,10 @@ event (Ratio verifies both in replay):
   returns: base instructions, safety instructions, policy, memory, skills and workflow layers),
   then `text` as a trusted section, framed by the vector-tested section rule.
 - `Replace(text)`: `text` is the whole system prompt, **only for a root or subagent entry from the
-  `std` or `user` source** (which includes the packages Imperium ships, [D7](#d7-package-sources-and-trust)).
-  A `Replace` from a plugin or project package fails the turn before any model call, with a notice
+  `std` or `user` source** (which includes the packages Imperium ships and files under
+  `<config>/harnesses/`, [D7](#d7-package-sources-and-trust)). **Decided (user, 2026-11-29).**
+  Plugin, project and path-loaded `project` packages may only `Append`: a `Replace` from one
+  fails the turn before any model call, with a notice
   naming the package; it is never downgraded to `Append`, because that would change the digest
   Ratio recorded ([D9](#d9-replace-from-less-trusted-sources)).
 - Neither kind changes authority: the tools, mode, rules and floor are enforced at dispatch
@@ -342,12 +347,18 @@ Imperium frames text itself in three places a Ratio turn sees: `context.append_t
 `context.append_task` (the user message and a subagent's brief), tool results appended by dispatch,
 and `Append` sections. Each uses one helper per Ratio framing rule, in a new
 `imperium-api::framing::ratio` module (defuse, label, `data` block, `task` block, section join),
-and a CI test runs every line of the pinned `conformance/framing/vectors.jsonl` against it (the
+and a CI test runs the lines of the pinned `conformance/framing/vectors.jsonl` against it (the
 vectors file is read from the `ratio-lang` source Cargo fetched, so it is always the pinned one).
+The test runs exactly the vector kinds whose helper exists, and lists the kinds it skips:
+stage 1 builds `defuse`, `label`, `data` and `task` (what `context.append_turn` and tool results
+need) and runs every vector of those kinds; stage 2 adds the section join for `Append` and runs
+the `render` vectors' system-join cases. The rest of `render` is Ratio's renderer, tested in
+Ratio's CI, and is not reimplemented here.
 The native loop moves onto the same helpers in stage 2, so that `native` and `std:default` frame
 identically, which Ratio's parity rule (R14) needs. This is the native loop's one deliberate
-prompt change in this plan; the research sessions are told before it merges, because it shifts
-eval baselines ([D10](#d10-the-native-loops-framing-change)).
+prompt change in this plan. **Decided (user, 2026-11-29): "Yes, re-baseline."** The evals take
+their baselines again after stage 2 merges; the research sessions are told when it does
+([D10](#d10-the-native-loops-framing-change)).
 
 ### D6. The store journal and rollback
 
@@ -369,7 +380,9 @@ eval baselines ([D10](#d10-the-native-loops-framing-change)).
 - **Restore.** On resume the daemon reads the agent's `ratio_store` events, checks the chain from
   epoch 1, and accepts it only when its last batch equals the head, or is exactly one batch past
   the head and chains from it (a crash between the journal write and the head update); it then
-  advances the head. Any other state (a missing, reordered, replaced or truncated batch) restores
+  advances the head. A missing head while the journal holds batches (the secret store was cleared
+  or replaced) is not a fresh start: it also restores nothing. Any other state (a missing,
+  reordered, replaced or truncated batch) restores
   **nothing** for that agent: the store starts empty with a notice ("harness state was discarded:
   the journal does not match its record"). Ratio's own seal still refuses any edited record. So a
   rolled-back journal loses entries; it never brings back an older value or a value without its
@@ -407,9 +420,15 @@ eval baselines ([D10](#d10-the-native-loops-framing-change)).
   diagnostics and cannot be selected. Selecting one pins its IR hash and every import's
   (`harness_changed`, with the `ratio-lang` version and `IR_VERSION`).
 - **Trust sites** follow `ratio.trust` (`ask` by default); headless runs apply it too.
-- **What no source can do:** set `[harness]` or `[ratio]` (read only from the user's and the
-  environment's configuration); install, edit or delete a package through a method or a tool;
-  load from outside its root or through a link (Ratio's loader).
+- **What no source can do:** widen `[harness]` or `[ratio]` (the user's configuration sets them;
+  an environment's `.imperium/config.toml` can only narrow them, [D15](#d15-ratio-and-harness-keys-in-an-environments-config));
+  install, edit or delete a package through a method or a tool; load from outside its root or
+  through a link (Ratio's loader).
+- **The user's folder is on the floor.** Stage 1 adds `protect_dir(<config>/harnesses)` beside
+  the `mods` and `plugins` folders in `imperium-core` `state.rs`, so an agent's write there is
+  refused like a write to a plugin (stage 9 extends the floor to the other harness folders).
+- **Packages loaded by path** (`--harness <file>.ratio`). **Decided (user, 2026-11-29):** `project`
+  trust, except a file under `<config>/harnesses/`, which has `user` trust. Stage 1 builds this.
 
 ### D8. Harness profiles, the CLI and the RPC surface
 
@@ -421,13 +440,17 @@ eval baselines ([D10](#d10-the-native-loops-framing-change)).
   meaning (narrowing only); a Ratio entry reads the body through `context.system_default`.
 - **`--harness` on `imperium run`** takes a profile, a package or a file: a bare name is a
   profile when one has that name, else a package (`std`, then `user`); a qualified name
-  (`std:…`, `user:…`) is a package; a path ending `.ratio` is a package of its own root, loaded
-  with `user` trust. `--subagent-harness` does the same for subagents. Princeps plan D7's
+  (`std:…`, `user:…`) is a package; a path ending `.ratio` is a package of its own root, with the
+  trust of [D7](#d7-package-sources-and-trust) (`project`, or `user` under `<config>/harnesses/`;
+  user decision). `--subagent-harness` does the
+  same for subagents. Princeps plan D7's
   `--profile` becomes an alias of `--harness`, so there is one flag.
 - **Settings.** `[harness] select`, `offered`; `[ratio] enabled`, `trust`, `trusted_projects`,
   `secrets`, `secret_paths`, `secret_commands`, `limits`, `authored`, `live_view_rate` (Ratio
-  chapter 08), every key `user_only` (permissions plan stage 0b) and read only from the user's and
-  the environment's configuration. A non-native harness needs `ratio.enabled = true`, headless runs
+  chapter 08), every key `user_only` (permissions plan stage 0b). The user's configuration sets
+  them; an environment's configuration is the repository's own `.imperium/config.toml`, so it
+  may only narrow them ([D15](#d15-ratio-and-harness-keys-in-an-environments-config)). A
+  non-native harness needs `ratio.enabled = true` in the user's configuration, headless runs
   included; tests set it through `--config-home`.
 - **Protocol.** Additive, each stage taking the next free minor when it merges: `session.create`
   `harness`, `session.control` `set_harness` (refused while a turn runs, `-32006`),
@@ -462,7 +485,8 @@ eval baselines ([D10](#d10-the-native-loops-framing-change)).
 
 ### D9. Replace from less trusted sources
 
-See [D4](#d4-the-main-system-prompt): `Replace` is honoured for `std` and `user` packages only.
+Decided by the user (2026-11-29), with no `agents.root_trusted` alternative. See
+[D4](#d4-the-main-system-prompt): `Replace` is honoured for `std` and `user` packages only.
 A root harness can only be selected by the user, but a plugin or project package can still be a
 subagent's harness through an agent file, and `Replace` would remove the engine's safety
 instructions from that agent. Prompts are not the security boundary (dispatch is), but the safety
@@ -471,8 +495,29 @@ nothing the user chose.
 
 ### D10. The native loop's framing change
 
-Recorded with [D5](#d5-framing). Alternative rejected: keep two framings (the native one and a
-Ratio one), which breaks R14's byte-identical parity and leaves two sets of rules to defend.
+Decided by the user (2026-11-29): re-baseline. Recorded with [D5](#d5-framing). Alternative
+rejected: keep two framings (the native one and a Ratio one), which breaks R14's byte-identical
+parity and leaves two sets of rules to defend.
+
+### D15. Ratio and harness keys in an environment's config
+
+An environment's configuration is the repository's own `.imperium/config.toml`
+(`imperium-config` `environment.rs`, read in `imperium-core` `state/environments.rs`), so a
+repository could otherwise choose or widen the harness that runs it. `EnvironmentConfig::apply`
+narrows each key against the user's value and never widens it:
+
+| Key | From an environment |
+| --- | --- |
+| `ratio.enabled` | May only turn it off (`false`) |
+| `ratio.trust` | May only make it stricter (`allow` to `ask` to `deny`) |
+| `ratio.limits.*` | May only lower each limit |
+| `ratio.secret_paths`, `ratio.secret_commands` | May only add entries to the user's lists |
+| `harness.select`, `harness.offered`, `ratio.trusted_projects`, `ratio.authored`, `harness.settings` | Ignored, with one notice per environment naming the key |
+
+Every other `[ratio]` key (`secrets`, `log_level`, `live_view_rate`) is ignored from an
+environment in the same way unless a later decision lists it here. Tests: `enabled` in stage 1;
+`trust`, `limits`, the secret lists and the ignored keys in stage 4; `harness.settings` in stage
+11.
 
 ### D11. One Ratio pin
 
@@ -549,49 +594,81 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
 ### Stage 1: Consul headless on a scripted model [13, first slice]
 
 - Objective: the smallest end-to-end slice. `imperium run --headless --json --harness consul`
-  runs Consul's `@turn` entry through the agent loop against a scripted endpoint.
+  runs Consul's `@turn` entry through the agent loop against a scripted endpoint. No tool runs in
+  this stage: `call_tool` answers `Unsupported` until stage 3, so no command can run before the
+  headless sandbox exists.
   - The `ratio-lang` v0.4.0 dependency, `deny.toml`'s single allowed git source,
     `scripts/ci/check-ratio-pin.sh` and its CI step ([D1](#d1-where-the-host-lives), [D11](#d11-one-ratio-pin)).
   - `imperium-engine/src/ratio/` from the spike, updated to `HOST_API_VERSION` 3: `generate` and
-    `stream` over `Rendered`, `count_tokens(Rendered)`, `resolve_model`, frames, approvals (denied
-    unattended), `emit`, `wall_clock` with the local offset, `seed` from the OS generator, `timer`.
-  - `operate` for what Consul's entry uses: `context.main`, `context.append_turn` and
-    `context.append_assistant` on an append-only main conversation (no `model.chat` yet),
-    `eval.task`, `eval.label`, `eval.is_headless`, `session.info`, `tools.has`, `model.window`
-    (request d).
+    `stream` over `Rendered` with the stream bounds and cancel usage of [D3](#d3-models-rendering-and-streaming),
+    `count_tokens(Rendered)`, `resolve_model`, frames (with the frame settings a package declares,
+    such as Consul's `with { permissions: { mode: plan } }`, met against the parent's), approvals
+    (denied unattended), `emit`, `wall_clock` with the local offset, `seed` from the OS generator,
+    `timer`.
+  - `operate` for **every engine built-in in Consul's prepared program**, derived from the
+    program and not from a hand list. At `harnesses/consul` as moved by #367 that includes
+    `context.main`, `context.append_turn` and `context.append_assistant` (an append-only main
+    conversation, no `model.chat` yet), `eval.task`, `eval.label`, `eval.metric`
+    (`main.ratio`, line 95), `eval.is_headless`, `session.info`, `tools.has` and `model.window`
+    (request d). A built-in the program names and this stage does not answer fails the stage's
+    test, not a run.
   - The `TurnDriver` seam with the Ratio driver for the root agent ([D2](#d2-how-the-host-maps-onto-the-agent-loop)).
+    An entry whose frame has `main_system` fails the turn before any model call, with a notice
+    that the main system prompt arrives in stage 2 (no prompt is silently left unapplied).
   - The session key and purpose keys, the per-agent `SessionStore`, `take_journal` after every
     turn, the `ratio_store` envelope with its head, `restore` on resume ([D6](#d6-the-store-journal-and-rollback)).
   - Tape files and the `ratio_tape` event, `--ratio-tape <file>` in record and replay modes
     ([D12](#d12-tapes-are-files-the-journal-refers-to-them)).
-  - The registry with `std`, the shipped `harnesses/` and `<config>/harnesses/` ([D7](#d7-package-sources-and-trust)).
-  - `--harness <package|path.ratio>` (profiles come in stage 4) and `--model-alias <id>=<spec|root>`
-    (so `princeps` can name the run's root model).
+  - The registry with `std`, the shipped `harnesses/` and `<config>/harnesses/`, and
+    `protect_dir(<config>/harnesses)` ([D7](#d7-package-sources-and-trust)).
+  - `--harness <package|path.ratio>` (profiles come in stage 4), path-loaded files with `project`
+    trust unless under `<config>/harnesses/` (user decision), and `--model-alias <id>=<spec>`,
+    which resolves only to the run's own endpoint (`root`, or `--root-model`'s URL with another
+    model id), never to the user's catalogue or another configured endpoint.
   - `BudgetGate` before every call, with the unpriced-hosted refusal under a cost cap.
+  - `ratio.enabled` narrowed from an environment's config ([D15](#d15-ratio-and-harness-keys-in-an-environments-config)):
+    it may only turn it off.
   - `Finished::notices` as session notices; headless JSON schema version 2 (`harness`, `ratio`).
-  - The framing helpers used here ([D5](#d5-framing)).
+  - The framing helpers `defuse`, `label`, `data` and `task` ([D5](#d5-framing)).
 - Depends on: PR #367 merged; `harnesses/RATIO_REV` at v0.4.0 (Harnesses session).
 - Owned paths: `Cargo.toml`, `Cargo.lock`, `deny.toml`, `scripts/ci/check-ratio-pin.sh`,
   `.github/workflows/ci.yml` (the step only), `crates/imperium-engine/src/ratio/`,
   `crates/imperium-engine/src/agent/turn.rs` (the seam), `crates/imperium-api/src/framing.rs`,
-  `crates/imperium-core/src/harnesses/`, `crates/imperium-core/src/eval.rs`,
-  `crates/imperium-cli/src/eval.rs`, `crates/imperium-protocol/` (the new events),
-  `crates/imperium-config/` (`[ratio] enabled`), docs 03, 10 and 12 item 58.
+  `crates/imperium-core/src/harnesses/`, `crates/imperium-core/src/state.rs` (`protect_dir`),
+  `crates/imperium-core/src/eval.rs`, `crates/imperium-cli/src/eval.rs`,
+  `crates/imperium-protocol/` (the new events), `crates/imperium-config/` (`[ratio] enabled` and
+  its narrowing in `environment.rs`), docs 03, 10 and 12 item 58.
 - Acceptance checks (all CI):
   - `cargo test -p imperium-cli --test headless_eval ratio_consul`: the H2 plan fixture runs with
     `--harness consul --model-alias princeps=root`, the reply parses as Consul's critique, and the
     JSON's `harness.hash` equals the registry's IR hash for `user:consul`;
+  - a test enumerates the engine built-ins of Consul's prepared program and drives each one once
+    through `RatioHost`; none answers `Unsupported`; Consul's `permissions: { mode: plan }` frame
+    opens with the plan mode met against the session's;
   - the same run with `--ratio-tape t.jsonl.zst` then again in replay makes zero requests to the
     scripted endpoint and prints the same reply; a tape edited by one byte is refused;
-  - Ratio's contract suite (`ratio::host_tests::run_all` with Imperium's fixture: a network, a
-    command and a write tool, and the scripted endpoint) passes against `RatioHost`;
-  - every line of the pinned framing vectors passes against the new helpers;
+  - Ratio's frame cases (`ratio::host_tests::frames`, with Imperium's fixture) pass against
+    `RatioHost`; the sink and cancellation cases and `run_all` come with dispatch in stage 3;
+  - every vector of the kinds `defuse`, `label`, `data` and `task` passes against the new helpers,
+    and the test prints the kinds it skipped;
+  - streams: a scripted stream of 65,537 deltas, and one of more than 16 MiB, each end in
+    `Failed(ModelFailed, usage)`; a stream cancelled after its third delta ends in
+    `End { finish: Cancelled, usage }`, and `BudgetGate` is charged exactly that usage;
+  - an entry with `system` or `system_append` fails the turn with the notice and no model call;
   - store: after two turns that write `state` and a `cached` entry forced out by the 1 MiB cap,
     the journal holds both `ratio_store` batches with the `evict` line, and a resumed agent's store
-    equals the original's `snapshot()`; dropping, reordering or replacing a batch, or truncating
-    the journal to its first batch, restores an empty store with the notice;
+    equals the original's `snapshot()`; dropping, reordering or replacing a batch, truncating the
+    journal to its first batch, or deleting the head while batches remain, restores an empty store
+    with the notice;
+  - an agent's `write_file` into `<config>/harnesses/` is refused in every mode, as one into
+    `<config>/plugins/` is;
+  - `--harness ./x.ratio` loads with `project` trust and the same file under `<config>/harnesses/`
+    with `user` trust;
+  - `--model-alias princeps=<a catalogue id>` is refused; only the run's endpoint resolves;
   - `wall_clock().offset_minutes` equals chrono's local offset (a test with `TZ` set on Unix);
-  - `--harness consul` without `ratio.enabled = true` exits with an error naming the setting;
+  - `--harness consul` without `ratio.enabled = true` in the user's configuration exits with an
+    error naming the setting, and so does a run whose environment config sets it to `true` while the
+    user's says `false`; an environment's `false` over the user's `true` turns it off;
   - under `--cost-ceiling` a hosted model without a price is refused with `Budget { which: cost }`
     and one priced at 0 is admitted;
   - `model.window` for a model with a reported window returns it, and `none` with nothing known;
@@ -608,7 +685,8 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
 - Objective: multi-conversation support with handles, forks and rollback within the turn; safe
   points (steering, background notices, mid-turn compaction) inside `chat`; `Host::chat`;
   conversation labels and their journal event; the chained conversation digest; `main_system`
-  ([D4](#d4-the-main-system-prompt)) with its tape record; deadlines as request timeouts; the model
+  ([D4](#d4-the-main-system-prompt)) with its tape record, replacing stage 1's refusal; the
+  `render` vectors' system-join cases against the section helper; deadlines as request timeouts; the model
   request seam (`response_format`, `tool_choice`, logprobs, image parts, the completions route);
   the native loop on the vector-tested framing helpers ([D5](#d5-framing)); main-conversation
   streaming to clients; harness agents (ephemeral records, `harness_call_*` events).
@@ -624,6 +702,9 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
   prompt snapshot tests are updated in this pull request only for the framing change, with the
   diff listed in its description.
 - Status: pending.
+- Handoff notes: the user decided to re-baseline (D10): when this merges, tell the research and
+  Harnesses sessions that native-loop prompt hashes changed and the evals take their baselines
+  again.
 
 ### Stage 3: Dispatch on any conversation [14]
 
@@ -634,14 +715,19 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
   the class table, abortable dispatch, the drain clamps (MCP `timeout_s`, browser tools) and
   atomic approve-or-withdraw in the broker. Milestone: `--harness emperor` runs headless with
   native subagents.
-- Depends on: stage 2.
+- Depends on: stage 2; the [headless-sandbox plan](https://github.com/Densetsu152637/Imperium-AI/pull/369)
+  (#369) stage 1 merged, because `call_tool` first runs commands here.
 - Owned paths: `imperium-engine` `agent/tools.rs`, `agent/parallel.rs`, `ratio/gate.rs`;
   `imperium-policy` (the decision on a `CallScope`); `imperium-core` approvals; docs 03 and 05.
 - Acceptance checks (CI): one test per permission path, each the twin of a native-loop test
   (deny rule, ask rule, plan mode, the floor in every mode, `user_only`, agent installs, capped
-  turns, bridged calls); a frame forged wider than Imperium's record is refused at `open_frame` and
-  at dispatch; labelled arguments are refused with the guard bypassed; the contract suite's
-  cancellation cases (abort, abandon, drain bound, deadlines, withdrawal, session stop); a headless
+  turns, bridged calls, the `acceptEdits`, `full` and `dontAsk` modes, a tool the agent's profile
+  removed, a path outside the grants, the session's isolation tier applied to a command, and a
+  headless command denied when no throwaway sandbox is available); Ratio's whole contract suite
+  (`ratio::host_tests::run_all`, sinks and cancellation included) against `RatioHost`; a frame
+  forged wider than Imperium's record is refused at `open_frame` and at dispatch; labelled
+  arguments are refused with the guard bypassed; the cancellation cases (abort, abandon, drain
+  bound, deadlines, withdrawal, session stop); a headless
   `--harness emperor` run on the scripted endpoint dispatches only reads and `update_plan` until
   Consul's critique is in the conversation, and denies every command outside the throwaway
   sandbox.
@@ -656,8 +742,9 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
   `harnesses.list`, `check`, `source`; `--print-prompt --harness` (request c); redaction at the
   daemon boundary with `k_redact`; `SessionSummary.harness`; hooks' `harness` field; the CLI's
   `imperium harness list | check | test`.
-- Depends on: stage 1; Princeps plan stage 4 (or carries its mechanism, see assumptions);
-  permissions plan stage 0b for the `user_only` class.
+- Depends on: stage 2 (`--print-prompt --harness` and profiles need the main system prompt);
+  Princeps plan stage 4 (or carries its mechanism, see assumptions); permissions plan stage 0b for
+  the `user_only` class.
 - Owned paths: `imperium-core` `harnesses/`, agent-file parsing and the built-in profile source,
   `config.set` handling; `imperium-protocol`; `imperium-cli`; `imperium-extensions` hook payloads;
   docs 03, 06, 10 and 12 items 58 and 67.
@@ -668,7 +755,11 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
   paired phone or the MCP bridge is refused; `--print-prompt --harness emperor` prints the
   assembled prompt followed by Emperor's `system_append` text, the offered tools, the IR and
   closure hashes and the `prompts` lines, and makes no model call; no labelled value leaves the
-  daemon unredacted to a client that did not ask, and never to a paired phone.
+  daemon unredacted to a client that did not ask, and never to a paired phone; an environment's
+  config ([D15](#d15-ratio-and-harness-keys-in-an-environments-config)) can make `ratio.trust`
+  stricter but not looser, lower a limit but not raise one, add to `secret_paths` and
+  `secret_commands` but not remove an entry, and its `harness.select`, `harness.offered`,
+  `ratio.trusted_projects` and `ratio.authored` are ignored with a notice.
 - Status: pending.
 
 ### Stage 5: Headless evaluation, complete [19]
@@ -678,10 +769,13 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
   `--subagent-replay` consulted before the tape, the rest of schema version 2, `imperium harness
   replay <session> <turn>` and `harnesses.replay`.
 - Depends on: stages 3 and 4.
-- Owned paths: `imperium-cli` `eval.rs` and `eval/`; `imperium-core` `eval.rs`; docs 03.
+- Owned paths: `imperium-cli` `eval.rs` and `eval/`; `imperium-core` `eval.rs` and
+  `eval/record.rs` (the redaction of the recorded requests and reply); docs 03.
 - Acceptance checks (CI): record then replay through the CLI for Consul and Emperor; `lenient`
   falls through to the endpoint on a mismatch and lists the key in `diverged`; a raised limit flag
-  is refused; a labelled value in a headless tape is named by its digest only.
+  is refused; a labelled value in a headless tape is named by its digest only; with secrets on, a
+  labelled value in `EvalResult`'s `first_request`, `last_request` and `last_reply`
+  (`imperium-core` `eval.rs` and `eval/record.rs`) is printed as its `k_redact` digest.
 - Status: pending.
 - Handoff notes: tell the research and Harnesses sessions the flags are live (H2b with methods in
   the task file).
@@ -698,7 +792,9 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
 - Acceptance checks (CI): delegation limits and rules refuse as the native engine does; a child's
   budget never exceeds its carve; a cancelled running subagent stops and is reported; Aedile,
   Apparitor and Quaestor each run one scripted task as a subagent of Emperor; a `Question` raised
-  by a worker reaches the dispatcher.
+  by a worker reaches the dispatcher; headless twins: in an eval session writer worktrees are off,
+  so a writer spawn and `agent_merge` are refused, and a subagent's command runs only in the
+  throwaway sandbox or is denied.
 - Status: pending.
 
 ### Stage 7: Memory and session built-ins [16]
@@ -709,7 +805,9 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
 - Depends on: stage 3.
 - Owned paths: `ratio/ops.rs`, `imperium-memory`, `imperium-policy` floor parsing; docs 05 and 17.
 - Acceptance checks (CI): one engine test per built-in group; pseudo-tool rules apply;
-  `ratio_approval` never approves a floored, `always_asks` or `user_only` call.
+  `ratio_approval` never approves a floored, `always_asks` or `user_only` call; headless twins:
+  checkpoints, branches and rewinds in an eval session act only on the throwaway copy, or are
+  denied when there is none.
 - Status: pending.
 
 ### Stage 8: Context and tool built-ins [17]
@@ -724,7 +822,8 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
   allow rule present, in auto mode and after an earlier approval, is not covered by
   `ratio_approval`, stays withheld until the desktop approval, and is refused unattended; a
   compound or redirected command line is `drain`; a read-only MCP flag from a project file is
-  ignored.
+  ignored; headless twin: `eval.run_tests` in an eval session runs only in the throwaway sandbox,
+  or is denied when there is none.
 - Status: pending.
 
 ### Stage 9: Floor and plugin gates [20]
@@ -769,8 +868,9 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
 - Depends on: stage 4; the Ratio release.
 - Owned paths: `Cargo.toml`, `Cargo.lock`, `ratio/ops.rs`, `imperium-config`, `imperium-core`
   profiles; docs 06 and 10.
-- Acceptance checks (CI): a project or plugin config's `harness.settings` is ignored with a
-  notice; a plugin or project profile's `harness_settings` is ignored; a value over 4 KiB is
+- Acceptance checks (CI): an environment's (the repository's) or a plugin's `harness.settings` is
+  ignored with a notice ([D15](#d15-ratio-and-harness-keys-in-an-environments-config)), so in
+  Imperium `meta.setting` answers from the user's configuration and profiles only; a plugin or project profile's `harness_settings` is ignored; a value over 4 KiB is
   refused when the setting is written; an authored package gets `none`; the answer is on the tape
   and replays; Consul run with `methods = "warrant,defeater"` in a user profile runs only those
   methods.
@@ -859,8 +959,8 @@ mode's own security review; it is not staged here.
 - **Journal growth.** Store batches are bounded (1 MiB of cache records and one state per package
   each turn); tapes are files. Mitigation: D6's compaction.
 - **The framing change shifts eval baselines** ([D10](#d10-the-native-loops-framing-change)).
-  Mitigation: announced before stage 2 merges; the old and new prompt hashes recorded in its
-  description.
+  Accepted by the user (re-baseline). Mitigation: the old and new prompt hashes recorded in stage
+  2's description, and the research sessions told when it merges so the evals re-take baselines.
 - **A slow or looping harness.** Mitigation: Ratio's step, heap and width limits, the 1,000-step
   yield, `BudgetGate`, the run's `--timeout-s`, and cap units for every child process.
 - **Princeps cannot follow schemas** (no `response_format` on `ncm:` rows). Mitigation: Ratio
@@ -869,14 +969,15 @@ mode's own security review; it is not staged here.
 ## Open decisions
 
 Each has a recommendation; the plan proceeds on it unless the user or the owning session decides
-otherwise.
+otherwise. O5, O8 and O11 were decided by the user on 2026-11-29.
 
 - **O1. Where the host lives.** Recommendation: the engine module tree of
   [D1](#d1-where-the-host-lives), no cargo feature. Revisit if the build-time measurement of stage
   1 exceeds 20 %.
 - **O2. The epoch item (joint with Ratio).** Recommendation: Imperium's chained envelope with the
   head in the secret store ([D6](#d6-the-store-journal-and-rollback)) now; ask Ratio for the
-  optional epoch in the seal domain as hardening, not as a precondition.
+  optional epoch in the seal domain as hardening, not as a precondition. A missing head with
+  batches in the journal restores nothing, like any other mismatch.
 - **O3. What `--print-prompt --harness` prints.** Recommendation: the entry's system prompt as
   applied, the tools, the hashes and the IR's `prompts` lines ([D8](#d8-harness-profiles-the-cli-and-the-rpc-surface)).
   Ask the Harnesses session whether that suffices for the hand-off to Princeps; if it also needs
@@ -884,19 +985,23 @@ otherwise.
   text values (a language change, so a Ratio pull request first).
 - **O4. Method sets (request b).** Recommendation: the task file's field through `eval.task()` for
   evals now, `meta.setting` from user and built-in profiles once 0.27 ships (stage 11).
-- **O5. `Replace` from plugin and project packages.** Recommendation: refused, failing the turn
-  ([D9](#d9-replace-from-less-trusted-sources)). Alternative: allowed when the user opted the
-  profile in through `agents.root_trusted`.
+- **O5. `Replace` from plugin and project packages.** **Decided (user, 2026-11-29):** refused. Only
+  `std` and `user` packages may `Replace`; others may only `Append`, or the turn fails with a
+  notice ([D9](#d9-replace-from-less-trusted-sources)). No `agents.root_trusted` alternative.
 - **O6. Shipped packages' source.** Recommendation: the lowest layer of `user`
   ([D7](#d7-package-sources-and-trust)); no new Ratio source.
 - **O7. Tapes as files.** Recommendation: files with a digest event ([D12](#d12-tapes-are-files-the-journal-refers-to-them)),
   reported to the Ratio session as a difference from chapter 08's `ratio_effect` wording.
-- **O8. One framing for both loops.** Recommendation: move the native loop onto the vector-tested
-  helpers in stage 2 ([D10](#d10-the-native-loops-framing-change)); the research sessions to
-  confirm the baseline shift is acceptable before it merges.
+- **O8. One framing for both loops.** **Decided (user, 2026-11-29): "Yes, re-baseline."** The
+  native loop moves onto the vector-tested helpers in stage 2 ([D10](#d10-the-native-loops-framing-change)),
+  and the evals take their baselines again after that stage.
 - **O9. `--harness` versus `--profile`.** Recommendation: one flag, `--harness`, taking a profile,
   a package or a file, with `--profile` as its alias ([D8](#d8-harness-profiles-the-cli-and-the-rpc-surface)).
   The Princeps plan's D7 follows this plan for the flag.
 - **O10. `ratio.enabled` for headless runs.** Recommendation: required, like every other use, with
   no per-run override, so an agent's shell cannot start a harness the user has not enabled; tests
-  use `--config-home`.
+  use `--config-home`. An environment's config can only turn it off
+  ([D15](#d15-ratio-and-harness-keys-in-an-environments-config)).
+- **O11. Trust of packages loaded by path** (`--harness <file>.ratio`). **Decided (user,
+  2026-11-29):** `project` trust; a file under `<config>/harnesses/` gets `user` trust
+  ([D7](#d7-package-sources-and-trust)).
