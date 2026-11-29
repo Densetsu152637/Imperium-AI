@@ -85,7 +85,7 @@ pub use project_agent::ProjectAgents;
 pub use resources::{ResourceMonitor, Watch as ResourceWatch};
 #[cfg(feature = "testing")]
 pub use rpc::terminal_gate_testing;
-#[cfg(feature = "testing")]
+#[cfg(any(test, feature = "testing"))]
 pub use rpc::treat_every_caller_as_the_user_for_tests;
 pub use rpc::{
     Connection, Deferred, Handled, Subscription, TerminalCaller, TerminalFrames, TerminalGate,

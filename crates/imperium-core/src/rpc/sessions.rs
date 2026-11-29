@@ -607,6 +607,27 @@ impl Connection {
         &self,
         params: SessionCreateParams,
     ) -> Result<(SessionCreateResult, broadcast::Receiver<AgentEvent>), ErrorObject> {
+        // A plain session starts in the configured mode, under the user's rules, and every
+        // answer in it is the user's own, so anyone may start one. A session in an environment
+        // whose own permissions allow more (path grants, allow rules) is the user's own call: an
+        // agent's command starting one would run under rules wider than its own. The request
+        // itself names no mode or profile (unknown fields are ignored).
+        let target = match (&params.environment_id, &params.project_dir) {
+            (Some(env), _) => self.state.environments().get(env),
+            (None, Some(dir)) => self
+                .state
+                .environments()
+                .existing_for_folder(dir)
+                .ok()
+                .flatten(),
+            (None, None) => self.state.environments().get(crate::environments::HOME_ID),
+        };
+        if target.is_some_and(|env| widening_permissions(&env.permissions)) {
+            self.user_only_widening(
+                false,
+                "start a session in an environment whose own permissions allow more",
+            )?;
+        }
         let model = params.model.as_deref();
         // A model picked for the session is checked without loading it; its first turn loads it.
         if model.is_some()
@@ -964,4 +985,14 @@ pub(super) fn builtin_text(command: BuiltinCommand, args: &str) -> String {
             imperium_engine::review_prompt(imperium_engine::ReviewKind::Security, args)
         }
     }
+}
+
+/// Whether an environment's own permissions allow more than the user's rules alone: a path grant
+/// or an allow rule (deny and ask rules only narrow).
+fn widening_permissions(permissions: &imperium_protocol::permissions::PermissionSet) -> bool {
+    !permissions.grants.is_empty()
+        || permissions
+            .rules
+            .iter()
+            .any(|rule| rule.action == imperium_protocol::permissions::RuleAction::Allow)
 }
