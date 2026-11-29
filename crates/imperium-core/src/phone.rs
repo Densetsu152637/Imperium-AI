@@ -3,12 +3,16 @@
 //! paired devices, restricted to the methods their scopes allow.
 //!
 //! Pairing gives each phone a random token; only its SHA-256 is stored, in
-//! `<data>/devices.json`, and either side can revoke it. The listener does not add encryption:
-//! bind it to a private overlay address (Tailscale, ZeroTier, WireGuard) to use the phone away
-//! from home, or to a trusted LAN.
+//! `<data>/devices.json`, and either side can revoke it. A pairing code survives only a few
+//! wrong guesses: after [`MAX_PAIR_FAILURES`] every outstanding code is withdrawn.
+//!
+//! The listener speaks plain HTTP and WebSocket: it adds no encryption of its own
+//! (docs/plans/phone-transport.md). So it binds only loopback addresses unless `phone.allow_lan`
+//! is set; a phone reaches it through an encrypting proxy such as `tailscale serve`, which
+//! terminates HTTPS on the tailnet and forwards to the loopback port.
 
 use imperium_api::encoding::hex;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -28,6 +32,9 @@ use tokio::net::TcpListener;
 use crate::{Connection, DaemonState};
 
 const CODE_LIFETIME: Duration = Duration::from_secs(300);
+/// Wrong pairing codes tolerated before every outstanding code is withdrawn. An eight-digit code
+/// then falls to a guesser with odds of at most 5 in 10^8 per code issued.
+pub const MAX_PAIR_FAILURES: u32 = 5;
 const PHONE_APP: &str = include_str!("phone.html");
 const TOKEN_SUBPROTOCOL_PREFIX: &str = "imperium.token.";
 
@@ -56,12 +63,46 @@ struct Device {
     paired_at: String,
 }
 
+/// Outstanding pairing codes and the wrong guesses made against them.
+#[derive(Debug, Default)]
+struct Codes {
+    live: Vec<(String, Instant)>,
+    /// Wrong codes since the last success or withdrawal.
+    failures: u32,
+}
+
 /// Paired devices and pending pairing codes.
 #[derive(Debug)]
 pub struct Devices {
     path: PathBuf,
     devices: Mutex<Vec<Device>>,
-    codes: Mutex<Vec<(String, Instant)>>,
+    codes: Mutex<Codes>,
+}
+
+/// The address the phone listener may bind: a loopback address, or any address when
+/// `allow_lan` is set. The listener is unencrypted, so anything else is refused.
+pub fn listen_address(bind: &str, allow_lan: bool) -> Result<SocketAddr, String> {
+    let bind = bind.trim();
+    let address = match bind.strip_prefix("localhost:") {
+        Some(port) => port
+            .parse::<u16>()
+            .map(|port| SocketAddr::new(IpAddr::from([127, 0, 0, 1]), port))
+            .map_err(|error| format!("phone.bind {bind:?}: {error}"))?,
+        None => bind.parse::<SocketAddr>().map_err(|error| {
+            format!(
+                "phone.bind {bind:?} is not an address and port such as 127.0.0.1:7681: {error}"
+            )
+        })?,
+    };
+    if !address.ip().is_loopback() && !allow_lan {
+        return Err(format!(
+            "refusing to serve phones on {address}: the phone listener is not encrypted, so \
+             pairing codes, device tokens and session contents would cross the network in the \
+             clear. Bind a loopback address and reach it through an encrypting proxy such as \
+             `tailscale serve`, or set phone.allow_lan = true to accept the risk"
+        ));
+    }
+    Ok(address)
 }
 
 fn random_hex(bytes: usize) -> String {
@@ -79,7 +120,7 @@ impl Devices {
         Devices {
             path,
             devices: Mutex::new(devices),
-            codes: Mutex::new(Vec::new()),
+            codes: Mutex::new(Codes::default()),
         }
     }
 
@@ -97,24 +138,53 @@ impl Devices {
         getrandom::fill(&mut number).expect("the OS random source is available");
         let code = format!("{:08}", u32::from_le_bytes(number) % 100_000_000);
         let mut codes = self.codes.lock().unwrap_or_else(PoisonError::into_inner);
-        codes.retain(|(_, expires)| *expires > Instant::now());
-        codes.push((code.clone(), Instant::now() + CODE_LIFETIME));
+        codes.live.retain(|(_, expires)| *expires > Instant::now());
+        codes
+            .live
+            .push((code.clone(), Instant::now() + CODE_LIFETIME));
         PairingCode {
             code,
             expires_in_s: CODE_LIFETIME.as_secs(),
         }
     }
 
-    /// Exchanges a valid code for a device token (returned once, never stored).
+    /// Exchanges a valid code for a device token (returned once, never stored). After
+    /// [`MAX_PAIR_FAILURES`] wrong codes every outstanding code is withdrawn, so guessing one is
+    /// hopeless; a new one comes from `imperium phone pair`.
     pub fn pair(&self, code: &str, name: &str) -> Result<(String, String), String> {
         {
             let mut codes = self.codes.lock().unwrap_or_else(PoisonError::into_inner);
-            let before = codes.len();
-            codes.retain(|(candidate, expires)| candidate != code || *expires <= Instant::now());
-            if codes.len() == before {
+            let now = Instant::now();
+            codes.live.retain(|(_, expires)| *expires > now);
+            if codes.live.is_empty() {
                 return Err("the code is wrong or has expired".into());
             }
-            codes.retain(|(_, expires)| *expires > Instant::now());
+            // Every live code is compared, each in constant time, so timing says nothing about
+            // how close a guess was.
+            let mut matched = None;
+            for (at, (candidate, _)) in codes.live.iter().enumerate() {
+                if constant_time_eq::constant_time_eq(candidate.as_bytes(), code.as_bytes()) {
+                    matched = Some(at);
+                }
+            }
+            let Some(at) = matched else {
+                codes.failures += 1;
+                if codes.failures >= MAX_PAIR_FAILURES {
+                    codes.live.clear();
+                    codes.failures = 0;
+                    tracing::warn!(
+                        "too many wrong phone pairing codes; every outstanding code was withdrawn"
+                    );
+                    return Err(
+                        "too many wrong codes: every pairing code was withdrawn. Make a \
+                                new one with `imperium phone pair`"
+                            .into(),
+                    );
+                }
+                return Err("the code is wrong or has expired".into());
+            };
+            codes.live.remove(at);
+            codes.failures = 0;
         }
         let token = random_hex(32);
         let device = Device {
@@ -293,5 +363,67 @@ mod tests {
         assert_eq!(reloaded.list()[0].name, "Pixel 9");
         assert!(reloaded.revoke(&id).unwrap());
         assert!(reloaded.allowed(&token).is_none());
+    }
+
+    /// A guess that is none of `live`.
+    fn wrong(live: &[&str]) -> String {
+        (0u32..)
+            .map(|guess| format!("{guess:08}"))
+            .find(|candidate| !live.contains(&candidate.as_str()))
+            .unwrap()
+    }
+
+    #[test]
+    fn guessing_a_pairing_code_withdraws_every_code_after_a_few_tries() {
+        let dir = tempfile::tempdir().unwrap();
+        let devices = Devices::load(dir.path().join("devices.json"));
+        let first = devices.new_code().code;
+        let second = devices.new_code().code;
+        let guess = wrong(&[first.as_str(), second.as_str()]);
+        for _ in 1..MAX_PAIR_FAILURES {
+            assert!(devices.pair(&guess, "guess").is_err());
+        }
+        // One wrong guess short of the limit the right code still pairs, and that resets the
+        // count.
+        assert!(devices.pair(&first, "Pixel 9").is_ok());
+        for _ in 1..MAX_PAIR_FAILURES {
+            assert!(devices.pair(&guess, "guess").is_err());
+        }
+        // The guess that reaches the limit withdraws every outstanding code, the right one too.
+        let refused = devices.pair(&guess, "guess").unwrap_err();
+        assert!(refused.contains("too many wrong codes"), "{refused}");
+        assert!(devices.pair(&second, "Pixel 9").is_err());
+        // A new code works.
+        let fresh = devices.new_code().code;
+        assert!(devices.pair(&fresh, "Pixel 9").is_ok());
+        assert_eq!(devices.list().len(), 2);
+    }
+
+    #[test]
+    fn the_listener_binds_loopback_only_unless_the_network_is_allowed() {
+        for bind in [
+            "127.0.0.1:7681",
+            "[::1]:7681",
+            "localhost:7681",
+            " 127.0.0.1:0 ",
+        ] {
+            let address = listen_address(bind, false).unwrap();
+            assert!(address.ip().is_loopback(), "{bind}");
+        }
+        for bind in [
+            "0.0.0.0:7681",
+            "[::]:7681",
+            "192.168.1.20:7681",
+            "100.101.102.103:7681",
+        ] {
+            let refused = listen_address(bind, false).unwrap_err();
+            assert!(refused.contains("phone.allow_lan"), "{bind}: {refused}");
+            assert!(listen_address(bind, true).is_ok(), "{bind}");
+        }
+        assert!(listen_address("phone.example:7681", true).is_err());
+        assert!(
+            listen_address("127.0.0.1", false).is_err(),
+            "a port is needed"
+        );
     }
 }

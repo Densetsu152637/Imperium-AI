@@ -3,22 +3,38 @@
 A phone app lets users follow and drive sessions running on their own computers. The computer
 does all the work; the phone is a client of its daemon, like the desktop app.
 
-**Implemented (phase 11, first stage):** with `phone.bind` set (for example a Tailscale address
-and port), the daemon serves phones on a second listener, separate from the local desktop
-listener: the phone web app at `/` (a mobile page that pairs, then shows approvals with
+**Implemented (phase 11, first stage):** with `phone.bind` set (for example `127.0.0.1:7681`),
+the daemon serves phones on a second listener, separate from the local desktop listener: the phone web app at `/` (a mobile page that pairs, then shows approvals with
 Approve and Decline, live schedule and auto-fix activity, and running sessions), `POST /pair`,
 and a WebSocket at `/rpc`. `imperium phone pair` (`phone.pair`) shows a one-time eight-digit
 code that expires after five minutes; the phone exchanges it for a random device token, of
 which only the SHA-256 is stored in `<data>/devices.json` with the device's name and scopes.
+Five wrong codes withdraw every outstanding code, so a code cannot be guessed by trying them
+all; a new one comes from `imperium phone pair`.
 Paired connections are limited to their scopes (`read`: listing sessions, schedules,
 approvals, and projects, following sessions, the pet; `approve`: answering approvals and
 patting the pet); anything else is refused with error `-32005`. `imperium phone devices` and
-`imperium phone revoke <id>` list and unpair phones; a revoked token cannot reconnect. The
-listener adds no encryption of its own, so for use away from home bind it to a private overlay
-network (Tailscale, ZeroTier, WireGuard), which encrypts the traffic; on a LAN it is as private
-as that network. Not yet: QR pairing, Noise key exchange and end-to-end encryption, mDNS, the
-relay, push notifications, the Tauri mobile app, replying to sessions from the phone, and
-per-device scope editing.
+`imperium phone revoke <id>` list and unpair phones; a revoked token cannot reconnect. A
+connection that subscribes to a session again gets its history again but no second stream of its
+events.
+
+**The phone link is not encrypted yet.** The listener speaks plain HTTP and WebSocket: the
+pairing code, the device token (in the `/pair` reply and in every WebSocket upgrade) and
+everything the phone is shown cross the network as they are, so anyone who can see that traffic
+can read it, and with the token act as the phone (list sessions, follow them, answer approvals).
+So `phone.bind` accepts only a loopback address (`127.0.0.1`, `::1`, `localhost`) unless
+`phone.allow_lan = true`; a refused address leaves the daemon running without the listener and
+says why in its log. Reach a loopback listener from the phone through something that encrypts,
+such as `tailscale serve --bg http://127.0.0.1:7681` (HTTPS with a certificate the phone trusts,
+on your tailnet only) or an SSH tunnel. `phone.allow_lan` serves the network directly and is as
+private as that network: on a private overlay (Tailscale, ZeroTier, WireGuard) the overlay
+encrypts it, on a shared LAN nothing does. `imperium phone pair` and the phone page warn when the
+listener is reachable without encryption. The staged fix (TLS from the daemon, then a Noise
+channel for the native app) is in the [phone transport plan](plans/phone-transport.md).
+
+Not yet: everything under [Pairing](#pairing) and [Connectivity](#connectivity) below (QR
+pairing, key exchange, end-to-end encryption, mDNS, the relay), push notifications, the Tauri
+mobile app, replying to sessions from the phone, and per-device scope editing.
 
 ## Scope
 
@@ -33,7 +49,8 @@ per-device scope editing.
 
 ## Pairing
 
-Pairing is per computer:
+Planned, not implemented: today's pairing is the code-for-token exchange above. Pairing is per
+computer:
 
 1. In the desktop app, *Settings → Devices → Pair phone* shows a QR code containing the
    computer's public key, a one-time pairing secret, and reachable addresses.
@@ -45,7 +62,8 @@ Pairing is per computer:
 
 ## Connectivity
 
-All traffic is end-to-end encrypted between the phone and the daemon, whatever the path.
+Planned, not implemented (today only the encryption a private overlay or proxy adds protects the
+link): all traffic is end-to-end encrypted between the phone and the daemon, whatever the path.
 
 | Path                    | When                                            | Notes                                  |
 | ----------------------- | ----------------------------------------------- | -------------------------------------- |
@@ -54,7 +72,7 @@ All traffic is end-to-end encrypted between the phone and the daemon, whatever t
 | Relay                   | Neither of the above                            | Self-hostable relay forwards encrypted frames only; it cannot read them. A hosted relay is a later, optional decision |
 
 The daemon's remote listener is off until the first phone is paired and only accepts paired
-keys.
+keys. (Today it is off until `phone.bind` is set, and accepts paired device tokens.)
 
 ## Notifications
 
