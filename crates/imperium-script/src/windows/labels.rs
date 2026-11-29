@@ -11,23 +11,31 @@
 //! The worker runs in an AppContainer too (stage 1c), and the label alone does not stop an
 //! AppContainer process: at Low it read files under the Medium `NO_READ_UP` label whose access
 //! list granted its package SID (stage 1c CI; a plain Low process was refused the same files). So
-//! each folder's access list is also closed to every container
+//! each folder's access list is also closed to the worker's container
 //! ([`appcontainer::close_to_containers`]): protected from what the folders above it pass down,
-//! with no allow entry for a container SID, so files created later inherit no entry that lets a
-//! container in, whatever the folders above grant.
+//! with no allow entry for `ALL APPLICATION PACKAGES`, `ALL RESTRICTED APPLICATION PACKAGES` or
+//! the worker's package SID, so files created later inherit no entry that lets the worker in,
+//! whatever the folders above grant. Another container's grant (the CAS container's on its
+//! runtime folder) is kept: it does not reach the worker.
 //!
-//! A folder that already carries the label and a closed, protected access list is left alone, so
-//! a normal start costs two reads per folder. When they are set, Windows propagates them to what
-//! the folder holds, and every file and folder in it is then read back: one without the label or
-//! whose access list still lets a container in (an entry of its own, or one the user may not
-//! change) fails the whole call, naming its path, and code mode is unavailable until it is fixed
-//! ([`status`]).
+//! A folder whose own label and access list are already set is left alone, so a normal start
+//! costs two reads per folder; that fast path reads only the folder itself, so an entry added to
+//! a file inside it later (by hand, say) is not noticed until the folder is set again. When they
+//! are set, Windows propagates them to what the folder holds, and every file and folder in it is
+//! then read back: one without the label or whose access list still lets the worker's container
+//! in (an entry of its own, or one the user may not change) fails the whole call, naming its
+//! path, and code mode is unavailable until it is fixed ([`status`]). While a call is under way
+//! ([`begin`]), code mode is unavailable too, so no worker starts while a moved root is being
+//! labelled.
 
 use std::{
     io,
     path::{Path, PathBuf},
     ptr,
-    sync::{Mutex, PoisonError},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use windows_sys::Win32::{
@@ -60,9 +68,33 @@ pub enum Labelled {
 /// The outcome of every [`apply`] so far: `None` before the first.
 static STATUS: Mutex<Option<Result<(), String>>> = Mutex::new(None);
 
+/// How many labelling calls are under way ([`begin`]).
+static PENDING: AtomicUsize = AtomicUsize::new(0);
+
+/// A labelling call under way: until it is dropped, [`status`] reports code mode unavailable.
+#[derive(Debug)]
+pub struct Pending(());
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        PENDING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Marks a labelling call as under way, before it starts (the caller holds the guard while it
+/// runs [`apply`], on another thread if it likes), so no worker starts in between.
+#[must_use]
+pub fn begin() -> Pending {
+    PENDING.fetch_add(1, Ordering::SeqCst);
+    Pending(())
+}
+
 /// Whether the daemon's folders carry their labels, so a worker may start. An error is the reason
 /// code mode is unavailable; it names the path that could not be labelled.
 pub fn status() -> Result<(), String> {
+    if PENDING.load(Ordering::SeqCst) != 0 {
+        return Err("the daemon is labelling its folders".to_owned());
+    }
     match &*STATUS.lock().unwrap_or_else(PoisonError::into_inner) {
         None => Err("the daemon has not labelled its folders yet".to_owned()),
         Some(result) => result.clone(),
@@ -73,10 +105,12 @@ pub fn status() -> Result<(), String> {
 /// [`status`]. A failure stays recorded until the daemon restarts, even if a later call
 /// succeeds for other folders.
 pub fn apply(folders: &[PathBuf]) -> Result<Vec<(PathBuf, Labelled)>, String> {
-    let result = folders
-        .iter()
-        .map(|folder| label_folder(folder).map(|done| (folder.clone(), done)))
-        .collect::<Result<Vec<_>, String>>();
+    let result = appcontainer::Closing::current().and_then(|closing| {
+        folders
+            .iter()
+            .map(|folder| label_folder(folder, &closing).map(|done| (folder.clone(), done)))
+            .collect::<Result<Vec<_>, String>>()
+    });
     let mut status = STATUS.lock().unwrap_or_else(PoisonError::into_inner);
     // A failure stays recorded: the folder it names is still unlabelled.
     if !matches!(&*status, Some(Err(_))) {
@@ -86,12 +120,12 @@ pub fn apply(folders: &[PathBuf]) -> Result<Vec<(PathBuf, Labelled)>, String> {
     result
 }
 
-fn label_folder(folder: &Path) -> Result<Labelled, String> {
+fn label_folder(folder: &Path, closing: &appcontainer::Closing) -> Result<Labelled, String> {
     std::fs::create_dir_all(folder).map_err(|err| format!("{}: {err}", folder.display()))?;
     let current = label_of(folder).map_err(|err| format!("{}: {err}", folder.display()))?;
     let access = access_of(folder).map_err(|err| format!("{}: {err}", folder.display()))?;
     let labelled = carries(&current, true);
-    let closed = appcontainer::is_protected(&access) && !appcontainer::opens_to_containers(&access);
+    let closed = appcontainer::is_protected(&access) && !closing.opens(&access);
     if labelled && closed {
         return Ok(Labelled::Already);
     }
@@ -104,17 +138,17 @@ fn label_folder(folder: &Path) -> Result<Labelled, String> {
     let close = if closed {
         Ok(())
     } else {
-        appcontainer::close_to_containers(folder, &access)
+        appcontainer::close_to_containers(folder, &access, closing)
     };
     // Whatever the calls said, find the first path that is not covered: that is the one to name.
-    verify(folder)?;
+    verify(folder, closing)?;
     set?;
     close?;
     Ok(Labelled::Set)
 }
 
 /// Checks every file and folder under `root` (links are not followed) carries the label.
-fn verify(root: &Path) -> Result<(), String> {
+fn verify(root: &Path, closing: &appcontainer::Closing) -> Result<(), String> {
     let mut pending = vec![root.to_path_buf()];
     while let Some(path) = pending.pop() {
         let label = label_of(&path)
@@ -129,12 +163,10 @@ fn verify(root: &Path) -> Result<(), String> {
         }
         let access = access_of(&path)
             .map_err(|err| format!("cannot read the access list of {}: {err}", path.display()))?;
-        if appcontainer::opens_to_containers(&access)
-            || (path == root && !appcontainer::is_protected(&access))
-        {
+        if closing.opens(&access) || (path == root && !appcontainer::is_protected(&access)) {
             return Err(format!(
-                "{} lets AppContainers in ({access}); code mode needs every file in the \
-                 daemon's folders closed to them, so it is unavailable until that entry is \
+                "{} lets the worker's AppContainer in ({access}); code mode needs every file in \
+                 the daemon's folders closed to it, so it is unavailable until that entry is \
                  removed or the file is",
                 path.display()
             ));

@@ -24,9 +24,9 @@ use windows_sys::Win32::{
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
         Authorization::{
-            ACCESS_MODE, ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS,
-            GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SetEntriesInAclW,
-            SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+            ACCESS_MODE, ConvertSidToStringSidW, ConvertStringSidToSidW, EXPLICIT_ACCESS_W,
+            GRANT_ACCESS, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT,
+            SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
         },
         CopySid, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce, GetAclInformation,
         GetLengthSid, GetSecurityDescriptorDacl, INHERIT_ONLY_ACE,
@@ -45,6 +45,10 @@ pub const NAME: &str = "Imperium.ScriptWorker";
 
 /// `ALL APPLICATION PACKAGES`: an access list entry for it reaches every AppContainer.
 const ALL_APPLICATION_PACKAGES: &str = "S-1-15-2-1";
+
+/// `ALL RESTRICTED APPLICATION PACKAGES`: an entry for it reaches every container, restricted
+/// (LPAC) ones included.
+const ALL_RESTRICTED_APPLICATION_PACKAGES: &str = "S-1-15-2-2";
 
 /// `ACCESS_ALLOWED_ACE_TYPE`.
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
@@ -87,6 +91,23 @@ impl Sid {
         // SAFETY: allocated by the conversion with LocalAlloc, freed once.
         unsafe { LocalFree(sid) };
         copied
+    }
+
+    /// The SID as SDDL text (`S-1-15-2-...`).
+    pub fn to_text(&self) -> io::Result<String> {
+        let mut text: *mut u16 = ptr::null_mut();
+        // SAFETY: the SID is valid while `self` lives; `text` is a valid out-pointer.
+        if unsafe { ConvertSidToStringSidW(self.as_psid(), &raw mut text) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `text` is a NUL-terminated string from LocalAlloc, read then freed once.
+        let sid = unsafe {
+            let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+            LocalFree(text.cast());
+            sid
+        };
+        Ok(sid)
     }
 
     /// The SID, for calls that read it while `self` lives.
@@ -193,20 +214,103 @@ pub fn grant_read_execute(path: &Path, inherit: bool) -> Result<(), String> {
     })
 }
 
-/// Closes the folder `path` (and everything it holds and will hold) to every AppContainer, given
-/// its access list `current` as SDDL ([`super::labels::access_of`]): the list is protected from
-/// what the folders above it would pass down, keeps the entries it has (inherited ones made its
-/// own) and drops every allow entry for a container SID ([`opens_to_containers`]). Windows then
-/// propagates the result to what the folder holds.
+/// The closing of the daemon's folders to the worker's container, for one daemon: the SIDs an
+/// entry must not allow, and the user an access list keeps when nothing else would remain.
+#[derive(Debug, Clone)]
+pub struct Closing {
+    /// The worker's package SID, as SDDL text.
+    pub package: String,
+    /// The daemon's user SID, as SDDL text.
+    pub user: String,
+}
+
+impl Closing {
+    /// The closing for this daemon: the worker's package SID (made the first time) and its user.
+    pub fn current() -> Result<Self, String> {
+        let package = package_sid()?
+            .to_text()
+            .map_err(|err| format!("the profile {NAME}: {err}"))?;
+        let user = super::current_user_sid().map_err(|err| format!("the daemon's user: {err}"))?;
+        Ok(Self { package, user })
+    }
+
+    /// Whether the access list part of `sddl` lets the worker's container in: no access list at
+    /// all (`D:NO_ACCESS_CONTROL`, everyone may do anything), or an allow entry (effective or
+    /// inheritable) for `ALL APPLICATION PACKAGES` (`AC`), `ALL RESTRICTED APPLICATION PACKAGES`
+    /// or the worker's package SID. Another container's package or capability SID (the CAS
+    /// container's grant on its runtime folder, plan cas-mcp) does not reach the worker and is
+    /// kept.
+    #[must_use]
+    pub fn opens(&self, sddl: &str) -> bool {
+        dacl_part(sddl).is_some_and(|dacl| {
+            dacl.contains("NO_ACCESS_CONTROL") || entries(dacl).any(|ace| self.allows(ace))
+        })
+    }
+
+    /// The protected access list `D:P...` holding `sddl`'s entries, inherited ones made explicit,
+    /// without the entries [`Self::opens`] finds. When none would remain (or `sddl` has no access
+    /// list at all), the list is full control for the owner, `SYSTEM`, the Administrators and the
+    /// daemon's user instead, so nobody is locked out.
+    #[must_use]
+    pub fn closed(&self, sddl: &str) -> String {
+        let mut kept = String::new();
+        let null = dacl_part(sddl).is_none_or(|dacl| dacl.contains("NO_ACCESS_CONTROL"));
+        if !null {
+            for ace in dacl_part(sddl).into_iter().flat_map(entries) {
+                if self.allows(ace) {
+                    continue;
+                }
+                let mut fields: Vec<String> = ace.split(';').map(str::to_owned).collect();
+                if let Some(flags) = fields.get_mut(1) {
+                    *flags = flags
+                        .as_bytes()
+                        .chunks(2)
+                        .filter(|code| *code != b"ID")
+                        .map(|code| String::from_utf8_lossy(code).into_owned())
+                        .collect();
+                }
+                kept.push('(');
+                kept.push_str(&fields.join(";"));
+                kept.push(')');
+            }
+        }
+        if kept.is_empty() {
+            kept = format!(
+                "(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{})",
+                self.user
+            );
+        }
+        format!("D:P{kept}")
+    }
+
+    /// Whether one entry (`type;flags;rights;object;inherited object;sid`) allows a SID that
+    /// reaches the worker's container.
+    fn allows(&self, ace: &str) -> bool {
+        let fields: Vec<&str> = ace.split(';').collect();
+        let [kind, _, _, _, _, sid, ..] = fields.as_slice() else {
+            return false;
+        };
+        matches!(*kind, "A" | "OA" | "XA" | "ZA")
+            && (matches!(
+                *sid,
+                "AC" | ALL_APPLICATION_PACKAGES | ALL_RESTRICTED_APPLICATION_PACKAGES
+            ) || sid.eq_ignore_ascii_case(&self.package))
+    }
+}
+
+/// Closes the folder `path` (and everything it holds and will hold) to the worker's container,
+/// given its access list `current` as SDDL ([`super::labels::access_of`]): the access list
+/// [`Closing::closed`] makes, protected from what the folders above it would pass down. Windows
+/// then propagates it to what the folder holds.
 ///
 /// The `NO_READ_UP` label alone does not stop the worker once it runs in its AppContainer: in
 /// stage 1c CI the container, at Low, read files under the Medium `NO_READ_UP` label whose access
 /// list granted its package SID, where a plain Low process was refused the same files; an
 /// inheritable entry denying `ALL APPLICATION PACKAGES` did not stop it either. The container's
-/// own access check, which refuses whatever names no container SID, did. So the daemon's folders
-/// name none.
-pub fn close_to_containers(path: &Path, current: &str) -> Result<(), String> {
-    let closed = without_container_entries(current);
+/// own access check, which refuses whatever names none of its SIDs, did. So the daemon's folders
+/// name none of them.
+pub fn close_to_containers(path: &Path, current: &str, closing: &Closing) -> Result<(), String> {
+    let closed = closing.closed(current);
     let descriptor = Descriptor::from_sddl(&closed).map_err(|err| {
         format!(
             "cannot close {} to AppContainers ({closed}): {err}",
@@ -217,17 +321,17 @@ pub fn close_to_containers(path: &Path, current: &str) -> Result<(), String> {
     let mut defaulted = 0;
     let mut dacl: *mut ACL = ptr::null_mut();
     // SAFETY: the descriptor is valid; all out-pointers are valid.
-    if unsafe {
+    let read = unsafe {
         GetSecurityDescriptorDacl(
             descriptor.as_ptr(),
             &raw mut present,
             &raw mut dacl,
             &raw mut defaulted,
         )
-    } == 0
-    {
+    };
+    if read == 0 || present == 0 || dacl.is_null() {
         return Err(format!(
-            "cannot close {} to AppContainers: {}",
+            "cannot close {} to AppContainers: no access list in {closed} ({})",
             path.display(),
             io::Error::last_os_error()
         ));
@@ -262,42 +366,8 @@ pub fn is_protected(sddl: &str) -> bool {
     dacl_part(sddl).is_some_and(|dacl| {
         dacl.split('(')
             .next()
-            .is_some_and(|flags| flags.contains('P'))
+            .is_some_and(|flags| flags.starts_with('P'))
     })
-}
-
-/// Whether the access list part of `sddl` holds an allow entry (effective or inheritable) for a
-/// container SID: `ALL APPLICATION PACKAGES` (`AC`), `ALL RESTRICTED APPLICATION PACKAGES`, a
-/// package SID (`S-1-15-2-...`) or a capability SID (`S-1-15-3-...`).
-#[must_use]
-pub fn opens_to_containers(sddl: &str) -> bool {
-    dacl_part(sddl).is_some_and(|dacl| entries(dacl).any(allows_a_container))
-}
-
-/// The protected access list `D:P...` holding `sddl`'s entries, inherited ones made explicit,
-/// without any allow entry for a container SID.
-#[must_use]
-pub fn without_container_entries(sddl: &str) -> String {
-    let mut closed = String::from("D:P");
-    for ace in dacl_part(sddl).into_iter().flat_map(entries) {
-        if allows_a_container(ace) {
-            continue;
-        }
-        let mut fields: Vec<String> = ace.split(';').map(str::to_owned).collect();
-        if let Some(flags) = fields.get_mut(1) {
-            let kept: String = flags
-                .as_bytes()
-                .chunks(2)
-                .filter(|code| *code != b"ID")
-                .map(|code| String::from_utf8_lossy(code).into_owned())
-                .collect();
-            *flags = kept;
-        }
-        closed.push('(');
-        closed.push_str(&fields.join(";"));
-        closed.push(')');
-    }
-    closed
 }
 
 /// The access list part of `sddl` (after `D:`, before any `S:`).
@@ -309,16 +379,6 @@ fn dacl_part(sddl: &str) -> Option<&str> {
 /// The entries of an access list part, each without its parentheses.
 fn entries(dacl: &str) -> impl Iterator<Item = &str> {
     dacl.split('(').skip(1).map(|ace| ace.trim_end_matches(')'))
-}
-
-/// Whether one entry (`type;flags;rights;object;inherited object;sid`) allows a container SID.
-fn allows_a_container(ace: &str) -> bool {
-    let fields: Vec<&str> = ace.split(';').collect();
-    let [kind, _, _, _, _, sid, ..] = fields.as_slice() else {
-        return false;
-    };
-    matches!(*kind, "A" | "OA" | "XA" | "ZA")
-        && (*sid == "AC" || sid.starts_with("S-1-15-2-") || sid.starts_with("S-1-15-3-"))
 }
 
 /// Merges one entry for `sid` into `path`'s access list (Windows orders a deny entry first and
@@ -444,24 +504,58 @@ unsafe fn grants(dacl: *const ACL, sids: &[&Sid]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_protected, opens_to_containers, without_container_entries};
+    use super::{Closing, is_protected};
+
+    fn closing() -> Closing {
+        Closing {
+            package: "S-1-15-2-11-22".to_owned(),
+            user: "S-1-5-21-1-2-3-1001".to_owned(),
+        }
+    }
 
     #[test]
-    fn container_entries_are_found_and_dropped() {
+    fn the_workers_container_entries_are_found_and_dropped() {
+        let closing = closing();
         let current = "D:AI(A;;FA;;;SY)(A;OICIID;0x1200a9;;;S-1-15-2-11-22)(A;OICIID;FA;;;BA)\
                        (A;ID;0x1200a9;;;AC)(A;OICIIOID;GA;;;CO)(D;OICIID;FA;;;AC)";
-        assert!(opens_to_containers(current));
+        assert!(closing.opens(current));
         assert!(!is_protected(current));
-        let closed = without_container_entries(current);
+        let closed = closing.closed(current);
         assert_eq!(
             closed,
             "D:P(A;;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;GA;;;CO)(D;OICI;FA;;;AC)"
         );
-        assert!(!opens_to_containers(&closed));
+        assert!(!closing.opens(&closed));
         assert!(is_protected(&closed));
         assert!(is_protected("D:PAI(A;;FA;;;SY)S:(ML;OICI;NWNR;;;ME)"));
-        assert!(opens_to_containers("D:(A;;FR;;;S-1-15-3-1024-5)"));
-        assert!(!opens_to_containers("D:(A;;FA;;;S-1-5-21-1-2-3-1001)"));
-        assert!(!opens_to_containers(""));
+        assert!(closing.opens("D:(A;;FR;;;S-1-15-2-1)"));
+        assert!(closing.opens("D:(A;;FR;;;S-1-15-2-2)"));
+        assert!(!closing.opens("D:(A;;FA;;;S-1-5-21-1-2-3-1001)"));
+        assert!(!closing.opens(""));
+    }
+
+    #[test]
+    fn another_containers_grant_survives() {
+        // The CAS container's read and execute on its runtime folder (plan cas-mcp), and a
+        // capability SID: neither reaches the worker's container.
+        let closing = closing();
+        let current = "D:AI(A;OICIID;FA;;;SY)(A;OICI;0x1200a9;;;S-1-15-2-99-88)\
+                       (A;OICIID;FR;;;S-1-15-3-1024-5)";
+        assert!(!closing.opens(current));
+        assert_eq!(
+            closing.closed(current),
+            "D:P(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;S-1-15-2-99-88)(A;OICI;FR;;;S-1-15-3-1024-5)"
+        );
+    }
+
+    #[test]
+    fn no_access_list_is_open_and_is_never_closed_to_nobody() {
+        let closing = closing();
+        assert!(closing.opens("D:NO_ACCESS_CONTROL"));
+        let owners = "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\
+                      (A;OICI;FA;;;S-1-5-21-1-2-3-1001)";
+        assert_eq!(closing.closed("D:NO_ACCESS_CONTROL"), owners);
+        assert_eq!(closing.closed("D:(A;;FA;;;AC)"), owners);
+        assert_eq!(closing.closed(""), owners);
     }
 }

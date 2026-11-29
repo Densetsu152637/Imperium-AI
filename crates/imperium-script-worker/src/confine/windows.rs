@@ -3,7 +3,8 @@
 //! it run (`imperium_script`'s Windows launch). A process cannot lower or jail itself as reliably,
 //! so the worker's own part is a check that this happened: it refuses to read a program unless its
 //! token is at Low integrity or below, holds no privilege but `SeChangeNotifyPrivilege` (bypass
-//! traverse checking, which the launch keeps), is an AppContainer token, and it runs inside a job.
+//! traverse checking, which the launch keeps), is an AppContainer token with no capability, and it
+//! runs inside a job.
 //! Started any other way (by hand, or by a launch that skipped a step) it fails closed.
 //!
 //! Reading the token and the job status needs Win32 calls, so this module, and only this one in
@@ -16,8 +17,8 @@ use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE},
     Security::{
         GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, LUID_AND_ATTRIBUTES,
-        TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenIntegrityLevel,
-        TokenIsAppContainer, TokenPrivileges,
+        TOKEN_GROUPS, TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenCapabilities,
+        TokenIntegrityLevel, TokenIsAppContainer, TokenPrivileges,
     },
     System::{
         JobObjects::IsProcessInJob,
@@ -64,7 +65,8 @@ pub(super) fn apply(settings: &Settings) -> Result<Report, ConfineError> {
         return Err(ConfineError::new(
             "privileges",
             format!(
-                "the worker's token holds {others} privileges besides SeChangeNotifyPrivilege;                  it must hold none"
+                "the worker's token holds {others} privileges besides SeChangeNotifyPrivilege; \
+                 it must hold none"
             ),
         ));
     }
@@ -79,10 +81,24 @@ pub(super) fn apply(settings: &Settings) -> Result<Report, ConfineError> {
     if !container {
         return Err(ConfineError::new(
             "appcontainer",
-            "the worker's token is not an AppContainer token; only the daemon's confined launch              may start it",
+            "the worker's token is not an AppContainer token; only the daemon's confined launch \
+             may start it",
+        ));
+    }
+    let capabilities = token
+        .capability_count()
+        .map_err(|err| ConfineError::new("appcontainer", err))?;
+    if capabilities != 0 {
+        return Err(ConfineError::new(
+            "appcontainer",
+            format!(
+                "the worker's AppContainer token holds {capabilities} capabilities; it must hold \
+                 none"
+            ),
         ));
     }
     report.applied.push("appcontainer=yes".to_owned());
+    report.applied.push("capabilities=0".to_owned());
 
     forced(settings, "job")?;
     let mut in_job = 0;
@@ -168,6 +184,13 @@ impl Token {
             )
             .to_vec()
         })
+    }
+
+    /// How many capability SIDs the token holds (`TokenCapabilities`).
+    fn capability_count(&self) -> std::io::Result<u32> {
+        let buffer = self.information(TokenCapabilities)?;
+        // SAFETY: the buffer holds a TOKEN_GROUPS, which starts with its count.
+        Ok(unsafe { (*buffer.as_ptr().cast::<TOKEN_GROUPS>()).GroupCount })
     }
 
     fn is_app_container(&self) -> std::io::Result<bool> {

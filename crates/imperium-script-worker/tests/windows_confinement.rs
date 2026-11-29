@@ -2,9 +2,12 @@
 //! launched through the daemon's confined launch and reports what it can do.
 //!
 //! The probe runs in the worker's AppContainer, which reads only what names its package SID (or
-//! `ALL APPLICATION PACKAGES`). So that a denial below is the label's doing and not only the
-//! container's, the folders a test labels, and the control files it expects to be readable, are
-//! first opened to the container with [`open_to_container`].
+//! `ALL APPLICATION PACKAGES`). The folders a test labels, and the control files it expects to be
+//! readable, are first opened to the container with [`open_to_container`], as a folder open to
+//! every container would be, so a denial below is the daemon's doing (`labels::apply`) and not
+//! only the default access lists'. In CI the denial comes from the access lists `labels::apply`
+//! closes to the container, not from the `NO_READ_UP` label: the container reads past the label
+//! when an access list lets it in (plan stage 1c).
 #![cfg(windows)]
 #![allow(unsafe_code)]
 
@@ -189,7 +192,11 @@ async fn a_low_worker_cannot_write_read_the_daemons_files_reach_the_daemon_or_sp
         "{seen:?}"
     );
     assert!(confined.contains("appcontainer=yes"), "{seen:?}");
+    assert!(confined.contains("capabilities=0"), "{seen:?}");
     assert!(confined.contains("job=yes"), "{seen:?}");
+    // It starts with its three pipe ends as its only file handles (but its working folder's).
+    assert_eq!(seen["std_file_handles"], "3", "{seen:?}");
+    assert_eq!(seen["other_file_handles"], "none", "{seen:?}");
     // Only the folder variables the AppContainer launch needs, which it points at the container's
     // own folders.
     assert!(
@@ -252,12 +259,24 @@ async fn a_low_worker_cannot_write_read_the_daemons_files_reach_the_daemon_or_sp
     );
     // C9: the user's Credential Manager entries and the network are closed to the container.
     eprintln!("KEYRING container_read={}", seen["cred_read"]);
-    eprintln!("NETWORK container_connect={}", seen["connect"]);
+    eprintln!(
+        "NETWORK container_connect={} remote={} system_root={}",
+        seen["connect"], seen["connect_remote"], seen["system_root"]
+    );
     assert!(
         seen["cred_read"].starts_with("denied"),
         "the worker read the user's Credential Manager entry: {seen:?}"
     );
-    assert!(seen["connect"].starts_with("denied"), "{seen:?}");
+    // With `SystemRoot` set (Winsock starts), the container is refused the network itself:
+    // `WSAEACCES`, loopback and beyond.
+    assert!(
+        seen["connect"].contains("os error 10013"),
+        "loopback: {seen:?}"
+    );
+    assert!(
+        seen["connect_remote"].contains("os error 10013"),
+        "outside the machine: {seen:?}"
+    );
 }
 
 #[tokio::test]
