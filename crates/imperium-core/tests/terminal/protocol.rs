@@ -610,8 +610,9 @@ pub(super) async fn a_lagging_connection_is_told_and_reattaches() {
     while terminal.pty().end_seq() < 2 * LAG_LIMIT + LAG_LIMIT / 2 {
         assert!(
             Instant::now() < deadline,
-            "only {} bytes of output",
-            terminal.pty().end_seq()
+            "only {} bytes of output: {:?}",
+            terminal.pty().end_seq(),
+            String::from_utf8_lossy(&terminal.pty().replay(0).data)
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
