@@ -1282,7 +1282,8 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 | `--variant <name\|path>`, `--prompt-overlay <file>`, `--flag k=v` | See [variants](#harness-variants). |
 | `--subagent-replay <file>` | Answer subagents from recordings, with no model call for them. |
 | `--cost-ceiling USD`, `--token-ceiling N`, `--price-in`, `--price-out` | Prices are per million tokens. A ceiling is checked before each model call (the root's and any real subagent's), so the last call can pass it by its own size. A cost ceiling needs prices. |
-| `--permission-mode` | Default `default`. A call that would ask is always denied (recorded under `permission_requests`); `plan` and `ask` are stricter, `accept_edits` lets edits through, `full` runs everything the user's deny and ask rules and the safety floor do not stop (including `web_fetch`) and warns on stderr; `auto` is refused (it asks a classifier model). |
+| `--permission-mode` | Default `default`. A call that would ask is always denied (recorded under `permission_requests`); `plan` and `ask` are stricter, `accept_edits` lets edits through, `full` runs everything the user's deny and ask rules and the safety floor do not stop (including `web_fetch`), except commands (see [no host processes](#headless-runs-start-no-process-on-the-host)), and warns on stderr; `auto` is refused (it asks a classifier model). |
+| `--sandbox auto\|require\|none` | Where commands run. Default `auto`: in a throwaway sandbox when there is one, otherwise every command is refused. `require` refuses the run before any model call when there is none (`exit_reason` `sandbox_unavailable`, exit code 4); `none` makes no sandbox and refuses every command (a plan-only run). No throwaway sandbox exists yet ([headless sandbox plan](plans/headless-sandbox.md)), so commands are refused in every mode. |
 | `--config-home <dir>` | Look up named variants under this folder's `config` folder (laid out as `IMPERIUM_HOME`) instead of the user's. The daemon's own configuration is always the one that applies. |
 | `--local` | The root model runs on this machine, so the harness aids set to `auto` count as on. |
 | `--timeout-s`, `--journal <file>` | A wall-clock limit (default 1800), enforced by the daemon too (the session stops at the deadline and is deleted 30 seconds later, even if the command is gone), and a file the session's events are written to, one JSON object per line. The session itself is not kept: it is deleted when the run ends, or when the connection that made it closes. |
@@ -1320,13 +1321,38 @@ comes from what the daemon recorded (`session.eval_result` has `ended` and `plan
 command asks for it whenever two seconds pass without an event.
 
 What the user's configuration decides applies as in the app: a deny rule (say on `write_file`)
-holds in `full` mode, the isolation tier (`os`, `container`) confines commands, and a write into
+holds in `full` mode, and a write into
 a folder the daemon guards (`<config>/mods`, `<config>/plugins`, `<data>/packs`,
 `extensions.plugin_dirs`) asks even in `full` mode and is denied. A call that would ask is denied
 because the daemon answers for the absent user; the same goes for `ask_user` batches, which get
 their recommended answers. The record lists both (`permission_requests`, `questions_asked`).
 
-**Output (schema version 1).** Keys: `schema_version`, `mode` (`run` or `print_prompt`),
+#### Headless runs start no process on the host
+
+The user's rule is that a headless run's commands, the read-only ones included, run only in a
+throwaway sandbox, and are denied when there is none
+([permissions plan](plans/permissions-claude-parity.md#headless-runs)). Approval cannot keep
+to it, because `full` never asks, so it is kept where processes start: an evaluation
+session's workspace is made `without_host_processes`, and every place `imperium-tools`
+starts a process refuses before it builds one (`run_command`, background commands, and a
+remote runtime's client, `docker exec`, `wsl.exe` or `ssh`, which the file tools of a remote
+environment use too), with *Commands run only in a throwaway sandbox, and none is available
+here: no throwaway sandbox yet*. The flag is on the workspace, so every subagent's workspace
+has it, in every permission mode and isolation tier; `crates/imperium-tools/tests/spawn_points.rs`
+lists the crate's spawn points and fails when one is added without saying how it keeps to
+the flag. A write delegation (`spawn_agent` with `access: "write"`) gets no worktree: an
+evaluation session has no writer trees, so it never runs `git worktree add` or `git add -A`
+in the host repository, and its writers share the session's folder. Preview servers are not
+offered (the session's tools are the engine's and the offline web tools). Code mode stays off
+in headless runs until it runs inside the throwaway sandbox (an obligation on
+[code mode stage 2](plans/code-mode.md#stage-2-the-tool-the-driver-and-dispatch)). File
+tools on local folders are unchanged. The `sandbox` block of the output says so:
+`{"mode": "auto", "available": false, "backend": null, "reason": "no throwaway sandbox yet"}`.
+The throwaway sandbox itself comes in later stages of the
+[headless sandbox plan](plans/headless-sandbox.md).
+
+**Output (schema version 2; 2 added `sandbox` and the `sandbox_unavailable` exit reason).**
+Keys: `schema_version`, `mode` (`run` or `print_prompt`),
 `engine` (`imperium_version`, the build `imperium --version` prints (for example `0.2.281-experimental (223a0d02)`; the CLI sends the same string as its handshake peer version), in `--print-prompt` output as well as run results; `protocol_version`), `task` (`id`, `source`, `prompt`, `raw`),
 `model` (`base_url`, `model_id`, `context_tokens`, `effort`, `chat_template_kwargs`, prices),
 `variant` (`id`, `description`, `source`, `config_hash`, `flags`, `overlay`, `warnings`),
@@ -1340,7 +1366,8 @@ their recommended answers. The record lists both (`permission_requests`, `questi
 `prompt_tokens`, `completion_tokens`, `cached_tokens`, `cost_usd` (null without prices); also
 `calls_without_reported_usage` (counted from text length), `priced`, the ceilings), `wall_time_ms`,
 `exit_reason`, `error`, `root_tool_calls`, `failed_tool_calls`, `permission_requests`,
-`questions_asked`, `compactions`, `notices`, `endpoint_errors`, `tool_loading`. `prompt_hash` is
+`questions_asked`, `compactions`, `notices`, `endpoint_errors`, `tool_loading`, `sandbox`
+(`mode`, `available`, `backend`, `reason`; null from an older daemon). `prompt_hash` is
 `sha256:` over the system prompt (working folder replaced by `{workspace}`, so a run in any
 folder hashes the same as `--print-prompt`) and the tool schemas of the first root request, after
 the variant's edits. It changes when loading is on; with `--flag tool_loading=off` it differs from
@@ -1372,9 +1399,13 @@ first, in-process version of this command (the hashes' inputs are the same).
 
 `exit_reason` is `completed`, `step_limit` (`max_steps` model calls), `cost_ceiling`,
 `token_ceiling`, `timeout`, `rate_limited` (the endpoint refused for a usage limit; a headless
-run does not wait it out), `model_error` (the endpoint failed) or `error`. The exit code is 0 for
-`completed` (and for `--print-prompt`), 3 for any other reason, 1 when the run could not start
-(bad arguments, a missing file); the JSON is printed in the first two cases.
+run does not wait it out), `model_error` (the endpoint failed), `error` or `sandbox_unavailable`
+(`--sandbox require` and no throwaway sandbox: the run is refused before a session or a model
+call exists, and the JSON has only `schema_version`, `mode`, `engine`, `task`, `agent`,
+`model`, `wall_time_ms`, `exit_reason`, `error` and `sandbox`). The exit code is 0 for
+`completed` (and for `--print-prompt`), 4 for `sandbox_unavailable`, 3 for any other reason,
+1 when the run could not start (bad arguments, a missing file); the JSON is printed in the
+first three cases.
 
 ### Harness variants
 

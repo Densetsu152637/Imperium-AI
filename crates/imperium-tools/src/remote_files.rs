@@ -21,7 +21,11 @@ async fn run(
     remote.runner.run(&spec, stdin, timeout).await
 }
 
+/// The workspace's runtime, for an operation run through its client (`docker exec`, `wsl.exe`,
+/// `ssh`), a process on this machine: refused in a workspace without host processes, before the
+/// runner is asked to start anything. Every operation here starts with it.
 fn remote(workspace: &Workspace) -> Result<&RemoteFolders, ToolError> {
+    workspace.check_host_processes()?;
     workspace
         .remote_folders()
         .ok_or_else(|| ToolError::Io("not a remote workspace".into()))

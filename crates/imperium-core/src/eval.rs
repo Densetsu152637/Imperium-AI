@@ -20,9 +20,10 @@ use imperium_engine::{
     ChatClient, ChatClients, Endpoint, ResolvedModel, Session, SubagentReplay, ToolWatch,
 };
 use imperium_models::OpenAiCompatible;
+use imperium_protocol::jsonrpc::{ErrorObject, codes};
 use imperium_protocol::methods::{
-    EvalEnd, EvalOptions, EvalPermission, EvalQuestion, EvalResult, EvalToolLoading, EvalVariant,
-    PromptPreview, ToolEdits,
+    EvalEnd, EvalOptions, EvalPermission, EvalQuestion, EvalResult, EvalSandbox, EvalSandboxMode,
+    EvalToolLoading, EvalVariant, PromptPreview, SANDBOX_UNAVAILABLE, ToolEdits,
 };
 use imperium_protocol::session::{AgentEvent, PermissionDecision, ROOT_AGENT, SessionEvent};
 use imperium_web::{SearchFuture, SearchProvider, Web, WebError, WebTools};
@@ -50,6 +51,47 @@ pub(crate) struct EvalRun {
     progress: Mutex<Progress>,
     /// The environment this run made for its folder, deleted with the session.
     ephemeral_env: Mutex<Option<String>>,
+    /// What the run asked of the throwaway sandbox (`--sandbox`).
+    sandbox: EvalSandboxMode,
+}
+
+/// Where a run's commands can run. No throwaway sandbox exists yet, so none is available and
+/// every command is refused: the session's workspace starts no process on this machine
+/// (docs/plans/headless-sandbox.md, stage 1).
+pub(crate) fn sandbox_status(mode: EvalSandboxMode) -> EvalSandbox {
+    EvalSandbox {
+        mode,
+        available: false,
+        backend: None,
+        reason: Some(match mode {
+            EvalSandboxMode::None => "the run asked for no sandbox (--sandbox none)".into(),
+            EvalSandboxMode::Auto | EvalSandboxMode::Require => {
+                imperium_tools::NO_HOST_PROCESSES_REASON.into()
+            }
+        }),
+    }
+}
+
+/// The refusal of a run that requires a throwaway sandbox (`--sandbox require`) where there is
+/// none, before the session is made, so no model is called. Its data carries the exit reason
+/// and the `sandbox` block for the command's JSON.
+pub(crate) fn sandbox_refusal(options: &EvalOptions) -> Option<ErrorObject> {
+    let status = sandbox_status(options.sandbox);
+    if options.sandbox != EvalSandboxMode::Require || status.available {
+        return None;
+    }
+    let reason = status.reason.clone().unwrap_or_default();
+    Some(ErrorObject {
+        code: codes::INVALID_PARAMS,
+        message: format!(
+            "the run requires a throwaway sandbox (--sandbox require), and none is available \
+             here: {reason}"
+        ),
+        data: Some(serde_json::json!({
+            "exit_reason": SANDBOX_UNAVAILABLE,
+            "sandbox": status,
+        })),
+    })
 }
 
 #[derive(Debug, Default)]
@@ -213,6 +255,7 @@ impl Prepared {
                 asks: Mutex::new(Asks::default()),
                 progress: Mutex::new(Progress::default()),
                 ephemeral_env: Mutex::new(None),
+                sandbox: options.sandbox,
             }),
             model,
             extra_body,
@@ -307,6 +350,7 @@ impl EvalRun {
             ended: progress.ended.clone(),
             plan: progress.plan.clone(),
             tool_loading: tool_loading(&record),
+            sandbox: Some(sandbox_status(self.sandbox)),
         }
     }
 
@@ -525,6 +569,7 @@ mod tests {
             asks: Mutex::default(),
             progress: Mutex::default(),
             ephemeral_env: Mutex::default(),
+            sandbox: EvalSandboxMode::Auto,
         }
     }
 
@@ -563,6 +608,27 @@ mod tests {
         ));
         let ended = run.result("/w").ended.unwrap();
         assert_eq!((ended.reason.as_str(), ended.message), ("completed", None));
+    }
+
+    #[test]
+    fn no_sandbox_is_available_and_require_is_refused_with_its_exit_reason() {
+        let status = run().result("/w").sandbox.unwrap();
+        assert!(!status.available);
+        assert_eq!(status.reason.as_deref(), Some("no throwaway sandbox yet"));
+        let options = |mode: &str| -> EvalOptions {
+            serde_json::from_value(serde_json::json!({
+                "model": {"base_url": "http://127.0.0.1:1/v1", "model_id": "m"},
+                "sandbox": mode,
+            }))
+            .unwrap()
+        };
+        assert!(sandbox_refusal(&options("auto")).is_none());
+        assert!(sandbox_refusal(&options("none")).is_none());
+        let refused = sandbox_refusal(&options("require")).unwrap();
+        let data = refused.data.unwrap();
+        assert_eq!(data["exit_reason"], "sandbox_unavailable");
+        assert_eq!(data["sandbox"]["available"], false);
+        assert_eq!(data["sandbox"]["mode"], "require");
     }
 
     #[test]

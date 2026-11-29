@@ -19,10 +19,12 @@ use imperium_api::{Effort, PermissionMode};
 use imperium_client::Client;
 use imperium_config::Paths;
 use imperium_protocol::PROTOCOL_VERSION;
+use imperium_protocol::jsonrpc::ErrorObject;
 use imperium_protocol::methods::{
-    EvalModel, EvalOptions, EvalReply, EvalResult, EvalVariant, SessionDelete, SessionDeleteParams,
-    SessionEvalCreate, SessionEvalCreateParams, SessionEvalResult, SessionEvalResultParams,
-    SessionPromptPreview, SessionSend, SessionSendParams,
+    EvalModel, EvalOptions, EvalReply, EvalResult, EvalSandboxMode, EvalVariant,
+    SANDBOX_UNAVAILABLE, SessionDelete, SessionDeleteParams, SessionEvalCreate,
+    SessionEvalCreateParams, SessionEvalResult, SessionEvalResultParams, SessionPromptPreview,
+    SessionSend, SessionSendParams,
 };
 use imperium_protocol::session::{
     AgentEvent, Plan, ROOT_AGENT, SESSION_EVENT, SessionEvent, SessionEventParams,
@@ -30,7 +32,8 @@ use imperium_protocol::session::{
 use serde_json::{Value, json};
 
 /// The version of the JSON this command prints.
-pub const SCHEMA_VERSION: u32 = 1;
+/// Version 2 added the `sandbox` block and the `sandbox_unavailable` exit reason (exit code 4).
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// What `{workspace}` stands for in a prompt that is printed without a real folder.
 const WORKSPACE_PLACEHOLDER: &str = "{workspace}";
@@ -83,6 +86,28 @@ pub const FLAGS: &[(&str, &str)] = &[
         "0 to 8: most read-only calls of one step run at once, results in call order (default 0)",
     ),
 ];
+
+/// `--sandbox`: whether the run needs the throwaway sandbox its commands run in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SandboxMode {
+    // Plain comments, not doc comments: the flag's own help describes the values.
+    // Commands run in a throwaway sandbox when there is one, and are refused otherwise.
+    Auto,
+    // Without a throwaway sandbox the run is refused before any model call (exit code 4).
+    Require,
+    // No sandbox is made, and every command is refused (a plan-only run).
+    None,
+}
+
+impl From<SandboxMode> for EvalSandboxMode {
+    fn from(mode: SandboxMode) -> Self {
+        match mode {
+            SandboxMode::Auto => EvalSandboxMode::Auto,
+            SandboxMode::Require => EvalSandboxMode::Require,
+            SandboxMode::None => EvalSandboxMode::None,
+        }
+    }
+}
 
 /// An on/off switch on the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -180,9 +205,17 @@ pub struct RunArgs {
     pub price_out: Option<f64>,
     /// How the agent's tool calls are checked, on top of the user's permission rules and the
     /// isolation tier. A call that would ask is always denied: nobody answers. `full` runs
-    /// everything the rules and the safety floor do not stop.
+    /// everything the rules and the safety floor do not stop, except commands: a headless run
+    /// never starts a process on this machine (see `--sandbox`).
     #[arg(long, default_value_t = PermissionMode::Default)]
     pub permission_mode: PermissionMode,
+    /// Where the agent's commands run. A headless run never runs a command on this machine, in
+    /// any permission mode: `auto` runs them in a throwaway sandbox when there is one and
+    /// refuses them otherwise; `require` refuses the run before any model call when there is
+    /// none (exit code 4, `sandbox_unavailable`); `none` makes no sandbox and refuses every
+    /// command. No throwaway sandbox exists yet, so commands are refused.
+    #[arg(long, value_enum, default_value_t = SandboxMode::Auto)]
+    pub sandbox: SandboxMode,
     /// Stop the run after this many seconds.
     #[arg(long, default_value_t = 1800, value_name = "SECONDS")]
     pub timeout_s: u64,
@@ -196,7 +229,7 @@ pub struct RunArgs {
 pub struct Outcome {
     pub json: Value,
     /// 0 when the root agent finished its turn; 3 when the run stopped early (see the JSON's
-    /// `exit_reason`).
+    /// `exit_reason`); 4 when `--sandbox require` found no throwaway sandbox.
     pub code: i32,
 }
 
@@ -206,7 +239,8 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
     if args.permission_mode == PermissionMode::Full {
         eprintln!(
             "warning: --permission-mode full runs everything your permission rules and the \
-             safety floor do not stop"
+             safety floor do not stop, except commands, which a headless run never starts on \
+             this machine"
         );
     }
     let setup = Setup::new(&args)?;
@@ -247,7 +281,13 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
     }
 
     let started = std::time::Instant::now();
-    let created = client.call::<SessionEvalCreate>(params).await?;
+    let created = match client.call::<SessionEvalCreate>(params).await {
+        Ok(created) => created,
+        Err(imperium_client::ClientError::Rpc(error)) if sandbox_unavailable(&error) => {
+            return Ok(sandbox_refused(&args, &setup, &error, started));
+        }
+        Err(error) => return Err(error.into()),
+    };
     let session_id = created.session_id.clone();
     let sent = client
         .call::<SessionSend>(SessionSendParams {
@@ -320,9 +360,47 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
         "compactions": log.compactions,
         "notices": log.notices,
         "endpoint_errors": result.errors,
+        "sandbox": result.sandbox,
     });
     let code = if exit_reason == "completed" { 0 } else { 3 };
     Ok(Outcome { json, code })
+}
+
+/// The daemon refused a `--sandbox require` run because there is no throwaway sandbox.
+fn sandbox_unavailable(error: &ErrorObject) -> bool {
+    error
+        .data
+        .as_ref()
+        .is_some_and(|data| data["exit_reason"] == SANDBOX_UNAVAILABLE)
+}
+
+/// The result of a run refused before it started (`--sandbox require` with no throwaway
+/// sandbox): no session was made and no model called, so it has only these keys. Exit code 4.
+fn sandbox_refused(
+    args: &RunArgs,
+    setup: &Setup,
+    error: &ErrorObject,
+    started: std::time::Instant,
+) -> Outcome {
+    let sandbox = error
+        .data
+        .as_ref()
+        .map_or(Value::Null, |data| data["sandbox"].clone());
+    Outcome {
+        json: json!({
+            "schema_version": SCHEMA_VERSION,
+            "mode": "run",
+            "engine": engine_json(),
+            "task": setup.task.json(),
+            "agent": args.agent,
+            "model": setup.model_json(),
+            "wall_time_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "exit_reason": SANDBOX_UNAVAILABLE,
+            "error": error.message,
+            "sandbox": sandbox,
+        }),
+        code: 4,
+    }
 }
 
 /// Deletes the evaluation session: it is not kept.
@@ -688,6 +766,7 @@ impl Setup {
                 cost_ceiling_usd: args.cost_ceiling,
                 token_ceiling: args.token_ceiling,
                 timeout_s: Some(args.timeout_s),
+                sandbox: args.sandbox.into(),
             },
         })
     }
