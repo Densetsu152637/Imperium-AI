@@ -1,4 +1,25 @@
 use super::*;
+
+/// What a caller is told when a setting only the user's own process may change is not theirs.
+pub(super) const USER_ONLY: &str = "this changes what the daemon launches or trusts (a runtime binary, path, extra arguments, the update policy or the trusted projects), so only a process of your own on the local socket may make the change (not an agent, a mod, a phone or a remote client): the desktop app's settings do this through its own local connection, or run `imperium config set` from your own terminal";
+
+/// Whether the caller behind `peer` is a person's own process on the local socket, never on a
+/// server and never a descendant of the daemon (`daemon_pid`).
+pub(super) async fn local_user(
+    state: Arc<DaemonState>,
+    peer: Option<(u32, u64)>,
+    daemon_pid: u32,
+) -> bool {
+    let Some((pid, accepted_at)) = peer else {
+        return false;
+    };
+    tokio::task::spawn_blocking(move || {
+        !state.settings().daemon.server
+            && crate::peer::may_grant_from(pid, daemon_pid, Some(accepted_at))
+    })
+    .await
+    .unwrap_or(false)
+}
 use imperium_protocol::jsonrpc::server_features;
 
 /// Whether `key` is `terminal` or inside it.
@@ -70,9 +91,9 @@ impl Connection {
     ) -> Option<Result<Value, ErrorObject>> {
         // `config.set` (which is also how a key is unset, with a null value) is gated on its
         // *decoded* key. The terminal settings choose the program a terminal runs, outside
-        // every isolation tier, so only the user's own process may change them. The params
-        // must be an object: serde would also read a JSON array as the struct, and a gate that
-        // looked the key up by name in an array would see nothing and let it through.
+        // every isolation tier, so only the user's own process may change them. The connection
+        // already refuses params that are not an object for every method (`Connection::handle`);
+        // `require_object` stays here as defence, and also refuses absent params for these two.
         if c.method == ConfigSet::NAME {
             if let Err(refused) = require_object(c.params.as_ref(), ConfigSet::NAME) {
                 return Some(Err(refused));
@@ -138,9 +159,45 @@ impl Connection {
                     }
                 })
             }
+            // A setting that names a runtime binary, path, arguments or update policy is what the
+            // daemon launches or fetches, and `mcp.trusted_projects` says which folders may start
+            // MCP servers: only a person's own process on the local socket may change it (the
+            // desktop app calls through its own local connection), not an agent, a mod, a
+            // phone or a client over TCP. Whatever the value, null (unset) included.
+            ConfigSet::NAME
+                if c.params
+                    .as_ref()
+                    .and_then(|params| params.get("key"))
+                    .and_then(Value::as_str)
+                    .is_some_and(imperium_policy::permissions::user_only_setting) =>
+            {
+                match self.peer {
+                    None => call::<ConfigSet>(c.params.take(), |_: ConfigSetParams| {
+                        Err(ErrorObject::new(codes::INVALID_PARAMS, USER_ONLY))
+                    }),
+                    peer => call_later::<ConfigSet, _>(c.params.take(), c.later, |params| {
+                        let state = Arc::clone(&self.state);
+                        let daemon_pid = self.daemon_pid;
+                        async move {
+                            if !local_user(Arc::clone(&state), peer, daemon_pid).await {
+                                return Err(ErrorObject::new(codes::INVALID_PARAMS, USER_ONLY));
+                            }
+                            tokio::task::spawn_blocking(move || crate::config::set(&state, params))
+                                .await
+                                .map_err(|error| refused(error.to_string()))?
+                        }
+                    }),
+                }
+            }
             ConfigSet::NAME => call::<ConfigSet>(c.params.take(), |params: ConfigSetParams| {
                 if params.key == "isolation.tier" && params.value.as_str() == Some("container") {
                     self.refuse_on_server(server_features::CONTAINER_TIER)?;
+                }
+                // The phone listener and the OpenAI-compatible API are ways into this machine:
+                // setting or unsetting them is the user's own call, as `phone.*` and `api.*`
+                // are (judged on the decoded key; `workspaces.root`, routed above, is neither).
+                if super::access::user_only_setting(&params.key) {
+                    self.user_only(&format!("change {}", params.key))?;
                 }
                 crate::config::set(&self.state, params)
             }),
@@ -321,11 +378,13 @@ impl Connection {
             }
             PluginsSetSecret::NAME => {
                 call::<PluginsSetSecret>(c.params.take(), |params: PluginsSetSecretParams| {
+                    self.user_only("save a plugin's secret")?;
                     crate::plugin_install::set_secret(&self.state, params).map_err(refused)
                 })
             }
             PluginsDeleteSecret::NAME => {
                 call::<PluginsDeleteSecret>(c.params.take(), |params: PluginsDeleteSecretParams| {
+                    self.user_only("delete a plugin's secret")?;
                     crate::plugin_install::delete_secret(&self.state, params).map_err(refused)
                 })
             }

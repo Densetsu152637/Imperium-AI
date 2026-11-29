@@ -6,6 +6,7 @@
 pub mod arbiter;
 pub mod backend;
 pub mod calibration;
+pub mod caller;
 pub mod card;
 pub mod context;
 pub mod gguf;

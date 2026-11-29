@@ -8,6 +8,7 @@ import { Puzzle, Search, X } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { InstalledPlugin, MarketplaceInfo, PluginsBrowseResult, PluginsListResult, SkillInfo, SuggestedMarketplace } from "@imperium/protocol";
 import { Dialog } from "../components/Dialog";
+import { userCaller } from "../daemon/userCall";
 import { EmptyState } from "../components/EmptyState";
 import { LoadingState } from "../components/LoadingState";
 import { IconButton } from "../components/IconButton";
@@ -87,7 +88,7 @@ export function PluginsWindow({
   const returnTo = useRef<string | null>(null);
   /** Bumped whenever the connection or environment changes, so an answer to an older request is dropped. */
   const generation = useRef(0);
-  const api = useMemo(() => (client ? pluginsApi(client, environment) : null), [client, environment]);
+  const api = useMemo(() => (client ? pluginsApi(client, environment, userCaller) : null), [client, environment]);
 
   // The search box takes focus once, when the window opens (not on every tab change).
   useEffect(() => {

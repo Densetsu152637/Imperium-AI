@@ -251,7 +251,7 @@ test("setting a secret sends the value once, and the result is not kept", async 
       return { name: "p", variable: "KEY", secret: "REFERENCE", changed: true } as R;
     },
   };
-  await pluginsApi(client, null).setSecret("p", "KEY", "hunter2");
+  await pluginsApi(client, null, client).setSecret("p", "KEY", "hunter2");
   assert.deepEqual(sent, [{ method: "plugins.set_secret", params: { name: "p", variable: "KEY", value: "hunter2" } }]);
 });
 

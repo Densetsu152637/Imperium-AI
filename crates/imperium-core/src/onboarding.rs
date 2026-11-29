@@ -821,6 +821,26 @@ pub(crate) async fn set_server(
     state: Arc<DaemonState>,
     params: RuntimeSetServerParams,
 ) -> Result<RuntimeStatusResult, ErrorObject> {
+    if let Some(build) = params.build.as_deref() {
+        if params
+            .path
+            .as_deref()
+            .is_some_and(|path| !path.trim().is_empty())
+        {
+            return Err(invalid(
+                "name a llama-server path or an installed build, not both",
+            ));
+        }
+        // A rollback (or going forward again) to a build already installed: nothing is
+        // downloaded. The daemon switches `active.json` itself, after the caller was found to be
+        // the user's own, and goes back to the installed runtime so that build is the one used.
+        let data_dir = state.data_dir().to_path_buf();
+        let build = build.to_string();
+        tokio::task::spawn_blocking(move || imperium_local::runtime::use_build(&data_dir, &build))
+            .await
+            .map_err(|error| invalid(error.to_string()))?
+            .map_err(invalid)?;
+    }
     let value = match params.path.as_deref().map(str::trim) {
         None | Some("") => Value::Null,
         Some(path) => {
@@ -962,6 +982,7 @@ fn update_install(state: &DaemonState, change: impl FnOnce(&mut RuntimeInstallJo
 pub(crate) async fn install_runtime(
     state: Arc<DaemonState>,
     approved: String,
+    pack: Option<String>,
 ) -> Result<RuntimeInstallJob, ErrorObject> {
     require_local_on(&state, "installing the llama.cpp runtime")?;
     if !valid_ref(&approved) {
@@ -969,8 +990,19 @@ pub(crate) async fn install_runtime(
             "name the release you approved, such as b12900 (runtime.check_update shows it)",
         ));
     }
+    // A build is a folder name under `<data>/runtimes`: only `[a-z0-9-]`, never a path.
+    if let Some(pack) = &pack
+        && !valid_pack(pack)
+    {
+        return Err(invalid(format!(
+            "{pack} is not a llama.cpp build such as windows-x64-vulkan"
+        )));
+    }
     let hardware = hardware(&state).await;
-    let packs = install_packs(&state, &hardware);
+    let packs = match pack {
+        Some(pack) => vec![pack],
+        None => install_packs(&state, &hardware),
+    };
     let pack = packs[0].clone();
     let job = {
         let mut slot = state
@@ -1076,6 +1108,18 @@ pub(crate) async fn install_runtime(
     Ok(job)
 }
 
+/// Whether `pack` can name a build (`linux-x64-cuda12`): lowercase letters, digits and inner
+/// dashes, so nothing else is ever joined onto a path.
+fn valid_pack(pack: &str) -> bool {
+    !pack.is_empty()
+        && pack.len() <= 64
+        && !pack.starts_with('-')
+        && !pack.ends_with('-')
+        && pack
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
 /// The builds `runtime.install` tries, and the plan the app shows before it asks, the same
 /// list as an update's: best first, and without the CPU build on a machine with a GPU, so what
 /// downloads is what was shown (the CPU build is installed there only by choosing
@@ -1087,6 +1131,30 @@ pub(crate) fn install_packs(state: &DaemonState, hardware: &Hardware) -> Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_name_is_never_a_path() {
+        for pack in [
+            "windows-x64-vulkan",
+            "linux-x64-cuda12",
+            "macos-arm64-metal",
+        ] {
+            assert!(valid_pack(pack), "{pack}");
+        }
+        for pack in [
+            "",
+            "../x",
+            "a/b",
+            "a\\b",
+            "-x",
+            "x-",
+            "Windows-x64",
+            "x y",
+            "x.y",
+        ] {
+            assert!(!valid_pack(pack), "{pack}");
+        }
+    }
 
     #[test]
     fn an_install_tries_exactly_the_builds_the_plan_shows() {

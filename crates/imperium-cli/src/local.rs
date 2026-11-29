@@ -7,17 +7,15 @@ use std::path::Path;
 use anyhow::Context;
 use imperium_config::Paths;
 use imperium_local::hardware::probe;
-use imperium_local::runtime::{
-    GITHUB_API, fetch_latest, fetch_release, install_release, llama_cpp_ref, use_build,
-};
+use imperium_local::runtime::{GITHUB_API, fetch_latest, fetch_release, llama_cpp_ref};
 use imperium_local::runtime_release::{SOURCE, plan, update_packs};
 use imperium_protocol::methods::{
     LocalModelList, LocalModelListParams, LocalModelListResult, ModelFolderAdd, ModelFolderParams,
     ModelFolderRemove, ModelRescan, ModelRescanParams, ModelTest, ModelTestParams, ModelUse,
     ModelUseParams, RUNTIME_INSTALL_PROGRESS, RuntimeCheckUpdate, RuntimeCheckUpdateParams,
-    RuntimeDownloadOffer, RuntimeInstallJob, RuntimeSetServer, RuntimeSetServerParams,
-    RuntimeStatus, RuntimeStatusParams, RuntimeStatusResult, RuntimeUpdate, RuntimeUpdateCheck,
-    RuntimeUpdateParams,
+    RuntimeDownloadOffer, RuntimeInstall, RuntimeInstallJob, RuntimeInstallParams,
+    RuntimeSetServer, RuntimeSetServerParams, RuntimeStatus, RuntimeStatusParams,
+    RuntimeStatusResult, RuntimeUpdate, RuntimeUpdateCheck, RuntimeUpdateParams,
 };
 
 use crate::{block_on, connect};
@@ -251,29 +249,23 @@ Adopt one with `imperium runtime use <path>`."
     })
 }
 
+/// `imperium runtime use [<path> | --build <ref>]`. The daemon makes the change, a build's
+/// switch included, and only for a process of the user's own on its local socket: this command
+/// writes nothing itself, so a refused call changes nothing.
 pub fn use_server(path: Option<std::path::PathBuf>, build: Option<String>) -> anyhow::Result<()> {
-    if let Some(build) = build {
-        // A rollback (or going forward again) to a build already installed: nothing is
-        // downloaded. The daemon is told to go back to the installed runtime so the build
-        // chosen here is the one used.
-        let paths = Paths::from_env()?;
-        use_build(paths.data_dir(), &build).map_err(anyhow::Error::msg)?;
-        println!("Imperium now uses llama.cpp {build}; the build used before it is kept.");
-        return block_on(async {
-            let (mut client, _) = connect().await?;
-            let status = client
-                .call::<RuntimeSetServer>(RuntimeSetServerParams { path: None })
-                .await?;
-            print_runtime(&status);
-            Ok(())
-        });
-    }
+    refuse_for_agents("choosing the llama-server models start with")?;
     let path = path.as_deref().map(absolute).transpose()?;
     block_on(async {
         let (mut client, _) = connect().await?;
         let status = client
-            .call::<RuntimeSetServer>(RuntimeSetServerParams { path })
+            .call::<RuntimeSetServer>(RuntimeSetServerParams {
+                path,
+                build: build.clone(),
+            })
             .await?;
+        if let Some(build) = build {
+            println!("Imperium now uses llama.cpp {build}; the build used before it is kept.");
+        }
         print_runtime(&status);
         Ok(())
     })
@@ -416,6 +408,20 @@ pub fn list() -> anyhow::Result<()> {
     })
 }
 
+/// Refuses `what` when this command runs for one of the daemon's agents (it or a process it
+/// descends from carries the daemon's spawned mark, [`imperium_local::caller`]): installing,
+/// switching or removing a runtime is the user's own call. The daemon refuses the RPCs behind
+/// `install`, `update` and `use` to such a caller as well; `vllm setup|remove` run here, so this
+/// is their check.
+pub fn refuse_for_agents(what: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !imperium_local::caller::run_for_an_agent(),
+        "{what} is the user's own call, and this command runs for an agent of the daemon: run it \
+         from your own terminal, or use Local models in the app. Nothing was changed."
+    );
+    Ok(())
+}
+
 /// Refuses `what` (a download or an install) while local models are off, the same refusal the
 /// daemon gives `models.download` and `runtime.install`.
 pub fn refuse_while_local_off(
@@ -471,97 +477,60 @@ fn approve_release(
     crate::vllm::confirm("Download and install it?", yes)
 }
 
+/// `imperium runtime install`: shows what would be downloaded and asks here, then the daemon
+/// downloads, verifies, installs and switches to it (`runtime.install`, answered only to a
+/// process of the user's own on its local socket), so nothing is written by this command itself.
 pub fn install_runtime(pack: Option<String>, yes: bool) -> anyhow::Result<()> {
+    refuse_for_agents("installing the llama.cpp runtime")?;
     let paths = Paths::from_env()?;
     let settings = imperium_config::load(&paths, None, std::env::vars())?.settings()?;
     refuse_while_local_off(&settings, "installing the llama.cpp runtime")?;
     let hardware = probe(&settings.hardware);
-    let packs = match pack {
-        Some(pack) => vec![pack],
+    let packs = match &pack {
+        Some(pack) => vec![pack.clone()],
         None => update_packs(&settings.runtime.llamacpp.backend, &hardware),
-    };
-    // Whole percents, printed as they change.
-    let shown = std::sync::Mutex::new((String::new(), u64::MAX));
-    let progress = |pack: &str, done: u64, total: u64| {
-        let percent = (done * 100).checked_div(total).unwrap_or(0);
-        let mut shown = shown
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if shown.0 == pack && (shown.1 == percent || !percent.is_multiple_of(10)) {
-            return;
-        }
-        if shown.0 != pack {
-            println!("{pack}: {:.0} MiB", total as f64 / MIB);
-        }
-        *shown = (pack.to_string(), percent);
-        println!("  {percent}%");
     };
     block_on(async {
         let http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(30))
             .build()?;
-        let mut release = offered_release(&http).await?;
+        let release = offered_release(&http).await?;
         if !approve_release(&release, &packs, yes)? {
             println!("Nothing was downloaded.");
             return Ok(());
         }
+        let (mut client, _) = connect().await?;
         // Exactly the release that was shown is installed. When the latest has no build that
         // runs here, the pinned release is a different download: it is shown and asked again.
-        let installed = match install_release(
-            &http,
-            &release,
-            paths.data_dir(),
-            &packs,
-            &hardware,
-            &progress,
-        )
-        .await
-        {
-            Ok(installed) => installed,
-            Err(error) if release.tag_name != llama_cpp_ref() => {
-                println!(
-                    "llama.cpp {} has no build that runs here: {error}",
-                    release.tag_name
-                );
-                release = fetch_release(&http, GITHUB_API, llama_cpp_ref())
-                    .await
-                    .context("could not read llama.cpp's pinned release from GitHub")?;
-                if !approve_release(&release, &packs, yes)? {
-                    println!("Nothing more was downloaded.");
-                    return Ok(());
-                }
-                install_release(
-                    &http,
-                    &release,
-                    paths.data_dir(),
-                    &packs,
-                    &hardware,
-                    &progress,
-                )
+        let mut job = install_in_daemon(&mut client, &release.tag_name, pack.clone()).await?;
+        if job.state == "failed" && release.tag_name != llama_cpp_ref() {
+            println!(
+                "llama.cpp {} could not be installed here: {}",
+                release.tag_name,
+                job.message.as_deref().unwrap_or("no reason given")
+            );
+            let pinned = fetch_release(&http, GITHUB_API, llama_cpp_ref())
                 .await
-                .with_context(|| format!("could not install {}", packs.join(" or ")))?
+                .context("could not read llama.cpp's pinned release from GitHub")?;
+            if !approve_release(&pinned, &packs, yes)? {
+                println!("Nothing more was downloaded.");
+                return Ok(());
             }
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("could not install {}", packs.join(" or ")));
-            }
-        };
-        for skipped in &installed.skipped {
-            println!("passed over {skipped}");
+            job = install_in_daemon(&mut client, &pinned.tag_name, pack).await?;
         }
-        // New loads use it from now on; the build used before stays for rollback.
-        imperium_local::runtime::activate(paths.data_dir(), &installed.release)
-            .context("the build was installed but could not be switched to")?;
+        if job.state == "failed" {
+            anyhow::bail!(
+                "could not install {}: {}",
+                packs.join(" or "),
+                job.message.as_deref().unwrap_or("no reason given")
+            );
+        }
         println!(
-            "installed {} {} ({}); the build used before it is kept for rollback",
-            installed.release,
-            installed.pack,
-            installed.server.display()
+            "installed {} ({}); the build used before it is kept for rollback",
+            job.pack,
+            job.message.as_deref().unwrap_or("done")
         );
-        // A running daemon picks the new runtime up when asked for its status.
-        if let Ok((mut client, _)) = connect().await
-            && let Ok(status) = client.call::<RuntimeStatus>(RuntimeStatusParams {}).await
-        {
+        if let Ok(status) = client.call::<RuntimeStatus>(RuntimeStatusParams {}).await {
             println!();
             print_runtime(&status);
         }
@@ -569,9 +538,25 @@ pub fn install_runtime(pack: Option<String>, yes: bool) -> anyhow::Result<()> {
     })
 }
 
+/// Asks the daemon to install `release` (only `pack`, when given) and follows the job to its end.
+async fn install_in_daemon(
+    client: &mut imperium_client::Client,
+    release: &str,
+    pack: Option<String>,
+) -> anyhow::Result<RuntimeInstallJob> {
+    let job = client
+        .call::<RuntimeInstall>(RuntimeInstallParams {
+            release: release.to_string(),
+            pack,
+        })
+        .await?;
+    follow(client, job).await
+}
+
 /// `imperium runtime update`: the daemon looks for the latest release, this shows what it
 /// would download and where it would go, asks, and follows the update to its end.
 pub fn update_runtime(yes: bool) -> anyhow::Result<()> {
+    refuse_for_agents("updating the llama.cpp runtime")?;
     let paths = Paths::from_env()?;
     let settings = imperium_config::load(&paths, None, std::env::vars())?.settings()?;
     refuse_while_local_off(&settings, "updating the llama.cpp runtime")?;
@@ -633,22 +618,32 @@ pub fn update_runtime(yes: bool) -> anyhow::Result<()> {
 /// failed.
 async fn follow_job(
     client: &mut imperium_client::Client,
-    mut job: RuntimeInstallJob,
+    job: RuntimeInstallJob,
 ) -> anyhow::Result<()> {
+    let job = follow(client, job).await?;
+    if job.state == "failed" {
+        anyhow::bail!(
+            "the update failed: {}",
+            job.message.as_deref().unwrap_or("no reason given")
+        );
+    }
+    println!("{}", job.message.as_deref().unwrap_or("done"));
+    Ok(())
+}
+
+/// Prints an installation's progress (whole tens of percents) until it is `done` or `failed`,
+/// and answers the job as it ended.
+async fn follow(
+    client: &mut imperium_client::Client,
+    mut job: RuntimeInstallJob,
+) -> anyhow::Result<RuntimeInstallJob> {
     let mut shown = u64::MAX;
     loop {
         let percent = (job.done_bytes * 100)
             .checked_div(job.total_bytes)
             .unwrap_or(0);
         match job.state.as_str() {
-            "done" => {
-                println!("{}", job.message.as_deref().unwrap_or("done"));
-                return Ok(());
-            }
-            "failed" => anyhow::bail!(
-                "the update failed: {}",
-                job.message.as_deref().unwrap_or("no reason given")
-            ),
+            "done" | "failed" => return Ok(job),
             _ if percent / 10 != shown => {
                 shown = percent / 10;
                 println!("{}: {percent}%", job.pack);

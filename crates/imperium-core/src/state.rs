@@ -251,7 +251,7 @@ struct Placement {
 /// Asks the safety floor to guard the folders whose files the daemon runs or vouches for: the
 /// installed mods (an approval vouches for their files) and the plugin folders (the user's own
 /// can carry hooks that rewrite calls), the pinned policy packs in `<data>/packs`,
-/// `<config>/plugins`, the marketplace clones in `<data>/marketplaces` and `extensions.plugin_dirs`
+/// `<data>/runtimes`, `<config>/plugins`, the marketplace clones in `<data>/marketplaces` and `extensions.plugin_dirs`
 /// of the user's settings. A writer agent that can reach one of those folders could otherwise plant a
 /// plugin, so a write there is always asked about.
 fn protect_extension_dirs(paths: &Paths, settings: &Settings) {
@@ -298,6 +298,17 @@ fn protect_extension_dirs(paths: &Paths, settings: &Settings) {
     protect_dir(&paths.data_dir().join("packs"));
     // The marketplaces' clones: a plugin installed from one is copied out of its folder.
     protect_dir(&paths.data_dir().join("marketplaces"));
+    // The installed runtimes (`llama-server` and the managed vLLM environment): a write there
+    // would swap a binary the daemon launches after it was verified at install, so it is
+    // refused, not asked about.
+    imperium_policy::permissions::refuse_writes_under(&paths.data_dir().join("runtimes"));
+    // A command that names the folder asks too (`cp x <data>/runtimes/...`).
+    imperium_policy::permissions::guard_commands_naming(&paths.data_dir().join("runtimes"));
+    // A build `runtime.update` installed beside the user's own llama.cpp folders, which
+    // `custom_path` then names: guarded the same way.
+    if let Some(server) = &settings.runtime.llamacpp.custom_path {
+        crate::llama_runtime::guard_beside_build(server);
+    }
     for dir in &settings.extensions.plugin_dirs {
         protect_dir(dir);
         // Plugins in the user's own folders skip the load-time gate, so a file tool never writes
@@ -806,15 +817,33 @@ impl DaemonState {
         &self.openai
     }
 
-    /// Starts the phone listener when `phone.bind` is set. Call once.
+    /// Starts the phone listener when `phone.bind` is set. Call once. The listener is not
+    /// encrypted, so an address other computers can reach is refused unless `phone.allow_lan`
+    /// is set, and then warned about.
     pub async fn start_phone(self: &Arc<Self>) -> std::io::Result<Option<std::net::SocketAddr>> {
-        let Some(bind) = &self.settings().phone.bind else {
+        let settings = self.settings();
+        let Some(bind) = &settings.phone.bind else {
             return Ok(None);
         };
-        let address = bind
-            .parse()
-            .map_err(|error| std::io::Error::other(format!("phone.bind {bind:?}: {error}")))?;
+        let address = crate::phone::listen_address(bind, settings.phone.allow_lan)
+            .map_err(std::io::Error::other)?;
         let bound = crate::phone::start(self, address).await?;
+        if crate::phone::tailscale_range(bound.ip()) {
+            // Tailscale's WireGuard encrypts this link, unless the address is an ISP's
+            // carrier-grade NAT, which shares the IPv4 range.
+            tracing::info!(
+                address = %bound,
+                "the phone listener is on a Tailscale address (phone.allow_lan): the tailnet \
+                 encrypts it, but plain HTTP is all the listener itself adds"
+            );
+        } else if !bound.ip().is_loopback() {
+            tracing::warn!(
+                address = %bound,
+                "the phone listener is reachable from the network without encryption \
+                 (phone.allow_lan): anyone on that network can read what phones are shown and \
+                 capture their pairing codes and tokens"
+            );
+        }
         let _ = self.phone_address.set(bound);
         Ok(Some(bound))
     }
