@@ -221,7 +221,12 @@ user every time in every permission mode, and an allow rule does not lift it. Fi
 to write under `<data>/runtimes` (the installed builds and the managed vLLM environment), or
 under a build `runtime.update` installed beside a `llama-server` the user keeps outside
 Imperium's folders, are refused outright, and a command that names either folder asks every
-time. Limits: interpreters and scripts (`python -c "import subprocess; …"`) are unseen by the
+time (written as an absolute path: a relative path, `~`, `%APPDATA%` or a variable is not seen);
+the OS and container tiers mount that build read-only. `imperium runtime install|update|use`
+write nothing themselves: the daemon downloads, installs and switches (`--build` included), and
+only for the user's own process, so a script, an alias or a copied `imperium` run by an agent
+gets the same refusal. `imperium runtime vllm setup|remove` run in the command's own process and
+refuse when it, or a process it descends from, carries the daemon's spawned mark. Limits: interpreters and scripts (`python -c "import subprocess; …"`) are unseen by the
 floor; the daemon RPC through a `run_command` that reads the endpoint file under the policy tier
 is a residual; and a launch-time hash check of the binary against its install record is a
 residual too (roadmap: a manifest of the executable plus the libraries it loads). `status`,

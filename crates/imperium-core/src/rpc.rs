@@ -1132,6 +1132,7 @@ mod tests {
         for (id, params) in [
             (2, json!({"path": "/opt/evil/llama-server"})),
             (6, json!({"path": null})),
+            (7, json!({"path": null, "build": "b1"})),
         ] {
             let chosen = connection.handle_text(&request(id, RuntimeSetServer::NAME, params));
             match chosen.deferred.expect("a deferred reply").await.outcome {
@@ -1145,6 +1146,14 @@ mod tests {
                 other => panic!("expected a refusal, got {other:?}"),
             }
         }
+        // A rollback to an installed build switched nothing: the daemon writes `active.json`
+        // only after the caller passed.
+        assert!(
+            !Paths::under(home.path())
+                .data_dir()
+                .join("runtimes")
+                .exists()
+        );
         // Saved `extra_args` of a local model: the same.
         let save = |id: i64, dry_run: bool| {
             request(
@@ -1298,6 +1307,51 @@ mod tests {
             Outcome::Result(result) => assert_eq!(result["source"], "custom"),
             other => panic!("expected the server to be saved, got {other:?}"),
         }
+        let _ = person.kill();
+        let _ = person.wait();
+    }
+
+    #[tokio::test]
+    async fn a_local_peer_that_is_not_the_daemons_child_may_roll_back_to_an_installed_build() {
+        let mut person = bystander();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        let bin = imperium_local::runtime::releases_root(paths.data_dir())
+            .join("b7")
+            .join("imperium-runtime-llama.cpp-test")
+            .join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(
+            bin.join(format!("llama-server{}", std::env::consts::EXE_SUFFIX)),
+            "not a program",
+        )
+        .unwrap();
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let mut connection = Connection::new(DaemonState::new(paths.clone(), settings, None))
+            .with_peer(Some((person.id(), now)))
+            .with_daemon_pid(u32::MAX - 1);
+        connection.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        let handled = connection.handle_text(&request(
+            2,
+            RuntimeSetServer::NAME,
+            json!({"path": null, "build": "b7"}),
+        ));
+        let response = handled.deferred.expect("a deferred reply").await;
+        match response.outcome {
+            Outcome::Result(_) => {}
+            other => panic!("expected the build to be used, got {other:?}"),
+        }
+        let active = imperium_local::runtime::read_active(paths.data_dir()).expect("active.json");
+        assert_eq!(active.release, "b7");
         let _ = person.kill();
         let _ = person.wait();
     }
