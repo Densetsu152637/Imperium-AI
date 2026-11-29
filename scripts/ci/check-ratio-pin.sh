@@ -30,33 +30,72 @@ rev_file="$root/harnesses/RATIO_REV"
 rev="$(tr -d '[:space:]' <"$rev_file")"
 [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || fail "harnesses/RATIO_REV is not a full commit id: $rev"
 
-# Every dependency line that names ratio-lang, in every manifest of the workspace (the driver,
-# its own workspace, is checked below).
+# Every dependency on ratio-lang, in every manifest of the workspace (the driver, its own
+# workspace, is checked below), one spec per line: an inline `ratio-lang = { ... }`, a renamed
+# `x = { package = "ratio-lang", ... }`, or a `[...dependencies.<name>]` table (its lines joined)
+# whose name or `package` is ratio-lang. Any other way of writing it (`ratio-lang.git = ...`) is
+# refused rather than read.
+dependency_specs() {
+  awk '
+    function flush() { if (intable && isratio) print tbl; intable = 0; isratio = 0; tbl = "" }
+    /^[ \t]*\[/ {
+      flush()
+      h = $0; gsub(/[ \t"]/, "", h)
+      if (h ~ /dependencies\.[^.]+\]$/) {
+        intable = 1
+        name = h; sub(/.*dependencies\./, "", name); sub(/\]$/, "", name)
+        tbl = "[" name "]"
+        if (name == "ratio-lang") isratio = 1
+      }
+      next
+    }
+    intable { tbl = tbl " " $0; if ($0 ~ /package[ \t]*=[ \t]*"ratio-lang"/) isratio = 1; next }
+    /^[ \t]*"?ratio-lang"?[ \t]*\./ { print "DOTTED " $0; next }
+    /^[ \t]*"?ratio-lang"?[ \t]*=/ { print; next }
+    /package[ \t]*=[ \t]*"ratio-lang"/ { print; next }
+    END { flush() }
+  ' "$1"
+}
+
 tag=""
 lines=0
 while IFS= read -r manifest; do
-  while IFS= read -r line; do
+  while IFS= read -r spec; do
     lines=$((lines + 1))
-    grep -qF "git = \"$repo\"" <<<"$line" || fail "$manifest: ratio-lang is not taken from $repo: $line"
-    if grep -qE '(branch|rev) *=' <<<"$line"; then
-      fail "$manifest: ratio-lang must be pinned by a release tag, not a branch or a rev: $line"
+    case "$spec" in
+      DOTTED*) [[ "$spec" =~ workspace[[:space:]]*=[[:space:]]*true ]] && continue
+        fail "$manifest: write ratio-lang as one inline table or a [dependencies.ratio-lang] table: ${spec#DOTTED }" ;;
+    esac
+    # Taken from the workspace's own [workspace.dependencies] entry, which is checked there.
+    [[ "$spec" =~ workspace[[:space:]]*=[[:space:]]*true ]] && continue
+    grep -qE "git[[:space:]]*=[[:space:]]*\"$repo\"" <<<"$spec" || fail "$manifest: ratio-lang is not taken from $repo: $spec"
+    if grep -qE '(branch|rev)[[:space:]]*=' <<<"$spec"; then
+      fail "$manifest: ratio-lang must be pinned by a release tag, not a branch or a rev: $spec"
     fi
-    this="$(sed -nE 's/.*tag = "([^"]+)".*/\1/p' <<<"$line")"
-    [ -n "$this" ] || fail "$manifest: ratio-lang has no tag: $line"
+    this="$(sed -nE 's/.*tag[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' <<<"$spec")"
+    [ -n "$this" ] || fail "$manifest: ratio-lang has no tag: $spec"
     if [ -z "$tag" ]; then
       tag="$this"
     elif [ "$this" != "$tag" ]; then
       fail "$manifest: ratio-lang is pinned to $this here and to $tag elsewhere"
     fi
-  done < <(grep -E '^ratio-lang *=' "$manifest" || true)
+  done < <(dependency_specs "$manifest")
 done < <(find "$root/Cargo.toml" "$root/crates" "$root/apps" -name Cargo.toml -not -path '*/target/*' 2>/dev/null | sort)
 [ "$lines" -gt 0 ] || fail "no manifest depends on ratio-lang"
+[ -n "$tag" ] || fail "no manifest pins ratio-lang by a tag"
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "the tag $tag is not a release tag (vX.Y.Z)"
 
-for config in "$root/Cargo.toml" "$root/.cargo/config.toml"; do
+# No patch of Ratio, in any form Cargo reads: a [patch...] table (spaces allowed inside the
+# brackets), dotted `patch."<source>".<crate> = ...` keys, in Cargo.toml and in both names of
+# Cargo's config file.
+for config in "$root/Cargo.toml" "$root/.cargo/config.toml" "$root/.cargo/config"; do
   [ -f "$config" ] || continue
-  # Everything from a [patch...] header to the next header.
-  if awk '/^\[patch/ { inpatch = 1; next } /^\[/ { inpatch = 0 } inpatch' "$config" | grep -qiE 'ratio'; then
+  if awk '
+    /^[ \t]*\[[ \t]*patch/ { inpatch = 1; print; next }
+    /^[ \t]*\[/ { inpatch = 0 }
+    /^[ \t]*"?patch"?[ \t]*\./ { print; next }
+    inpatch
+  ' "$config" | grep -qiE 'ratio'; then
     fail "$config: a [patch] names Ratio"
   fi
 done
@@ -64,13 +103,17 @@ done
 lock="$root/Cargo.lock"
 [ -f "$lock" ] || fail "Cargo.lock is missing"
 want="git+$repo?tag=$tag#$rev"
+# Every Ratio crate with its source; one with none (a path dependency) is printed with `-`.
 sources="$(awk '
-  $0 == "[[package]]" { n = ""; next }
+  function done_pkg() { if (n ~ /^ratio-/ && !seen) print n " -" }
+  $0 == "[[package]]" { done_pkg(); n = ""; seen = 0; next }
   /^name = / { n = $3; gsub(/"/, "", n) }
-  /^source = / && n ~ /^ratio-/ { s = $3; gsub(/"/, "", s); print n " " s }
+  /^source = / && n ~ /^ratio-/ { s = $3; gsub(/"/, "", s); print n " " s; seen = 1 }
+  END { done_pkg() }
 ' "$lock")"
 [ -n "$sources" ] || fail "Cargo.lock holds no Ratio crate"
 while read -r name source; do
+  [ "$source" != "-" ] || fail "Cargo.lock has $name with no source (a path dependency), not $want"
   [ "$source" = "$want" ] || fail "Cargo.lock has $name from $source, not $want"
 done <<<"$sources"
 grep -q '^name = "ratio-lang"$' "$lock" || fail "Cargo.lock holds no ratio-lang"
