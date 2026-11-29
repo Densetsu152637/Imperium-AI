@@ -871,7 +871,7 @@ mod tests {
 
     /// A symbolic link or junction `link` to the folder `target`; false where the OS or the
     /// account does not allow one.
-    #[cfg(any(unix, windows))]
+    #[cfg(any(target_os = "linux", windows))]
     fn link_dir(target: &Path, link: &Path) -> bool {
         #[cfg(unix)]
         {
