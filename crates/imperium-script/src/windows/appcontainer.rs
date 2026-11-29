@@ -24,9 +24,9 @@ use windows_sys::Win32::{
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
         Authorization::{
-            ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
-            NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW,
-            TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+            ACCESS_MODE, ConvertStringSidToSidW, DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS,
+            GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SetEntriesInAclW,
+            SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
         },
         CopySid, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce, GetAclInformation,
         GetLengthSid, INHERIT_ONLY_ACE,
@@ -34,7 +34,9 @@ use windows_sys::Win32::{
         Isolation::DeriveAppContainerSidFromAppContainerName,
         NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
     },
-    Storage::FileSystem::{FILE_EXECUTE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_READ_DATA},
+    Storage::FileSystem::{
+        FILE_ALL_ACCESS, FILE_EXECUTE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_READ_DATA,
+    },
 };
 
 use super::wide;
@@ -170,62 +172,135 @@ pub fn grant_read_execute(path: &Path, inherit: bool) -> Result<(), String> {
             io::Error::from_raw_os_error(status as i32)
         ));
     }
-    let result = (|| {
-        // SAFETY: `dacl` points into `descriptor`, alive until it is freed below.
-        if unsafe { grants(dacl, &[package, &all]) } {
-            return Ok(());
-        }
-        let access = EXPLICIT_ACCESS_W {
-            grfAccessPermissions: FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
-            grfAccessMode: GRANT_ACCESS,
-            grfInheritance: if inherit {
-                SUB_CONTAINERS_AND_OBJECTS_INHERIT
-            } else {
-                NO_INHERITANCE
-            },
-            Trustee: TRUSTEE_W {
-                pMultipleTrustee: ptr::null_mut(),
-                MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
-                TrusteeForm: TRUSTEE_IS_SID,
-                TrusteeType: TRUSTEE_IS_UNKNOWN,
-                ptstrName: package.as_psid().cast(),
-            },
-        };
-        let mut merged: *mut ACL = ptr::null_mut();
-        // SAFETY: one valid entry whose SID outlives the call; `dacl` is the current list (or
-        // null); `merged` is a valid out-pointer, freed below.
-        let status = unsafe { SetEntriesInAclW(1, &raw const access, dacl, &raw mut merged) };
-        if status != 0 {
-            return Err(io::Error::from_raw_os_error(status as i32));
-        }
-        // SAFETY: `name` is NUL-terminated; `merged` is a valid access list; only it is set.
-        let status = unsafe {
-            SetNamedSecurityInfoW(
-                name.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                merged,
-                ptr::null(),
-            )
-        };
-        // SAFETY: allocated by SetEntriesInAclW with LocalAlloc, freed once.
-        unsafe { LocalFree(merged.cast()) };
-        if status != 0 {
-            return Err(io::Error::from_raw_os_error(status as i32));
-        }
-        Ok(())
-    })()
+    // SAFETY: `dacl` points into `descriptor`, alive until it is freed below.
+    let granted = unsafe { grants(dacl, &[package, &all]) };
+    // SAFETY: allocated by GetNamedSecurityInfoW with LocalAlloc, freed once.
+    unsafe { LocalFree(descriptor) };
+    if granted {
+        return Ok(());
+    }
+    add_entry(
+        path,
+        GRANT_ACCESS,
+        FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+        inherit,
+        package,
+    )
     .map_err(|err| {
         format!(
             "cannot let the worker's AppContainer read {}: {err}",
             path.display()
         )
-    });
-    // SAFETY: allocated by GetNamedSecurityInfoW with LocalAlloc, freed once.
+    })
+}
+
+/// Closes `path` (a folder, and everything it holds and will hold) to every AppContainer: an
+/// inheritable entry that denies `ALL APPLICATION PACKAGES` all access, ahead of any allow entry.
+///
+/// The `NO_READ_UP` label alone is not enough once the worker runs in its AppContainer: an
+/// AppContainer process at Low reads a file under a Medium `NO_READ_UP` label when the file's
+/// access list grants its package SID (found in stage 1c CI, where a plain Low process was
+/// refused the same files). So the daemon's folders also refuse the container by access list,
+/// whatever an entry inherited from above them grants it.
+pub fn deny_all_packages(path: &Path) -> Result<(), String> {
+    let all = Sid::parse(ALL_APPLICATION_PACKAGES).map_err(|err| err.to_string())?;
+    add_entry(path, DENY_ACCESS, FILE_ALL_ACCESS, true, &all)
+        .map_err(|err| format!("cannot close {} to AppContainers: {err}", path.display()))
+}
+
+/// Whether the access list part `sddl` (`D:...`) holds an entry, effective on the object itself,
+/// that denies `ALL APPLICATION PACKAGES` all access; `container` also requires it to be
+/// inheritable by files and folders.
+#[must_use]
+pub fn denies_all_packages(sddl: &str, container: bool) -> bool {
+    let Some(dacl) = sddl.split("D:").nth(1) else {
+        return false;
+    };
+    let dacl = dacl.split("S:").next().unwrap_or_default();
+    dacl.split('(').skip(1).any(|ace| {
+        let fields: Vec<&str> = ace.trim_end_matches(')').split(';').collect();
+        let [kind, flags, rights, _, _, sid, ..] = fields.as_slice() else {
+            return false;
+        };
+        *kind == "D"
+            && matches!(*sid, "AC" | ALL_APPLICATION_PACKAGES)
+            && matches!(*rights, "FA" | "GA" | "0x1f01ff")
+            && !flags.contains("IO")
+            && (!container || (flags.contains("OI") && flags.contains("CI")))
+    })
+}
+
+/// Merges one entry for `sid` into `path`'s access list (Windows orders a deny entry first and
+/// propagates an inheritable one to what a folder holds).
+fn add_entry(
+    path: &Path,
+    mode: ACCESS_MODE,
+    rights: u32,
+    inherit: bool,
+    sid: &Sid,
+) -> io::Result<()> {
+    let name = wide(path);
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: as in `grant_read_execute`: only the access list, into valid out-pointers.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &raw mut dacl,
+            ptr::null_mut(),
+            &raw mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    let access = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: rights,
+        grfAccessMode: mode,
+        grfInheritance: if inherit {
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT
+        } else {
+            NO_INHERITANCE
+        },
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: ptr::null_mut(),
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_UNKNOWN,
+            ptstrName: sid.as_psid().cast(),
+        },
+    };
+    let mut merged: *mut ACL = ptr::null_mut();
+    // SAFETY: one valid entry whose SID outlives the call; `dacl` is the current list (or null),
+    // inside `descriptor`, still alive; `merged` is a valid out-pointer, freed below.
+    let status = unsafe { SetEntriesInAclW(1, &raw const access, dacl, &raw mut merged) };
+    // SAFETY: allocated by GetNamedSecurityInfoW with LocalAlloc, freed once; `merged` is a copy.
     unsafe { LocalFree(descriptor) };
-    result
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    // SAFETY: `name` is NUL-terminated; `merged` is a valid access list; only it is set.
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            merged,
+            ptr::null(),
+        )
+    };
+    // SAFETY: allocated by SetEntriesInAclW with LocalAlloc, freed once.
+    unsafe { LocalFree(merged.cast()) };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    Ok(())
 }
 
 /// Whether `dacl` has an allow entry, effective on the object itself, that grants one of `sids`
@@ -274,4 +349,29 @@ unsafe fn grants(dacl: *const ACL, sids: &[&Sid]) -> bool {
         let sid: PSID = (&raw const allowed.SidStart).cast_mut().cast();
         reads && sids.iter().any(|candidate| candidate.equals(sid))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::denies_all_packages;
+
+    #[test]
+    fn the_deny_entry_is_recognised_in_its_sddl_forms() {
+        assert!(denies_all_packages("D:(D;OICI;FA;;;AC)(A;;FA;;;SY)", true));
+        assert!(denies_all_packages(
+            "D:AI(D;ID;FA;;;AC)(A;ID;FA;;;SY)",
+            false
+        ));
+        assert!(denies_all_packages(
+            "D:(D;OICIID;FA;;;S-1-15-2-1)S:(ML;OICI;NWNR;;;ME)",
+            true
+        ));
+        // An allow entry, not inheritable, inherit-only, partial rights, or another SID.
+        assert!(!denies_all_packages("D:(A;OICI;FA;;;AC)", true));
+        assert!(!denies_all_packages("D:(D;;FA;;;AC)", true));
+        assert!(!denies_all_packages("D:(D;OICIIO;FA;;;AC)", false));
+        assert!(!denies_all_packages("D:(D;OICI;FR;;;AC)", true));
+        assert!(!denies_all_packages("D:(D;OICI;FA;;;WD)", true));
+        assert!(!denies_all_packages("", false));
+    }
 }

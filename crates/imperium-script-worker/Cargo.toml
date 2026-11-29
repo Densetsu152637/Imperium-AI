@@ -64,6 +64,7 @@ seccompiler = { version = "0.5.0", default-features = false }
 # The worker's check that the daemon launched it confined (confine/windows.rs), and the Windows
 # probe's attempts (src/bin/windows_probe.rs).
 windows-sys = { version = "0.61.2", features = [
+    "Wdk_System_Threading",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",

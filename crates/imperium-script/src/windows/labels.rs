@@ -8,11 +8,18 @@
 //! folder, the config folder and the environments' working folders), so everything in them,
 //! including files created or renamed into them later, is unreadable to a Low process.
 //!
-//! A folder that already carries the label is left alone, so a normal start costs one read per
-//! folder. When the label is set, Windows propagates it to what the folder holds, and every file
-//! and folder in it is then read back: one that does not carry it (one the user may not relabel)
-//! fails the whole call, naming its path, and code mode is unavailable until it is fixed
-//! ([`status`]).
+//! The worker runs in an AppContainer too (stage 1c), and the label alone does not stop an
+//! AppContainer process: at Low it read files under the Medium `NO_READ_UP` label whose access
+//! list granted its package SID (stage 1c CI; a plain Low process was refused the same files). So
+//! each folder also gets an inheritable entry that denies `ALL APPLICATION PACKAGES` all access
+//! ([`appcontainer::deny_all_packages`]), placed ahead of any allow entry and inherited by files
+//! created later, whatever an entry inherited from above the folder grants the container.
+//!
+//! A folder that already carries the label and the entry is left alone, so a normal start costs
+//! two reads per folder. When they are set, Windows propagates them to what the folder holds, and
+//! every file and folder in it is then read back: one that does not carry both (one the user may
+//! not relabel, or whose access list is protected) fails the whole call, naming its path, and
+//! code mode is unavailable until it is fixed ([`status`]).
 
 use std::{
     io,
@@ -29,11 +36,12 @@ use windows_sys::Win32::{
             ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
             SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
         },
-        GetSecurityDescriptorSacl, LABEL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        DACL_SECURITY_INFORMATION, GetSecurityDescriptorSacl, LABEL_SECURITY_INFORMATION,
+        OBJECT_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
     },
 };
 
-use super::{Descriptor, wide};
+use super::{Descriptor, appcontainer, wide};
 
 /// Medium integrity, `NO_READ_UP` and `NO_WRITE_UP`, inherited by files and folders.
 pub const NO_READ_UP_LABEL: &str = "S:(ML;OICI;NWNR;;;ME)";
@@ -41,9 +49,9 @@ pub const NO_READ_UP_LABEL: &str = "S:(ML;OICI;NWNR;;;ME)";
 /// What [`apply`] did to one folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Labelled {
-    /// The folder already carried the label; nothing was written.
+    /// The folder already carried the label and the AppContainer entry; nothing was written.
     Already,
-    /// The label was set and found on everything the folder holds.
+    /// The label and the entry were set and found on everything the folder holds.
     Set,
 }
 
@@ -79,13 +87,27 @@ pub fn apply(folders: &[PathBuf]) -> Result<Vec<(PathBuf, Labelled)>, String> {
 fn label_folder(folder: &Path) -> Result<Labelled, String> {
     std::fs::create_dir_all(folder).map_err(|err| format!("{}: {err}", folder.display()))?;
     let current = label_of(folder).map_err(|err| format!("{}: {err}", folder.display()))?;
-    if carries(&current, true) {
+    let access = access_of(folder).map_err(|err| format!("{}: {err}", folder.display()))?;
+    let labelled = carries(&current, true);
+    let denied = appcontainer::denies_all_packages(&access, true);
+    if labelled && denied {
         return Ok(Labelled::Already);
     }
-    let set = set_label(folder, NO_READ_UP_LABEL);
-    // Whatever the call said, find the first path that is not covered: that is the one to name.
+    let set = if labelled {
+        Ok(())
+    } else {
+        set_label(folder, NO_READ_UP_LABEL)
+            .map_err(|err| format!("cannot label {}: {err}", folder.display()))
+    };
+    let deny = if denied {
+        Ok(())
+    } else {
+        appcontainer::deny_all_packages(folder)
+    };
+    // Whatever the calls said, find the first path that is not covered: that is the one to name.
     verify(folder)?;
-    set.map_err(|err| format!("cannot label {}: {err}", folder.display()))?;
+    set?;
+    deny?;
     Ok(Labelled::Set)
 }
 
@@ -100,6 +122,16 @@ fn verify(root: &Path) -> Result<(), String> {
                 "{} does not take the daemon's NO_READ_UP label ({label}); code mode needs \
                  every file in the daemon's folders to be labelled, so it is unavailable until \
                  that file can be relabelled or is removed",
+                path.display()
+            ));
+        }
+        let access = access_of(&path)
+            .map_err(|err| format!("cannot read the access list of {}: {err}", path.display()))?;
+        if !appcontainer::denies_all_packages(&access, path == root) {
+            return Err(format!(
+                "{} does not take the daemon's entry closing it to AppContainers ({access}); \
+                 code mode needs every file in the daemon's folders to carry it, so it is \
+                 unavailable until that file's access list inherits it or the file is removed",
                 path.display()
             ));
         }
@@ -143,6 +175,16 @@ pub fn carries(sddl: &str, container: bool) -> bool {
 
 /// The label part of `path`'s security descriptor, as SDDL (`S:(ML;...)`, or empty without one).
 pub fn label_of(path: &Path) -> io::Result<String> {
+    sddl_of(path, LABEL_SECURITY_INFORMATION)
+}
+
+/// The access list part of `path`'s security descriptor, as SDDL (`D:...`).
+pub fn access_of(path: &Path) -> io::Result<String> {
+    sddl_of(path, DACL_SECURITY_INFORMATION)
+}
+
+/// The `part` of `path`'s security descriptor, as SDDL.
+fn sddl_of(path: &Path, part: OBJECT_SECURITY_INFORMATION) -> io::Result<String> {
     let name = wide(path);
     let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
     // SAFETY: `name` is NUL-terminated; only the descriptor is asked for, into a valid
@@ -151,7 +193,7 @@ pub fn label_of(path: &Path) -> io::Result<String> {
         GetNamedSecurityInfoW(
             name.as_ptr(),
             SE_FILE_OBJECT,
-            LABEL_SECURITY_INFORMATION,
+            part,
             ptr::null_mut(),
             ptr::null_mut(),
             ptr::null_mut(),
@@ -169,7 +211,7 @@ pub fn label_of(path: &Path) -> io::Result<String> {
         ConvertSecurityDescriptorToStringSecurityDescriptorW(
             descriptor,
             SDDL_REVISION_1,
-            LABEL_SECURITY_INFORMATION,
+            part,
             &raw mut text,
             &raw mut len,
         )
