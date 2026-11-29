@@ -1694,7 +1694,7 @@ port (`ssh -N -L <local>.sock:<remote>/ipc/daemon.sock`, the local end mode 0600
 recorded endpoint then has no URL, only that socket
 ([02](02-architecture.md#protocol)). Not yet: installing `imperium-core` on the host,
 `~/.ssh/config` discovery in the app, choosing a remote in the desktop app (its connection form accepts the
-recorded URL and token), and cross-host routing.
+recorded URL and token), and cross-host routing. The calls the daemon answers only to a process of the user's own on its local socket (pairing a phone, the OpenAI-compatible API and its token, connectors, plugin secrets, runtime downloads, the terminal settings) are refused over `imperium --remote` and any other SSH-forwarded connection, and from the app's own Terminal pane (its shell carries the spawn mark): they need a local session on the host itself.
 
 - Hosts are configured from `~/.ssh/config` entries or added manually; keys stay in the user's
   SSH agent. Imperium never stores SSH passwords.

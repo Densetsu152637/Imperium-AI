@@ -279,7 +279,6 @@ impl Settings {
     /// that exist in the table.
     pub fn validate(&self) -> Result<(), String> {
         self.budgets.validate()?;
-        self.validate_secret_references()?;
         let mut lowered = std::collections::BTreeSet::new();
         for name in self.plugins.marketplaces.keys() {
             if !crate::valid_marketplace_name(name) {
@@ -2545,16 +2544,17 @@ impl std::str::FromStr for Tier {
 }
 
 impl Settings {
-    /// Every secret reference names a secret its holder may use
-    /// ([`crate::foreign_reference`]): an MCP server only its own `mcp.<server>.…` secrets or the
-    /// user's plain-named ones, a setting or an endpoint no server's or plugin's, and nothing
-    /// Imperium's own (`imperium.…`). Otherwise the URL or command beside the reference would
-    /// carry another owner's secret away.
-    fn validate_secret_references(&self) -> Result<(), String> {
+    /// Drops every entry whose secret reference names a secret its holder may not use
+    /// ([`crate::foreign_reference`]: an MCP server another owner's secret, a setting or an
+    /// endpoint a server's or plugin's, anything one of Imperium's own), so the URL or command
+    /// beside it never carries that secret away: the MCP server, the web key or the endpoint is
+    /// left out, and the rest loads. Returns one warning per entry dropped, which the caller logs.
+    pub(crate) fn drop_foreign_secret_references(&mut self) -> Vec<String> {
         use crate::{SecretUser, foreign_reference};
-        for (server, settings) in &self.mcp.servers {
+        let mut warnings = Vec::new();
+        self.mcp.servers.retain(|server, settings| {
             let user = SecretUser::Connector(server);
-            let references = settings
+            let refused = settings
                 .bearer_token
                 .iter()
                 .map(|reference| ("bearer_token".to_string(), reference))
@@ -2563,36 +2563,49 @@ impl Settings {
                         .secret_env
                         .iter()
                         .map(|(key, reference)| (format!("secret_env.{key}"), reference)),
-                );
-            for (field, reference) in references {
-                if let Some(why) = foreign_reference(user, &reference.secret) {
-                    return Err(format!("mcp.servers.{server}.{field}: {why}"));
+                )
+                .find_map(|(field, reference)| {
+                    foreign_reference(user, &reference.secret).map(|why| (field, why))
+                });
+            match refused {
+                Some((field, why)) => {
+                    warnings.push(format!(
+                        "mcp.servers.{server} is left out: its {field}: {why}"
+                    ));
+                    false
                 }
+                None => true,
             }
-        }
-        let web = [
-            ("web.api_key", &self.web.api_key),
-            ("web.brave_key", &self.web.brave_key),
-            ("web.tavily_key", &self.web.tavily_key),
-            ("web.kagi_key", &self.web.kagi_key),
-            ("web.exa_key", &self.web.exa_key),
-        ];
-        let endpoints = self
-            .endpoints
-            .iter()
-            .map(|(id, endpoint)| (format!("endpoints.{id}.api_key"), &endpoint.api_key));
-        for (key, reference) in web
-            .into_iter()
-            .map(|(key, reference)| (key.to_string(), reference))
-            .chain(endpoints)
-        {
-            if let Some(reference) = reference
-                && let Some(why) = foreign_reference(SecretUser::Setting, &reference.secret)
+        });
+        for (key, reference) in [
+            ("web.api_key", &mut self.web.api_key),
+            ("web.brave_key", &mut self.web.brave_key),
+            ("web.tavily_key", &mut self.web.tavily_key),
+            ("web.kagi_key", &mut self.web.kagi_key),
+            ("web.exa_key", &mut self.web.exa_key),
+        ] {
+            if let Some(why) = reference
+                .as_ref()
+                .and_then(|reference| foreign_reference(SecretUser::Setting, &reference.secret))
             {
-                return Err(format!("{key}: {why}"));
+                warnings.push(format!("{key} is left out: {why}"));
+                *reference = None;
             }
         }
-        Ok(())
+        self.endpoints.retain(|id, endpoint| {
+            match endpoint
+                .api_key
+                .as_ref()
+                .and_then(|reference| foreign_reference(SecretUser::Setting, &reference.secret))
+            {
+                Some(why) => {
+                    warnings.push(format!("endpoints.{id} is left out: its api_key: {why}"));
+                    false
+                }
+                None => true,
+            }
+        });
+        warnings
     }
 }
 
@@ -2616,8 +2629,11 @@ fn default_endpoint_kind() -> String {
     "openai".into()
 }
 
-/// A reference to a keychain secret by name.
+/// A reference to a keychain secret by name. A configuration file's reference is read by the
+/// name's form alone, so one naming one of Imperium's own secrets still loads, to be left out with
+/// a warning ([`Settings::drop_foreign_secret_references`]) rather than stop the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SecretRef {
+    #[serde(deserialize_with = "crate::secrets::deserialize_stored")]
     pub secret: SecretName,
 }
