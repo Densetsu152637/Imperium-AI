@@ -612,6 +612,30 @@ record `catalog = "<id>"`, the connector it was added from, and `enabled = false
 configured without starting it. Plugins found in the plugin folders can be turned off by name
 with `extensions.disabled_plugins`.
 
+**Approving and widening are the user's own (implemented).** Every call by which a caller could
+approve, escalate or widen what agents may do is answered only to a process of the user's own on
+the local socket (`peer::may_grant`; `-32005` for an agent's command, a hook or an MCP server,
+which carry the spawn mark, for a loopback TCP client such as a mod's page or a script holding the
+token, for `imperium --remote`/SSH, and for the app's own Terminal pane): allowing a permission
+request (`session.respond` with `allow` or `allow_for_session`), answering an agent's questions
+(`session.answer`), approving a request (`approvals.respond` with `approve`, which a paired phone
+with the `approve` scope still may), a session's permission mode (`session.control`
+`set_permission_mode`), the permission rules (`permissions.set`, and `permissions.add_rule` of an
+`allow` rule), the budgets (`budgets.set`), undoing an agent's change (`config.undo`), an
+environment's permission rules (`environments.create` or `update` with `permissions`), adding a
+persistent agent or changing its profile or initiative (`environments.agent_create`,
+`agent_update` with `permissions` or `initiative`), running a tool in a session
+(`session.run_tool`, which the `imperium mcp-serve --tools` bridge the user runs still may), and
+`config.set` of `permissions.…`, `isolation.…`, `mcp.trusted_projects`, `extensions.plugin_dirs`,
+`extensions.disabled_plugins`, `web.allow_domains`, `github.autofix.push`,
+`github.autofix.comment` or `github.automerge.allowed`. Narrowing stays open to everyone: a `deny`
+or `ask` rule, denying a request (the MCP bridge denies what nobody answered in time), declining an
+approval. The desktop app makes these calls on its own connection; the `imperium` command run from
+the user's own terminal (and the Claude harness the user runs) passes; the agent floor asks before
+an agent runs `imperium approvals approve` or `imperium config set` of one of those settings. **On
+a server** nobody can be told from a person, so these stay open to every token holder there, as
+before (the server residual until its stage 3 keeps agents' commands off the socket).
+
 **Who may change a connector, and which secrets it may name (implemented).** A connector is a
 command the daemon runs or a URL it sends a keychain secret to, so `mcp.save`, `mcp.install`,
 `mcp.set_enabled`, `mcp.remove`, `mcp.test`, `mcp.login` and `mcp.logout` (and a plugin's

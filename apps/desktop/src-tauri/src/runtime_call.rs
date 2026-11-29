@@ -12,7 +12,8 @@
 //!   sends a keychain secret to;
 //! - a plugin's secrets (`plugins.set_secret`, `plugins.delete_secret`);
 //! - every answer or change that approves, escalates or widens what agents may do: allowing a
-//!   permission request (`session.respond`), approving a request (`approvals.respond`), a
+//!   permission request (`session.respond`), answering an agent's questions (`session.answer`),
+//!   approving a request (`approvals.respond`), a
 //!   session's permission mode (`session.control` `set_permission_mode`), the permission rules
 //!   (`permissions.set`, `permissions.add_rule`), the budgets (`budgets.set`), undoing an agent's
 //!   change (`config.undo`), an environment's rules and its persistent agents
@@ -32,7 +33,7 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 25] = [
+const METHODS: [&str; 26] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
@@ -49,6 +50,7 @@ const METHODS: [&str; 25] = [
     "plugins.delete_secret",
     "approvals.respond",
     "session.respond",
+    "session.answer",
     "session.control",
     "permissions.set",
     "permissions.add_rule",

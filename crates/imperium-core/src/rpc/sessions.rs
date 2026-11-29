@@ -402,6 +402,10 @@ impl Connection {
             ),
             SessionAnswer::NAME => {
                 call::<SessionAnswer>(c.params.take(), |params: SessionAnswerParams| {
+                    // An agent's questions are answered by the user: a token holder answering
+                    // them (an agent's own command polling for them) could tell an agent "yes" to
+                    // anything it asked, a floor question included.
+                    self.user_only_widening(false, "answer an agent's questions")?;
                     self.session(&params.session_id)?
                         .answer(params.request_id, params.answers)
                         .map_err(stopped)?;
@@ -423,6 +427,12 @@ impl Connection {
             }),
             SessionRunTool::NAME => {
                 call::<SessionRunTool>(c.params.take(), |params: SessionRunToolParams| {
+                    // Runs one of Imperium's tools in any session named, with writes when asked:
+                    // from a token holder that is not the user (an agent's command) it would run a
+                    // tool in another session's folders, past the caller's own profile and rules,
+                    // so only the user's own process (the `imperium mcp-serve --tools` bridge the
+                    // user runs) may.
+                    self.user_only_widening(false, "run a tool in a session")?;
                     let arguments = match params.arguments {
                         Value::Null => "{}".to_string(),
                         arguments @ Value::Object(_) => arguments.to_string(),

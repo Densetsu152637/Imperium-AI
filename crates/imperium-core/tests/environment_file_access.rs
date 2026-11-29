@@ -132,6 +132,9 @@ async fn the_first_folder_of_an_environment_is_listable_and_readable_however_it_
     let url = fake_model(calls).await;
 
     let state = daemon(home.path(), &url);
+    // These tests drive the daemon as the user would: answers, rules, profiles and modes are
+    // the user's own calls now, so every caller here stands in for the user's own process.
+    imperium_core::treat_every_caller_as_the_user_for_tests(true);
     let mut connection = Connection::new(Arc::clone(&state));
     call(
         &mut connection,
