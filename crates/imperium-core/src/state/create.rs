@@ -58,6 +58,12 @@ impl DaemonState {
             }),
             EnvironmentRuntime::Ssh { host } => Some(Remote::Ssh { host: host.clone() }),
         };
+        // `docker exec` needs the Docker socket too, which a server does not have to give.
+        if self.settings().daemon.server && matches!(remote, Some(Remote::Docker { .. })) {
+            return Err(CreateError::UnavailableOnServer(
+                imperium_protocol::jsonrpc::server_features::CONTAINER_TIER,
+            ));
+        }
         if let Some(remote) = remote {
             let all: Vec<String> = std::iter::once(project_dir.to_string())
                 .chain(folders.iter().cloned())
@@ -75,6 +81,13 @@ impl DaemonState {
             },
             _ => sandbox_for(isolation),
         };
+        // A server has no Docker socket to give (it would be root on the host): neither the
+        // container tier nor an image runtime starts there.
+        if self.settings().daemon.server && matches!(sandbox, Sandbox::Container { .. }) {
+            return Err(CreateError::UnavailableOnServer(
+                imperium_protocol::jsonrpc::server_features::CONTAINER_TIER,
+            ));
+        }
         grants.extend(self.permissions.global_grants());
         Ok(Workspace::new(Path::new(project_dir))
             .map_err(|error| CreateError::Project(project_dir.to_string(), error))?
@@ -167,17 +180,36 @@ impl DaemonState {
         if !web.enabled {
             return None;
         }
-        let key = || {
-            let name = &web.api_key.as_ref()?.secret;
+        // A provider's own key, else the shared `web.api_key`.
+        let key = |provider: &str| {
+            let own = match provider {
+                "brave" => web.brave_key.as_ref(),
+                "tavily" => web.tavily_key.as_ref(),
+                "kagi" => web.kagi_key.as_ref(),
+                "exa" => web.exa_key.as_ref(),
+                _ => None,
+            };
+            let name = &own.or(web.api_key.as_ref())?.secret;
             self.secrets.load(name).ok().flatten()
         };
         let config = SearchConfig {
             searxng_url: &web.searxng_url,
             api_key: &key,
         };
-        let provider = SearchProviders::default().build(&web.search, &config);
-        if web.search != "none" && provider.is_none() {
-            tracing::warn!(provider = %web.search, "web search is not configured completely (URL or key missing)");
+        // `web.search` first, then each `web.search_fallback` once, in order. A provider whose
+        // URL or key is missing is left out with a warning, never with its settings logged.
+        let registry = SearchProviders::default();
+        let mut chain: Vec<(String, Arc<dyn imperium_web::SearchProvider>)> = Vec::new();
+        for name in std::iter::once(&web.search).chain(&web.search_fallback) {
+            if name == "none" || chain.iter().any(|(known, _)| known == name) {
+                continue;
+            }
+            match registry.build(name, &config) {
+                Some(provider) => chain.push((name.clone(), provider)),
+                None => {
+                    tracing::warn!(provider = %name, "web search is not configured completely (URL or key missing)");
+                }
+            }
         }
         let browser = web
             .browser
@@ -189,20 +221,23 @@ impl DaemonState {
             .flatten()
             .map(|program| BrowserSetup {
                 program,
-                profile_dir: self.paths.data_dir().join("browser"),
+                profile_dir: self.paths.browser_profile_dir(),
                 headless: web.headless,
                 instance: Arc::default(),
                 takeover: Arc::default(),
             });
         Some(WebTools {
-            web: Web::with_options(
-                provider,
+            web: Web::with_chain(
+                chain,
                 FetchOptions {
                     cache_dir: Some(self.paths.cache_dir().join("web")),
                     cache_ttl: Duration::from_secs(web.cache_ttl_s),
                     cache_max_bytes: web.cache_max_mb.saturating_mul(1024 * 1024),
                     respect_robots: web.robots == "respect",
                     robots_fail_closed: web.robots_unreachable == "deny",
+                    archive_base: web
+                        .archive_fallback
+                        .then(|| imperium_web::WAYBACK_URL.to_string()),
                 },
             ),
             allow_domains: web.allow_domains.clone(),
@@ -465,6 +500,16 @@ impl DaemonState {
             workspace = workspace.with_project_worktrees();
         }
         let unattended = options.background || !options.pre_approved.is_empty();
+        // Saved allow rules that are not applied, named once: in the first session someone
+        // watches.
+        if !unattended && eval.is_none() {
+            let notice = self
+                .over_broad_notice
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            notices.extend(notice);
+        }
         let permission_mode = options.permission_mode.unwrap_or(if unattended {
             self.unattended_mode(settings)
         } else {
@@ -510,7 +555,24 @@ impl DaemonState {
         } else {
             self.resolve_usable_model(model)
         };
+        // A resumed session on a local model does not start it while local models are off: it
+        // waits for a model like one that never had any, and keeps the recorded model for when
+        // they are turned on again.
+        let mut parked_spec = None;
         let model = match resolved {
+            Ok(model)
+                if eval.is_none()
+                    && options.resume_id.is_some()
+                    && model.local
+                    && self.settings().models.local_off_for(&model.spec) =>
+            {
+                tracing::info!(
+                    model = %model.spec,
+                    "a resumed session's local model is not started: local models are off"
+                );
+                parked_spec = Some(model.spec);
+                None
+            }
             Ok(model) => Some(model),
             Err(ModelError::NoDefault) if options.may_wait_for_model => None,
             // No model named and the default is off: the session waits for a model as it does
@@ -729,7 +791,10 @@ impl DaemonState {
         if let Some(eval) = &eval {
             tools = eval.tools.clone();
         }
-        let model_spec = model.as_ref().map(|model| model.spec.clone());
+        let model_spec = model
+            .as_ref()
+            .map(|model| model.spec.clone())
+            .or(parked_spec);
         let effort = options.effort.unwrap_or(self.settings().models.effort);
         let journal_path = self
             .paths

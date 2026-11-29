@@ -1,4 +1,5 @@
 use super::*;
+use imperium_protocol::jsonrpc::server_features;
 use imperium_protocol::methods::{
     PullRequestsAutoMergeChallenge, PullRequestsAutoMergeChallengeParams,
     PullRequestsAutoMergeChallengeResult, PullRequestsBind, PullRequestsBindParams,
@@ -73,6 +74,7 @@ impl Connection {
             PullRequestsAutoMergeChallenge::NAME => call::<PullRequestsAutoMergeChallenge>(
                 c.params.take(),
                 |params: PullRequestsAutoMergeChallengeParams| {
+                    self.refuse_on_server(server_features::AUTO_MERGE_ENABLE)?;
                     self.require_desktop_app()?;
                     let asked = crate::automerge::Asked {
                         session_id: params.session_id,
@@ -111,7 +113,8 @@ impl Connection {
     /// the challenge: the caller is the desktop app (never a phone, a mod's page, an agent, a hook
     /// or a plugin), the challenge is this connection's, unused, young and for exactly this
     /// session, pull request, head commit and method. Only then does the call go to GitHub.
-    /// Turning it off is allowed for any caller that may call the method at all.
+    /// Turning it off is allowed for any caller that may call the method at all; turning it on
+    /// is refused on a server (`-32010`) before anything else.
     fn set_auto_merge(&mut self, c: &mut Dispatch<'_>) -> Result<Value, ErrorObject> {
         let params: PullRequestsSetAutoMergeParams =
             decode::<PullRequestsSetAutoMerge>(c.params.take())?;
@@ -128,6 +131,7 @@ impl Connection {
             }));
             return Ok(Value::Null);
         }
+        self.refuse_on_server(server_features::AUTO_MERGE_ENABLE)?;
         self.require_desktop_app()?;
         let (Some(method), Some(token)) = (params.merge_method, params.challenge.as_deref()) else {
             return Err(forbidden(
@@ -165,22 +169,28 @@ impl Connection {
     /// loopback TCP (a mod's), and any other local process (an agent's command, a hook, a plugin's
     /// server) fail it.
     fn require_desktop_app(&self) -> Result<(), ErrorObject> {
+        self.require_desktop_app_for("change auto-merge", "turn auto-merge on")
+    }
+
+    /// [`Self::require_desktop_app`] for another call: `device_cannot` finishes "a paired device
+    /// cannot ..." and `only_app_can` finishes "only the desktop app can ...".
+    pub(super) fn require_desktop_app_for(
+        &self,
+        device_cannot: &str,
+        only_app_can: &str,
+    ) -> Result<(), ErrorObject> {
         if self.allowed.is_some() {
-            return Err(forbidden("a paired device cannot change auto-merge"));
+            return Err(forbidden(format!("a paired device cannot {device_cannot}")));
         }
         #[cfg(feature = "testing")]
         if self.desktop_app_for_tests {
             return Ok(());
         }
         crate::app_identity::Identify::identify(
-            &crate::app_identity::InstalledApp,
+            &crate::app_identity::InstalledApp::of(&self.state),
             self.identity.as_deref(),
         )
-        .map_err(|reason| {
-            forbidden(format!(
-                "only the desktop app can turn auto-merge on: {reason}"
-            ))
-        })
+        .map_err(|reason| forbidden(format!("only the desktop app can {only_app_can}: {reason}")))
     }
 
     /// Marks this connection as showing pull requests, so the poller runs at the faster
@@ -193,7 +203,7 @@ impl Connection {
 }
 
 /// A refusal for a caller that may not do this: `permission denied`.
-fn forbidden(reason: impl std::fmt::Display) -> ErrorObject {
+pub(super) fn forbidden(reason: impl std::fmt::Display) -> ErrorObject {
     ErrorObject::new(codes::FORBIDDEN, format!("permission denied: {reason}"))
 }
 

@@ -240,6 +240,42 @@ async fn print_prompt_hash_is_stable_and_names_the_real_prompt_and_tools() {
     assert_eq!(first.json["variant"]["id"], "baseline");
 }
 
+/// The build `--version` prints (`0.2.281-experimental (223a0d02)`), recorded as
+/// `engine.imperium_version` so a result says which build produced it.
+fn assert_names_the_build(json: &Value) {
+    let version = json["engine"]["imperium_version"].as_str().unwrap();
+    assert_eq!(version, env!("IMPERIUM_BUILD_VERSION_STRING"), "{json:#}");
+    assert!(
+        version.ends_with(')') && version.contains(" ("),
+        "{version}"
+    );
+}
+
+#[tokio::test]
+async fn print_prompt_names_the_build() {
+    let daemon = Daemon::start("").await;
+    let outcome = daemon.print_prompt(&[]).await;
+    assert_eq!(outcome.code, 0);
+    assert_names_the_build(&outcome.json);
+}
+
+#[tokio::test]
+async fn a_headless_result_names_the_build() {
+    let daemon = Daemon::start("").await;
+    let workspace = tempfile::tempdir().unwrap();
+    let (url, _seen) = endpoint(vec![text_body("Done.")]).await;
+    let outcome = daemon
+        .run(&run_args(
+            "The parser tests fail. Find out why.",
+            workspace.path(),
+            &url,
+            &["--json", "--context-tokens", "32768"],
+        ))
+        .await;
+    assert_eq!(outcome.code, 0, "{:#}", outcome.json);
+    assert_names_the_build(&outcome.json);
+}
+
 #[tokio::test]
 async fn a_variant_overlay_changes_the_prompt_and_the_hash() {
     let daemon = Daemon::start("").await;
@@ -797,7 +833,7 @@ async fn the_users_deny_rules_apply_even_in_full_mode() {
 }
 
 #[tokio::test]
-async fn a_write_into_a_protected_folder_asks_even_in_full_mode_and_is_denied() {
+async fn a_write_into_the_extension_folders_is_refused_without_asking_even_in_full_mode() {
     let daemon = Daemon::start("").await;
     let mods = daemon.config_dir().join("mods");
     std::fs::create_dir_all(&mods).unwrap();
@@ -813,9 +849,9 @@ async fn a_write_into_a_protected_folder_asks_even_in_full_mode_and_is_denied() 
     let out = &outcome.json;
     assert_eq!(out["exit_reason"], "completed", "{out:#}");
     assert!(!mods.join("notes.txt").exists());
-    let requests = out["permission_requests"].as_array().unwrap();
-    assert_eq!(requests.len(), 1, "{requests:?}");
-    assert_eq!(requests[0]["decision"], "denied");
+    // Refused outright, before anyone is asked.
+    assert_eq!(out["failed_tool_calls"], 1, "{out:#}");
+    assert_eq!(out["permission_requests"], json!([]));
 }
 
 fn eval_params(workspace: &std::path::Path) -> SessionEvalCreateParams {

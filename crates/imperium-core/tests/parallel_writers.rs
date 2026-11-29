@@ -502,7 +502,7 @@ async fn deleting_the_session_removes_its_writers_worktrees_and_keeps_their_bran
     .unwrap();
     let paths = imperium_config::Paths::under(home.path());
     let state = DaemonState::new(paths.clone(), settings, None);
-    let mut connection = Connection::new(Arc::clone(&state));
+    let mut connection = Connection::new(Arc::clone(&state)).as_desktop_app_for_tests();
     call(
         &mut connection,
         "system.handshake",
@@ -1194,6 +1194,7 @@ async fn session_bound_tools_and_hooks_follow_the_writers_own_worktree() {
         eager: Vec::new(),
         downloaded: Vec::new(),
         allowed: None,
+        skill_gate: imperium_extensions::SkillGate::default(),
     });
     assert!(extensions.notices.is_empty(), "{:?}", extensions.notices);
     let requests: Requests = Arc::default();
