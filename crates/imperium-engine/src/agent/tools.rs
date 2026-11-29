@@ -528,8 +528,36 @@ impl Agent {
         sticky: bool,
         floored: bool,
     ) -> bool {
+        self.approve_full(
+            tool,
+            &Target::Other,
+            summary,
+            suggested,
+            sticky,
+            floored,
+            false,
+        )
+        .await
+    }
+
+    /// [`Self::approve_with`], marking the request `user_only` when the daemon's own judgement
+    /// says only the user may answer it: the floor covers the call and it installs or removes an
+    /// extension, or writes a project's extension files at the path it resolves to. `target` is
+    /// what the call is about: "Always this session" on `run_command` covers that exact command
+    /// line only, never the whole tool.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn approve_full(
+        &self,
+        tool: &str,
+        target: &Target,
+        summary: &str,
+        suggested: Option<PermissionRule>,
+        sticky: bool,
+        floored: bool,
+        user_only: bool,
+    ) -> bool {
         if (!floored && self.shared.pre_approved.contains(tool))
-            || (sticky && lock(&self.shared.allowed_tools).contains(tool))
+            || (sticky && self.shared.allowed_for_session(tool, target))
         {
             return true;
         }
@@ -548,6 +576,7 @@ impl Agent {
             tool: tool.to_string(),
             summary: summary.to_string(),
             suggested_rule: suggested.map(wire_rule),
+            user_only: user_only.then_some(true),
         });
         // Observers only, started detached: a hook cannot answer the request, so it cannot widen
         // what is allowed, and it never delays the prompt.
@@ -570,7 +599,7 @@ impl Agent {
                 // An approval made in a capped turn covers this call only: remembered, it
                 // would outlive the cap and let the tool run unasked in later turns.
                 if !(capped_when_asked || self.workspace.permissions().is_capped()) {
-                    lock(&self.shared.allowed_tools).insert(tool.to_string());
+                    self.shared.allow_for_session(tool, target);
                 }
                 true
             }
@@ -645,7 +674,7 @@ impl Agent {
             // In auto mode a classifier may settle a call that would ask; what it leaves
             // open (or a floored call) is asked as before, with its reason.
             let gate = self
-                .auto_gate(decision, floored, rule_tool, name, &|| {
+                .auto_gate(decision, floored, rule_tool, &target, name, &|| {
                     provider_input(check.command.as_deref(), arguments)
                 })
                 .await;
@@ -654,13 +683,17 @@ impl Agent {
             }
             if gate != AutoGate::Allowed
                 && !self
-                    .approve_with(
+                    .approve_full(
                         rule_tool,
+                        &target,
                         &gate.question(&summary),
                         suggest(rule_tool, &target)
                             .filter(|_| !(floored && check.command.is_none())),
                         sticky,
                         floored,
+                        // Installing or removing an extension is the user's call alone.
+                        check.command.is_none()
+                            && matches!(name, "install_extension" | "uninstall_extension"),
                     )
                     .await
             {
@@ -1152,7 +1185,7 @@ impl Agent {
             // In auto mode a classifier may settle a call that would ask; what it leaves
             // open (or a floored call) is asked as before, with its reason.
             let gate = self
-                .auto_gate(decision, floored, tool, tool, &|| {
+                .auto_gate(decision, floored, tool, &target, tool, &|| {
                     builtin_input(&invocation)
                 })
                 .await;
@@ -1161,12 +1194,18 @@ impl Agent {
             }
             if gate != AutoGate::Allowed
                 && !self
-                    .approve_with(
+                    .approve_full(
                         tool,
+                        &target,
                         &gate.question(&summary),
                         suggest(tool, &target),
                         sticky,
                         floored,
+                        // The floor's own judgement, on the path as it resolves (`target`), not
+                        // as the model spelled it: a write to a project's extension files.
+                        floored
+                            && matches!(&target, Target::Path { absolute, .. }
+                                if imperium_policy::permissions::project_extension_file(absolute)),
                     )
                     .await
             {
@@ -1300,6 +1339,10 @@ pub(super) fn denied_by_rule(summary: &str) -> String {
 pub(super) fn refused(why: Refusal, summary: &str) -> String {
     match why {
         Refusal::Rule => denied_by_rule(summary),
+        Refusal::Configuration => format!(
+            "{summary} was not run: {}.",
+            imperium_policy::permissions::REFUSED_WRITE_ADVICE
+        ),
         Refusal::Plan => format!(
             "The session is in plan mode, which only reads: {summary} was not run. Read and \
              search what you need, then present your plan; the user switches the mode when \
