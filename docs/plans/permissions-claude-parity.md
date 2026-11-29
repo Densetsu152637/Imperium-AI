@@ -315,16 +315,19 @@ the rules in [what Imperium keeps](#what-imperium-keeps-on-top) apply. New user 
 `permissions.disable_bypass_mode` and `permissions.disable_auto_mode` (Claude Code's
 `disableBypassPermissionsMode` and `disableAutoMode`) remove those modes from the selector and
 refuse switching to them. `bypassPermissions` and `auto` cannot be the starting mode from a
-repository file, as today and as in Claude Code [C2].
+repository file, as today and as in Claude Code [C2]. `acceptEdits` running `rm`, `mv`, `cp`
+and `sed -i` is behind the opt-in `permissions.accept_edits_commands`
+([opt-in settings](#opt-in-settings)), and is listed in the migration report.
 
 **Starting mode ([D1](#decided-2026-11-29)).** A new attended session starts in `auto` once
 [stage 9](#stage-9-auto-as-the-default-mode) lands, which needs the [gate](#measurement)
 passed on the classifier model the session would use. Until then, and whenever a condition
 below fails, it starts in `default`. The conditions, each checked when the session is created:
 
-- the session runs in the `os` tier ([U2](#decided-2026-11-29)): auto is the default only where
-  the OS sandbox tier is active. On the `policy` tier (Windows for now, or wherever
-  [stage 0c](#stage-0c-the-os-tier-as-the-default)'s probe fails) a session starts in `default`;
+- the session runs in the `os` tier or the stricter `container` tier ([U2](#decided-2026-11-29)):
+  auto is the default only where a sandbox tier is active. Only the `policy` tier (Windows for
+  now, or wherever [stage 0c](#stage-0c-the-os-tier-as-the-default)'s probe fails and no
+  `container` tier is set) starts a session in `default`;
 - the resolved [classifier model](#the-classifier-model) is one the gate passed on (a list the
   build carries, with the eval run that passed); a session whose classifier would be an
   unmeasured fallback starts in `default` with a notice naming the model;
@@ -345,11 +348,9 @@ starts in `auto` shows a one-time notice saying so, with the way back (`/mode de
 entered `auto` under this default rule (not by the user's own `/mode auto` or an approval's
 switch) is checked again whenever its classifier model re-resolves (its model changes, a
 Princeps build is installed or removed) or its tier changes. If the classifier is now a model
-the gate's list does not name, or the tier is no longer `os`, the session moves to `default`
-from the next call, with a notice saying why. A session the user put in `auto` themselves stays
-there and uses the model order as it resolves. `acceptEdits` running `rm`, `mv`, `cp`
-and `sed -i` is behind the opt-in `permissions.accept_edits_commands`
-([opt-in settings](#opt-in-settings)), and is listed in the migration report.
+the gate's list does not name, or the tier is now `policy` (neither `os` nor `container`), the
+session moves to `default` from the next call, with a notice saying why. A session the user put
+in `auto` themselves stays there and uses the model order as it resolves.
 
 ### Opt-in settings
 
@@ -1240,8 +1241,9 @@ classifies and whether it is measured.
 - Objective: the user's decision [D1](#decided-2026-11-29): **new attended sessions start in
   `auto` once the auto-mode gate passes.** The plan had recommended keeping `default`; the choice
   stands, with the conditions of the [starting mode](#modes) as its mitigations: the session runs
-  in the `os` tier (the user's decision [U2](#decided-2026-11-29): auto is the default only where
-  the OS sandbox tier is active, and on the `policy` tier sessions start in `default`); the gate
+  in the `os` or the stricter `container` tier (the user's decision [U2](#decided-2026-11-29):
+  auto is the default only where a sandbox tier is active, and on the `policy` tier sessions
+  start in `default`); the gate
   passed on the resolved classifier model, and a session leaves a default `auto` when either
   stops holding ([F3](#decided-2026-11-29)); steps 1 to 9 of
   [what Imperium keeps](#what-imperium-keeps-on-top) (the floor, refusals, installs, caps,
@@ -1264,10 +1266,12 @@ classifies and whether it is measured.
   `config set permissions.default_mode` is refused; existing sessions keep their stored mode; the
   first such session shows the notice once. U2: with a listed classifier and every other
   condition met, a session on the `policy` tier (the Windows runner, and a Linux test with the
-  probe failed) starts in `default`, and the same session on the `os` tier starts in `auto`.
+  probe failed) starts in `default`, and the same session on the `os` tier, and on the
+  `container` tier, starts in `auto`.
   F3: a session that entered `auto` by default moves to `default` with the notice when its
   classifier re-resolves to an unlisted model (Princeps removed, the session's model now
-  classifies) or its tier stops being `os`; a session the user switched to `auto` by hand stays
+  classifies) or its tier becomes `policy`, and stays in `auto` when its tier changes between
+  `os` and `container`; a session the user switched to `auto` by hand stays
   in `auto` in both cases.
 - Acceptance checks: CI green; the gate's passing run is linked from the pull request.
 - Status: pending
@@ -1334,7 +1338,7 @@ named.
   with [stage 0b](#stage-0b-user-only-settings) first so no agent can set the tier back.
 - **D1. New attended sessions start in `auto` once the auto-mode gate passes.** Against the
   recommendation (keep `default`). Mitigations: the [starting mode](#modes) conditions (the `os`
-  tier active, per U2; gate passed on the resolved classifier model, and a default `auto` left
+  or `container` tier active, per U2; gate passed on the resolved classifier model, and a default `auto` left
   when either stops holding, per F3; floor and `hard_deny` intact; the disable and default
   settings respected; unattended runs excluded; a one-time notice). Where:
   [stage 9](#stage-9-auto-as-the-default-mode).
@@ -1376,7 +1380,9 @@ named.
   [stage 7](#stage-7-auto-mode-eval-set-and-the-gate). A Princeps build counts as measured only
   when the gate's list names it (F3).
 - **U2 (D1, decided later on 2026-11-29). Auto is the default only where the OS sandbox tier is
-  active.** On the `policy` tier (Windows for now), sessions start in `default`. This replaces
+  active.** On the `policy` tier (Windows for now), sessions start in `default`. The stricter
+  `container` tier qualifies too: auto is the default on `os` or `container`, and only `policy`
+  starts in `default`. This replaces
   revision 5's notice-only mitigation. Where: [starting mode](#modes),
   [stage 9](#stage-9-auto-as-the-default-mode).
 - **D8. Headless runs report `dontAsk`.** As recommended, and still subordinate to the
