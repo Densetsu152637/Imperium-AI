@@ -287,7 +287,12 @@ impl ProcessLauncher {
         let prefix = if ncm.is_some() { "ncm" } else { "llama" };
         let log_path = self.logs.join(format!("{prefix}-{}.log", spec.model_id));
         let log = std::fs::File::create(&log_path).map_err(|error| error.to_string())?;
-        let mut command = Command::new(program);
+        // On Linux an NCM server runs from the descriptor it was hashed through, so the verified
+        // file is the one that executes ([`crate::ncm_runtime::Verified::exec_path`]).
+        let exec = ncm
+            .as_ref()
+            .map_or_else(|| program.to_path_buf(), |verified| verified.exec_path());
+        let mut command = Command::new(&exec);
         command
             .args(&args)
             .stdin(Stdio::null())

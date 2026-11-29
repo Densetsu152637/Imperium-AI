@@ -12,17 +12,21 @@
 //! the user left beside the original binary (a planted DLL, which Windows would load from the
 //! executable's folder first) is ever loaded.
 //!
-//! The trust anchor is meant to be the data folder, but it is not one yet. The protection of
-//! `<data>/runtimes/` from agent file tools and commands, and the floor that makes
-//! `imperium runtime ncm use` need a person in every permission mode, arrive with #304 and #330,
-//! which are not merged. Until they are, only the `local_files_only` agent profile refuses the
-//! data folder, agent shell commands are not confined, and the terminal check can be faked
-//! (`script -qc ... /dev/null`, `expect`). So, as a recorded residual, an agent could write
-//! `user.json` and a copy that matches it, or run `runtime ncm use` under a fake terminal, and
-//! Imperium would run that binary. The hash checks here defend against accidents and stale
-//! copies, not against such an agent, until #304 and #330 land. NVRTC, which a CUDA build loads
-//! at its first kernel compile, comes from the user's CUDA toolkit through `CUDA_PATH` and is not
-//! hashed (a further residual).
+//! The trust anchor is the data folder, and what protects it is in place (#304, #330):
+//! `<data>/runtimes/` is refused to agent file tools in every mode and named in a command line
+//! only after asking, `imperium runtime ncm use` is floored (it asks in every permission mode,
+//! every time) and refused outright in a process an agent's command started, and the daemon
+//! answers runtime changes and `runtime.ncm.custom_path` only to a process of the user's own.
+//! These are guards, not boundaries. Residuals, recorded: another process of the same user
+//! running outside Imperium's tools can write the data folder; the floor reads command lines, so
+//! a path built by an interpreter or from a `$VAR` is not seen; and the caller checks decide from
+//! process ancestry, which a process detached from the agent's tree can escape. The hashes here
+//! defend against accidents, stale copies and a swapped file; they are not a boundary against a
+//! same-user process that can also rewrite `user.json`. On Linux the verified descriptor is the
+//! file that runs ([`Verified::exec_path`]); on Windows the held handle denies writes and
+//! deletes; on macOS there is a short gap between the check and the exec. NVRTC, which a CUDA
+//! build loads at its first kernel compile, comes from the user's CUDA toolkit through
+//! `CUDA_PATH` and is not hashed (a further residual).
 //!
 //! Nothing here searches `PATH` or downloads anything.
 
@@ -200,7 +204,62 @@ pub fn approve(
     let partial = record.with_extension("json.partial");
     fs::write(&partial, text).map_err(|error| format!("{}: {error}", partial.display()))?;
     fs::rename(&partial, &record).map_err(|error| format!("{}: {error}", record.display()))?;
+    prune_stale_copies(data_dir, &approval.sha256);
     Ok(approval)
+}
+
+/// Removes the copy folders of builds approved earlier (`user/<sha256>/` other than `keep`) that
+/// nothing holds, so approving builds over time does not pile up executables. Best effort: a
+/// folder in use stays (on Windows the delete fails while a server runs from it; on Linux a
+/// process whose executable or working directory is in the folder keeps it; elsewhere nothing
+/// can tell, so it stays). Only folders named like a SHA-256 are touched.
+fn prune_stale_copies(data_dir: &Path, keep: &str) {
+    let root = runtime_dir(data_dir).join("user");
+    let Ok(entries) = fs::read_dir(&root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == keep || !is_sha256(&name) || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        if !held_by_a_process(&path) {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// Whether a process runs from `dir` or has it as its working directory (`/proc`); true when that
+/// cannot be told.
+#[cfg(target_os = "linux")]
+fn held_by_a_process(dir: &Path) -> bool {
+    let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let Ok(processes) = fs::read_dir("/proc") else {
+        return true;
+    };
+    processes.flatten().any(|process| {
+        process
+            .file_name()
+            .to_string_lossy()
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+            && ["exe", "cwd"].iter().any(|link| {
+                fs::read_link(process.path().join(link)).is_ok_and(|to| to.starts_with(&dir))
+            })
+    })
+}
+
+/// Windows refuses to delete a file a running server holds, so nothing needs asking.
+#[cfg(windows)]
+fn held_by_a_process(_dir: &Path) -> bool {
+    false
+}
+
+/// No way to tell here: the folder stays.
+#[cfg(not(any(target_os = "linux", windows)))]
+fn held_by_a_process(_dir: &Path) -> bool {
+    true
 }
 
 /// Puts a copy of `candidate` in its [`copy_dir`], which then holds nothing else, and returns
@@ -371,6 +430,25 @@ pub struct Verified {
     /// The handle the copy was hashed through; on Windows it denies writes and deletes while it
     /// is open.
     pub held: File,
+}
+
+impl Verified {
+    /// What to execute. On Linux, the descriptor the copy was hashed through
+    /// (`/proc/self/fd/N`, resolved in the child between the fork and the exec), so the file
+    /// that runs is the file that was hashed and a swap of the path in between changes
+    /// nothing. Elsewhere the copy's path: Windows denies writes and deletes while the handle is
+    /// held; macOS has no equivalent and keeps a short verify-to-exec gap.
+    pub fn exec_path(&self) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            PathBuf::from(format!("/proc/self/fd/{}", self.held.as_raw_fd()))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.program.clone()
+        }
+    }
 }
 
 /// Checks the approved copy before a launch: there is an approval, its folder holds the
@@ -737,6 +815,60 @@ mod tests {
         let program = verified.program.clone();
         drop(verified);
         assert!(fs::remove_file(&program).is_ok());
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn approving_another_build_removes_the_old_copy_nothing_holds() {
+        let data = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let ran = Mutex::new(Vec::new());
+        let first = inspect(&build(source_dir.path(), b"first build"), &[]).unwrap();
+        approve_with(data.path(), &first, "ncm-server 0.0.0", &ran).unwrap();
+        let first_dir = copy_dir(data.path(), &first.sha256);
+        assert!(first_dir.is_dir());
+        // Something Imperium did not make is left alone.
+        let other = runtime_dir(data.path()).join("user").join("notes");
+        fs::create_dir_all(&other).unwrap();
+
+        let second = inspect(&build(source_dir.path(), b"second build"), &[]).unwrap();
+        approve_with(data.path(), &second, "ncm-server 0.0.0", &ran).unwrap();
+        assert!(!first_dir.exists());
+        assert!(copy_dir(data.path(), &second.sha256).is_dir());
+        assert!(other.is_dir());
+        assert!(verify(data.path()).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_old_copy_a_server_holds_is_not_removed() {
+        let data = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let ran = Mutex::new(Vec::new());
+        let first = inspect(&build(source_dir.path(), b"first build"), &[]).unwrap();
+        approve_with(data.path(), &first, "ncm-server 0.0.0", &ran).unwrap();
+        let running = verify(data.path()).unwrap();
+        let second = inspect(&build(source_dir.path(), b"second build"), &[]).unwrap();
+        approve_with(data.path(), &second, "ncm-server 0.0.0", &ran).unwrap();
+        assert!(running.program.is_file());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_verified_descriptor_is_what_runs() {
+        let data = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let ran = Mutex::new(Vec::new());
+        // A real executable (`true`), copied as the server.
+        let body = fs::read("/bin/true")
+            .or_else(|_| fs::read("/usr/bin/true"))
+            .unwrap();
+        let candidate = inspect(&build(source_dir.path(), &body), &[]).unwrap();
+        approve_with(data.path(), &candidate, "ncm-server 0.0.0", &ran).unwrap();
+        let verified = verify(data.path()).unwrap();
+        let exec = verified.exec_path();
+        assert!(exec.starts_with("/proc/self/fd/"), "{}", exec.display());
+        assert!(Command::new(&exec).status().unwrap().success());
     }
 
     #[test]

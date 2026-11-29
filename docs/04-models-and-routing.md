@@ -1195,27 +1195,40 @@ profiles over it, not models.
   the user is asked (before anything is recorded); it is recorded with the hash in `<data>/runtimes/ncm-server/user.json` (and
   `runtime.ncm.custom_path` is set). Nothing is searched for on `PATH` and nothing is
   downloaded. Without an approval an `ncm:` model's `problem` and a failed load say how to build
-  and approve one. `imperium runtime ncm status` shows the approved build.
-- **Trust anchor (not in place yet).** The design rests on the data folder: `<data>/runtimes/`
-  protected from agent file tools and commands, and `imperium runtime ncm use` floored so it
-  needs a person in every permission mode. Both arrive with #304 and #330, which are not merged.
-  Until they are, only the `local_files_only` agent profile refuses the data folder, agent shell
-  commands are not confined, and the terminal check can be faked (`script -qc ... /dev/null`,
-  `expect`). The recorded residual: until then an agent could write `user.json` and a copy that
-  matches it, or run `runtime ncm use` under a fake terminal, and Imperium would run that binary;
-  the hash and folder checks below defend against accidents and stale copies, not against that.
-  Even with #304 and #330, another process of the same user running outside Imperium's tools can
-  write the data folder, the same boundary as for the rest of it.
+  and approve one. Approving a different build removes the copy folders of earlier approvals that nothing holds
+  (best effort: on Windows a folder a running server holds cannot be deleted and stays; on Linux
+  a process running from it or with it as its working directory keeps it; on macOS none is
+  removed). `imperium runtime ncm status` shows the approved build.
+- **Trust anchor.** The design rests on the data folder, and its protection is in place
+  (#304, #330): `<data>/runtimes/` (`ncm-server/user.json` and the copies included) is refused to
+  agent file tools in every mode, and a command line naming it asks every time;
+  `imperium runtime ncm use` is floored (it asks in every permission mode, every time, and no
+  allow rule or "always" answer lifts it) and refuses in a process an agent's command started
+  (`refuse_for_agents`, the same as `runtime vllm setup|remove`); and the daemon answers
+  `config.set` of `runtime.ncm.custom_path` and the other runtime changes only to a process of
+  the user's own. These are **guards, not boundaries**
+  ([05](05-tools-and-isolation.md)). The recorded residuals: another process of the same user
+  running outside Imperium's tools can write the data folder, and with it `user.json` and a
+  matching copy; the command-line floor reads text, so an interpreter or script that builds the
+  path, or a `$VAR` path, is not seen; the caller checks decide from process ancestry, which a
+  process detached from the agent's tree can escape; and on macOS the check-to-exec gap below
+  remains. The hash and folder checks defend against accidents, stale copies and a swapped
+  file, not against a same-user process that can also rewrite the record. The only boundary is
+  the OS or container isolation tier.
 - **Launch.** Every launch runs the approved copy, never the original. Its folder must hold the
   executable and nothing else (a file dropped there, such as a DLL Windows would load from the
   executable's folder first, refuses the launch until the build is approved again, which clears
   the folder); the copy is re-hashed, off the async threads, through a handle held for the
   server's life (on Windows opened without write or delete sharing, so it cannot be replaced
-  while the server runs); and the server's working directory is that folder. A DLL left beside
+  while the server runs; on Linux the server is executed from that same open descriptor,
+  `/proc/self/fd/N`, so the file that was hashed is the file that runs and a swap of the path
+  between the check and the exec changes nothing; macOS keeps that short gap); and the server's
+  working directory is that folder. A DLL left beside
   the original binary is never loaded. The line is `--model <file> --tokenizer
   <dir>/tokenizer.json --host 127.0.0.1 --ctx-size <context> --parallel 1 --n-gpu-layers <0|999>
-  --device <cpu|cuda> --alias <id>`, then `--quant` and `--speculate` from the settings, then
-  `runtime.ncm.extra_args`, then the port. `--host` and `--port` (with abbreviations and `=`
+  --device <cpu|cuda> --alias <id>`, then `runtime.ncm.extra_args`, then the port. The
+  published `ncm-server` has no `--quant` or `--speculate`, so there are no `runtime.ncm.quant`
+  or `runtime.ncm.speculate` settings until it does (a quantised file loads by its own layout). `--host` and `--port` (with abbreviations and `=`
   forms) are refused in `runtime.ncm.extra_args` when the settings load and dropped from any
   extra arguments at launch. The child starts with an environment allowlist only: `PATH`,
   `TEMP`, `TMP`, `HOME`, `LANG`, `CUDA_PATH` (CubeCL reads NVRTC's headers from it) and

@@ -881,8 +881,7 @@ max_wait_s = 9",
         let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
         let ncm = &settings.runtime.ncm;
         assert_eq!(ncm.custom_path, None);
-        assert_eq!((ncm.device.as_str(), ncm.quant.as_str()), ("auto", "none"));
-        assert!(!ncm.speculate);
+        assert_eq!(ncm.device.as_str(), "auto");
         assert_eq!(
             ncm.context,
             crate::ContextLimit::Tokens(crate::NCM_DEFAULT_CONTEXT)
@@ -903,7 +902,6 @@ max_wait_s = 9",
             r#"extra_args = ["--ho", "0.0.0.0"]"#,
             r#"extra_args = ["--po=80"]"#,
             r#"device = "rocm""#,
-            r#"quant = "q2""#,
             r#"custom_path = "relative/ncm-server""#,
         ] {
             assert!(with(bad).is_err(), "{bad} is accepted");
