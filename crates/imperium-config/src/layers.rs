@@ -222,14 +222,24 @@ impl Config {
         &self.layers
     }
 
+    /// What [`Self::settings`] leaves out because a secret reference names another owner's
+    /// secret (see `Settings::drop_foreign_secret_references`), one line per entry, so the user is
+    /// told why a connector turned off or a key disappeared. Empty when the settings do not parse.
+    pub fn secret_reference_warnings(&self) -> Vec<String> {
+        let Ok(mut settings) = Value::Table(self.merged.clone()).try_into::<Settings>() else {
+            return Vec::new();
+        };
+        settings.apply_overrides();
+        settings.drop_foreign_secret_references()
+    }
+
     pub fn settings(&self) -> Result<Settings, ConfigError> {
         let mut settings: Settings = Value::Table(self.merged.clone())
             .try_into()
             .map_err(|error| ConfigError::Invalid(Box::new(error)))?;
         settings.apply_overrides();
-        for warning in settings.drop_foreign_secret_references() {
-            tracing::warn!("{warning}");
-        }
+        // Reported once, by `load`, in `warnings`.
+        let _ = settings.drop_foreign_secret_references();
         // `models.local.enabled` unset anywhere: off, unless local models were set up before the
         // switch existed. The built-in defaults leave it unset on purpose.
         let explicit = self
@@ -314,7 +324,10 @@ fn read_layers(
 ) -> Result<Vec<Layer>, ConfigError> {
     let mut layers = vec![Layer::defaults()];
     let user = paths.user_config_file();
-    layers.extend(Layer::from_file(&user, Source::User(user.clone()))?);
+    layers.extend(
+        Layer::from_file(&user, Source::User(user.clone()))?
+            .map(|layer| without_environment_only(layer, warnings)),
+    );
     // A project's files belong to its repository, so they are never merged as settings: they
     // could name workflow packs or servers to trust, or loosen anything. They can only narrow
     // ([`crate::EnvironmentConfig`]), which is checked against the settings built here.
@@ -332,7 +345,7 @@ fn read_layers(
     }
     let app = paths.app_models_file();
     match Layer::from_file(&app, Source::App(app.clone())) {
-        Ok(layer) => layers.extend(layer),
+        Ok(layer) => layers.extend(layer.map(|layer| without_environment_only(layer, warnings))),
         Err(error @ ConfigError::Parse { .. }) => {
             warnings.push(format!("ignored the app settings file: {error}"));
         }
@@ -353,6 +366,7 @@ pub fn load(
     let layers = read_layers(paths, project, env, &mut warnings)?;
     let layers = drop_invalid_app_entries(layers, &mut warnings);
     let mut config = Config::from_layers(layers);
+    warnings.extend(config.secret_reference_warnings());
     config.warnings = warnings;
     Ok(config)
 }
@@ -385,6 +399,31 @@ pub fn replace_app_layer(mut layers: Vec<Layer>, file: PathBuf, table: Table) ->
         }
     }
     layers
+}
+
+/// Settings read only from the environment (`IMPERIUM_…`), never from a file: `daemon.server`.
+/// Server mode opens the calls that only the user may make on a desktop to every token holder
+/// (nobody can be told from a person there), so a file an agent could write, or `config.set`,
+/// turning it on would let that agent restart the daemon as a server and approve its own work.
+/// The server image sets it in the environment.
+pub(crate) const ENVIRONMENT_ONLY_SETTINGS: &[&str] = &["daemon.server"];
+
+/// `layer` without the [`ENVIRONMENT_ONLY_SETTINGS`], each one it held named in `warnings`.
+fn without_environment_only(mut layer: Layer, warnings: &mut Vec<String>) -> Layer {
+    for key in ENVIRONMENT_ONLY_SETTINGS {
+        let (path, leaf) = key.rsplit_once('.').expect("a dotted key");
+        let parts: Vec<&str> = path.split('.').collect();
+        if let Some(table) = section_mut(&mut layer.table, &parts)
+            && table.remove(leaf).is_some()
+        {
+            warnings.push(format!(
+                "{}: ignored {key}: it is read only from the environment (IMPERIUM_{}), never                  from a file",
+                layer.source,
+                key.to_ascii_uppercase().replace('.', "__")
+            ));
+        }
+    }
+    layer
 }
 
 fn section<'a>(table: &'a Table, path: &[&str]) -> Option<&'a Table> {

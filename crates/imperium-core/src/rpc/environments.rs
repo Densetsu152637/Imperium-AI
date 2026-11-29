@@ -59,6 +59,15 @@ impl Connection {
             }
             EnvironmentCreate::NAME => {
                 call::<EnvironmentCreate>(params, |p: EnvironmentCreateParams| {
+                    // An environment's permission rules widen or narrow its sessions': setting
+                    // them is the user's own call.
+                    if p.permissions.is_some() {
+                        self.user_only_widening(false, "set an environment's permission rules")?;
+                    }
+                    // The deprecated `persistent_agent` adds an agent, as `agent_create` does.
+                    if p.persistent_agent == Some(true) {
+                        self.user_only_widening(false, "add a persistent agent")?;
+                    }
                     let env = envs.create(p).map_err(failed)?;
                     self.state.sync_environment_agent(&env.id);
                     Ok(envs.get(&env.id).unwrap_or(env))
@@ -66,6 +75,12 @@ impl Connection {
             }
             EnvironmentUpdate::NAME => {
                 call::<EnvironmentUpdate>(params, |p: EnvironmentUpdateParams| {
+                    if p.permissions.is_some() {
+                        self.user_only_widening(false, "change an environment's permission rules")?;
+                    }
+                    if p.persistent_agent == Some(true) {
+                        self.user_only_widening(false, "add a persistent agent")?;
+                    }
                     let id = p.id.clone();
                     let renamed = p.name.is_some();
                     let runtime_changed = p.runtime.is_some();
@@ -76,6 +91,8 @@ impl Connection {
                         self.state
                             .permissions()
                             .set_environment(&id, &env.permissions.rules);
+                        // Whether its sessions reach further may have changed with them.
+                        self.state.announce_environment_sessions(&id);
                     }
                     if runtime_changed {
                         // The agents' tools follow the new runtime from their next start.
@@ -99,6 +116,9 @@ impl Connection {
             }
             EnvironmentAgentCreate::NAME => {
                 call::<EnvironmentAgentCreate>(params, |p: EnvironmentAgentCreateParams| {
+                    // A persistent agent runs on its own (unrestricted when it has no profile):
+                    // adding one is the user's own call.
+                    self.user_only_widening(false, "add a persistent agent")?;
                     // Checked before the agent is added, so a refused profile adds nothing.
                     let permissions = p
                         .permissions
@@ -144,6 +164,13 @@ impl Connection {
             }
             EnvironmentAgentUpdate::NAME => {
                 call::<EnvironmentAgentUpdate>(params, |p: EnvironmentAgentUpdateParams| {
+                    // Its permission profile and its initiative say what it may do on its own.
+                    if p.permissions.is_some() || p.initiative.is_some() {
+                        self.user_only_widening(
+                            false,
+                            "change a persistent agent's permissions or initiative",
+                        )?;
+                    }
                     let permissions = p
                         .permissions
                         .as_ref()

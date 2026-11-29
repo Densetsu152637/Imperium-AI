@@ -18,6 +18,7 @@ import { Field } from "../components/Field";
 import { Notice } from "../components/Notice";
 import { Select } from "../components/Select";
 import type { DaemonClient } from "../daemon/client";
+import { userCaller } from "../daemon/userCall";
 
 type Props = {
   environmentId: string;
@@ -75,8 +76,8 @@ export function AgentInitiative({ environmentId, agent, client, disabled, onOpen
   };
 
   const setMode = (next: Initiative) =>
-    attempt((c) =>
-      c.call("environments.agent_update", {
+    attempt(() =>
+      userCaller.call("environments.agent_update", {
         environment_id: environmentId,
         agent_id: agent.id,
         initiative: next,
@@ -138,8 +139,8 @@ export function AgentInitiative({ environmentId, agent, client, disabled, onOpen
                       className="primary small"
                       disabled={disabled || busy}
                       onClick={() =>
-                        void attempt(async (c) => {
-                          const started = await c.call<InitiativeStartResult>("initiative.start", {
+                        void attempt(async () => {
+                          const started = await userCaller.call<InitiativeStartResult>("initiative.start", {
                             ...ref,
                             suggestion_id: suggestion.id,
                           });

@@ -223,6 +223,21 @@ impl DaemonState {
         }
     }
 
+    /// Tells every client the summaries of environment `id`'s running sessions again
+    /// (`session.updated`), after its own permissions changed: whether a session reaches
+    /// further than a plain one (`SessionSummary.reaches_further`) follows them, and a client
+    /// picks the connection for a turn by it.
+    pub fn announce_environment_sessions(&self, id: &str) {
+        for session in self.sessions() {
+            if self.placement(session.id()).environment_id.as_deref() == Some(id) {
+                self.announce(
+                    imperium_protocol::methods::SESSION_UPDATED,
+                    self.summary(&session),
+                );
+            }
+        }
+    }
+
     /// Tells every client the environments changed.
     pub fn announce_environments(&self) {
         self.guard_environment_plugin_folders();

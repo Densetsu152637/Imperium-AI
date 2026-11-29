@@ -21,6 +21,7 @@ import type {
 
 import { describeUsage, formatShare } from "../models/budgets";
 import type { DaemonClient } from "../daemon/client";
+import { userCaller } from "../daemon/userCall";
 import { formatTokens } from "../sessions/sessions";
 import { LoadingState } from "./LoadingState";
 import { Notice } from "./Notice";
@@ -136,7 +137,7 @@ export function BudgetsSection({ client }: { client: DaemonClient }) {
     setError(null);
     setNotice(null);
     try {
-      const result = await client.call<BudgetsResult>("budgets.set", draft);
+      const result = await userCaller.call<BudgetsResult>("budgets.set", draft);
       setSaved(result);
       setDraft(result.settings);
       setNotice("Saved. Budgets apply at once; usage already recorded in the current windows counts.");

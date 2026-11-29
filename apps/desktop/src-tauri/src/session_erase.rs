@@ -29,6 +29,7 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 use crate::plugin_approval::{Guard, ask, connect, own_window, show};
+use crate::runtime_call::attached_daemon_is_local;
 
 /// How long reading the session list may take.
 const QUICK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -102,6 +103,7 @@ pub async fn session_erase<R: Runtime>(
     app: AppHandle<R>,
     guard: tauri::State<'_, Guard>,
     session: String,
+    daemon: String,
 ) -> Result<Outcome, String> {
     if !own_window(window.label()) {
         return Err("a session is deleted only from the app's own windows".into());
@@ -114,6 +116,9 @@ pub async fn session_erase<R: Runtime>(
     }
     if !plain_id(&session) {
         return Err("the session id must be 1 to 256 characters of plain text".into());
+    }
+    if let Err(reason) = attached_daemon_is_local(&daemon) {
+        return Ok(Outcome::refused(reason));
     }
     let mut client = connect(app.package_info().version.to_string()).await?;
     let listed = ask::<SessionList>(&mut client, SessionListParams {}, QUICK_TIMEOUT).await?;

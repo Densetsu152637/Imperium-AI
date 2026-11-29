@@ -681,6 +681,7 @@ impl DaemonState {
                 .is_capped()
                 .then_some(true),
             created_at: created_at(&self.journal_path(session.id())),
+            reaches_further: self.session_reaches_further(session.id()),
             title: placement
                 .title
                 .unwrap_or_else(|| titles::from_first_message(&session.title())),

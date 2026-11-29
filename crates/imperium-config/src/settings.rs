@@ -2642,12 +2642,14 @@ impl Settings {
     /// Drops every entry whose secret reference names a secret its holder may not use
     /// ([`crate::foreign_reference`]: an MCP server another owner's secret, a setting or an
     /// endpoint a server's or plugin's, anything one of Imperium's own), so the URL or command
-    /// beside it never carries that secret away: the MCP server, the web key or the endpoint is
-    /// left out, and the rest loads. Returns one warning per entry dropped, which the caller logs.
+    /// beside it never carries that secret away: the web key or the endpoint is left out, and the
+    /// MCP server stays, turned off and without its secret references, so a project's or an
+    /// environment's server of the same name cannot take its place (and its `mcp.<name>.oauth.…`
+    /// tokens). The rest loads. Returns one warning per entry, for [`crate::Config::warnings`].
     pub(crate) fn drop_foreign_secret_references(&mut self) -> Vec<String> {
         use crate::{SecretUser, foreign_reference};
         let mut warnings = Vec::new();
-        self.mcp.servers.retain(|server, settings| {
+        for (server, settings) in &mut self.mcp.servers {
             let user = SecretUser::Connector(server);
             let refused = settings
                 .bearer_token
@@ -2662,16 +2664,15 @@ impl Settings {
                 .find_map(|(field, reference)| {
                     foreign_reference(user, &reference.secret).map(|why| (field, why))
                 });
-            match refused {
-                Some((field, why)) => {
-                    warnings.push(format!(
-                        "mcp.servers.{server} is left out: its {field}: {why}"
-                    ));
-                    false
-                }
-                None => true,
+            if let Some((field, why)) = refused {
+                warnings.push(format!(
+                    "mcp.servers.{server} is turned off and its secrets left out: its {field}: {why}"
+                ));
+                settings.enabled = false;
+                settings.bearer_token = None;
+                settings.secret_env.clear();
             }
-        });
+        }
         for (key, reference) in [
             ("web.api_key", &mut self.web.api_key),
             ("web.brave_key", &mut self.web.brave_key),

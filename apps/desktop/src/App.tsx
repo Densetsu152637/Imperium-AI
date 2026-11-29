@@ -158,6 +158,7 @@ import { useLaunchFocus, useWindows } from "./shared/useWindows";
 import { Badge } from "./components/Badge";
 import { IconButton } from "./components/IconButton";
 import { Menu } from "./components/Menu";
+import { attachDaemon, turnCallerFor, userCaller, widensRules, withAttachedDaemon } from "./daemon/userCall";
 
 let migrating: Promise<EnvironmentInfo[]> | null = null;
 
@@ -344,6 +345,7 @@ export function App() {
     const attempt = ++generation.current;
     current.current?.close();
     current.current = null;
+    attachDaemon(null);
     setStatus({ kind: "connecting" });
     try {
       const target = connection ?? (await findDaemon(!isDetached && loadSettings().autoStartDaemon));
@@ -357,6 +359,8 @@ export function App() {
         return;
       }
       current.current = client;
+      // The app's own connection makes the user-only calls; it names this daemon on each one.
+      attachDaemon(target);
       if (connection) rememberDevConnection(connection);
       // Events that arrive while sessions are being restored wait here, then apply in order.
       let pending: SessionEventParams[] | null = [];
@@ -606,8 +610,10 @@ export function App() {
   const report = (error: unknown) => window.alert(message(error));
 
   const respondToApproval = (id: number, approve: boolean) => {
-    client
-      ?.call("approvals.respond", { id, approve })
+    // Approving is the user's own call: the daemon answers it only on the app's own connection.
+    if (!client) return;
+    userCaller
+      .call("approvals.respond", { id, approve })
       .then(() => setApprovals((all) => all.filter((a) => a.id !== id)), report);
   };
 
@@ -661,7 +667,7 @@ export function App() {
   const eraseAsked = async () => {
     if (!deleting) return;
     if (!isTauri()) throw new Error("A session is deleted only from the desktop app.");
-    await eraseSession(invoke, deleting);
+    await eraseSession(withAttachedDaemon(invoke), deleting);
   };
 
   /** Saves a session's transcript as Markdown or JSON through the save dialog (a download in a browser). */
@@ -691,7 +697,14 @@ export function App() {
       ...(subfolder ? { subfolder } : {}),
       ...(readOnly ? { read_only: true } : {}),
     };
-    const created = await client.call<SessionCreateResult>("session.create", params);
+    // A session in an environment whose own permissions allow more is the user's own call: the
+    // daemon answers it only on the app's own connection, which does not stay subscribed, so the
+    // webview subscribes itself afterwards.
+    const wide = widensRules(env.permissions);
+    const created = wide
+      ? await userCaller.call<SessionCreateResult>("session.create", params)
+      : await client.call<SessionCreateResult>("session.create", params);
+    if (wide) await client.call<SessionSubscribeResult>("session.subscribe", { session_id: created.session_id });
     known.current.add(created.session_id);
     // The rest of the summary arrives with the daemon's session.created notice.
     const summary: SessionSummary = {
@@ -714,6 +727,8 @@ export function App() {
       worktrees: created.worktrees,
       pinned: false,
       read_only: readOnly,
+      // Until the daemon's summary arrives: what the environment's own permissions say.
+      reaches_further: wide,
       // Until the daemon's summary arrives: what the model rows say about the model.
       reasoning: created.model !== null && modelReasons(created.model),
     };
@@ -780,7 +795,8 @@ export function App() {
     const source = selected ? sessionsRef.current[selected] : null;
     if (!client || !source) throw new Error("Not connected to imperium-core.");
     const params: SessionCompareParams = { session_id: source.summary.session_id, message, models };
-    const made = await client.call<SessionCompareResult>("session.compare", params);
+    // Every branch copies the session's reach: the daemon answers only the user's own process then.
+    const made = await turnCaller(source.summary.session_id, client).call<SessionCompareResult>("session.compare", params);
     const at = Math.max(0, source.eventCount - 1);
     for (const branch of made.branches) {
       await adoptBranch(client, branch.session_id, source.summary, at, {
@@ -824,11 +840,12 @@ export function App() {
   const runBuiltin = (command: BuiltinCommand, args: string) => {
     if (!client || !selected) return;
     const params = builtinParams(selected, command, args);
-    client.call("session.builtin", params).catch((error: unknown) => {
+    const caller = turnCaller(selected, client);
+    caller.call("session.builtin", params).catch((error: unknown) => {
       const stop = budgetStop(error);
       // A used-up budget that asks first: go ahead only when the user confirms.
       if (stop?.action === "ask" && window.confirm(stop.message)) {
-        client.call("session.builtin", { ...params, confirm_budget: true }).catch(report);
+        caller.call("session.builtin", { ...params, confirm_budget: true }).catch(report);
       } else if (!stop || stop.action === "block") {
         report(error);
       }
@@ -844,6 +861,14 @@ export function App() {
    * first output (waits.ts); when a used-up budget asks first, that line asks instead and
    * [`answerBudget`] sends it again confirmed or drops it. A blocking budget is reported.
    */
+  /**
+   * The connection a turn in `sessionId` is started or steered on (`turnCallerFor`): the app's own
+   * (`userCaller`) when the daemon's summary says the session reaches further than a plain one,
+   * else the webview's.
+   */
+  const turnCaller = (sessionId: string, daemon: Pick<DaemonClient, "call">) =>
+    turnCallerFor(sessionsRef.current[sessionId]?.summary, userCaller, daemon);
+
   const sendWithBudget = async (daemon: DaemonClient, params: SessionSendParams) => {
     const id = params.session_id;
     const current = sessionsRef.current[id];
@@ -851,7 +876,7 @@ export function App() {
     const starts = params.mode !== "steer" && (!current || !current.busy);
     if (starts) changeSession(id, (session) => markSent(session, params.text));
     try {
-      await daemon.call("session.send", params);
+      await turnCaller(id, daemon).call("session.send", params);
     } catch (error) {
       const stop = budgetStop(error);
       if (stop?.action === "ask") {
@@ -874,7 +899,7 @@ export function App() {
     }
     changeSession(id, (session) => updateSent(session, null));
     const params: SessionSendParams = { session_id: id, text: sent.text, mode: "queue", confirm_budget: true };
-    client.call("session.send", params).catch((error: unknown) => {
+    turnCaller(id, client).call("session.send", params).catch((error: unknown) => {
       changeSession(id, (session) => updateSent(session, undefined));
       report(error);
     });
@@ -887,7 +912,7 @@ export function App() {
    */
   const changeQueued = (id: string, change: QueueChange) => {
     if (!client || !selected) return;
-    client.call("session.queue", queueParams(selected, id, change)).catch(report);
+    turnCaller(selected, client).call("session.queue", queueParams(selected, id, change)).catch(report);
   };
 
   /** Opens a subagent's log in the main panel (`null`: back to the session's transcript). */
@@ -917,7 +942,7 @@ export function App() {
       agent_id: agentId,
       ...(attachments.length > 0 ? { attachments } : {}),
     };
-    client.call("session.send", params).catch((error: unknown) => {
+    turnCaller(selected, client).call("session.send", params).catch((error: unknown) => {
       if (finishedMeanwhile(error)) void followUp();
       else report(error);
     });
@@ -926,7 +951,7 @@ export function App() {
   /** Edits, removes, or steers a message waiting for a running subagent. */
   const changeAgentQueued = (agentId: string, id: string, change: QueueChange) => {
     if (!client || !selected) return;
-    client.call("session.queue", queueParams(selected, id, change, agentId)).catch(report);
+    turnCaller(selected, client).call("session.queue", queueParams(selected, id, change, agentId)).catch(report);
   };
 
   /** Ends a paused subagent without resuming it; it reports through `task_finished`. */
@@ -943,7 +968,7 @@ export function App() {
   const resumeAgent = (agentId: string, text: string): Promise<unknown> => {
     if (!client || !selected) return Promise.reject(new Error("Not connected to imperium-core."));
     const params: SessionAgentResumeParams = { session_id: selected, agent_id: agentId, text };
-    return client.call("session.agent_resume", params).catch((error: unknown) => {
+    return turnCaller(params.session_id, client).call("session.agent_resume", params).catch((error: unknown) => {
       report(error);
       throw error;
     });
@@ -966,7 +991,7 @@ export function App() {
   const askAgent = (agentId: string, question: string): Promise<unknown> => {
     if (!client || !selected) return Promise.reject(new Error("Not connected to imperium-core."));
     const params: SessionAgentAskParams = { session_id: selected, agent_id: agentId, question };
-    return client.call("session.agent_ask", params).catch((error: unknown) => {
+    return turnCaller(params.session_id, client).call("session.agent_ask", params).catch((error: unknown) => {
       report(error);
       throw error;
     });
@@ -975,18 +1000,18 @@ export function App() {
   const respond = (requestId: number, decision: PermissionDecision) => {
     if (!client || !selected) return;
     setSessions((all) => ({ ...all, [selected]: markAnswered(all[selected], requestId) }));
-    client.call("session.respond", { session_id: selected, request_id: requestId, decision }).catch(report);
+    userCaller.call("session.respond", { session_id: selected, request_id: requestId, decision }).catch(report);
   };
 
   /** "Always allow": saves the suggested rule (in the session's environment), then allows the request. */
   const alwaysAllow = (requestId: number, rule: PermissionRule) => {
     if (!client || !selected) return;
     const sessionId = selected;
-    client
+    userCaller
       .call("permissions.add_rule", { session_id: sessionId, rule })
       .then(() => {
         setSessions((all) => ({ ...all, [sessionId]: markAnswered(all[sessionId], requestId) }));
-        return client.call("session.respond", { session_id: sessionId, request_id: requestId, decision: "allow" });
+        return userCaller.call("session.respond", { session_id: sessionId, request_id: requestId, decision: "allow" });
       })
       .catch(report);
   };
@@ -994,7 +1019,7 @@ export function App() {
   const answer = (requestId: number, answers: string[]) => {
     if (!client || !selected) return;
     setSessions((all) => ({ ...all, [selected]: markQuestionsAnswered(all[selected], requestId) }));
-    client.call("session.answer", { session_id: selected, request_id: requestId, answers }).catch(report);
+    userCaller.call("session.answer", { session_id: selected, request_id: requestId, answers }).catch(report);
   };
 
   const control = (sessionId: string, params: Partial<Omit<SessionControlParams, "session_id">>) => {
@@ -1008,7 +1033,14 @@ export function App() {
       model: null,
       ...params,
     };
-    return client.call<SessionControlResult>("session.control", full);
+    // A permission mode change is the user's own call (the app's own connection), and so is
+    // resuming a session that reaches further than a plain one; the rest is not.
+    const resumes = full.action === "resume" || full.action === "resume_now" || full.action === "unarchive";
+    return full.action === "set_permission_mode"
+      ? userCaller.call<SessionControlResult>("session.control", full)
+      : resumes
+        ? turnCaller(sessionId, client).call<SessionControlResult>("session.control", full)
+        : client.call<SessionControlResult>("session.control", full);
   };
 
   const setResumePolicy = async (policy: ResumePolicy) => {

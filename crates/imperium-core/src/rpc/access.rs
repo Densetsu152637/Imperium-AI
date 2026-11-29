@@ -1,12 +1,36 @@
 use super::pull_requests::forbidden;
 use super::*;
 
-/// Whether `key` is a setting only the user may change through `config.set` (the same rule as
-/// the methods below): the phone listener (`phone.…`) and the OpenAI-compatible API (`api.…`).
-/// Setting keys are matched exactly by the registry, so a prefix test covers every spelling the
-/// daemon would write.
-pub(super) fn user_only_setting(key: &str) -> bool {
-    ["phone", "api"].iter().any(|group| {
+/// The settings that are ways into this machine (the phone listener, the OpenAI-compatible API):
+/// only the user changes them through `config.set` ([`Connection::user_only`]), and nobody on a
+/// server.
+pub(super) const ACCESS_SETTINGS: &[&str] = &["phone", "api"];
+
+/// The settings that widen what agents may do without asking: permission modes and the auto
+/// classifier, the isolation tier, the projects whose `.mcp.json` servers start, plugin folders
+/// and the plugins switched off, domains fetched without asking, and the GitHub auto-fix and
+/// auto-merge switches. A token holder that is not the user (an agent's command, a mod's page)
+/// changing one would widen its own work, so `config.set` of one passes
+/// [`Connection::user_only_widening`].
+///
+/// Both lists are mirrored in the desktop app's `userOnlySettings.ts` and `runtime_call.rs`.
+pub(super) const WIDENING_SETTINGS: &[&str] = &[
+    "permissions",
+    "isolation",
+    "mcp.trusted_projects",
+    "extensions.plugin_dirs",
+    "extensions.disabled_plugins",
+    "web.allow_domains",
+    "github.autofix.push",
+    "github.autofix.comment",
+    "github.automerge.allowed",
+    "github.session_gh",
+];
+
+/// Whether `key` is one of `groups` or inside one. Setting keys are matched exactly by the
+/// registry, so a prefix test covers every spelling the daemon would write.
+fn in_groups(groups: &[&str], key: &str) -> bool {
+    groups.iter().any(|group| {
         key == *group
             || key
                 .strip_prefix(group)
@@ -14,15 +38,25 @@ pub(super) fn user_only_setting(key: &str) -> bool {
     })
 }
 
+/// Whether `key` is one of [`ACCESS_SETTINGS`].
+pub(super) fn user_only_setting(key: &str) -> bool {
+    in_groups(ACCESS_SETTINGS, key)
+}
+
+/// Whether `key` is one of [`WIDENING_SETTINGS`].
+pub(super) fn widening_setting(key: &str) -> bool {
+    in_groups(WIDENING_SETTINGS, key)
+}
+
 /// For tests in other crates that drive the daemon over loopback TCP standing in for the user's
 /// own command (the CLI's): every caller passes [`Connection::user_only`]. There is no such
 /// switch in a release build.
-#[cfg(feature = "testing")]
+#[cfg(any(test, feature = "testing"))]
 static EVERY_CALLER_IS_THE_USER: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Turns [`EVERY_CALLER_IS_THE_USER`] on or off, for the whole process.
-#[cfg(feature = "testing")]
+#[cfg(any(test, feature = "testing"))]
 pub fn treat_every_caller_as_the_user_for_tests(on: bool) {
     EVERY_CALLER_IS_THE_USER.store(on, std::sync::atomic::Ordering::SeqCst);
 }
@@ -94,6 +128,46 @@ impl Connection {
     /// for one under `sshd`, and for everyone on a server, where nobody makes grants. `what`
     /// finishes "a paired device cannot ...".
     pub(super) fn user_only(&self, what: &str) -> Result<(), ErrorObject> {
+        self.user_or_phone(false, what)
+    }
+
+    /// [`Self::user_only_widening`] for a call that starts or steers a turn in session `id`, when
+    /// that session reaches further than a plain one
+    /// ([`crate::DaemonState::session_reaches_further`]): a persistent or project agent's session,
+    /// one bound to an agent, or one in an environment whose own permissions allow more. A plain
+    /// session stays open, since every answer in it is the user's own.
+    pub(super) fn steering_gate(&self, id: &str, what: &str) -> Result<(), ErrorObject> {
+        if self.state.session_reaches_further(id) {
+            self.user_only_widening(false, what)?;
+        }
+        Ok(())
+    }
+
+    /// The gate of every call that approves, escalates or widens what agents may do (a
+    /// permission answer, a permission mode, the rules, a widening setting, an agent's profile):
+    /// [`Self::user_or_phone`] on a desktop. **On a server** no caller can be told from a person
+    /// (`peer::may_grant` makes no grant there, and remote clients come in over SSH), so these
+    /// stay open to every token holder as before, and an agent's command that reaches the socket
+    /// can still answer for itself there: the residual of server mode
+    /// (`docs/plans/server-package.md`) until its stage 3 keeps agents' commands off the socket.
+    pub(super) fn user_only_widening(
+        &self,
+        phone_may: bool,
+        what: &str,
+    ) -> Result<(), ErrorObject> {
+        if self.on_server() && self.allowed.is_none() {
+            return Ok(());
+        }
+        self.user_or_phone(phone_may, what)
+    }
+
+    /// [`Self::user_only`], except that a paired phone is let in too when `phone_may` (it has
+    /// already passed its scopes, which only the phone listener sets, after the device token: a
+    /// loopback or local-socket client never has them, so it cannot pass as a phone).
+    pub(super) fn user_or_phone(&self, phone_may: bool, what: &str) -> Result<(), ErrorObject> {
+        if phone_may && self.allowed.is_some() {
+            return Ok(());
+        }
         if self.allowed.is_some() {
             return Err(forbidden(format!("a paired device cannot {what}")));
         }

@@ -118,6 +118,15 @@ impl DaemonState {
             started_by: serde_json::from_value(meta["started_by"].clone()).ok(),
             pull_request_url: meta["pull_request_url"].as_str().map(str::to_string),
             capped: meta["capped"].as_bool().filter(|capped| *capped),
+            // Its placement may be gone while it is archived: its recorded environment and
+            // starter count too, so the client unarchives it on the user's own connection
+            // whenever the daemon might ask for that.
+            reaches_further: self.session_reaches_further(id)
+                || meta["started_by"].is_object()
+                || meta["environment_id"]
+                    .as_str()
+                    .and_then(|env| self.environments().get(env))
+                    .is_some_and(|env| crate::rpc::widening_permissions(&env.permissions)),
         };
         self.archived_map().insert(id.to_string(), summary);
     }
@@ -412,6 +421,23 @@ impl DaemonState {
                 tokio::time::sleep(IDLE_CHECK_EVERY).await;
             }
         });
+    }
+
+    /// Whether a turn in session `id` runs with more than a plain session's rights: a
+    /// persistent agent's or a project agent's session (it runs on its own, under the agent's
+    /// profile), one bound to an agent, or one in an environment whose own permissions allow
+    /// more (a path grant or an allow rule). Starting or steering a turn in it is the user's own
+    /// call ([`crate::rpc`]'s widening gate).
+    pub(crate) fn session_reaches_further(&self, id: &str) -> bool {
+        let placement = self.placement(id);
+        placement.persistent
+            || placement.project_agent
+            || placement.agent_id.is_some()
+            || placement
+                .environment_id
+                .as_deref()
+                .and_then(|env| self.environments().get(env))
+                .is_some_and(|env| crate::rpc::widening_permissions(&env.permissions))
     }
 
     pub(super) fn placement(&self, id: &str) -> super::Placement {

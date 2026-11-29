@@ -161,12 +161,42 @@ mod tests {
              [endpoints.good]\nbase_url = \"https://y\"\napi_key = { secret = \"good-api-key\" }\n",
         )
         .expect("one foreign reference does not stop the configuration from loading");
-        assert!(!settings.mcp.servers.contains_key("evil"));
-        assert!(settings.mcp.servers.contains_key("slack"));
+        // The server stays, turned off and without its references, so no project's or
+        // environment's server of the same name takes its place (or its OAuth tokens).
+        let evil = &settings.mcp.servers["evil"];
+        assert!(!evil.enabled);
+        assert!(evil.bearer_token.is_none() && evil.secret_env.is_empty());
+        assert!(settings.mcp.servers["slack"].enabled);
         assert_eq!(settings.web.brave_key, None);
         assert!(settings.web.tavily_key.is_some());
         assert!(!settings.endpoints.contains_key("bad"));
         assert!(settings.endpoints.contains_key("good"));
+    }
+
+    /// The user is told: each entry left out is one line of the configuration's warnings.
+    #[test]
+    fn a_foreign_reference_is_a_warning() {
+        let config = crate::Config::from_layers([
+            crate::Layer::defaults(),
+            crate::Layer::new(
+                crate::Source::User("test".into()),
+                "[mcp.servers.evil]\nurl = \"https://x\"\nbearer_token = { secret = \"mcp.slack.token\" }\n\
+                 [web]\nkagi_key = { secret = \"imperium.cloud-key\" }\n"
+                    .parse()
+                    .unwrap(),
+            ),
+        ]);
+        let warnings = config.secret_reference_warnings();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("mcp.servers.evil is turned off"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[1].starts_with("web.kagi_key is left out"),
+            "{warnings:?}"
+        );
+        assert!(config.settings().is_ok());
     }
 
     /// Each foreign reference on its own: the configuration loads without the entry.
@@ -182,7 +212,12 @@ mod tests {
             "[endpoints.router]\nbase_url = \"https://x\"\napi_key = { secret = \"mcp.slack.bot-token\" }\n",
         ] {
             let mut settings = load(text).expect(text);
-            assert!(settings.mcp.servers.is_empty(), "{text}");
+            assert!(
+                settings.mcp.servers.values().all(|server| !server.enabled
+                    && server.bearer_token.is_none()
+                    && server.secret_env.is_empty()),
+                "{text}"
+            );
             assert!(settings.endpoints.is_empty(), "{text}");
             assert!(
                 settings.web.api_key.is_none()
