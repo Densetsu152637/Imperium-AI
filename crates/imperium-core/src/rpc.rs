@@ -1292,7 +1292,7 @@ mod tests {
             4,
             EnvironmentCreate::NAME,
             json!({"name": "Wide", "folders": [wide.path()],
-                   "permissions": {"grants": [], "rules": [{"tool": "*", "action": "allow"}]}}),
+                   "permissions": {"grants": [], "rules": [{"tool": "read_file", "action": "allow"}]}}),
         )));
         let env_id = env["id"].as_str().unwrap().to_string();
         let before = state.sessions().len();
