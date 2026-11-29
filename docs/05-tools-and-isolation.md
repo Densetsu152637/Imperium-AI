@@ -1081,6 +1081,7 @@ answers:
   `mklink`, `Set-Alias`, `New-Alias`) asks, since the copy would run under a name the floor does
   not know. A quoted program path with spaces (`"C:\Program Files\Imperium\imperium.exe"`)
   is one word.
+- A command whose program word the shell builds asks, whatever it is: a variable or substitution anywhere in it (`/bin/$(printf r)m`), a glob (`/bin/r?`, `imperi*`; the test commands `[` and `[[` are read), a brace list, or a PowerShell group whose answer is run (`& (Get-Command imperi*) …`; a plain subshell such as `(cd x && make)` is read as the commands in it). A shell's `-c` string (also `cmd /c` and `powershell -Command`) is read as written as well, so `bash -c "$(printf imp)erium …"` asks. Expected false asks: a program named through a glob or a variable, such as `./build/*.sh`, `$EDITOR file` or `"$(which tool)" …`, asks every time.
 - `imperium config set|unset mcp.trusted_projects` (or the whole `mcp` table) is **refused**
   outright, not asked about, in every mode: trust gates which folders may start MCP servers
   (and later language servers). It is read after removing quotes, escapes and PowerShell
