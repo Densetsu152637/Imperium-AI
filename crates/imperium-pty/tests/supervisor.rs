@@ -505,9 +505,10 @@ fn a_vfork_parent_stuck_behind_a_stopped_child_is_ended() {
     std::fs::write(
         &source,
         "#include <signal.h>\n#include <stdio.h>\n#include <unistd.h>\n\
-         int main(void) {\n\
+         int main(int argc, char **argv) {\n\
          \x20   printf(\"VFORK:%d:E\\n\", (int)getpid());\n\
          \x20   fflush(stdout);\n\
+         \x20   while (argc > 1 && access(argv[1], F_OK) != 0) usleep(5000);\n\
          \x20   pid_t child = vfork();\n\
          \x20   if (child == 0) {\n\
          \x20       kill(getpid(), SIGSTOP);\n\
@@ -525,11 +526,42 @@ fn a_vfork_parent_stuck_behind_a_stopped_child_is_ended() {
         .status()
         .unwrap();
     assert!(compiled.success(), "the helper did not compile");
-    let pty = Pty::spawn(spec(SHELL, &["-c", helper.to_str().unwrap()], dir.path())).unwrap();
+    // The supervisor's handover ends with a `SIGCONT` to the shell's whole process group. If the
+    // child stopped itself before that, the `SIGCONT` would resume it, the parent would return
+    // from `vfork` and exit, and nothing would be stuck. So the helper holds back its `vfork`
+    // until this test has seen the handover finish and creates the go file.
+    let trace = dir.path().join("trace.txt");
+    let go = dir.path().join("go");
+    let pty = Pty::spawn(spec_with_flags(
+        SHELL,
+        &[
+            "-c",
+            "exec \"$0\" \"$1\"",
+            helper.to_str().unwrap(),
+            go.to_str().unwrap(),
+        ],
+        dir.path(),
+        &["--test-trace", trace.to_str().unwrap()],
+    ))
+    .unwrap();
     let supervisor = pty.pid().unwrap();
     let parent = wait_for_number(&pty, "VFORK:", ":E");
-    // Give the child time to stop itself; the parent then waits on it.
-    sleep(Duration::from_millis(500));
+    wait_until("the handover", || {
+        std::fs::read_to_string(&trace).is_ok_and(|text| text.contains("sigcont"))
+    });
+    std::fs::write(&go, "").unwrap();
+    // The reproduction: a child of the parent stops itself, and the parent waits on it.
+    wait_until("the vfork child to stop", || {
+        std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+            .any(|pid| {
+                stat_field(pid, 1).is_some_and(|ppid| ppid == parent.to_string())
+                    && stat_field(pid, 0).as_deref() == Some("T")
+            })
+    });
     assert!(
         alive_threads(parent),
         "the vfork parent must be stuck, alive"
