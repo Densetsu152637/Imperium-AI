@@ -546,12 +546,6 @@ impl RuntimeBackend for Ncm {
             "--alias".into(),
             spec.model_id.clone(),
         ];
-        if self.settings.quant != "none" {
-            args.extend(["--quant".into(), self.settings.quant.clone()]);
-        }
-        if self.settings.speculate && !on_cpu {
-            args.push("--speculate".into());
-        }
         args.extend(without_listener_args(&spec.extra_args));
         args
     }
@@ -670,20 +664,20 @@ mod tests {
 
         let tuned = Ncm {
             settings: NcmSettings {
-                quant: "q4".into(),
-                speculate: true,
                 extra_args: strings(&["--prefill-chunk", "512"]),
                 ..NcmSettings::default()
             },
             cuda: true,
         };
         let args = tuned.launch_args(&spec(&tuned, u32::MAX, false));
-        assert!(args.windows(2).any(|w| w == ["--quant", "q4"]));
-        assert!(args.iter().any(|arg| arg == "--speculate"));
+        // `--quant` and `--speculate` are not in the published ncm-server, so no setting can
+        // add them.
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == "--quant" || arg == "--speculate")
+        );
         assert!(args.ends_with(&strings(&["--prefill-chunk", "512"])));
-        // Speculation needs CUDA.
-        let on_cpu = tuned.launch_args(&spec(&tuned, 0, true));
-        assert!(!on_cpu.iter().any(|arg| arg == "--speculate"));
     }
 
     #[test]

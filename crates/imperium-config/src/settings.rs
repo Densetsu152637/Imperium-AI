@@ -2076,10 +2076,8 @@ pub struct NcmSettings {
     pub custom_path: Option<PathBuf>,
     /// `auto` (CUDA when the model fits on the GPU, else the CPU), `cuda`, or `cpu`.
     pub device: String,
-    /// Weight-only quantisation at load: `none` (the file as it is), `q8`, or `q4`.
-    pub quant: String,
-    /// Self-speculative decoding (`--speculate`); off by default, as the NCM session advises.
-    pub speculate: bool,
+    // TODO: `quant` (`--quant`) and `speculate` (`--speculate`) return when the published
+    // ncm-server (Imperium-Models main) takes those flags.
     /// Most tokens one call may use: `auto` (the model's ceiling, capped to what fits) or a
     /// number. Prefill, not memory, is the cost of a long context.
     pub context: ContextLimit,
@@ -2095,8 +2093,6 @@ impl Default for NcmSettings {
         NcmSettings {
             custom_path: None,
             device: "auto".into(),
-            quant: "none".into(),
-            speculate: false,
             context: ContextLimit::Tokens(NCM_DEFAULT_CONTEXT),
             extra_args: Vec::new(),
         }
@@ -2120,12 +2116,6 @@ impl NcmSettings {
             return Err(format!(
                 "runtime.ncm.device must be auto, cuda or cpu, not {:?}",
                 self.device
-            ));
-        }
-        if !matches!(self.quant.as_str(), "none" | "q8" | "q4") {
-            return Err(format!(
-                "runtime.ncm.quant must be none, q8 or q4, not {:?}",
-                self.quant
             ));
         }
         if let Some(path) = &self.custom_path
