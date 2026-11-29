@@ -141,11 +141,35 @@ struct Fixture {
     received: Received,
     secrets: Arc<MemorySecrets>,
     next_id: i64,
+    /// A place in [`PORT_RANGE`], held until the test ends.
+    _shared: Option<tokio::sync::RwLockReadGuard<'static, ()>>,
+    _exclusive: Option<tokio::sync::RwLockWriteGuard<'static, ()>>,
 }
+
+/// The tests run at once, and each first enable takes the first free port from 11 500 up. A
+/// test that frees its port and then looks at it holds this exclusively, so no other test's
+/// server takes the port in between; the others share it.
+static PORT_RANGE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 /// A daemon with one local model, "tiny", served by the fake server, and one hosted row,
 /// "fake:big", served by it too. `extra` is more user config.
 async fn fixture(home: &Path, extra: &str) -> Fixture {
+    let shared = PORT_RANGE.read().await;
+    let mut fixture = daemon(home, extra).await;
+    fixture._shared = Some(shared);
+    fixture
+}
+
+/// [`fixture`] for a test that frees its port and checks what is left there: no other test
+/// enables the API while it runs.
+async fn exclusive_fixture(home: &Path, extra: &str) -> Fixture {
+    let exclusive = PORT_RANGE.write().await;
+    let mut fixture = daemon(home, extra).await;
+    fixture._exclusive = Some(exclusive);
+    fixture
+}
+
+async fn daemon(home: &Path, extra: &str) -> Fixture {
     let (url, received) = fake_model_server().await;
     let config = format!(
         "[models]\ndefault = \"llamacpp:tiny\"\n\
@@ -199,6 +223,8 @@ async fn fixture(home: &Path, extra: &str) -> Fixture {
         received,
         secrets,
         next_id: 1,
+        _shared: None,
+        _exclusive: None,
     };
     fixture
         .call(
@@ -613,8 +639,8 @@ async fn a_non_loopback_bind_is_refused_unless_the_lan_is_allowed() {
 #[tokio::test]
 async fn the_port_is_chosen_once_kept_and_disabling_stops_the_server() {
     let home = tempfile::tempdir().unwrap();
-    let mut fixture = fixture(home.path(), "").await;
-    let (base, token) = fixture.enable().await;
+    let mut fixture = exclusive_fixture(home.path(), "").await;
+    let (base, _token) = fixture.enable().await;
     let status = fixture.call("api.get", json!({})).await;
     let port = status["port"].as_u64().unwrap();
     assert!(port > 0);
@@ -631,29 +657,19 @@ async fn the_port_is_chosen_once_kept_and_disabling_stops_the_server() {
     let off = fixture.call("api.set", json!({"enabled": false})).await;
     assert_eq!(off["running"], false);
     assert_eq!(off["enabled"], false);
-    // The server task has ended when `api.set` returns, but Windows closes a listening socket
-    // asynchronously (the kernel keeps accepting until the reactor has cancelled its pending
-    // poll), so wait, bounded, for the port to actually refuse connections.
-    // A short per-request timeout keeps a half-open connection from stalling one poll; only a
-    // refused connection counts as "nothing listens", a timeout is polled again.
-    let probe = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(2))
-        .build()
-        .unwrap();
-    let mut gone = false;
-    for _ in 0..100 {
-        let reply = probe
-            .get(format!("{base}/models"))
-            .bearer_auth(&token)
-            .send()
-            .await;
-        if matches!(&reply, Err(error) if error.is_connect()) {
-            gone = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    assert!(gone, "nothing listens after disabling");
+    // When `api.set` returns the listener has been dropped, so the port refuses at once. Windows
+    // takes about two seconds to report a refused loopback connection (it sends the SYN again
+    // before giving up), so the probe waits well past that; only a refusal passes.
+    let authority = base.trim_start_matches("http://").trim_end_matches("/v1");
+    let probe = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::net::TcpStream::connect(authority),
+    )
+    .await;
+    assert!(
+        matches!(&probe, Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused),
+        "nothing listens after disabling: {probe:?}"
+    );
 
     // Enabling again takes the same port.
     let on = fixture.call("api.set", json!({"enabled": true})).await;

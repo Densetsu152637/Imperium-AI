@@ -238,8 +238,9 @@ volume: whoever can write `plugin-installs.json` or `skill-installs.json` there 
   daemon's token nor ever written to the config or logs. Its calls go through the residency
   controller like any other and count toward budgets as the `api` source
   ([04](04-models-and-routing.md#openai-compatible-local-api-implemented)). `api.get`,
-  `api.set` (which saves the settings and starts or stops the listener at once), and `api.token`
-  (show or rotate) manage it over the JSON-RPC socket. `api.set` and `api.token`, and
+  `api.set` (which saves the settings and starts or stops the listener at once; a stop returns
+  once the listening socket is closed, calls in flight getting up to a second to finish), and
+  `api.token` (show or rotate) manage it over the JSON-RPC socket. `api.set` and `api.token`, and
   `config.set` of any `api.…` setting, are answered only to a process of the user's own on the
   local socket (`peer::may_grant`: not an agent's command, a hook or an MCP server, which carry
   the spawn mark, not one under `sshd`, not loopback TCP, not a paired phone, and nobody on a
