@@ -267,7 +267,8 @@ arrives with an Imperium update and is offered, never applied by itself.**
 
 - **Start.** On demand: the first `web_search` that reaches the `local` provider starts the
   instance (`web.local.start = "on_demand"`, the default). `with_daemon` starts it when the daemon
-  starts, for users who want the first search fast. A start runs at most once at a time, and
+  starts and `local` is in the provider chain, for users who want the first search fast; with
+  another provider chosen it starts nothing (stage 3's switching test covers this case). A start runs at most once at a time, and
   concurrent queries wait on it.
 - **Port.** The daemon binds `127.0.0.1:0`, reads the port, releases it, and passes it to
   the server (`--host 127.0.0.1 --port <p>`), the same free-port approach `llama-server` uses.
@@ -1061,7 +1062,7 @@ Smallest first. Each stage is one PR to `experimental`, CI green ("CI gate") bef
 
 ## Decided (2026-11-29)
 
-The user decided all seven open decisions on 2026-11-29.
+The user decided all eight open decisions on 2026-11-29.
 
 1. **SearXNG's browser presentation** (D5): accepted. SearXNG's Chrome TLS impersonation and
    browser `User-Agent` stay for its engine requests, with the disclosure in the app (D8).
