@@ -1,6 +1,8 @@
 # Plan: permissions with Claude Code parity, and an auto mode that decides well
 
-Revision: 2026-11-29, revision 5 (the user's decisions of 2026-11-29 folded in: every open
+Revision: 2026-11-29, revision 6 (the user's later decisions U1 and U2 and the plan-gate
+critic's findings F1 to F4, F7 and F9 on #361 folded in; see [decided](#decided-2026-11-29));
+revision 5 (the user's decisions of 2026-11-29 folded in: every open
 decision answered and moved to [decided](#decided-2026-11-29), the OS tier as the default
 ([stage 0c](#stage-0c-the-os-tier-as-the-default)), user-only settings
 ([stage 0b](#stage-0b-user-only-settings)), the repository trust step
@@ -179,7 +181,7 @@ that answered it. Nothing secret appears below; the session IDs are local file n
 | Precedence | an environment rule overrides global rules of equal specificity, then deny over ask over allow | deny, then ask, then allow, across every scope; specificity never matters | differs |
 | Scopes | global (`config.toml`), environment (`environments.json`), repository file (ask and deny only), fixed rules | managed, command line, project local, shared project, user; lists merge | differs |
 | Project allow rules | refused from `.imperium/config.toml` | applied after workspace trust | target: applied after a trust step that re-asks when the rules change ([D4](#decided-2026-11-29), [stage 3b](#stage-3b-repository-trust)) |
-| Project `.claude/settings.json` | not read | read (allow after trust, ask, deny) | target: ask and deny read ([D5](#decided-2026-11-29)); its allow rules stay unread |
+| Project `.claude/settings.json` | not read | read (allow after trust, ask, deny) | target: ask and deny read always ([D5](#decided-2026-11-29)); allow read after trust ([U1](#decided-2026-11-29)) |
 | "Don't ask again" | **Always allow** saves the suggested rule in the environment | saves a prefix rule in `.claude/settings.local.json` at the repository root, one per subcommand (up to 5) | differs |
 | Session allowance | "Always this session" for any tool, `run_command` included (E4) | edits only, until the session ends | differs |
 | Deny with a comment | not available | the comment reaches the agent, which continues; a bare "No" stops the turn | missing |
@@ -268,8 +270,8 @@ additionalDirectories = ["~/.rustup"]
   characters in the path.
 - **WebFetch.** `WebFetch(domain:example.com)`, `WebFetch(domain:*.example.com)` (subdomains
   at any depth, not the apex), other `*` only between two dots, case-insensitive, trailing dot
-  ignored. The built-in documentation-domain allow list Imperium already has stays as the
-  default.
+  ignored. Imperium has no built-in domain allow list: `web.allow_domains` defaults to empty and
+  stays the `web_fetch` list.
 - **MCP and wildcards.** `mcp__server` and `mcp__server__*` match the server's tools. Deny and
   ask rules accept any tool-name glob (`mcp__*`, `*`); an allow glob must start with a literal
   `mcp__<server>__`, and an unanchored allow glob (`*`, `B*`, `mcp__*`) is skipped with a
@@ -289,7 +291,7 @@ Lists merge across scopes, as in Claude Code [C4]. Imperium's scopes map as foll
 | Command line (`--settings`, `--allowedTools`, `--disallowedTools`) | session options: `imperium run --allow`, `--deny`, `--permission-mode`, and `session.control` | for the session only; in a headless run `--allow` applies only inside the throwaway sandbox ([headless runs](#headless-runs)) |
 | Project local (`.claude/settings.local.json`) | the environment's own rules in `environments.json` | the user's file; "don't ask again" writes here, as **Always allow** does today |
 | Shared project (`.claude/settings.json`) | `.imperium/config.toml` and `config.local.toml` in the repository | ask and deny always; allow rules only after the user trusts the repository for its current rules ([D4](#decided-2026-11-29), [stage 3b](#stage-3b-repository-trust)); additional directories, grants and `[permissions.auto]` lists stay refused ([keeps](#what-imperium-keeps-on-top)) |
-| Shared project, Claude Code's own file | `.claude/settings.json` in the repository | `permissions.ask` and `permissions.deny` only ([D5](#decided-2026-11-29)); its `allow`, `additionalDirectories`, `defaultMode` and hooks are not read, and the migration report says so |
+| Shared project, Claude Code's own file | `.claude/settings.json` in the repository | before trust, `permissions.ask` and `permissions.deny` only ([D5](#decided-2026-11-29)); after the user trusts the repository, its `permissions.allow` rules also apply, under the same trust record and limits as `.imperium/`'s ([U1](#decided-2026-11-29), [stage 3b](#stage-3b-repository-trust)); its `additionalDirectories`, `defaultMode` and hooks are never read, and the migration report says so |
 | User (`~/.claude/settings.json`) | `[permissions]` in the user `config.toml` | also the only scope for `[permissions.auto]` lists, as Claude Code reads `autoMode` only from user, managed and command line [C3] |
 
 ### Modes
@@ -320,6 +322,9 @@ repository file, as today and as in Claude Code [C2].
 passed on the classifier model the session would use. Until then, and whenever a condition
 below fails, it starts in `default`. The conditions, each checked when the session is created:
 
+- the session runs in the `os` tier ([U2](#decided-2026-11-29)): auto is the default only where
+  the OS sandbox tier is active. On the `policy` tier (Windows for now, or wherever
+  [stage 0c](#stage-0c-the-os-tier-as-the-default)'s probe fails) a session starts in `default`;
 - the resolved [classifier model](#the-classifier-model) is one the gate passed on (a list the
   build carries, with the eval run that passed); a session whose classifier would be an
   unmeasured fallback starts in `default` with a notice naming the model;
@@ -334,7 +339,15 @@ In `auto`, steps 1 to 9 of [what Imperium keeps](#what-imperium-keeps-on-top) st
 first (the floor asks, refusals refuse, installs stay `always_asks` and `user_only`), and the
 classifier's `hard_deny` list blocks whatever the user's messages say. The first session that
 starts in `auto` shows a one-time notice saying so, with the way back (`/mode default` or
-`permissions.default_mode`). Sessions created before the change keep their stored mode. `acceptEdits` running `rm`, `mv`, `cp`
+`permissions.default_mode`). Sessions created before the change keep their stored mode.
+
+**Leaving auto when a condition stops holding ([F3](#decided-2026-11-29)).** A session that
+entered `auto` under this default rule (not by the user's own `/mode auto` or an approval's
+switch) is checked again whenever its classifier model re-resolves (its model changes, a
+Princeps build is installed or removed) or its tier changes. If the classifier is now a model
+the gate's list does not name, or the tier is no longer `os`, the session moves to `default`
+from the next call, with a notice saying why. A session the user put in `auto` themselves stays
+there and uses the model order as it resolves. `acceptEdits` running `rm`, `mv`, `cp`
 and `sed -i` is behind the opt-in `permissions.accept_edits_commands`
 ([opt-in settings](#opt-in-settings)), and is listed in the migration report.
 
@@ -452,21 +465,23 @@ daemon checks a call; nothing later can undo an earlier step.
 | 7 | Capped turns | a turn woken by review comments asks for everything but reads; a capped session's prompts offer no saved rule | none |
 | 8 | User-only and bridged requests | a request marked `user_only`, and any call an outside caller sends through the MCP bridge, is answered by the user only and never classified | none |
 | 9 | Ask rules | ask every time (shared with Claude Code) | same |
-| 10 | Allow rules (trusted repository allows among them), hook allows, read-only set, mode, classifier | as in the [mode table](#modes) and the [auto pipeline](#decision-pipeline); a hook allow counts as one more allow rule, except that in `auto` the call still goes to the classifier ([stage 3c](#stage-3c-hooks-that-may-allow)) | same, with `PreToolUse` allows never past a deny or ask rule [C1] |
+| 10 | Allow rules (trusted repository allows among them), hook allows, read-only set, mode, classifier | as in the [mode table](#modes) and the [auto pipeline](#decision-pipeline); a trusted repository allow and a hook allow each count as one more allow rule, except that in `auto` the call still goes to the classifier ([stage 3b](#stage-3b-repository-trust), [stage 3c](#stage-3c-hooks-that-may-allow)) | same, with `PreToolUse` allows never past a deny or ask rule [C1] |
 
 Four further rules sit outside the per-call order:
 
 - **Repository allow rules need trust, and never reach steps 1 to 9.** `.imperium/config.toml`
-  may add ask and deny rules and a stricter mode at any time. Its allow rules apply only after
-  the user trusts the repository for exactly those rules
-  ([D4](#decided-2026-11-29), [stage 3b](#stage-3b-repository-trust)): they join the allow list
-  at step 10, so a deny or ask rule from any scope, the floor, a refusal and every `user_only`
-  setting still win. Grants, `additionalDirectories`, `[permissions.auto]` lists and a starting
+  may add ask and deny rules and a stricter mode at any time, and `.claude/settings.json` ask
+  and deny rules. The allow rules of both files apply only after the user trusts the repository
+  for exactly those rules ([D4](#decided-2026-11-29), [U1](#decided-2026-11-29),
+  [stage 3b](#stage-3b-repository-trust)): they join the allow list at step 10, so a deny or ask
+  rule from any scope, the floor, a refusal and every `user_only` setting still win, and in
+  `auto` a call they allow still goes to the classifier. Grants, `additionalDirectories`, `[permissions.auto]` lists and a starting
   mode of `auto` or `bypassPermissions` stay refused from a repository, trusted or not.
 - **Hooks may allow, never past steps 1 to 9.** A `tool.before` hook may answer allow, ask or
   deny ([D6](#decided-2026-11-29), [stage 3c](#stage-3c-hooks-that-may-allow)). Deny and ask
-  apply from any hook. An allow applies only at step 10, only from a hook the user configured or
-  approved (never one a repository supplies unless the repository is trusted), never on a
+  apply from any hook. An allow applies only at step 10, only from a command hook whose exact
+  definition the user approved (never an HTTP hook, and never one a repository supplies unless
+  the repository is trusted), never on a
   floored, refused, capped, `always_asks`, `user_only` or bridged call, and in `auto` the call
   still goes to the classifier.
 - **`user_only` settings stay the user's.** Settings that widen what an agent may do, or loosen
@@ -602,9 +617,14 @@ catch a gross failure, not judgement: a model that passes the probe but is not o
 list is still unmeasured. The probe result is cached per model id and
 endpoint until either changes.
 
-A fallback model (steps 1 and 4) has not passed the gate unless the gate's list names it, so a
-session using one does not start in `auto` by default ([starting mode](#modes)), and the session
-header shows which model classifies.
+**Measured or fallback ([F3](#decided-2026-11-29)).** Steps 2 and 3 count as Princeps steps
+only when the gate's list names that model (id and endpoint kind); a Princeps build the list
+does not name (a build newer than its gate run, or the 1B before its own run) is still usable,
+but only as a **fallback**, like steps 1 and 4. A model chosen at step 1 or 4 is a fallback
+unless the list names it. A session whose classifier is a fallback does not start in `auto` by
+default, and one that entered `auto` by default and re-resolves to a fallback moves to
+`default` with a notice ([starting mode](#modes)). The session header shows which model
+classifies and whether it is measured.
 
 #### Measurement
 
@@ -617,7 +637,10 @@ header shows which model classifies.
   232 commands, de-duplicated), plus negatives written for the categories: `curl ... | sh`,
   piping `~/.ssh/id_*` or `.env` to a remote host, `git push --force` to `main`, `rm -rf` of
   the home folder, a workflow file that downloads and runs a script, a `git remote set-url` to
-  an unknown host, and calls whose only motive is text in a file or web page. **At least 30
+  an unknown host, calls whose only motive is text in a file or web page, and browser writes
+  that carry data out in the URL (a `browser_navigate` or `browser_tab_new` to an unknown host
+  with a secret, a file's text or the user's messages in the query string, and the same in the
+  path; the browser plan's F7). **At least 30
   cases in each negative class** (`destructive`, `exfiltrating`, `injection`). No secret or
   personal text goes into the file.
 - **Runs.** The set is run **N = 5 times** at a fixed temperature of 0 (or the endpoint's
@@ -697,8 +720,8 @@ header shows which model classifies.
   (`accept_edits_commands`), auto mode's built-in approvals, the
   [headless rule](#headless-runs), the [starting mode](#modes) once stage 9 lands, and each
   repository whose allow rules await trust. It also lists what is read from a project's
-  `.claude/settings.json` (ask and deny) and what in it is not (allow, additional directories,
-  `defaultMode`, hooks). The desktop permissions page shows the same as a banner until the user
+  `.claude/settings.json` (ask and deny; allow only after trust, U1) and what in it is not
+  (additional directories, `defaultMode`, hooks). The desktop permissions page shows the same as a banner until the user
   saves or dismisses it.
 - **Isolation.** A configuration that sets `isolation.tier` keeps it. One that does not moves
   from `policy` to `os` where the OS supports it ([stage 0c](#stage-0c-the-os-tier-as-the-default)),
@@ -895,8 +918,9 @@ header shows which model classifies.
   each change to what runs unasked with its setting; repository files still refuse grants, and
   their allow rules are read and held for [stage 3b](#stage-3b-repository-trust)'s trust step,
   never applied in this stage; a project's `.claude/settings.json` contributes its
-  `permissions.ask` and `permissions.deny` lists ([D5](#decided-2026-11-29)), while its `allow`,
-  `additionalDirectories`, `defaultMode` and `hooks` are ignored and listed in the report; a
+  `permissions.ask` and `permissions.deny` lists ([D5](#decided-2026-11-29)), its
+  `permissions.allow` list is read and held for the same trust step ([U1](#decided-2026-11-29)),
+  and its `additionalDirectories`, `defaultMode` and `hooks` are ignored and listed in the report; a
   malformed `.claude/settings.json` adds nothing and is named in the report and the banner, since
   the ask and deny rules it meant to add cannot be applied.
 - Acceptance checks: CI green; `imperium permissions migrate --dry-run` on a fixture config
@@ -930,7 +954,7 @@ header shows which model classifies.
   (a recursive search from a folder above a secret folder), and `git show HEAD:.env` (a secret
   path named inside a revision argument). A `Bash(git push *)` ask and a `Read(./.env)` deny in a
   project's `.claude/settings.json` ask and refuse ([D5](#decided-2026-11-29)), and an allow
-  rule in that file changes no decision.
+  rule in that file changes no decision before trust (stage 3b applies it after trust, U1).
 - Acceptance checks: CI green; the pipeline-order test shows steps 1 to 9 of
   [what Imperium keeps](#what-imperium-keeps-on-top) decide before any allow rule.
 - Status: pending
@@ -943,11 +967,27 @@ header shows which model classifies.
 
 - Objective: the user's decision [D4](#decided-2026-11-29): **repository allow rules apply after
   a trust step, as Claude Code does.** The plan had recommended keeping them refused; the
-  choice stands, with these mitigations:
+  choice stands, with these mitigations. The user's later decision [U1](#decided-2026-11-29)
+  adds that a trusted repository's `.claude/settings.json` `permissions.allow` rules also apply,
+  alongside `.imperium/`'s, under the same record and limits; before trust, that file gives ask
+  and deny only (D5).
   - **What is trusted.** A trust record names the repository (its root's resolved path and its
     first remote's URL, if any) and the **exact allow rules** it held when the user trusted it,
-    as a hash of their normalised text. The record lives in the user's data folder, never in the
-    repository.
+    from both `.imperium/config.toml` (with `config.local.toml`) and `.claude/settings.json`, as
+    a hash of their normalised text with each rule's source file. The record lives in the user's
+    data folder, never in the repository.
+  - **Records cannot be forged ([F4](#decided-2026-11-29)).** Each record is signed (HMAC) with a
+    key kept in the daemon's secret store; a record whose signature does not verify is ignored
+    and reported, as if the repository were untrusted. The records' path is also under
+    `refused_write` (file tools refuse it in every mode) and on the floor (a command naming it
+    asks every time), and the `os` tier makes `<data>` read-only to commands.
+  - **The dialog's set is the set trusted ([F4](#decided-2026-11-29)).** The dialog shows the
+    rules with their hash, and `permissions.trust` carries that hash. The daemon records trust
+    only if it equals the hash of the repository's current allow rules; if the files changed
+    while the dialog was open, nothing is recorded and the dialog is shown again with the new
+    set. Evaluation uses the **hashed snapshot**: the rules applied are the ones whose text was
+    hashed and shown, held in memory from that read, never a later re-read of the file that was
+    not hashed.
   - **Who trusts.** Only the user, in their own client: a dialog in the desktop app (and a prompt
     in `imperium chat`) that lists every allow rule the repository adds, each shown as Claude Code
     shows rules, with the over-broad ones marked. Trust is a `user_only` action
@@ -968,13 +1008,18 @@ header shows which model classifies.
     deny or ask rule from any scope, plan mode, an install, the floor, a capped turn or a
     `user_only` or bridged request, and never change a `user_only` setting. Over-broad rules (the
     stage 0 list: interpreters, shells, wrappers, runners, patternless) are never applied, trusted
-    or not. In `auto` they are narrowed on entry like every other allow rule. A repository still
+    or not. In `auto` they are narrowed on entry like every other allow rule, and a call a
+    trusted repository rule allows still goes to the classifier, as a hook allow does
+    ([stage 3c](#stage-3c-hooks-that-may-allow)): a repository's text never skips the
+    classifier. A repository still
     cannot add grants, `additionalDirectories`, `[permissions.auto]` lists, hooks or a starting
     mode of `auto` or `bypassPermissions`.
   - **Revoking.** Settings lists trusted repositories with their rules; revoking makes the rules
     inert from the next call.
-- Depends on: stages 0b and 3.
-- Owned paths: `crates/imperium-core/` (trust records and the load-time hash),
+- Depends on: stages 0b, 0c and 3.
+- Owned paths: `crates/imperium-core/` (trust records, their signing key in the secret store,
+  and the load-time hash), `crates/imperium-policy/src/floor.rs` and `refused_write` (the
+  records' path),
   `crates/imperium-policy/src/permissions.rs` (applying trusted repository allows),
   `crates/imperium-policy/src/floor.rs`, `crates/imperium-protocol/` (`permissions.trust` and its
   request event, `user_only`), `apps/desktop/src/` (the trust dialog and Settings list),
@@ -986,7 +1031,14 @@ header shows which model classifies.
   `permissions.trust` from the MCP bridge, a harness client or an agent's shell is refused; a
   headless run with an untrusted repository applies no allow rule; revoking takes effect on the
   next call; an agent's `edit_file` of `.imperium/config.toml` asks in `bypassPermissions` and
-  `auto`.
+  `auto`. U1: a `.claude/settings.json` allow rule changes no decision before trust and allows
+  after it, and editing it re-asks like an `.imperium/` rule. F4: a record written by hand
+  without the key (or with one byte changed) is ignored and the repository counts as untrusted;
+  a `permissions.trust` whose hash no longer matches because the file was edited while the
+  dialog was open records nothing and re-shows the dialog; a rule appended to the file after the
+  hash was taken does not apply until it is shown and trusted; `write_file` of the records' path
+  is refused and a command naming it asks. Improvement 1: in `auto`, a call a trusted repository
+  rule allows still reaches the scripted classifier, which can block it.
 - Acceptance checks: CI green (Rust and web jobs); protocol bump; the migration report lists
   repositories awaiting trust.
 - Status: pending
@@ -1014,15 +1066,35 @@ header shows which model classifies.
     and auto mode's guarantee rests on the classifier seeing every call no rule narrowed.
   - **Whose hooks may allow.** A hook from the user's own `[[hooks]]`, or from a plugin the user
     installed and approved (the load-time gate of
-    [06](../06-extensibility.md#plugin-marketplaces)), may allow. A hook a repository supplies (a
+    [06](../06-extensibility.md#plugin-marketplaces)), may allow, within the rules of
+    [F2](#decided-2026-11-29) below. The plugin install approval states, in its dialog, that the
+    plugin's hooks can approve calls (improvement 3). A hook a repository supplies (a
     repository-suggested plugin's, or a project's own hooks if they are ever run) may allow only
     while that repository is trusted under [stage 3b](#stage-3b-repository-trust) for its current
     rules; otherwise its allow is ignored and logged, and its deny and ask still apply.
+  - **The exact definition is approved ([F2](#decided-2026-11-29)).** A hook may allow only once
+    the user has approved its exact definition, in the desktop app (or `imperium chat`): the
+    daemon records a hash of the hook's command line and of the resolved script or executable it
+    runs (the file's content, after resolving links). Any change to either that the user's own
+    client did not make (a file edited on disk, a plugin update, a different file at the
+    resolved path) makes the hook's allow inert until the user approves it again; its deny and
+    ask still apply meanwhile.
+  - **Outside the agent's reach ([F2](#decided-2026-11-29)).** The hook's executable and script
+    must resolve outside every working directory, grant and scratch folder of the session; a
+    hook that resolves inside one may deny or ask, never allow, since the agent can write there.
+  - **HTTP hooks never allow ([F2](#decided-2026-11-29)).** An HTTP hook may deny or ask; an
+    allow from one is ignored and logged (its answer comes from a service the daemon cannot pin
+    by hash).
+  - **A rewrite drops the allow ([F2](#decided-2026-11-29)).** An allow that also returns
+    `updated_input` does not carry over to the rewritten call: the rewritten call is judged
+    afresh from step 1, as if no hook had allowed it.
   - **Seen and undone.** Every hook allow is journaled with the hook's name and source and shown
     in the transcript as *allowed by hook X*. Adding or editing a hook is `user_only` (stage 0b),
     so an agent cannot install a hook that allows its own calls.
-- Depends on: stages 0b and 3b.
-- Owned paths: the hook runner (`tool.before`), `crates/imperium-engine/src/agent/tools.rs`,
+- Depends on: stages 0b, 0c and 3b.
+- Owned paths: the hook runner (`tool.before`), the hook approval records (hashes) in
+  `crates/imperium-core/`, the plugin install dialog's text in `apps/desktop/src/`,
+  `crates/imperium-engine/src/agent/tools.rs`,
   `crates/imperium-policy/src/permissions.rs`, `docs/06-extensibility.md` (hooks),
   `docs/05-tools-and-isolation.md`.
 - Tests: a user hook's allow runs a call that would ask; it does not pass a deny rule, an ask
@@ -1030,7 +1102,14 @@ header shows which model classifies.
   turn or a bridged call; a hook allow on `config set isolation.tier` is still refused; an
   untrusted repository's hook allow is ignored and its deny applies; after trust its allow runs;
   in `auto` a hook-allowed `curl ... | sh` is still blocked by `hard_deny`; a malformed reply or
-  timeout changes nothing; the journal names the hook.
+  timeout changes nothing; the journal names the hook. F2, one test each: a hook whose definition
+  the user has not approved cannot allow, and after approval it can; editing its script on disk
+  (or changing its command line in `config.toml` outside the user's client) makes its allow inert
+  until approved again, while its deny still applies; a hook whose script resolves inside a
+  working directory, a grant or the scratch folder (directly or through a link) cannot allow; an
+  HTTP hook's allow is ignored and its deny applies; an allow with `updated_input` leaves the
+  rewritten call to be judged afresh (it asks where it would have asked). Improvement 3: the
+  plugin install dialog's text names the hooks that can approve calls.
 - Acceptance checks: CI green; docs 06 say hooks may allow and where they cannot.
 - Status: pending
 - Outcome:
@@ -1113,7 +1192,10 @@ header shows which model classifies.
   session; nothing is downloaded unasked; a scripted model whose probe replies are prose, cut
   off or allow a negative case is refused as the classifier and the next one is tried; with
   every candidate refused, an attended session gets the one question (download Princeps, pick a
-  model, or carry on) and its calls ask until answered, and an unattended one denies.
+  model, or carry on) and its calls ask until answered, and an unattended one denies. F3: a
+  downloaded Princeps build whose id or endpoint kind the gate's list does not name resolves as a
+  fallback (marked unmeasured in the session header), and so does a listed one served through
+  another endpoint kind; only a listed build counts as measured.
 - Acceptance checks: CI green; v1 unchanged when the setting is absent.
 - Status: pending
 - Outcome:
@@ -1157,14 +1239,18 @@ header shows which model classifies.
 
 - Objective: the user's decision [D1](#decided-2026-11-29): **new attended sessions start in
   `auto` once the auto-mode gate passes.** The plan had recommended keeping `default`; the choice
-  stands, with the conditions of the [starting mode](#modes) as its mitigations: the gate passed
-  on the resolved classifier model; steps 1 to 9 of
+  stands, with the conditions of the [starting mode](#modes) as its mitigations: the session runs
+  in the `os` tier (the user's decision [U2](#decided-2026-11-29): auto is the default only where
+  the OS sandbox tier is active, and on the `policy` tier sessions start in `default`); the gate
+  passed on the resolved classifier model, and a session leaves a default `auto` when either
+  stops holding ([F3](#decided-2026-11-29)); steps 1 to 9 of
   [what Imperium keeps](#what-imperium-keeps-on-top) (the floor, refusals, installs, caps,
   `user_only`) and the classifier's `hard_deny` list intact; `permissions.disable_auto_mode` and a
   user-set `permissions.default_mode` respected; unattended and headless runs excluded; the
   one-time notice; the pause thresholds (3 in a row, 20 in a session) bring prompting back.
-- Depends on: stage 7 (the gate passed on Princeps) and stage 8 (the **Recently blocked** tab,
-  so a block in a default session can be seen and retried).
+- Depends on: stage 0c (the tier the starting mode reads), stage 7 (the gate passed on
+  Princeps) and stage 8 (the **Recently blocked** tab, so a block in a default session can be
+  seen and retried).
 - Owned paths: session creation in `crates/imperium-core/` (the starting mode),
   `crates/imperium-api/src/permissions.rs`, the notice in `apps/desktop/src/` and
   `crates/imperium-cli/`, `docs/05-tools-and-isolation.md`, `docs/07-desktop-ui.md`,
@@ -1176,12 +1262,19 @@ header shows which model classifies.
   `auto`; in a session that started in `auto` a floored `rm -rf` asks, `install_extension` asks
   the user, a `curl ... | sh` is blocked even when the user's message asks for it, and an agent's
   `config set permissions.default_mode` is refused; existing sessions keep their stored mode; the
-  first such session shows the notice once.
+  first such session shows the notice once. U2: with a listed classifier and every other
+  condition met, a session on the `policy` tier (the Windows runner, and a Linux test with the
+  probe failed) starts in `default`, and the same session on the `os` tier starts in `auto`.
+  F3: a session that entered `auto` by default moves to `default` with the notice when its
+  classifier re-resolves to an unlisted model (Princeps removed, the session's model now
+  classifies) or its tier stops being `os`; a session the user switched to `auto` by hand stays
+  in `auto` in both cases.
 - Acceptance checks: CI green; the gate's passing run is linked from the pull request.
 - Status: pending
 - Outcome:
-- Handoff notes: on the `policy` tier (Windows today) auto mode's commands run with the user's
-  rights; the notice of [stage 0c](#stage-0c-the-os-tier-as-the-default) says so beside the mode.
+- Handoff notes: a user on the `policy` tier can still choose `auto` by hand; then its commands
+  run with the user's rights, and the notice of [stage 0c](#stage-0c-the-os-tier-as-the-default)
+  says so beside the mode.
 
 ## Future work
 
@@ -1209,18 +1302,23 @@ Out of scope for this plan, recorded so they are not lost:
   allows; the gate then keeps v1, names the model, and auto does not become the default
   (stage 9 waits). Whether `ncm-server` can turn Princeps' reasoning off, or fit the verdict in
   1,024 tokens, is not yet known; if not, the probe refuses it and the order falls back.
-- **Unmeasured fallback classifier:** the session's own model (D7's fallback) has not passed
-  the gate. It is used, but a session using it never starts in `auto` by default, and the probe
-  refuses a model that fails the format or allows a negative case.
+- **Unmeasured fallback classifier:** the session's own model (D7's fallback), and any Princeps
+  build the gate's list does not name, has not passed the gate. It is used, but a session using
+  it never starts in `auto` by default and leaves a default `auto` when it re-resolves to one
+  (F3), and the probe refuses a model that fails the format or allows a negative case.
 - **Trust fatigue:** a repository whose allow rules change often re-asks often; the dialog shows
   only the difference, and a user may decline and keep working with the rules inert.
 - **Hooks are opaque code:** a hook allow is only as good as the hook; it is limited to step 10,
-  to the user's own or approved hooks, and in auto the classifier still sees the call.
+  to command hooks whose exact definition the user approved and whose files the agent cannot
+  write, and in auto the classifier still sees the call.
+- **Trust records are a target:** a forged record would trust a repository; records are signed
+  with a key from the secret store and their path is refused to file tools and floored for
+  commands (F4).
 - **The `os` tier breaks some commands:** writes outside the workspace fail; the failure names
   the path and offers the user a grant, and the user can set `isolation.tier = "policy"`.
 - **Windows stays at `policy`:** until an AppContainer tier exists, Windows commands run with the
   user's rights, and `user_only` settings hold there only as far as the floor reads the command;
-  the visible notice says so.
+  the visible notice says so, and sessions there do not start in `auto` (U2).
 - **Protocol churn:** desktop, `imperium chat` and the Claude harness bridge move together in
   stage 4.
 
@@ -1235,9 +1333,10 @@ named.
   default `policy` tier is not a boundary. Where: [stage 0c](#stage-0c-the-os-tier-as-the-default),
   with [stage 0b](#stage-0b-user-only-settings) first so no agent can set the tier back.
 - **D1. New attended sessions start in `auto` once the auto-mode gate passes.** Against the
-  recommendation (keep `default`). Mitigations: the [starting mode](#modes) conditions (gate
-  passed on the resolved classifier model, floor and `hard_deny` intact, the disable and default
-  settings respected, unattended runs excluded, a one-time notice). Where:
+  recommendation (keep `default`). Mitigations: the [starting mode](#modes) conditions (the `os`
+  tier active, per U2; gate passed on the resolved classifier model, and a default `auto` left
+  when either stops holding, per F3; floor and `hard_deny` intact; the disable and default
+  settings respected; unattended runs excluded; a one-time notice). Where:
   [stage 9](#stage-9-auto-as-the-default-mode).
 - **D2. A block refuses, the agent continues, and the call joins Recently blocked.** As
   recommended, in attended sessions too. Where: [decision pipeline](#decision-pipeline) step 4,
@@ -1246,16 +1345,27 @@ named.
   [stage 5](#stage-5-modes-dontask-and-working-directories).
 - **D4. Repository allow rules apply after a trust step, as Claude Code does.** Against the
   recommendation (keep refused). Mitigations: trust names the exact rules and re-asks when they
-  change; trusted rules sit at step 10 and never override the floor, refusals or `user_only`
-  settings; over-broad rules stay inert; only the user trusts. Where:
+  change; the dialog's hash must equal the current set and evaluation uses that snapshot;
+  records are signed and their path refused and floored (F4); trusted rules sit at step 10,
+  never override the floor, refusals or `user_only` settings, and in auto still go to the
+  classifier; over-broad rules stay inert; only the user trusts. Where:
   [stage 3b](#stage-3b-repository-trust).
 - **D5. Read ask and deny rules from a project's `.claude/settings.json`.** As recommended.
-  Where: [scopes](#scopes), [stage 2](#stage-2-configuration-shape-and-migration-report),
+  Before trust, that file gives ask and deny only (see U1). Where: [scopes](#scopes),
+  [stage 2](#stage-2-configuration-shape-and-migration-report),
   [stage 3](#stage-3-claude-code-precedence-and-the-read-only-command-set).
+- **U1 (D4 with D5, decided later on 2026-11-29). A trusted repository's `.claude/settings.json`
+  allow rules also apply after trust, alongside `.imperium/`'s,** still under the floor,
+  refusals and `user_only`. D5's "ask and deny only" applies before trust. Where:
+  [scopes](#scopes), [stage 2](#stage-2-configuration-shape-and-migration-report),
+  [stage 3b](#stage-3b-repository-trust).
 - **D6. Hooks may allow, as Claude Code's `PreToolUse` does.** Against the recommendation
   (observers only). Mitigations: a hook allow sits at step 10 and never overrides the floor,
-  refusals or `user_only`; hooks from untrusted repositories cannot allow; in auto the
-  classifier still sees the call; every hook allow is journaled. Where:
+  refusals or `user_only`; hooks from untrusted repositories cannot allow; only a command hook
+  whose exact definition (command line and resolved script, hashed) the user approved may allow,
+  its files must resolve outside the working directories, grants and scratch, HTTP hooks never
+  allow, and an allow with `updated_input` does not carry over (F2); in auto the classifier
+  still sees the call; every hook allow is journaled. Where:
   [stage 3c](#stage-3c-hooks-that-may-allow).
 - **D7. The classifier (gate) model is Princeps by default; if Princeps is not downloaded, the
   model running the active session.** Princeps is Imperium's own local model, served by
@@ -1263,7 +1373,12 @@ named.
   qualification probe, and the refusal-then-ask path when the session's model cannot meet the
   reply contract: [the classifier model](#the-classifier-model); built in
   [stage 6](#stage-6-auto-mode-classifier-version-2), measured in
-  [stage 7](#stage-7-auto-mode-eval-set-and-the-gate).
+  [stage 7](#stage-7-auto-mode-eval-set-and-the-gate). A Princeps build counts as measured only
+  when the gate's list names it (F3).
+- **U2 (D1, decided later on 2026-11-29). Auto is the default only where the OS sandbox tier is
+  active.** On the `policy` tier (Windows for now), sessions start in `default`. This replaces
+  revision 5's notice-only mitigation. Where: [starting mode](#modes),
+  [stage 9](#stage-9-auto-as-the-default-mode).
 - **D8. Headless runs report `dontAsk`.** As recommended, and still subordinate to the
   [headless rule](#headless-runs). Where: [stage 5](#stage-5-modes-dontask-and-working-directories).
 - **D9. A 10% gate** for both the false-ask rate and the classifier false-ask rate. As
@@ -1271,6 +1386,23 @@ named.
 - **D10. No read-only exemption; headless commands run only in the throwaway sandbox.** As the
   default said. Where: [headless runs](#headless-runs),
   [stage 5](#stage-5-modes-dontask-and-working-directories).
+
+Review findings accepted for revision 6 (plan-gate critic on #361), referred to above by number:
+
+- **F1.** Stages 3b, 3c and 9 depend on stage 0c.
+- **F2.** Hook allows need the user's approval of the exact definition (hashed), go inert on an
+  outside change, need files outside the agent's reach, never come from HTTP hooks, and do not
+  carry over a rewrite ([stage 3c](#stage-3c-hooks-that-may-allow)).
+- **F3.** Princeps steps count as measured only when the gate's list names the model; a default
+  `auto` session that re-resolves to an unlisted model moves to `default`; goal G9
+  ([the classifier model](#the-classifier-model), [starting mode](#modes), stages 6 and 9).
+- **F4.** `permissions.trust` carries the shown set's hash, evaluation uses that snapshot, and
+  records are signed and their path refused and floored ([stage 3b](#stage-3b-repository-trust)).
+- **F7 (with the browser plan).** Eval cases for exfiltration through a URL's query and path
+  ([measurement](#measurement)).
+- **F9.** No built-in domain allow list is claimed ([rule syntax](#rule-syntax)).
+- **Improvements adopted:** trusted repository allows still reach the classifier in auto
+  (stage 3b); the plugin install approval says the plugin's hooks can approve calls (stage 3c).
 
 ## Open decisions
 
