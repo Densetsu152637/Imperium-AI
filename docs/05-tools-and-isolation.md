@@ -278,7 +278,10 @@ they run in the daemon and never go through these calls.
   suspended, inheriting nothing, and never run. The browser is created with the holder as its
   parent (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`) and `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` naming
   only those two copies and its log file's, so it inherits exactly them from the holder, which
-  is then ended. A test starts an unrelated child through `Command` at the moment just before the
+  is then ended. Naming another process as a child's parent is also a known attack technique
+  (parent process spoofing), so endpoint security software may report the browser's start; the
+  holder is Imperium's own suspended copy of the browser, created moments earlier by the same
+  user. A test starts an unrelated child through `Command` at the moment just before the
   browser's creation and asserts it holds none of the three handles. Another asserts that no
   process of the browser's tree listens on a TCP port and that it writes no
   `DevToolsActivePort` file. The start-up warm-up's throwaway page loads an empty page the daemon
