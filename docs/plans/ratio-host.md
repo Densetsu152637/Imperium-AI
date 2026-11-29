@@ -7,7 +7,7 @@ that O3's prompt constants need a Ratio API; revision 2 folded in the plan-gate 
 PR #371, F1 to F8, the O2 gap and three improvements, and the user's decisions on O5, O8 and O11),
 written against `experimental` at `16265aff` (last updated). Revision 1 was `96ae76de`,
 revision 2 `5a76d54a`, revision 3 `eda51408`.
-Status: planned; no stage started. Roadmap [item 58](../12-roadmap.md#next-in-order) (the
+Status: stage 1 in progress (#379). Roadmap [item 58](../12-roadmap.md#next-in-order) (the
 harness switch), with [item 64](../12-roadmap.md#next-in-order) (Consul escalation) and
 [item 67](../12-roadmap.md#next-in-order) (Princeps and harness profiles). In Ratio's own
 numbering this is "stage 13" onwards: the Imperium side of Ratio specification chapter 10's
@@ -727,8 +727,20 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
     run with a method set there runs only those methods;
   - `scripts/ci/check-ratio-pin.sh` fails on a fixture lock with a `branch`, a `[patch]`, a
     Cargo tag that differs from `RATIO_REV`, or a `RATIO_REV` that is not a release tag.
-- Status: pending.
-- Outcome:
+- Status: in progress (#379). In: the pin and its check, RatioHost in the engine at HOST_API 3
+  (models and the bounded stream, budgets, cards and aliases, frames, approvals, events, clock,
+  seed, timers, Consul's engine operations, `call_tool` refused), the framing helpers and their
+  vectors, `[ratio] enabled` and its narrowing, `<config>/harnesses` on the floor. Still to do:
+  the turn driver seam, the registry, the session key and `ratio_store` envelope, tapes and
+  `--ratio-tape`, `--harness` and `--model-alias`, the protocol events and headless JSON.
+- Outcome: in progress. Differences from this plan found so far: `harnesses/RATIO_REV` holds the
+  release's commit (`889cc32`), not the tag, so `check-ratio-pin.sh` checks that the Cargo tag's
+  release is that commit; Consul's program has no `session.info` (and no host can build its
+  `PermissionMode` value), and `eval.task` answers none because Ratio has no public constructor
+  for a `Json` value (a Ratio API request); Consul reads no method-set setting, so "Consul run
+  with a method set there runs only those methods" cannot be tested until the package reads one;
+  the headless JSON is already at schema version 2 (the sandbox block, #375), so its Ratio fields
+  will be version 3; temperature is not sent (the chat request seam has none until stage 2).
 - Handoff notes: measure the clean release build time of `imperium-core` with and without the
   dependency (D1's revisit trigger). Tell the Harnesses session when it merges: H2 can then run
   `uv run eval --backend imperium --harness consul`.

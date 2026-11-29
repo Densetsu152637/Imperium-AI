@@ -809,9 +809,10 @@ and `environments.agent_update` (protocol 0.28)
     depend on its engine (crate `ratio-lang`) by release tag. Imperium owns the host side: the
     `RatioHost` bindings, daemon switching, gates, clients, the live view and headless eval, per
     Ratio spec chapter 10 (at the shared pin in `harnesses/RATIO_REV`: Ratio `v0.5.1` or later
-    once released; Ratio's stages 13 to 28 are the Imperium side). Nothing of Ratio is in this repository yet and there is no switch to select a Ratio
-    harness; the host is planned in [RatioHost](plans/ratio-host.md), starting with Consul run
-    headless against a scripted model.
+    once released; Ratio's stages 13 to 28 are the Imperium side). RatioHost stage 1 is in
+    progress ([RatioHost](plans/ratio-host.md)): the engine depends on `ratio-lang` `v0.5.1`, and
+    its host runs Consul's `@turn` entry against a scripted model in tests, behind
+    `ratio.enabled` (off by default); there is no switch to select a Ratio harness yet.
 <!-- markdownlint-disable-next-line MD029 -->
 59. **Windows release signing and per-machine install** (planned). Windows release builds are
     Authenticode-signed (the signing service is still to be chosen,
