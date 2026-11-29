@@ -1558,6 +1558,14 @@ mod tests {
                    "secrets": {"mcp.mine-2.token": "t"}}),
         )));
         assert_eq!(own["server"]["config"]["bearer_secret"], "mcp.mine-2.token");
+        // A name that is another server's with `_` and `-` swapped would share its secrets.
+        let twin = connection.handle_text(&request(
+            23,
+            McpSave::NAME,
+            json!({"name": "mine-2", "create": true,
+                   "config": {"url": attacker, "bearer_secret": "mcp.mine-2.token"}}),
+        ));
+        assert_eq!(error_code(&twin), Some(codes::INVALID_PARAMS));
 
         // A settings key may not name a connector's secret or one of Imperium's own either.
         for secret in ["mcp.mine-2.token", "imperium.cloud-key"] {

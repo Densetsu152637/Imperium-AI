@@ -51,6 +51,17 @@ impl SecretName {
     }
 }
 
+/// A configuration file's secret name, read by its form alone (see [`SecretName::stored`]): a
+/// reference to one of Imperium's own secrets is left out later, with a warning, instead of
+/// failing the whole file.
+pub(crate) fn deserialize_stored<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<SecretName, D::Error> {
+    let name = <String as serde::Deserialize>::deserialize(deserializer)?;
+    SecretName::stored(&name)
+        .ok_or_else(|| serde::de::Error::custom(SecretError::InvalidName(name)))
+}
+
 /// Whether `name` has a secret name's form (see [`SecretName`]).
 fn well_formed(name: &str) -> bool {
     let allowed = |c: char| matches!(c, 'a'..='z' | '0'..='9' | '.' | '_' | '-');

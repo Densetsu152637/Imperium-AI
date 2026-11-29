@@ -99,6 +99,54 @@ pub async fn runtime_user_call<R: Runtime>(
 mod tests {
     use super::*;
 
+    /// Tauri's access control lets a page call a command only through a capability that names
+    /// its window and, for anything but the app's own pages, its origin (`remote`). Every
+    /// capability that grants this command names only the main window and the detached panels
+    /// and no remote origin, so a page on the `imperium-mod:` protocol (a mod frame, which is
+    /// also sandboxed to an opaque origin, without `allow-same-origin`) is refused; this test
+    /// fails if a capability ever opens it to another window, a webview or an origin.
+    #[test]
+    fn a_mod_frame_cannot_reach_this_command() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
+        let mut granting = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|extension| extension != "json") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let capability: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let grants = capability["permissions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|permission| permission.as_str() == Some("allow-runtime-user-call"));
+            if !grants {
+                continue;
+            }
+            granting += 1;
+            let windows: Vec<&str> = capability["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect();
+            assert_eq!(windows, ["main", "panel-*"], "{}", path.display());
+            assert!(capability.get("remote").is_none(), "{}", path.display());
+            assert!(capability.get("webviews").is_none(), "{}", path.display());
+            assert!(
+                !text.contains(crate::mod_frames::SCHEME),
+                "{}",
+                path.display()
+            );
+        }
+        assert_eq!(granting, 1);
+        assert_eq!(crate::mod_frames::SCHEME, "imperium-mod");
+        let frame = include_str!("../../src/mods/ModFrame.tsx");
+        assert!(frame.contains(r#"sandbox="allow-scripts""#));
+        assert!(!own_window("imperium-mod"));
+    }
+
     #[test]
     fn only_the_user_only_calls_are_made() {
         for method in [
