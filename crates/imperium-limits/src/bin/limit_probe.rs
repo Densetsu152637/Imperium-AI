@@ -3,11 +3,13 @@
 //! instead of exhausting the machine.
 //!
 //! - `sleep SECS`
-//! - `alloc STEP_MIB CEILING_MIB [--section] [--hold SECS] [--pause-ms MS] [--give-up-ms MS]`:
+//! - `alloc STEP_MIB CEILING_MIB [--section] [--setsid] [--hold SECS] [--pause-ms MS]
+//!   [--give-up-ms MS]`:
 //!   allocates and touches memory in steps, printing `allocated <MiB>` after each. At the
 //!   ceiling it prints `CEILING` and exits 3, or with `--hold` prints `holding <MiB>` and sleeps.
 //!   A refused allocation prints `alloc-failed <MiB>` and is retried until `--give-up-ms`
-//!   (exit 4). `--section` commits pagefile-backed section memory (Windows).
+//!   (exit 4). `--section` commits pagefile-backed section memory (Windows); `--setsid` leaves
+//!   the process group first (Unix).
 //! - `fork CEILING`: starts copies of itself (`sleep 30`) in a loop, printing `started <n>`;
 //!   refused starts print `spawn-failed <n>` and are retried for 10 s (exit 4); at the ceiling
 //!   it prints `CEILING` and exits 3.
@@ -89,6 +91,11 @@ fn alloc(args: &[OsString]) -> ExitCode {
     let step = usize::try_from(number(args.first(), "STEP_MIB")).unwrap_or(1) * MIB;
     let ceiling = usize::try_from(number(args.get(1), "CEILING_MIB")).unwrap_or(1) * MIB;
     let section = args.iter().any(|arg| arg == "--section");
+    // Leave the unit's process group first (a test of the membership poll, F3).
+    #[cfg(unix)]
+    if args.iter().any(|arg| arg == "--setsid") {
+        let _ = rustix::process::setsid();
+    }
     let hold = option(args, "--hold");
     let pause = Duration::from_millis(option(args, "--pause-ms").unwrap_or(20));
     let give_up = Duration::from_millis(option(args, "--give-up-ms").unwrap_or(2_000));

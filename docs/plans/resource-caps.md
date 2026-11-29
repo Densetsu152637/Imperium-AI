@@ -991,13 +991,39 @@ the docs it changes. Every CI test of a cap uses the bounded probes of goal 9.
     - `Limits::command(spec, program)` returns a `UnitCommand` (a `tokio::process::Command`
       by `Deref`) that `spawn()` starts, instead of `spawn(spec, command)`: on Linux the
       program must be the launcher, which a finished `Command` cannot be changed to. Callers set
-      arguments, environment and stdio as before; creation flags and the process group belong
-      to the unit.
+      arguments, environment and stdio as before; creation flags (Windows:
+      `CREATE_SUSPENDED | CREATE_NO_WINDOW`, so no unit opens a console window) and the process
+      group belong to the unit.
+    - `Unit::ended` is the main process's end and `Unit::finished` the whole tree's: the
+      descendants stay under the unit's caps after the main process exits (L14), so a
+      `cmd & exit` or a self-daemonising server is still stopped at its cap.
     - Not in stage 1, for the stages that wire spawn sites: the 80% `near limit` notice, the
       launcher's exit 125 reported as `refused_start` (stage 2 maps it; stage 1 reports it as an
       exit), `PRIO_DARWIN_BG` and below-normal priority, macOS session aggregates (the daemon's
-      own accounting), `Limits::adopt` (stage 7) and the pidfd start-time check after the
-      leader is reaped (the fallback and macOS check the group id instead).
+      own accounting) and `Limits::adopt` (stage 7).
+  - **Group caps not enforced, reported by `Limits::not_enforced_groups`** (the unit's own caps
+    still hold, and `Unit::not_enforced` lists the unit-level gaps):
+
+    | Mechanism | Session and total caps not enforced |
+    | --- | --- |
+    | Windows jobs | `tasks` (Windows counts processes) |
+    | Linux cgroup | `processes` (`pids.max` counts tasks) |
+    | Linux fallback | all: `memory`, `processes`, `tasks`, `cpu` (no group exists) |
+    | macOS poll | all: the aggregates are the daemon's accounting, a later stage |
+
+  - **Review fixes (critic of #337).**
+    - The Linux fallback and macOS polls count the union of the process group, every process
+      seen in the unit before (kept with its start time) and all their descendants, so `setsid`
+      or `setpgid` does not leave the poll (L3, L4). After the leader is reaped, Linux kills
+      through a pidfd whose start time still matches; macOS checks the start time before the
+      signal (no pidfd there).
+    - Unreadable use stops a unit (`Limit::Unmeasured`) instead of counting as zero: a cgroup
+      without a readable `memory.current`, a member whose PSS and `statm` RSS both fail, a macOS
+      member whose footprint fails while it runs, a job whose accounting fails.
+    - The cgroup sweep leaves this daemon's own unit cgroups (prepared but not yet joined);
+      `Cgroups::set_up` and `place` read back `+memory` and `memory.max` (M5).
+    - Windows registers a unit's completion key before assigning it, so no limit message is
+      lost, and `set_session` on an existing session updates the caps its notices report.
     - About 4,300 lines rather than 800: half is the tests and probes the acceptance list asks
       for and #328's moved code with its tests.
   - **A neighbouring flake.** `imperium-pty`'s fork-bomb test set `ulimit -u` from the user's

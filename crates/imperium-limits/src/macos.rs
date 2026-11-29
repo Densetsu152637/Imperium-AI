@@ -13,7 +13,7 @@
 #![allow(unsafe_code)]
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     ffi::OsStr,
     mem::size_of,
     sync::{
@@ -48,6 +48,17 @@ impl Limits {
 
     pub(crate) fn mechanism(&self) -> Mechanism {
         Mechanism::Poll
+    }
+
+    /// The poll enforces per-unit caps only; session and total aggregates on macOS are the
+    /// daemon's own accounting (a later stage), so no group cap is enforced here.
+    pub(crate) fn group_support(&self) -> crate::GroupSupport {
+        crate::GroupSupport {
+            memory: false,
+            processes: false,
+            tasks: false,
+            cpu: false,
+        }
     }
 
     /// Session aggregates on macOS are the daemon's own accounting (a later stage); the poll
@@ -130,42 +141,71 @@ impl UnitOs {
     }
 
     pub(crate) fn monitor(self: &Arc<Self>) -> Monitor {
-        Monitor(Arc::clone(self))
-    }
-
-    /// The unit's processes: its group and the descendants of its leader.
-    fn members(&self) -> Vec<i32> {
-        let mut members: BTreeSet<i32> = group_pids(self.pgid).into_iter().collect();
-        let mut seen = BTreeSet::new();
-        let mut queue = vec![self.pgid];
-        while let Some(parent) = queue.pop() {
-            for child in child_pids(parent) {
-                if seen.insert(child) {
-                    queue.push(child);
-                }
-            }
-            if seen.len() > MAX_PIDS {
-                break;
-            }
+        Monitor {
+            os: Arc::clone(self),
+            known: HashMap::new(),
         }
-        members.extend(seen);
-        members.into_iter().collect()
     }
 }
 
-pub(crate) struct Monitor(Arc<UnitOs>);
+pub(crate) struct Monitor {
+    os: Arc<UnitOs>,
+    /// Every process seen in the unit, with its start time: a descendant that left the group
+    /// (`setsid`) or outlived its parent stays tracked, and a reused id is not mistaken for it.
+    known: HashMap<i32, u64>,
+}
 
 impl Monitor {
     pub(crate) fn interval(&self) -> Duration {
-        self.0.interval
+        self.os.interval
+    }
+
+    /// The unit's processes: its group, every process seen in it before that still runs (same
+    /// start time), and the descendants of all of them.
+    fn members(&mut self) -> Vec<(i32, u64)> {
+        let mut seeds: Vec<i32> = group_pids(self.os.pgid);
+        seeds.extend(
+            self.known
+                .iter()
+                .filter(|&(&pid, &start)| started(pid) == Some(start))
+                .map(|(&pid, _)| pid),
+        );
+        let mut set: BTreeSet<i32> = seeds.iter().copied().collect();
+        let mut queue = seeds;
+        while let Some(parent) = queue.pop() {
+            for child in child_pids(parent) {
+                if set.insert(child) {
+                    queue.push(child);
+                }
+            }
+            if set.len() > MAX_PIDS {
+                break;
+            }
+        }
+        let members: Vec<(i32, u64)> = set
+            .into_iter()
+            .filter_map(|pid| Some((pid, started(pid)?)))
+            .collect();
+        self.known = members.iter().copied().collect();
+        members
     }
 
     pub(crate) fn check(&mut self) -> Option<(Limit, u64)> {
-        let members = self.0.members();
-        let memory: u64 = members.iter().filter_map(|&pid| footprint(pid)).sum();
+        let members = self.members();
+        let caps = self.os.caps;
+        let mut memory = 0_u64;
+        for &(pid, _) in &members {
+            match footprint(pid) {
+                Some(bytes) => memory += bytes,
+                // Listed and still running but unreadable: stopped, not left unmeasured.
+                None if caps.memory_bytes.is_some() && exists(pid) => {
+                    return Some((Limit::Unmeasured, 0));
+                }
+                None => {}
+            }
+        }
         let processes = u32::try_from(members.len()).unwrap_or(u32::MAX);
-        self.0.shared.sample(memory, processes, 0);
-        let caps = self.0.caps;
+        self.os.shared.sample(memory, processes, 0);
         if let Some(cap) = caps.memory_bytes.filter(|&cap| memory > cap) {
             return Some((Limit::Memory, cap));
         }
@@ -179,19 +219,17 @@ impl Monitor {
         std::future::pending::<()>().await;
     }
 
-    /// Freezes the group and every descendant, then kills them. Called while the leader is
-    /// unreaped, so the group id is still its own; a descendant is a child of a live process, so
-    /// its id cannot be reused before its parent reaps it.
+    /// Freezes the group and every member, then kills them. Called while the leader is
+    /// unreaped, so the group id is still its own; each other member is signalled only while its
+    /// start time still matches.
     pub(crate) fn kill(&mut self) {
-        let members = self.0.members();
+        let members = self.members();
         for signal in [Signal::STOP, Signal::KILL] {
-            if let Some(pgid) = Pid::from_raw(self.0.pgid) {
+            if let Some(pgid) = Pid::from_raw(self.os.pgid) {
                 let _ = rustix::process::kill_process_group(pgid, signal);
             }
-            for &pid in &members {
-                if let Some(pid) = Pid::from_raw(pid) {
-                    let _ = rustix::process::kill_process(pid, signal);
-                }
+            for &(pid, start) in &members {
+                signal_checked(pid, start, signal);
             }
         }
     }
@@ -200,20 +238,64 @@ impl Monitor {
         None
     }
 
-    /// After the leader is reaped: signals each member still in the group (a residual: a process
-    /// that left the group with `setsid` and was reparented leaves the poll, L4).
+    /// Whether any process of the unit is left.
+    pub(crate) fn alive(&mut self) -> bool {
+        !self.members().is_empty()
+    }
+
+    /// After the leader is reaped: kills every member whose start time still matches. Darwin has
+    /// no pidfd, so a reuse between the check and the signal is a residual; a process that left
+    /// the group and was reparented before a poll saw it escapes (L4).
     pub(crate) async fn kill_remaining(&mut self) {
-        let Some(pgid) = Pid::from_raw(self.0.pgid) else {
-            return;
-        };
-        for pid in group_pids(self.0.pgid) {
-            if let Some(pid) = Pid::from_raw(pid)
-                && rustix::process::getpgid(Some(pid)).ok() == Some(pgid)
-            {
-                let _ = rustix::process::kill_process(pid, Signal::KILL);
+        for _ in 0..50 {
+            let members = self.members();
+            if members.is_empty() {
+                break;
             }
+            for (pid, start) in members {
+                signal_checked(pid, start, Signal::KILL);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+}
+
+fn signal_checked(pid: i32, start: u64, signal: Signal) {
+    if started(pid) == Some(start)
+        && let Some(pid) = Pid::from_raw(pid)
+    {
+        let _ = rustix::process::kill_process(pid, signal);
+    }
+}
+
+fn exists(pid: i32) -> bool {
+    Pid::from_raw(pid).is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
+}
+
+/// When `pid` started (microseconds since the epoch), or `None` when it is gone.
+fn started(pid: i32) -> Option<u64> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = libc::c_int::try_from(size_of::<libc::proc_bsdinfo>()).ok()?;
+    // SAFETY: `info` is a buffer of exactly `size` bytes for the structure the call fills in.
+    let filled = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if filled != size {
+        return None;
+    }
+    // SAFETY: the call filled the whole structure.
+    let info = unsafe { info.assume_init() };
+    Some(
+        info.pbi_start_tvsec
+            .saturating_mul(1_000_000)
+            .saturating_add(info.pbi_start_tvusec),
+    )
 }
 
 /// Lists process ids with one of libproc's listing calls into a zeroed buffer. The calls return a

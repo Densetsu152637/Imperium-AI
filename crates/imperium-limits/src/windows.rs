@@ -63,7 +63,7 @@ use windows_sys::Win32::{
         },
         SystemServices::{JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT, JOB_OBJECT_MSG_JOB_MEMORY_LIMIT},
         Threading::{
-            CREATE_SUSPENDED, GetCurrentProcess, OpenProcess, OpenThread,
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess, OpenProcess, OpenThread,
             PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, THREAD_SUSPEND_RESUME,
             TerminateProcess,
         },
@@ -259,31 +259,34 @@ impl Job {
     }
 
     /// The job's committed memory now and at its peak.
-    #[must_use]
-    pub fn memory(&self) -> (u64, u64) {
+    ///
+    /// # Errors
+    /// When the job's accounting cannot be read.
+    pub fn memory(&self) -> io::Result<(u64, u64)> {
         // The peak is the documented one, which the job's memory limit bounds.
         let peak = self
-            .query::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>(JobObjectExtendedLimitInformation)
-            .map_or(0, |limits| limits.PeakJobMemoryUsed as u64);
+            .query::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>(JobObjectExtendedLimitInformation)?
+            .PeakJobMemoryUsed as u64;
         let now = self
             .query::<JobMemoryUsage>(JOB_OBJECT_MEMORY_USAGE_INFORMATION)
             .map_or(peak, |usage| usage.job_memory);
-        (now, peak)
+        Ok((now, peak))
     }
 
     /// The job's CPU time and active processes.
-    #[must_use]
-    pub fn accounting(&self) -> (Duration, u32) {
-        self.query::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>(JobObjectBasicAccountingInformation)
-            .map_or((Duration::ZERO, 0), |info| {
-                // 100-nanosecond units.
-                let ticks = u64::try_from(info.TotalUserTime.saturating_add(info.TotalKernelTime))
-                    .unwrap_or(0);
-                (
-                    Duration::from_nanos(ticks.saturating_mul(100)),
-                    info.ActiveProcesses,
-                )
-            })
+    ///
+    /// # Errors
+    /// When the job's accounting cannot be read.
+    pub fn accounting(&self) -> io::Result<(Duration, u32)> {
+        let info = self
+            .query::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>(JobObjectBasicAccountingInformation)?;
+        // 100-nanosecond units.
+        let ticks =
+            u64::try_from(info.TotalUserTime.saturating_add(info.TotalKernelTime)).unwrap_or(0);
+        Ok((
+            Duration::from_nanos(ticks.saturating_mul(100)),
+            info.ActiveProcesses,
+        ))
     }
 
     /// Whether the process `pid` is in this job (or a job nested in it).
@@ -323,7 +326,8 @@ enum Target {
 #[derive(Debug)]
 struct Group {
     job: Job,
-    caps: Caps,
+    /// The caps the job carries, which notices report; `set_session` updates them.
+    caps: Mutex<Caps>,
 }
 
 #[derive(Debug)]
@@ -357,7 +361,7 @@ impl Limits {
             port,
             total: Group {
                 job,
-                caps: config.total,
+                caps: Mutex::new(config.total),
             },
             sessions: Mutex::new(HashMap::new()),
             keys: Mutex::new(HashMap::from([(TOTAL, Target::Total)])),
@@ -380,13 +384,26 @@ impl Limits {
         Mechanism::Job
     }
 
+    /// Session and total jobs carry memory, active-process and CPU limits; Windows has no task
+    /// count.
+    pub(crate) fn group_support(&self) -> crate::GroupSupport {
+        crate::GroupSupport {
+            memory: true,
+            processes: true,
+            tasks: false,
+            cpu: true,
+        }
+    }
+
     pub(crate) fn set_session(&self, session: &str, caps: Caps) -> Result<(), LimitError> {
         let mut sessions = lock(&self.inner.sessions);
         if let Some(group) = sessions.get(session) {
-            return group
+            group
                 .job
                 .limit(&caps, false)
-                .map_err(|err| LimitError::new("session", err));
+                .map_err(|err| LimitError::new("session", err))?;
+            *lock(&group.caps) = caps;
+            return Ok(());
         }
         let group = self.inner.new_session(session, caps)?;
         sessions.insert(session.to_owned(), group);
@@ -463,7 +480,10 @@ impl Inner {
             .and_then(|()| job.associate(&self.port, key))
             .map_err(|err| LimitError::new("session", err))?;
         lock(&self.keys).insert(key, Target::Session(session.to_owned()));
-        Ok(Arc::new(Group { job, caps }))
+        Ok(Arc::new(Group {
+            job,
+            caps: Mutex::new(caps),
+        }))
     }
 
     fn session(&self, session: &str) -> Result<Arc<Group>, LimitError> {
@@ -535,7 +555,7 @@ fn port_loop(inner: &Inner) {
             Some(Target::Session(session)) => {
                 let caps = lock(&inner.sessions)
                     .get(&session)
-                    .map(|group| group.caps)
+                    .map(|group| *lock(&group.caps))
                     .unwrap_or_default();
                 let members: Vec<_> = inner
                     .units()
@@ -556,10 +576,11 @@ fn port_loop(inner: &Inner) {
                     .into_iter()
                     .filter(|unit| unit.in_total)
                     .collect();
+                let caps = *lock(&inner.total.caps);
                 stop_largest(
                     &members,
                     limit,
-                    &inner.total.caps,
+                    &caps,
                     Limit::TotalMemory,
                     Limit::TotalProcesses,
                 );
@@ -580,9 +601,11 @@ fn stop_largest(
 ) {
     let largest = units.iter().max_by_key(|unit| {
         if memory {
-            unit.job.memory().0
+            unit.job.memory().map_or(0, |(now, _)| now)
         } else {
-            u64::from(unit.job.accounting().1)
+            unit.job
+                .accounting()
+                .map_or(0, |(_, active)| u64::from(active))
         }
     });
     if let Some(unit) = largest {
@@ -629,7 +652,8 @@ impl Prepared {
             (Some(name), true) => Some(inner.session(name)?),
             _ => None,
         };
-        command.creation_flags(CREATE_SUSPENDED);
+        // No console window: a unit runs hidden. The flags are the unit's (see `Limits::command`).
+        command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
         let child = command
             .spawn()
             .map_err(|err| LimitError::new("spawn", err))?;
@@ -642,50 +666,57 @@ impl Prepared {
             unsafe { TerminateProcess(raw.cast(), 1) };
             LimitError::new("assign", err)
         })?;
-        let started = (|| -> Result<Duration, LimitError> {
-            if in_total {
-                inner
-                    .total
-                    .job
-                    .assign_raw(process.0)
-                    .map_err(|err| LimitError::new("assign", err))?;
-            }
-            if let Some(group) = &session {
-                group
-                    .job
-                    .assign_raw(process.0)
-                    .map_err(|err| LimitError::new("assign", err))?;
-            }
-            if fail_at == Some(FailAt::Assign) {
-                return Err(LimitError::new("assign", "forced to fail by the test hook"));
-            }
-            job.assign_raw(process.0)
-                .map_err(|err| LimitError::new("assign", err))?;
-            if fail_at == Some(FailAt::Resume) {
-                return Err(LimitError::new("resume", "forced to fail by the test hook"));
-            }
-            resume(pid)
-        })();
-        let snapshot = match started {
-            Ok(snapshot) => snapshot,
-            Err(err) => {
-                // It may not be in its job yet, so end the process itself. Nothing of it ran.
-                // SAFETY: our duplicate of the process handle, open.
-                unsafe { TerminateProcess(process.0, 1) };
-                return Err(err);
-            }
-        };
+        // The unit is registered before anything can hit its limits, so the port thread finds it
+        // for the first message.
         let os = Arc::new(UnitOs {
             job,
             caps: spec.caps,
             session: spec.session.filter(|_| in_total),
             in_total,
             shared: Shared::default(),
-            snapshot,
-            _process: process,
+            snapshot: Mutex::new(Duration::ZERO),
+            handle: process,
         });
         lock(&inner.keys).insert(key, Target::Unit(Arc::downgrade(&os)));
-        Ok((child, os))
+        let process = os.handle.0;
+        let started = (|| -> Result<Duration, LimitError> {
+            if in_total {
+                inner
+                    .total
+                    .job
+                    .assign_raw(process)
+                    .map_err(|err| LimitError::new("assign", err))?;
+            }
+            if let Some(group) = &session {
+                group
+                    .job
+                    .assign_raw(process)
+                    .map_err(|err| LimitError::new("assign", err))?;
+            }
+            if fail_at == Some(FailAt::Assign) {
+                return Err(LimitError::new("assign", "forced to fail by the test hook"));
+            }
+            os.job
+                .assign_raw(process)
+                .map_err(|err| LimitError::new("assign", err))?;
+            if fail_at == Some(FailAt::Resume) {
+                return Err(LimitError::new("resume", "forced to fail by the test hook"));
+            }
+            resume(pid)
+        })();
+        match started {
+            Ok(snapshot) => {
+                *lock(&os.snapshot) = snapshot;
+                Ok((child, os))
+            }
+            Err(err) => {
+                // It may not be in its job yet, so end the process itself. Nothing of it ran.
+                // SAFETY: our duplicate of the process handle, open while `os` lives.
+                unsafe { TerminateProcess(process, 1) };
+                lock(&inner.keys).remove(&key);
+                Err(err)
+            }
+        }
     }
 }
 
@@ -769,8 +800,9 @@ pub(crate) struct UnitOs {
     session: Option<String>,
     in_total: bool,
     pub(crate) shared: Shared,
-    snapshot: Duration,
-    _process: Handle,
+    snapshot: Mutex<Duration>,
+    /// Our duplicate of the main process's handle: its id cannot be reused while the unit lives.
+    handle: Handle,
 }
 
 impl UnitOs {
@@ -779,12 +811,12 @@ impl UnitOs {
     }
 
     pub(crate) fn snapshot_time(&self) -> Duration {
-        self.snapshot
+        *lock(&self.snapshot)
     }
 
     pub(crate) fn usage(&self) -> Usage {
-        let (memory, peak) = self.job.memory();
-        let (cpu, active) = self.job.accounting();
+        let (memory, peak) = self.job.memory().unwrap_or_default();
+        let (cpu, active) = self.job.accounting().unwrap_or_default();
         self.shared.sample(memory, active, 0);
         Usage {
             memory_bytes: memory,
@@ -818,9 +850,19 @@ impl Monitor {
         SAMPLE
     }
 
+    /// Samples the peaks. A job whose accounting cannot be read is stopped, not left unmeasured.
     pub(crate) fn check(&mut self) -> Option<(Limit, u64)> {
+        if self.0.job.memory().is_err() || self.0.job.accounting().is_err() {
+            return Some((Limit::Unmeasured, 0));
+        }
         let _ = self.0.usage();
         None
+    }
+
+    /// Whether any process of the unit is left.
+    pub(crate) fn alive(&mut self) -> bool {
+        // An unreadable job counts as alive: `check` then stops it.
+        !matches!(self.0.job.accounting(), Ok((_, 0)))
     }
 
     pub(crate) async fn changed(&mut self) {

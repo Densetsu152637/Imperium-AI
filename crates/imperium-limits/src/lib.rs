@@ -8,10 +8,18 @@
 //!
 //! Every process starts inside its unit: on Windows it is created suspended, assigned, then
 //! resumed; on Linux a launcher (`Config::launcher`) joins the cgroup or sets the rlimits and
-//! then `exec`s the program; on macOS the tree is polled from its first sample. A failure at any
-//! step ends the process before its code runs and reports `refused_start`.
+//! then `exec`s the program; on macOS the tree is polled from its first sample. On Windows a
+//! failure at any step ends the process before its code runs and [`UnitCommand::spawn`] returns a
+//! `refused_start` error. On Linux the launcher refuses inside the child, before `exec`: the unit
+//! then ends with exit code 125 (`launcher::REFUSED`), which the daemon reports as
+//! `refused_start` (stage 2).
 //!
-//! When a cap stops a unit, [`Unit::ended`] says which limit, its value and the unit's peak.
+//! When a cap stops a unit, [`Unit::ended`] says which limit, its value and the unit's peak. The
+//! unit's descendants stay capped after its main process exits (plan L14), and
+//! [`Unit::finished`] says how the whole tree ended.
+//!
+//! Group caps a mechanism cannot enforce (session and total caps on macOS and in the Linux
+//! fallback, for example) are listed by [`Limits::not_enforced_groups`], not dropped silently.
 
 #![warn(unreachable_pub)]
 
@@ -121,6 +129,8 @@ pub enum Limit {
     SessionProcesses,
     TotalMemory,
     TotalProcesses,
+    /// The unit's use could not be read, so it was stopped rather than left unmeasured.
+    Unmeasured,
 }
 
 impl Limit {
@@ -136,6 +146,7 @@ impl Limit {
             Self::SessionProcesses => "session_processes",
             Self::TotalMemory => "total_memory",
             Self::TotalProcesses => "total_processes",
+            Self::Unmeasured => "unmeasured",
         }
     }
 
@@ -236,9 +247,21 @@ pub struct Config {
     pub launcher: Option<Launcher>,
 }
 
+/// Which kinds of group cap (session and total) a mechanism enforces.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GroupSupport {
+    pub(crate) memory: bool,
+    pub(crate) processes: bool,
+    pub(crate) tasks: bool,
+    pub(crate) cpu: bool,
+}
+
 /// The cap units of one daemon.
 pub struct Limits {
     inner: backend::Limits,
+    /// The caps of the total (`total`) and each session (`session:<id>`), for
+    /// [`Limits::not_enforced_groups`].
+    groups: Mutex<std::collections::BTreeMap<String, Caps>>,
 }
 
 impl fmt::Debug for Limits {
@@ -255,9 +278,44 @@ impl Limits {
     /// # Errors
     /// When the total cannot be created or the cgroup root is not usable.
     pub fn new(config: Config) -> Result<Self, LimitError> {
+        let total = config.total;
         Ok(Self {
             inner: backend::Limits::new(config)?,
+            groups: Mutex::new(std::collections::BTreeMap::from([(
+                "total".to_owned(),
+                total,
+            )])),
         })
+    }
+
+    /// The group caps (`total` or `session:<id>`, and the kind of cap) that this host's mechanism
+    /// does not enforce. The units' own caps are still enforced; these aggregates are not.
+    #[must_use]
+    pub fn not_enforced_groups(&self) -> Vec<(String, Limit)> {
+        let support = self.inner.group_support();
+        let groups = self
+            .groups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut missing = Vec::new();
+        for (name, caps) in groups.iter() {
+            let checks = [
+                (caps.memory_bytes.is_some(), support.memory, Limit::Memory),
+                (
+                    caps.processes.is_some(),
+                    support.processes,
+                    Limit::Processes,
+                ),
+                (caps.tasks.is_some(), support.tasks, Limit::Tasks),
+                (caps.cpu_percent.is_some(), support.cpu, Limit::Cpu),
+            ];
+            for (set, enforced, limit) in checks {
+                if set && !enforced {
+                    missing.push((name.clone(), limit));
+                }
+            }
+        }
+        missing
     }
 
     #[must_use]
@@ -266,17 +324,24 @@ impl Limits {
     }
 
     /// Creates or updates a session's aggregate. Units naming an unknown session get one with no
-    /// caps.
+    /// caps. Caps the mechanism cannot enforce for a group are listed by
+    /// [`Limits::not_enforced_groups`].
     ///
     /// # Errors
     /// When the session's job or cgroup cannot be set up.
     pub fn set_session(&self, session: &str, caps: Caps) -> Result<(), LimitError> {
-        self.inner.set_session(session, caps)
+        self.inner.set_session(session, caps)?;
+        self.groups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(format!("session:{session}"), caps);
+        Ok(())
     }
 
     /// A command for `program` that [`UnitCommand::spawn`] starts inside a new unit. Arguments,
     /// environment, working folder and stdio are set on it as on any [`Command`]; its creation
-    /// flags (Windows) and process group (Unix) belong to the unit.
+    /// flags (Windows: `CREATE_SUSPENDED | CREATE_NO_WINDOW`, so no unit opens a console window)
+    /// and process group (Unix) belong to the unit.
     ///
     /// # Errors
     /// When the unit's job or cgroup cannot be created.
@@ -336,6 +401,7 @@ impl UnitCommand {
         let stderr = child.stderr.take();
         let (stop_tx, stop_rx) = mpsc::unbounded_channel();
         let (ended_tx, ended_rx) = watch::channel(None);
+        let (finished_tx, finished_rx) = watch::channel(None);
         let monitor = os.monitor();
         tokio::spawn(supervise(
             child,
@@ -343,12 +409,14 @@ impl UnitCommand {
             monitor,
             stop_rx,
             ended_tx,
+            finished_tx,
         ));
         Ok(Unit {
             pid,
             os,
             stop_tx,
             ended: ended_rx,
+            finished: finished_rx,
             stdin,
             stdout,
             stderr,
@@ -362,6 +430,7 @@ pub struct Unit {
     os: Arc<backend::UnitOs>,
     stop_tx: mpsc::UnboundedSender<()>,
     ended: watch::Receiver<Option<Ending>>,
+    finished: watch::Receiver<Option<Ending>>,
     pub stdin: Option<ChildStdin>,
     pub stdout: Option<ChildStdout>,
     pub stderr: Option<ChildStderr>,
@@ -403,11 +472,14 @@ impl Unit {
 
     /// Waits for the main process to end and says why it did.
     pub async fn ended(&mut self) -> Ending {
-        match self.ended.wait_for(Option::is_some).await {
-            Ok(ending) => (*ending).unwrap_or_else(|| Ending::Stopped(exit_status_unknown())),
-            // The supervisor is gone without a word; only a runtime shutting down does that.
-            Err(_) => Ending::Stopped(exit_status_unknown()),
-        }
+        wait(&mut self.ended).await
+    }
+
+    /// Waits until nothing of the unit runs: the main process and every descendant, which stay
+    /// capped after the main process exits (L14). A cap that stopped what was left shows here as
+    /// [`Ending::Limited`]; otherwise this is the main process's ending.
+    pub async fn finished(&mut self) -> Ending {
+        wait(&mut self.finished).await
     }
 
     /// The unit's job (Windows).
@@ -422,6 +494,14 @@ impl Unit {
     #[must_use]
     pub fn snapshot_time(&self) -> Duration {
         self.os.snapshot_time()
+    }
+}
+
+async fn wait(ending: &mut watch::Receiver<Option<Ending>>) -> Ending {
+    match ending.wait_for(Option::is_some).await {
+        Ok(ending) => (*ending).unwrap_or_else(|| Ending::Stopped(exit_status_unknown())),
+        // The supervisor is gone without a word; only a runtime shutting down does that.
+        Err(_) => Ending::Stopped(exit_status_unknown()),
     }
 }
 
@@ -480,20 +560,23 @@ impl Shared {
     }
 }
 
-/// Watches one unit until its main process ends, enforces what the OS leaves to the daemon,
-/// reports the ending, and stops what is left when the unit is stopped or dropped.
+/// Watches one unit until nothing of it runs, enforces what the OS leaves to the daemon, reports
+/// the main process's ending and then the whole tree's, and stops what is left when the unit is
+/// stopped or dropped.
 ///
 /// The backend's `Monitor` offers: `interval` (how often `check` samples), `check` (a limit the
-/// unit is past, which is then enforced), `changed` (resolves when the OS says something changed,
-/// inotify; never where it cannot), `kill` (stop the tree while its main process is unreaped),
-/// `after_exit` (the limit the OS's counters show ended it) and `kill_remaining` (stop what is
-/// left after the main process is reaped, and clean up).
+/// unit is past, or `Unmeasured`, which is then enforced), `changed` (resolves when the OS says
+/// something changed, inotify; never where it cannot), `kill` (stop the tree while its main
+/// process is unreaped), `after_exit` (the limit the OS's counters show ended the main process),
+/// `alive` (whether any process of the unit is left) and `kill_remaining` (stop what is left
+/// after the main process is reaped, and clean up).
 async fn supervise(
     mut child: Child,
     os: Arc<backend::UnitOs>,
     mut monitor: backend::Monitor,
     mut stop_rx: mpsc::UnboundedReceiver<()>,
     ended_tx: watch::Sender<Option<Ending>>,
+    finished_tx: watch::Sender<Option<Ending>>,
 ) {
     let shared = &os.shared;
     let mut tick = tokio::time::interval(monitor.interval());
@@ -526,9 +609,38 @@ async fn supervise(
     if let Some((limit, value)) = monitor.after_exit() {
         shared.limit(limit, value);
     }
-    let usage = os.usage();
     let status = status.unwrap_or_else(|_| exit_status_unknown());
-    let ending = match shared.limited() {
+    let _ = ended_tx.send(Some(ending_of(shared, &os.usage(), status)));
+    // Descendants stay in the unit and under its caps (L14) until none is left, a cap stops
+    // them, or the unit is stopped or dropped.
+    while !dropped && !shared.stopped.load(Ordering::SeqCst) && shared.limited().is_none() {
+        if !monitor.alive() {
+            break;
+        }
+        tokio::select! {
+            request = stop_rx.recv() => {
+                dropped = request.is_none();
+                shared.stopped.store(true, Ordering::SeqCst);
+            }
+            () = monitor.changed() => {
+                if let Some((limit, value)) = monitor.check() {
+                    shared.limit(limit, value);
+                }
+            }
+            _ = tick.tick() => {
+                if let Some((limit, value)) = monitor.check() {
+                    shared.limit(limit, value);
+                }
+            }
+        }
+    }
+    monitor.kill_remaining().await;
+    let _ = finished_tx.send(Some(ending_of(shared, &os.usage(), status)));
+}
+
+/// The ending the shared state and `status` describe.
+fn ending_of(shared: &Shared, usage: &Usage, status: ExitStatus) -> Ending {
+    match shared.limited() {
         Some((limit, value)) => Ending::Limited {
             limit,
             value,
@@ -542,11 +654,5 @@ async fn supervise(
         },
         None if shared.stopped.load(Ordering::SeqCst) => Ending::Stopped(status),
         None => Ending::Exited(status),
-    };
-    let _ = ended_tx.send(Some(ending));
-    // Descendants may still run. They stay in the unit until it is stopped or dropped.
-    if !dropped {
-        let _ = stop_rx.recv().await;
     }
-    monitor.kill_remaining().await;
 }

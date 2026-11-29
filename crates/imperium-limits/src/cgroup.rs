@@ -242,7 +242,12 @@ impl Tree {
         } else {
             open_dir_at(&self.dir, parent).map_err(|err| format!("{parent}: {err}"))?
         };
-        sweep(&parent_dir, UNIT_PREFIX);
+        // Only another (gone) daemon's units: this one's may be prepared and not yet joined.
+        sweep(
+            &parent_dir,
+            UNIT_PREFIX,
+            Some(&format!("-{}-", std::process::id())),
+        );
         let name = format!(
             "{UNIT_PREFIX}{class}-{}-{}",
             std::process::id(),
@@ -301,14 +306,14 @@ pub(crate) fn cpu_max(percent: u16) -> String {
 
 /// Removes the empty cgroups named `prefix*` under `dir` (units whose processes are gone); one
 /// that still has a process refuses removal and stays.
-fn sweep(dir: &OwnedFd, prefix: &str) {
+fn sweep(dir: &OwnedFd, prefix: &str, keep: Option<&str>) {
     let Ok(mut entries) = rustix::fs::Dir::read_from(dir) else {
         return;
     };
     let mut names = Vec::new();
     while let Some(Ok(entry)) = entries.next() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(prefix) {
+        if name.starts_with(prefix) && !keep.is_some_and(|keep| name.contains(keep)) {
             names.push(name);
         }
     }
@@ -448,6 +453,14 @@ impl Cgroups {
         let enabled = read_at(&dir, "cgroup.subtree_control").unwrap_or_default();
         if !has(&enabled, "memory") {
             write_at(&dir, "cgroup.subtree_control", "+memory").map_err(fail)?;
+            // Read back (M5): the kernel lists `memory`; the test stand-in keeps what was written.
+            let back = read_at(&dir, "cgroup.subtree_control").map_err(fail)?;
+            if !has(&back, "memory") && !has(&back, "+memory") {
+                return Err(format!(
+                    "{}: the memory controller did not turn on",
+                    base.display()
+                ));
+            }
         }
         Ok(Self { base, dir })
     }
@@ -458,7 +471,7 @@ impl Cgroups {
     /// # Errors
     /// When the cgroup cannot be created or a value does not take.
     pub fn place(&self, pid: u32, bytes: u64) -> Result<Lease, String> {
-        sweep(&self.dir, WORKER_PREFIX);
+        sweep(&self.dir, WORKER_PREFIX, None);
         let name = format!("{WORKER_PREFIX}{pid}");
         let fail = |err: io::Error| format!("{}: {err}", self.base.join(&name).display());
         mkdir_at(&self.dir, &name).map_err(fail)?;
@@ -467,7 +480,7 @@ impl Cgroups {
             name: name.clone(),
         };
         let dir = open_dir_at(&self.dir, &name).map_err(fail)?;
-        write_at(&dir, "memory.max", &bytes.to_string()).map_err(fail)?;
+        set_at(&dir, "memory.max", &bytes.to_string()).map_err(fail)?;
         // Without swap accounting the file is absent; the memory limit still holds.
         let _ = write_at(&dir, "memory.swap.max", "0");
         write_at(&dir, "cgroup.procs", &pid.to_string()).map_err(fail)?;
