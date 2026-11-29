@@ -512,3 +512,77 @@ async fn a_session_followed_twice_sends_each_event_once() {
     }
     assert_eq!(seen, 1, "each event is sent once per connection");
 }
+
+/// Sends `POST /pair` with the given `Host` over a raw connection; the status line's code.
+async fn pair_with_host(address: std::net::SocketAddr, host: &str, code: &str) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let body = json!({"code": code, "name": "Phone"}).to_string();
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let request = format!(
+        "POST /pair HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    let response = String::from_utf8_lossy(&response);
+    response
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("no status line in {response:?}"))
+}
+
+/// DNS rebinding: a page that points its own domain at the listener sends that domain as the
+/// `Host`. Pairing and device connections answer only to IP addresses, localhost and Tailscale
+/// names, and a refused request does not count as a wrong code.
+#[tokio::test]
+async fn a_rebound_host_is_not_answered() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = imperium_core::DaemonState::new(
+        imperium_config::Paths::under(home.path()),
+        settings("127.0.0.1:0", ""),
+        None,
+    );
+    let address = daemon.start_phone().await.unwrap().unwrap();
+    let code = daemon.devices().new_code().code;
+    for _ in 0..imperium_core::MAX_PAIR_FAILURES {
+        assert_eq!(
+            pair_with_host(address, "attacker.example", "00000000").await,
+            421
+        );
+    }
+    assert_eq!(
+        pair_with_host(address, "attacker.example", &code).await,
+        421,
+        "the right code from a rebound page is refused too"
+    );
+    // The refusals withdrew nothing: the code still pairs from a phone's Host.
+    assert_eq!(
+        pair_with_host(address, "laptop.tail1234.ts.net", &code).await,
+        200
+    );
+    assert_eq!(daemon.devices().list().len(), 1);
+
+    // A device connection from a rebound Host is refused before the token is even looked at.
+    let code = daemon.devices().new_code().code;
+    let paired: Value = reqwest::Client::new()
+        .post(format!("http://{address}/pair"))
+        .json(&json!({"code": code, "name": "Phone"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = paired["token"].as_str().unwrap();
+    let mut request = format!("ws://{address}/rpc").into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("Host", "attacker.example".parse().unwrap());
+    request
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+    assert!(tokio_tungstenite::connect_async(request).await.is_err());
+}

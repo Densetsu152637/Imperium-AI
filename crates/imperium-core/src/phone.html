@@ -151,6 +151,10 @@ $("forget").onclick = () => { try { localStorage.removeItem(KEY); } catch {} loc
 
 // Plain http beyond this device crosses the network unencrypted (docs/plans/phone-transport.md).
 const local = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+// Tailscale addresses and names: WireGuard encrypts the link, so a milder note.
+const tailnet = /^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\./.test(location.hostname)
+  || location.hostname.startsWith("[fd7a:115c:a1e0:") || location.hostname.endsWith(".ts.net");
+if (tailnet) $("insecure").textContent = "Plain HTTP over Tailscale: Tailscale encrypts this link, but the page adds no encryption of its own. tailscale serve gives it an https address.";
 $("insecure").hidden = location.protocol !== "http:" || local;
 if (token) { showMain(); } else { status("Not paired yet"); showPairing(); }
 </script>

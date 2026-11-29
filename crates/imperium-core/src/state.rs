@@ -817,7 +817,15 @@ impl DaemonState {
         let address = crate::phone::listen_address(bind, settings.phone.allow_lan)
             .map_err(std::io::Error::other)?;
         let bound = crate::phone::start(self, address).await?;
-        if !bound.ip().is_loopback() {
+        if crate::phone::tailscale_range(bound.ip()) {
+            // Tailscale's WireGuard encrypts this link, unless the address is an ISP's
+            // carrier-grade NAT, which shares the IPv4 range.
+            tracing::info!(
+                address = %bound,
+                "the phone listener is on a Tailscale address (phone.allow_lan): the tailnet \
+                 encrypts it, but plain HTTP is all the listener itself adds"
+            );
+        } else if !bound.ip().is_loopback() {
             tracing::warn!(
                 address = %bound,
                 "the phone listener is reachable from the network without encryption \

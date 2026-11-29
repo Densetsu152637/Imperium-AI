@@ -4,19 +4,25 @@ A phone app lets users follow and drive sessions running on their own computers.
 does all the work; the phone is a client of its daemon, like the desktop app.
 
 **Implemented (phase 11, first stage):** with `phone.bind` set (for example `127.0.0.1:7681`),
-the daemon serves phones on a second listener, separate from the local desktop listener: the phone web app at `/` (a mobile page that pairs, then shows approvals with
-Approve and Decline, live schedule and auto-fix activity, and running sessions), `POST /pair`,
-and a WebSocket at `/rpc`. `imperium phone pair` (`phone.pair`) shows a one-time eight-digit
-code that expires after two minutes and replaces any earlier one; the phone exchanges it for a random device token, of
-which only the SHA-256 is stored in `<data>/devices.json` with the device's name and scopes.
-Five wrong codes in total, from anywhere, withdraw the code, so it cannot be guessed by trying
-them all; a new one comes from `imperium phone pair`.
-Paired connections are limited to their scopes (`read`: listing sessions, schedules,
-approvals, and projects, following sessions, the pet; `approve`: answering approvals and
-patting the pet); anything else is refused with error `-32005`. `imperium phone devices` and
-`imperium phone revoke <id>` list and unpair phones; a revoked token cannot reconnect. A
-connection that subscribes to a session again gets its history again but no second stream of its
-events.
+the daemon serves phones on a second listener, separate from the local desktop listener: the
+phone web app at `/` (a mobile page that pairs, then shows approvals with Approve and Decline,
+live schedule and auto-fix activity, and running sessions), `POST /pair`, and a WebSocket at
+`/rpc`. `imperium phone pair` (`phone.pair`) shows a one-time eight-digit code that expires
+after two minutes and replaces any earlier one; the phone exchanges it for a random device
+token, of which only the SHA-256 is stored in `<data>/devices.json` with the device's name and
+scopes. Five wrong codes in total, from anywhere, withdraw the code, so it cannot be guessed by
+trying them all; a new one comes from `imperium phone pair`. Anyone who can reach `/pair` can
+spend those five tries and so stop a pairing in progress: any device on the tailnet (behind
+`tailscale serve`), any process on this computer, and a web page using DNS rebinding, except that
+the `Host` check below turns such a page away before its tries count. That costs availability only (the user makes a new code); it
+never pairs the attacker. `/pair` and `/rpc` answer only to a `Host` that is an IP address,
+`localhost` or a `*.ts.net` name, so a page that rebinds its own domain to the listener gets
+error 421. Paired connections are limited to their scopes (`read`: listing sessions,
+schedules, approvals, and projects, following sessions, the pet; `approve`: answering approvals
+and patting the pet); anything else is refused with error `-32005`. `imperium phone devices`
+and `imperium phone revoke <id>` list and unpair phones; a revoked token cannot reconnect.
+`config.set` of a `phone.…` setting is user-only (that gate lands with #363). A connection that
+subscribes to a session again gets its history again but no second stream of its events.
 
 **The phone link is not encrypted yet.** The listener speaks plain HTTP and WebSocket: the
 pairing code, the device token (in the `/pair` reply and in every WebSocket upgrade) and
@@ -26,11 +32,10 @@ So `phone.bind` accepts only a loopback address (`127.0.0.1`, `::1`, `localhost`
 `phone.allow_lan = true`; a refused address leaves the daemon running without the listener and
 says why in its log. Reach a loopback listener from the phone through something that encrypts,
 such as `tailscale serve --bg http://127.0.0.1:7681` (HTTPS with a certificate the phone trusts,
-on your tailnet only) or an SSH tunnel. `phone.allow_lan` serves the network directly and is as
-private as that network: on a private overlay (Tailscale, ZeroTier, WireGuard) the overlay
-encrypts it, on a shared LAN nothing does. `imperium phone pair` and the phone page warn when the
-listener is reachable without encryption. The staged fix (TLS from the daemon, then a Noise
-channel for the native app) is in the [phone transport plan](plans/phone-transport.md).
+on your tailnet only) or an SSH tunnel. `phone.allow_lan` serves the network directly, with
+nothing added by the listener; `imperium phone pair` and the phone page warn when it is reachable
+that way. The staged fix (TLS from the daemon, then a PAKE-authenticated Noise channel for the
+native app) is in the [phone transport plan](plans/phone-transport.md).
 
 Not yet: everything under [Pairing](#pairing) and [Connectivity](#connectivity) below (QR
 pairing, key exchange, end-to-end encryption, mDNS, the relay), push notifications, the Tauri
