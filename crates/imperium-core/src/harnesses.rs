@@ -9,25 +9,22 @@
 //! | a path ending `.ratio` | the file's own folder, the file its entry | `user` under `<config>/harnesses/`, else `project` |
 //!
 //! A path is judged on its canonical form, so `<config>/harnesses/../x.ratio` is outside the
-//! folder; a symbolic link at the file, at its folder or anywhere under `<config>/harnesses/` on
-//! the way to it is refused, as is any link among the files a package is read from. Packages are
-//! read once, into memory, and compiled from there: what runs is what was read. Plugins',
-//! projects' and authored packages arrive in later stages and are refused by name until then.
+//! folder. Links are refused by one rule everywhere: `<config>/harnesses` itself when it is a
+//! link, the file and its folder, any folder on the path given that resolves into
+//! `<config>/harnesses`, and every component of every file a package reads (the registry's
+//! duties of Ratio's `Registry` trait). A package reads only its entry file and what that imports,
+//! through the loader, once, and is compiled from what was read. Plugins', projects' and authored
+//! packages arrive in later stages and are refused by name until then.
 
 use std::path::{Path, PathBuf};
 
-use imperium_engine::ratio::lang::{MemoryRegistry, PackageId, PackageName, RelPath, Source};
+use imperium_engine::ratio::lang::{
+    MemoryRegistry, PackageId, PackageName, Registry, RegistryError, RelPath, Source,
+};
 use imperium_engine::ratio::{Program, compile};
 
 /// The packages this build ships: `(package, file, source)`, from `harnesses/` at build time.
 const SHIPPED: &[(&str, &str, &str)] = include!(concat!(env!("OUT_DIR"), "/shipped_harnesses.rs"));
-
-/// The largest `.ratio` file read from disk.
-const MAX_FILE_BYTES: u64 = 1024 * 1024;
-/// The deepest folder a package is read from.
-const MAX_DEPTH: usize = 8;
-/// The most files one package is read from.
-const MAX_FILES: usize = 512;
 
 /// A package ready to run, and where it came from.
 #[derive(Debug, Clone)]
@@ -60,87 +57,103 @@ fn reparse(_metadata: &std::fs::Metadata) -> bool {
     false
 }
 
+#[cfg(unix)]
+fn hard_linked(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    metadata.nlink() > 1
+}
+
+#[cfg(not(unix))]
+fn hard_linked(_metadata: &std::fs::Metadata) -> bool {
+    false
+}
+
 fn package_id(source: Source, name: &str) -> Result<PackageId, String> {
     let name =
         PackageName::parse(name).map_err(|e| format!("`{name}` is not a package name: {e}"))?;
     Ok(PackageId::new(source, name))
 }
 
-/// Reads every `.ratio` file under `dir` into `registry` as files of `package`, refusing links.
-fn read_folder(
-    registry: &mut MemoryRegistry,
-    package: &PackageId,
-    dir: &Path,
-    prefix: &str,
-    depth: usize,
-    count: &mut usize,
-) -> Result<(), String> {
-    if depth > MAX_DEPTH {
-        return Err(format!("{} is nested too deep", dir.display()));
-    }
-    if is_link(dir) {
-        return Err(format!(
-            "{} is a link, which a package is never read through",
-            dir.display()
-        ));
-    }
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map_err(|e| format!("could not read {}: {e}", dir.display()))?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .collect();
-    entries.sort();
-    for path in entries {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if is_link(&path) {
-            return Err(format!(
-                "{} is a link, which a package is never read through",
-                path.display()
-            ));
-        }
-        let rel = if prefix.is_empty() {
-            name.clone()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        if path.is_dir() {
-            read_folder(registry, package, &path, &rel, depth + 1, count)?;
-        } else if path.extension().is_some_and(|x| x == "ratio") {
-            *count += 1;
-            if *count > MAX_FILES {
-                return Err(format!("{} has more than {MAX_FILES} files", dir.display()));
-            }
-            let size = std::fs::metadata(&path)
-                .map(|m| m.len())
-                .unwrap_or(u64::MAX);
-            if size > MAX_FILE_BYTES {
-                return Err(format!(
-                    "{} is larger than {MAX_FILE_BYTES} bytes",
-                    path.display()
-                ));
-            }
-            let bytes = std::fs::read(&path)
-                .map_err(|e| format!("could not read {}: {e}", path.display()))?;
-            let rel = RelPath::parse(&rel).map_err(|e| format!("{}: {e:?}", path.display()))?;
-            registry.add_file(package, rel, bytes);
-        }
-    }
-    Ok(())
+fn link_refused(path: &Path) -> String {
+    format!(
+        "{} is a link, which a harness is never loaded through",
+        path.display()
+    )
 }
 
-fn folder_package(source: Source, name: &str, dir: &Path) -> Result<MemoryRegistry, String> {
-    let id = package_id(source, name)?;
-    let mut registry = MemoryRegistry::new();
-    let mut count = 0;
-    read_folder(&mut registry, &id, dir, "", 0, &mut count)?;
-    registry.set_entry(
-        &id,
-        RelPath::parse("main.ratio").map_err(|e| format!("{e:?}"))?,
-    );
-    Ok(registry)
+/// `<config>/harnesses`, refused when it is itself a link (for a `user:` package and a path alike).
+fn harness_folder(config_dir: &Path) -> Result<PathBuf, String> {
+    let folder = config_dir.join("harnesses");
+    if is_link(&folder) {
+        return Err(link_refused(&folder));
+    }
+    Ok(folder)
+}
+
+/// One package on disk, read lazily through Ratio's loader: only its entry file and the files it
+/// imports are opened. Each file is opened one component at a time from the package's root,
+/// refusing links (and hard links), names that only match case-insensitively, and files over the
+/// loader's limit.
+struct DiskPackage {
+    id: PackageId,
+    root: PathBuf,
+    entry: RelPath,
+}
+
+impl DiskPackage {
+    fn open(&self, path: &RelPath, max_bytes: usize) -> Result<Vec<u8>, RegistryError> {
+        if is_link(&self.root) {
+            return Err(RegistryError::Link);
+        }
+        let mut at = self.root.clone();
+        for component in path.as_str().split('/') {
+            // The name on disk must be exactly this one, even on a case-insensitive file system.
+            let exact = std::fs::read_dir(&at)
+                .map_err(|_| RegistryError::Other)?
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_str() == Some(component));
+            if !exact {
+                return Err(RegistryError::NotFound);
+            }
+            at.push(component);
+            if is_link(&at) {
+                return Err(RegistryError::Link);
+            }
+        }
+        let metadata = std::fs::symlink_metadata(&at).map_err(|_| RegistryError::NotFound)?;
+        if !metadata.is_file() {
+            return Err(RegistryError::NotFound);
+        }
+        if hard_linked(&metadata) {
+            return Err(RegistryError::Link);
+        }
+        if metadata.len() > max_bytes as u64 {
+            return Err(RegistryError::TooLarge);
+        }
+        let bytes = std::fs::read(&at).map_err(|_| RegistryError::Other)?;
+        if bytes.len() > max_bytes {
+            return Err(RegistryError::TooLarge);
+        }
+        Ok(bytes)
+    }
+}
+
+impl Registry for DiskPackage {
+    fn find(&self, source: &Source, name: &PackageName) -> Result<Option<RelPath>, RegistryError> {
+        Ok((*source == self.id.source && *name == self.id.name).then(|| self.entry.clone()))
+    }
+
+    fn read(
+        &self,
+        package: &PackageId,
+        path: &RelPath,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, RegistryError> {
+        if *package != self.id {
+            return Err(RegistryError::NotFound);
+        }
+        self.open(path, max_bytes)
+    }
 }
 
 fn shipped_package(name: &str) -> Result<Option<MemoryRegistry>, String> {
@@ -161,7 +174,7 @@ fn shipped_package(name: &str) -> Result<Option<MemoryRegistry>, String> {
     Ok(Some(registry))
 }
 
-fn compiled(registry: &MemoryRegistry, name: &str, source: &str) -> Result<Resolved, String> {
+fn compiled(registry: &dyn Registry, name: &str, source: &str) -> Result<Resolved, String> {
     let program = compile(registry, name).map_err(|e| e.to_string())?;
     Ok(Resolved {
         program,
@@ -172,10 +185,15 @@ fn compiled(registry: &MemoryRegistry, name: &str, source: &str) -> Result<Resol
 /// A `user:` package: the user's folder when it has one, else the shipped package.
 fn user_package(name: &str, config_dir: &Path) -> Result<Option<Resolved>, String> {
     let qualified = format!("user:{name}");
-    let folder = config_dir.join("harnesses").join(name);
-    if folder.join("main.ratio").exists() || is_link(&folder) {
-        let registry = folder_package(Source::User, name, &folder)?;
-        return compiled(&registry, &qualified, "user").map(Some);
+    let package = config_dir.join("harnesses").join(name);
+    if package.exists() || is_link(&package) {
+        let folder = harness_folder(config_dir)?;
+        let disk = DiskPackage {
+            id: package_id(Source::User, name)?,
+            root: folder.join(name),
+            entry: RelPath::parse("main.ratio").map_err(|e| format!("{e:?}"))?,
+        };
+        return compiled(&disk, &qualified, "user").map(Some);
     }
     match shipped_package(name)? {
         Some(registry) => compiled(&registry, &qualified, "user (shipped)").map(Some),
@@ -193,6 +211,12 @@ fn std_package(name: &str) -> Result<Option<Resolved>, String> {
     compiled(&MemoryRegistry::new(), &format!("std:{name}"), "std").map(Some)
 }
 
+/// Whether `path` lies in `folder`, lexically or once resolved.
+fn within(path: &Path, folder: &Path, real_folder: Option<&Path>) -> bool {
+    path.starts_with(folder)
+        || real_folder.is_some_and(|real| path.canonicalize().is_ok_and(|p| p.starts_with(real)))
+}
+
 /// A package loaded by path: `user` trust only for a file whose canonical path is under
 /// `<config>/harnesses/`, `project` trust otherwise; links refused.
 fn path_package(path: &Path, config_dir: &Path) -> Result<Resolved, String> {
@@ -203,35 +227,27 @@ fn path_package(path: &Path, config_dir: &Path) -> Result<Resolved, String> {
         ));
     }
     let folder = config_dir.join("harnesses");
-    // A link at the file or its folder, or anywhere under the user's harness folder on the way
-    // to it, is refused before anything is read.
+    let real_folder = folder.canonicalize().ok();
     let parent = path.parent().ok_or("a harness file has a folder")?;
-    let mut lexically_under = Vec::new();
-    for ancestor in path.ancestors() {
-        if ancestor == folder.as_path() {
-            lexically_under.push(ancestor);
-            break;
-        }
-        lexically_under.push(ancestor);
+    // The file and its folder, and every folder on the path given that lies in (or resolves
+    // into) `<config>/harnesses`, the folder itself included.
+    if is_link(path) {
+        return Err(link_refused(path));
     }
-    let under_folder = path.starts_with(&folder);
-    let checked: Vec<&Path> = if under_folder {
-        lexically_under
-    } else {
-        vec![path, parent]
-    };
-    if let Some(link) = checked.iter().find(|p| is_link(p)) {
-        return Err(format!(
-            "{} is a link, which a harness is never loaded through",
-            link.display()
-        ));
+    for ancestor in path.ancestors().skip(1) {
+        let inside = ancestor == parent || within(ancestor, &folder, real_folder.as_deref());
+        if inside && is_link(ancestor) {
+            return Err(link_refused(ancestor));
+        }
     }
     let real = path
         .canonicalize()
         .map_err(|e| format!("the harness file {}: {e}", path.display()))?;
-    let trusted = folder
-        .canonicalize()
-        .is_ok_and(|real_folder| real.starts_with(real_folder));
+    let trusted = real_folder.as_ref().is_some_and(|f| real.starts_with(f));
+    if trusted {
+        // One rule for a linked `<config>/harnesses`, as for a `user:` package.
+        harness_folder(config_dir)?;
+    }
     let stem = real
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -241,20 +257,19 @@ fn path_package(path: &Path, config_dir: &Path) -> Result<Resolved, String> {
     } else {
         (Source::Project, "project")
     };
-    let id = package_id(source.clone(), &stem)?;
-    let mut registry = MemoryRegistry::new();
-    let mut count = 0;
-    let real_parent = real.parent().ok_or("a harness file has a folder")?;
-    read_folder(&mut registry, &id, real_parent, "", 0, &mut count)?;
     let entry = real
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    registry.set_entry(
-        &id,
-        RelPath::parse(&entry).map_err(|e| format!("{entry}: {e:?}"))?,
-    );
-    compiled(&registry, &format!("{label}:{stem}"), label)
+    let disk = DiskPackage {
+        id: package_id(source, &stem)?,
+        root: real
+            .parent()
+            .ok_or("a harness file has a folder")?
+            .to_path_buf(),
+        entry: RelPath::parse(&entry).map_err(|e| format!("{entry}: {e:?}"))?,
+    };
+    compiled(&disk, &format!("{label}:{stem}"), label)
 }
 
 /// Resolves what a run names as its harness: a package or the absolute path of a `.ratio` file.

@@ -21,10 +21,10 @@ use imperium_config::Paths;
 use imperium_protocol::PROTOCOL_VERSION;
 use imperium_protocol::jsonrpc::ErrorObject;
 use imperium_protocol::methods::{
-    EVAL_SANDBOX_PROTOCOL, EvalModel, EvalModelAlias, EvalOptions, EvalReply, EvalResult,
-    EvalSandboxMode, EvalVariant, SANDBOX_UNAVAILABLE, SessionDelete, SessionDeleteParams,
-    SessionEvalCreate, SessionEvalCreateParams, SessionEvalResult, SessionEvalResultParams,
-    SessionPromptPreview, SessionSend, SessionSendParams,
+    EVAL_HARNESS_PROTOCOL, EVAL_SANDBOX_PROTOCOL, EvalModel, EvalModelAlias, EvalOptions,
+    EvalReply, EvalResult, EvalSandboxMode, EvalVariant, SANDBOX_UNAVAILABLE, SessionDelete,
+    SessionDeleteParams, SessionEvalCreate, SessionEvalCreateParams, SessionEvalResult,
+    SessionEvalResultParams, SessionPromptPreview, SessionSend, SessionSendParams,
 };
 use imperium_protocol::session::{
     AgentEvent, Plan, ROOT_AGENT, SESSION_EVENT, SessionEvent, SessionEventParams,
@@ -315,6 +315,19 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
         let message = format!("{reason}: restart or upgrade the daemon");
         return Ok(refused(&args, &setup, message, sandbox, started));
     }
+    // A daemon older than Ratio harnesses drops `harness` and `model_aliases` unread and runs the
+    // native loop, which the run would report and score as the harness: refused here.
+    let wants_harness = setup.options.harness.is_some() || !setup.options.model_aliases.is_empty();
+    if wants_harness && !imperium_protocol::methods::runs_eval_harnesses(protocol) {
+        bail!(
+            "the daemon speaks protocol {}.{}, older than {}.{}, and would ignore --harness and \
+             --model-alias and run the native loop: restart or upgrade the daemon",
+            protocol.major,
+            protocol.minor,
+            EVAL_HARNESS_PROTOCOL.major,
+            EVAL_HARNESS_PROTOCOL.minor
+        );
+    }
     let created = match client.call::<SessionEvalCreate>(params).await {
         Ok(created) => created,
         Err(imperium_client::ClientError::Rpc(error)) if sandbox_unavailable(&error) => {
@@ -366,6 +379,14 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
         error = json!(
             "the daemon did not say where the run's commands ran (no `sandbox` in its result), \
              so they may have run on this machine: restart or upgrade the daemon"
+        );
+    }
+    // A run that asked for a harness and got a result without one did not run it.
+    if setup.options.harness.is_some() && result.harness.is_none() {
+        exit_reason = "error";
+        error = json!(
+            "the daemon did not report the harness it ran (no `harness` in its result), so the \
+             run may have used the native loop: restart or upgrade the daemon"
         );
     }
     let priced = setup.options.model.price_in.is_some() || setup.options.model.price_out.is_some();
