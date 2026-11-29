@@ -430,6 +430,10 @@ interface it needs from that plan, so the two meet at one seam:
   that granted it, revocable in Settings, listed per site) and `deny` (stored, refuses before
   asking). An `always` grant is either full (navigate, read and actions) or **read-only**
   (navigate and read; actions ask), which is what the `web.allow_domains` migration creates.
+  Here **actions** are exactly the classifier's write list ([D2](#decided-2026-11-29): navigate,
+  click, drag, type, key, form input, a new tab with a URL) minus navigate and a new tab with a
+  URL, that is click, drag, type, key and form input. The check runs for each `browser_batch`
+  item on its own, so a batch on a read-only site asks for every action item in it (N3).
 - **`allow_once` scope, a deliberate choice.** It covers the asking call and later calls in the
   same tab while that tab's top-level page stays on the same site. It ends when the tab navigates
   to another site, when the tab closes, or when the user takes over. It is not tied to one call
@@ -930,7 +934,9 @@ the permission store once it merges, except that `browser_*` calls stay judged o
     none; a project-layer entry is not migrated; running the daemon again migrates nothing new; a
     later edit of `web.allow_domains` adds no grant; on a migrated site navigation and reads run
     while a click asks, until the user widens the grant, after which the click runs (subject to
-    the guards and the classifier);
+    the guards and the classifier); N3: a `browser_batch` on a migrated site holding a click and
+    a drag asks for each of the two items on its own, and a batch of only reads and a navigation
+    on that site asks for none;
   - F7: the scripted classifier receives the full URL, query and path included, for
     `browser_navigate` and `browser_tab_new` (a navigation to
     `https://unknown.example/p/<text>?d=<text>` shows both parts in the classifier's request),
