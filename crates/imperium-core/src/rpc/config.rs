@@ -142,11 +142,14 @@ impl Connection {
                 if params.key == "isolation.tier" && params.value.as_str() == Some("container") {
                     self.refuse_on_server(server_features::CONTAINER_TIER)?;
                 }
-                // The phone listener and the OpenAI-compatible API are ways into this machine:
-                // setting or unsetting them is the user's own call, as `phone.*` and `api.*`
-                // are (judged on the decoded key; `workspaces.root`, routed above, is neither).
+                // Ways into this machine and settings that widen what agents may do: setting or
+                // unsetting one is the user's own call (`access::USER_ONLY_SETTINGS`, judged on
+                // the decoded key; `workspaces.root`, routed above, is none of them).
                 if super::access::user_only_setting(&params.key) {
                     self.user_only(&format!("change {}", params.key))?;
+                }
+                if super::access::widening_setting(&params.key) {
+                    self.user_only_widening(false, &format!("change {}", params.key))?;
                 }
                 crate::config::set(&self.state, params)
             }),
@@ -410,7 +413,9 @@ impl Connection {
                     })
                 })
             }
+            // Undoing an agent's change can put back what was removed: the user's own call.
             ConfigUndo::NAME => call::<ConfigUndo>(c.params.take(), |params: ConfigUndoParams| {
+                self.user_only_widening(false, "undo a change to the config")?;
                 crate::config_changes::undo(&self.state, params.id)
                     .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
             }),

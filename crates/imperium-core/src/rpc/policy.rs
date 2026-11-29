@@ -10,7 +10,9 @@ impl Connection {
             BudgetsGet::NAME => call::<BudgetsGet>(c.params.take(), |_: BudgetsGetParams| {
                 crate::budgets::get(&self.state)
             }),
+            // Budgets cap what agents spend: raising one is the user's own call.
             BudgetsSet::NAME => call::<BudgetsSet>(c.params.take(), |params| {
+                self.user_only_widening(false, "change the budgets")?;
                 crate::budgets::set(&self.state, params)
             }),
             BudgetsUsage::NAME => call::<BudgetsUsage>(c.params.take(), |params| {
@@ -21,10 +23,14 @@ impl Connection {
                     crate::permissions::get(&self.state)
                 })
             }
+            // The permission rules say what agents may do without asking: changing them is the
+            // user's own call, never an agent's command that holds the token.
             PermissionsSet::NAME => call::<PermissionsSet>(c.params.take(), |params| {
+                self.user_only_widening(false, "change the permission rules")?;
                 crate::permissions::set(&self.state, params)
             }),
             PermissionsAddRule::NAME => call::<PermissionsAddRule>(c.params.take(), |params| {
+                self.user_only_widening(false, "add a permission rule")?;
                 crate::permissions::add_rule(&self.state, params)
             }),
             InitiativeGet::NAME => call::<InitiativeGet>(c.params.take(), |params| {
@@ -69,6 +75,11 @@ impl Connection {
             }),
             ApprovalRespond::NAME => {
                 call::<ApprovalRespond>(c.params.take(), |params: ApprovalRespondParams| {
+                    // Approving is the user's own call, or a paired phone's (its `approve`
+                    // scope); declining narrows, so anyone may.
+                    if params.approve {
+                        self.user_only_widening(true, "approve a request")?;
+                    }
                     // A paired phone may approve or decline a reply, not write its text.
                     if params.text.is_some() && self.allowed.is_some() {
                         return Err(ErrorObject::new(

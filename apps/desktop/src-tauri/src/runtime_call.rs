@@ -11,8 +11,16 @@
 //!   `mcp.test`, `mcp.login`, `mcp.logout`): a connector is a command the daemon runs or a URL it
 //!   sends a keychain secret to;
 //! - a plugin's secrets (`plugins.set_secret`, `plugins.delete_secret`);
-//! - `config.set` of a `phone.…`, `api.…` or `terminal.…` setting from the settings list, and of
-//!   no other key.
+//! - every answer or change that approves, escalates or widens what agents may do: allowing a
+//!   permission request (`session.respond`), approving a request (`approvals.respond`), a
+//!   session's permission mode (`session.control` `set_permission_mode`), the permission rules
+//!   (`permissions.set`, `permissions.add_rule`), the budgets (`budgets.set`), undoing an agent's
+//!   change (`config.undo`), an environment's rules and its persistent agents
+//!   (`environments.create`, `update`, `agent_create`, `agent_update`);
+//! - `config.set` of a `phone.…`, `api.…` or `terminal.…` setting, or of one that widens what
+//!   agents may do (`permissions.…`, `isolation.…`, the trusted projects, plugin folders and
+//!   switched-off plugins, `web.allow_domains`, the GitHub auto-fix and auto-merge switches), and
+//!   of no other key.
 //!
 //! Only the main window and the detached panels may call this command, and only for those.
 
@@ -24,7 +32,7 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 14] = [
+const METHODS: [&str; 25] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
@@ -39,15 +47,41 @@ const METHODS: [&str; 14] = [
     "mcp.logout",
     "plugins.set_secret",
     "plugins.delete_secret",
+    "approvals.respond",
+    "session.respond",
+    "session.control",
+    "permissions.set",
+    "permissions.add_rule",
+    "budgets.set",
+    "config.undo",
+    "environments.create",
+    "environments.update",
+    "environments.agent_create",
+    "environments.agent_update",
 ];
 /// How long the daemon may take to answer (it starts the work and answers at once).
 const LIMIT: Duration = Duration::from_secs(60);
 
-/// Whether `key` is a setting the daemon lets only the user change: the phone listener and the
-/// OpenAI-compatible API (`user_only_setting` in imperium-core's `rpc/access.rs`) and the
-/// terminal settings (`is_terminal_setting` in its `rpc/config.rs`).
+/// Whether `key` is a setting the daemon lets only the user change: imperium-core's
+/// `ACCESS_SETTINGS` and `WIDENING_SETTINGS` (`rpc/access.rs`) and the terminal settings
+/// (`is_terminal_setting` in its `rpc/config.rs`).
 fn user_only_setting(key: &str) -> bool {
-    ["phone", "api", "terminal"].iter().any(|group| {
+    [
+        "phone",
+        "api",
+        "terminal",
+        "permissions",
+        "isolation",
+        "mcp.trusted_projects",
+        "extensions.plugin_dirs",
+        "extensions.disabled_plugins",
+        "web.allow_domains",
+        "github.autofix.push",
+        "github.autofix.comment",
+        "github.automerge.allowed",
+    ]
+    .iter()
+    .any(|group| {
         key == *group
             || key
                 .strip_prefix(group)
@@ -112,6 +146,10 @@ mod tests {
             "mcp.test",
             "mcp.login",
             "plugins.set_secret",
+            "session.respond",
+            "approvals.respond",
+            "permissions.add_rule",
+            "environments.agent_update",
         ] {
             assert!(allowed(method, &serde_json::json!({})), "{method}");
         }
@@ -119,6 +157,9 @@ mod tests {
             "phone.bind",
             "api.openai_compatible.allow_lan",
             "terminal.shell",
+            "permissions.mode",
+            "isolation.tier",
+            "extensions.plugin_dirs",
         ] {
             let params = serde_json::json!({"key": key, "value": null});
             assert!(allowed("config.set", &params), "{key}");

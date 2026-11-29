@@ -157,7 +157,7 @@ export function pluginsApi(client: Caller, environment: string | null, user: Cal
       client.call<PluginsSetEnabledResult>("plugins.set_enabled", env ? { name, enabled, environment: env } : { name, enabled }),
     uninstall: (name: string, deleteSecrets: boolean): Promise<PluginsUninstallResult> =>
       client.call<PluginsUninstallResult>("plugins.uninstall", { name, delete_secrets: deleteSecrets }),
-    undo: (id: number): Promise<ConfigUndoResult> => client.call<ConfigUndoResult>("config.undo", { id }),
+    undo: (id: number): Promise<ConfigUndoResult> => user.call<ConfigUndoResult>("config.undo", { id }),
     /** Write-only: the value goes to the daemon and is never read back. */
     setSecret: (name: string, variable: string, value: string): Promise<PluginsSecretResult> =>
       user.call<PluginsSecretResult>("plugins.set_secret", { name, variable, value }),
