@@ -703,6 +703,8 @@ async fn pull_requests_follow_the_rules_and_refuse_repository_transports() {
     for (key, value) in [
         ("core.sshCommand", "touch marker"),
         ("protocol.ext.allow", "always"),
+        ("http.sslVerify", "false"),
+        ("remote.origin.proxy", "http://127.0.0.1:9"),
     ] {
         git(&dir, &["config", key, value]);
         let refused = call(
