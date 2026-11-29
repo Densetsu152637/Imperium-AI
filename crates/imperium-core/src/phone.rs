@@ -3,19 +3,23 @@
 //! paired devices, restricted to the methods their scopes allow.
 //!
 //! Pairing gives each phone a random token; only its SHA-256 is stored, in
-//! `<data>/devices.json`, and either side can revoke it. The listener does not add encryption:
-//! bind it to a private overlay address (Tailscale, ZeroTier, WireGuard) to use the phone away
-//! from home, or to a trusted LAN.
+//! `<data>/devices.json`, and either side can revoke it. A pairing code survives only a few
+//! wrong guesses: after [`MAX_PAIR_FAILURES`] every outstanding code is withdrawn.
+//!
+//! The listener speaks plain HTTP and WebSocket: it adds no encryption of its own
+//! (docs/plans/phone-transport.md). So it binds only loopback addresses unless `phone.allow_lan`
+//! is set; a phone reaches it through an encrypting proxy such as `tailscale serve`, which
+//! terminates HTTPS on the tailnet and forwards to the loopback port.
 
 use imperium_api::encoding::hex;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::Router;
-use axum::extract::State;
 use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -27,7 +31,10 @@ use tokio::net::TcpListener;
 
 use crate::{Connection, DaemonState};
 
-const CODE_LIFETIME: Duration = Duration::from_secs(300);
+const CODE_LIFETIME: Duration = Duration::from_secs(120);
+/// Wrong pairing codes tolerated before every outstanding code is withdrawn. An eight-digit code
+/// then falls to a guesser with odds of at most 5 in 10^8 per code issued.
+pub const MAX_PAIR_FAILURES: u32 = 5;
 const PHONE_APP: &str = include_str!("phone.html");
 const TOKEN_SUBPROTOCOL_PREFIX: &str = "imperium.token.";
 
@@ -56,12 +63,118 @@ struct Device {
     paired_at: String,
 }
 
+/// Outstanding pairing codes and the wrong guesses made against them.
+#[derive(Debug, Default)]
+struct Codes {
+    live: Vec<(String, Instant)>,
+    /// Wrong codes since the last success or withdrawal.
+    failures: u32,
+}
+
+/// Why a pairing attempt failed.
+#[derive(Debug)]
+enum PairRefusal {
+    Wrong,
+    /// This wrong code reached [`MAX_PAIR_FAILURES`]: the code was withdrawn.
+    Withdrawn,
+    Save(String),
+}
+
+impl std::fmt::Display for PairRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PairRefusal::Wrong => f.write_str("the code is wrong or has expired"),
+            PairRefusal::Withdrawn => f.write_str(
+                "too many wrong codes: every pairing code was withdrawn. Make a new one with \
+                 `imperium phone pair`",
+            ),
+            PairRefusal::Save(error) => f.write_str(error),
+        }
+    }
+}
+
+/// Whether `ip` is in Tailscale's ranges (100.64.0.0/10, fd7a:115c:a1e0::/48), where WireGuard
+/// usually encrypts the link. 100.64.0.0/10 is also carrier-grade NAT space, so this softens a
+/// warning; it never stands in for encryption.
+pub(crate) fn tailscale_range(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            a == 100 && (64..128).contains(&b)
+        }
+        IpAddr::V6(v6) => {
+            let [a, b, c, ..] = v6.segments();
+            a == 0xfd7a && b == 0x115c && c == 0xa1e0
+        }
+    }
+}
+
+/// Whether a request's `Host` names this listener the way a phone does: an IP literal,
+/// `localhost`, or a Tailscale name (`*.ts.net`, as `tailscale serve` forwards it). Any other
+/// name is a page in a browser that rebound its own domain to this address (DNS rebinding).
+fn host_allowed(headers: &HeaderMap) -> bool {
+    let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let host = host.trim().to_ascii_lowercase();
+    // `[v6]` or `[v6]:port`.
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest.split_once(']').is_some_and(|(ip, port)| {
+            ip.parse::<std::net::Ipv6Addr>().is_ok()
+                && (port.is_empty()
+                    || port
+                        .strip_prefix(':')
+                        .is_some_and(|p| p.parse::<u16>().is_ok()))
+        });
+    }
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if port.parse::<u16>().is_ok() => name,
+        Some(_) => return false,
+        None => host.as_str(),
+    };
+    let name = name.strip_suffix('.').unwrap_or(name);
+    name.parse::<std::net::Ipv4Addr>().is_ok()
+        || name == "localhost"
+        || name
+            .strip_suffix(".ts.net")
+            .is_some_and(|label| !label.is_empty())
+}
+
 /// Paired devices and pending pairing codes.
 #[derive(Debug)]
 pub struct Devices {
     path: PathBuf,
     devices: Mutex<Vec<Device>>,
-    codes: Mutex<Vec<(String, Instant)>>,
+    codes: Mutex<Codes>,
+}
+
+/// The address the phone listener may bind: a loopback address, or any address when
+/// `allow_lan` is set. The listener is unencrypted, so anything else is refused.
+pub(crate) fn listen_address(bind: &str, allow_lan: bool) -> Result<SocketAddr, String> {
+    let bind = bind.trim();
+    let address = match bind.strip_prefix("localhost:") {
+        Some(port) => port
+            .parse::<u16>()
+            .map(|port| SocketAddr::new(IpAddr::from([127, 0, 0, 1]), port))
+            .map_err(|error| format!("phone.bind {bind:?}: {error}"))?,
+        None => bind.parse::<SocketAddr>().map_err(|error| {
+            format!(
+                "phone.bind {bind:?} is not an address and port such as 127.0.0.1:7681: {error}"
+            )
+        })?,
+    };
+    if !address.ip().is_loopback() && !allow_lan {
+        return Err(format!(
+            "refusing to serve phones on {address}: the phone listener is not encrypted, so \
+             pairing codes, device tokens and session contents would cross the network in the \
+             clear. Bind a loopback address and reach it through an encrypting proxy such as \
+             `tailscale serve`, or set phone.allow_lan = true to accept the risk"
+        ));
+    }
+    Ok(address)
 }
 
 fn random_hex(bytes: usize) -> String {
@@ -79,7 +192,7 @@ impl Devices {
         Devices {
             path,
             devices: Mutex::new(devices),
-            codes: Mutex::new(Vec::new()),
+            codes: Mutex::new(Codes::default()),
         }
     }
 
@@ -91,30 +204,57 @@ impl Devices {
         std::fs::write(&self.path, text)
     }
 
-    /// A new one-time pairing code, valid for five minutes.
+    /// A new one-time pairing code, valid for two minutes. It replaces any earlier code, so at
+    /// most one is ever live and a guesser never has more than one target.
     pub fn new_code(&self) -> PairingCode {
         let mut number = [0u8; 4];
         getrandom::fill(&mut number).expect("the OS random source is available");
         let code = format!("{:08}", u32::from_le_bytes(number) % 100_000_000);
         let mut codes = self.codes.lock().unwrap_or_else(PoisonError::into_inner);
-        codes.retain(|(_, expires)| *expires > Instant::now());
-        codes.push((code.clone(), Instant::now() + CODE_LIFETIME));
+        codes.live = vec![(code.clone(), Instant::now() + CODE_LIFETIME)];
+        // Guesses at the replaced code say nothing about this one.
+        codes.failures = 0;
         PairingCode {
             code,
             expires_in_s: CODE_LIFETIME.as_secs(),
         }
     }
 
-    /// Exchanges a valid code for a device token (returned once, never stored).
+    /// Exchanges a valid code for a device token (returned once, never stored). After
+    /// [`MAX_PAIR_FAILURES`] wrong codes every outstanding code is withdrawn, so guessing one is
+    /// hopeless; a new one comes from `imperium phone pair`.
     pub fn pair(&self, code: &str, name: &str) -> Result<(String, String), String> {
+        self.try_pair(code, name)
+            .map_err(|refusal| refusal.to_string())
+    }
+
+    fn try_pair(&self, code: &str, name: &str) -> Result<(String, String), PairRefusal> {
         {
             let mut codes = self.codes.lock().unwrap_or_else(PoisonError::into_inner);
-            let before = codes.len();
-            codes.retain(|(candidate, expires)| candidate != code || *expires <= Instant::now());
-            if codes.len() == before {
-                return Err("the code is wrong or has expired".into());
+            let now = Instant::now();
+            codes.live.retain(|(_, expires)| *expires > now);
+            if codes.live.is_empty() {
+                return Err(PairRefusal::Wrong);
             }
-            codes.retain(|(_, expires)| *expires > Instant::now());
+            // Every live code is compared, each in constant time, so timing says nothing about
+            // how close a guess was.
+            let mut matched = None;
+            for (at, (candidate, _)) in codes.live.iter().enumerate() {
+                if constant_time_eq::constant_time_eq(candidate.as_bytes(), code.as_bytes()) {
+                    matched = Some(at);
+                }
+            }
+            let Some(at) = matched else {
+                codes.failures += 1;
+                if codes.failures >= MAX_PAIR_FAILURES {
+                    codes.live.clear();
+                    codes.failures = 0;
+                    return Err(PairRefusal::Withdrawn);
+                }
+                return Err(PairRefusal::Wrong);
+            };
+            codes.live.remove(at);
+            codes.failures = 0;
         }
         let token = random_hex(32);
         let device = Device {
@@ -127,7 +267,8 @@ impl Devices {
         let id = device.id.clone();
         let mut devices = self.devices.lock().unwrap_or_else(PoisonError::into_inner);
         devices.push(device);
-        self.save(&devices).map_err(|error| error.to_string())?;
+        self.save(&devices)
+            .map_err(|error| PairRefusal::Save(error.to_string()))?;
         Ok((id, token))
     }
 
@@ -182,7 +323,11 @@ pub(crate) async fn serve(listener: TcpListener, daemon: Arc<DaemonState>) -> st
         .route("/pair", post(pair))
         .route("/rpc", get(upgrade))
         .with_state(daemon);
-    axum::serve(listener, app).await
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
 }
 
 /// Binds `address` and serves phones there in the background.
@@ -209,13 +354,49 @@ struct PairResponse {
     token: String,
 }
 
+/// The refusal for a request whose `Host` is not one a phone uses ([`host_allowed`]).
+fn misdirected() -> Response {
+    (
+        StatusCode::MISDIRECTED_REQUEST,
+        "this listener answers only to an IP address, localhost or a *.ts.net name",
+    )
+        .into_response()
+}
+
 async fn pair(
     State(daemon): State<Arc<DaemonState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     axum::Json(request): axum::Json<PairRequest>,
 ) -> Response {
-    match daemon.devices().pair(request.code.trim(), &request.name) {
+    if !host_allowed(&headers) {
+        return misdirected();
+    }
+    match daemon
+        .devices()
+        .try_pair(request.code.trim(), &request.name)
+    {
         Ok((device_id, token)) => axum::Json(PairResponse { device_id, token }).into_response(),
-        Err(message) => (StatusCode::FORBIDDEN, message).into_response(),
+        Err(refusal) => {
+            if matches!(refusal, PairRefusal::Withdrawn) {
+                let header = |name: &str| {
+                    headers
+                        .get(name)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("")
+                        .chars()
+                        .take(200)
+                        .collect::<String>()
+                };
+                tracing::warn!(
+                    %peer,
+                    host = %header("host"),
+                    forwarded_for = %header("x-forwarded-for"),
+                    "too many wrong phone pairing codes; the outstanding code was withdrawn"
+                );
+            }
+            (StatusCode::FORBIDDEN, refusal.to_string()).into_response()
+        }
     }
 }
 
@@ -224,6 +405,9 @@ async fn upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
+    if !host_allowed(&headers) {
+        return misdirected();
+    }
     let from_header = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -293,5 +477,138 @@ mod tests {
         assert_eq!(reloaded.list()[0].name, "Pixel 9");
         assert!(reloaded.revoke(&id).unwrap());
         assert!(reloaded.allowed(&token).is_none());
+    }
+
+    fn host(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, value.parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn only_addresses_localhost_and_tailscale_names_are_answered() {
+        for value in [
+            "127.0.0.1:7681",
+            "100.101.102.103:7681",
+            "192.168.1.20",
+            "[::1]:7681",
+            "[fd7a:115c:a1e0::1]",
+            "localhost:7681",
+            "LOCALHOST",
+            "laptop.tail1234.ts.net",
+            "laptop.tail1234.ts.net.:443",
+        ] {
+            assert!(host_allowed(&host(value)), "{value}");
+        }
+        for value in [
+            "attacker.example:7681",
+            "localhost.attacker.example",
+            "ts.net",
+            ".ts.net",
+            "laptop.ts.net.attacker.example",
+            "127.0.0.1:notaport",
+            "[::1",
+            "laptop",
+        ] {
+            assert!(!host_allowed(&host(value)), "{value}");
+        }
+        assert!(!host_allowed(&HeaderMap::new()), "no Host at all");
+    }
+
+    #[test]
+    fn tailscale_ranges_are_recognised() {
+        for ip in ["100.64.0.1", "100.127.255.254", "fd7a:115c:a1e0::5"] {
+            assert!(tailscale_range(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "100.63.0.1",
+            "100.128.0.1",
+            "192.168.1.2",
+            "fd7a:115c:a1e1::5",
+        ] {
+            assert!(!tailscale_range(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    /// A guess that is none of `live`.
+    fn wrong(live: &[&str]) -> String {
+        (0u32..)
+            .map(|guess| format!("{guess:08}"))
+            .find(|candidate| !live.contains(&candidate.as_str()))
+            .unwrap()
+    }
+
+    #[test]
+    fn guessing_a_pairing_code_withdraws_every_code_after_a_few_tries() {
+        let dir = tempfile::tempdir().unwrap();
+        let devices = Devices::load(dir.path().join("devices.json"));
+        let first = devices.new_code().code;
+        let guess = wrong(&[first.as_str()]);
+        for _ in 1..MAX_PAIR_FAILURES {
+            assert!(devices.pair(&guess, "guess").is_err());
+        }
+        // One wrong guess short of the limit the right code still pairs, and that resets the
+        // count.
+        assert!(devices.pair(&first, "Pixel 9").is_ok());
+        let second = devices.new_code().code;
+        let guess = wrong(&[second.as_str()]);
+        for _ in 1..MAX_PAIR_FAILURES {
+            assert!(devices.pair(&guess, "guess").is_err());
+        }
+        // The guess that reaches the limit withdraws the code, so the right one no longer pairs.
+        let refused = devices.pair(&guess, "guess").unwrap_err();
+        assert!(refused.contains("too many wrong codes"), "{refused}");
+        assert!(devices.pair(&second, "Pixel 9").is_err());
+        // A new code works.
+        let fresh = devices.new_code().code;
+        assert!(devices.pair(&fresh, "Pixel 9").is_ok());
+        assert_eq!(devices.list().len(), 2);
+    }
+
+    #[test]
+    fn a_new_code_replaces_the_one_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let devices = Devices::load(dir.path().join("devices.json"));
+        let mut first = devices.new_code().code;
+        let mut second = devices.new_code().code;
+        // Two draws can match (one in 10^8); draw again so the test says something.
+        while second == first {
+            first = second;
+            second = devices.new_code().code;
+        }
+        assert!(
+            devices.pair(&first, "old").is_err(),
+            "the earlier code is gone"
+        );
+        assert!(devices.pair(&second, "Pixel 9").is_ok());
+        assert_eq!(devices.list().len(), 1);
+    }
+
+    #[test]
+    fn the_listener_binds_loopback_only_unless_the_network_is_allowed() {
+        for bind in [
+            "127.0.0.1:7681",
+            "[::1]:7681",
+            "localhost:7681",
+            " 127.0.0.1:0 ",
+        ] {
+            let address = listen_address(bind, false).unwrap();
+            assert!(address.ip().is_loopback(), "{bind}");
+        }
+        for bind in [
+            "0.0.0.0:7681",
+            "[::]:7681",
+            "192.168.1.20:7681",
+            "100.101.102.103:7681",
+        ] {
+            let refused = listen_address(bind, false).unwrap_err();
+            assert!(refused.contains("phone.allow_lan"), "{bind}: {refused}");
+            assert!(listen_address(bind, true).is_ok(), "{bind}");
+        }
+        assert!(listen_address("phone.example:7681", true).is_err());
+        assert!(
+            listen_address("127.0.0.1", false).is_err(),
+            "a port is needed"
+        );
     }
 }
