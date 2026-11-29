@@ -13,7 +13,12 @@ which only the SHA-256 is stored in `<data>/devices.json` with the device's name
 Paired connections are limited to their scopes (`read`: listing sessions, schedules,
 approvals, and projects, following sessions, the pet; `approve`: answering approvals and
 patting the pet); anything else is refused with error `-32005`. `imperium phone devices` and
-`imperium phone revoke <id>` list and unpair phones; a revoked token cannot reconnect. The
+`imperium phone revoke <id>` list and unpair phones; a revoked token cannot reconnect.
+`phone.pair`, `phone.devices` and `phone.revoke`, and `config.set` of `phone.bind`, are
+answered only to a process of the user's own on the local socket (the `imperium` command run
+from the user's own terminal; never an agent's command, a hook, an MCP server, a loopback TCP
+client, a client forwarded over SSH, a paired phone, or anyone on a server), with `-32005`
+otherwise: a pairing code is a way into the machine. The
 listener adds no encryption of its own, so for use away from home bind it to a private overlay
 network (Tailscale, ZeroTier, WireGuard), which encrypts the traffic; on a LAN it is as private
 as that network. Not yet: QR pairing, Noise key exchange and end-to-end encryption, mDNS, the

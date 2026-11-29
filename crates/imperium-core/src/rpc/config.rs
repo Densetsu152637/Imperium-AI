@@ -58,6 +58,12 @@ impl Connection {
                 if params.key == "isolation.tier" && params.value.as_str() == Some("container") {
                     self.refuse_on_server(server_features::CONTAINER_TIER)?;
                 }
+                // The phone listener and the OpenAI-compatible API are ways into this machine:
+                // setting or unsetting them is the user's own call, as `phone.*` and `api.*`
+                // are (judged on the decoded key; `workspaces.root`, routed above, is neither).
+                if super::access::user_only_setting(&params.key) {
+                    self.user_only(&format!("change {}", params.key))?;
+                }
                 crate::config::set(&self.state, params)
             }),
             PersonalitiesList::NAME => {
