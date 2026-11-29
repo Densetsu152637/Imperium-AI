@@ -151,9 +151,9 @@ async fn the_github_token_is_absent_from_an_auto_fix_runs_journal_notifications_
         )
         .await
         .unwrap();
-    // GitHub's reply to the next request (the failed check's log) is an error that echoes the
-    // token it was sent.
-    fake.fail_next(500);
+    // GitHub's reply to the failed check's log request is an error that echoes the token it was
+    // sent. (The fork check's request comes first and is answered normally.)
+    fake.fail_next_to("/logs", 500);
 
     let prompts = Arc::new(Mutex::new(Vec::new()));
     let model = fake_model(Arc::clone(&prompts)).await;

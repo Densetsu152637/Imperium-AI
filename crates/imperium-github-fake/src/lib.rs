@@ -103,6 +103,8 @@ struct World {
     mutations: Vec<(String, Value)>,
     rate_limit: Option<RateLimitReply>,
     fail_status: Option<u16>,
+    /// When set, `fail_status` answers only the next request whose path contains this text.
+    fail_path: Option<String>,
     /// `(cost, remaining, seconds until reset)` reported with every GraphQL reply.
     graphql_cost: (u32, u32, u64),
     next_id: u64,
@@ -377,6 +379,12 @@ impl FakeGithub {
         world.next_id
     }
 
+    /// Sets the commit GitHub reports as the pull request's head, keeping its checks: for a test
+    /// whose real `origin` moved without a push through the fake.
+    pub fn set_head_sha(&self, repo: &str, number: u64, sha: &str) {
+        self.with_pr(repo, number, |pr| pr.head_sha = sha.to_string());
+    }
+
     /// Moves the head to `sha` and drops its checks, as a push does.
     pub fn force_push(&self, repo: &str, number: u64, sha: &str) {
         self.with_pr(repo, number, |pr| {
@@ -396,7 +404,17 @@ impl FakeGithub {
 
     /// Answers the next request with this status (for example 502) and a short error body.
     pub fn fail_next(&self, status: u16) {
-        self.w().fail_status = Some(status);
+        let mut world = self.w();
+        world.fail_path = None;
+        world.fail_status = Some(status);
+    }
+
+    /// Answers the next request whose path contains `path` with this status and a short error
+    /// body, letting every other request through.
+    pub fn fail_next_to(&self, path: &str, status: u16) {
+        let mut world = self.w();
+        world.fail_path = Some(path.to_string());
+        world.fail_status = Some(status);
     }
 
     /// Sends the next `PrStatus` reply after `delay`, with the state it had when it was asked:
@@ -471,7 +489,12 @@ fn admit(
         operation,
         authorized,
     });
-    if let Some(status) = world.fail_status.take() {
+    let fails_here = world
+        .fail_path
+        .as_deref()
+        .is_none_or(|path| uri.path().contains(path));
+    if fails_here && let Some(status) = world.fail_status.take() {
+        world.fail_path = None;
         // Like a server that echoes the request it could not serve: the client must scrub it.
         let message = format!("server error (Authorization: Bearer {})", world.token);
         return Some(reply(status, json!({"message": message})));
