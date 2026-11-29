@@ -289,9 +289,9 @@ impl DaemonState {
                 return Err(TerminalError::SessionLimit);
             }
         }
-        // The shell starts in the folder as people write it: `cmd.exe` takes a verbatim
-        // `\?\`\?C:\...` working folder (what the canonical root is on Windows) for a UNC path,
-        // refuses it and starts in the Windows folder instead.
+        // The shell starts in the folder as people write it: `cmd.exe` takes the verbatim
+        // (`\\?\C:\...`) working folder, which is what the canonical root is on Windows,
+        // for a UNC path, refuses it and starts in the Windows folder instead.
         let cwd = PathBuf::from(imperium_tools::plain_path(workspace.root()));
         let folders: Vec<PathBuf> = workspace
             .roots()
