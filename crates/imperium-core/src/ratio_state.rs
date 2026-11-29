@@ -205,7 +205,7 @@ mod tests {
         assert_eq!(journal.batches("root"), vec![batch]);
         assert!(
             dir.path()
-                .join("s1.agents/root/ratio-store.jsonl")
+                .join("s1.agents/ratio-store.root.jsonl")
                 .is_file()
         );
         let head = Head {
