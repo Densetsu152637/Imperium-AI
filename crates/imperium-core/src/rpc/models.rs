@@ -27,6 +27,57 @@ impl Connection {
             ModelConfig::NAME => call::<ModelConfig>(c.params.take(), |_: ModelConfigParams| {
                 Ok(crate::model_config::config(&self.state))
             }),
+            // A saved `extra_args` is a command-line tail the daemon starts a model server with
+            // (models.toml): only a person's own process on the local socket may change it.
+            ModelSetConfig::NAME
+                if c.params.as_ref().is_some_and(|params| {
+                    serde_json::from_value::<ModelSetConfigParams>(params.clone()).is_ok_and(
+                        |params| {
+                            !params.dry_run
+                                && params
+                                    .local
+                                    .iter()
+                                    .any(|update| update.settings.extra_args.is_some())
+                        },
+                    )
+                }) =>
+            {
+                match self.peer {
+                    None => call::<ModelSetConfig>(c.params.take(), |_: ModelSetConfigParams| {
+                        Err(ErrorObject::new(
+                            codes::INVALID_PARAMS,
+                            super::config::USER_ONLY,
+                        ))
+                    }),
+                    peer => call_later::<ModelSetConfig, _>(
+                        c.params.take(),
+                        c.later,
+                        |params: ModelSetConfigParams| {
+                            let state = Arc::clone(&self.state);
+                            let daemon_pid = self.daemon_pid;
+                            async move {
+                                if !super::config::local_user(Arc::clone(&state), peer, daemon_pid)
+                                    .await
+                                {
+                                    return Err(ErrorObject::new(
+                                        codes::INVALID_PARAMS,
+                                        super::config::USER_ONLY,
+                                    ));
+                                }
+                                tokio::task::spawn_blocking(move || {
+                                    crate::model_config::set_config(&state, params).map_err(
+                                        |message| ErrorObject::new(codes::INVALID_PARAMS, message),
+                                    )
+                                })
+                                .await
+                                .map_err(|error| {
+                                    ErrorObject::new(codes::INTERNAL_ERROR, error.to_string())
+                                })?
+                            }
+                        },
+                    ),
+                }
+            }
             ModelSetConfig::NAME => {
                 call::<ModelSetConfig>(c.params.take(), |params: ModelSetConfigParams| {
                     crate::model_config::set_config(&self.state, params)
@@ -66,16 +117,17 @@ impl Connection {
                 let state = Arc::clone(&self.state);
                 async move { Ok(crate::onboarding::runtime_status(state).await) }
             }),
-            // Choosing the binary models are started with, and downloads, are a person's own
-            // calls: only a process of the user's own on the local socket makes them (not an
-            // agent's, a mod's, a phone's, or one over TCP). #330 overlaps here: keep this gate
-            // when it lands.
+            // Choosing the binary models are started with (a path, a build, or back to the
+            // installed runtime), and downloads, are a person's own calls: only a process of the
+            // user's own on the local socket makes them (not an agent's, a mod's, a phone's, or
+            // one over TCP).
             RuntimeSetServer::NAME => {
                 call_later::<RuntimeSetServer, _>(c.params.take(), c.later, |params| {
                     let state = Arc::clone(&self.state);
                     let peer = self.peer;
+                    let daemon_pid = self.daemon_pid;
                     async move {
-                        local_user(&state, peer, "choosing a llama-server").await?;
+                        local_user(&state, peer, daemon_pid, "choosing a llama-server").await?;
                         crate::onboarding::set_server(state, params).await
                     }
                 })
@@ -86,13 +138,14 @@ impl Connection {
                 |params: RuntimeInstallParams| {
                     let state = Arc::clone(&self.state);
                     let peer = self.peer;
+                    let daemon_pid = self.daemon_pid;
                     async move {
                         crate::onboarding::require_local_on(
                             &state,
                             "installing the llama.cpp runtime",
                         )?;
-                        local_user(&state, peer, "installing llama.cpp").await?;
-                        crate::onboarding::install_runtime(state, params.release).await
+                        local_user(&state, peer, daemon_pid, "installing llama.cpp").await?;
+                        crate::onboarding::install_runtime(state, params.release, params.pack).await
                     }
                 },
             ),
@@ -109,19 +162,32 @@ impl Connection {
                 |params: RuntimeUpdateParams| {
                     let state = Arc::clone(&self.state);
                     let peer = self.peer;
+                    let daemon_pid = self.daemon_pid;
                     async move {
                         crate::onboarding::require_local_on(
                             &state,
                             "updating the llama.cpp runtime",
                         )?;
-                        local_user(&state, peer, "updating llama.cpp").await?;
+                        local_user(&state, peer, daemon_pid, "updating llama.cpp").await?;
                         crate::llama_runtime::update(state, params.release).await
                     }
                 },
             ),
+            // A package manager's upgrade replaces the binary of the user's own llama-server:
+            // the user's own call too.
             RuntimeUpdateExternal::NAME => {
                 call_later::<RuntimeUpdateExternal, _>(c.params.take(), c.later, |_| {
-                    crate::llama_runtime::update_external(Arc::clone(&self.state))
+                    let state = Arc::clone(&self.state);
+                    let peer = self.peer;
+                    let daemon_pid = self.daemon_pid;
+                    async move {
+                        crate::onboarding::require_local_on(
+                            &state,
+                            "updating the llama.cpp runtime",
+                        )?;
+                        local_user(&state, peer, daemon_pid, "updating llama-server").await?;
+                        crate::llama_runtime::update_external(state).await
+                    }
                 })
             }
             HfFiles::NAME => call_later::<HfFiles, _>(c.params.take(), c.later, |params| {
@@ -166,24 +232,16 @@ impl Connection {
     }
 }
 
-/// Whether the caller is a person's own process on the local socket (see [`crate::peer`]); never
-/// on a server, over TCP, or from an agent's shell, a mod or a paired phone.
+/// Refuses `what` unless the caller is a person's own process on the local socket
+/// ([`super::config::local_user`]); never on a server, over TCP, or from an agent's shell, a mod
+/// or a paired phone.
 async fn local_user(
     state: &Arc<crate::DaemonState>,
     peer: Option<(u32, u64)>,
+    daemon_pid: u32,
     what: &str,
 ) -> Result<(), imperium_protocol::jsonrpc::ErrorObject> {
-    let may = match peer {
-        Some((pid, accepted_at)) => {
-            let daemon = Arc::clone(state);
-            tokio::task::spawn_blocking(move || {
-                crate::peer::may_grant(&daemon, pid, accepted_at).is_ok()
-            })
-            .await
-            .unwrap_or(false)
-        }
-        None => false,
-    };
+    let may = super::config::local_user(Arc::clone(state), peer, daemon_pid).await;
     if may {
         return Ok(());
     }

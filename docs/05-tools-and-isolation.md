@@ -78,9 +78,9 @@ request carries the same honest `User-Agent` (`Imperium/<version> (AI agent web 
 - *Who can change this.* The file tools never write `config.toml` and no app-config tool changes
   `[web]`. The agent floor makes an agent's direct `imperium config set|unset web.*` and
   `imperium secret set|delete` commands ask the user (also wrapped in a shell, or with
-  `--remote`). Under the policy tier that is a speed bump, not a boundary: a quoted executable
-  path containing spaces is not caught yet (the quote-aware tokenizer lands with PR #330), and a
-  shell write to `config.toml` is not checked. For real protection use the OS or container
+  `--remote`, a quoted executable path with spaces, or quoted or escaped words, which the floor
+  reads as a shell does). Under the policy tier that is a speed bump, not a boundary: a shell
+  write to `config.toml` is not checked. For real protection use the OS or container
   isolation tier, or an ask rule on `run_command`. Turning a provider on stays the user's
   decision.
 
@@ -1056,7 +1056,8 @@ acknowledged.
 approval, or unattended session's pre-approved tools lift it (plan mode refuses the call
 anyway). Each call it covers asks every time; in an unattended session (auto-fix, schedules,
 project agents) the request waits in the approval queue, with a notification, until the user
-answers:
+answers (see [what holds](#what-holds-and-what-is-a-speed-bump) below for what the command-text
+checks are and are not):
 
 - Commands that delete recursively or by force (`rm` with `-r`, `-R`, `-f`, `--recursive`,
   `--force` anywhere in its arguments; `rmdir` / `rd` / `del` / `erase` with `/s` or `/q`;
@@ -1098,6 +1099,80 @@ answers:
   ([06](06-extensibility.md#plugin-marketplaces)). Browsing, inspecting, listing, disabling and
   uninstalling, and `plugin secret set|delete`, do not ask. There is no command that approves a
   plugin; that is the desktop app's dialog alone.
+- `imperium runtime install|update|remove|use` (any backend, and `runtime vllm setup|remove`),
+  and `imperium config set|unset` of a `runtime.*` key that names a binary, a path, extra
+  arguments, a version, an image or the update policy (`custom_path`, `command`, `extra_args`,
+  `update_external`, `auto_install`, `find_existing`, `backend`, `version`, `docker_image`,
+  `wsl_distro`, or a whole `runtime` table): they download and install software or point the
+  daemon at a binary it will launch ([04](04-models-and-routing.md#runtimes)). Like every
+  floored call they ask in every permission mode, every time, and no allow rule or "always
+  this session" answer lifts it. This covers every backend, `runtime ncm use|install|remove|update`
+  and `runtime.ncm.*` included. `runtime status|candidates`, `runtime vllm status` and `runtime ncm
+  status` do not ask. The daemon refuses the same changes unless the caller is a process of the
+  user's own on the local socket (not a descendant of the daemon, not marked as one, never on a
+  server): `config.set` of those `runtime.*` keys (a null value, which unsets, included),
+  `runtime.set_server` (a path, or back to the installed runtime), `runtime.install`,
+  `runtime.update`, `runtime.update_external` (a package manager's upgrade, which replaces the
+  binary of the user's own `llama-server`), and `models.set_config` that saves any `extra_args`
+  (a dry run saves nothing and is not held back). So an agent, a mod, a phone or a client over TCP cannot make them even
+  by calling the RPC. The `imperium` command makes these changes through the daemon too:
+  `runtime install` (with `--pack` as `runtime.install`'s `pack`), `update` and `use` (a path,
+  `--build`, whose switch the daemon makes, or none) write nothing themselves, so a script, an
+  alias or a copied `imperium` an agent runs is refused by the daemon all the same.
+  `runtime vllm setup|remove` still run in the command's own process; they refuse when it or a
+  process it descends from carries the daemon's spawned mark (`IMPERIUM_SPAWNED_BY_DAEMON`),
+  which every command the daemon runs for an agent carries. That is a guard, not a boundary: a
+  process an agent starts outside its own tree, or a script that does what setup does, is not
+  seen. The desktop app's webview is a loopback TCP client, so its settings window,
+  the Local models panel's downloads, its *Update* of a package manager's install and "Use this
+  llama-server", and the model dialog's save make these calls through the app's own
+  `runtime_user_call` command, which sends them over the local socket (only the user-only calls,
+  these included, and `config.set` only of the runtime, phone, API and terminal settings and the
+  trusted projects; only from the app's own windows). `runtime.check_update` only
+  reads the latest release and stays open; `imperium runtime status` runs its daily, cached
+  check.
+- `imperium env set-runtime …`, which changes an environment's isolation and pulls images.
+- Arguments of `imperium` are read as a shell reads them (quotes, backslashes and `^` removed,
+  so `ins""tall` is `install`). Any segment that runs `imperium` and holds a character a shell
+  could build a word from (`$ ( ) { } * ? [ ] ! %VAR%`, a backtick, a PowerShell `@splat`), or
+  that runs it through `xargs` or `parallel`, asks outright: brace lists, globs, variables,
+  substitutions and `cmd` delayed expansion (`!X!`) are not read. Inside a closed single-quoted
+  span `$`, globs and `@` do not count (POSIX shells and PowerShell expand nothing there, so
+  `imperium run 'why?'` does not ask); `!` and `%VAR%` count everywhere, and a quoted span that
+  holds `;`, `&`, `|`, a bracket or a backtick asks, since the floor would split the line there.
+  A quoted argument is also read word by word (`cmd` does not group single quotes). `nohup`,
+  `setsid`, `watch`, `nice` and the like are unwrapped, and PowerShell's `.` operator is read
+  like `&`. A line that copies, links or aliases `imperium` (`cp`, `copy`, `Copy-Item`, `ln`,
+  `mklink`, `Set-Alias`, `New-Alias`) asks, since the copy would run under a name the floor does
+  not know. A quoted program path with spaces (`"C:\Program Files\Imperium\imperium.exe"`)
+  is one word.
+- A command whose program word the shell builds asks, whatever it is: a variable or substitution anywhere in it (`/bin/$(printf r)m`), a glob (`/bin/r?`, `imperi*`; the test commands `[` and `[[` are read), a brace list, or a PowerShell group whose answer is run (`& (Get-Command imperi*) …`; a plain subshell such as `(cd x && make)` is read as the commands in it). A shell's `-c` string (also `cmd /c` and `powershell -Command`) is read as written as well, so `bash -c "$(printf imp)erium …"` asks. Expected false asks: a program named through a glob or a variable, such as `./build/*.sh`, `$EDITOR file` or `"$(which tool)" …`, asks every time.
+- `imperium config set|unset mcp.trusted_projects` (or the whole `mcp` table) is **refused**
+  outright, not asked about, in every mode: trust gates which folders may start MCP servers
+  (and later language servers). It is read after removing quotes, escapes and PowerShell
+  backticks and expanding brace lists and globs. Known false positive: a read-only command that
+  names `imperium`, `config`, `set` or `unset` and the key together is refused too. The daemon's
+  `config.set` of it is likewise refused unless the caller is a process of the user's own on the
+  local socket.
+- Writing into the installed runtimes (`<data>/runtimes`) with a file tool is **refused**
+  without asking, in every mode, and so is writing into a llama.cpp build `runtime.update` put
+  beside a `llama-server` the user keeps outside Imperium's folders
+  ([04](04-models-and-routing.md#runtimes)). That is any build folder laid out as such an
+  update lays one out (`<parent>/b<digits>/bin/llama-server`), when the update installs it or
+  when `runtime.llamacpp.custom_path` names one at daemon start, so a folder of the user's own
+  named that way is guarded too: it holds the binary the daemon launches. A
+  command line that names either folder (`cp x <data>/runtimes/...`) asks every time. The
+  guard compares the absolute path as written: a path the shell builds (`$X/...`), a relative
+  one (`cd <data> && cp x runtimes/...`), `~` and `%APPDATA%` are not seen. In the OS and
+  container isolation tiers the update's build is also mounted read-only for every command, as
+  `<data>` is; while a guarded folder is missing those tiers refuse every command, so a guarded
+  build deleted by hand is noticed (it is guarded again, or not, when the daemon restarts).
+- Limits, stated (see the next paragraph): the floor reads command lines, not what an
+  interpreter or script runs
+  (`python -c "import subprocess; …"` is unseen); an agent's `run_command` that reads the
+  daemon's endpoint file could call the daemon RPC under the policy tier (a residual, see the
+  credential list above). A launch-time hash check of the runtime binary is not done: it is a
+  residual, on the roadmap as a manifest of the executable plus the libraries it loads.
 - Writing into the installed mods (`<config>/mods`) and the daemon's approvals file
   (`mod-approvals.json`), which a mod approval vouches for; and into the installed plugins
   (`<config>/plugins`), the marketplace clones (`<data>/marketplaces`) and the plugin records
@@ -1109,6 +1184,10 @@ answers:
   `id_ed25519*`, `id_ecdsa*`, `.npmrc`, `.pypirc`, `.netrc`, `mod-approvals.json`,
   `plugin-installs.json`, `plugin-migration.json`, `marketplaces.json`) or anything with a `.git` folder
   in its absolute path, such as a linked worktree's main repository's hooks.
+
+#### What holds, and what is a speed bump
+
+Under the `policy` tier the command-text part of the floor (the command lines it reads, `imperium` and its arguments included) is best effort: a speed bump against an agent's mistakes, not a boundary. A command obfuscated far enough (built by an interpreter or a script, or spelled in a way the reader does not take apart) can get past it. Stronger than the text floor are the daemon's own checks, which do not read command text, so no spelling trick gets past them: the runtime RPCs (`runtime.install`, `runtime.update`, `runtime.update_external`, `runtime.set_server`), `config.set` of the runtime binary keys, `mcp.trusted_projects` and the `terminal` settings, and `models.set_config` with `extra_args` are answered only to a process of the user's own on the local socket, and `imperium runtime vllm setup|remove` refuse in a process an agent's command started (`refuse_for_agents`). These are **guards, not boundaries**: both decide from the caller's process ancestry and the daemon's spawned mark, so they stop an agent's ordinary shell, but a process the agent detaches outside its own tree with the mark cleared (through WMI or the Task Scheduler, a double fork left under init, or, on Windows, a parent that has already exited) is not caught. The only boundary against an agent trying to evade them is the OS or container isolation tier, which the user has decided becomes the default where it is supported ([permissions plan, stage 0c](plans/permissions-claude-parity.md#stage-0c-the-os-tier-as-the-default)). A way past the text floor is a follow-up to fix, not a hole in that boundary.
 
 The floor is a **best-effort guard against an agent's mistakes, not a security boundary**: it
 reads the command line, so a script, an alias, or a program that deletes files itself passes

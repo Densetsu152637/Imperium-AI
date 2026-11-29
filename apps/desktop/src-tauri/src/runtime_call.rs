@@ -2,9 +2,12 @@
 //! agent's shell, a mod, a phone, or anything over TCP) go through the app's own connection to
 //! the daemon on that socket, not through the webview's own:
 //!
-//! - the Local models panel's downloads and its choice of `llama-server` (`runtime.install`,
-//!   `runtime.update`, `runtime.set_server`); the panel shows what will be downloaded (source,
-//!   size and SHA-256 digests) before it calls;
+//! - the Local models panel's downloads, its choice of `llama-server` and a package manager's
+//!   upgrade of the user's own (`runtime.install`, `runtime.update`, `runtime.set_server`,
+//!   `runtime.update_external`); the panel shows what will be downloaded (source, size and
+//!   SHA-256 digests) before it calls;
+//! - the model dialog's save of a local model's `extra_args` (`models.set_config`), a command-line
+//!   tail the daemon starts a model server with;
 //! - Settings → API (`api.set`, `api.token`), which turns the OpenAI-compatible API on, chooses
 //!   where it listens and which hosted models it serves, and shows or rotates its token;
 //! - the Connectors window's changes (`mcp.save`, `mcp.install`, `mcp.set_enabled`, `mcp.remove`,
@@ -13,15 +16,17 @@
 //! - a plugin's secrets (`plugins.set_secret`, `plugins.delete_secret`);
 //! - every answer or change that approves, escalates or widens what agents may do: allowing a
 //!   permission request (`session.respond`), answering an agent's questions (`session.answer`),
-//!   approving a request (`approvals.respond`), a
-//!   session's permission mode (`session.control` `set_permission_mode`), the permission rules
-//!   (`permissions.set`, `permissions.add_rule`), the budgets (`budgets.set`), undoing an agent's
-//!   change (`config.undo`), an environment's rules and its persistent agents
-//!   (`environments.create`, `update`, `agent_create`, `agent_update`);
-//! - `config.set` of a `phone.…`, `api.…` or `terminal.…` setting, or of one that widens what
-//!   agents may do (`permissions.…`, `isolation.…`, the trusted projects, plugin folders and
-//!   switched-off plugins, `web.allow_domains`, the GitHub auto-fix and auto-merge switches), and
-//!   of no other key.
+//!   approving a request (`approvals.respond`), a session's permission mode (`session.control`
+//!   `set_permission_mode`), a session in an environment whose own permissions allow more
+//!   (`session.create`), the permission rules (`permissions.set`, `permissions.add_rule`), the
+//!   budgets (`budgets.set`), undoing an agent's change (`config.undo`), an environment's rules
+//!   and its persistent agents (`environments.create`, `update`, `agent_create`, `agent_update`);
+//! - `config.set` of a `phone.…`, `api.…`, `terminal.…` or `runtime.…` setting or of
+//!   `mcp.trusted_projects`, or of one that widens what agents may do (`permissions.…`,
+//!   `isolation.…`, plugin folders and switched-off plugins, `web.allow_domains`, the GitHub
+//!   auto-fix and auto-merge switches), and of no other key (the daemon still decides which
+//!   `runtime.…` keys are the user's own: those that name a binary, a path, arguments, a version,
+//!   an image or the update policy).
 //!
 //! Only the main window and the detached panels may call this command, and only for those.
 
@@ -33,10 +38,12 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 27] = [
+const METHODS: [&str; 29] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
+    "runtime.update_external",
+    "models.set_config",
     "api.set",
     "api.token",
     "mcp.save",
@@ -65,31 +72,35 @@ const METHODS: [&str; 27] = [
 /// How long the daemon may take to answer (it starts the work and answers at once).
 const LIMIT: Duration = Duration::from_secs(60);
 
-/// Whether `key` is a setting the daemon lets only the user change: imperium-core's
-/// `ACCESS_SETTINGS` and `WIDENING_SETTINGS` (`rpc/access.rs`) and the terminal settings
-/// (`is_terminal_setting` in its `rpc/config.rs`).
+/// Whether `key` is a setting the daemon lets only the user change: the phone listener, the
+/// OpenAI-compatible API and the widening settings (`ACCESS_SETTINGS` and `WIDENING_SETTINGS` in
+/// imperium-core's `rpc/access.rs`), the terminal settings (`is_terminal_setting` in its
+/// `rpc/config.rs`), the runtime settings (`runtime_binary_key` in imperium-policy decides which
+/// of them) and `mcp.trusted_projects` (or the whole `mcp` table).
 fn user_only_setting(key: &str) -> bool {
-    [
-        "phone",
-        "api",
-        "terminal",
-        "permissions",
-        "isolation",
-        "mcp.trusted_projects",
-        "extensions.plugin_dirs",
-        "extensions.disabled_plugins",
-        "web.allow_domains",
-        "github.autofix.push",
-        "github.autofix.comment",
-        "github.automerge.allowed",
-    ]
-    .iter()
-    .any(|group| {
-        key == *group
-            || key
-                .strip_prefix(group)
-                .is_some_and(|rest| rest.starts_with('.'))
-    })
+    key == "mcp"
+        || [
+            "phone",
+            "api",
+            "terminal",
+            "runtime",
+            "permissions",
+            "isolation",
+            "mcp.trusted_projects",
+            "extensions.plugin_dirs",
+            "extensions.disabled_plugins",
+            "web.allow_domains",
+            "github.autofix.push",
+            "github.autofix.comment",
+            "github.automerge.allowed",
+        ]
+        .iter()
+        .any(|group| {
+            key == *group
+                || key
+                    .strip_prefix(group)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
 }
 
 /// Whether `method` with `params` is a call this command may make.
@@ -197,6 +208,8 @@ mod tests {
             "mcp.test",
             "mcp.login",
             "plugins.set_secret",
+            "runtime.update_external",
+            "models.set_config",
             "session.respond",
             "approvals.respond",
             "permissions.add_rule",
@@ -208,6 +221,8 @@ mod tests {
             "phone.bind",
             "api.openai_compatible.allow_lan",
             "terminal.shell",
+            "runtime.llamacpp.custom_path",
+            "mcp.trusted_projects",
             "permissions.mode",
             "isolation.tier",
             "extensions.plugin_dirs",
@@ -219,6 +234,8 @@ mod tests {
             serde_json::json!({"key": "terminals.x", "value": ["/tmp/x"]}),
             serde_json::json!({"key": "pets.fidget", "value": false}),
             serde_json::json!({"key": "phonebook", "value": 1}),
+            serde_json::json!({"key": "runtimes.x", "value": 1}),
+            serde_json::json!({"key": "mcp.servers", "value": 1}),
             serde_json::json!(["phone.bind", "0.0.0.0:1"]),
             serde_json::json!({}),
         ] {
@@ -229,7 +246,7 @@ mod tests {
             "config.set",
             "models.download",
             "plugins.approve",
-            "runtime.update_external",
+            "runtime.check_update",
             "",
         ] {
             assert!(!allowed(method, &serde_json::json!({})), "{method}");

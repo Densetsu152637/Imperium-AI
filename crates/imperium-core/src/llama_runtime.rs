@@ -726,6 +726,9 @@ async fn run_update(
             )
             .await
             .map_err(|error| error.to_string())?;
+            // Imperium's own verified build from now on, outside its folders: guarded like
+            // `<data>/runtimes` before the daemon is pointed at it.
+            guard_beside_build(&installed.server);
             crate::onboarding::use_custom_server(state, &installed.server)
                 .map_err(|error| error.message)?;
             installed
@@ -733,6 +736,32 @@ async fn run_update(
         Route::Unsupported(why) => return Err(why),
     };
     Ok(installed.server.display().to_string())
+}
+
+/// The build folder `server` is in when it is laid out as `runtime.update` installs a build
+/// beside the user's own llama.cpp folders ([`Route::Beside`]): `<parent>/b<digits>/bin/llama-server`.
+pub(crate) fn beside_build(server: &Path) -> Option<PathBuf> {
+    let bin = server.parent()?;
+    if !bin.file_name()?.eq_ignore_ascii_case("bin") {
+        return None;
+    }
+    let build = bin.parent()?;
+    valid_ref(&build.file_name()?.to_string_lossy()).then(|| build.to_path_buf())
+}
+
+/// Guards a build of [`beside_build`] as `<data>/runtimes` is guarded: file tools never write
+/// into it, in any mode, a command that names it asks every time, and the OS and container
+/// tiers mount it read-only for every command. Called when an update installs one and, for the
+/// configured `runtime.llamacpp.custom_path`, when the daemon starts; a build folder that is not
+/// there is left alone (the command tiers would refuse every command while a guarded folder is
+/// missing). A folder of the user's own laid out the same way is guarded too: it holds the
+/// binary the daemon launches.
+pub(crate) fn guard_beside_build(server: &Path) {
+    if let Some(build) = beside_build(server).filter(|build| build.is_dir()) {
+        imperium_policy::permissions::refuse_writes_under(&build);
+        imperium_policy::permissions::guard_commands_naming(&build);
+        imperium_tools::guard_from_commands([build]);
+    }
 }
 
 /// Runs `command`; whether it succeeded and the last lines it printed.
@@ -819,6 +848,30 @@ fn pack_backend(pack: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_installed_beside_the_users_folders_is_told_by_its_layout() {
+        let exe = std::env::consts::EXE_SUFFIX;
+        let server = |path: &str| PathBuf::from(format!("{path}{exe}"));
+        assert_eq!(
+            beside_build(&server("/models/llama.cpp/b12900/bin/llama-server")),
+            Some(PathBuf::from("/models/llama.cpp/b12900"))
+        );
+        assert_eq!(
+            beside_build(&server("/models/llama.cpp/b12900/BIN/llama-server")),
+            Some(PathBuf::from("/models/llama.cpp/b12900"))
+        );
+        for path in [
+            "/models/llama.cpp/llama-b12900-bin-win/llama-server",
+            "/models/llama.cpp/b12900/llama-server",
+            "/models/llama.cpp/bfoo/bin/llama-server",
+            "/models/llama.cpp/b/bin/llama-server",
+            "/usr/bin/llama-server",
+            "llama-server",
+        ] {
+            assert_eq!(beside_build(&server(path)), None, "{path}");
+        }
+    }
 
     fn resolved(source: &'static str, pack: &str) -> Resolved {
         Resolved {
