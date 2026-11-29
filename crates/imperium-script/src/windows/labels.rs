@@ -11,15 +11,17 @@
 //! The worker runs in an AppContainer too (stage 1c), and the label alone does not stop an
 //! AppContainer process: at Low it read files under the Medium `NO_READ_UP` label whose access
 //! list granted its package SID (stage 1c CI; a plain Low process was refused the same files). So
-//! each folder also gets an inheritable entry that denies `ALL APPLICATION PACKAGES` all access
-//! ([`appcontainer::deny_all_packages`]), placed ahead of any allow entry and inherited by files
-//! created later, whatever an entry inherited from above the folder grants the container.
+//! each folder's access list is also closed to every container
+//! ([`appcontainer::close_to_containers`]): protected from what the folders above it pass down,
+//! with no allow entry for a container SID, so files created later inherit no entry that lets a
+//! container in, whatever the folders above grant.
 //!
-//! A folder that already carries the label and the entry is left alone, so a normal start costs
-//! two reads per folder. When they are set, Windows propagates them to what the folder holds, and
-//! every file and folder in it is then read back: one that does not carry both (one the user may
-//! not relabel, or whose access list is protected) fails the whole call, naming its path, and
-//! code mode is unavailable until it is fixed ([`status`]).
+//! A folder that already carries the label and a closed, protected access list is left alone, so
+//! a normal start costs two reads per folder. When they are set, Windows propagates them to what
+//! the folder holds, and every file and folder in it is then read back: one without the label or
+//! whose access list still lets a container in (an entry of its own, or one the user may not
+//! change) fails the whole call, naming its path, and code mode is unavailable until it is fixed
+//! ([`status`]).
 
 use std::{
     io,
@@ -49,9 +51,9 @@ pub const NO_READ_UP_LABEL: &str = "S:(ML;OICI;NWNR;;;ME)";
 /// What [`apply`] did to one folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Labelled {
-    /// The folder already carried the label and the AppContainer entry; nothing was written.
+    /// The folder already carried the label and was closed to containers; nothing was written.
     Already,
-    /// The label and the entry were set and found on everything the folder holds.
+    /// The label and the closed access list were set and found on everything the folder holds.
     Set,
 }
 
@@ -89,8 +91,8 @@ fn label_folder(folder: &Path) -> Result<Labelled, String> {
     let current = label_of(folder).map_err(|err| format!("{}: {err}", folder.display()))?;
     let access = access_of(folder).map_err(|err| format!("{}: {err}", folder.display()))?;
     let labelled = carries(&current, true);
-    let denied = appcontainer::denies_all_packages(&access, true);
-    if labelled && denied {
+    let closed = appcontainer::is_protected(&access) && !appcontainer::opens_to_containers(&access);
+    if labelled && closed {
         return Ok(Labelled::Already);
     }
     let set = if labelled {
@@ -99,15 +101,15 @@ fn label_folder(folder: &Path) -> Result<Labelled, String> {
         set_label(folder, NO_READ_UP_LABEL)
             .map_err(|err| format!("cannot label {}: {err}", folder.display()))
     };
-    let deny = if denied {
+    let close = if closed {
         Ok(())
     } else {
-        appcontainer::deny_all_packages(folder)
+        appcontainer::close_to_containers(folder, &access)
     };
     // Whatever the calls said, find the first path that is not covered: that is the one to name.
     verify(folder)?;
     set?;
-    deny?;
+    close?;
     Ok(Labelled::Set)
 }
 
@@ -127,11 +129,13 @@ fn verify(root: &Path) -> Result<(), String> {
         }
         let access = access_of(&path)
             .map_err(|err| format!("cannot read the access list of {}: {err}", path.display()))?;
-        if !appcontainer::denies_all_packages(&access, path == root) {
+        if appcontainer::opens_to_containers(&access)
+            || (path == root && !appcontainer::is_protected(&access))
+        {
             return Err(format!(
-                "{} does not take the daemon's entry closing it to AppContainers ({access}); \
-                 code mode needs every file in the daemon's folders to carry it, so it is \
-                 unavailable until that file's access list inherits it or the file is removed",
+                "{} lets AppContainers in ({access}); code mode needs every file in the \
+                 daemon's folders closed to them, so it is unavailable until that entry is \
+                 removed or the file is",
                 path.display()
             ));
         }
