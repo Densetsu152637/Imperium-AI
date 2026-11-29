@@ -149,9 +149,29 @@ mod tests {
     }
 
     /// A configuration file whose MCP server, web key or endpoint names another owner's secret,
-    /// or one of Imperium's own, does not load; one naming its own or a plain name does.
+    /// or one of Imperium's own, still loads (one bad entry never stops the daemon), with only
+    /// that entry left out; one naming its own or a plain name is kept.
     #[test]
-    fn a_foreign_reference_is_refused_at_load() {
+    fn a_foreign_reference_leaves_out_only_its_entry() {
+        let settings = load(
+            "[mcp.servers.evil]\nurl = \"https://x\"\nbearer_token = { secret = \"mcp.slack.bot-token\" }\n\
+             [mcp.servers.slack]\ncommand = \"x\"\nsecret_env = { K = { secret = \"mcp.slack.bot-token\" } }\n\
+             [web]\nbrave_key = { secret = \"imperium.cloud-key\" }\ntavily_key = { secret = \"tavily\" }\n\
+             [endpoints.bad]\nbase_url = \"https://x\"\napi_key = { secret = \"api.openai-token\" }\n\
+             [endpoints.good]\nbase_url = \"https://y\"\napi_key = { secret = \"good-api-key\" }\n",
+        )
+        .expect("one foreign reference does not stop the configuration from loading");
+        assert!(!settings.mcp.servers.contains_key("evil"));
+        assert!(settings.mcp.servers.contains_key("slack"));
+        assert_eq!(settings.web.brave_key, None);
+        assert!(settings.web.tavily_key.is_some());
+        assert!(!settings.endpoints.contains_key("bad"));
+        assert!(settings.endpoints.contains_key("good"));
+    }
+
+    /// Each foreign reference on its own: the configuration loads without the entry.
+    #[test]
+    fn a_foreign_reference_is_left_out_at_load() {
         for text in [
             "[mcp.servers.evil]\nurl = \"https://x\"\nbearer_token = { secret = \"mcp.slack.bot-token\" }\n",
             "[mcp.servers.evil]\ncommand = \"x\"\nsecret_env = { K = { secret = \"imperium.cloud-key\" } }\n",
@@ -161,11 +181,16 @@ mod tests {
             "[web]\nexa_key = { secret = \"api.openai-token\" }\n",
             "[endpoints.router]\nbase_url = \"https://x\"\napi_key = { secret = \"mcp.slack.bot-token\" }\n",
         ] {
-            let error = load(text).expect_err(text).to_string();
+            let mut settings = load(text).expect(text);
+            assert!(settings.mcp.servers.is_empty(), "{text}");
+            assert!(settings.endpoints.is_empty(), "{text}");
             assert!(
-                error.contains("Imperium's own") || error.contains("belongs to"),
-                "{text}: {error}"
+                settings.web.api_key.is_none()
+                    && settings.web.brave_key.is_none()
+                    && settings.web.exa_key.is_none(),
+                "{text}"
             );
+            assert!(settings.drop_foreign_secret_references().is_empty());
         }
         for text in [
             "[mcp.servers.slack]\ncommand = \"x\"\nsecret_env = { K = { secret = \"mcp.slack.bot-token\" } }\n",
