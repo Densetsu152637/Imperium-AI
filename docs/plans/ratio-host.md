@@ -1,10 +1,12 @@
 # Plan: RatioHost, Ratio harnesses driving Imperium's agent loop
 
-Revision: 2026-11-29, revision 3 (the shared Ratio pin in `harnesses/RATIO_REV`, v0.5.0 once
-cut, with `meta.setting` moved into stages 1 and 4; O3's prompt constants need a Ratio API;
-revision 2 folded in the plan-gate critique of #371, F1 to F8, the O2 gap and three
-improvements, and the user's decisions on O5, O8 and O11), written against `experimental` at
-`16265aff` (last updated). Revision 1 was `96ae76de`, revision 2 `5a76d54a`.
+Revision: 2026-11-30, revision 4 (the pin is Ratio v0.5.1 or later through
+`harnesses/RATIO_REV`, after v0.5.0's `context` rendering fix; Imperium never renders a `Prompt`
+itself; revision 3 made the pin shared, moved `meta.setting` into stages 1 and 4 and recorded
+that O3's prompt constants need a Ratio API; revision 2 folded in the plan-gate critique of
+#371, F1 to F8, the O2 gap and three improvements, and the user's decisions on O5, O8 and O11),
+written against `experimental` at `16265aff` (last updated). Revision 1 was `96ae76de`,
+revision 2 `5a76d54a`, revision 3 `eda51408`.
 Status: planned; no stage started. Roadmap [item 58](../12-roadmap.md#next-in-order) (the
 harness switch), with [item 64](../12-roadmap.md#next-in-order) (Consul escalation) and
 [item 67](../12-roadmap.md#next-in-order) (Princeps and harness profiles). In Ratio's own
@@ -40,12 +42,15 @@ These were decided before this plan and are not reopened here.
 - **The pin** (revised 2026-11-29 at the Harnesses session's request). One shared pin: the tag
   in `harnesses/RATIO_REV`, which must be a Ratio release tag, and the same tag in
   `ratio-lang = { git = "https://github.com/Densetsu152637/Ratio", tag = "<RATIO_REV>" }`. It is
-  to be v0.5.0 once Ratio cuts it (specification draft 0.29 or later, with `meta.setting`). The
-  user asked for the harnesses in Ratio's functional syntax with `meta.setting`, which v0.4.0
-  (`73104e6`, draft 0.26) has neither of, so #367 now pins Ratio `449f70e` (draft 0.29) and the
-  Harnesses session has asked Ratio to tag v0.5.0. At `449f70e` the versions are unchanged from
-  v0.4.0: `HOST_API_VERSION` 3, `TAPE_VERSION` 3, `IR_VERSION` 2 (`ratio::STAGE` 23), so the
-  trait requirements below hold. If v0.5.0 changes any of them, stage 1 adapts to that release.
+  to be **v0.5.1 (or later) once released**. The user asked for the harnesses in Ratio's
+  functional syntax with `meta.setting`, which v0.4.0 (`73104e6`, draft 0.26) has neither of.
+  v0.5.0 is tagged (`508f8c0`, draft 0.30, `meta.setting`, functional syntax), but a v0.5.1
+  security patch is coming: an included untrusted `context` was rendered as real prior turns, a
+  rule-6 prompt-injection route, so the pin waits for v0.5.1. v0.5.1 changes `prompt_hash` and
+  the tape's request digests for programs that include a prompt with a `context`, so hashes and
+  tapes recorded under v0.5.0 do not carry over for those programs. At draft 0.29 (`449f70e`)
+  the versions were unchanged from v0.4.0 (`HOST_API_VERSION` 3, `TAPE_VERSION` 3, `IR_VERSION`
+  2); if v0.5.1 changes any of them, stage 1 adapts to that release.
 - **What host trait version 3 requires of Imperium:**
   - `Host::wall_clock()` overridden (the default reports UTC as local time).
   - `Suspend::Control` (answered by Ratio's scheduler; a host that runs evaluations through
@@ -71,7 +76,7 @@ These were decided before this plan and are not reopened here.
     `is_authored`).
 - **Ratio's critic's integration test:** a trusted `meta.harness` caller that loads an authored
   harness sees rewritten errors and untrusted results.
-- **`meta.setting`, in the pin** (draft 0.27, present at draft 0.29): an engine operation
+- **`meta.setting`, in the pin** (draft 0.27, present in v0.5.0): an engine operation
   (`Host::operate`, `OpFamily::Meta`, builtin `"meta.setting"`, arguments `key` and `package`)
   that returns trusted text of at most 4 KiB, or none, read from `[harness.settings."<package>"]`
   in the user's and the environment's configuration only, and never for an authored package.
@@ -192,7 +197,8 @@ Found on `experimental` at `16265aff`:
   `--flag`, `--print-prompt` and `--subagent-replay`; its `--flag harness=…` is the harness
   aids switch, not a harness choice.
 - `harnesses/` is not on `experimental` yet: PR #367 moves it here. `harnesses/RATIO_REV` now
-  pins Ratio `449f70e` (draft 0.29, not yet a release; v0.5.0 requested). Consul runs on Ratio's
+  pins Ratio `449f70e` (draft 0.29); v0.5.0 is now tagged and v0.5.1 is the release the shared
+  pin waits for. Consul runs on Ratio's
   `ScriptedHost` through `harnesses/driver`; Emperor's and the workers' loops wait for this plan.
 - The spike's `RatioHost` was accepted against Ratio `a0f7719` (`HOST_API_VERSION` 1 at the time);
   it renders text prompts only, answers no conversation operation, and keeps no session store.
@@ -300,6 +306,15 @@ returns a future that only awaits it, because Ratio polls host futures from its 
   framing. The program's untrusted parts arrive already framed by Ratio. On `chat` (an
   engine-owned conversation) the engine's assembled prompt and the conversation are sent, as the
   native loop sends them.
+- **Imperium never renders a `Prompt` value itself** (an obligation from Ratio for this stage
+  line). `context.append_user` and the `instructions` of `model.chat` and `model.chat_as` pass a
+  `Prompt` to the host opaquely, and Ratio has no public render entry point yet. RatioHost uses
+  Ratio's forthcoming public render function, which the Ratio session is to confirm; until a
+  release has it, those built-ins (and any other that hands the host an unrendered `Prompt`)
+  answer `Unsupported` with a message naming the built-in, before any model call or conversation
+  change. Reimplementing Ratio's renderer here is rejected: if it ever had to be done, it would
+  have to apply rule 6 and the `included` mark (an included untrusted `context` is data, never
+  real prior turns, the v0.5.1 fix), and the test of stage 2 below would bind it either way.
 - **The other request fields.** `max_tokens` is sent as given (the admission's effective value).
   `schema` uses the strongest mechanism the route has (`response_format` JSON Schema, llama.cpp
   `json_schema`, vLLM guided JSON) and none where it has none (Ratio validates and repairs the
@@ -540,10 +555,11 @@ environment in the same way unless a later decision lists it here. Tests: `enabl
 
 `harnesses/RATIO_REV` is the shared pin: the Ratio release tag the packages are checked against,
 and the tag Cargo's `ratio-lang` dependency names, so a package checked by `ratio check` is the
-package the daemon runs. It must be a release tag; it is to be v0.5.0 once Ratio cuts it (draft
-0.29 or later, with `meta.setting`). `check-ratio-pin.sh` enforces that Cargo's tag equals
+package the daemon runs. It must be a release tag; it is to be v0.5.1 (or later) once released
+(v0.5.0 with the `context` fix, and `meta.setting`). `check-ratio-pin.sh` enforces that Cargo's tag equals
 `RATIO_REV` and that `Cargo.lock` holds that tag's commit. Stage 1 depends on the tag being cut
-and `RATIO_REV` naming it (today `RATIO_REV` holds commit `449f70e`, which is not a release). A
+and `RATIO_REV` naming it (today `RATIO_REV` holds commit `449f70e`, which is not a release, and
+v0.5.0 is not accepted as the pin because of the `context` rendering fix). A
 later bump changes both in one pull request, opened with the Harnesses session.
 
 ### D12. Tapes are files, the journal refers to them
@@ -655,9 +671,9 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
     it may only turn it off.
   - `Finished::notices` as session notices; headless JSON schema version 2 (`harness`, `ratio`).
   - The framing helpers `defuse`, `label`, `data` and `task` ([D5](#d5-framing)).
-- Depends on: PR #367 merged; Ratio's v0.5.0 tag cut and `harnesses/RATIO_REV` naming it
-  (Harnesses session). Until the tag exists, stage 1 may be built as a draft pull request on
-  `rev = "449f70e"` (D1's pre-release rule), never merged on it.
+- Depends on: PR #367 merged; Ratio v0.5.1 (or later) released and `harnesses/RATIO_REV` naming
+  it (Harnesses session). Until it is, stage 1 may be built as a draft pull request on v0.5.0 or
+  the v0.5.1 candidate commit (D1's pre-release rule), never merged on either.
 - Owned paths: `Cargo.toml`, `Cargo.lock`, `deny.toml`, `scripts/ci/check-ratio-pin.sh`,
   `.github/workflows/ci.yml` (the step only), `crates/imperium-engine/src/ratio/`,
   `crates/imperium-engine/src/agent/turn.rs` (the seam), `crates/imperium-api/src/framing.rs`,
@@ -737,8 +753,14 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
   digests replay; the scripted endpoint sees `response_format` for a schema call and none for an
   `ncm:` row; a request past its deadline is cut at the deadline; the native loop's existing
   prompt snapshot tests are updated in this pull request only for the framing change, with the
-  diff listed in its description.
+  diff listed in its description; `context.append_user` and a `model.chat` or `model.chat_as`
+  with `instructions` answer `Unsupported` (no model call, the conversation unchanged) until
+  Ratio's public render function is in the pin, and from then on are rendered only through it;
+  in both cases a test with an included untrusted `context` checks that the scripted endpoint
+  never receives it as prior user or assistant turns, only inside a data frame.
 - Status: pending.
+- Handoff notes (Prompt rendering): ask the Ratio session to confirm the public render
+  function's name and release; record it here, and bump the pin with it.
 - Handoff notes: the user decided to re-baseline (D10): when this merges, tell the research and
   Harnesses sessions that native-loop prompt hashes changed and the evals take their baselines
   again.
@@ -905,7 +927,8 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
 ### Stage 11: `meta.setting` and profile harness settings (folded into stages 1 and 4)
 
 - Objective: none left. Revision 1 planned this stage for after the Ratio release that ships
-  `meta.setting`. The shared pin brings it (draft 0.29), so the check asked for moves it earlier:
+  `meta.setting`. The shared pin brings it (v0.5.0 has it, and so will v0.5.1; checked again for v0.5.0), so it
+  moves earlier:
   the `meta.setting` answer and its tests are in [stage 1](#stage-1-consul-headless-on-a-scripted-model-13-first-slice),
   and profiles' `harness_settings` (merged only from the user's own or built-in profiles, never
   plugin or project ones) are in [stage 4](#stage-4-harness-profiles-selection-and-the-daemon-surface-18).
