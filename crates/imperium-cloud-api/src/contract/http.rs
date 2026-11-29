@@ -59,8 +59,9 @@ impl Reply {
         self.json::<ErrorBody>()
     }
 
+    /// The start of the body for an error message, with any API key masked.
     pub fn excerpt(&self) -> String {
-        self.body.chars().take(300).collect()
+        crate::key::redact(&self.body).chars().take(300).collect()
     }
 
     /// Fails unless the status is `want`.
@@ -117,16 +118,6 @@ pub(crate) fn fresh_request_id() -> String {
     RequestId::from_parts(now.as_millis() as u64, mixed).to_string()
 }
 
-/// 32 bytes unique to this call, for a PKCE verifier.
-pub(crate) fn fresh_bytes() -> [u8; 32] {
-    let id = fresh_request_id();
-    let mut bytes = [0u8; 32];
-    for (index, slot) in bytes.iter_mut().enumerate() {
-        *slot = id.as_bytes()[index % id.len()].wrapping_add(index as u8 * 7);
-    }
-    bytes
-}
-
 impl Ctx {
     /// Connects and reads the account's currency, default data policy and a chat model.
     pub async fn discover(
@@ -134,8 +125,7 @@ impl Ctx {
         key: &ApiKey,
         options: ContractOptions,
     ) -> Result<Self, String> {
-        let base = base_url.trim_end_matches('/');
-        let base = base.strip_suffix("/v1").unwrap_or(base).to_string();
+        let base = crate::origin(base_url);
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
@@ -264,5 +254,44 @@ impl Ctx {
 
     pub fn request(&self, text: &str) -> ChatRequest {
         ChatRequest::user(&self.model, text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::key::KeyKind;
+    use crate::oauth::{AccountInfo, DeviceKeyKind, IdentityProvider, TokenResponse};
+
+    #[test]
+    fn an_excerpt_of_a_token_response_holds_no_full_key() {
+        let key = ApiKey::from_body(KeyKind::Test, "aB3dE5gH7jK9mN1pQ3sT5vW7yZ012345").unwrap();
+        let body = serde_json::to_string(&TokenResponse {
+            access_token: key.clone(),
+            token_type: "Bearer".into(),
+            scope: "inference".into(),
+            key_kind: DeviceKeyKind::Computer,
+            account: AccountInfo {
+                email: "a@example.test".into(),
+                provider: IdentityProvider::Google,
+            },
+        })
+        .unwrap();
+        assert!(
+            body.contains(key.expose_secret()),
+            "the wire form carries the key"
+        );
+        let reply = Reply {
+            status: 200,
+            headers: reqwest::header::HeaderMap::new(),
+            body,
+            body_error: None,
+        };
+        let excerpt = reply.excerpt();
+        assert!(!excerpt.contains(key.expose_secret()), "{excerpt}");
+        assert!(excerpt.contains(&key.to_string()), "{excerpt}");
+        // A json error message goes through the same excerpt.
+        let message = reply.json::<crate::error::ErrorBody>().unwrap_err();
+        assert!(!message.contains(key.expose_secret()), "{message}");
     }
 }

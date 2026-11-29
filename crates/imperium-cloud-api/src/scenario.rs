@@ -2,10 +2,23 @@
 //!
 //! Some cases cannot happen on demand against a real service (a `429`, a mid-stream failure, a
 //! user approving a device code). So the contract suite asks for them with the request header
-//! `Imperium-Test-Scenario: <name>`, sent together with an `imk_test_` key. A server honours the
-//! header **only** for a valid `imk_test_` key (never a live key, never an anonymous request),
-//! and every scenario that fails a request must fail it **before any charge**, leaving the
-//! request id free to run again.
+//! `Imperium-Test-Scenario: <name>`, sent together with an `imk_test_` key.
+//!
+//! **A key prefix is not a gate.** The approve scenarios mint keys without the consent page or a
+//! passkey, and the others skip the reserve, rate-limit and route checks. So scenarios are
+//! honoured **only by a staging deployment built with an explicit test-hooks feature**, and a
+//! build with that feature must refuse to start in production. A production build answers `401`
+//! to every `imk_test_` key and `400` to any request carrying the `Imperium-Test-Scenario`
+//! header. In staging:
+//!
+//! - test keys spend only an admin-funded test ledger;
+//! - they are served by a scripted adapter, never a real provider;
+//! - the approve scenarios mint only `imk_test_` keys, and only into the presenting key's own
+//!   account.
+//!
+//! Every scenario that fails a request before the provider is reached must do so **before any
+//! charge**, leaving the request id free to run again. `mid_stream_failure` is the exception: it
+//! fails after the stream began, so it is charged (see its variant).
 
 use std::fmt;
 use std::str::FromStr;
@@ -26,7 +39,10 @@ pub enum Scenario {
     ProviderError,
     /// Chat: stay in flight for a few seconds before answering, so a reused id meets `409`.
     Slow,
-    /// Chat (streaming): send some chunks, then fail with an error event or a dropped connection.
+    /// Chat (streaming): send some chunks, then fail with an error event (or, only as a
+    /// transport failure, a dropped connection). The request was dispatched, so it is settled on
+    /// the provider's usage or on the full hold (`estimated`): the id becomes `request_charged`,
+    /// and the error event carries the charge.
     MidStreamFailure,
     /// Chat: answer with a tool call to the first tool in the request.
     ToolCall,
@@ -34,8 +50,6 @@ pub enum Scenario {
     OauthApprove,
     /// Authorize: redirect with `error=access_denied`.
     OauthDeny,
-    /// Authorize: redirect with a `state` that is not the one sent.
-    OauthWrongState,
     /// Device code: pending on the first poll, then approved.
     DeviceApprove,
     /// Device code: pending on the first poll, then `access_denied`.
@@ -48,7 +62,7 @@ pub enum Scenario {
 
 impl Scenario {
     /// Every scenario.
-    pub const ALL: [Scenario; 14] = [
+    pub const ALL: [Scenario; 13] = [
         Self::InsufficientBalance,
         Self::RateLimited,
         Self::NoRoute,
@@ -58,7 +72,6 @@ impl Scenario {
         Self::ToolCall,
         Self::OauthApprove,
         Self::OauthDeny,
-        Self::OauthWrongState,
         Self::DeviceApprove,
         Self::DeviceDeny,
         Self::DeviceExpire,
@@ -77,7 +90,6 @@ impl Scenario {
             Self::ToolCall => "tool_call",
             Self::OauthApprove => "oauth_approve",
             Self::OauthDeny => "oauth_deny",
-            Self::OauthWrongState => "oauth_wrong_state",
             Self::DeviceApprove => "device_approve",
             Self::DeviceDeny => "device_deny",
             Self::DeviceExpire => "device_expire",

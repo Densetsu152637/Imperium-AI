@@ -123,6 +123,9 @@ pub enum DeviceKeyKind {
     Computer,
     /// The phone app.
     Phone,
+    /// A kind this crate does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// The account a key was minted for, shown to the user to confirm before the key is stored.
@@ -138,6 +141,7 @@ pub struct AccountInfo {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TokenResponse {
     /// The device key (shown once).
+    #[serde(serialize_with = "crate::key::expose_for_token_response")]
     pub access_token: ApiKey,
     /// Always `Bearer`.
     pub token_type: String,
@@ -288,6 +292,10 @@ pub struct DeviceAuthorization {
 }
 
 /// The query of `GET /oauth/authorize`.
+///
+/// There is no `nonce` here: a `nonce` belongs to the upstream OpenID Connect leg (Imperium to
+/// Google or another provider), not to Imperium's own authorization request, which is protected
+/// by `state` and PKCE.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorizeQuery {
     /// Must be `code`.
@@ -403,9 +411,28 @@ pub fn challenge_s256(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
-/// A PKCE verifier from 32 random bytes: 43 base64url characters (RFC 7636 section 4.1).
+/// A PKCE verifier from 32 bytes: 43 base64url characters (RFC 7636 section 4.1).
+///
+/// **The bytes must come from a cryptographic random source**; a predictable verifier defeats
+/// PKCE. Real callers use [`generate_verifier`]; this exists for tests with fixed bytes.
 pub fn verifier_from_bytes(bytes: &[u8; 32]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// A fresh PKCE verifier from the operating system's random source.
+pub fn generate_verifier() -> String {
+    verifier_from_bytes(&random_bytes())
+}
+
+/// A fresh `state` value (32 random bytes, base64url) from the operating system's random source.
+pub fn generate_state() -> String {
+    URL_SAFE_NO_PAD.encode(random_bytes())
+}
+
+fn random_bytes() -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("the OS random source is available");
+    bytes
 }
 
 /// Whether `verifier` is a legal PKCE verifier: 43 to 128 unreserved characters.
@@ -429,22 +456,21 @@ pub fn percent_encode(text: &str) -> String {
     out
 }
 
-/// Decodes `%XX` escapes and `+` (as a space) in a query value.
-pub fn percent_decode(text: &str) -> String {
+/// Decodes `%XX` escapes and `+` (as a space) in a query value. A `%` not followed by two hex
+/// digits (for example `%+`), or bytes that are not UTF-8, make it `None`.
+pub fn percent_decode(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
         match bytes[index] {
-            b'%' if index + 2 < bytes.len() => {
-                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("");
-                if let Ok(value) = u8::from_str_radix(hex, 16) {
-                    out.push(value);
-                    index += 3;
-                    continue;
+            b'%' => {
+                let hex = bytes.get(index + 1..index + 3)?;
+                if !hex.iter().all(u8::is_ascii_hexdigit) {
+                    return None;
                 }
-                out.push(b'%');
-                index += 1;
+                out.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
+                index += 3;
             }
             b'+' => {
                 out.push(b' ');
@@ -456,7 +482,7 @@ pub fn percent_decode(text: &str) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok()
 }
 
 /// The redirect that ends an approved authorization: `redirect_uri?code=...&state=...`.
@@ -477,34 +503,66 @@ pub fn redirect_with_error(redirect_uri: &str, error: OAuthErrorCode, state: &st
     )
 }
 
-/// The query of a loopback redirect, as the daemon's listener sees it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Callback {
-    /// The authorization code, on approval.
-    pub code: Option<String>,
-    /// The `state` echoed back.
-    pub state: Option<String>,
-    /// The error, on refusal.
-    pub error: Option<String>,
+/// What a loopback redirect says, as the daemon's listener sees it. Parsing is strict: anything
+/// that is not exactly one well-formed approval or refusal is [`Callback::Malformed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Callback {
+    /// `?code=...&state=...`.
+    Approved {
+        /// The authorization code.
+        code: String,
+        /// The `state` echoed back; the caller must compare it with the one it sent.
+        state: String,
+    },
+    /// `?error=...&state=...`.
+    Denied {
+        /// The OAuth error (for example `access_denied`).
+        error: String,
+        /// The `state` echoed back.
+        state: String,
+    },
+    /// Wrong path, a repeated parameter, `code` together with `error`, a missing `code` or
+    /// `state`, or a bad percent escape.
+    Malformed,
 }
 
 impl Callback {
-    /// Parses the query of a redirect URL or request target (everything after `?`).
+    /// Parses a redirect URL (`http://127.0.0.1:<port>/oauth/callback?...`) or a request target
+    /// (`/oauth/callback?...`). The path must be exactly [`CALLBACK_PATH`].
     pub fn parse(url_or_target: &str) -> Self {
-        let query = url_or_target.split_once('?').map_or("", |(_, query)| query);
-        let query = query.split('#').next().unwrap_or("");
-        let mut callback = Self::default();
-        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
-            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-            let value = percent_decode(value);
-            match name {
-                "code" => callback.code = Some(value),
-                "state" => callback.state = Some(value),
-                "error" => callback.error = Some(value),
-                _ => {}
+        Self::try_parse(url_or_target).unwrap_or(Self::Malformed)
+    }
+
+    fn try_parse(url_or_target: &str) -> Option<Self> {
+        let target = url_or_target.split('#').next()?;
+        let target = match target.strip_prefix("http://") {
+            Some(rest) => &rest[rest.find('/')?..],
+            None => target,
+        };
+        let (path, query) = target.split_once('?')?;
+        if path != CALLBACK_PATH {
+            return None;
+        }
+        let (mut code, mut state, mut error) = (None, None, None);
+        for pair in query.split('&') {
+            let (name, value) = pair.split_once('=')?;
+            let slot = match name {
+                "code" => &mut code,
+                "state" => &mut state,
+                "error" => &mut error,
+                _ => continue,
+            };
+            if slot.replace(percent_decode(value)?).is_some() {
+                return None;
             }
         }
-        callback
+        match (code, error, state) {
+            (Some(code), None, Some(state)) if !code.is_empty() => {
+                Some(Self::Approved { code, state })
+            }
+            (None, Some(error), Some(state)) => Some(Self::Denied { error, state }),
+            _ => None,
+        }
     }
 }
 
@@ -573,16 +631,65 @@ mod tests {
     #[test]
     fn callback_round_trips_state_and_code() {
         let url = redirect_with_code("http://127.0.0.1:9/oauth/callback", "a+b/c", "st&te=1");
-        let callback = Callback::parse(&url);
-        assert_eq!(callback.code.as_deref(), Some("a+b/c"));
-        assert_eq!(callback.state.as_deref(), Some("st&te=1"));
+        assert_eq!(
+            Callback::parse(&url),
+            Callback::Approved {
+                code: "a+b/c".into(),
+                state: "st&te=1".into()
+            }
+        );
         let refused = Callback::parse(&redirect_with_error(
             "http://127.0.0.1:9/oauth/callback",
             OAuthErrorCode::AccessDenied,
             "s",
         ));
-        assert_eq!(refused.error.as_deref(), Some("access_denied"));
-        assert_eq!(refused.code, None);
+        assert_eq!(
+            refused,
+            Callback::Denied {
+                error: "access_denied".into(),
+                state: "s".into()
+            }
+        );
+    }
+
+    #[test]
+    fn callback_parsing_is_strict() {
+        assert!(matches!(
+            Callback::parse("/oauth/callback?code=c&state=s"),
+            Callback::Approved { .. }
+        ));
+        for bad in [
+            "/oauth/callback?code=c&code=d&state=s",
+            "/oauth/callback?code=c&state=s&state=t",
+            "/oauth/callback?code=c&error=x&state=s",
+            "/oauth/callback?code=%+1&state=s",
+            "/oauth/callback?code=%4&state=s",
+            "/oauth/callback?code=%zz&state=s",
+            "/oauth/callback?code=%ff&state=s",
+            "/other?code=c&state=s",
+            "/oauth/callback/x?code=c&state=s",
+            "http://127.0.0.1:9/elsewhere?code=c&state=s",
+            "/oauth/callback?state=s",
+            "/oauth/callback?code=c",
+            "/oauth/callback?code=&state=s",
+            "/oauth/callback",
+            "/oauth/callback?code",
+        ] {
+            assert_eq!(Callback::parse(bad), Callback::Malformed, "{bad}");
+        }
+        // Unknown parameters are ignored; a fragment is not part of the query.
+        assert!(matches!(
+            Callback::parse("http://[::1]:9/oauth/callback?code=c&state=s&iss=x#frag"),
+            Callback::Approved { .. }
+        ));
+    }
+
+    #[test]
+    fn generated_verifiers_and_states_are_legal_and_distinct() {
+        let (a, b) = (generate_verifier(), generate_verifier());
+        assert!(is_valid_verifier(&a) && is_valid_verifier(&b));
+        assert_ne!(a, b);
+        assert_ne!(generate_state(), generate_state());
     }
 
     #[test]

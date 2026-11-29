@@ -38,6 +38,12 @@ pub struct ChatRequest {
     /// Reasoning effort in OpenAI's flat form; the gateway accepts both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Whether the model may call several tools at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_calls: Option<bool>,
+    /// Any other field, kept so an unknown parameter survives a round trip.
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 impl ChatRequest {
@@ -54,6 +60,8 @@ impl ChatRequest {
             max_tokens: None,
             reasoning: None,
             reasoning_effort: None,
+            parallel_tool_calls: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -508,6 +516,16 @@ mod tests {
             serde_json::from_value::<ChatRequest>(json).unwrap(),
             request
         );
+    }
+
+    #[test]
+    fn unknown_request_fields_survive() {
+        let text = r#"{"model":"m","messages":[],"parallel_tool_calls":false,"top_p":0.5}"#;
+        let request: ChatRequest = serde_json::from_str(text).unwrap();
+        assert_eq!(request.parallel_tool_calls, Some(false));
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["top_p"], 0.5);
+        assert_eq!(json["parallel_tool_calls"], false);
     }
 
     #[test]

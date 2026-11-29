@@ -22,6 +22,19 @@
 //!   turns the groups off in [`ContractOptions`].
 //!
 //! The device cases wait the server's polling interval, so a full run takes several seconds.
+//!
+//! # Where this may run
+//!
+//! Scenarios are not a production feature (see [`crate::scenario`]): a key prefix is not a gate.
+//! The suite runs only against a **staging deployment built with an explicit test-hooks feature**
+//! (a build that refuses to start in production), where test keys spend an admin-funded test
+//! ledger, are served by a scripted adapter and never a real provider, and the approve hooks
+//! mint only `imk_test_` keys into the presenting key's own account. A production service must
+//! answer `401` to every `imk_test_` key and `400` to a request carrying the
+//! `Imperium-Test-Scenario` header; this suite refuses to run with a live key.
+//!
+//! The suite expects **an account of its own**: the balance-delta checks (`chat_charge_is_booked`,
+//! the mid-stream settlement) would see other traffic's spending as a mismatch.
 
 macro_rules! ensure {
     ($cond:expr, $($arg:tt)*) => {
@@ -39,7 +52,7 @@ mod http;
 use std::fmt;
 use std::future::Future;
 
-use crate::key::ApiKey;
+use crate::key::{ApiKey, KeyKind};
 use http::Ctx;
 
 /// Which parts of the suite to run.
@@ -177,6 +190,16 @@ pub async fn run_contract(
     options: ContractOptions,
 ) -> ContractReport {
     let mut report = ContractReport::default();
+    if test_key.kind() != KeyKind::Test {
+        report.record(
+            "setup",
+            Err(format!(
+                "the contract suite needs an imk_test_ key, not {test_key}: it relies on test \
+                 scenarios that only a staging deployment honours"
+            )),
+        );
+        return report;
+    }
     let ctx = match Ctx::discover(base_url, test_key, options).await {
         Ok(ctx) => ctx,
         Err(reason) => {
@@ -320,14 +343,14 @@ pub async fn run_contract(
         case(&mut report, "oauth_code_denied", flows::code_denied(ctx)).await;
         case(
             &mut report,
-            "oauth_code_wrong_state",
-            flows::code_wrong_state(ctx),
+            "oauth_code_wrong_verifier",
+            flows::code_wrong_verifier(ctx),
         )
         .await;
         case(
             &mut report,
-            "oauth_code_wrong_verifier",
-            flows::code_wrong_verifier(ctx),
+            "oauth_code_other_client_id",
+            flows::code_other_client(ctx),
         )
         .await;
         case(
@@ -355,6 +378,12 @@ pub async fn run_contract(
         )
         .await;
     }
+    case(
+        &mut report,
+        "request_id_is_scoped_per_key",
+        flows::request_id_scoped_per_key(ctx),
+    )
+    .await;
     if ctx.options.device_flow {
         case(
             &mut report,
@@ -374,4 +403,27 @@ pub async fn run_contract(
         report.record("device_flow_slow_down", slow_down);
     }
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_live_key_is_refused_without_sending_a_request() {
+        let body = "aB3dE5gH7jK9mN1pQ3sT5vW7yZ012345";
+        let live = ApiKey::from_body(KeyKind::Live, body).unwrap();
+        // Nothing listens on this port: any request would fail differently from the refusal.
+        let report = run_contract("http://127.0.0.1:1", &live, ContractOptions::default()).await;
+        assert_eq!(report.cases.len(), 1);
+        assert_eq!(report.cases[0].name, "setup");
+        let Outcome::Failed(reason) = &report.cases[0].outcome else {
+            panic!("{report}");
+        };
+        assert!(reason.contains("imk_test_"), "{reason}");
+        assert!(
+            !reason.contains(body),
+            "the refusal leaks the key: {reason}"
+        );
+    }
 }

@@ -220,14 +220,26 @@ async fn mid_stream_failure_as_an_error_event_and_as_a_dropped_connection() {
         matches!(events.last(), Some(StreamEvent::Error(body)) if body.error.code == ErrorCode::ProviderError)
     );
     assert!(!events.contains(&StreamEvent::Done));
-    assert!(fake.charges().is_empty());
-    // The failed id was released, so the same id runs again.
+    // The failure came after dispatch, so it is charged at the full hold, flagged estimated.
+    let Some(StreamEvent::Error(body)) = events.last() else {
+        panic!("no error event");
+    };
+    let charge = Charge {
+        cost_micro: 1_500,
+        currency: Currency::Usd,
+    };
+    assert_eq!(body.error.charge, Some(charge));
+    assert!(body.error.estimated);
+    assert_eq!(fake.charges().len(), 1);
+    assert_eq!(fake.balance(), 50_000_000 - 1_500);
+    // The id is spent: reusing it meets the charge.
+    let (status, conflict) =
+        error_of(chat(&fake, &plain(), &[("Imperium-Request-Id", ID_A)]).await).await;
     assert_eq!(
-        chat(&fake, &plain(), &[("Imperium-Request-Id", ID_A)])
-            .await
-            .status(),
-        200
+        (status, conflict.error.code),
+        (409, ErrorCode::RequestCharged)
     );
+    assert_eq!(conflict.error.charge, Some(charge));
 
     fake.script_chat(ChatFailure::MidStream {
         after_chunks: 1,
@@ -239,6 +251,9 @@ async fn mid_stream_failure_as_an_error_event_and_as_a_dropped_connection() {
         response.bytes().await.is_err(),
         "the connection should drop mid-body"
     );
+    // A dropped connection is charged as well.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(fake.charges().len(), 2);
 }
 
 #[tokio::test]
@@ -288,6 +303,10 @@ fn authorize_query(verifier: &str) -> AuthorizeQuery {
     )
 }
 
+fn location_callback(reply: &Response) -> Callback {
+    Callback::parse(reply.headers()["location"].to_str().unwrap())
+}
+
 async fn authorize(
     fake: &FakeCloud,
     query: &AuthorizeQuery,
@@ -316,29 +335,34 @@ async fn authorization_code_flow_with_scripted_outcomes() {
     fake.script_authorize(AuthorizeOutcome::WrongState);
     let reply = authorize(&fake, &query, None, false).await;
     assert_eq!(reply.status(), 302);
-    let callback = Callback::parse(reply.headers()["location"].to_str().unwrap());
-    assert_ne!(callback.state.as_deref(), Some("the-state"));
+    let Callback::Approved { state, .. } = location_callback(&reply) else {
+        panic!("expected an approval");
+    };
+    assert_ne!(state, "the-state");
 
     // The scenario header is ignored without a test key: this still approves.
     let reply = authorize(&fake, &query, Some("oauth_deny"), false).await;
-    let callback = Callback::parse(reply.headers()["location"].to_str().unwrap());
     assert!(
-        callback.code.is_some(),
+        matches!(location_callback(&reply), Callback::Approved { .. }),
         "an anonymous scenario header was honoured"
     );
 
     // Scripted denial.
     fake.script_authorize(AuthorizeOutcome::Deny);
     let reply = authorize(&fake, &query, None, false).await;
-    let callback = Callback::parse(reply.headers()["location"].to_str().unwrap());
-    assert_eq!(callback.error.as_deref(), Some("access_denied"));
-    assert_eq!(callback.state.as_deref(), Some("the-state"));
+    assert_eq!(
+        location_callback(&reply),
+        Callback::Denied {
+            error: "access_denied".into(),
+            state: "the-state".into()
+        }
+    );
 
     // Approve, then exchange: wrong verifier fails, the right one is burned by then.
     let reply = authorize(&fake, &query, None, false).await;
-    let code = Callback::parse(reply.headers()["location"].to_str().unwrap())
-        .code
-        .unwrap();
+    let Callback::Approved { code, .. } = location_callback(&reply) else {
+        panic!("expected an approval");
+    };
     let exchange = |verifier: String| {
         let request = TokenRequest::AuthorizationCode {
             code: code.clone(),
@@ -366,9 +390,9 @@ async fn authorization_code_flow_with_scripted_outcomes() {
 
     // A fresh approval exchanges cleanly and names the account.
     let reply = authorize(&fake, &query, None, false).await;
-    let code2 = Callback::parse(reply.headers()["location"].to_str().unwrap())
-        .code
-        .unwrap();
+    let Callback::Approved { code: code2, .. } = location_callback(&reply) else {
+        panic!("expected an approval");
+    };
     let request = TokenRequest::AuthorizationCode {
         code: code2,
         redirect_uri: query.redirect_uri.clone(),
@@ -392,6 +416,34 @@ async fn authorization_code_flow_with_scripted_outcomes() {
         recorded
             .iter()
             .all(|r| !r.body.contains(token.access_token.expose_secret()))
+    );
+}
+
+#[tokio::test]
+async fn a_code_is_bound_to_its_client_id() {
+    let fake = FakeCloud::start().await;
+    let verifier = verifier_from_bytes(&[5; 32]);
+    let query = authorize_query(&verifier);
+    let reply = authorize(&fake, &query, None, false).await;
+    let Callback::Approved { code, .. } = location_callback(&reply) else {
+        panic!("expected an approval");
+    };
+    let request = TokenRequest::AuthorizationCode {
+        code,
+        redirect_uri: query.redirect_uri.clone(),
+        code_verifier: verifier,
+        client_id: "someone-else".into(),
+    };
+    let reply = client()
+        .post(format!("{}{}", fake.url(), routes::OAUTH_TOKEN))
+        .form(&request.to_form())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 400);
+    assert_eq!(
+        reply.json::<OAuthError>().await.unwrap().error,
+        OAuthErrorCode::InvalidGrant
     );
 }
 
@@ -551,31 +603,50 @@ async fn pushed_notices_and_the_usage_report_show_up() {
     assert_eq!(usage.total_charged_display, "US$0.0015");
 }
 
-/// The fake is dev-only: a manifest may name it only under `[dev-dependencies]`, so no shipped
-/// crate or bundle can link it.
+/// The fake is dev-only, and the `contract` feature (which pulls in an HTTP client and the test
+/// scenarios) is enabled only by dev-dependencies. Uses `cargo metadata`, so the table form
+/// (`[dependencies.imperium-cloud-fake]`), renamed packages and target tables are all caught.
 #[test]
-fn only_dev_dependencies_name_the_fake() {
-    use std::path::Path;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut manifests: Vec<_> = std::fs::read_dir(root.join("crates"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path().join("Cargo.toml"))
-        .collect();
-    manifests.push(root.join("apps/desktop/src-tauri/Cargo.toml"));
-    for manifest in manifests.iter().filter(|path| path.exists()) {
-        let text = std::fs::read_to_string(manifest).unwrap();
-        let mut section = String::new();
-        for line in text.lines().map(str::trim) {
-            if line.starts_with('[') {
-                section = line.to_string();
-            } else if line.starts_with("imperium-cloud-fake") {
-                let own = text.contains("name = \"imperium-cloud-fake\"");
-                assert!(
-                    own || section == "[dev-dependencies]",
-                    "{} names the fake under {section}",
-                    manifest.display()
+fn only_dev_dependencies_name_the_fake_or_enable_contract() {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let output = std::process::Command::new(cargo)
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--offline",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("cargo metadata runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut seen = 0;
+    for package in metadata["packages"].as_array().unwrap() {
+        let name = package["name"].as_str().unwrap();
+        for dependency in package["dependencies"].as_array().unwrap() {
+            let target = dependency["name"].as_str().unwrap();
+            let kind = dependency["kind"].as_str().unwrap_or("normal");
+            if target == "imperium-cloud-fake" && name != "imperium-cloud-fake" {
+                seen += 1;
+                assert_eq!(kind, "dev", "{name} names the fake as a {kind} dependency");
+            }
+            let features = dependency["features"].as_array().unwrap();
+            let enables_contract = features.iter().any(|f| f == "contract");
+            if target == "imperium-cloud-api" && enables_contract {
+                seen += 1;
+                assert_eq!(
+                    kind, "dev",
+                    "{name} enables `contract` as a {kind} dependency"
                 );
             }
         }
     }
+    // The fake's own dev-dependency on the api crate with `contract` is always there.
+    assert!(seen >= 1, "the guard saw no dependency to check");
 }
