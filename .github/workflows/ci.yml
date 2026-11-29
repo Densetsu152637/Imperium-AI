@@ -281,9 +281,9 @@ jobs:
       # Advisories, licences and sources of the driver's dependencies (its own Cargo workspace).
       - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
+          # cargo-deny finds harnesses/driver/deny.toml next to the manifest.
           manifest-path: harnesses/driver/Cargo.toml
           command: check
-          command-arguments: --config harnesses/driver/deny.toml
       - name: Harness checks and scripted-host tests
         shell: bash
         run: RATIO="$RUNNER_TEMP/ratio/bin/ratio" bash harnesses/scripts/check.sh
