@@ -159,10 +159,30 @@ fn unescape(word: &str) -> String {
 /// there; `!` and `%VAR%`, which `cmd` expands inside quotes too, and the characters the floor
 /// splits a line at or reads as a group, count everywhere. A line that runs `imperium` with a
 /// quoted span holding a character the line is split at (`;`, `&`, `|`, a newline, a bracket or
-/// a backtick) asks as well: the floor would cut the command apart where the shell does not. A
-/// false alarm only asks.
+/// a backtick) asks as well: the floor would cut the command apart where the shell does not.
+/// `imperium` hidden inside a quoted word (`bash -c "imperium runtime $(echo install)"`) or a
+/// substitution (`cp "$(command -v imperium)" x`) is found in the line's flattened words
+/// ([`flat_words`]); such a line asks when anything in it is built by a shell, single-quoted
+/// spans included, since the inner shell expands them. A false alarm only asks.
 fn unreadable_imperium(line: &str) -> bool {
     let names_imperium = |word: &String| program_names(word).iter().any(|name| name == "imperium");
+    // More `imperium` among the flattened words than among the plain ones: one is hidden.
+    if flat_words(line)
+        .iter()
+        .filter(|word| names_imperium(word))
+        .count()
+        > words(line)
+            .iter()
+            .filter(|word| names_imperium(word))
+            .count()
+        && (line.contains(['$', '`', '(', ')', '{', '}', '*', '?', '[', ']', '!'])
+            || line.matches('%').count() >= 2
+            || flat_words(line)
+                .iter()
+                .any(|word| word.starts_with('@') && word.len() > 1))
+    {
+        return true;
+    }
     if words(line).iter().any(names_imperium)
         && quoted_spans(line)
             .iter()
@@ -188,6 +208,24 @@ fn unreadable_imperium(line: &str) -> bool {
                 .iter()
                 .any(|word| word.starts_with('@') && word.len() > 1)
     })
+}
+
+/// `line`'s words with the quotes removed and `( ) { } ; | &` and backticks read as spaces, so a
+/// program named inside a quoted command string or a substitution is a word of its own.
+fn flat_words(line: &str) -> Vec<String> {
+    line.chars()
+        .filter(|c| !matches!(c, '"' | '\''))
+        .map(|c| {
+            if matches!(c, '(' | ')' | '{' | '}' | ';' | '|' | '&' | '`') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
 }
 
 /// The contents of the closed quoted spans of `line`, single or double, as [`words`] reads them.
@@ -408,9 +446,7 @@ fn dangerous_named(name: &str, args: &[String], depth: usize) -> bool {
         // (`cp imperium x && ./x runtime install`, `Set-Alias i imperium.exe`): ask.
         "cp" | "copy" | "copy-item" | "cpi" | "ln" | "mklink" | "set-alias" | "new-alias"
         | "sal" | "nal" => {
-            args.iter()
-                .any(|word| program_names(word).iter().any(|name| name == "imperium"))
-                || dangerous_program(name, args)
+            args.iter().any(|word| may_name_imperium(word)) || dangerous_program(name, args)
         }
         // Shells running a command string.
         "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "ash" | "busybox" => {
@@ -798,6 +834,28 @@ fn expand_braces(text: &str, budget: &mut usize) -> Vec<String> {
     out
 }
 
+/// Whether `word` names the `imperium` program, or is a glob that could (`/usr/bin/imperi*`,
+/// `imperium.e?e`).
+fn may_name_imperium(word: &str) -> bool {
+    program_names(word).iter().any(|name| name == "imperium")
+        || (word.contains(['*', '?', '[']) && {
+            let name = word
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(word)
+                .to_ascii_lowercase();
+            [
+                "imperium",
+                "imperium.exe",
+                "imperium.cmd",
+                "imperium.bat",
+                "imperium.ps1",
+            ]
+            .iter()
+            .any(|target| glob_matches(&name, target))
+        })
+}
+
 /// Whether the glob `pattern` (`*`, `?`, `[abc]`, `[a-c]`, `[!x]`) matches all of `text`.
 fn glob_matches(pattern: &str, text: &str) -> bool {
     fn go(pattern: &[char], text: &[char]) -> bool {
@@ -1132,6 +1190,12 @@ mod tests {
             "imperium runtime \\'x\\' $(echo install)",
             "imperium runtime install 'unclosed",
             "imperium config set web.search \"a'b\" '$x'",
+            "bash -c \"imperium runtime $(echo install) --yes\"",
+            "sh -c 'imperium pack $(echo accept) x --hash h'",
+            "bash -c \"imperium secret `echo set` k\"",
+            "cp \"$(command -v imperium)\" x",
+            "cp /usr/bin/imperi* x",
+            "ln -s /opt/bin/imperium.e?e x",
             "imperium runtime {install,}",
             "imperium runtime {,install}",
             "imperium config set {mcp.trusted_projects,} []",
