@@ -108,6 +108,8 @@ pnpm --filter @imperium/desktop tauri dev
 
 Start at [docs/README.md](docs/README.md).
 
+The Emperor, Consul and worker harnesses (Ratio packages over the one local model Princeps) are in [harnesses/](harnesses/README.md).
+
 ## Licence
 
 [MIT](LICENSE)

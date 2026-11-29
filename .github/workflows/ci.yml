@@ -269,10 +269,33 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: harnesses/driver
+      # The ratio binary depends only on the pinned commit, so it is cached by RATIO_REV.
+      - id: ratio-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ratio
+          key: ratio-cli-${{ runner.os }}-${{ hashFiles('harnesses/RATIO_REV') }}
       - name: Build ratio at the pinned commit
+        if: steps.ratio-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
-          cargo install --locked --git https://github.com/Densetsu152637/Ratio             --rev "$(cat harnesses/RATIO_REV)" ratio-cli --root "$RUNNER_TEMP/ratio"
+          cargo install --locked --git https://github.com/Densetsu152637/Ratio \
+            --rev "$(cat harnesses/RATIO_REV)" ratio-cli --root "$RUNNER_TEMP/ratio"
+          # Stamp the build with its commit, so a cache hit can prove what it holds.
+          cp harnesses/RATIO_REV "$RUNNER_TEMP/ratio/REV"
+      - name: The ratio binary is the pinned commit
+        shell: bash
+        run: |
+          if ! cmp -s harnesses/RATIO_REV "$RUNNER_TEMP/ratio/REV"; then
+            echo "::error::the cached ratio binary was built from another commit than harnesses/RATIO_REV"
+            exit 1
+          fi
+      # Advisories, licences and sources of the driver's dependencies (its own Cargo workspace).
+      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        with:
+          # cargo-deny finds harnesses/driver/deny.toml next to the manifest.
+          manifest-path: harnesses/driver/Cargo.toml
+          command: check
       - name: Harness checks and scripted-host tests
         shell: bash
         run: RATIO="$RUNNER_TEMP/ratio/bin/ratio" bash harnesses/scripts/check.sh

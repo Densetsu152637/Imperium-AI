@@ -459,6 +459,29 @@ impl Sandbox {
         Ok(process)
     }
 
+    /// The process that runs `command` for a tool call in `workspace`, under the workspace's
+    /// tier, in its command roots, with its grants, mount and `gh` login (a container is given
+    /// `name`). This is how `run_command` and background commands build their process. A
+    /// workspace without host processes ([`crate::Workspace::without_host_processes`]) is
+    /// refused here, before anything is built, whatever the tier and the permission mode.
+    pub(crate) fn workspace_command(
+        workspace: &crate::Workspace,
+        command: &str,
+        name: Option<&str>,
+    ) -> Result<Command, ToolError> {
+        workspace.check_host_processes()?;
+        let roots = workspace.command_roots();
+        let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        workspace.sandbox().named_command_for(
+            &roots,
+            workspace.grants(),
+            command,
+            name,
+            workspace.is_read_only(),
+            workspace.session_gh(),
+        )
+    }
+
     fn unscoped_command(
         &self,
         roots: &[&Path],

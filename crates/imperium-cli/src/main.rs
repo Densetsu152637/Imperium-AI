@@ -249,7 +249,9 @@ enum Command {
     /// cost ledger, exit reason) as JSON: the harness evaluations run through. With
     /// `--print-prompt` it prints the resolved system prompt and tool schemas instead, without
     /// calling a model. Exit code 0 when the agent finished its turn, 3 when the run stopped
-    /// early (a ceiling, the step limit, a timeout or a model error), 1 when it could not run.
+    /// early (a ceiling, the step limit, a timeout or a model error), 4 when `--sandbox
+    /// require` found no throwaway sandbox, 1 when it could not run. A headless run never starts
+    /// a command on this machine.
     Run(Box<imperium_cli::eval::RunArgs>),
     /// CPU, GPU, RAM, and VRAM usage, the local models loaded, and the endpoints sessions use.
     Resources {
