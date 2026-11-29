@@ -148,13 +148,15 @@ async fn run() -> anyhow::Result<()> {
             "continued sessions from before the restart"
         );
     }
-    if let Some(address) = daemon
-        .start_phone()
-        .await
-        .context("could not start the phone listener")?
-    {
-        imperium_tools::hide_loopback_port(address.port());
-        tracing::info!(%address, "phones can connect");
+    match daemon.start_phone().await {
+        Ok(Some(address)) => {
+            imperium_tools::hide_loopback_port(address.port());
+            tracing::info!(%address, "phones can connect");
+        }
+        Ok(None) => {}
+        // Phones are optional: a refused or failed listener leaves the daemon running without
+        // one, and `imperium phone pair` says the listener is off.
+        Err(error) => tracing::error!(%error, "the phone listener is off"),
     }
     match daemon.start_openai().await {
         Ok(Some(address)) => {

@@ -1,5 +1,6 @@
 //! The local WebSocket transport.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -184,6 +185,10 @@ fn authorise(
 
 /// Reads requests and writes responses, interleaving notifications from subscribed sessions
 /// and replies that took a while (such as Hugging Face listings).
+///
+/// A session is followed once per connection: subscribing to it again (to reread its history)
+/// returns the history but starts no second forwarder, so later events are not sent twice, and
+/// a client that rereads often cannot multiply every event it receives.
 pub(crate) async fn run_connection(
     mut socket: WebSocket,
     mut connection: Connection,
@@ -191,6 +196,7 @@ pub(crate) async fn run_connection(
 ) {
     let (notify, mut notifications) = mpsc::unbounded_channel::<Notification>();
     let (reply, mut replies) = mpsc::unbounded_channel::<Response>();
+    let mut followed: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     // Output of the terminals this connection is attached to: written to it alone, past the
     // topic filter (it chose those terminals by attaching).
     let mut terminal_frames = connection.terminal_frames();
@@ -213,7 +219,7 @@ pub(crate) async fn run_connection(
                     Message::Ping(_) | Message::Pong(_) => continue,
                 };
                 if let Some(subscription) = handled.subscription {
-                    tokio::spawn(forward(subscription, notify.clone(), connection.state()));
+                    follow(&mut followed, subscription, &notify, connection.state());
                 }
                 if let Some(deferred) = handled.deferred {
                     let reply = reply.clone();
@@ -251,6 +257,29 @@ pub(crate) async fn run_connection(
             break;
         }
     }
+    // Nobody is listening any more.
+    for task in followed.values() {
+        task.abort();
+    }
+}
+
+/// Starts forwarding `subscription`'s events, unless this connection already follows that
+/// session (a forwarder that ended, with its session, is replaced).
+fn follow(
+    followed: &mut HashMap<String, tokio::task::JoinHandle<()>>,
+    subscription: Subscription,
+    notify: &mpsc::UnboundedSender<Notification>,
+    state: Arc<crate::DaemonState>,
+) {
+    if followed
+        .get(&subscription.session_id)
+        .is_some_and(|task| !task.is_finished())
+    {
+        return;
+    }
+    let session_id = subscription.session_id.clone();
+    let task = tokio::spawn(forward(subscription, notify.clone(), state));
+    followed.insert(session_id, task);
 }
 
 /// The next terminal notification for the connection; never, when it has no channel.
