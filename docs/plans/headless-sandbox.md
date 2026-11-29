@@ -3,7 +3,7 @@
 Revision: 2026-11-29, revision 3 (the delta review's R1 to R3 and its two notes folded in;
 revision 2 folded in the plan-gate critic's findings F1 to F8 and improvements 1 to 3 on #369;
 revision 1 was the first draft). Written against `experimental` at `16265aff`.
-Status: stage 1 implemented (pull request pending); stages 2 to 7 planned.
+Status: stage 1 implemented (#375); stages 2 to 7 planned.
 
 The user's standing decision is "Headless commands: sandbox only": every command a headless run
 (`imperium run --headless`) executes, the read-only set included, runs only inside a throwaway
@@ -570,7 +570,7 @@ Smallest first. Windows comes before macOS because the evals run on the user's W
   - the JSON carries `sandbox.available = false` and the reason;
   - the spawn-point list test passes.
   - CI gate green.
-- Status: implemented (pull request pending); CI is the compiler, so the checks below are
+- Status: implemented in #375; CI is the compiler, so the checks below are
   tests written for CI.
 - Outcome:
   - `Workspace::without_host_processes` (with `host_processes_allowed` and the crate-private
