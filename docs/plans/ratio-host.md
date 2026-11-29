@@ -7,7 +7,7 @@ that O3's prompt constants need a Ratio API; revision 2 folded in the plan-gate 
 PR #371, F1 to F8, the O2 gap and three improvements, and the user's decisions on O5, O8 and O11),
 written against `experimental` at `16265aff` (last updated). Revision 1 was `96ae76de`,
 revision 2 `5a76d54a`, revision 3 `eda51408`.
-Status: planned; no stage started. Roadmap [item 58](../12-roadmap.md#next-in-order) (the
+Status: stage 1 in progress (#379). Roadmap [item 58](../12-roadmap.md#next-in-order) (the
 harness switch), with [item 64](../12-roadmap.md#next-in-order) (Consul escalation) and
 [item 67](../12-roadmap.md#next-in-order) (Princeps and harness profiles). In Ratio's own
 numbering this is "stage 13" onwards: the Imperium side of Ratio specification chapter 10's
@@ -329,9 +329,11 @@ returns a future that only awaits it, because Ratio polls host futures from its 
   bounded channel the `ModelStream` reads. The host counts deltas and bytes: past 65,536 deltas or
   16 MiB it ends the request and yields `Failed(ModelFailed, usage)`. When the cancellation token
   fires it drops the request (the HTTP stream closes; a local server frees its slot as Princeps
-  plan stage 1 tests) and yields `End { finish: Cancelled, usage }`, where `usage` is what the
-  provider reported, else the admission's input count plus the count of the text received. The
-  same usage is charged to `BudgetGate`. Every delta carries the request's labels. `generate` uses
+  plan stage 1 tests) and yields `End { finish: Cancelled, usage }`, where `usage` is an
+  estimate: Imperium's count of the input (four characters a token where the server has no
+  tokenizer) plus its count of the text received, since a cancelled stream reports nothing. The
+  same usage is charged to the session's budgets, and a request whose future is dropped before
+  it ends is charged its estimate too. Every delta carries the request's labels. `generate` uses
   the same streaming path and collects it, so a cancelled `generate` reports the same usage.
 - **What clients see.** A `model.chat` on the main conversation streams to the transcript as the
   native loop's call does. Other calls are not streamed as text: they appear in the
@@ -701,7 +703,8 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
     and the test prints the kinds it skipped;
   - streams: a scripted stream of 65,537 deltas, and one of more than 16 MiB, each end in
     `Failed(ModelFailed, usage)`; a stream cancelled after its third delta ends in
-    `End { finish: Cancelled, usage }`, and `BudgetGate` is charged exactly that usage;
+    `End { finish: Cancelled, usage }` with the estimated usage, and the session's budgets are
+    charged exactly that usage (a dropped stream is charged its estimate);
   - an entry with `system` or `system_append` fails the turn with the notice and no model call;
   - store: after two turns that write `state` and a `cached` entry forced out by the 1 MiB cap,
     the journal holds both `ratio_store` batches with the `evict` line, and a resumed agent's store
@@ -727,8 +730,28 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
     run with a method set there runs only those methods;
   - `scripts/ci/check-ratio-pin.sh` fails on a fixture lock with a `branch`, a `[patch]`, a
     Cargo tag that differs from `RATIO_REV`, or a `RATIO_REV` that is not a release tag.
-- Status: pending.
-- Outcome:
+- Status: in progress (#379). In: the pin and its check, RatioHost in the engine at HOST_API 3
+  (models and the bounded stream, budgets, cards and aliases, frames, approvals, events, clock,
+  seed, timers, Consul's engine operations, `call_tool` refused), the framing helpers and their
+  vectors, `[ratio] enabled` and its narrowing, `<config>/harnesses` on the floor. Still to do:
+  the turn driver seam, the registry, the session key and `ratio_store` envelope, tapes and
+  `--ratio-tape`, `--harness` and `--model-alias`, the protocol events and headless JSON. The
+  coordinator split these out: stage 1a is #379; **1b** (the driver seam, the registry, the
+  `ratio.enabled` gate, `--harness`, `--model-alias`, the protocol and headless JSON) and **1c**
+  (the session key, the store envelope, tapes and `--ratio-tape`) are separate pull requests.
+  Before 1b: decide the `[harness]` naming, since `[harness]` is already the small-model aids
+  table and this plan adds `select`, `offered` and `settings` beside it; when `ratio.*` and
+  `harness.select`, `harness.offered` and `harness.settings` enter the settings registry, add
+  them to `WIDENING_SETTINGS` (`imperium-core` `rpc/access.rs`); file a request with the Ratio
+  session for a public constructor of `Json` values, so `eval.task` can answer the task.
+- Outcome: in progress. Differences from this plan found so far: `harnesses/RATIO_REV` holds the
+  release's commit (`889cc32`), not the tag, so `check-ratio-pin.sh` checks that the Cargo tag's
+  release is that commit; Consul's program has no `session.info` (and no host can build its
+  `PermissionMode` value), and `eval.task` answers none because Ratio has no public constructor
+  for a `Json` value (a Ratio API request); Consul reads no method-set setting, so "Consul run
+  with a method set there runs only those methods" cannot be tested until the package reads one;
+  the headless JSON is already at schema version 2 (the sandbox block, #375), so its Ratio fields
+  will be version 3; temperature is not sent (the chat request seam has none until stage 2).
 - Handoff notes: measure the clean release build time of `imperium-core` with and without the
   dependency (D1's revisit trigger). Tell the Harnesses session when it merges: H2 can then run
   `uv run eval --backend imperium --harness consul`.
