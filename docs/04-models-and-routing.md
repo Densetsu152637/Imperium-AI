@@ -226,7 +226,7 @@ the OS and container tiers mount that build read-only. `imperium runtime install
 write nothing themselves: the daemon downloads, installs and switches (`--build` included), and
 only for the user's own process, so a script, an alias or a copied `imperium` run by an agent
 gets the same refusal. `imperium runtime vllm setup|remove` run in the command's own process and
-refuse when it, or a process it descends from, carries the daemon's spawned mark. Limits: interpreters and scripts (`python -c "import subprocess; …"`) are unseen by the
+refuse when it, or a process it descends from, carries the daemon's spawned mark. Under the `policy` tier the floor's reading of command text is a best-effort speed bump that a command obfuscated far enough can get past; what holds is the daemon's user-only checks above and the OS or container isolation tier, which becomes the default (see [what holds](05-tools-and-isolation.md#what-holds-and-what-is-a-speed-bump)). Limits: interpreters and scripts (`python -c "import subprocess; …"`) are unseen by the
 floor; the daemon RPC through a `run_command` that reads the endpoint file under the policy tier
 is a residual; and a launch-time hash check of the binary against its install record is a
 residual too (roadmap: a manifest of the executable plus the libraries it loads). `status`,

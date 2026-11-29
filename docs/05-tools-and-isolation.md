@@ -1012,7 +1012,8 @@ acknowledged.
 approval, or unattended session's pre-approved tools lift it (plan mode refuses the call
 anyway). Each call it covers asks every time; in an unattended session (auto-fix, schedules,
 project agents) the request waits in the approval queue, with a notification, until the user
-answers:
+answers (see [what holds](#what-holds-and-what-is-a-speed-bump) below for what the command-text
+checks are and are not):
 
 - Commands that delete recursively or by force (`rm` with `-r`, `-R`, `-f`, `--recursive`,
   `--force` anywhere in its arguments; `rmdir` / `rd` / `del` / `erase` with `/s` or `/q`;
@@ -1121,7 +1122,8 @@ answers:
   container isolation tiers the update's build is also mounted read-only for every command, as
   `<data>` is; while a guarded folder is missing those tiers refuse every command, so a guarded
   build deleted by hand is noticed (it is guarded again, or not, when the daemon restarts).
-- Limits, stated: the floor reads command lines, not what an interpreter or script runs
+- Limits, stated (see the next paragraph): the floor reads command lines, not what an
+  interpreter or script runs
   (`python -c "import subprocess; …"` is unseen); an agent's `run_command` that reads the
   daemon's endpoint file could call the daemon RPC under the policy tier (a residual, see the
   credential list above). A launch-time hash check of the runtime binary is not done: it is a
@@ -1137,6 +1139,9 @@ answers:
   `id_ed25519*`, `id_ecdsa*`, `.npmrc`, `.pypirc`, `.netrc`, `mod-approvals.json`,
   `plugin-installs.json`, `plugin-migration.json`, `marketplaces.json`) or anything with a `.git` folder
   in its absolute path, such as a linked worktree's main repository's hooks.
+
+<a id="what-holds-and-what-is-a-speed-bump"></a>
+**What holds, and what is a speed bump.** Under the `policy` tier the command-text part of the floor (the command lines it reads, `imperium` and its arguments included) is best effort: a speed bump against an agent's mistakes, not a boundary. A command obfuscated far enough (built by an interpreter or a script, or spelled in a way the reader does not take apart) can get past it. The boundaries that hold are the daemon's own checks, which do not read command text: the runtime RPCs (`runtime.install`, `runtime.update`, `runtime.update_external`, `runtime.set_server`), `config.set` of the runtime binary keys, `mcp.trusted_projects` and the `terminal` settings, and `models.set_config` with `extra_args` are answered only to a process of the user's own on the local socket, and `imperium runtime vllm setup|remove` refuse in a process an agent's command started (`refuse_for_agents`); and the OS or container isolation tier, which the user has decided becomes the default where it is supported ([permissions plan, stage 0c](plans/permissions-claude-parity.md#stage-0c-the-os-tier-as-the-default)). A way past the text floor is a follow-up to fix, not a hole in those boundaries.
 
 The floor is a **best-effort guard against an agent's mistakes, not a security boundary**: it
 reads the command line, so a script, an alias, or a program that deletes files itself passes
