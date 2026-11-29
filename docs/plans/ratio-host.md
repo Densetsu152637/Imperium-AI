@@ -438,7 +438,10 @@ their baselines again after stage 2 merges; the research sessions are told when 
   the `mods` and `plugins` folders in `imperium-core` `state.rs`, so an agent's write there is
   refused like a write to a plugin (stage 9 extends the floor to the other harness folders).
 - **Packages loaded by path** (`--harness <file>.ratio`). **Decided (user, 2026-11-29):** `project`
-  trust, except a file under `<config>/harnesses/`, which has `user` trust. Stage 1 builds this.
+  trust, except a file under `<config>/harnesses/`, which has `user` trust. "Under" is judged on
+  the canonical path: the file's path is canonicalised before the check, and a symbolic link at or
+  above the file is refused, so `<config>/harnesses/../x.ratio` is outside and gets `project`
+  trust. Stage 1 builds this.
 
 ### D8. Harness profiles, the CLI and the RPC surface
 
@@ -622,7 +625,9 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
     such as Consul's `with { permissions: { mode: plan } }`, met against the parent's), approvals
     (denied unattended), `emit`, `wall_clock` with the local offset, `seed` from the OS generator,
     `timer`.
-  - `operate` for **every engine built-in in Consul's prepared program**, derived from the
+  - `operate` for **every engine operation (a `Host::operate` family) in Consul's prepared
+    program**, not tool calls: every tool call in stage 1 (`call_tool`, such as
+    `tools.web_search`) answers `Unsupported`. The operations are derived from the
     program and not from a hand list. At `harnesses/consul` as moved by #367 that includes
     `context.main`, `context.append_turn` and `context.append_assistant` (an append-only main
     conversation, no `model.chat` yet), `eval.task`, `eval.label`, `eval.metric`
@@ -664,9 +669,14 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
   - `cargo test -p imperium-cli --test headless_eval ratio_consul`: the H2 plan fixture runs with
     `--harness consul --model-alias princeps=root`, the reply parses as Consul's critique, and the
     JSON's `harness.hash` equals the registry's IR hash for `user:consul`;
-  - a test enumerates the engine built-ins of Consul's prepared program and drives each one once
-    through `RatioHost`; none answers `Unsupported`; Consul's `permissions: { mode: plan }` frame
-    opens with the plan mode met against the session's;
+  - a test enumerates the engine operations (`Host::operate` families) of Consul's prepared
+    program and drives each one once through `RatioHost`; none answers `Unsupported`; tool calls
+    are not in the list, and a `call_tool` answers `Unsupported`; Consul's
+    `permissions: { mode: plan }` frame opens with the plan mode met against the session's;
+  - headless Consul takes the path without the `precedent` method (its `tools.web_search` call,
+    `harnesses/consul/methods.ratio` line 396, is not made because `eval.is_headless()` is true);
+    if a package change ever makes that call, the method fails, is listed in the critique's
+    `failed` field and is logged, and no tool runs;
   - the same run with `--ratio-tape t.jsonl.zst` then again in replay makes zero requests to the
     scripted endpoint and prints the same reply; a tape edited by one byte is refused;
   - Ratio's frame cases (`ratio::host_tests::frames`, with Imperium's fixture) pass against
@@ -685,7 +695,8 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
   - an agent's `write_file` into `<config>/harnesses/` is refused in every mode, as one into
     `<config>/plugins/` is;
   - `--harness ./x.ratio` loads with `project` trust and the same file under `<config>/harnesses/`
-    with `user` trust;
+    with `user` trust; `<config>/harnesses/../x.ratio` loads with `project` trust, and a file
+    reached through a symbolic link inside `<config>/harnesses/` is refused;
   - `--model-alias princeps=<a catalogue id>` is refused; only the run's endpoint resolves;
   - `wall_clock().offset_minutes` equals chrono's local offset (a test with `TZ` set on Unix);
   - `--harness consul` without `ratio.enabled = true` in the user's configuration exits with an
@@ -822,9 +833,11 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
 - Acceptance checks (CI): delegation limits and rules refuse as the native engine does; a child's
   budget never exceeds its carve; a cancelled running subagent stops and is reported; Aedile,
   Apparitor and Quaestor each run one scripted task as a subagent of Emperor; a `Question` raised
-  by a worker reaches the dispatcher; headless twins: in an eval session writer worktrees are off,
-  so a writer spawn and `agent_merge` are refused, and a subagent's command runs only in the
-  throwaway sandbox or is denied.
+  by a worker reaches the dispatcher; headless twins, matching the
+  [headless-sandbox plan](https://github.com/Densetsu152637/Imperium-AI/pull/369) (#369): in an
+  eval session a write-access subagent gets no worktree and no branch in the host repository and
+  shares the session's folder, `agent_merge` is refused because there is nothing to merge, and a
+  subagent's command runs only in the throwaway sandbox or is denied.
 - Status: pending.
 
 ### Stage 7: Memory and session built-ins [16]
@@ -832,12 +845,13 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
 - Objective: `memory.*` (private entries as a secret source), `session.*` with pseudo-tools,
   `ratio_approval`, `declassify`, checkpoints, branches, rewinds, and the command rule for secret
   paths.
-- Depends on: stage 3.
+- Depends on: stage 3; the "safe_git filter fix" pull request (for the headless twin test).
 - Owned paths: `ratio/ops.rs`, `imperium-memory`, `imperium-policy` floor parsing; docs 05 and 17.
 - Acceptance checks (CI): one engine test per built-in group; pseudo-tool rules apply;
   `ratio_approval` never approves a floored, `always_asks` or `user_only` call; headless twins:
   checkpoints, branches and rewinds in an eval session act only on the throwaway copy, or are
-  denied when there is none.
+  denied when there is none (this twin depends on the "safe_git filter fix", the separate pull
+  request that disables `filter.*` drivers in `safe_git`; its number is to be recorded here).
 - Status: pending.
 
 ### Stage 8: Context and tool built-ins [17]
