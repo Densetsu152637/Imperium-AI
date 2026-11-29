@@ -124,6 +124,58 @@ pub struct EvalOptions {
     /// command is refused, and `require` refuses the run itself before the first model call.
     #[serde(default)]
     pub sandbox: EvalSandboxMode,
+    /// The Ratio harness the root agent's turns run instead of the native loop
+    /// (`imperium run --harness`, docs/plans/ratio-host.md): a package (`consul`, `user:consul`,
+    /// `std:default`) or the path of a `.ratio` file. Unset, the native loop runs. Refused unless
+    /// the user's own configuration sets `ratio.enabled = true`. Added in protocol 0.79; an
+    /// older daemon ignores it.
+    #[serde(default)]
+    pub harness: Option<String>,
+    /// Model names a harness uses, each resolved to the run's own endpoint
+    /// (`imperium run --model-alias <name>=<target>`): `root` (the run's model) or
+    /// `<base url>#<model id>` with the run's own base URL (another model there). Anything else is
+    /// refused: an alias never reaches the user's catalogue or another endpoint. Added in 0.79.
+    #[serde(default)]
+    pub model_aliases: Vec<EvalModelAlias>,
+}
+
+/// `--model-alias <name>=<target>` (see [`EvalOptions::model_aliases`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalModelAlias {
+    pub name: String,
+    pub target: String,
+}
+
+/// What a run's Ratio harness was and how its turn ended (protocol 0.79).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalHarness {
+    /// The package's qualified name (`user:consul`).
+    pub name: String,
+    pub version: Option<String>,
+    /// The package's IR hash and closure hash, in hexadecimal.
+    pub hash: String,
+    pub closure_hash: String,
+    /// Where it came from: `std`, `user (shipped)`, `user` or `project`.
+    pub source: String,
+    /// The `@turn` entry's reply and its status; `None` when it raised.
+    pub reply: Option<String>,
+    pub status: Option<String>,
+    /// The raised error's kind and message, when it raised.
+    pub error: Option<String>,
+    /// What it recorded with `eval.metric` and `eval.label`.
+    #[serde(default)]
+    pub metrics: Vec<EvalMetric>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+}
+
+/// One `eval.metric` a harness recorded.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalMetric {
+    pub name: String,
+    pub value: f64,
+    #[serde(default)]
+    pub tags: BTreeMap<String, String>,
 }
 
 /// `imperium run --sandbox`: whether a run needs the throwaway sandbox its commands run in.
@@ -360,6 +412,10 @@ pub struct EvalResult {
     /// Where the session's commands run; `None` from a daemon older than the field.
     #[serde(default)]
     pub sandbox: Option<EvalSandbox>,
+    /// The run's Ratio harness and its turn; `None` for the native loop (and from a daemon
+    /// older than 0.79).
+    #[serde(default)]
+    pub harness: Option<EvalHarness>,
 }
 
 /// Reactive tool loading in one run (docs/plans/reactive-tools.md, R7). Every name is the one the

@@ -148,4 +148,32 @@ awk -v rev="$rev" '
 ' "$source_root/Cargo.lock" >"$work/t/Cargo.lock"
 fails "a Ratio crate in the lock with no source"
 
+fresh
+printf '\n[replace]\n"ratio-eval:0.5.1" = { path = "x" }\n' >>"$work/t/Cargo.toml"
+fails "a [replace] table"
+
+fresh
+mkdir -p "$work/t/.cargo"
+printf 'paths = ["../ratio"]\n' >"$work/t/.cargo/config.toml"
+fails "paths = [...] in Cargo's config"
+
+fresh
+cp "$source_root/harnesses/driver/Cargo.lock" "$work/t/harnesses/driver/"
+passes "the driver's own lock"
+printf '\n[patch."https://github.com/Densetsu152637/Ratio"]\nratio-eval = { path = "x" }\n' >>"$work/t/harnesses/driver/Cargo.toml"
+fails "a [patch] of Ratio in the driver"
+
+fresh
+cp "$source_root/harnesses/driver/Cargo.lock" "$work/t/harnesses/driver/"
+sed -i.bak "s/?rev=$rev#$rev/?rev=$other#$other/" "$work/t/harnesses/driver/Cargo.lock"
+fails "a driver lock from another commit"
+
+fresh
+awk '
+  /^name = "ratio-syntax"$/ { print; skip = 1; next }
+  skip && /^source = / { skip = 0; next }
+  { print }
+' "$source_root/harnesses/driver/Cargo.lock" >"$work/t/harnesses/driver/Cargo.lock"
+fails "a driver lock with a Ratio crate from a path"
+
 echo "check-ratio-pin.sh: all cases pass."

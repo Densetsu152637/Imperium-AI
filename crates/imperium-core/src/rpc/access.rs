@@ -9,7 +9,7 @@ pub(super) const ACCESS_SETTINGS: &[&str] = &["phone", "api"];
 /// The settings that widen what agents may do without asking: permission modes and the auto
 /// classifier, the isolation tier, the projects whose `.mcp.json` servers start, plugin folders
 /// and the plugins switched off, domains fetched without asking, and the GitHub auto-fix and
-/// auto-merge switches. A token holder that is not the user (an agent's command, a mod's page)
+/// auto-merge switches, and the Ratio harness keys. A token holder that is not the user (an agent's command, a mod's page)
 /// changing one would widen its own work, so `config.set` of one passes
 /// [`Connection::user_only_widening`].
 ///
@@ -25,6 +25,12 @@ pub(super) const WIDENING_SETTINGS: &[&str] = &[
     "github.autofix.comment",
     "github.automerge.allowed",
     "github.session_gh",
+    // Ratio harnesses (docs/plans/ratio-host.md, D8): whether they run, which one runs and what
+    // it is configured with are the user's own choices.
+    "ratio",
+    "harness.select",
+    "harness.offered",
+    "harness.settings",
 ];
 
 /// Whether `key` is one of `groups` or inside one. Setting keys are matched exactly by the

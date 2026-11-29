@@ -616,7 +616,8 @@ impl Connection {
                     CreateError::Project(..)
                     | CreateError::Environment(_)
                     | CreateError::Runtime(_)
-                    | CreateError::Worktree(_) => codes::INVALID_PARAMS,
+                    | CreateError::Worktree(_)
+                    | CreateError::Harness(_) => codes::INVALID_PARAMS,
                     CreateError::Model(_) => codes::MODEL_UNAVAILABLE,
                     CreateError::Start(_) => codes::INTERNAL_ERROR,
                 };
@@ -704,7 +705,8 @@ impl Connection {
                 CreateError::Project(..)
                 | CreateError::Environment(_)
                 | CreateError::Runtime(_)
-                | CreateError::Worktree(_) => codes::INVALID_PARAMS,
+                | CreateError::Worktree(_)
+                | CreateError::Harness(_) => codes::INVALID_PARAMS,
                 CreateError::Model(ModelError::NoDefault) => {
                     return ErrorObject::new(
                         codes::MODEL_UNAVAILABLE,

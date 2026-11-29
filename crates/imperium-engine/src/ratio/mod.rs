@@ -23,6 +23,7 @@ const _: () = assert!(::ratio::HOST_API_VERSION == 3);
 
 mod approvals;
 mod frames;
+mod harness;
 mod models;
 mod ops;
 mod program;
@@ -43,7 +44,12 @@ use ::ratio::{Labels, Prepared, Value};
 
 use crate::{BudgetGate, BudgetVerdict};
 
+/// The pinned Ratio library itself, for the daemon's registry (its sources and packages).
+pub use ::ratio as lang;
+
 pub use approvals::{Answer, ApprovalDesk, ApprovalInfo};
+pub(crate) use harness::{AgentSide, run as run_harness_turn};
+pub use harness::{Harness, HarnessTurn, HarnessWatch, ROOT_MODEL};
 pub use models::{LastUsage, ModelEntry, UsageSink, chat_messages, estimate_tokens};
 pub use ops::{MAX_SETTING_BYTES, MainMessage, RunRecord};
 pub use program::{Program, ProgramError, compile};
