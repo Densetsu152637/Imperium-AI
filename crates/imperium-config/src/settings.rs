@@ -2543,6 +2543,72 @@ impl std::str::FromStr for Tier {
     }
 }
 
+impl Settings {
+    /// Drops every entry whose secret reference names a secret its holder may not use
+    /// ([`crate::foreign_reference`]: an MCP server another owner's secret, a setting or an
+    /// endpoint a server's or plugin's, anything one of Imperium's own), so the URL or command
+    /// beside it never carries that secret away: the MCP server, the web key or the endpoint is
+    /// left out, and the rest loads. Returns one warning per entry dropped, which the caller logs.
+    pub(crate) fn drop_foreign_secret_references(&mut self) -> Vec<String> {
+        use crate::{SecretUser, foreign_reference};
+        let mut warnings = Vec::new();
+        self.mcp.servers.retain(|server, settings| {
+            let user = SecretUser::Connector(server);
+            let refused = settings
+                .bearer_token
+                .iter()
+                .map(|reference| ("bearer_token".to_string(), reference))
+                .chain(
+                    settings
+                        .secret_env
+                        .iter()
+                        .map(|(key, reference)| (format!("secret_env.{key}"), reference)),
+                )
+                .find_map(|(field, reference)| {
+                    foreign_reference(user, &reference.secret).map(|why| (field, why))
+                });
+            match refused {
+                Some((field, why)) => {
+                    warnings.push(format!(
+                        "mcp.servers.{server} is left out: its {field}: {why}"
+                    ));
+                    false
+                }
+                None => true,
+            }
+        });
+        for (key, reference) in [
+            ("web.api_key", &mut self.web.api_key),
+            ("web.brave_key", &mut self.web.brave_key),
+            ("web.tavily_key", &mut self.web.tavily_key),
+            ("web.kagi_key", &mut self.web.kagi_key),
+            ("web.exa_key", &mut self.web.exa_key),
+        ] {
+            if let Some(why) = reference
+                .as_ref()
+                .and_then(|reference| foreign_reference(SecretUser::Setting, &reference.secret))
+            {
+                warnings.push(format!("{key} is left out: {why}"));
+                *reference = None;
+            }
+        }
+        self.endpoints.retain(|id, endpoint| {
+            match endpoint
+                .api_key
+                .as_ref()
+                .and_then(|reference| foreign_reference(SecretUser::Setting, &reference.secret))
+            {
+                Some(why) => {
+                    warnings.push(format!("endpoints.{id} is left out: its api_key: {why}"));
+                    false
+                }
+                None => true,
+            }
+        });
+        warnings
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct EndpointSettings {
     /// Base URL ending before `/chat/completions`, for example `https://openrouter.ai/api/v1`.
@@ -2563,8 +2629,11 @@ fn default_endpoint_kind() -> String {
     "openai".into()
 }
 
-/// A reference to a keychain secret by name.
+/// A reference to a keychain secret by name. A configuration file's reference is read by the
+/// name's form alone, so one naming one of Imperium's own secrets still loads, to be left out with
+/// a warning ([`Settings::drop_foreign_secret_references`]) rather than stop the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SecretRef {
+    #[serde(deserialize_with = "crate::secrets::deserialize_stored")]
     pub secret: SecretName,
 }
