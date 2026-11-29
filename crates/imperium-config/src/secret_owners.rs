@@ -101,10 +101,8 @@ mod tests {
         for reserved in ["imperium.cloud-key", "imperium.x", "api.openai-token"] {
             assert!(reserved_secret(reserved), "{reserved}");
             for user in [SecretUser::Connector("github"), SecretUser::Setting] {
-                assert!(
-                    foreign_reference(user, &name(reserved)).is_some(),
-                    "{reserved}"
-                );
+                let secret = SecretName::internal(reserved);
+                assert!(foreign_reference(user, &secret).is_some(), "{reserved}");
             }
         }
         assert!(!reserved_secret("imperiums"));
