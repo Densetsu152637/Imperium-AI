@@ -620,21 +620,34 @@ token, for `imperium --remote`/SSH, and for the app's own Terminal pane): allowi
 request (`session.respond` with `allow` or `allow_for_session`), answering an agent's questions
 (`session.answer`), approving a request (`approvals.respond` with `approve`, which a paired phone
 with the `approve` scope still may), a session's permission mode (`session.control`
-`set_permission_mode`), the permission rules (`permissions.set`, and `permissions.add_rule` of an
+`set_permission_mode`, in either direction: narrowing to `plan` or `ask` is the user's call too),
+starting or steering a turn in a session that reaches further than a plain one (a persistent or
+project agent's session, one bound to an agent, or one in an environment whose own permissions
+allow more, with a path grant or an allow rule: `session.create` there, and `session.send`,
+`session.builtin`, `session.init`, `session.agent_resume`, `session.agent_ask` and
+`session.control` `resume`, `resume_now` or `unarchive` of such a session; a plain session, which
+starts in the configured mode under the user's rules, stays open, and a mode or profile named in
+`session.create` is ignored), the triggers that run agents' work (`initiative.start`,
+`schedules.run`, `projects.message`), the permission rules (`permissions.set`, and `permissions.add_rule` of an
 `allow` rule), the budgets (`budgets.set`), undoing an agent's change (`config.undo`), an
 environment's permission rules (`environments.create` or `update` with `permissions`), adding a
-persistent agent or changing its profile or initiative (`environments.agent_create`,
-`agent_update` with `permissions` or `initiative`), running a tool in a session
+persistent agent or changing its profile or initiative (`environments.agent_create`, the
+deprecated `persistent_agent` of `environments.create` and `update`, `agent_update` with
+`permissions` or `initiative`), running a tool in a session
 (`session.run_tool`, which the `imperium mcp-serve --tools` bridge the user runs still may), and
 `config.set` of `permissions.…`, `isolation.…`, `mcp.trusted_projects`, `extensions.plugin_dirs`,
 `extensions.disabled_plugins`, `web.allow_domains`, `github.autofix.push`,
-`github.autofix.comment` or `github.automerge.allowed`. Narrowing stays open to everyone: a `deny`
+`github.autofix.comment`, `github.automerge.allowed` or `github.session_gh`. Narrowing stays open to everyone: a `deny`
 or `ask` rule, denying a request (the MCP bridge denies what nobody answered in time), declining an
 approval. The desktop app makes these calls on its own connection; the `imperium` command run from
 the user's own terminal (and the Claude harness the user runs) passes; the agent floor asks before
 an agent runs `imperium approvals approve` or `imperium config set` of one of those settings. **On
 a server** nobody can be told from a person, so these stay open to every token holder there, as
-before (the server residual until its stage 3 keeps agents' commands off the socket).
+before (the server residual until its stage 3 keeps agents' commands off the socket); server mode
+(`daemon.server`) is read only from the environment (`IMPERIUM_DAEMON__SERVER`), never from a file
+or `config.set`, so no agent can turn it on to open them. The desktop app makes these calls on its
+own connection only to the daemon on its own computer: a window attached to another daemon (a URL
+and token typed in) is refused them, and nothing is sent.
 
 **Who may change a connector, and which secrets it may name (implemented).** A connector is a
 command the daemon runs or a URL it sends a keychain secret to, so `mcp.save`, `mcp.install`,

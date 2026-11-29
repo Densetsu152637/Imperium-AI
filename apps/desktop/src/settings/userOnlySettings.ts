@@ -25,6 +25,7 @@ export const USER_ONLY_SETTINGS = [
   "github.autofix.push",
   "github.autofix.comment",
   "github.automerge.allowed",
+  "github.session_gh",
 ];
 
 /** Whether `key` is one of `USER_ONLY_SETTINGS` or inside one, or the whole `mcp` table. */

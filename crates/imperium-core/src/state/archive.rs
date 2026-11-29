@@ -414,6 +414,23 @@ impl DaemonState {
         });
     }
 
+    /// Whether a turn in session `id` runs with more than a plain session's rights: a
+    /// persistent agent's or a project agent's session (it runs on its own, under the agent's
+    /// profile), one bound to an agent, or one in an environment whose own permissions allow
+    /// more (a path grant or an allow rule). Starting or steering a turn in it is the user's own
+    /// call ([`crate::rpc`]'s widening gate).
+    pub(crate) fn session_reaches_further(&self, id: &str) -> bool {
+        let placement = self.placement(id);
+        placement.persistent
+            || placement.project_agent
+            || placement.agent_id.is_some()
+            || placement
+                .environment_id
+                .as_deref()
+                .and_then(|env| self.environments().get(env))
+                .is_some_and(|env| crate::rpc::widening_permissions(&env.permissions))
+    }
+
     pub(super) fn placement(&self, id: &str) -> super::Placement {
         self.placements
             .lock()

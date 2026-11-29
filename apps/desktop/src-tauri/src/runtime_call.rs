@@ -21,6 +21,10 @@
 //!   (`session.create`), the permission rules (`permissions.set`, `permissions.add_rule`), the
 //!   budgets (`budgets.set`), undoing an agent's change (`config.undo`), an environment's rules
 //!   and its persistent agents (`environments.create`, `update`, `agent_create`, `agent_update`);
+//! - starting or steering a turn in a session that reaches further than a plain one (a persistent
+//!   or agent-started session, or one in an environment whose own permissions allow more:
+//!   `session.send`, `session.builtin`, `session.agent_resume`, `session.agent_ask`), and the
+//!   triggers that run agents' work (`initiative.start`, `schedules.run`, `projects.message`);
 //! - `config.set` of a `phone.…`, `api.…`, `terminal.…` or `runtime.…` setting or of
 //!   `mcp.trusted_projects`, or of one that widens what agents may do (`permissions.…`,
 //!   `isolation.…`, plugin folders and switched-off plugins, `web.allow_domains`, the GitHub
@@ -35,10 +39,10 @@ use std::time::Duration;
 use serde_json::Value;
 use tauri::{AppHandle, Runtime, WebviewWindow};
 
-use crate::plugin_approval::{Guard, connect, own_window};
+use crate::plugin_approval::{Guard, connect, local_endpoint, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 29] = [
+const METHODS: [&str; 36] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
@@ -68,6 +72,13 @@ const METHODS: [&str; 29] = [
     "environments.update",
     "environments.agent_create",
     "environments.agent_update",
+    "session.send",
+    "session.builtin",
+    "session.agent_resume",
+    "session.agent_ask",
+    "initiative.start",
+    "schedules.run",
+    "projects.message",
 ];
 /// How long the daemon may take to answer (it starts the work and answers at once).
 const LIMIT: Duration = Duration::from_secs(60);
@@ -93,6 +104,7 @@ fn user_only_setting(key: &str) -> bool {
             "github.autofix.push",
             "github.autofix.comment",
             "github.automerge.allowed",
+            "github.session_gh",
         ]
         .iter()
         .any(|group| {
@@ -122,6 +134,7 @@ pub async fn runtime_user_call<R: Runtime>(
     guard: tauri::State<'_, Guard>,
     method: String,
     params: Value,
+    daemon: String,
 ) -> Result<Value, String> {
     if !own_window(window.label()) {
         return Err("these calls are made only from the app's own windows".into());
@@ -135,6 +148,12 @@ pub async fn runtime_user_call<R: Runtime>(
     if !allowed(&method, &params) {
         return Err(format!("{method} is not a call the app makes this way"));
     }
+    // The app's own connection is to the daemon on this computer's local socket; the webview
+    // names the one it is attached to (its per-launch token), which may be another (a URL and
+    // token typed in). A call meant for another daemon is refused, never made here: an approval
+    // by number would answer an unrelated request.
+    let local = local_endpoint()?;
+    attached_to_local(&daemon, &local.token)?;
     let mut client = connect(app.package_info().version.to_string()).await?;
     match tokio::time::timeout(LIMIT, client.call_value(&method, params)).await {
         Ok(Ok(value)) => Ok(value),
@@ -143,9 +162,42 @@ pub async fn runtime_user_call<R: Runtime>(
     }
 }
 
+/// `Ok` when the daemon the webview names (`attached`, its per-launch token) is the one on this
+/// computer's local socket (`local`); compared in constant time.
+fn attached_to_local(attached: &str, local: &str) -> Result<(), String> {
+    let same = attached.len() == local.len()
+        && attached
+            .bytes()
+            .zip(local.bytes())
+            .fold(0u8, |differ, (a, b)| differ | (a ^ b))
+            == 0;
+    if same && !attached.is_empty() {
+        Ok(())
+    } else {
+        Err("this window is attached to another imperium-core than the one on this computer's              local socket, and the app makes these calls only to its own: nothing was sent.              Make the change on the computer that daemon runs on"
+            .into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A call is made only when the window is attached to the local daemon: another daemon's
+    /// token, or none, is refused before anything is sent.
+    #[test]
+    fn a_call_for_another_daemon_is_refused() {
+        assert!(attached_to_local("abc123", "abc123").is_ok());
+        for (attached, local) in [
+            ("abc124", "abc123"),
+            ("abc12", "abc123"),
+            ("", ""),
+            ("", "x"),
+        ] {
+            let refused = attached_to_local(attached, local).unwrap_err();
+            assert!(refused.contains("nothing was sent"), "{attached} {local}");
+        }
+    }
 
     /// Tauri's access control lets a page call a command only through a capability that names
     /// its window and, for anything but the app's own pages, its origin (`remote`). Every

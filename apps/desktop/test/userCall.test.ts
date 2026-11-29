@@ -1,5 +1,6 @@
 // The user-only daemon calls (daemon/userCall.ts): inside the app they go through the native
-// `runtime_user_call` command with the method and params only; outside it they are ordinary calls.
+// `runtime_user_call` command with the method, the params and the daemon the window is attached
+// to; outside it they are ordinary calls.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -25,8 +26,9 @@ test("inside the app a settings call goes through the native command, not the da
         return { ok: true };
       },
     },
+    "launch-token",
   );
-  assert.deepEqual(sent, [["runtime_user_call", { method: "config.set", params: { key: "runtime.llamacpp.custom_path", value: "/opt/llama-server" } }]]);
+  assert.deepEqual(sent, [["runtime_user_call", { method: "config.set", params: { key: "runtime.llamacpp.custom_path", value: "/opt/llama-server" }, daemon: "launch-token" }]]);
   assert.deepEqual(direct, []);
   assert.equal(result.ok, true);
 });
@@ -65,6 +67,28 @@ test("a refusal from the daemon reaches the caller as an error", async () => {
           throw "only a process of your own on the local socket may make the change";
         },
       },
+      "launch-token",
     ),
   );
+});
+
+test("inside the app a window that is not attached to a daemon sends nothing", async () => {
+  let sent = 0;
+  await assert.rejects(
+    callAsUser(
+      { call: async () => ({}) as never },
+      "approvals.respond",
+      { id: 1, approve: true },
+      {
+        inside: true,
+        invoke: async () => {
+          sent += 1;
+          return {};
+        },
+      },
+      null,
+    ),
+    /not connected/,
+  );
+  assert.equal(sent, 0);
 });

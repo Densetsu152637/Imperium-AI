@@ -324,7 +324,10 @@ fn read_layers(
 ) -> Result<Vec<Layer>, ConfigError> {
     let mut layers = vec![Layer::defaults()];
     let user = paths.user_config_file();
-    layers.extend(Layer::from_file(&user, Source::User(user.clone()))?);
+    layers.extend(
+        Layer::from_file(&user, Source::User(user.clone()))?
+            .map(|layer| without_environment_only(layer, warnings)),
+    );
     // A project's files belong to its repository, so they are never merged as settings: they
     // could name workflow packs or servers to trust, or loosen anything. They can only narrow
     // ([`crate::EnvironmentConfig`]), which is checked against the settings built here.
@@ -342,7 +345,7 @@ fn read_layers(
     }
     let app = paths.app_models_file();
     match Layer::from_file(&app, Source::App(app.clone())) {
-        Ok(layer) => layers.extend(layer),
+        Ok(layer) => layers.extend(layer.map(|layer| without_environment_only(layer, warnings))),
         Err(error @ ConfigError::Parse { .. }) => {
             warnings.push(format!("ignored the app settings file: {error}"));
         }
@@ -396,6 +399,31 @@ pub fn replace_app_layer(mut layers: Vec<Layer>, file: PathBuf, table: Table) ->
         }
     }
     layers
+}
+
+/// Settings read only from the environment (`IMPERIUM_…`), never from a file: `daemon.server`.
+/// Server mode opens the calls that only the user may make on a desktop to every token holder
+/// (nobody can be told from a person there), so a file an agent could write, or `config.set`,
+/// turning it on would let that agent restart the daemon as a server and approve its own work.
+/// The server image sets it in the environment.
+pub const ENVIRONMENT_ONLY_SETTINGS: &[&str] = &["daemon.server"];
+
+/// `layer` without the [`ENVIRONMENT_ONLY_SETTINGS`], each one it held named in `warnings`.
+fn without_environment_only(mut layer: Layer, warnings: &mut Vec<String>) -> Layer {
+    for key in ENVIRONMENT_ONLY_SETTINGS {
+        let (path, leaf) = key.rsplit_once('.').expect("a dotted key");
+        let parts: Vec<&str> = path.split('.').collect();
+        if let Some(table) = section_mut(&mut layer.table, &parts)
+            && table.remove(leaf).is_some()
+        {
+            warnings.push(format!(
+                "{}: ignored {key}: it is read only from the environment (IMPERIUM_{}), never                  from a file",
+                layer.source,
+                key.to_ascii_uppercase().replace('.', "__")
+            ));
+        }
+    }
+    layer
 }
 
 fn section<'a>(table: &'a Table, path: &[&str]) -> Option<&'a Table> {

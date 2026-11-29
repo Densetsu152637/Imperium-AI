@@ -1060,6 +1060,7 @@ fn widens_agents(args: &[String]) -> bool {
                             "github.autofix.push",
                             "github.autofix.comment",
                             "github.automerge.allowed",
+                            "github.session_gh",
                         ]
                         .contains(&key)
                 })

@@ -7,13 +7,13 @@
 // socket, so those two go through the app's own connection (the `runtime_user_call` command),
 // never the webview's.
 
-import { invoke } from "@tauri-apps/api/core";
 import { Copy } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
 import type { ApiSetParams, ApiStatus, ApiTokenResult } from "@imperium/protocol";
 
 import type { DaemonClient } from "../daemon/client";
+import { userCaller } from "../daemon/userCall";
 import { LoadingState } from "./LoadingState";
 import { Notice } from "./Notice";
 import { Row, RowNote } from "./SettingsRow";
@@ -61,7 +61,7 @@ export function ApiSection({ client }: { client: DaemonClient }) {
     setBusy(true);
     setError(null);
     try {
-      adopt(await invoke<ApiStatus>("runtime_user_call", { method: "api.set", params: change(part) }));
+      adopt(await userCaller.call<ApiStatus>("api.set", change(part)));
     } catch (failure) {
       setError(message(failure));
     } finally {
@@ -73,7 +73,7 @@ export function ApiSection({ client }: { client: DaemonClient }) {
     setBusy(true);
     setError(null);
     try {
-      const result = await invoke<ApiTokenResult>("runtime_user_call", { method: "api.token", params: { rotate } });
+      const result = await userCaller.call<ApiTokenResult>("api.token", { rotate });
       setToken(result.token);
     } catch (failure) {
       setError(message(failure));

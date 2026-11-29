@@ -546,12 +546,17 @@ pub(crate) async fn ask<M: Method>(
     }
 }
 
-/// This app's own connection to the daemon, on its local socket.
-pub(crate) async fn connect(version: String) -> Result<Client, String> {
+/// The daemon on this computer's local socket, as its endpoint file records it.
+pub(crate) fn local_endpoint() -> Result<DaemonEndpoint, String> {
     let file = Paths::from_env()
         .map_err(|error| error.to_string())?
         .daemon_endpoint_file();
-    let endpoint = read_endpoint(&file).map_err(|error| error.to_string())?;
+    read_endpoint(&file).map_err(|error| error.to_string())
+}
+
+/// This app's own connection to the daemon, on its local socket.
+pub(crate) async fn connect(version: String) -> Result<Client, String> {
+    let endpoint = local_endpoint()?;
     let socket = local_socket(&endpoint)?;
     let peer = Peer {
         name: "imperium-desktop".into(),
