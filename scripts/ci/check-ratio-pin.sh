@@ -86,10 +86,12 @@ done < <(find "$root/Cargo.toml" "$root/crates" "$root/apps" -name Cargo.toml -n
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "the tag $tag is not a release tag (vX.Y.Z)"
 
 # No patch of Ratio, in any form Cargo reads: a [patch...] table (spaces allowed inside the
-# brackets), dotted `patch."<source>".<crate> = ...` keys, in Cargo.toml and in both names of
-# Cargo's config file.
-for config in "$root/Cargo.toml" "$root/.cargo/config.toml" "$root/.cargo/config"; do
-  [ -f "$config" ] || continue
+# brackets), dotted `patch."<source>".<crate> = ...` keys, in a manifest and in both names of
+# Cargo's config file; and no source replacement at all (`[replace]`, or `paths = [...]`, which
+# overrides any crate by a local folder).
+no_override() {
+  local config="$1"
+  [ -f "$config" ] || return 0
   if awk '
     /^[ \t]*\[[ \t]*patch/ { inpatch = 1; print; next }
     /^[ \t]*\[/ { inpatch = 0 }
@@ -98,19 +100,34 @@ for config in "$root/Cargo.toml" "$root/.cargo/config.toml" "$root/.cargo/config
   ' "$config" | grep -qiE 'ratio'; then
     fail "$config: a [patch] names Ratio"
   fi
+  if grep -qE '^[[:space:]]*\[[[:space:]]*replace' "$config"; then
+    fail "$config: a [replace] table, which can swap any crate (Ratio's included)"
+  fi
+  if grep -qE '^[[:space:]]*"?paths"?[[:space:]]*=' "$config"; then
+    fail "$config: paths = [...] overrides crates (Ratio's included) by local folders"
+  fi
+}
+for config in "$root/Cargo.toml" "$root/.cargo/config.toml" "$root/.cargo/config" \
+  "$root/harnesses/driver/Cargo.toml" "$root/harnesses/driver/.cargo/config.toml" \
+  "$root/harnesses/driver/.cargo/config"; do
+  no_override "$config"
 done
+
+# Every Ratio crate of `lock` with its source; one with none (a path dependency) is `-`.
+lock_sources() {
+  awk '
+    function done_pkg() { if (n ~ /^ratio-/ && !seen) print n " -" }
+    $0 == "[[package]]" { done_pkg(); n = ""; seen = 0; next }
+    /^name = / { n = $3; gsub(/"/, "", n) }
+    /^source = / && n ~ /^ratio-/ { s = $3; gsub(/"/, "", s); print n " " s; seen = 1 }
+    END { done_pkg() }
+  ' "$1"
+}
 
 lock="$root/Cargo.lock"
 [ -f "$lock" ] || fail "Cargo.lock is missing"
 want="git+$repo?tag=$tag#$rev"
-# Every Ratio crate with its source; one with none (a path dependency) is printed with `-`.
-sources="$(awk '
-  function done_pkg() { if (n ~ /^ratio-/ && !seen) print n " -" }
-  $0 == "[[package]]" { done_pkg(); n = ""; seen = 0; next }
-  /^name = / { n = $3; gsub(/"/, "", n) }
-  /^source = / && n ~ /^ratio-/ { s = $3; gsub(/"/, "", s); print n " " s; seen = 1 }
-  END { done_pkg() }
-' "$lock")"
+sources="$(lock_sources "$lock")"
 [ -n "$sources" ] || fail "Cargo.lock holds no Ratio crate"
 while read -r name source; do
   [ "$source" != "-" ] || fail "Cargo.lock has $name with no source (a path dependency), not $want"
@@ -137,6 +154,17 @@ driver="$root/harnesses/driver/Cargo.toml"
 if [ -f "$driver" ]; then
   grep -E '^ratio *=' "$driver" | grep -qF "rev = \"$rev\"" ||
     fail "harnesses/driver/Cargo.toml is not pinned to harnesses/RATIO_REV ($rev)"
+  # The driver's own lock: every Ratio crate from the same commit, none from a path.
+  driver_lock="$root/harnesses/driver/Cargo.lock"
+  if [ -f "$driver_lock" ]; then
+    driver_want="git+$repo?rev=$rev#$rev"
+    driver_sources="$(lock_sources "$driver_lock")"
+    [ -n "$driver_sources" ] || fail "harnesses/driver/Cargo.lock holds no Ratio crate"
+    while read -r name source; do
+      [ "$source" != "-" ] || fail "harnesses/driver/Cargo.lock has $name with no source (a path dependency)"
+      [ "$source" = "$driver_want" ] || fail "harnesses/driver/Cargo.lock has $name from $source, not $driver_want"
+    done <<<"$driver_sources"
+  fi
 fi
 
 echo "Ratio pin: ratio-lang $tag at $rev agrees across harnesses/RATIO_REV, the manifests, Cargo.lock and the release."

@@ -12,18 +12,22 @@ mod record;
 mod replay;
 mod variant;
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use imperium_api::{Effort, PermissionMode, Pricing, ToolProvider};
 use imperium_config::HarnessMode;
+use imperium_engine::ratio::lang::frame::{Card, Prices};
+use imperium_engine::ratio::{Harness, HarnessTurn, HarnessWatch};
 use imperium_engine::{
     ChatClient, ChatClients, Endpoint, ResolvedModel, Session, SubagentReplay, ToolWatch,
 };
 use imperium_models::OpenAiCompatible;
 use imperium_protocol::jsonrpc::{ErrorObject, codes};
 use imperium_protocol::methods::{
-    EvalEnd, EvalOptions, EvalPermission, EvalQuestion, EvalResult, EvalSandbox, EvalSandboxMode,
-    EvalToolLoading, EvalVariant, PromptPreview, SANDBOX_UNAVAILABLE, ToolEdits,
+    EvalEnd, EvalHarness, EvalMetric, EvalOptions, EvalPermission, EvalQuestion, EvalResult,
+    EvalSandbox, EvalSandboxMode, EvalToolLoading, EvalVariant, PromptPreview, SANDBOX_UNAVAILABLE,
+    ToolEdits,
 };
 use imperium_protocol::session::{AgentEvent, PermissionDecision, ROOT_AGENT, SessionEvent};
 use imperium_web::{SearchFuture, SearchProvider, Web, WebError, WebTools};
@@ -53,6 +57,19 @@ pub(crate) struct EvalRun {
     ephemeral_env: Mutex<Option<String>>,
     /// What the run asked of the throwaway sandbox (`--sandbox`).
     sandbox: EvalSandboxMode,
+    /// The run's Ratio harness, once resolved, and how its last turn ended.
+    harness: Mutex<Option<HarnessRecord>>,
+}
+
+/// A run's Ratio harness and its last turn.
+#[derive(Debug, Clone)]
+struct HarnessRecord {
+    name: String,
+    version: Option<String>,
+    hash: String,
+    closure_hash: String,
+    source: String,
+    turn: Option<HarnessTurn>,
 }
 
 /// Where a run's commands can run. No throwaway sandbox exists yet, so none is available and
@@ -124,6 +141,14 @@ pub(crate) struct Prepared {
     pub subagent_replay: Option<Arc<dyn SubagentReplay>>,
     /// Answer every model call with a fixed reply (a prompt preview).
     pub preview: bool,
+    /// The Ratio harness the root agent runs (`--harness`), resolved when the session is made.
+    pub harness: Option<String>,
+    /// `--model-alias`: each name to the run's own model (`None`) or another model id at its
+    /// endpoint.
+    pub aliases: BTreeMap<String, Option<String>>,
+    cost_cap: Option<u64>,
+    token_cap: Option<u64>,
+    card: Card,
 }
 
 impl Prepared {
@@ -229,6 +254,23 @@ impl Prepared {
             cost_usd: options.cost_ceiling_usd,
             tokens: options.token_ceiling,
         });
+        let aliases = aliases(options)?;
+        if options.harness.is_some() && preview {
+            return Err(
+                "--print-prompt --harness arrives with harness profiles (RatioHost stage 4)".into(),
+            );
+        }
+        // Micro-units of money per million tokens, as Ratio's model cards price.
+        let micros = |usd: f64| (usd * 1_000_000.0).round().max(0.0) as u64;
+        let card = Card {
+            max_output: None,
+            window: options.model.context_tokens,
+            prices: pricing.as_ref().map(|p| Prices {
+                input: micros(p.input_usd_per_mtok),
+                output: micros(p.output_usd_per_mtok),
+            }),
+            local: false,
+        };
         let subagent_replay = replay
             .clone()
             .map(|replay| -> Arc<dyn SubagentReplay> { replay });
@@ -256,6 +298,7 @@ impl Prepared {
                 progress: Mutex::new(Progress::default()),
                 ephemeral_env: Mutex::new(None),
                 sandbox: options.sandbox,
+                harness: Mutex::new(None),
             }),
             model,
             extra_body,
@@ -270,8 +313,84 @@ impl Prepared {
             timeout_s: options.timeout_s,
             subagent_replay,
             preview,
+            harness: options.harness.clone(),
+            aliases,
+            cost_cap: options.cost_ceiling_usd.map(micros),
+            token_cap: options.token_ceiling,
+            card,
         })
     }
+
+    /// The engine's harness for a resolved package: the run's aliases, caps and model card,
+    /// `[harness.settings]` of the user's configuration, and this run as its watch.
+    pub(crate) fn harness_for(
+        &self,
+        resolved: crate::harnesses::Resolved,
+        settings: &imperium_config::Settings,
+    ) -> Harness {
+        let program = resolved.program;
+        *self
+            .run
+            .harness
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(HarnessRecord {
+            name: program.name.clone(),
+            version: program.version.clone(),
+            hash: program.hash.clone(),
+            closure_hash: program.closure_hash.clone(),
+            source: resolved.source.clone(),
+            turn: None,
+        });
+        Harness {
+            program,
+            source: resolved.source,
+            aliases: self.aliases.clone(),
+            settings: settings.harness.settings.clone(),
+            headless: true,
+            cost_cap: self.cost_cap,
+            token_cap: self.token_cap,
+            card: self.card,
+            watch: Some(Arc::clone(&self.run) as Arc<dyn HarnessWatch>),
+        }
+    }
+}
+
+/// `--model-alias`: every target is the run's own endpoint, `root` or `<base url>#<model id>`
+/// with the run's own base URL, never the user's catalogue or another endpoint.
+fn aliases(options: &EvalOptions) -> Result<BTreeMap<String, Option<String>>, String> {
+    let mut out = BTreeMap::new();
+    for alias in &options.model_aliases {
+        let name = alias.name.trim();
+        if name.is_empty() {
+            return Err("--model-alias needs a name: <name>=<target>".into());
+        }
+        let target = alias.target.trim();
+        let resolved = if target == imperium_engine::ratio::ROOT_MODEL {
+            None
+        } else {
+            match target.split_once('#') {
+                Some((url, id))
+                    if url.trim_end_matches('/')
+                        == options.model.base_url.trim_end_matches('/')
+                        && !id.trim().is_empty() =>
+                {
+                    Some(id.trim().to_owned())
+                }
+                _ => {
+                    return Err(format!(
+                        "--model-alias {name}={target} was refused: an alias resolves only to the \
+                         run's own endpoint, `root` or `{}#<model id>`, never to a model of your \
+                         catalogue or another endpoint",
+                        options.model.base_url
+                    ));
+                }
+            }
+        };
+        if out.insert(name.to_owned(), resolved).is_some() {
+            return Err(format!("--model-alias {name} is given twice"));
+        }
+    }
+    Ok(out)
 }
 
 /// Web search with no results: the tool is offered (its schema is part of the prompt under test)
@@ -305,6 +424,43 @@ impl EvalRun {
     pub(crate) fn tool_watch(&self) -> Arc<dyn ToolWatch> {
         Arc::new(Watch {
             record: Arc::clone(&self.record),
+        })
+    }
+
+    /// The run's harness and its last turn, for its result.
+    fn harness_result(&self) -> Option<EvalHarness> {
+        let record = self
+            .harness
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let (reply, status, error, metrics, labels) = match record.turn {
+            Some(turn) => {
+                let (reply, status, error) = match turn.reply {
+                    Ok(reply) => (Some(reply.text), Some(reply.status), None),
+                    Err((kind, message)) => (None, None, Some(format!("{kind}: {message}"))),
+                };
+                let metrics = turn
+                    .record
+                    .metrics
+                    .into_iter()
+                    .map(|(name, value, tags)| EvalMetric { name, value, tags })
+                    .collect();
+                (reply, status, error, metrics, turn.record.labels)
+            }
+            None => (None, None, None, Vec::new(), BTreeMap::new()),
+        };
+        Some(EvalHarness {
+            name: record.name,
+            version: record.version,
+            hash: record.hash,
+            closure_hash: record.closure_hash,
+            source: record.source,
+            reply,
+            status,
+            error,
+            metrics,
+            labels,
         })
     }
 
@@ -351,6 +507,7 @@ impl EvalRun {
             plan: progress.plan.clone(),
             tool_loading: tool_loading(&record),
             sandbox: Some(sandbox_status(self.sandbox)),
+            harness: self.harness_result(),
         }
     }
 
@@ -555,6 +712,19 @@ fn answer(session: &Session, run: &EvalRun, event: AgentEvent) {
     }
 }
 
+impl HarnessWatch for EvalRun {
+    fn turn(&self, turn: &HarnessTurn) {
+        if let Some(record) = self
+            .harness
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            record.turn = Some(turn.clone());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use imperium_protocol::session::TokenUsage;
@@ -570,6 +740,7 @@ mod tests {
             progress: Mutex::default(),
             ephemeral_env: Mutex::default(),
             sandbox: EvalSandboxMode::Auto,
+            harness: Mutex::default(),
         }
     }
 
