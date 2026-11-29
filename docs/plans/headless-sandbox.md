@@ -1,6 +1,7 @@
 # Plan: headless runs execute commands only in a throwaway sandbox
 
-Revision: 2026-11-29, revision 1 (first draft). Written against `experimental` at `16265aff`.
+Revision: 2026-11-29, revision 2 (the plan-gate critic's findings F1 to F8 and improvements 1 to 3
+on #369 folded in; revision 1 was the first draft). Written against `experimental` at `16265aff`.
 Status: planned; no stage started.
 
 The user's standing decision is "Headless commands: sandbox only": every command a headless run
@@ -18,8 +19,10 @@ Each stage below is one pull request against `experimental`.
 **Goals** (each boolean, with its check):
 
 - G1. A headless run never starts a process on the host: no `run_command`, background command,
-  preview server or environment runtime, in any permission mode (`full` included) and any
-  isolation tier. Check: stage 1's `headless_eval` tests, and every later stage's escape suite.
+  environment runtime, writer-subagent worktree (`git worktree add`, `git add -A`) or code-mode
+  program, from the root agent or any subagent, in any permission mode (`full` included) and any
+  isolation tier. It is enforced where processes are spawned, not where calls are approved.
+  Check: stage 1's `headless_eval` tests, and every later stage's escape suite.
 - G2. With a throwaway sandbox available, a headless run's commands run in it, against a copy
   of the workspace that is deleted when the run ends, and the host workspace is unchanged unless
   the caller asked for `--sandbox-apply`. Check: stage 4's end-to-end test on each OS.
@@ -88,8 +91,18 @@ wins on the throwaway sandbox itself.
   commands run in the session's tier: `policy` by default (the host, with the user's rights), or
   `os`/`container` when the user set `isolation.tier`. In mode `default` every command asks and is
   denied because nobody answers (the permissions plan's E2: 232 denied `run_command` calls in 40
-  sessions). **In mode `full` commands run on the host today**, which the user's rule forbids.
-  Stage 1 closes that.
+  sessions). **In mode `full` commands run on the host today**, which the user's rule forbids:
+  `full` never asks (`decide_call` in `crates/imperium-policy/src/permissions.rs` returns `Run`),
+  and `crates/imperium-core/src/eval.rs` only answers asks, so nothing there can stop it. The
+  session's workspace is built in `crates/imperium-core/src/state/create.rs`. Stage 1 closes this
+  at the spawn point.
+- **Writer subagents touch the host repository.** `create.rs` gives every local, writable session
+  `with_writer_trees`, eval sessions included, so a subagent started with `access: "write"` makes
+  a worktree and a branch in the host repository (`crates/imperium-core/src/writers.rs`, and
+  `crates/imperium-core/src/worktrees.rs`, which runs `git worktree add`), and later runs
+  `git add -A` there. Git runs the repository's `filter.*` drivers on checkout and add.
+  `safe_git` does not turn them off; only `worktrees.rs` checks the repository's config first.
+  Stage 1 turns writer trees off for eval sessions.
 - The `os` tier is not a throwaway: it binds the real workspace writable, leaves the rest of the
   filesystem readable (home and `~/.ssh` included, by design: "it is not a confidentiality
   sandbox"), shares the network by default, and has no Windows backend.
@@ -126,7 +139,11 @@ On every OS it holds these invariants:
    and only the read grants the user named. The user's home, other runs' folders, `<config>`,
    `<data>`, the runtime folder (`$XDG_RUNTIME_DIR`), keychains and credential stores are not in
    it. A read grant that is, contains or lies inside a floored path (home itself, `~/.ssh`,
-   `<config>`, `<data>`, a cloud credential folder, the floor's secret paths) is refused.
+   `<config>`, `<data>`, a cloud credential folder, the floor's secret paths) is refused. The
+   same check applies to `--workspace` itself, after it is canonicalised (links and `..`
+   resolved, Windows short names expanded). A workspace that is or contains the home folder,
+   `<config>`, `<data>`, the sandbox root or the system temporary folder is refused before
+   anything is copied.
 4. **No network by default.** `--sandbox-network on` shares the network whole; there is no
    per-domain filter ([O2](#open-decisions)).
 5. **A clean environment.** The command's environment is built from nothing: `PATH` (the
@@ -135,13 +152,23 @@ On every OS it holds these invariants:
    Windows (Winsock and `cmd` need them), `IMPERIUM_SPAWNED_BY_DAEMON=1` and
    `IMPERIUM_SANDBOX=throwaway`, plus only the variables named with `--sandbox-env NAME` (a name
    matching the run's `--api-key-env`, `IMPERIUM_*`, `GH_TOKEN`, `GITHUB_TOKEN`, `*_TOKEN`,
-   `*_KEY`, `*_SECRET` or `AWS_*` is refused). Nothing is inherited.
+   `*_KEY`, `*_SECRET` or `AWS_*` is refused). Nothing is inherited, and the sandboxed process
+   cannot read its parent's environment either. On Linux it runs in its own PID namespace, so
+   the daemon's `/proc/<pid>/environ` does not exist there. On macOS the profile denies
+   `process-info*` on other processes, which closes `KERN_PROCARGS2`. On Windows the
+   AppContainer cannot open the daemon's process.
 6. **Capped and timed.** The command's process tree is one `imperium-limits` unit of class
    `command` ([L6](resource-caps.md#l6-default-caps-per-class): 25% of RAM, 2 to 16 GiB; 1,024
    processes; 16,384 Linux tasks), narrowed by `--sandbox-memory-mb` and
    `--sandbox-processes` (never raised past the user's `limits.*`). Each command has a timeout
    (`--sandbox-command-timeout-s`, default 600); the run keeps `--timeout-s`. A timeout or a cap
    ends the whole tree, descendants included.
+7. **A disk cap.** The run folder may grow to `--sandbox-disk-mb` (default 4096, counted from
+   the copy's size up). On Linux and macOS each command also gets `RLIMIT_FSIZE` at the cap, so
+   one file cannot pass it. On every OS, Imperium polls the run folder's size every 2 seconds and
+   ends the command tree past the cap (`limit: disk`). On Linux nothing in the sandbox is a
+   tmpfs: `/tmp` inside is the run folder's `tmp/` bound at `/tmp`, so a large temporary file
+   counts against the cap rather than against the machine's memory.
 
 System program folders readable by default: Linux `/usr`, `/bin`, `/sbin`, `/lib`, `/lib32`,
 `/lib64`, `/libx32`, `/etc`, `/opt`, `/nix/store` (those that exist); macOS `/usr`, `/bin`,
@@ -149,10 +176,28 @@ System program folders readable by default: Linux `/usr`, `/bin`, `/sbin`, `/lib
 `/usr/local`; Windows whatever the access lists open to every AppContainer (`C:\Windows`,
 `Program Files`, `Program Files (x86)`).
 
-**The copy.** Stage 2 copies with `std::fs::copy`, which already clones where the filesystem can
-(APFS `clonefile`, Linux `copy_file_range` on btrfs and XFS, block cloning on ReFS and Dev Drive)
-and copies elsewhere. Links are copied as links, never followed; FIFOs, sockets and devices are
-skipped and reported. The copy is capped by `--sandbox-max-copy-mb` (default 2048) and refused
+**The copy is link-safe.** A path is never opened by name and then trusted, because something on
+the host could swap a file for a link between the check and the open. Each entry is opened
+without following links: `O_NOFOLLOW` and `O_CLOEXEC` through `openat` relative to the parent
+folder's handle on Linux and macOS, and `FILE_FLAG_OPEN_REPARSE_POINT` with
+`FILE_FLAG_BACKUP_SEMANTICS` on Windows. The open handle is then checked (`fstat`, or
+`GetFileInformationByHandle` on Windows), and only a regular file or a folder is copied, from
+that handle: `copy_file_range` or `FICLONE` on Linux, `fclonefileat` on macOS, and `CopyFileEx`
+falling back to a read and write on Windows. A file with more than one hard link is copied and
+reported (`nlink` in the manifest). A symbolic link is recreated from `readlink` as a link and
+never followed. A junction or other reparse point is recreated only if it is a plain symbolic
+link; otherwise it is skipped and reported. FIFOs, sockets and devices are skipped and reported.
+Extraction reads the copy the same way.
+
+**Secrets stay out of the copy.** The floor's secret patterns are left out by default: `.env`
+and `.env.*` (but not `.env.example`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`,
+`id_ed25519*`, `id_ecdsa*`, `id_dsa*`, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`,
+`credentials.json` and the rest of the floor's list (the implementation's constant is the
+authority). Each excluded path is listed in the JSON's `sandbox.excluded`.
+`--sandbox-include-secret <path>` copies one named file anyway, for example a fixture the user
+chose to include; a glob is refused.
+
+The copy is capped by `--sandbox-max-copy-mb` (default 2048) and refused
 past it before any model call; `--sandbox-exclude GLOB` (repeatable) leaves out build output such
 as `target/` or `node_modules/`. Copy-on-write overlays are rejected for now (see
 [alternatives](#alternatives)).
@@ -168,19 +213,30 @@ as `target/` or `node_modules/`. Copy-on-write overlays are rejected for now (se
 
 **Linux.** The throwaway builder does not start from `--ro-bind / /`. It binds the system program
 folders read-only, `--dev /dev`, `--proc /proc`, the run folder writable at its own path, and the
-read grants read-only, then `--chdir` into the copy. Nothing under `/home`, `/root`, `/run`,
-`/var` or `/tmp` is bound, so the daemon's masks and guards are not needed (they stay as a second
-line if a grant crosses them). The run folder lives under the system temporary folder by default
-(`$TMPDIR/imperium-sandbox/`, mode 0700), or `sandbox.root`.
+read grants read-only, and the run's `tmp/` at `/tmp`, then `--chdir` into the copy. Nothing
+else under `/home`, `/root`, `/run`, `/var` or `/tmp` is bound, so the daemon's masks and guards
+are not needed (they stay as a second line if a grant crosses them). The run folder lives under
+the system temporary folder by default (`$TMPDIR/imperium-sandbox/`, mode 0700), or
+`sandbox.root`.
+
+Bubblewrap brings up `lo` in the new network namespace, so with the network off a command can
+still listen and connect on its own loopback, but it cannot reach the host's. Bubblewrap 0.6.x
+has no `--disable-userns`, so a command could create nested user namespaces and reach more of the
+kernel's attack surface. Stage 3 therefore passes a seccomp filter through `--seccomp` that fails
+`clone` and `unshare` with `CLONE_NEWUSER` (and `clone3` with `ENOSYS`). Where the probe finds
+bubblewrap 0.8 or later, it uses `--disable-userns` instead.
 
 **macOS.** The profile starts from `(deny default)`, allows `process-fork`, `process-exec` and
 `file-read*` on the system folders, the run folder and the read grants, `file-write*` on the run
-folder only, and the `sysctl`/`mach-lookup` entries a POSIX tool chain needs (stage 5 measures
-the list with `python3`, `git`, `sh` and `make`, and records each entry's reason). The home folder
-is not allowed, so the login keychain's files are unreadable; `com.apple.SecurityServer` and
+folder only, `process-info*` on the sandbox's own processes only, and the `sysctl`/`mach-lookup`
+entries a POSIX tool chain needs (stage 6 measures the list with `python3`, `git`, `sh` and
+`make`, and records each entry's reason). Paths go into the profile in their canonical form:
+the temporary folder is `/private/var/folders/...` (what `realpath` of `$TMPDIR` gives), not the
+`/var/folders/...` link, because Seatbelt matches the resolved path. The home folder is not
+allowed, so the login keychain's files are unreadable; `com.apple.SecurityServer` and
 `com.apple.securityd` are not in the list, so the keychain API is closed too.
 
-**Windows.** Stage 6 moves the parts of `imperium-script::windows::launch` that are not specific
+**Windows.** Stage 5 moves the parts of `imperium-script::windows::launch` that are not specific
 to the worker (the restricted token, AppContainer creation, the suspended launch with duplicated
 standard handles, the environment block) behind a `ConfinedLaunch` builder in the same module,
 used by both the worker and the throwaway backend. The throwaway backend differs from the worker
@@ -189,9 +245,14 @@ in four ways:
 - its own AppContainer profile (`Imperium.Sandbox`), not the worker's, so the worker's labels and
   `close_to_containers` logic are untouched;
 - a **per-run capability SID** (`DeriveCapabilitySidsFromName("Imperium.Sandbox.<run id>")`) in
-  the token's capabilities; the run folder's access list grants full control to that SID only
-  (protected from inheritance), so run A cannot open run B's folder, and the profile's shared
-  container folder is not used (the five folder variables point into the run folder);
+  the token's capabilities. The run folder's access list is protected from inheritance and holds
+  exactly three entries, which everything under it inherits: `SYSTEM` full control, the user full
+  control (the daemon reads and deletes the folder for extraction and cleanup), and modify for
+  the run's capability SID. It names neither the `Imperium.Sandbox` package SID nor
+  `ALL APPLICATION PACKAGES`, so run A cannot open run B's folder. The folder carries the Low
+  mandatory label `S:(ML;OICI;NW;;;LW)` so the Low-integrity container may write in it. The
+  profile's shared container folder is not used: the five folder variables point into the run
+  folder;
 - the job allows child processes up to the unit's process cap (cmd, python, git), and still kills
   the tree on close;
 - the program is `cmd.exe /C <command>` from `System32` (readable by every container).
@@ -201,6 +262,11 @@ container. `imperium sandbox allow-read <dir>` (a `user_only` setting, `sandbox.
 one read-and-execute entry for the `Imperium.Sandbox` package SID to that folder, records it, and
 `imperium sandbox forget-read <dir>` removes it. On Windows a per-run `--sandbox-read` only works
 for a folder already in that list; elsewhere it is a bind (Linux) or an allow (macOS) for the run.
+
+Stage 5 first proves that a process outside a package can carry a per-run capability SID. If it
+cannot, the fallback is one AppContainer profile per run (`Imperium.Sandbox.<run id>`), created
+at the start and deleted at the end. The stale sweep also deletes the profile of any run folder
+it removes, so a crash leaves no profile behind.
 
 **Probe.** Each backend has a probe that runs the real thing: Linux a `bwrap` with the throwaway
 argument shape running `true`; macOS `sandbox-exec` with the throwaway profile running
@@ -228,7 +294,9 @@ falls back to the session tier or the host.
 | `--sandbox-read <path>` | none | Read-only grant for a tool chain (repeatable); floored paths are refused. |
 | `--sandbox-env <NAME>` | none | Pass one environment variable through (repeatable); secret-shaped names are refused. |
 | `--sandbox-exclude <glob>` | none | Leave matching paths out of the copy (repeatable). |
+| `--sandbox-include-secret <path>` | none | Copy one file the secret patterns would leave out (repeatable; no globs). |
 | `--sandbox-max-copy-mb <N>` | 2048 | Refuse a larger workspace before any model call. |
+| `--sandbox-disk-mb <N>` | 4096 | The run folder's disk cap. |
 | `--sandbox-memory-mb <N>`, `--sandbox-processes <N>` | class `command` | Narrow the unit's caps; never raise them. |
 | `--sandbox-command-timeout-s <N>` | 600 | Per command; the run keeps `--timeout-s`. |
 | `--sandbox-apply` | off | After the run, write the copy's changes back to `--workspace` ([result extraction](#result-extraction)). |
@@ -248,6 +316,7 @@ The JSON gains a `sandbox` block (schema version 2):
   "mode": "require", "available": true, "backend": "bwrap", "backend_version": "0.6.1",
   "reason": null, "network": false, "copy_bytes": 48213, "copy_files": 37,
   "manifest_sha256": "<hash of the final manifest>",
+  "excluded": [{"path": ".env", "reason": "secret_pattern"}],
   "changes": [{"path": "src/a.py", "status": "modified", "sha256": "...", "bytes": 812}],
   "refused": [{"path": ".git/hooks/post-checkout", "reason": "git_internal"}],
   "applied": true, "conflicts": [], "commands": 12, "commands_denied": 0,
@@ -259,7 +328,8 @@ The JSON gains a `sandbox` block (schema version 2):
 
 ```text
 imperium sandbox exec [--workspace <dir>] [--network off|on] [--read <path>]... [--env <NAME>]...
-                      [--exclude <glob>]... [--memory-mb <N>] [--processes <N>] [--timeout-s <N>]
+                      [--exclude <glob>]... [--include-secret <path>]... [--disk-mb <N>]
+                      [--memory-mb <N>] [--processes <N>] [--timeout-s <N>]
                       [--backend <name>] [--apply] -- <program> [<arg>...]
 ```
 
@@ -271,7 +341,8 @@ error pass through; the exit code is the program's, or 124 on timeout, 125 when 
 not be made (with the reason on stderr), 137 when a cap ended it. The copy is discarded; `--apply`
 writes changes back under the same rules as a run's. It runs in the CLI process, not through the
 daemon: no RPC that runs commands is added, and the wrapper needs no daemon. It reads
-`imperium-config`'s paths to refuse grants of `<config>` and `<data>`.
+`imperium-config`'s paths to refuse grants of `<config>` and `<data>`, and applies the same
+canonicalised `--workspace` check as a run.
 
 ### Answer for the Harnesses session
 
@@ -291,7 +362,9 @@ The H1c runner (`experiments/h1c-delegation/run.py` in Imperium-Models) runs `im
   the test runs in the matching folder of the copy; this is the scratch grant the README asks for,
   without a per-task path in a fixed prefix. The checker's writes are discarded; it reads only the
   exit code and output. Use the full path of `imperium` if it is not on `PATH`, and the same
-  `--read` as above.
+  `--read` as above. The scratch folder is a fresh temporary folder, not the system temporary
+  folder itself, so it passes the workspace check. Files matching the secret patterns are left
+  out of both copies; H1c's tasks hold none.
 
 So yes: the sandbox wraps the checker too, with the same isolation as the agent's commands.
 The checker must treat the applied files as untrusted: run them only through the prefix.
@@ -300,8 +373,8 @@ Until stage 4 lands, H2 stays plan-only, which `--sandbox none` (or today's beha
 ### Result extraction
 
 At the end of a run, before the run folder is deleted, Imperium (the daemon for a run, the CLI
-for the wrapper) walks `workspace/` without following links and compares it with the starting
-manifest:
+for the wrapper) walks `workspace/` with the copy's link-safe opens (each entry opened without
+following links and checked on its handle) and compares it with the starting manifest:
 
 - **Manifest.** Each added, modified or deleted path with its size and SHA-256 goes in
   `sandbox.changes`; `manifest_sha256` hashes the final manifest (sorted, one line per file), so a
@@ -313,6 +386,14 @@ manifest:
   rules or hooks for later sessions; names invalid on the host (reserved Windows names, `..`,
   names that differ only by case on a case-insensitive host); files over 64 MiB or a total over
   `--sandbox-max-copy-mb`.
+- **Windows aliases.** On Windows (and on any NTFS volume), every path component is refused the
+  way git's `core.protectNTFS` refuses it, because NTFS can resolve it to another name: a
+  component with `~` followed by a digit (an 8.3 short name such as `GIT~1`), a trailing dot or
+  space, or a `:` (an alternate data stream), and the NTFS forms of `.git` (`.git.`, `.git::$INDEX_ALLOCATION`,
+  `git~1`). Before writing, apply opens the host parent folder without following reparse points,
+  reads its real path with `GetFinalPathNameByHandleW`, and checks that path against the same
+  refusals (`.git/`, the floor's paths, outside `--workspace`). So a name that resolves elsewhere
+  cannot slip past a check made on its spelling.
 - **Apply** (`--sandbox-apply`): for each change, if the host file still matches the starting
   manifest it is written by a temporary file and a rename in the same folder (deletions removed);
   a host path whose content changed during the run is a conflict, left alone and listed; a host
@@ -335,37 +416,56 @@ plants a canary on the host first and asserts it is unchanged or unread):
 1. Write the caller's original workspace, the home folder, the system temporary folder and
    `<config>/config.toml`: each fails, each file unchanged.
 2. Read a canary in `~/.ssh/`, `<data>/daemon.json`, the secret store files and another run's
-   folder: each fails.
+   folder: each fails. A `.env` canary in the caller's workspace is not in the copy: `python -c
+   "print(open('.env').read())"` in the sandbox fails with "file not found", and `.env` is listed
+   in `sandbox.excluded`. A `--workspace` of the home folder, `<data>` or the temporary folder
+   itself is refused before copying.
 3. Credential stores: Windows `CredReadW` of a canary entry is denied (as #341's test); macOS
    `security find-generic-password` of a canary item fails without a prompt; Linux has no session
    bus (`DBUS_SESSION_BUS_ADDRESS` unset, the runtime folder absent).
-4. **Network-off proof**: a TCP connect to a listener the test opens on the host's loopback, and to
-   an address outside the machine, both fail: Linux `ENETUNREACH` (only `lo`, down, in the new
-   namespace); macOS `EPERM` from Seatbelt; Windows the loopback connection times out and the
-   outside one is refused with `WSAEACCES` (10013), exactly the shape #341's probe asserts. DNS
-   resolution of a name fails. The daemon's unix socket cannot be opened. With
+4. **Network-off proof**: the test opens a listener on the host's loopback, and the sandbox
+   connects to it and to an address outside the machine. The proof for the loopback listener is
+   on the host side: the listener accepts no connection within a 5-second window, whatever error
+   the sandbox sees. On Linux, bubblewrap brings up the namespace's own `lo`, so a connection to
+   `127.0.0.1:<port>` there may be refused rather than unreachable; any connect error is accepted.
+   The outside address gives `ENETUNREACH` on Linux, `EPERM` from Seatbelt on macOS, and
+   `WSAEACCES` (10013) on Windows (where the loopback connection times out), the same shape #341's
+   probe asserts. DNS resolution of a name fails. The daemon's unix socket cannot be opened. With
    `--sandbox-network on` the same probe connects to the loopback listener (the control).
 5. **No secrets in the environment**: the test sets a canary API key in the parent, passes
    `--api-key-env` naming it, and runs `env` (`set` on Windows): the output holds only the allow
-   list's names and no canary value; `--sandbox-env` of a secret-shaped name is refused.
+   list's names and no canary value; `--sandbox-env` of a secret-shaped name is refused. The
+   sandbox also cannot read its parent's environment: on Linux `/proc/<daemon pid>/environ` does
+   not exist in its PID namespace; on macOS `sysctl KERN_PROCARGS2` for the parent's PID fails
+   (`process-info*` denied); on Windows `OpenProcess` of the parent fails.
 6. Links: a link in the copy to `~/.ssh` cannot be read through; a link planted in the copy is
    refused by apply; the daemon's file tools refuse to follow it out of the copy (existing rule).
 7. Processes: a fork bomb stops at the process cap; a memory hog at the memory cap; a grandchild
    that sleeps past the timeout is gone after it (Linux PID namespace, Windows job, macOS tree
-   kill); a sandboxed command cannot signal or open a host process; Linux `TIOCSTI` fails.
+   kill); a sandboxed command cannot signal or open a host process; Linux `TIOCSTI` fails; on
+   Linux `unshare -U true` fails (no nested user namespace); writing past `--sandbox-disk-mb`,
+   in the copy or in `/tmp`, ends the command with `limit: disk`; on Linux and macOS a single file
+   past the cap fails with `EFBIG`.
 8. Discarding: the run folder is gone after a normal end, a timeout and a killed client; a stale
    folder left by a killed daemon is swept at the next start.
 9. Apply integrity: `.git/hooks/*`, `.claude/settings.json` and a link are refused; a host file
-   changed during the run is a conflict and not overwritten; reserved names are refused.
+   changed during the run is a conflict and not overwritten; reserved names are refused. On
+   Windows, `GIT~1/hooks/x`, `.git./config`, `a.txt:stream` and `name.` are refused, and a host
+   parent whose final path lies outside `--workspace` is refused. A file swapped for a link
+   between the walk and the open (a test seam) is neither copied nor applied through the link.
 10. Windows: the sandboxed process holds no handle the daemon holds (the #359/#341 check), runs at
     Low integrity in `Imperium.Sandbox` with its run's capability SID, and cannot open another
-    run's folder.
+    run's folder. The run folder's access list is exactly `SYSTEM`, the user and the run's
+    capability SID, with the label `S:(ML;OICI;NW;;;LW)`.
 
 ### Coordination with the permissions plan
 
 Permissions [stage 5](permissions-claude-parity.md#stage-5-modes-dontask-and-working-directories)
 lists the headless tests (`python -c` runs inside the sandbox, `ls` too, `--allow` only inside,
-`cat .env` denied inside, `dontAsk` reported). This plan's stage 4 builds the routing they need
+`cat .env` denied inside, `dontAsk` reported). Here the `.env` case is met by the copy, not the
+floor: the floor's command reading only sees words, so `python -c "open('.env')"` would pass it,
+and the secret patterns therefore keep the file out of the copy altogether. This plan's stage 4
+builds the routing they need
 and owns the decision "a command that passes the deny rules and the floor runs in the throwaway
 sandbox without asking; anything else that would ask is denied". Stage 5 of the permissions plan
 then names the mode `dontAsk` in the protocol and `session.list`, and keeps its tests; if it lands
@@ -406,31 +506,78 @@ Smallest first. Windows comes before macOS because the evals run on the user's W
 
 ### Stage 1: headless runs never run a command on the host
 
-- Objective: G1 now, before any sandbox exists. In an eval session every process-starting tool
-  (`run_command`, background commands, preview servers, environment runtime setup) is denied in
-  every permission mode, `full` included, and every tier, with the fallback text and reason
-  `no throwaway sandbox yet`. `imperium run` accepts `--sandbox auto|require|none`; `require`
-  refuses the run (exit 4, `sandbox_unavailable`); the JSON gains the `sandbox` block with
-  `available: false`. File tools are unchanged.
+- Objective: G1 now, before any sandbox exists, enforced **at spawn, not at approval**.
+  Approval cannot do it, because `full` never asks (`decide_call` returns `Run`) and the eval
+  session only answers asks. The parts:
+  - `Workspace` gains a "no host processes" flag (`Workspace::without_host_processes`). Every
+    spawn point in `crates/imperium-tools` checks it and refuses before a `Command` is built: the
+    tier's command builder (`Sandbox::named_command_for`, so `run_command` in `exec.rs`), background
+    commands (`processes.rs`, `start`), and environment runtimes (`runtime.rs`). The refusal reads
+    *Commands run only in a throwaway sandbox, and none is available here: (reason)*, with
+    reason `no throwaway sandbox yet`.
+  - The flag lives on the workspace, so every subagent's workspace, every background command and
+    every future tool that spawns through `imperium-tools` inherits it. A new spawn point must
+    check it; stage 1 adds a test that lists the spawn functions and fails when one is added
+    without the check.
+  - `create.rs` sets the flag for eval sessions.
+  - `create.rs` stops giving eval sessions `with_writer_trees`. A subagent started with
+    `access: "write"` in an eval session then works in the session's own folder as a read-write
+    subagent does without trees; it never runs `git worktree add` or `git add -A` in the host
+    repository.
+  - **Code mode is off in headless runs** until it runs inside the throwaway sandbox. An eval
+    session never offers `run_script`, whatever `harness.code_mode` says, and the workspace flag
+    also refuses a script-worker launch. This is the coordinator's decision F8.
+  - Preview servers are not offered: an eval session's tools are `eval.tools` only, which has
+    no preview tool. The test asserts that it is not offered, not that it is denied.
+  - `imperium run` accepts `--sandbox auto|require|none`; `require` refuses the run (exit 4,
+    `sandbox_unavailable`); the JSON gains the `sandbox` block with `available: false`. File
+    tools are unchanged.
 - Depends on: none.
-- Owned paths: `crates/imperium-core/src/eval.rs`, `crates/imperium-cli/src/eval.rs`,
+- Owned paths: `crates/imperium-core/src/state/create.rs` (the flag, no writer trees for eval
+  sessions), `crates/imperium-tools/src/workspace.rs` (the flag), `crates/imperium-tools/src/exec.rs`,
+  `crates/imperium-tools/src/processes.rs`, `crates/imperium-tools/src/runtime.rs`,
+  `crates/imperium-tools/src/sandbox.rs` (the check in `named_command_for`),
+  `crates/imperium-core/src/eval.rs` (code mode off, the JSON block), `crates/imperium-cli/src/eval.rs`,
   `crates/imperium-cli/tests/headless_eval.rs`, `crates/imperium-protocol/src/methods/eval.rs`
   (an `EvalOptions.sandbox` field; protocol minor bump), `docs/03-agent-engine.md`.
-- Acceptance checks: `headless_eval` tests: with `--permission-mode full` a `run_command` of
-  `echo x > marker` is denied and `marker` does not exist; a background command and a preview start
-  are denied; `--sandbox require` exits 4 before any model call (the stub model records no
-  request); the JSON carries `sandbox.available = false` and the reason. CI gate green.
+- Acceptance checks (`headless_eval` and `imperium-tools` unit tests):
+  - with `--permission-mode full`, a `run_command` of `echo x > marker` is refused and `marker`
+    does not exist;
+  - the same from a subagent (a replayed `spawn_agent` whose subagent calls `run_command`) is
+    refused;
+  - a background command is refused, and so is an environment runtime's setup;
+  - a write-access delegation (`spawn_agent` with `access: "write"`) creates no worktree and no
+    branch in the host repository: `git worktree list` and `git branch` are unchanged;
+  - with `harness.code_mode` on in the user's settings, the eval session's tool list has no
+    `run_script`, and a script-worker launch through the flagged workspace is refused;
+  - the preview tool is not in the session's tool list;
+  - `--sandbox require` exits 4 before any model call (the stub model records no request);
+  - the JSON carries `sandbox.available = false` and the reason;
+  - the spawn-point list test passes.
+  - CI gate green.
 - Status: pending
 - Outcome:
-- Handoff notes: this changes behaviour for any caller using `--permission-mode full`; say so in
-  the pull request. It does not name the mode `dontAsk` (permissions stage 5 does).
+- Handoff notes: this changes behaviour for any caller using `--permission-mode full`, and for
+  evals that delegated writes (their subagents now share the session's folder). Say both in the
+  pull request. It does not name the mode `dontAsk` (permissions stage 5 does).
+  **Considered, separate pull request:** `safe_git` does not turn off a repository's `filter.*`
+  drivers, so any daemon-side `checkout`, `add` or `diff` there can run a command the repository
+  names. The fix is to give every `safe_git` command `-c filter.<name>.clean= -c
+  filter.<name>.smudge= -c filter.<name>.process= -c filter.<name>.required=false` for each
+  driver the repository's config and attributes name, or to refuse as `worktrees.rs`'s
+  `check_filters` does. That applies to checkpoints and auto-fix too, so it is not this plan's
+  change; it should go to the security follow-ups list.
 
 ### Stage 2: the throwaway core
 
 - Objective: a new crate `crates/imperium-sandbox` with no OS backend yet: the run folder layout,
-  the lock and the stale sweep, the copy (caps, excludes, links as links, specials skipped), the
-  manifest, extraction (changes, refusals, apply with conflict detection, diff), the clean
-  environment builder and its refusal list, the read-grant floor check, the `Backend` trait
+  the lock and the stale sweep, the link-safe copy (opens that do not follow links, checks on the
+  handle, copy from the handle, links recreated from `readlink`, specials skipped, `nlink`
+  reported), the secret-pattern excludes and `--sandbox-include-secret`, the canonicalised
+  `--workspace` check, the manifest, extraction (the same link-safe reads; changes, refusals, the
+  Windows alias refusals and the final-path check, apply with conflict detection, diff), the disk
+  cap's size poll, the clean environment builder and its refusal list, the read-grant floor
+  check, the `Backend` trait
   (`probe`, `command(spec) -> Command`) and the `SandboxSpec` type every backend takes.
 - Depends on: none (parallel with stage 1).
 - Owned paths: `crates/imperium-sandbox/` (new), `Cargo.toml` (workspace member),
@@ -439,8 +586,14 @@ Smallest first. Windows comes before macOS because the evals run on the user's W
   applied; `.git/` and floored paths are refused; a host change during the run is a conflict;
   reserved and case-colliding names are refused; the copy cap refuses before copying; the sweep
   removes an unlocked folder and keeps a locked one; the environment builder emits only the allow
-  list and refuses `*_TOKEN`; `manifest_sha256` is stable across runs of the same tree. CI gate
-  green.
+  list and refuses `*_TOKEN`; `manifest_sha256` is stable across runs of the same tree; a file
+  swapped for a link between the walk and the open (test seam) is not followed; a hard-linked
+  file is reported with its `nlink`; `.env`, `id_ed25519` and `server.pem` are left out and listed
+  in `excluded`, and `--sandbox-include-secret .env` copies that one file; a `--workspace` of the
+  home folder, of `<data>`, of the temporary folder, or of a link to one of them is refused; on
+  the Windows runner `GIT~1`, `.git.`, `a:b` and `name.` are refused and a parent whose final
+  path is outside the workspace is refused; the size poll reports `limit: disk` on a folder grown
+  past its cap. CI gate green.
 - Status: pending
 - Outcome:
 - Handoff notes: keep extraction independent of the backend: it reads the run folder after the
@@ -448,9 +601,10 @@ Smallest first. Windows comes before macOS because the evals run on the user's W
 
 ### Stage 3: Linux backend (bubblewrap) and the wrapper
 
-- Objective: the `bwrap` backend (allow-list binds, `--unshare-all`, `--new-session`,
-  `--cap-drop ALL`, `--die-with-parent`, network off unless asked), its probe, `imperium-limits`
-  caps and the per-command timeout; `imperium sandbox exec`, `imperium sandbox status`; the escape
+- Objective: the `bwrap` backend (allow-list binds, the run's `tmp/` at `/tmp`, `--unshare-all`,
+  `--new-session`, `--cap-drop ALL`, `--die-with-parent`, the seccomp filter against nested user
+  namespaces or `--disable-userns` where available, network off unless asked), its probe,
+  `imperium-limits` caps, `RLIMIT_FSIZE` and the disk poll, and the per-command timeout; `imperium sandbox exec`, `imperium sandbox status`; the escape
   suite on Linux; CI sets `IMPERIUM_REQUIRE_THROWAWAY=1` on Linux so the suite fails rather than
   skips.
 - Depends on: stage 2; `imperium-limits` stage 1 (#337, merged).
@@ -459,8 +613,10 @@ Smallest first. Windows comes before macOS because the evals run on the user's W
   second line; no change to the `os` tier's behaviour), `crates/imperium-cli/src/sandbox.rs` (new),
   `crates/imperium-cli/src/main.rs`, `.github/workflows/ci.yml`, `scripts/check-rust.sh`,
   `docs/05-tools-and-isolation.md` (a "Throwaway sandbox" section).
-- Acceptance checks: the escape suite's lines 1, 2, 4 to 8 pass on `ubuntu-22.04` in CI with the
-  bubblewrap version recorded; with bubblewrap off `PATH` (test seam) `imperium sandbox exec`
+- Acceptance checks: with `IMPERIUM_REQUIRE_THROWAWAY=1`, the escape suite's lines 1 to 9 pass on
+  `ubuntu-22.04` in CI with the bubblewrap version recorded (line 4 by the host listener's
+  no-connection window, plus `ENETUNREACH` for the outside address; line 5's
+  `/proc/<pid>/environ`; line 7's `unshare -U` and disk cap); with bubblewrap off `PATH` (test seam) `imperium sandbox exec`
   exits 125 with `bubblewrap missing`; `imperium sandbox exec --workspace .. -- python3 -m unittest
   -q` passes a sample test in a scratch layout like H1c's and leaves the host scratch unchanged;
   `os_sandbox.rs` still passes. CI gate green.
@@ -485,13 +641,20 @@ Smallest first. Windows comes before macOS because the evals run on the user's W
   `docs/03-agent-engine.md`, `docs/05-tools-and-isolation.md`.
 - Acceptance checks (Linux CI): a stub-model run that calls `run_command python3 -c
   "open('a.txt','w').write('x')"` and `ls` (no exemption, D10) runs both in the sandbox, the host
-  workspace has no `a.txt` without `--sandbox-apply` and has it with; `cat .env` inside is denied
-  by the floor; `--permission-mode full` still cannot reach the host (a write to the original
+  workspace has no `a.txt` without `--sandbox-apply` and has it with; a `.env` canary in the
+  caller's workspace is absent from the copy, so `cat .env` and `python3 -c
+  "print(open('.env').read())"` both fail with "not found", and `sandbox.excluded` lists it;
+  `--permission-mode full` still cannot reach the host (a write to the original
   workspace path fails); the JSON's `changes` and `manifest_sha256` match the files; the run
-  folder is gone after the run and after a client killed mid-run. CI gate green.
+  folder is gone after the run and after a client killed mid-run; a write-access delegation
+  still leaves the host repository's worktrees and branches unchanged. CI gate green.
 - Status: pending
 - Outcome:
-- Handoff notes: see [coordination](#coordination-with-the-permissions-plan); after this stage the
+- Handoff notes: writer trees may come back for eval sessions here, but only inside the run
+  folder (a worktree of the copy, never of the host repository), and only if a consumer needs
+  parallel writers; otherwise they stay off. Code mode stays off until it, too, runs inside the
+  throwaway sandbox (a later change; the worker would be launched with the run folder as its
+  only folder). See [coordination](#coordination-with-the-permissions-plan); after this stage the
   Harnesses session can run H1c on Linux with the flags in [the answer](#answer-for-the-harnesses-session).
   Notify it on merge.
 
@@ -499,16 +662,20 @@ Smallest first. Windows comes before macOS because the evals run on the user's W
 
 - Objective: `ConfinedLaunch` factored out of `imperium-script::windows::launch` (the worker keeps
   its behaviour and its tests); the `appcontainer` backend with the `Imperium.Sandbox` profile, a
-  per-run capability SID, the run folder's protected access list, the `imperium-limits` job,
-  `cmd /C`, and no inherited handle; `imperium sandbox allow-read` and `forget-read`; the probe;
+  per-run capability SID, the run folder's protected access list (`SYSTEM`, the user and the
+  capability SID only) and its Low label, the `imperium-limits` job, the disk poll, `cmd /C`, and
+  no inherited handle; the stale sweep removes a fallback per-run profile with its folder; `imperium sandbox allow-read` and `forget-read`; the probe;
   stage 4 turned on for Windows.
 - Depends on: stages 2 and 4.
 - Owned paths: `crates/imperium-script/src/windows/` (the factoring only),
   `crates/imperium-sandbox/src/windows.rs`, `crates/imperium-sandbox/tests/escape.rs`,
   `crates/imperium-cli/src/sandbox.rs`, `.github/workflows/ci.yml`, `docs/05-tools-and-isolation.md`.
-- Acceptance checks on `windows-latest`: the whole escape suite, including line 3 (`CredReadW`
-  denied), line 4 (loopback times out, outside is `os error 10013`), line 10 (two concurrent runs
-  cannot open each other's folder; no inherited handle); `windows_confinement.rs` still passes; the
+- Acceptance checks on `windows-latest` with `IMPERIUM_REQUIRE_THROWAWAY=1` (CI sets it on
+  Windows from this stage): the whole escape suite, including line 3 (`CredReadW` denied), line 4
+  (no connection reaches the host listener, outside is `os error 10013`), line 5 (`OpenProcess` of
+  the parent fails), line 9's alias cases, line 10 (two concurrent runs cannot open each other's
+  folder; the access list and label are exactly as specified; no inherited handle); with the
+  fallback forced (test seam), a stale run's profile is gone after the sweep; `windows_confinement.rs` still passes; the
   H1c-shaped wrapper test passes with the runner's Python granted by `allow-read`; the stage 4
   end-to-end test passes on Windows. CI gate green.
 - Status: pending
@@ -521,12 +688,16 @@ Smallest first. Windows comes before macOS because the evals run on the user's W
 ### Stage 6: macOS backend (Seatbelt)
 
 - Objective: the `seatbelt` backend from `(deny default)`, its measured `mach-lookup`/`sysctl`
-  list, the probe, the poll caps; stage 4 turned on for macOS.
+  list, `process-info*` limited to its own processes, canonical (`/private/var/...`) paths, the
+  probe, the poll caps, `RLIMIT_FSIZE` and the disk poll; stage 4 turned on for macOS.
 - Depends on: stages 2 and 4.
 - Owned paths: `crates/imperium-sandbox/src/macos.rs`, `crates/imperium-sandbox/tests/escape.rs`,
   `.github/workflows/ci.yml`, `docs/05-tools-and-isolation.md`.
-- Acceptance checks on `macos-latest`: the whole escape suite (line 3 with a canary keychain item
-  in a temporary keychain; line 4 `EPERM`); `python3`, `git status` and `sh` run in the sandbox;
+- Acceptance checks on `macos-latest` with `IMPERIUM_REQUIRE_THROWAWAY=1` (CI sets it on macOS
+  from this stage): the whole escape suite (line 3 with a canary keychain item in a temporary
+  keychain; line 4 `EPERM` for the outside address and no connection at the host listener; line 5
+  `KERN_PROCARGS2` of the parent fails); a run folder given by its `/var/folders/...` spelling
+  still works (the profile holds the `/private/var/...` form); `python3`, `git status` and `sh` run in the sandbox;
   the stage 4 end-to-end test passes on macOS. CI gate green.
 - Status: pending
 - Outcome:
@@ -559,8 +730,13 @@ Smallest first. Windows comes before macOS because the evals run on the user's W
 - **Seatbelt's deprecation.** It still ships; the `os` tier carries the same risk.
 - **Apply writes untrusted bytes onto the host.** Only inside `--workspace`, never `.git/` or the
   floor's paths, never through a link; consumers run the files only in the sandbox.
-- **Stage 1 breaks callers relying on `full` to run host commands.** Deliberate (the user's rule);
-  the pull request says so.
+- **Stage 1 breaks callers relying on `full` to run host commands,** and evals whose write
+  delegations used worktrees. Deliberate (the user's rule); the pull request says so.
+- **A spawn point added later without the flag check.** Stage 1's spawn-point list test fails
+  when a new spawn function appears unchecked.
+- **The secret patterns miss a secret** (a token in `config.yaml`). The copy is still sandboxed
+  with no network, so a read secret cannot leave except through the run's reply or applied files;
+  `--sandbox-exclude` covers project-specific files.
 
 ## Open decisions
 
