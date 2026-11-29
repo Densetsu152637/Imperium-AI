@@ -1,8 +1,10 @@
 # Plan: local web search through SearXNG
 
-Revision: 2026-11-29, revision 2, written against `experimental` at `16265aff` (last updated).
-Revision 2 folds in the plan-gate critic's eight accepted findings and three adopted
-improvements; see [revision 2 changes](#revision-2-changes). Revision 1 was `ebef150a`.
+Revision: 2026-11-29, revision 3, written against `experimental` at `16265aff` (last updated).
+Revision 3 fixes the delta review's two waitress-mode defects and adds its three improvements;
+see [revision 3 changes](#revision-3-changes). Revision 2 folded in the plan-gate critic's
+findings ([revision 2 changes](#revision-2-changes)). Revision 1 was `ebef150a`, revision 2
+`5f896bf7`.
 Status: planned; no stage started. Roadmap [item 70](../12-roadmap.md#next-in-order).
 
 **User decision (2026-11-29, settled).** "Yeah let's get searxng locally. I do not want any
@@ -89,12 +91,19 @@ part of this plan.**
   `searx.webapp`. The stub raises if called, so the import works and any real use fails loudly.
 - **The fallback order, decided per pin by its smoke test on each OS, and recorded in
   `managed.json`:**
-  1. **Granian** (pinned in the lock), with one worker and the WSGI interface. Its target is
-     Imperium's launcher module `imperium_searxng:app` (D7), which wraps `searx.webapp:app` and
-     modifies no SearXNG file. Granian is upstream's chosen future server.
+  Both servers are started by Imperium's launcher script, never by a server's own command line
+  (D4). The launcher is `imperium_searxng.py` (D7). It wraps `searx.webapp:app` and modifies no
+  SearXNG file.
+  1. **Granian** (pinned in the lock), with one worker and the WSGI interface. Granian is
+     upstream's chosen future server. The launcher (`--serve granian`) starts it through
+     Granian's Python API, roughly
+     `Granian("imperium_searxng:app", address="127.0.0.1", port=<p>, interface="wsgi", workers=1,
+     blocking_threads=4, working_dir=<the launcher's own folder>).serve()`. With `working_dir`
+     set, Granian's workers can import the target even where they are spawned rather than
+     forked (Windows). Stage 1 confirms the API's signature at the pinned Granian version.
   2. **waitress** (pinned in the lock), a pure-Python WSGI server that runs on Windows. It is
-     used when Granian fails the smoke test on that OS: the launcher serves the same wrapped app
-     with `waitress.serve(app, host="127.0.0.1", port=<p>, threads=4)`.
+     used when Granian fails the smoke test on that OS. The launcher (`--serve waitress`) serves
+     the same wrapped app with `waitress.serve(app, host="127.0.0.1", port=<p>, threads=4)`.
   3. **WSL2 mode** (Windows only), when the native launcher fails under both servers, for
      example after another POSIX-only import. It is the same environment inside a WSL2
      distribution, through the `crate::wsl` helpers that vLLM's `--wsl` mode uses, bound to
@@ -159,7 +168,10 @@ The install, which runs only in the daemon and only for the user's own call (D7)
    replaced after the pin fails, and a mismatch between the two sources fails.
 2. **Source.** `https://api.github.com/repos/searxng/searxng/tarball/<SEARXNG_COMMIT>` is checked
    against `SEARXNG_ARCHIVE_SHA256` and unpacked under the llama.cpp extraction rules (no `..`,
-   no absolute names, no devices, bounded size and entry count) into `<commit12>/src`.
+   no absolute names, no devices, bounded size and entry count) into `<commit12>/src`. The
+   launcher `runtimes/searxng/imperium_searxng.py`, embedded in the Imperium binary, is written
+   to `<commit12>/imperium_searxng.py`. Its SHA-256 is recorded in `managed.json` and checked
+   before each launch.
 3. **Python and packages.** `uv --no-config venv --python 3.12 <commit12>/venv` (uv may download
    a Python build, which it verifies against checksums in its own download metadata; the prompt
    says so), then
@@ -270,12 +282,21 @@ arrives with an Imperium update and is offered, never applied by itself.**
   The start fails with "another program is listening on the port local search chose", and the
   token is not sent. The same check repeats after every restart. The token-bearing hop then
   goes only to that port while the child lives.
-- **Launch.** The server runs from the venv, by D1's order: `<venv>/bin/granian` (Windows
-  `Scripts\granian.exe`) with `--interface wsgi --workers 1 --blocking-threads 4
-  imperium_searxng:app`, or `<venv>/bin/python -I -m imperium_searxng --serve waitress`. Every
-  launch also carries `--imperium-launch <launch-id>` on its own command line: a random id per
-  launch, which the launcher accepts and ignores, and the Granian form passes it through to it.
-  The working folder is `<data>/runtimes/searxng/run/`. The child runs in a cap unit of a new
+- **Launch.** Both servers start from the launcher script, run by its absolute path:
+  `<venv python> -I <data>/runtimes/searxng/<commit12>/imperium_searxng.py --serve
+  granian|waitress --port <p> --imperium-launch <launch-id>`.
+  - The venv python is `<venv>/bin/python`, or `Scripts\python.exe` on Windows.
+  - The launch id is random per launch. The launcher accepts it and otherwise ignores it.
+  - The launcher is kept per commit, beside `src/` and `venv/`, and not in `run/`. It is copied
+    there at install and is covered by the install's record.
+  - `-I` (isolated mode) drops the working folder and the user's site folder from `sys.path`,
+    so `python -I -m imperium_searxng` from `run/` could not import the launcher. Running the
+    script by absolute path puts the script's own folder on `sys.path` and nothing else outside
+    the venv.
+  - The launcher then sets the server's working directory to its own folder (D1). No server
+    CLI sees the marker, so an option a server does not know can never fail the start.
+  - The process's working folder is `<data>/runtimes/searxng/run/`, which holds `settings.yml`,
+    `instance.json` and `suspensions.json`. The child runs in a cap unit of a new
   `search` class ([item 68](resource-caps.md#l6-default-caps-per-class): 1 GiB, 32 processes,
   512 Linux tasks; this revision adds the row to that plan's L6 table and the `Search` variant
   to its L1 `Class` list). The install's `uv` and pip
@@ -307,13 +328,15 @@ arrives with an Imperium update and is offered, never applied by itself.**
   these hold:
   1. A process with that pid exists and has exactly that start time, so a reused pid fails.
   2. Its command line contains `--imperium-launch <launch-id>`.
-  3. Its command line contains the venv's own `granian` script path or `imperium_searxng`
-     module path under this `<data>/runtimes/searxng/<commit12>/`.
+  3. Its command line contains the launcher script's absolute path,
+     `<data>/runtimes/searxng/<commit12>/imperium_searxng.py`. This holds for both servers,
+     since both are started from the launcher.
 
   Anything else is left alone and the record is deleted. Nothing is stopped by name match.
-  searxng-live proves the match on all three OSes: it kills the daemon, restarts it, and checks
-  that the sweep stops the leftover. It also checks that an unrelated process given the
-  recorded pid's command line, or a different start time, survives.
+  searxng-live proves the match on all three OSes, once under Granian and once under waitress.
+  It kills the daemon, restarts it, and checks that the sweep stops the leftover. It also checks
+  that an unrelated process survives when it carries the recorded pid's command line or has a
+  different start time.
 - **Settings changes** (engines, safe search, timeouts) rewrite the settings file and restart
   the instance between queries.
 
@@ -391,8 +414,18 @@ engines:
   ([`searx/search/processors/abstract.py`, lines 82 to 112](https://github.com/searxng/searxng/blob/8fb6347d17ae3de8feea4aca9c140f3f06deac55/searx/search/processors/abstract.py#L82-L112)).
   An idle stop, a settings change, an update or a crash would otherwise wipe every suspension,
   and the next search would hit a walled engine again. So:
-  - **The record.** The daemon keeps `<data>/runtimes/searxng/suspensions.json`, with one entry
-    per engine: the reason, `until` as wall-clock UTC, and where it came from.
+  - **The record.** The daemon keeps `<data>/runtimes/searxng/run/suspensions.json`, with one
+    entry per engine:
+    - the reason **class**, one of `captcha`, `too_many_requests`, `access_denied` or `other`.
+      Upstream's free-text `suspend_reason` or reason text is mapped to a class and is never
+      stored or shown raw. A raw reason, cut to 200 characters, goes only to the daemon's log;
+    - `until`, as wall-clock UTC;
+    - the source.
+
+    **Every `until` is clamped to at most now plus 15 days** (upstream's longest suspension) when
+    it is written, whatever the source. A garbled or hostile report therefore cannot take an
+    engine out for longer. Agent-visible text and Settings show only the class and the time
+    left.
   - **Source 1: the launcher's report (preferred).** The launcher exposes a token-gated
     `GET /imperium/suspensions`. It reads each engine processor's
     `suspended_status.suspend_end_time` and `suspend_reason` in-process and returns the
@@ -406,6 +439,10 @@ engines:
     then uses the longest upstream duration for that class: 15 days for a CAPTCHA (Cloudflare's
     duration, since the text does not say which CAPTCHA), 1 h for a 429, and 24 h for an access
     denial. Any other error gets upstream's `ban_time_on_fail` and is not persisted.
+    Source 2 sets `until` only when the engine has no active entry. It never extends an active
+    one, so repeated `Suspended: …` reports for the same engine (upstream repeats them on every
+    search during a suspension) do not push `until` later. Source 1 may replace an entry, within
+    the clamp, because it reads upstream's own end time.
   - **Effect on the settings file.** The generator leaves an engine whose `until` is in the
     future out of `keep_only`. It restores the engine at the first start after `until`, and at
     a running instance's next restart between queries. When every enabled engine is suspended,
@@ -499,7 +536,8 @@ compromised download.
   address, and nothing for remote access. Phones and remote clients search through the daemon's
   `web_search`, never the instance.
 - **The launcher's gate** (`runtimes/searxng/imperium_searxng.py`, Imperium's own code, copied
-  into `run/` at install). It is a WSGI wrapper around `searx.webapp:app` that, before SearXNG
+  to `<data>/runtimes/searxng/<commit12>/` at install and run by that absolute path, D4). It
+  starts the chosen server (D1) and is a WSGI wrapper around `searx.webapp:app` that, before SearXNG
   sees a request:
   - allows only `GET /healthz`, `GET /search`, `GET /config` and its own
     `GET /imperium/suspensions` (D5), and answers 404 to everything else, including `/image`,
@@ -535,8 +573,12 @@ compromised download.
   query. Now it goes to the enabled engines rather than one provider. The mitigations (search
   off, a local-files profile, an ask rule on `web_search`) are unchanged.
 - **Supply chain.** The source digest and hashed lock are pinned in this repository and
-  reviewed in the pin PR. Downloads use only `api.github.com`, `files.pythonhosted.org` and uv's
-  Python source. `cargo-deny` is not involved, since this is Python. The pin script fails if a
+  reviewed in the pin PR. Downloads go only to GitHub and PyPI hosts: `api.github.com`, the
+  `github.com`, `codeload.github.com`, `objects.githubusercontent.com` and
+  `release-assets.githubusercontent.com` hosts its archive and asset requests redirect to,
+  `pypi.org` and `files.pythonhosted.org`, plus uv's Python source (python-build-standalone's
+  GitHub release assets, on the same GitHub hosts). Every byte is still checked against a
+  digest pinned here or in uv's own metadata. `cargo-deny` is not involved, since this is Python. The pin script fails if a
   dependency has a known advisory (`pip-audit` against the lock).
 - **Licence.** SearXNG is AGPL-3.0. Imperium does not ship or modify it: the user's install
   fetches upstream source unchanged, and Imperium's launcher is a separate module that imports
@@ -615,7 +657,7 @@ user's IP or uses a proxy.
   - `/imperium/suspensions` after the 429, and that the suspension holds across a restart;
   - on Windows, the native launcher under Granian and under waitress;
   - the D2 smoke test;
-  - the D4 leftover sweep after a killed daemon, on all three OSes;
+  - the D4 leftover sweep after a killed daemon, on all three OSes, under both servers;
   - the egress check of stage 2: nothing but loopback after the install.
 
   No query reaches a real engine.
@@ -722,9 +764,12 @@ Smallest first. Each stage is one PR to `experimental`, CI green ("CI gate") bef
   holds as written, or the log names the failing import, and Windows needs
   [stage 2b](#stage-2b-wsl2-mode-only-if-stage-1-or-a-pin-needs-it).
 - Status: pending.
-- Handoff notes: no Rust in this stage. Confirm Granian's flags (`--interface wsgi`,
-  `--workers 1`, `--blocking-threads`) at the pinned Granian version, and that it passes
-  `--imperium-launch` through to the launcher. Check whether
+- Handoff notes: no Rust in this stage. Confirm the signature of Granian's Python API
+  (`granian.Granian`, and its `address`, `port`, `interface`, `workers`, `blocking_threads` and
+  `working_dir` parameters and `serve()`) at the pinned Granian version. Confirm that spawned
+  workers import `imperium_searxng:app` with `working_dir` set, on Windows. Confirm that
+  `python -I <absolute path>/imperium_searxng.py` imports the launcher's own folder under both
+  `--serve` values. Check whether
   `searx.search.initialize(check_network=True)` makes network requests at start with only
   `json_engine` on. If it does, list them in D7. Stage 2's egress check then enforces the
   result.
@@ -763,14 +808,20 @@ Smallest first. Each stage is one PR to `experimental`, CI green ("CI gate") bef
   generated review section contains the diff stat and the four path groups.
 
   searxng-live, on three OSes:
-  - a real install, and the D4 leftover sweep after a killed daemon (and an unrelated process
-    given the same command line survives);
+  - a real install, and the D4 leftover sweep after a killed daemon, under Granian and under
+    waitress (and an unrelated process given the same command line survives);
   - an **egress check**. With only `json_engine` on, from install to the last search, every
-    connection the child tree opens goes to loopback, except, during the install only,
-    `api.github.com`, `files.pythonhosted.org`, `pypi.org` and uv's Python source. On Linux this
-    is `strace -f -e trace=connect`. On all three OSes the child tree's sockets are polled every
-    100 ms (the D4 socket-table code). Any other peer fails the job, so plugins and startup
-    checks are covered.
+    connection the child tree opens goes to loopback. The exception is the install only, which
+    may reach D7's download hosts: `api.github.com`, `github.com`, `codeload.github.com`,
+    `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `pypi.org` and
+    `files.pythonhosted.org`. Any other peer fails the job, so plugins and startup checks are
+    covered.
+    - On Linux this is `strace -f -e trace=connect`, which sees every `connect` and is the
+      complete check.
+    - On macOS and Windows the child tree's sockets are polled every 100 ms (the D4
+      socket-table code). That is best effort: a connection shorter than the interval can be
+      missed. Those two OSes rely on the Linux run, which uses the same pin and settings, for
+      completeness.
 - Status: pending.
 - Handoff notes: keep the extraction rules shared with llama.cpp, not copied.
 
@@ -785,8 +836,8 @@ Smallest first. Each stage is one PR to `experimental`, CI green ("CI gate") bef
   - **Install.** The same D2 steps inside the distro, under
     `~/.local/share/imperium/runtimes/searxng/<commit12>/`, through `wsl.exe -d <distro> --exec`
     (no shell), with the same environment allowlist.
-  - **Lifecycle.** The daemon starts `wsl.exe -d <distro> --exec <venv>/bin/granian …` (or
-    waitress) bound to `127.0.0.1` in the distro, and reaches it through WSL localhost
+  - **Lifecycle.** The daemon starts `wsl.exe -d <distro> --exec <venv>/bin/python -I
+    <install>/imperium_searxng.py --serve granian|waitress …`, bound to `127.0.0.1` in the distro, and reaches it through WSL localhost
     forwarding. Stop kills the Linux process group inside the distro by its recorded pid and
     start time (`wsl.exe --exec kill`), then the `wsl.exe` process. An idle stop does not shut
     down the distro.
@@ -824,13 +875,20 @@ Smallest first. Each stage is one PR to `experimental`, CI green ("CI gate") bef
   - **the impostor test.** A fake impostor that binds the chosen port first and answers
     `/healthz` never receives a request carrying the token, and the start fails with the
     squatting message;
-  - **the leftover sweep.** It stops the recorded process only when the pid, the start time,
-    the launch id and the venv path all match. A process with a reused pid and a different
-    start time survives, and so does one with the same name but no marker;
-  - **the suspension test.** An engine is suspended (by the fake's `/imperium/suspensions`, and
-    separately by the reason text alone). After an idle stop and a restart, the engine is still
+  - **the leftover sweep**, in Granian mode and in waitress mode. It stops the recorded process
+    only when the pid, the start time, the launch id and the launcher script's absolute path all
+    match. A process with a reused pid and a different start time survives, and so does one
+    with the same name but no marker;
+  - the launch command line is golden for both `--serve` values: the venv python, `-I`, the
+    launcher's absolute path under `<commit12>/`, and the marker;
+  - **the suspension test.** An engine is suspended, once by the fake's `/imperium/suspensions`
+    and once by the reason text alone. After an idle stop and a restart, the engine is still
     left out of `keep_only` until `until`, and is restored after it. When every engine is
     suspended, the result is `Blocked` without a start;
+  - **the suspension limits.** Repeated `Suspended: CAPTCHA` reports for an engine that already
+    has an active entry do not move its `until`. A source 1 report of 400 days is stored as now
+    plus 15 days. A 5 KB or control-character `suspend_reason` is stored and shown only as its
+    class.
   - idle stop; the environment allowlist golden list;
   - `unresponsive_engines` reported; all-blocked gives `Blocked` and falls through the chain;
     403 maps to misconfigured; pacing.
@@ -915,8 +973,12 @@ Smallest first. Each stage is one PR to `experimental`, CI green ("CI gate") bef
   pinned image digest from `ghcr.io/searxng/searxng` with the same gate and loopback publish
   (`-p 127.0.0.1:<port>:8080`).
 - **Release cadence vs engine breakage** (D3's revisit condition).
-- **Same-user processes can read the token** from the child's environment on Unix. This is
-  documented. The OS and container tiers are the boundary, as elsewhere.
+- **Same-user processes can read the token and the secret** from the child's environment on
+  every OS: Linux `/proc/<pid>/environ`, macOS `KERN_PROCARGS2`, and Windows the process's PEB
+  (D7). This is documented. The OS and container tiers are the boundary, as elsewhere.
+- **The egress check is complete only on Linux.** `strace` sees every `connect` there. The
+  100 ms socket polling on macOS and Windows can miss short connections, so those runs are best
+  effort and rely on the Linux run of the same pin.
 
 ## Open decisions
 
@@ -981,3 +1043,33 @@ Adopted improvements:
 3. **The egress check** in searxng-live. Two slips are also fixed: D7 now says a same-user
    process can read a child's environment on Windows too, and stage 1 owns
    `scripts/searxng-spike.sh`, while the pin script belongs to stage 2.
+
+## Revision 3 changes
+
+These come from the delta review of revision 2 (`5f896bf7`).
+
+Defects fixed:
+
+1. **The waitress launch now imports the launcher.** `python -I -m imperium_searxng` from
+   `run/` could not import the launcher, because `-I` removes the working folder from
+   `sys.path`. Both servers now start as
+   `<venv python> -I <data>/runtimes/searxng/<commit12>/imperium_searxng.py --serve
+   granian|waitress --port <p> --imperium-launch <id>`. The launcher is kept per commit and
+   hash-checked before each launch (D2, D4).
+2. **The marker and the sweep work for both servers.** The launcher starts Granian through
+   Granian's Python API, with `working_dir` set to its own folder, so no server command line sees
+   `--imperium-launch` (D1). Sweep condition 3 is now "the command line contains the launcher
+   script's absolute path" (D4). Stage 3 and searxng-live sweep in waitress mode as well as
+   Granian mode, and stage 1 confirms the Granian API's signature.
+
+Improvements:
+
+1. **Suspension limits.** Every `until` is clamped to at most now plus 15 days. Source 2 sets
+   `until` only when no entry is active and never extends one. `suspend_reason` is mapped to a
+   class before it reaches `suspensions.json` or agent-visible text, and a raw reason, cut to
+   200 characters, goes only to the log (D5). Stage 3 tests these.
+2. **Download hosts.** D7's list and the egress allowlist now include `github.com`,
+   `codeload.github.com`, `objects.githubusercontent.com` and
+   `release-assets.githubusercontent.com`.
+3. **Risks.** Same-user processes can read the token on every OS. Only Linux's `strace` egress
+   check is complete, since 100 ms polling on macOS and Windows can miss short connections.
