@@ -352,7 +352,9 @@ per-subagent harness, prompt and workflow under one name, so stage 4 is item 58'
   and its prompt and workflow come from the package; the profile's name stays, so configs, evals
   and the escalation binding keep working. Resolving a `ratio:` harness never fetches or installs
   anything: it names only a package the user has already approved and installed, else the profile
-  fails to load with a notice. Ratio's host side stays item 58's.
+  fails to load with a notice. Ratio's host side stays item 58's, planned in
+  [RatioHost](ratio-host.md), which wins on what a `ratio:` harness does and on the headless flag
+  (`--harness`, with `--profile` as its alias).
 
 Rejected: a new profile file type separate from named agents (two near-identical systems), and
 making profiles session-level config only (subagents and evals need them too).
