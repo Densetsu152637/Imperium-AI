@@ -4,4 +4,9 @@ export type RuntimeSetServerParams = {
 /**
  * The `llama-server` executable; null to go back to the runtime pack.
  */
-path: string | null, };
+path: string | null, 
+/**
+ * An installed llama.cpp build of Imperium's to use, such as `b12180` (`imperium runtime use
+ * --build`, a rollback to the one kept before an update); refused together with `path`.
+ */
+build?: string, };

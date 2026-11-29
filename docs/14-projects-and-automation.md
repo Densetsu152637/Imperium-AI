@@ -888,9 +888,12 @@ The checkpoints are also what a session's changes are reviewed against
   them. *Push-time* keys, checked before pushing and opening a pull request, add:
   `core.hooksPath`, `core.sshCommand`, `core.gitProxy`, `core.askPass`, `core.fsmonitor`,
   `core.alternateRefsCommand`, `credential.*`, `remote.*.receivepack`, `remote.*.uploadpack`,
-  `remote.*.vcs`, `url.*.insteadOf`, `url.*.pushInsteadOf`, and `protocol.*`. Each would make
+  `remote.*.vcs`, `remote.*.proxy`, `remote.*.proxyAuthMethod`, `url.*.insteadOf`,
+  `url.*.pushInsteadOf`, `protocol.*`, and every `http.*` key (proxy, TLS verification and CA,
+  name resolution, extra headers and cookies all route or expose the push). Each would make
   git run a program or reach a place the repository chose; Imperium runs nothing a repository's
-  config names, so these are done from a terminal. Your
+  config names, so these are done from a terminal. A harmless local `http.*` key such as
+  `http.postBuffer` is refused too: push such a repository from a terminal. Your
   global and system config (Git LFS, signing, credential helpers) apply as usual. Every git call
   the daemon makes for checkpoints and the review also sets `GIT_NO_LAZY_FETCH=1` and
   `GIT_ALLOW_PROTOCOL=none` (the push names its own network list), so a partial clone never
@@ -1095,7 +1098,30 @@ and record are kept: `session.list` still returns it, with `archived: true` and 
 live to follow. It takes no messages. `session.control` `archive` archives it and `unarchive`
 resumes it where it left off; both are announced as `session.updated` (unarchiving also as
 `session.created`), and the state is kept in the session's meta file, so it survives restarts.
-`session.delete` deletes an archived session as well. From the CLI: `imperium session archive
+`session.delete` deletes an archived session as well.
+
+**Deleting a session for good (implemented, protocol 0.72):** the desktop app's session menu has
+*Delete…* for every session, archived or not, after a confirmation that names the session. The
+app sends `session.erase { session_id }`, which is the desktop app's alone (the same gate as
+turning auto-merge on: the caller must be the installed app on the local socket, so an agent, a
+mod, a paired phone, another local process or a plain token holder gets `-32005`, and a daemon
+in server mode `-32010`, feature `session_erase`). The daemon stops the session if it runs and waits a short time for its turn
+to end, so nothing writes to its files any more; only then does it remove everything it stored
+for it: the journal (the transcript), the record, the saved conversation, saved tool results,
+the agents' kept state, attachments, checkpoints and the scratch folder, and announces
+`session.deleted`. It removes nothing else: the session's git worktrees, the project's files and
+every branch stay (`session.delete` with `remove_worktrees` is how those go, from the command line).
+An environment's persistent agent is refused, and so is a file that cannot be removed (the error
+names its path; the session is gone from the lists all the same). The app asks twice: its own
+dialog, then a native one from its Rust shell that names the session as the daemon knows it (the
+page cannot answer that one).
+
+`session.delete` (`imperium session delete <id> [--remove-worktrees]`) is held to the same user
+check as granting trust (`peer::may_grant`): the caller must be the user's own process on the local
+socket, so an agent's command, a mod's page, a paired phone or a plain token holder over TCP is
+refused (`-32005`), and a server refuses it (`-32010`, feature `session_delete`). The `imperium`
+command, the desktop app and an evaluation run deleting its own session pass; the daemon's own
+cleanups call the state directly, not over RPC. Other commands: `imperium session archive
 <id>`, `imperium session unarchive <id>`, and `imperium session list [--archived]`.
 
 Sessions are also archived on their own:
@@ -1372,7 +1398,9 @@ can comment, so nothing in it is trusted:
   before any of this, and the result is never cut, so a quoted mention cannot be split. A footer says the
   reply was posted by Imperium auto-fix and ends with the marker `<!-- imperium-auto-fix -->`;
   the id of every reply is kept in `pr-review.json`, so the daemon's own replies never wake
-  anything.
+  anything. Two edge cases are **accepted**, not defended: GitHub may turn an email address in a
+  reply into a link, and an `@` right after a letter or digit (`name@host`) is not quoted, as
+  GitHub does not read it as a mention either.
 - **Approval of the exact text.** With `github.autofix.comment = "ask"` (the default) each reply
   is an approval request of kind `reply` whose `text` is exactly what will be posted (the footer
   is added after it), and its summary says which thread and comment it answers and that the
@@ -1382,9 +1410,11 @@ can comment, so nothing in it is trusted:
   send `text`. `comment = "auto"` posts without asking, **with a risk**: a reviewer with write
   access can ask the session to read a file (reads run in a capped turn) and put it in its
   summary, which is then posted on a public pull request. A reply that looks like a credential (a
-  GitHub, GitLab, Slack, OpenAI-style or AWS key, or a PEM private key) is never posted unasked:
-  it asks, with a warning, in either mode; anything else that is secret but does not look like a
-  key is not caught. Approvals (push and reply alike) have no timeout: one nobody answers waits,
+  GitHub, GitLab, Slack, OpenAI-style, Stripe, Google, Hugging Face or npm key, an AWS key, a
+  JSON web token, a connection string with a password in it such as `scheme://user:pass@host`,
+  or a PEM private key) is never posted unasked: it asks, with a warning, in either mode. The
+  check is best-effort: anything else that is secret but does not look like one of these is not
+  caught. Approvals (push and reply alike) have no timeout: one nobody answers waits,
   and the pull request is not worked on again until it is answered or the daemon restarts. Over `github.autofix.comment_replies_per_hour` (default 6) replies on the pull
   request in the last hour, a reply is **held**: not asked about and not posted
   (`autofix.event` status `held`). The other statuses are `replied` and `reply_declined`.
@@ -1407,8 +1437,25 @@ can comment, so nothing in it is trusted:
   status, diff and push it makes points `core.hooksPath` at an empty folder (so a hook the
   session wrote, or a repository's `.husky` hooks, never run), turns fsmonitor off, never enters
   submodules and skips the hooks again with `--no-verify`; a repository whose own config names a
-  filter, a signing program, an SSH or proxy command, a credential helper or a transport program
-  is refused before the commit or the push. It now shares the wake path's commit and push (the approved commit is
+  filter, a signing program, an SSH command (`core.sshCommand`), a Git proxy command
+  (`core.gitProxy`), a credential helper, a transport program, or any `http.*` setting (a proxy,
+  `sslVerify`, a CA file, `curloptResolve`, an extra header, a cookie file) or `remote.<name>.proxy`
+  (these would route the push, and the token the credential helper sends with it, through a
+  place the repository chose) is refused before the commit or the push, and before the first
+  fetch of the checkout (a credential helper or `core.sshCommand` in the repository's config
+  would run in the fetch). The push also goes only where the pull request is: every line of `git
+  remote get-url --push --all origin` (with every `pushurl`, `url.*.insteadOf` and
+  `pushInsteadOf` applied) must name the repository being fixed over https or ssh, and so must
+  every line of `git remote get-url --all origin`, the address the branch is fetched from (a
+  `pushInsteadOf` can send the push to the real repository and the fetch to another). A host is
+  read as git reads it, ending at the first `/`, `?` or `#`, and an address with a query, a
+  fragment, a backslash or white space is refused (`https://evil.com?@github.com/o/r` is the host
+  `evil.com`). After every fetch, `origin/<branch>` must be the commit GitHub reports as the pull
+  request's head, or nothing is done; Fix CI for a watched repository also refuses a pull request
+  whose branch is in a fork, as the review wake does. Plain `http://` and `git://` addresses are refused,
+  and so is an SSH host alias such as `git@github.com-work:owner/repo` (it fails closed: use the
+  real host name), or the fix fails with an `autofix.event` of status `failed` before anything is asked or
+  pushed (and is checked again just before the push). It now shares the wake path's commit and push (the approved commit is
   pushed by its hash, auto-merge is turned off first), and its handled commits and attempt count
   are kept in `pr-review.json` across restarts. Network tools follow `ask` mode there; the capped
   wake of a user's session asks for every call that is not a read.

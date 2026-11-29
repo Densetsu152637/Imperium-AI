@@ -59,13 +59,18 @@ backend = "auto"
 # With no runtime installed and no custom_path, use a llama-server already on this machine (on
 # PATH or in a llama.cpp build in the home folder) that starts and takes the flags Imperium passes.
 find_existing = true
-# With no usable llama-server (or only a CPU build on a machine with a GPU), download and verify
-# llama.cpp's official build for this machine the first time a local model is needed.
+# With no usable llama-server (or only a CPU build on a machine with a GPU), offer llama.cpp's
+# official build for this machine the first time a local model is needed. It is only offered:
+# nothing is downloaded until you approve it (Local models, or `imperium runtime install`).
 auto_install = true
 # Updates of a llama-server installed by a package manager (winget, scoop, Chocolatey, Homebrew)
 # when it is older than the llama.cpp release Imperium pins: off, ask (offer an Update button),
 # or auto (run the package manager's upgrade while no model is loaded from it).
 update_external = "ask"
+# Look for a newer llama.cpp release once a day (a small request to GitHub, only while local
+# models are on) and show "update available" in `imperium runtime status` and Local models.
+# Nothing is downloaded by a check; `imperium runtime update` and the Update button ask first.
+check_updates = true
 # Seconds a loaded model may sit unused before it is unloaded.
 idle_unload_s = 900
 # Most tokens one agent may use on a local model: "auto" (what the model was trained for, capped
@@ -2185,14 +2190,19 @@ pub struct LlamaCppSettings {
     /// machine.
     #[serde(default = "default_true")]
     pub find_existing: bool,
-    /// With no usable `llama-server` (or only a CPU build on a machine with a GPU), install
-    /// llama.cpp's build for this machine the first time a local model is needed.
+    /// With no usable `llama-server` (or only a CPU build on a machine with a GPU), offer
+    /// llama.cpp's build for this machine the first time a local model is needed; nothing is
+    /// downloaded until the user approves it.
     #[serde(default = "default_true")]
     pub auto_install: bool,
     /// `off`, `ask`, or `auto`: updating a `llama-server` a package manager installed when it
     /// is older than the pinned llama.cpp release.
     #[serde(default = "default_update_external")]
     pub update_external: String,
+    /// Look for a newer llama.cpp release at most once a day (while local models are on) and
+    /// show it; a check downloads nothing.
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
     pub idle_unload_s: u64,
     /// Most tokens one agent may use on a local model: `auto` or a number.
     pub context: ContextLimit,
@@ -2632,6 +2642,72 @@ impl std::str::FromStr for Tier {
     }
 }
 
+impl Settings {
+    /// Drops every entry whose secret reference names a secret its holder may not use
+    /// ([`crate::foreign_reference`]: an MCP server another owner's secret, a setting or an
+    /// endpoint a server's or plugin's, anything one of Imperium's own), so the URL or command
+    /// beside it never carries that secret away: the MCP server, the web key or the endpoint is
+    /// left out, and the rest loads. Returns one warning per entry dropped, which the caller logs.
+    pub(crate) fn drop_foreign_secret_references(&mut self) -> Vec<String> {
+        use crate::{SecretUser, foreign_reference};
+        let mut warnings = Vec::new();
+        self.mcp.servers.retain(|server, settings| {
+            let user = SecretUser::Connector(server);
+            let refused = settings
+                .bearer_token
+                .iter()
+                .map(|reference| ("bearer_token".to_string(), reference))
+                .chain(
+                    settings
+                        .secret_env
+                        .iter()
+                        .map(|(key, reference)| (format!("secret_env.{key}"), reference)),
+                )
+                .find_map(|(field, reference)| {
+                    foreign_reference(user, &reference.secret).map(|why| (field, why))
+                });
+            match refused {
+                Some((field, why)) => {
+                    warnings.push(format!(
+                        "mcp.servers.{server} is left out: its {field}: {why}"
+                    ));
+                    false
+                }
+                None => true,
+            }
+        });
+        for (key, reference) in [
+            ("web.api_key", &mut self.web.api_key),
+            ("web.brave_key", &mut self.web.brave_key),
+            ("web.tavily_key", &mut self.web.tavily_key),
+            ("web.kagi_key", &mut self.web.kagi_key),
+            ("web.exa_key", &mut self.web.exa_key),
+        ] {
+            if let Some(why) = reference
+                .as_ref()
+                .and_then(|reference| foreign_reference(SecretUser::Setting, &reference.secret))
+            {
+                warnings.push(format!("{key} is left out: {why}"));
+                *reference = None;
+            }
+        }
+        self.endpoints.retain(|id, endpoint| {
+            match endpoint
+                .api_key
+                .as_ref()
+                .and_then(|reference| foreign_reference(SecretUser::Setting, &reference.secret))
+            {
+                Some(why) => {
+                    warnings.push(format!("endpoints.{id} is left out: its api_key: {why}"));
+                    false
+                }
+                None => true,
+            }
+        });
+        warnings
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct EndpointSettings {
     /// Base URL ending before `/chat/completions`, for example `https://openrouter.ai/api/v1`.
@@ -2652,8 +2728,11 @@ fn default_endpoint_kind() -> String {
     "openai".into()
 }
 
-/// A reference to a keychain secret by name.
+/// A reference to a keychain secret by name. A configuration file's reference is read by the
+/// name's form alone, so one naming one of Imperium's own secrets still loads, to be left out with
+/// a warning ([`Settings::drop_foreign_secret_references`]) rather than stop the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SecretRef {
+    #[serde(deserialize_with = "crate::secrets::deserialize_stored")]
     pub secret: SecretName,
 }

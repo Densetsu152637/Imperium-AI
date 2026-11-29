@@ -156,8 +156,9 @@ pub static SETTINGS: &[SettingDef] = &[
     live(def("runtime.llamacpp.custom_path", "Custom llama-server", PathKind, "Your own llama-server executable, used instead of an installed runtime for models loaded from then on.")),
     def("runtime.llamacpp.find_existing", "Use a llama-server found here", Bool, "With no runtime installed and no custom llama-server, use one already on this computer (on PATH or in a llama.cpp build in your home folder) that starts and supports the flags Imperium passes."),
     def("runtime.llamacpp.context", "Max context per agent", STRING, "Most tokens one agent may use on a local model: auto (what the model was trained for, capped to what fits in memory) or a number of tokens. The KV cache starts small and grows on demand up to it."),
-    def("runtime.llamacpp.auto_install", "Install llama.cpp automatically", Bool, "With no usable llama-server (or only a CPU build on a machine with a GPU), download and verify llama.cpp's official build for this computer the first time a local model is needed."),
+    def("runtime.llamacpp.auto_install", "Offer to download llama.cpp", Bool, "With no usable llama-server (or only a CPU build on a machine with a GPU), offer llama.cpp's official build for this computer the first time a local model is needed. It is only offered: nothing is downloaded until you approve it, in Local models or with `imperium runtime install`."),
     choice("runtime.llamacpp.update_external", "Update a package-manager llama.cpp", &["off", "ask", "auto"], "When a llama-server installed with winget, scoop, Chocolatey, or Homebrew is older than the llama.cpp release Imperium pins: off, ask (offer Update in Local models), or auto (upgrade it while no model is loaded from it)."),
+    def("runtime.llamacpp.check_updates", "Check for llama.cpp updates", Bool, "Look for a newer llama.cpp release at most once a day (a small request to GitHub, only while local models are on) and show it as an available update. A check downloads nothing; updating always asks first."),
     def("runtime.llamacpp.parallel", "Parallel slots", Integer, "Slots per loaded model (agents served at once)."),
     choice("runtime.llamacpp.cache_type", "KV cache type", &["f16", "q8_0", "q4_0"], "Precision of the KV cache."),
     def("runtime.llamacpp.idle_unload_s", "Idle unload (seconds)", Integer, "Seconds an unused model stays loaded."),
@@ -610,8 +611,12 @@ fn to_toml(def: &SettingDef, value: &Json) -> Result<toml_edit::Value, String> {
         SettingKind::PathList | SettingKind::StringList => list()?,
         SettingKind::SecretRef => {
             let name = text()?;
-            name.parse::<SecretName>()
+            let parsed = name
+                .parse::<SecretName>()
                 .map_err(|error| error.to_string())?;
+            if let Some(why) = crate::foreign_reference(crate::SecretUser::Setting, &parsed) {
+                return Err(why);
+            }
             let mut table = toml_edit::InlineTable::new();
             table.insert("secret", name.into());
             toml_edit::Value::InlineTable(table)

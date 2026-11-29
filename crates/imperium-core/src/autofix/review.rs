@@ -875,7 +875,14 @@ async fn examine(
                 not_woken(state, &repo, number, session.id(), trigger, &ids);
                 return;
             }
-            match checkout_problem(Path::new(session.project_dir()), &pr.head_ref).await {
+            match checkout_problem(
+                Path::new(session.project_dir()),
+                &repo,
+                &pr.head_ref,
+                &pr.head_sha,
+            )
+            .await
+            {
                 Some(problem) => Place::Replacement(problem),
                 None => Place::Owner(session),
             }
@@ -921,6 +928,7 @@ async fn examine(
             entry,
             before,
             branch: pr.head_ref,
+            head: pr.head_sha,
             work,
             ids,
             place,
@@ -983,12 +991,27 @@ fn ready(session: &Session) -> bool {
 /// Why the session's folder may not be worked in, when it may not (N2): it must be on the pull
 /// request's branch, at or ahead of `origin/<branch>` (not behind or diverged), with nothing
 /// uncommitted. The remote branch is fetched first so the comparison is with what is there now.
-async fn checkout_problem(dir: &Path, branch: &str) -> Option<String> {
+async fn checkout_problem(dir: &Path, repo: &str, branch: &str, head: &str) -> Option<String> {
     if branch.is_empty() || branch.starts_with('-') {
         return Some("the pull request's branch name cannot be used".to_string());
     }
+    // The fetch runs what the repository's config names for the transport and credentials (a
+    // credential helper, `core.sshCommand`), so that is checked first.
+    if let Err(error) =
+        super::repository_allows(dir, crate::review::Step::AutofixPush, "work in it yourself").await
+    {
+        return Some(error);
+    }
+    // The fetch must come from this repository (an `insteadOf` can point it elsewhere) ...
+    if let Err(error) = super::check_fetch_target(dir, repo).await {
+        return Some(error);
+    }
     if git::fetch(dir, branch).await.is_err() {
         return Some("the pull request's branch could not be fetched from origin".to_string());
+    }
+    // ... and must be the commit GitHub reports, or the push is measured against another branch.
+    if let Err(error) = git::verify_head(dir, branch, head).await {
+        return Some(error);
     }
     match git::current_branch(dir).await {
         Ok(current) if current == branch => {}
@@ -1019,6 +1042,8 @@ struct Wake {
     /// The entry as it was before the work was taken, for [`Ledger::give_back`].
     before: Entry,
     branch: String,
+    /// The commit GitHub reported as the pull request's head when the work was taken.
+    head: String,
     work: Work,
     ids: Vec<u64>,
     place: Place,
@@ -1394,6 +1419,7 @@ async fn wake(state: Arc<DaemonState>, github: Arc<dyn GitHub>, wake: Wake, runn
         entry,
         before,
         branch,
+        head,
         work,
         ids,
         place,
@@ -1471,7 +1497,8 @@ async fn wake(state: Arc<DaemonState>, github: Arc<dyn GitHub>, wake: Wake, runn
                 Work::Ci { .. } => format!("imperium/fix-pr-{number}"),
             };
             if let Err(error) =
-                git::prepare_worktree(&project, &worktree, &branch, &local_branch).await
+                super::prepare_worktree(&project, &repo, &worktree, &branch, &local_branch, &head)
+                    .await
             {
                 say("failed", None, error);
                 return;
@@ -1772,31 +1799,28 @@ pub(crate) fn defang(text: &str) -> String {
     out
 }
 
-/// Prefixes of credentials that must never be posted: GitHub, GitLab, Slack, OpenAI and
-/// Anthropic style keys, AWS access keys, and PEM private keys.
-const SECRET_MARKS: [&str; 12] = [
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "ghr_",
-    "github_pat_",
-    "glpat-",
-    "xoxb-",
-    "xoxp-",
-    "sk-",
-    "AKIA",
-    "PRIVATE KEY",
-];
-
-/// Whether `text` looks like it holds a credential: a word that starts with a known prefix and
-/// is long enough to be a key, or a PEM private key.
+/// Whether `text` looks like it holds a credential: the shapes [`crate::export`] looks for (a
+/// word that starts with a known prefix and is long enough to be a key, a JSON web token, a PEM
+/// private key; one detector for both) or a connection string with a password in it
+/// (`scheme://user:password@host`). A best-effort check, not a scanner: a secret that has none
+/// of these shapes is not caught.
 pub(crate) fn looks_secret(text: &str) -> bool {
-    if text.contains("PRIVATE KEY") {
-        return true;
-    }
-    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-        .any(|word| word.len() >= 20 && SECRET_MARKS.iter().any(|mark| word.starts_with(mark)))
+    crate::export::credential_in(text).is_some() || has_password_in_url(text)
+}
+
+/// Whether some `scheme://user:password@host` appears with a non-empty user and password. The
+/// host ends where [`crate::pr_monitor::authority_end`] says, as everywhere a URL's host is read.
+fn has_password_in_url(text: &str) -> bool {
+    text.match_indices("://").any(|(at, _)| {
+        let rest = &text[at + 3..];
+        let authority = &rest[..crate::pr_monitor::authority_end(rest)];
+        authority.rsplit_once('@').is_some_and(|(userinfo, host)| {
+            !host.is_empty()
+                && userinfo
+                    .split_once(':')
+                    .is_some_and(|(user, password)| !user.is_empty() && !password.is_empty())
+        })
+    })
 }
 
 /// Hooks for the daemon's tests: hold a wake at the moment it re-checks the session, shorten
@@ -1939,6 +1963,154 @@ mod tests {
         assert!(looks_secret("-----BEGIN OPENSSH PRIVATE KEY-----"));
         assert!(looks_secret("AKIAABCDEFGHIJKLMNOP"));
         assert!(!looks_secret("Renamed the greeting; see sk-learn docs."));
+    }
+
+    #[test]
+    fn more_credential_shapes_are_recognised() {
+        let stripe = format!("sk_live_{}", "a1B2c3D4e5F6g7H8");
+        assert!(looks_secret(&format!("key {stripe}")));
+        assert!(looks_secret("rk_live_51Habcdefghijklmnop"));
+        assert!(looks_secret("AIzaSyA-0123456789abcdefghijklmnopqrstu"));
+        assert!(looks_secret(&format!(
+            "token hf_{}",
+            "abcdefghijklmnopqrstuvwxyzABCDEFGH"
+        )));
+        assert!(looks_secret("npm_abcdefghijklmnopqrstuvwxyz0123456789"));
+        assert!(looks_secret("xoxa-2-1234567890-abcdef"));
+        assert!(looks_secret("xoxs-1234567890-abcdefghij"));
+        assert!(looks_secret("xoxp-1234567890-abcdefghij"));
+        assert!(looks_secret(
+            "Authorization: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.c2lnbmF0dXJl."
+        ));
+        assert!(looks_secret(
+            "postgres://admin:hunter2@db.internal:5432/app"
+        ));
+        assert!(looks_secret(
+            "see 'mongodb+srv://u:p%40ss@cluster0.example.net'"
+        ));
+    }
+
+    #[test]
+    fn ordinary_text_is_not_taken_for_a_credential() {
+        assert!(!looks_secret(
+            "see https://example.com/a/b and hf_ or npm_ alone"
+        ));
+        assert!(!looks_secret("ssh://git@github.com/owner/repo.git"));
+        assert!(!looks_secret("https://user@example.com/path"));
+        assert!(!looks_secret("postgres://user:@host/db"));
+        assert!(!looks_secret("a.b.c and eyJ.x.y and 1.2.3"));
+        assert!(!looks_secret("npm_config and AIza and the sk_live_ prefix"));
+        assert!(!looks_secret("mail me at user:name@example.com"));
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// A clone of a bare origin that has a `feature` branch.
+    fn clone_with_feature() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = dir.path().join("origin.git");
+        let clone = dir.path().join("clone");
+        std::fs::create_dir_all(&origin).unwrap();
+        run_git(&origin, &["init", "--bare", "-q"]);
+        run_git(
+            dir.path(),
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        run_git(&clone, &["config", "user.name", "Test"]);
+        run_git(&clone, &["config", "user.email", "test@example.com"]);
+        run_git(&clone, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(clone.join("a.txt"), "a").unwrap();
+        run_git(&clone, &["add", "-A"]);
+        run_git(&clone, &["commit", "-q", "-m", "a"]);
+        run_git(&clone, &["push", "-q", "-u", "origin", "feature"]);
+        // Forget what the push recorded, so a fetch is what makes the remote branch known.
+        run_git(&clone, &["update-ref", "-d", "refs/remotes/origin/feature"]);
+        (dir, clone)
+    }
+
+    /// The commit `feature` is at, in the clone and so on the origin it was pushed to.
+    fn feature_head(clone: &Path) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(clone)
+            .args(["rev-parse", "feature"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn remote_branch_known(clone: &Path) -> bool {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(clone)
+            .args(["rev-parse", "--verify", "-q", "refs/remotes/origin/feature"])
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    #[tokio::test]
+    async fn a_session_folder_is_checked_before_the_fetch_can_run_anything() {
+        let (_dir, clone) = clone_with_feature();
+        run_git(&clone, &["config", "credential.helper", "store"]);
+        let problem =
+            checkout_problem(&clone, "owner/repo", "feature", &feature_head(&clone)).await;
+        assert!(
+            problem.is_some_and(|text| text.contains("credential")),
+            "a credential helper in the repository's config is refused"
+        );
+        assert!(!remote_branch_known(&clone), "nothing was fetched");
+        // Without the key the same folder is fetched and passes.
+        run_git(&clone, &["config", "--unset", "credential.helper"]);
+        assert_eq!(
+            checkout_problem(&clone, "owner/repo", "feature", &feature_head(&clone)).await,
+            None
+        );
+        assert!(remote_branch_known(&clone));
+    }
+
+    #[tokio::test]
+    async fn a_worktree_is_not_prepared_when_the_config_would_run_in_the_fetch() {
+        let (dir, clone) = clone_with_feature();
+        run_git(&clone, &["config", "core.sshCommand", "ssh -v"]);
+        let worktree = dir.path().join("wt");
+        let refused = super::super::prepare_worktree(
+            &clone,
+            "owner/repo",
+            &worktree,
+            "feature",
+            "imperium/fix",
+            &feature_head(&clone),
+        )
+        .await;
+        assert!(refused.is_err_and(|text| text.contains("sshcommand")));
+        assert!(!remote_branch_known(&clone), "nothing was fetched");
+        assert!(!worktree.exists());
+        run_git(&clone, &["config", "--unset", "core.sshCommand"]);
+        super::super::prepare_worktree(
+            &clone,
+            "owner/repo",
+            &worktree,
+            "feature",
+            "imperium/fix",
+            &feature_head(&clone),
+        )
+        .await
+        .unwrap();
+        assert!(worktree.join("a.txt").exists());
     }
 
     #[test]

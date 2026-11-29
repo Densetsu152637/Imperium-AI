@@ -94,9 +94,11 @@ method pull_requests.set_auto_merge
 method pull_requests.set_monitor
 method pull_requests.status
 method pull_requests.unbind
+method runtime.check_update
 method runtime.install
 method runtime.set_server
 method runtime.status
+method runtime.update
 method runtime.update_external
 method schedules.list
 method schedules.run
@@ -117,6 +119,7 @@ method session.compare_pick
 method session.control
 method session.create
 method session.delete
+method session.erase
 method session.eval_create
 method session.eval_result
 method session.export
@@ -145,6 +148,13 @@ method system.ping
 method system.resources
 method system.resources_subscribe
 method system.shutdown
+method terminal.attach
+method terminal.close
+method terminal.detach
+method terminal.input
+method terminal.list
+method terminal.open
+method terminal.resize
 method voice.transcribe
 method workspaces.move
 method workspaces.open
@@ -172,4 +182,6 @@ notification session.deleted
 notification session.event
 notification session.updated
 notification system.resources_changed
+notification terminal.changed
+notification terminal.output
 notification workspaces.progress

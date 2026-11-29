@@ -43,9 +43,13 @@ use imperium_protocol::methods::{
     LeaseKind, ModelDownloadParams, Peer, Ping, PingParams, Shutdown, ShutdownParams,
 };
 
+/// The release tag and short commit this build came from, as `--version` prints them
+/// (`0.2.281-experimental (223a0d02)`; `0.2.0-dev (<commit or unknown>)` for a local build).
+const BUILD_VERSION: &str = env!("IMPERIUM_BUILD_VERSION_STRING");
+
 /// Command-line client for the Imperium daemon.
 #[derive(Debug, Parser)]
-#[command(name = "imperium", version)]
+#[command(name = "imperium", version = BUILD_VERSION)]
 struct Cli {
     /// Talk to a remote daemon connected with `imperium remote connect`.
     #[arg(long, global = true)]
@@ -744,24 +748,46 @@ enum PackCommand {
 
 #[derive(Debug, Subcommand)]
 enum RuntimeCommand {
-    /// Download llama.cpp's own build for this machine from its GitHub release, verified
-    /// against the release's SHA-256 digests; falls back to the next build (CUDA 13, CUDA 12,
-    /// Vulkan, CPU) when one does not run here.
+    /// Download llama.cpp's latest release for this machine from github.com/ggml-org/llama.cpp,
+    /// verified against the release's SHA-256 digests; falls back to the next build (CUDA 13,
+    /// CUDA 12, Vulkan, CPU) when one does not run here, and to Imperium's pinned release when
+    /// the latest has no build that runs. Shows the size and asks first.
     Install {
         /// Build to install, such as `windows-x64-vulkan`; defaults to the configured backend
         /// (`runtime.llamacpp.backend`), or the best that runs on this machine.
         #[arg(long)]
         pack: Option<String>,
+        /// Approve the download without asking.
+        #[arg(long)]
+        yes: bool,
     },
-    /// Show whether llama-server runs and sees the GPU, and what to do when it does not.
+    /// Update llama.cpp to its latest release: downloads it beside the build in use, verified
+    /// against the release's SHA-256 digests, checks that it starts and sees the GPU, then
+    /// switches to it and keeps the old build for rollback (`imperium runtime use --build
+    /// <old>`). For a llama-server you chose with `imperium runtime use <path>` the new build
+    /// goes in a sibling folder that is then used instead, and your folder is never touched.
+    /// Shows the size and asks first.
+    Update {
+        /// Approve the download without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Show whether llama-server runs and sees the GPU, and what to do when it does not; also
+    /// whether a newer llama.cpp is available (looked for at most once a day).
     Status,
     /// List the llama-server executables found on this machine, including unpacked downloads
     /// in the home and Downloads folders. None is run until you adopt one with
     /// `imperium runtime use <path>` or `imperium config set runtime.llamacpp.custom_path <path>`.
     Candidates,
-    /// Use an existing llama-server (runtime.llamacpp.custom_path); without a path, go back
-    /// to the installed runtime.
-    Use { path: Option<PathBuf> },
+    /// Use an existing llama-server (runtime.llamacpp.custom_path), or with `--build` an
+    /// installed llama.cpp build (a rollback to the one kept before an update); with neither,
+    /// go back to the installed runtime.
+    Use {
+        path: Option<PathBuf>,
+        /// An installed llama.cpp build such as `b12180`.
+        #[arg(long, conflicts_with = "path")]
+        build: Option<String>,
+    },
     /// The managed vLLM environment for Hugging Face model folders (`vllm:<id>`). Nothing is
     /// downloaded unless you run `setup` and confirm.
     Vllm {
@@ -1088,8 +1114,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             }
         },
         Command::Runtime {
-            command: RuntimeCommand::Install { pack },
-        } => local::install_runtime(pack),
+            command: RuntimeCommand::Install { pack, yes },
+        } => local::install_runtime(pack, yes),
+        Command::Runtime {
+            command: RuntimeCommand::Update { yes },
+        } => local::update_runtime(yes),
         Command::Runtime {
             command: RuntimeCommand::Status,
         } => local::runtime_status(),
@@ -1097,8 +1126,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             command: RuntimeCommand::Candidates,
         } => local::runtime_candidates(),
         Command::Runtime {
-            command: RuntimeCommand::Use { path },
-        } => local::use_server(path),
+            command: RuntimeCommand::Use { path, build },
+        } => local::use_server(path, build),
         Command::Runtime {
             command:
                 RuntimeCommand::Vllm {
@@ -1437,7 +1466,7 @@ async fn connect_as(kind: LeaseKind, start: bool) -> anyhow::Result<(Client, Str
     };
     let me = Peer {
         name: "imperium-cli".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: BUILD_VERSION.into(),
     };
     let lease = LeaseRequest {
         kind,
@@ -1466,7 +1495,7 @@ async fn local_daemon_running() -> bool {
     };
     let me = Peer {
         name: "imperium-cli".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: BUILD_VERSION.into(),
     };
     Client::connect(&endpoint, me).await.is_ok()
 }
@@ -1523,6 +1552,8 @@ fn warn_if_weaker(secrets: &imperium_config::AutoSecrets) {
     }
 }
 
+/// Stores a secret. `name` was parsed, which refuses Imperium's own names (`imperium.…`,
+/// `api.openai-token`), so this command cannot overwrite them.
 fn set_secret(name: &SecretName) -> anyhow::Result<()> {
     let value = if std::io::stdin().is_terminal() {
         rpassword::prompt_password(format!("Value for {name}: "))
@@ -1548,6 +1579,32 @@ fn delete_secret(name: &SecretName) -> anyhow::Result<()> {
         println!("{name} was not stored");
     }
     Ok(())
+}
+
+/// `imperium secret set|delete` writes the keychain itself, not through the daemon, so the
+/// reservation of Imperium's own names is in the name's parse, which refuses the argument.
+#[cfg(test)]
+mod reserved_secrets {
+    use clap::Parser;
+
+    use super::Cli;
+
+    #[test]
+    fn imperium_secret_set_refuses_imperiums_own_names() {
+        for name in [
+            "imperium.cloud",
+            "imperium.keychain-probe",
+            "api.openai-token",
+        ] {
+            for verb in ["set", "delete"] {
+                let error = Cli::try_parse_from(["imperium", "secret", verb, name])
+                    .expect_err(name)
+                    .to_string();
+                assert!(error.contains("Imperium's own"), "{verb} {name}: {error}");
+            }
+        }
+        assert!(Cli::try_parse_from(["imperium", "secret", "set", "openrouter"]).is_ok());
+    }
 }
 
 /// Auto-merge lands code without another look, so the command line must have no way to turn it

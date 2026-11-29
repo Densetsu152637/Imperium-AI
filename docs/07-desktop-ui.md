@@ -309,7 +309,12 @@ the others and follow the open session.
   tab on screen and the plus button opens a new one (`switch_tab`, `close_tab`, `new_tab` in
   `session.browser_act`). The strip wraps onto more rows and long titles end in an ellipsis, so
   the panel never scrolls sideways. Downloads are not shown here: the browser refuses them and the agent's
-  `browser_download` result tells the transcript what was saved.
+  `browser_download` result tells the transcript what was saved. Both calls go through the app's
+  own `browser_control` and `browser_act` commands, not the webview's daemon connection: the
+  daemon answers them only to the desktop app's process on its local socket, so a mod's page
+  cannot drive the signed-in browser
+  ([05](05-tools-and-isolation.md#the-browsers-debugger-pipe-and-profile-implemented)). Outside
+  the desktop app (the web build) the takeover is refused.
 
 Both panels use the shared states: the "You are driving", preview-command and error messages
 are Notices, and an empty panel is the compact empty state. Their toolbars wrap, and under 22 rem
@@ -871,7 +876,8 @@ click away, never removed.
   toggles (shown while set), a queued message's *Edit* and *Remove* (*Steer* stays visible), an
   environment folder's remove. Connector rows keep their on/off switch and put *Test
   connection*, *Configure*, and *Remove* in a ⋯ menu.
-- **Decisions:** a permission request shows *Allow* and *Deny*; *Always this session* and
+- **Decisions:** a permission request shows *Allow* and *Deny*; *Always this session* (for a
+  command, *Always this command, this session*: that exact command line only) and
   *Always allow <rule>* are in its ⋯ menu. A paused subagent's view shows *Resume* with *Cancel*
   in a ⋯ menu. The environment window's delete is in its Danger zone section, and
   Settings → Notifications plays its three sounds from one *Play* menu.
@@ -1461,8 +1467,14 @@ environment (or *Show* in a session's menu) opens that environment's view, which
 sessions, with *All sessions* to return; clicking the row opens the session and selects its
 environment. An environment's persistent agents are listed above everything else in its group,
 titled *<environment> · <agent name>* (not renamed) and marked persistent in their tooltip; a session on
-worktrees has a tooltip line for each worktree and branch. Deleting a session is `session.delete` (`imperium session delete`), and a session
-deleted elsewhere (`session.deleted`) leaves the list. The session's top bar shows only its
+worktrees has a tooltip line for each worktree and branch. Every session's ⋯ menu ends with *Delete…* (an environment's persistent agent shows it off: its environment turns it off), in the archived list too. It opens a dialog that names the session and says the delete is
+permanent: it removes the transcript and the session's stored data, stops the session first if it is running, and
+touches nothing in the project folders. *Delete session* confirms, *Cancel* or Esc keeps it, and a refusal is shown in the dialog.
+The app asks through its own `session_erase` command (`src-tauri/src/session_erase.rs`), which sends the daemon's
+desktop-only `session.erase` over the app's own local-socket connection (the webview cannot send it, and a server
+refuses it, so the item then fails with the daemon's reason). The session leaves every list and any view of it (its
+transcript, a subagent's log) closes when the daemon announces `session.deleted`, which a session deleted elsewhere
+(`imperium session delete`, `session.delete`) also does. The session's top bar shows only its
 icon, title, and status badge (with *Resume now* while paused); everything else about the
 session sits in the footer under the composer.
 
@@ -1941,16 +1953,25 @@ to the running daemon at once ([04](04-models-and-routing.md#setting-up-models-f
   its build number (with the release Imperium uses when it is older), and a verdict (*ready*,
   *check*, *not ready*) with the problem and what to do in words, such as *llama-server can't
   see your GPU — the CUDA runtime is missing or the NVIDIA driver is too old for this build*.
-  With no runtime it says Imperium downloads the official build the first time a local model is
-  needed (opening the panel counts, so the install usually starts there, with a progress bar
-  from `runtime.install_progress`), or, with `runtime.llamacpp.auto_install` off, that it must
-  be installed or chosen. *Use detected…* is a choice list of the other `llama-server`
-  executables found on this computer, with *Use this*; *Install official build* installs
-  llama.cpp's build for this machine (falling back to the next build when one does not run);
+  With no runtime it offers a *Download llama.cpp* button: Imperium never downloads one without
+  a yes, so the button (and *Install official build*, and every *Update*) first shows what it
+  would download, from where (`github.com/ggml-org/llama.cpp`), how many MiB and the SHA-256 of
+  each file, with *Download and install* and *Cancel*, and only then starts (through the app's
+  own `runtime_user_call` command, so the daemon knows it is the user's own process), with a progress bar from
+  `runtime.install_progress`; a vLLM model folder with no vLLM set up shows its offer with the
+  command that sets it up (`imperium runtime vllm setup`). *Use detected…* is a choice list of
+  the other `llama-server` executables found on this computer, with *Use this*; *Install
+  official build* installs llama.cpp's latest build for this machine (falling back to the next
+  build when one does not run); when the daily check found a newer release the card says
+  *Update available: bNNNNN (you have bNNNNN)* with *Update to bNNNNN*, which installs it
+  beside the build in use (or, for a llama-server you chose, in a sibling folder, leaving your
+  folder as it is);
   *Choose file…* opens the native file picker for your own; *Stop using my llama-server* drops
   a custom server. When an update is available
   ([llama.cpp updates](04-models-and-routing.md#llamacpp-updates)) the card says so: *Update*
-  runs the package manager's upgrade and shows its output (`runtime.update_progress`); *Use
+  runs the package manager's upgrade (`runtime.update_external`, through the app's own
+  `runtime_user_call` command, since only the user's own process may replace that binary) and shows its
+  output (`runtime.update_progress`); *Use
   Imperium's build instead* installs the official build for a folder Imperium does not modify.
   When the server in use changes, the model listing is read again.
 - **Choosing a local model without a runtime.** When no `llama-server` is there
@@ -1969,9 +1990,10 @@ to the running daemon at once ([04](04-models-and-routing.md#setting-up-models-f
 - **Benchmark.** [Settings → Models](#local-model-benchmark-implemented) can measure each local
   model's load time and speed on this machine.
 - **Settings.** `models.default`, `models.folders`, and `runtime.llamacpp.custom_path` changed in
-  Settings apply at once too; *Install llama.cpp automatically* (`runtime.llamacpp.auto_install`)
-  and *Update a package-manager llama.cpp* (`runtime.llamacpp.update_external`) are there as
-  well.
+  Settings apply at once too; *Install llama.cpp automatically* (`runtime.llamacpp.auto_install`,
+  which only offers the download), *Check for llama.cpp updates*
+  (`runtime.llamacpp.check_updates`) and *Update a package-manager llama.cpp*
+  (`runtime.llamacpp.update_external`) are there as well.
 
 **Stop and resume (implemented):** while the agent or any subagent works, the session header
 shows **Stop**. Ctrl+. (⌘. on macOS) does the same, and on a stopped session it resumes. Stop

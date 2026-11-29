@@ -259,11 +259,18 @@ impl DaemonState {
                 .notices
                 .push(format!("skill {name} is withheld: {}", withheld.reason));
         }
-        // HTTP hooks' `${secret:name}` headers read the keychain, nothing else.
+        // HTTP hooks' `${secret:name}` headers read the keychain, nothing else, and never one of
+        // Imperium's own secrets or a connector's or plugin's (`foreign_reference`): the hook's
+        // URL would carry it away.
         let secrets = Arc::clone(&self.secrets);
         extensions.hooks = std::mem::take(&mut extensions.hooks).with_secrets(
             imperium_extensions::hooks::Secrets::new(move |name| {
                 let name: imperium_config::SecretName = name.parse().ok()?;
+                if imperium_config::foreign_reference(imperium_config::SecretUser::Setting, &name)
+                    .is_some()
+                {
+                    return None;
+                }
                 secrets.load(&name).ok().flatten()
             }),
         );
@@ -692,5 +699,109 @@ mod environment_plugin_folder_tests {
             .to_string_lossy()
             .replace('\\', "/");
         assert!(!imperium_policy::permissions::refused_write(&beside));
+    }
+
+    fn project_adding_plugin_folder() -> tempfile::TempDir {
+        let project = tempfile::tempdir().unwrap();
+        let config = project.path().join(".imperium/config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, "[extensions]\nplugin_dirs = [\"tools/plugins\"]\n").unwrap();
+        project
+    }
+
+    /// Creates the environment; returns a hook file under the plugin folder as the daemon spells
+    /// it (it may store the folder in another form than the temp path).
+    fn create_environment(state: &DaemonState, project: &Path) -> String {
+        let info = state
+            .environments()
+            .create(imperium_protocol::methods::EnvironmentCreateParams {
+                name: "Work".into(),
+                folders: vec![project.display().to_string()],
+                ..imperium_protocol::methods::EnvironmentCreateParams::default()
+            })
+            .unwrap();
+        let folder = std::path::PathBuf::from(&info.folders[0]);
+        let hook = folder.join("tools/plugins/p/hooks/hooks.json");
+        hook.to_string_lossy().replace('\\', "/")
+    }
+
+    fn trusting(project: &Path) -> imperium_config::Settings {
+        let user = format!(
+            "[mcp]\ntrusted_projects = [\"{}\"]",
+            project.display().to_string().replace('\\', "/")
+        );
+        Config::from_layers([
+            Layer::defaults(),
+            Layer::new(
+                imperium_config::Source::User("test".into()),
+                user.parse().unwrap(),
+            ),
+        ])
+        .settings()
+        .unwrap()
+    }
+
+    #[test]
+    fn the_daemon_start_guards_plugin_folders_of_existing_environments() {
+        let home = tempfile::tempdir().unwrap();
+        let project = project_adding_plugin_folder();
+        let settings = trusting(project.path());
+        // A previous run created the environment.
+        let first = DaemonState::new(Paths::under(home.path()), settings.clone(), None);
+        let hook = create_environment(&first, project.path());
+        drop(first);
+        assert!(!imperium_policy::permissions::refused_write(&hook));
+        // Starting the daemon guards the folder before any session loads.
+        let _state = DaemonState::new(Paths::under(home.path()), settings, None);
+        assert!(imperium_policy::permissions::refused_write(&hook));
+    }
+
+    #[test]
+    fn newly_trusting_a_project_guards_its_plugin_folders_at_once() {
+        let home = tempfile::tempdir().unwrap();
+        let project = project_adding_plugin_folder();
+        let untrusted = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let state = DaemonState::new(Paths::under(home.path()), untrusted, None);
+        let hook = create_environment(&state, project.path());
+        state.announce_environments();
+        // Not trusted: the folder is refused by the environment's config, so not guarded.
+        assert!(!imperium_policy::permissions::refused_write(&hook));
+        // The user's settings change to trust the project; no session has loaded.
+        state.replace_settings(trusting(project.path()));
+        assert!(imperium_policy::permissions::refused_write(&hook));
+    }
+}
+
+#[cfg(test)]
+mod refused_configuration_tests {
+    use imperium_config::{Config, Layer, Paths};
+    use imperium_policy::permissions::refused_write;
+
+    use super::*;
+
+    fn shown(path: std::path::PathBuf) -> String {
+        path.to_string_lossy().replace('\\', "/")
+    }
+
+    #[test]
+    fn config_toml_models_toml_and_the_installed_runtimes_are_refused_to_file_tools() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let _state = DaemonState::new(paths.clone(), settings, None);
+        for guarded in [
+            paths.user_config_file(),
+            paths.app_models_file(),
+            paths.data_dir().join("runtimes"),
+            paths
+                .data_dir()
+                .join("runtimes")
+                .join("llama.cpp/b1/llama-server"),
+        ] {
+            let guarded = shown(guarded);
+            assert!(refused_write(&guarded), "{guarded}");
+        }
+        let beside = shown(paths.config_dir().join("config.toml.bak"));
+        assert!(!refused_write(&beside), "{beside}");
     }
 }
