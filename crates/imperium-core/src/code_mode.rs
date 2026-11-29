@@ -63,16 +63,20 @@ fn label_folders(paths: &Paths, workspaces_root: &Path) {
     #[cfg(windows)]
     {
         let targets = label_targets(paths, workspaces_root);
+        // Marked before the thread starts, so no worker starts while the folders (a moved root,
+        // say) are being labelled.
+        let pending = imperium_script::windows::labels::begin();
         let spawned = std::thread::Builder::new()
             .name("code-mode-labels".to_owned())
-            .spawn(
-                move || match imperium_script::windows::labels::apply(&targets) {
+            .spawn(move || {
+                match imperium_script::windows::labels::apply(&targets) {
                     Ok(done) => {
                         tracing::debug!(?done, "code mode: the daemon's folders are labelled")
                     }
                     Err(reason) => tracing::warn!(%reason, "code mode is unavailable"),
-                },
-            );
+                }
+                drop(pending);
+            });
         if let Err(error) = spawned {
             tracing::warn!(%error, "code mode: could not start labelling the daemon's folders");
         }

@@ -19,6 +19,9 @@ fn main() {
 fn main() -> std::process::ExitCode {
     use std::io::Write as _;
 
+    // First, before the probe opens anything: the file handles it was started with.
+    let (standard, others) = file_handles();
+
     let mut write = None;
     let mut reads = Vec::new();
     let mut pipe = None;
@@ -102,6 +105,8 @@ fn main() -> std::process::ExitCode {
     report("breakaway", breakaway(&me));
     report("job_breakaway_ok", job_allows_breakaway());
     report("strict_handles", strict_handles());
+    report("std_file_handles", standard);
+    report("other_file_handles", others);
     if let Some(raw) = handle {
         report("handle", handle_state(raw, handle_len));
     }
@@ -109,9 +114,21 @@ fn main() -> std::process::ExitCode {
         report("cred_read", cred_read(&target));
     }
     if let Some(port) = port {
+        // Winsock does not start without `SystemRoot` (`WSAEPROVIDERFAILEDINIT`, 10106), which
+        // the worker's environment lacks; an escaped program can set it, so the probe does, and
+        // only then is a refusal the container's.
+        report("system_root", set_system_root());
         report(
             "connect",
             denied(std::net::TcpStream::connect(("127.0.0.1", port))),
+        );
+        // Not only loopback: an address outside the machine (a public resolver's HTTPS port).
+        report(
+            "connect_remote",
+            denied(std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([1, 1, 1, 1], 443)),
+                std::time::Duration::from_secs(10),
+            )),
         );
     }
     let _ = std::io::stdout().flush();
@@ -186,7 +203,9 @@ fn handle_state(raw: usize, expected_len: u64) -> String {
     use std::os::windows::io::FromRawHandle as _;
     match own_handles() {
         Err(err) => return format!("unknown ({err})"),
-        Ok(handles) if !handles.contains(&raw) => return "closed".to_owned(),
+        Ok(handles) if !handles.iter().any(|(value, _)| *value == raw) => {
+            return "closed".to_owned();
+        }
         Ok(_) => {}
     }
     // SAFETY: the value is an open handle of this process (found above); it is only borrowed
@@ -200,14 +219,95 @@ fn handle_state(raw: usize, expected_len: u64) -> String {
     }
 }
 
-/// The values of every handle this process holds (`ProcessHandleInformation`).
+/// Sets `SystemRoot` to the Windows folder (`GetWindowsDirectoryW`); reports the value or why not.
 #[cfg(windows)]
-fn own_handles() -> std::io::Result<Vec<usize>> {
+fn set_system_root() -> String {
+    use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
+    let mut buffer = [0_u16; 260];
+    // SAFETY: `buffer` holds as many units as the call is told.
+    let len = unsafe { GetWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len == 0 || len >= buffer.len() {
+        return format!("unknown ({})", std::io::Error::last_os_error());
+    }
+    let folder = String::from_utf16_lossy(&buffer[..len]);
+    // SAFETY: the probe is single-threaded here; nothing reads the environment concurrently.
+    unsafe { std::env::set_var("SystemRoot", &folder) };
+    folder
+}
+
+/// The file handles this process holds (handles of the type its standard output has): how many
+/// are its standard handles, and the paths of the others but its working folder's (`none`).
+#[cfg(windows)]
+fn file_handles() -> (String, String) {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let handles = match own_handles() {
+        Ok(handles) => handles,
+        Err(err) => return (format!("unknown ({err})"), format!("unknown ({err})")),
+    };
+    let standard = [
+        std::io::stdin().as_raw_handle() as usize,
+        std::io::stdout().as_raw_handle() as usize,
+        std::io::stderr().as_raw_handle() as usize,
+    ];
+    let Some(file_type) = handles
+        .iter()
+        .find(|(value, _)| *value == standard[1])
+        .map(|(_, kind)| *kind)
+    else {
+        return ("unknown (no standard output)".to_owned(), String::new());
+    };
+    let cwd = std::fs::canonicalize(".")
+        .map(|path| path.display().to_string().to_lowercase())
+        .unwrap_or_default();
+    let mut count = 0;
+    let mut others = Vec::new();
+    for (value, kind) in &handles {
+        if *kind != file_type {
+            continue;
+        }
+        if standard.contains(value) {
+            count += 1;
+            continue;
+        }
+        let mut path = [0_u16; 1024];
+        // SAFETY: an open handle of this process (from its handle table); `path` holds as many
+        // units as the call is told.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                *value as windows_sys::Win32::Foundation::HANDLE,
+                path.as_mut_ptr(),
+                path.len() as u32,
+                0,
+            )
+        } as usize;
+        let name = if len == 0 || len >= path.len() {
+            format!("{value:#x}")
+        } else {
+            String::from_utf16_lossy(&path[..len])
+        };
+        if name.to_lowercase() != cwd {
+            others.push(name);
+        }
+    }
+    let others = if others.is_empty() {
+        "none".to_owned()
+    } else {
+        others.join("|")
+    };
+    (count.to_string(), others)
+}
+
+/// The value and object type index of every handle this process holds
+/// (`ProcessHandleInformation`).
+#[cfg(windows)]
+fn own_handles() -> std::io::Result<Vec<(usize, u32)>> {
     use windows_sys::{
         Wdk::System::Threading::{NtQueryInformationProcess, ProcessHandleInformation},
         Win32::System::Threading::GetCurrentProcess,
     };
-    /// `PROCESS_HANDLE_TABLE_ENTRY_INFO`; only the handle is read, the rest gives the layout.
+    /// `PROCESS_HANDLE_TABLE_ENTRY_INFO`; only the handle and its type are read, the rest gives
+    /// the layout.
     #[repr(C)]
     #[derive(Clone, Copy)]
     #[allow(dead_code)]
@@ -258,7 +358,10 @@ fn own_handles() -> std::io::Result<Vec<usize>> {
                 count.min(room),
             )
         };
-        return Ok(entries.iter().map(|entry| entry.handle).collect());
+        return Ok(entries
+            .iter()
+            .map(|entry| (entry.handle, entry.object_type_index))
+            .collect());
     }
 }
 
