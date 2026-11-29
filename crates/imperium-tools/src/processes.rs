@@ -6,7 +6,6 @@
 //! output.
 
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -285,6 +284,7 @@ async fn pump(mut pipe: impl AsyncRead + Unpin, output: Arc<Mutex<Output>>) {
 impl Processes {
     /// Starts `command` in the background under the workspace's tier and returns its id.
     pub fn start(&self, workspace: &Workspace, command: &str) -> Result<String, ToolError> {
+        workspace.check_host_processes()?;
         if workspace.runtime().is_some() {
             return Err(ToolError::Invalid(
                 "background commands are not available in remote runtimes yet; run it in the \
@@ -304,16 +304,7 @@ impl Processes {
         let id = format!("p{}", table.next);
         // Unique across sessions and daemons sharing the container runtime.
         let container = container_name(&id);
-        let roots = workspace.command_roots();
-        let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
-        let mut process = workspace.sandbox().named_command_for(
-            &roots,
-            workspace.grants(),
-            command,
-            Some(&container),
-            workspace.is_read_only(),
-            workspace.session_gh(),
-        )?;
+        let mut process = Sandbox::workspace_command(workspace, command, Some(&container))?;
         process
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

@@ -3,7 +3,7 @@
 Revision: 2026-11-29, revision 3 (the delta review's R1 to R3 and its two notes folded in;
 revision 2 folded in the plan-gate critic's findings F1 to F8 and improvements 1 to 3 on #369;
 revision 1 was the first draft). Written against `experimental` at `16265aff`.
-Status: planned; no stage started.
+Status: stage 1 implemented (pull request pending); stages 2 to 7 planned.
 
 The user's standing decision is "Headless commands: sandbox only": every command a headless run
 (`imperium run --headless`) executes, the read-only set included, runs only inside a throwaway
@@ -570,8 +570,47 @@ Smallest first. Windows comes before macOS because the evals run on the user's W
   - the JSON carries `sandbox.available = false` and the reason;
   - the spawn-point list test passes.
   - CI gate green.
-- Status: pending
+- Status: implemented (pull request pending); CI is the compiler, so the checks below are
+  tests written for CI.
 - Outcome:
+  - `Workspace::without_host_processes` (with `host_processes_allowed` and the crate-private
+    `check_host_processes`) in `crates/imperium-tools/src/workspace.rs`; `create.rs` sets it for
+    every eval session, right after the workspace is built, and gives eval sessions no writer
+    trees.
+  - The plan was wrong about two spawn points, so the smallest correct fix differs:
+    `named_command_for` takes roots and flags, not the workspace, so the check sits in a new
+    `Sandbox::workspace_command(workspace, command, name)` beside it in `sandbox.rs`, which
+    `run_command` (`exec.rs`) and `Processes::start` (`processes.rs`) now build through, and both
+    also check first. `runtime.rs`'s `ProcessRunner` never sees a workspace either, so the
+    runtime check is in `remote_files.rs`'s `remote()`, the one way a workspace reaches its
+    runner; it refuses a remote environment's file tools too (their client, `docker exec`,
+    `wsl.exe` or `ssh`, is a process on the host). `runtime.rs` is unchanged.
+  - `crates/imperium-tools/tests/spawn_points.rs`: the spawn-point list (every `Command::new(`,
+    `.spawn()`, `.status()` and `.output()` outside tests, per file, with how each keeps to the
+    flag), and the refusal tests (a command writes no marker under every tier, a background
+    command, every copy of the workspace, a remote runtime whose runner is never called).
+  - Protocol 0.77 (root renumbers at merge): `EvalOptions.sandbox` (`EvalSandboxMode`),
+    `EvalResult.sandbox` (`EvalSandbox`), and the `session.eval_create` refusal of a `require` run
+    (`-32602`, `data.exit_reason` `sandbox_unavailable`), wired in `rpc/sessions.rs` before
+    `Prepared::new`, so no session, environment or model call exists. The headless JSON is
+    schema version 2 (`sandbox` block; exit code 4).
+  - The code-mode obligation was already in [code mode stage 2](code-mode.md#stage-2-the-tool-the-driver-and-dispatch)
+    (added with this plan in #369); no change was needed there.
+  - Docs: 03 (*Headless runs start no process on the host*, `--sandbox`, schema 2, exit code 4),
+    02 (protocol 0.77), and the CLI help snapshot.
+  - Acceptance tests (`crates/imperium-cli/tests/headless_eval.rs` unless named):
+    `full_mode_runs_no_command_on_the_host` (marker absent, refusal in the tool result, the
+    `sandbox` block); `a_subagents_command_is_refused_in_full_mode`;
+    `a_background_command_is_refused_too` and `spawn_points.rs`'s
+    `a_remote_runtime_is_never_asked_to_start_its_client` (the runtime case);
+    `a_write_delegation_makes_no_worktree_or_branch_in_the_host_repository`;
+    `preview_servers_are_not_offered`; `require_refuses_the_run_before_any_model_call`;
+    `none_makes_no_sandbox_and_still_refuses_commands`; `spawn_points.rs`'s
+    `every_spawn_point_is_listed_with_how_it_keeps_off_the_host`; `imperium-core`'s
+    `no_sandbox_is_available_and_require_is_refused_with_its_exit_reason`.
+  - Not covered: a CLI newer than its daemon. A daemon older than 0.77 ignores `sandbox`, so
+    `--sandbox require` against one would run (with today's host behaviour); the CLI and daemon
+    ship together, and a version check is left to stage 4.
 - Handoff notes: this changes behaviour for any caller using `--permission-mode full`, and for
   evals that delegated writes (their subagents now share the session's folder). Say both in the
   pull request. It does not name the mode `dontAsk` (permissions stage 5 does).
