@@ -13,6 +13,7 @@ import { Notice } from "../components/Notice";
 import { Tabs, tabPanelProps } from "../components/Tabs";
 import { EmptyState } from "../components/EmptyState";
 import type { DaemonClient } from "../daemon/client";
+import { userCaller } from "../daemon/userCall";
 import { openExternal } from "../shared/openExternal";
 import { message } from "./common";
 import { BrowseView } from "./BrowseView";
@@ -101,7 +102,7 @@ export function ConnectorsWindow({
     if (!client) return;
     setTesting((all) => new Set(all).add(name));
     try {
-      const status = await client.call<McpStatus>("mcp.test", { name });
+      const status = await userCaller.call<McpStatus>("mcp.test", { name });
       setInstalled(
         (current) =>
           current && { ...current, servers: current.servers.map((s) => (s.name === name ? { ...s, status } : s)) },
@@ -121,7 +122,7 @@ export function ConnectorsWindow({
   const signIn = async (name: string) => {
     if (!client) return;
     try {
-      const { authorization_url } = await client.call<McpLoginResult>("mcp.login", { name });
+      const { authorization_url } = await userCaller.call<McpLoginResult>("mcp.login", { name });
       setSignInAddress({ name, url: authorization_url });
       await refresh();
       await openExternal(authorization_url);
@@ -133,7 +134,7 @@ export function ConnectorsWindow({
   const signOut = async (name: string) => {
     if (!client) return;
     try {
-      await client.call<McpLogoutResult>("mcp.logout", { name });
+      await userCaller.call<McpLogoutResult>("mcp.logout", { name });
       setSignInAddress((current) => (current?.name === name ? null : current));
       await refresh();
     } catch (failure) {
@@ -144,7 +145,7 @@ export function ConnectorsWindow({
   const setEnabled = async (name: string, enabled: boolean) => {
     if (!client) return;
     try {
-      replaceServer((await client.call<McpSaveResult>("mcp.set_enabled", { name, enabled })).server);
+      replaceServer((await userCaller.call<McpSaveResult>("mcp.set_enabled", { name, enabled })).server);
     } catch (failure) {
       setError(message(failure));
     }
@@ -153,7 +154,7 @@ export function ConnectorsWindow({
   const remove = async (name: string, forgetSecrets: boolean) => {
     if (!client) return;
     try {
-      await client.call<McpRemoveResult>("mcp.remove", { name, forget_secrets: forgetSecrets });
+      await userCaller.call<McpRemoveResult>("mcp.remove", { name, forget_secrets: forgetSecrets });
       setInstalled((current) => current && { ...current, servers: current.servers.filter((s) => s.name !== name) });
     } catch (failure) {
       setError(message(failure));
@@ -200,7 +201,6 @@ export function ConnectorsWindow({
     body = (
       <AddForm
         entry={view.entry}
-        client={client}
         taken={new Set(installed?.servers.map((s) => s.name))}
         onBack={() => setView({ kind: "list" })}
         onSaved={saved}
@@ -210,7 +210,6 @@ export function ConnectorsWindow({
     body = (
       <CustomForm
         editing={view.editing}
-        client={client}
         taken={new Set(installed?.servers.map((s) => s.name))}
         onBack={() => setView({ kind: "list" })}
         onSaved={saved}

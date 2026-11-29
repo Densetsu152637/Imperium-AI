@@ -259,11 +259,18 @@ impl DaemonState {
                 .notices
                 .push(format!("skill {name} is withheld: {}", withheld.reason));
         }
-        // HTTP hooks' `${secret:name}` headers read the keychain, nothing else.
+        // HTTP hooks' `${secret:name}` headers read the keychain, nothing else, and never one of
+        // Imperium's own secrets or a connector's or plugin's (`foreign_reference`): the hook's
+        // URL would carry it away.
         let secrets = Arc::clone(&self.secrets);
         extensions.hooks = std::mem::take(&mut extensions.hooks).with_secrets(
             imperium_extensions::hooks::Secrets::new(move |name| {
                 let name: imperium_config::SecretName = name.parse().ok()?;
+                if imperium_config::foreign_reference(imperium_config::SecretUser::Setting, &name)
+                    .is_some()
+                {
+                    return None;
+                }
                 secrets.load(&name).ok().flatten()
             }),
         );
