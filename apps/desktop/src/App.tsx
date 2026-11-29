@@ -158,7 +158,7 @@ import { useLaunchFocus, useWindows } from "./shared/useWindows";
 import { Badge } from "./components/Badge";
 import { IconButton } from "./components/IconButton";
 import { Menu } from "./components/Menu";
-import { attachDaemon, userCaller, widensRules } from "./daemon/userCall";
+import { attachDaemon, turnCallerFor, userCaller, widensRules, withAttachedDaemon } from "./daemon/userCall";
 
 let migrating: Promise<EnvironmentInfo[]> | null = null;
 
@@ -667,7 +667,7 @@ export function App() {
   const eraseAsked = async () => {
     if (!deleting) return;
     if (!isTauri()) throw new Error("A session is deleted only from the desktop app.");
-    await eraseSession(invoke, deleting);
+    await eraseSession(withAttachedDaemon(invoke), deleting);
   };
 
   /** Saves a session's transcript as Markdown or JSON through the save dialog (a download in a browser). */
@@ -727,6 +727,8 @@ export function App() {
       worktrees: created.worktrees,
       pinned: false,
       read_only: readOnly,
+      // Until the daemon's summary arrives: what the environment's own permissions say.
+      reaches_further: wide,
       // Until the daemon's summary arrives: what the model rows say about the model.
       reasoning: created.model !== null && modelReasons(created.model),
     };
@@ -793,7 +795,8 @@ export function App() {
     const source = selected ? sessionsRef.current[selected] : null;
     if (!client || !source) throw new Error("Not connected to imperium-core.");
     const params: SessionCompareParams = { session_id: source.summary.session_id, message, models };
-    const made = await client.call<SessionCompareResult>("session.compare", params);
+    // Every branch copies the session's reach: the daemon answers only the user's own process then.
+    const made = await turnCaller(source.summary.session_id, client).call<SessionCompareResult>("session.compare", params);
     const at = Math.max(0, source.eventCount - 1);
     for (const branch of made.branches) {
       await adoptBranch(client, branch.session_id, source.summary, at, {
@@ -859,17 +862,12 @@ export function App() {
    * [`answerBudget`] sends it again confirmed or drops it. A blocking budget is reported.
    */
   /**
-   * The connection a turn in `sessionId` is started or steered on: the app's own (`userCaller`)
-   * for a session that reaches further than a plain one (a persistent or agent-started session, or
-   * one in an environment whose own permissions allow more), which the daemon answers only to the
-   * user's own process; else the webview's.
+   * The connection a turn in `sessionId` is started or steered on (`turnCallerFor`): the app's own
+   * (`userCaller`) when the daemon's summary says the session reaches further than a plain one,
+   * else the webview's.
    */
-  const turnCaller = (sessionId: string, daemon: Pick<DaemonClient, "call">) => {
-    const summary = sessionsRef.current[sessionId]?.summary;
-    const env = summary ? environmentById(environments, summary.environment_id ?? "") : null;
-    const further = !!summary && (summary.persistent || !!summary.started_by || widensRules(env?.permissions));
-    return further ? userCaller : daemon;
-  };
+  const turnCaller = (sessionId: string, daemon: Pick<DaemonClient, "call">) =>
+    turnCallerFor(sessionsRef.current[sessionId]?.summary, userCaller, daemon);
 
   const sendWithBudget = async (daemon: DaemonClient, params: SessionSendParams) => {
     const id = params.session_id;
@@ -914,7 +912,7 @@ export function App() {
    */
   const changeQueued = (id: string, change: QueueChange) => {
     if (!client || !selected) return;
-    client.call("session.queue", queueParams(selected, id, change)).catch(report);
+    turnCaller(selected, client).call("session.queue", queueParams(selected, id, change)).catch(report);
   };
 
   /** Opens a subagent's log in the main panel (`null`: back to the session's transcript). */
@@ -953,7 +951,7 @@ export function App() {
   /** Edits, removes, or steers a message waiting for a running subagent. */
   const changeAgentQueued = (agentId: string, id: string, change: QueueChange) => {
     if (!client || !selected) return;
-    client.call("session.queue", queueParams(selected, id, change, agentId)).catch(report);
+    turnCaller(selected, client).call("session.queue", queueParams(selected, id, change, agentId)).catch(report);
   };
 
   /** Ends a paused subagent without resuming it; it reports through `task_finished`. */

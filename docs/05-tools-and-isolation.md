@@ -624,8 +624,12 @@ with the `approve` scope still may), a session's permission mode (`session.contr
 starting or steering a turn in a session that reaches further than a plain one (a persistent or
 project agent's session, one bound to an agent, or one in an environment whose own permissions
 allow more, with a path grant or an allow rule: `session.create` there, and `session.send`,
-`session.builtin`, `session.init`, `session.agent_resume`, `session.agent_ask` and
-`session.control` `resume`, `resume_now` or `unarchive` of such a session; a plain session, which
+`session.builtin`, `session.init`, `session.agent_resume`, `session.agent_ask`,
+`session.compare` (each branch copies the session's environment, agent and starter, and gets the
+message), `session.queue` `edit` or `steer` (a queued message is a turn's text), and
+`session.control` `resume`, `resume_now` or `unarchive` of such a session; `SessionSummary`
+`reaches_further` says which sessions these are, so a client knows which connection to use
+without copying the rule; a plain session, which
 starts in the configured mode under the user's rules, stays open, and a mode or profile named in
 `session.create` is ignored), the triggers that run agents' work (`initiative.start`,
 `schedules.run`, `projects.message`), the permission rules (`permissions.set`, and `permissions.add_rule` of an
@@ -641,13 +645,21 @@ deprecated `persistent_agent` of `environments.create` and `update`, `agent_upda
 or `ask` rule, denying a request (the MCP bridge denies what nobody answered in time), declining an
 approval. The desktop app makes these calls on its own connection; the `imperium` command run from
 the user's own terminal (and the Claude harness the user runs) passes; the agent floor asks before
-an agent runs `imperium approvals approve` or `imperium config set` of one of those settings. **On
+an agent runs `imperium approvals approve` or `imperium config set` of one of those settings, and
+before a command writes an `IMPERIUM_…` variable into the user's lasting environment (`setx`,
+`[Environment]::SetEnvironmentVariable`, the registry's `Environment` key, `launchctl setenv`,
+fish's `set -U`, or a write into a shell profile or `/etc/environment`), since some settings are
+read only from there. **On
 a server** nobody can be told from a person, so these stay open to every token holder there, as
 before (the server residual until its stage 3 keeps agents' commands off the socket); server mode
 (`daemon.server`) is read only from the environment (`IMPERIUM_DAEMON__SERVER`), never from a file
 or `config.set`, so no agent can turn it on to open them. The desktop app makes these calls on its
 own connection only to the daemon on its own computer: a window attached to another daemon (a URL
-and token typed in) is refused them, and nothing is sent.
+and token typed in) is refused them, and nothing is sent. The app's other own commands that act on
+the local daemon for a window (`session_erase`, `plugin_approve`, `auto_merge_enable`,
+`browser_control`, `browser_act`) make the same check: the window names the daemon it is attached
+to, and a session, plugin or pull request named for another daemon is refused before anything is
+sent.
 
 **Who may change a connector, and which secrets it may name (implemented).** A connector is a
 command the daemon runs or a URL it sends a keychain secret to, so `mcp.save`, `mcp.install`,

@@ -23,7 +23,8 @@
 //!   and its persistent agents (`environments.create`, `update`, `agent_create`, `agent_update`);
 //! - starting or steering a turn in a session that reaches further than a plain one (a persistent
 //!   or agent-started session, or one in an environment whose own permissions allow more:
-//!   `session.send`, `session.builtin`, `session.agent_resume`, `session.agent_ask`), and the
+//!   `session.send`, `session.builtin`, `session.agent_resume`, `session.agent_ask`,
+//!   `session.compare`, `session.queue`), and the
 //!   triggers that run agents' work (`initiative.start`, `schedules.run`, `projects.message`);
 //! - `config.set` of a `phone.…`, `api.…`, `terminal.…` or `runtime.…` setting or of
 //!   `mcp.trusted_projects`, or of one that widens what agents may do (`permissions.…`,
@@ -42,7 +43,7 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, local_endpoint, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 36] = [
+const METHODS: [&str; 38] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
@@ -76,6 +77,8 @@ const METHODS: [&str; 36] = [
     "session.builtin",
     "session.agent_resume",
     "session.agent_ask",
+    "session.compare",
+    "session.queue",
     "initiative.start",
     "schedules.run",
     "projects.message",
@@ -152,14 +155,24 @@ pub async fn runtime_user_call<R: Runtime>(
     // names the one it is attached to (its per-launch token), which may be another (a URL and
     // token typed in). A call meant for another daemon is refused, never made here: an approval
     // by number would answer an unrelated request.
-    let local = local_endpoint()?;
-    attached_to_local(&daemon, &local.token)?;
+    attached_daemon_is_local(&daemon)?;
     let mut client = connect(app.package_info().version.to_string()).await?;
     match tokio::time::timeout(LIMIT, client.call_value(&method, params)).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(error)) => Err(error.to_string()),
         Err(_) => Err(format!("{method} did not answer in time")),
     }
+}
+
+/// `Ok` when the daemon the webview is attached to (`daemon`, its per-launch token, which the
+/// webview names on each call) is the one on this computer's local socket, the only one the app's
+/// own connection reaches. Every own command that acts on the local daemon for the webview checks
+/// it first (`runtime_user_call`, `session_erase`, `plugin_approve`, `auto_merge_enable`,
+/// `browser_control`, `browser_act`), so a session, plugin or pull request named for another
+/// daemon is never acted on here.
+pub(crate) fn attached_daemon_is_local(daemon: &str) -> Result<(), String> {
+    let local = local_endpoint()?;
+    attached_to_local(daemon, &local.token)
 }
 
 /// `Ok` when the daemon the webview names (`attached`, its per-launch token) is the one on this
@@ -196,6 +209,33 @@ mod tests {
         ] {
             let refused = attached_to_local(attached, local).unwrap_err();
             assert!(refused.contains("nothing was sent"), "{attached} {local}");
+        }
+    }
+
+    /// The app's other own commands that act on the local daemon for the webview make the same
+    /// attached-daemon check before they connect: each takes `daemon` and refuses another one's.
+    #[test]
+    fn every_own_command_checks_the_attached_daemon() {
+        for (file, text, commands) in [
+            ("session_erase.rs", include_str!("session_erase.rs"), 1),
+            ("plugin_approval.rs", include_str!("plugin_approval.rs"), 1),
+            ("auto_merge.rs", include_str!("auto_merge.rs"), 1),
+            (
+                "browser_takeover.rs",
+                include_str!("browser_takeover.rs"),
+                2,
+            ),
+        ] {
+            assert_eq!(
+                text.matches("attached_daemon_is_local(&daemon)").count(),
+                commands,
+                "{file}"
+            );
+            assert_eq!(
+                text.matches("    daemon: String,").count(),
+                commands,
+                "{file}"
+            );
         }
     }
 
@@ -266,6 +306,8 @@ mod tests {
             "approvals.respond",
             "permissions.add_rule",
             "environments.agent_update",
+            "session.compare",
+            "session.queue",
         ] {
             assert!(allowed(method, &serde_json::json!({})), "{method}");
         }

@@ -20,6 +20,7 @@ import { Select } from "../components/Select";
 import { Switch } from "../components/Switch";
 import { ToolState } from "../components/ToolState";
 import type { DaemonClient } from "../daemon/client";
+import { withAttachedDaemon } from "../daemon/userCall";
 import { message } from "../shared/plainText";
 import { formatAgo } from "../shared/ago";
 import { openExternal } from "../shared/openExternal";
@@ -232,7 +233,7 @@ function Bound({
       } else if (!isTauri()) {
         setProblem("Auto-merge is turned on only from the desktop app.");
       } else if (method) {
-        const why = problemOf(await turnOnAutoMerge(invoke, sessionId, status, method));
+        const why = problemOf(await turnOnAutoMerge(withAttachedDaemon(invoke), sessionId, status, method));
         if (why) setProblem(why);
       }
     } catch (error) {

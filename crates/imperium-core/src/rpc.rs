@@ -1449,6 +1449,180 @@ mod tests {
         assert!(!state.settings().daemon.server);
     }
 
+    /// `session.compare` branches a session, copying its environment, agent and starter, and
+    /// sends the message into every branch; `session.queue` `edit` and `steer` rewrite or promote
+    /// a turn's text. In a session that reaches further than a plain one each is the user's own
+    /// call like `session.send`: a token holder gets `-32005` and no branch is made. In a plain
+    /// session they stay open.
+    #[tokio::test]
+    async fn comparing_and_queue_steering_in_a_wider_session_are_the_users_own() {
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let state = Arc::clone(&user.state);
+        let wide = tempfile::tempdir().unwrap();
+        let env = result_of(&user.handle_text(&request(
+            2,
+            EnvironmentCreate::NAME,
+            json!({"name": "Wide", "folders": [wide.path()],
+                   "permissions": {"grants": [], "rules": [{"tool": "read_file", "action": "allow"}]}}),
+        )));
+        let env_id = env["id"].as_str().unwrap().to_string();
+        let created = result_of(&user.handle_text(&request(
+            3,
+            SessionCreate::NAME,
+            json!({"environment_id": env_id}),
+        )));
+        let session = created["session_id"].as_str().unwrap().to_string();
+        let plain_dir = tempfile::tempdir().unwrap();
+        let plain = result_of(&user.handle_text(&request(
+            4,
+            SessionCreate::NAME,
+            json!({"project_dir": plain_dir.path()}),
+        )));
+        let plain = plain["session_id"].as_str().unwrap().to_string();
+
+        let mut loopback = Connection::new(Arc::clone(&state));
+        loopback.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        let before = state.sessions().len();
+        for (id, (method, params)) in (10..).zip([
+            (
+                SessionCompare::NAME,
+                json!({"session_id": session, "message": "go", "models": ["a", "b"]}),
+            ),
+            (
+                SessionQueue::NAME,
+                json!({"session_id": session, "action": "edit", "id": "q1", "text": "go"}),
+            ),
+            (
+                SessionQueue::NAME,
+                json!({"session_id": session, "action": "steer", "id": "q1"}),
+            ),
+        ]) {
+            let handled = settle(loopback.handle_text(&request(id, method, params.clone()))).await;
+            assert_eq!(
+                error_code(&handled),
+                Some(codes::FORBIDDEN),
+                "{method} {params}"
+            );
+        }
+        assert_eq!(state.sessions().len(), before, "no branch was made");
+        // In a plain session they are anyone's, as before (here they fail on their own terms).
+        for (id, (method, params)) in (20..).zip([
+            (
+                SessionCompare::NAME,
+                json!({"session_id": plain, "message": "go", "models": ["a"]}),
+            ),
+            (
+                SessionQueue::NAME,
+                json!({"session_id": plain, "action": "edit", "id": "q1", "text": "go"}),
+            ),
+            (
+                SessionQueue::NAME,
+                json!({"session_id": plain, "action": "steer", "id": "q1"}),
+            ),
+        ]) {
+            let handled = settle(loopback.handle_text(&request(id, method, params.clone()))).await;
+            assert_ne!(
+                error_code(&handled),
+                Some(codes::FORBIDDEN),
+                "{method} {params}"
+            );
+        }
+        // The user's own process is not refused in the wider session.
+        let mine = user.handle_text(&request(
+            30,
+            SessionQueue::NAME,
+            json!({"session_id": session, "action": "edit", "id": "q1", "text": "go"}),
+        ));
+        assert_ne!(
+            error_code(&mine),
+            Some(codes::FORBIDDEN),
+            "{:?}",
+            mine.response
+        );
+    }
+
+    #[derive(Debug)]
+    struct NoLauncher;
+
+    impl imperium_engine::SessionLauncher for NoLauncher {
+        fn launch<'a>(
+            &'a self,
+            _brief: &'a str,
+            _model: Option<&'a str>,
+        ) -> imperium_engine::LaunchFuture<'a> {
+            Box::pin(async { Err("not in this test".to_string()) })
+        }
+    }
+
+    /// A project agent's own session (not persistent, not started by an agent, not bound to
+    /// one, in no environment) reaches further than a plain one: its summary says so, so the
+    /// app sends the user's messages on its own connection, where they are not refused; a token
+    /// holder's are. A plain session's summary does not.
+    #[tokio::test]
+    async fn a_project_agents_session_says_it_reaches_further() {
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let state = Arc::clone(&user.state);
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().display().to_string();
+        let (agent, _) = state
+            .create_session_with(
+                &dir,
+                None,
+                crate::SessionOptions {
+                    launcher: Some(Arc::new(NoLauncher)),
+                    ..crate::SessionOptions::default()
+                },
+            )
+            .unwrap();
+        let agent = agent.id().to_string();
+        let (plain, _) = state.create_session(&dir, None).unwrap();
+        let plain = plain.id().to_string();
+
+        let listed = result_of(&user.handle_text(&request(2, SessionList::NAME, json!({}))));
+        let reaches = |id: &str| {
+            let row = listed["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["session_id"] == id)
+                .unwrap()
+                .clone();
+            assert_eq!(row["persistent"], false);
+            assert!(row.get("started_by").is_none_or(Value::is_null));
+            row["reaches_further"].clone()
+        };
+        assert_eq!(reaches(&agent), true);
+        assert_eq!(reaches(&plain), false);
+
+        let mut loopback = Connection::new(Arc::clone(&state));
+        loopback.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        let theirs = loopback.handle_text(&request(
+            3,
+            SessionSend::NAME,
+            json!({"session_id": agent, "text": "go"}),
+        ));
+        assert_eq!(error_code(&theirs), Some(codes::FORBIDDEN));
+        let mine = user.handle_text(&request(
+            4,
+            SessionSend::NAME,
+            json!({"session_id": agent, "text": "go"}),
+        ));
+        assert_ne!(
+            error_code(&mine),
+            Some(codes::FORBIDDEN),
+            "{:?}",
+            mine.response
+        );
+    }
+
     /// The user-only access calls: each hands out or changes a way into this machine.
     fn user_only_calls() -> Vec<(&'static str, Value)> {
         vec![

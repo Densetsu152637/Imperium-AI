@@ -13,7 +13,7 @@
 // daemon: an approval by number must never answer an unrelated request on another daemon.
 
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import type { PermissionSet } from "@imperium/protocol";
+import type { PermissionSet, SessionSummary } from "@imperium/protocol";
 
 import type { DaemonConnection } from "./client";
 
@@ -67,3 +67,30 @@ export const userCaller = {
  */
 export const widensRules = (permissions: PermissionSet | null | undefined): boolean =>
   !!permissions && (permissions.grants.length > 0 || permissions.rules.some((rule) => rule.action === "allow"));
+
+/**
+ * The connection a turn in a session is started or steered on (`session.send`, `session.builtin`,
+ * `session.agent_resume`, `session.agent_ask`, `session.compare`, `session.queue`, and resuming or
+ * unarchiving it): `own`, the app's (`userCaller`), when the daemon says the session reaches
+ * further than a plain one (`SessionSummary.reaches_further`: a persistent or project agent's
+ * session, an agent-bound one, or one in an environment whose own permissions allow more), since
+ * it answers those only to the user's own process; else the webview's. The daemon's word is used
+ * rather than a copy of its rule, which would miss a case such as a project agent's session.
+ */
+export const turnCallerFor = (
+  summary: Pick<SessionSummary, "reaches_further"> | null | undefined,
+  own: Caller,
+  webview: Caller,
+): Caller => (summary?.reaches_further ? own : webview);
+
+/**
+ * The app's other own commands (`session_erase`, `plugin_approve`, `auto_merge_enable`,
+ * `browser_control`, `browser_act`) through `call`, each naming the daemon this window is attached
+ * to (`daemon`, its per-launch token; empty when none): like `runtime_user_call`, the app acts only
+ * on the daemon on this computer's local socket and refuses, sending nothing, a session, plugin or
+ * pull request named for another.
+ */
+export const withAttachedDaemon =
+  (call: Bridge["invoke"], daemon: () => string | null = () => attached?.token ?? null): Bridge["invoke"] =>
+  (command, args) =>
+    call(command, { ...args, daemon: daemon() ?? "" });

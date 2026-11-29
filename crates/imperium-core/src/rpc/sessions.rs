@@ -235,8 +235,13 @@ impl Connection {
                 c.params.take(),
                 c.later,
                 |params: SessionCompareParams| {
+                    // Each branch copies the session's environment, agent and starter, and gets
+                    // the message: a turn there is the user's own as in the session itself.
+                    let admitted =
+                        self.steering_gate(&params.session_id, "compare in this session");
                     let state = Arc::clone(&self.state);
                     async move {
+                        admitted?;
                         state
                             .compare(params)
                             .await
@@ -901,8 +906,14 @@ impl Connection {
         match params.action.as_str() {
             "list" => {}
             "remove" => session.remove_queued(agent, id()?).map_err(queue_error)?,
-            "steer" => session.steer_queued(agent, id()?).map_err(queue_error)?,
+            // Steering a queued message into the running turn, or rewriting one, is a turn's
+            // text like `session.send`'s: the same gate.
+            "steer" => {
+                self.steering_gate(&params.session_id, "steer a queued message in this session")?;
+                session.steer_queued(agent, id()?).map_err(queue_error)?;
+            }
             "edit" => {
+                self.steering_gate(&params.session_id, "edit a queued message in this session")?;
                 let text = params
                     .text
                     .clone()
