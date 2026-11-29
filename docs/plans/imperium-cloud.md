@@ -1,7 +1,7 @@
 # Plan: Imperium Cloud, client side (one key and centralised billing)
 
-Revision: 2026-11-29, revision 4 (client side split out of revision 1; revised after critic rounds 1
-and 2 and the user's in-app sign-up decision).
+Revision: 2026-11-29, revision 5 (client side split out of revision 1; revised after critic rounds 1 to 3,
+the in-app sign-up decision and the two account tiers).
 Roadmap [item 70](../12-roadmap.md#next-in-order). Status: planned (no stage started).
 
 The user decided (2026-11-29): "I think imperium would greatly benefit from the centralised
@@ -34,8 +34,9 @@ it.
   - G3. The Imperium key never appears in `config.toml`, a transcript, a log, an event or an
     error. Checked by the redaction tests of stage C3.
   - G4. Nothing on the user's machine, an agent included, can raise a **cloud** cap, buy credits,
-    create keys or widen the data policy: those need the portal with passkey presence (cloud
-    plan, stages K1 and K2). The **local** gates stop the plain case: an agent's shell command, a
+    start a subscription, mint or create keys or widen the data policy: those need the user's
+    passkey (cloud plan 2.6, stages K1 to K3); a provider (Google) session alone is never
+    enough. The **local** gates stop the plain case: an agent's shell command, a
     mod frame, a paired phone and a token holder get `-32005` or the floor's `user_only` ask for
     sign-in, sign-out, raising a local cap and top-up. They are not a boundary against an agent
     that deliberately evades them (the user-process check in `crates/imperium-core/src/peer.rs`
@@ -105,7 +106,8 @@ api_key = { secret = "imperium.cloud" }               # written by sign-in, neve
   dropped before any response). A retry after a failure it did receive (`5xx`, `429`, a
   mid-stream error) uses a new id. A `409` answer to a same-id retry means one of two things:
   - **in flight** (no charge yet): back off (honouring `Retry-After`) and retry with the same id
-    until the answer is charged or released;
+    until the answer is charged or released, for at most 2 minutes; then the turn fails with a
+    "result lost, charge pending" message and the usage reconciliation books the charge later;
   - **charged** (the first attempt ran, but its result was lost): book the charge, then retry the
     call under the existing retry rules with a **new** id, through the local caps like any call.
 - **What the client reads** besides the stream: the final usage chunk with
@@ -149,6 +151,14 @@ repository, [O10](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/doc
   similar)." Every Imperium Cloud feature (the `imperium` endpoint, the
   [remote relay](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/docs/plans/remote-relay.md))
   needs a signed-in account; nothing local does.
+- **Tiers (user decision 2026-11-29).** A free account tops up a prepaid wallet for the
+  `imperium` endpoint; the paid tier ("$2-5 a month") adds the hosted phone relay (cloud plan
+  [2.12](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/docs/plans/imperium-cloud.md#212-account-tiers-and-the-relay-subscription)).
+  The app shows the tier in Settings, Imperium Cloud, with **Subscribe** and **Top up** buttons
+  that both open the processor's hosted page in the system browser; neither has an RPC an agent
+  could call.
+- **Account creation** ends with enrolling a passkey; every later sign-in that mints a key for
+  this device shows a consent page and asks for the passkey.
 - **Flow (desktop app and the CLI on a desktop).** Settings, Imperium Cloud, **Create account or
   sign in** (or `imperium cloud login`) starts an OAuth authorization request with PKCE and an
   RFC 8252 loopback redirect: the daemon listens on `127.0.0.1:<random port>` for the one
@@ -157,8 +167,10 @@ repository, [O10](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/doc
   Google** (or another enabled provider, [O6](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/docs/plans/imperium-cloud.md#o6-identity-for-the-portal));
   a first sign-in creates the account. The redirect carries a code that the daemon exchanges,
   with its PKCE verifier and `state` checked, for a **device key**: an API key bound to this
-  device, named after the machine, with its own caps. The loopback listener accepts one request,
-  checks `state`, and closes within 10 minutes either way.
+  device, of kind `computer`, named after the machine, with its own caps. The loopback listener
+  ignores (answers `400` to and keeps waiting after) any request with a wrong `state`, so a local
+  process cannot abort the sign-in; it accepts the first request with the right `state` and
+  closes then, or after 10 minutes.
 - **Flow (servers and headless).** The OAuth 2.0 Device Authorization Grant (RFC 8628,
   [S12](https://github.com/Densetsu152637/Imperium-Cloud/blob/main/docs/plans/imperium-cloud.md#sources)):
   the CLI prints a user code and URL, and the user approves it in any browser where they are
@@ -375,8 +387,8 @@ K9 are in the cloud plan.
   `crates/imperium-cli/src/` (`imperium cloud login|logout|status|usage`).
 - Acceptance checks: sign-in against the fake, by both the loopback flow and the device flow,
   stores the key under `imperium.cloud` in `MemorySecrets` and writes only the reference to
-  `config.toml`; the loopback listener binds only `127.0.0.1`, refuses a redirect with a wrong
-  `state`, accepts one request and closes; the system browser, not the Browser panel, is opened; an agent's command, a mod
+  `config.toml`; the loopback listener binds only `127.0.0.1`, ignores a redirect with a wrong
+  `state` and keeps waiting, accepts the first correct one and closes; a sign-in for an existing account with a live provider session but no passkey mints no key; the system browser, not the Browser panel, is opened; an agent's command, a mod
   frame, a paired phone and a token holder get `-32005` on every write method; the CLI commands
   hit the floor and the request is `user_only`; a key passed through a tool result, a tool-call
   argument, assistant text, a `permission_requested` event, an error, a log line and a session
