@@ -1234,6 +1234,11 @@ Findings and decisions:
   - Real worker (CI job with `IMPERIUM_SCRIPT_WORKER`): a program that greps a fixture, filters
     rows and prints a count gives the right number, with the inner calls in events; a program
     whose inner `write_file` waits 20 s on an approval, then is allowed, completes (F8).
+  - Headless runs (an obligation from the
+    [headless sandbox plan](headless-sandbox.md#stage-1-headless-runs-never-run-a-command-on-the-host)):
+    an eval session (`session.eval_create`) never offers `run_script`, whatever
+    `harness.code_mode` says, until code mode runs inside the throwaway sandbox; and the worker
+    launch checks the workspace's no-host-processes flag and refuses before the worker starts.
 - Docs: 03 gains *Programs (code mode)* (C2 to C7 as built); 05 *Programs* gains the binding and
   dispatch rules; 02 protocol version paragraph.
 - Depends on: stage 1. Size: about 1,000 lines, so two pull requests: 2a (protocol, config,

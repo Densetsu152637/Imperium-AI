@@ -1,7 +1,8 @@
 # Plan: headless runs execute commands only in a throwaway sandbox
 
-Revision: 2026-11-29, revision 2 (the plan-gate critic's findings F1 to F8 and improvements 1 to 3
-on #369 folded in; revision 1 was the first draft). Written against `experimental` at `16265aff`.
+Revision: 2026-11-29, revision 3 (the delta review's R1 to R3 and its two notes folded in;
+revision 2 folded in the plan-gate critic's findings F1 to F8 and improvements 1 to 3 on #369;
+revision 1 was the first draft). Written against `experimental` at `16265aff`.
 Status: planned; no stage started.
 
 The user's standing decision is "Headless commands: sandbox only": every command a headless run
@@ -139,11 +140,14 @@ On every OS it holds these invariants:
    and only the read grants the user named. The user's home, other runs' folders, `<config>`,
    `<data>`, the runtime folder (`$XDG_RUNTIME_DIR`), keychains and credential stores are not in
    it. A read grant that is, contains or lies inside a floored path (home itself, `~/.ssh`,
-   `<config>`, `<data>`, a cloud credential folder, the floor's secret paths) is refused. The
-   same check applies to `--workspace` itself, after it is canonicalised (links and `..`
-   resolved, Windows short names expanded). A workspace that is or contains the home folder,
-   `<config>`, `<data>`, the sandbox root or the system temporary folder is refused before
-   anything is copied.
+   `<config>`, `<data>`, a cloud credential folder, the floor's secret paths) is refused.
+   `--workspace` is checked by its own rule, after it is canonicalised (links and `..` resolved,
+   Windows short names expanded), and refused before anything is copied when it:
+   - **is or contains** the home folder or the system temporary folder (a project *under* home or
+     under `%TEMP%` is fine, and that is where evals put their scratch copies); or
+   - **is, contains or lies inside** `~/.ssh`, a cloud credential folder (`~/.aws`,
+     `~/.config/gcloud`, `~/.azure`, `~/.kube`, `~/.docker`), `<config>`, `<data>` or the sandbox
+     root.
 4. **No network by default.** `--sandbox-network on` shares the network whole; there is no
    per-domain filter ([O2](#open-decisions)).
 5. **A clean environment.** The command's environment is built from nothing: `PATH` (the
@@ -189,11 +193,12 @@ never followed. A junction or other reparse point is recreated only if it is a p
 link; otherwise it is skipped and reported. FIFOs, sockets and devices are skipped and reported.
 Extraction reads the copy the same way.
 
-**Secrets stay out of the copy.** The floor's secret patterns are left out by default: `.env`
-and `.env.*` (but not `.env.example`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`,
-`id_ed25519*`, `id_ecdsa*`, `id_dsa*`, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`,
-`credentials.json` and the rest of the floor's list (the implementation's constant is the
-authority). Each excluded path is listed in the JSON's `sandbox.excluded`.
+**Secrets stay out of the copy.** The exclude list is the floor's `FLOOR_PATHS` constant
+(`crates/imperium-policy/src/permissions.rs`: `.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`,
+`id_ed25519*`, `id_ecdsa*`, `.npmrc`, `.pypirc`, `.netrc`, and the daemon's own record and secret
+files), read from that constant so the two cannot drift, plus five names the floor does not hold:
+`*.p12`, `*.pfx`, `id_dsa*`, `.git-credentials` and `credentials.json`. `.env.example` is kept if
+the floor's matcher keeps it. Each excluded path is listed in the JSON's `sandbox.excluded`.
 `--sandbox-include-secret <path>` copies one named file anyway, for example a fixture the user
 chose to include; a glob is refused.
 
@@ -215,9 +220,15 @@ as `target/` or `node_modules/`. Copy-on-write overlays are rejected for now (se
 folders read-only, `--dev /dev`, `--proc /proc`, the run folder writable at its own path, and the
 read grants read-only, and the run's `tmp/` at `/tmp`, then `--chdir` into the copy. Nothing
 else under `/home`, `/root`, `/run`, `/var` or `/tmp` is bound, so the daemon's masks and guards
-are not needed (they stay as a second line if a grant crosses them). The run folder lives under
-the system temporary folder by default (`$TMPDIR/imperium-sandbox/`, mode 0700), or
-`sandbox.root`.
+are not needed (they stay as a second line if a grant crosses them). The run root defaults to a
+cache folder on disk, `$XDG_CACHE_HOME/imperium-sandbox/` (else `~/.cache/imperium-sandbox/`, mode
+0700), or `sandbox.root`, not the system temporary folder, which is a tmpfs on many distributions
+and would put the copy and its `tmp/` in memory. The run root is outside `<config>` and `<data>`,
+and it is never bound into the sandbox as a whole, only the run's own folder is. Mount order:
+the system folders read-only, then `--dev` and `--proc`, then the run's `workspace/` at its own
+path, then the run's `tmp/` at `/tmp` (a `--bind`, after every other mount, so nothing later
+shadows it), then the read grants read-only. A run root on a tmpfs set by the user is accepted
+with a `warning:` line, since the disk cap then counts memory.
 
 Bubblewrap brings up `lo` in the new network namespace, so with the network off a command can
 still listen and connect on its own loopback, but it cannot reach the host's. Bubblewrap 0.6.x
@@ -524,9 +535,12 @@ Smallest first. Windows comes before macOS because the evals run on the user's W
     `access: "write"` in an eval session then works in the session's own folder as a read-write
     subagent does without trees; it never runs `git worktree add` or `git add -A` in the host
     repository.
-  - **Code mode is off in headless runs** until it runs inside the throwaway sandbox. An eval
-    session never offers `run_script`, whatever `harness.code_mode` says, and the workspace flag
-    also refuses a script-worker launch. This is the coordinator's decision F8.
+  - **Code mode stays off in headless runs** until it runs inside the throwaway sandbox (decision
+    F8). It cannot be tested here: `harness.code_mode` and `run_script` do not exist yet (code
+    mode's stage 2 adds them). So this stage records the rule as an obligation on that stage
+    instead, and the [code mode plan](code-mode.md#stage-2-the-tool-the-driver-and-dispatch)'s
+    stage 2 tests carry it: an eval session never offers `run_script`, and the worker launch
+    checks the workspace's no-host-processes flag.
   - Preview servers are not offered: an eval session's tools are `eval.tools` only, which has
     no preview tool. The test asserts that it is not offered, not that it is denied.
   - `imperium run` accepts `--sandbox auto|require|none`; `require` refuses the run (exit 4,
@@ -537,7 +551,8 @@ Smallest first. Windows comes before macOS because the evals run on the user's W
   sessions), `crates/imperium-tools/src/workspace.rs` (the flag), `crates/imperium-tools/src/exec.rs`,
   `crates/imperium-tools/src/processes.rs`, `crates/imperium-tools/src/runtime.rs`,
   `crates/imperium-tools/src/sandbox.rs` (the check in `named_command_for`),
-  `crates/imperium-core/src/eval.rs` (code mode off, the JSON block), `crates/imperium-cli/src/eval.rs`,
+  `crates/imperium-core/src/eval.rs` (the JSON block), `docs/plans/code-mode.md` (the stage 2
+  obligation), `crates/imperium-cli/src/eval.rs`,
   `crates/imperium-cli/tests/headless_eval.rs`, `crates/imperium-protocol/src/methods/eval.rs`
   (an `EvalOptions.sandbox` field; protocol minor bump), `docs/03-agent-engine.md`.
 - Acceptance checks (`headless_eval` and `imperium-tools` unit tests):
@@ -548,8 +563,6 @@ Smallest first. Windows comes before macOS because the evals run on the user's W
   - a background command is refused, and so is an environment runtime's setup;
   - a write-access delegation (`spawn_agent` with `access: "write"`) creates no worktree and no
     branch in the host repository: `git worktree list` and `git branch` are unchanged;
-  - with `harness.code_mode` on in the user's settings, the eval session's tool list has no
-    `run_script`, and a script-worker launch through the flagged workspace is refused;
   - the preview tool is not in the session's tool list;
   - `--sandbox require` exits 4 before any model call (the stub model records no request);
   - the JSON carries `sandbox.available = false` and the reason;
@@ -588,9 +601,12 @@ Smallest first. Windows comes before macOS because the evals run on the user's W
   removes an unlocked folder and keeps a locked one; the environment builder emits only the allow
   list and refuses `*_TOKEN`; `manifest_sha256` is stable across runs of the same tree; a file
   swapped for a link between the walk and the open (test seam) is not followed; a hard-linked
-  file is reported with its `nlink`; `.env`, `id_ed25519` and `server.pem` are left out and listed
-  in `excluded`, and `--sandbox-include-secret .env` copies that one file; a `--workspace` of the
-  home folder, of `<data>`, of the temporary folder, or of a link to one of them is refused; on
+  file is reported with its `nlink`; `.env`, `id_ed25519` and `server.pem` (from `FLOOR_PATHS`)
+  and `credentials.json` (one of the added names) are left out and listed in `excluded`, and
+  `--sandbox-include-secret .env` copies that one file; a `--workspace` that is the home folder,
+  the temporary folder, `<data>`, `~/.ssh`, a folder inside `~/.aws`, a folder containing
+  `<config>`, or a link to any of them is refused, while a workspace under home (`~/src/proj`) and
+  one under `%TEMP%`/`$TMPDIR` (`<temp>/h1c-x/workspace`) are accepted; on
   the Windows runner `GIT~1`, `.git.`, `a:b` and `name.` are refused and a parent whose final
   path is outside the workspace is refused; the size poll reports `limit: disk` on a folder grown
   past its cap. CI gate green.
@@ -735,8 +751,11 @@ Smallest first. Windows comes before macOS because the evals run on the user's W
 - **A spawn point added later without the flag check.** Stage 1's spawn-point list test fails
   when a new spawn function appears unchecked.
 - **The secret patterns miss a secret** (a token in `config.yaml`). The copy is still sandboxed
-  with no network, so a read secret cannot leave except through the run's reply or applied files;
-  `--sandbox-exclude` covers project-specific files.
+  with no network, but a secret the sandbox can read can still leave. A command's output goes back
+  into the model's context, so with a hosted root model the secret reaches that provider; it can
+  also leave through the run's reply, the journal or applied files. The patterns are a default,
+  not a guarantee: `--sandbox-exclude` covers project-specific files, and a workspace holding
+  live credentials should not be given to a hosted model at all.
 
 ## Open decisions
 
