@@ -42,9 +42,13 @@ use imperium_protocol::methods::{
     LeaseKind, ModelDownloadParams, Peer, Ping, PingParams, Shutdown, ShutdownParams,
 };
 
+/// The release tag and short commit this build came from, as `--version` prints them
+/// (`0.2.281-experimental (223a0d02)`; `0.2.0-dev (<commit or unknown>)` for a local build).
+const BUILD_VERSION: &str = env!("IMPERIUM_BUILD_VERSION_STRING");
+
 /// Command-line client for the Imperium daemon.
 #[derive(Debug, Parser)]
-#[command(name = "imperium", version)]
+#[command(name = "imperium", version = BUILD_VERSION)]
 struct Cli {
     /// Talk to a remote daemon connected with `imperium remote connect`.
     #[arg(long, global = true)]
@@ -1431,7 +1435,7 @@ async fn connect_as(kind: LeaseKind, start: bool) -> anyhow::Result<(Client, Str
     };
     let me = Peer {
         name: "imperium-cli".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: BUILD_VERSION.into(),
     };
     let lease = LeaseRequest {
         kind,
@@ -1460,7 +1464,7 @@ async fn local_daemon_running() -> bool {
     };
     let me = Peer {
         name: "imperium-cli".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: BUILD_VERSION.into(),
     };
     Client::connect(&endpoint, me).await.is_ok()
 }
