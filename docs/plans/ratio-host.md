@@ -730,19 +730,26 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
     run with a method set there runs only those methods;
   - `scripts/ci/check-ratio-pin.sh` fails on a fixture lock with a `branch`, a `[patch]`, a
     Cargo tag that differs from `RATIO_REV`, or a `RATIO_REV` that is not a release tag.
-- Status: 1a merged (#379); 1b in progress (this pull request): the turn driver seam
-  (`agent/turn.rs` runs the root agent's turn as the session's harness), the registry
-  (`imperium-core` `harnesses.rs`: `std`, the shipped `harnesses/` embedded by `build.rs`,
-  `<config>/harnesses/`, path trust on the canonical path with links refused), `EvalOptions`
-  `harness` and `model_aliases` and `EvalResult.harness` (protocol 0.79), `--harness` and
-  `--model-alias`, the `ratio.enabled` gate (the user's own, narrowed by the environment's),
-  headless JSON schema 3 (`harness`, `ratio`), `harness.settings` for `meta.setting`, and the
-  Ratio keys in `WIDENING_SETTINGS`. **The `[harness]` naming, decided:** one `[harness]` table
-  holds the small-model aids and the Ratio keys (`settings` now, `select` and `offered` with
-  stage 4), because Ratio's specification and `harnesses/README.md` already name
-  `[harness.settings."<package>"]` and no key collides; documented in docs 10. Still open for
-  1b's successors: 1c (the session key, the store envelope, tapes and `--ratio-tape`), and the
-  Ratio request for a public `Json` constructor (`eval.task`).
+- Status: 1a merged (#379), 1b merged (#380); 1c in progress (this pull request): the session's
+  keys (a secret key per session, its purpose keys by HMAC-SHA-256 of their labels;
+  `imperium-core` `ratio_state.rs` keeps the key and each agent's head in the secret store and the
+  batches beside the journal, for a session that resumes; an evaluation run keeps them in memory),
+  the per-agent `SessionStore` given to every turn, the batch envelope and head with restore and
+  rollback (`imperium-engine` `ratio/store.rs`), `--ratio-tape` record and replay (protocol 0.80)
+  with the tape file's digest, and `meta.setting` from the user's configuration only, answered from
+  the tape on replay. **Differences from D6 and D12:** the envelope's digests are SHA-256 and its
+  MAC and key derivation HMAC-SHA-256 (Ratio's own, with no new crate), not BLAKE3; store batches
+  and tapes are files, not `ratio_store` and `ratio_tape` journal events, so the session-event
+  protocol is unchanged until clients show them (stage 12); a batch carries a `chain` id, and a
+  discarded store starts a new chain; the tape file is plain JSON Lines with a digest header, not
+  zstd; the resumable-session path (`ratio_state.rs`) is built and tested but reached only when a
+  harness can be selected for a session (stage 4).
+  **Found against Ratio v0.5.1 (reported to the Ratio session):** a replay of Consul's H2 turn
+  diverges at the fifth method's frame ("opened with other budgets than on the tape", on every
+  OS): the frame opens after sibling model calls finished, and the replay's budget room differs
+  from the recording's, apparently because a replayed call's usage is not restored to the
+  ledger. The tape acceptance check therefore runs on a one-call harness until Ratio fixes it;
+  Consul's record and replay is re-added with that release.
 - Outcome: in progress. Differences from this plan found so far: `harnesses/RATIO_REV` holds the
   release's commit (`889cc32`), not the tag, so `check-ratio-pin.sh` checks that the Cargo tag's
   release is that commit; Consul's program has no `session.info` (and no host can build its
@@ -845,6 +852,14 @@ takes the next free minor at merge. Ratio stage numbers are in brackets.
   `harness_settings` (`methods = "warrant,defeater"` for Consul) reaches `meta.setting` for that
   agent only and Consul runs only those methods, while a plugin or project profile's is ignored
   with a notice and a value over 4 KiB is refused when the profile loads.
+- Carried from stage 1c's review: call `ratio_state::forget_session` when a session is deleted
+  (`imperium-core` `state/sessions.rs`), so its Ratio key and heads leave the secret store; walk a
+  `DiskPackage`'s folders by handle (`openat` with `O_NOFOLLOW`, and the Windows equivalent)
+  instead of by path; and a per-user tape key, or a key commitment in the tape, so redaction
+  digests in a headless tape verify across runs (each run's key is its own today).
+- Carried from stage 1b's review: a combined registry, so a package loaded by path or from
+  `<config>/harnesses/` can import other `user:` packages (stage 1b's registry serves one package
+  at a time, with `std:` beside it).
 - Carried from stage 1b's review: harness turns emit a `ModelCallCompleted` event per model call
   (stage 1b reports the turn's usage once, in `TurnCompleted`), and a model reached through an
   alias is priced from its own card, not the root model's.

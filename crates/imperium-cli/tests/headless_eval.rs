@@ -887,6 +887,7 @@ fn eval_params(workspace: &std::path::Path) -> SessionEvalCreateParams {
             sandbox: EvalSandboxMode::Auto,
             harness: None,
             model_aliases: Vec::new(),
+            ratio_tape: None,
         },
     }
 }
@@ -2384,4 +2385,151 @@ async fn a_harness_file_reached_through_a_link_is_refused() {
         assert!(format!("{error:#}").contains("link"), "{error:#}");
     }
     assert!(seen.lock().unwrap().is_empty(), "no model was called");
+}
+
+// ---- Ratio tapes and settings (docs/plans/ratio-host.md, stage 1c) ----
+
+/// A harness turn recorded with `--ratio-tape` replays from the tape with no request to the
+/// endpoint and the same reply; a tape edited by one byte is refused before the run starts.
+/// (Consul's parallel method frames are not replayed here: Ratio v0.5.1's replay can find a
+/// frame opened with other budget room than on the tape when sibling calls finished in another
+/// order, which is reported to the Ratio session.)
+#[tokio::test]
+async fn a_recorded_harness_turn_replays_without_a_model_call() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let (url, seen) = endpoint(vec![text_body("yes")]).await;
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("probe.ratio");
+    std::fs::write(&file, GREETER).unwrap();
+    let file_arg = file.display().to_string();
+    let tape = dir.path().join("t.jsonl");
+    let tape_arg = tape.display().to_string();
+    let run_with = |url: &str, mode: &str| {
+        run_args(
+            "Is it on?",
+            workspace.path(),
+            url,
+            &[
+                "--json",
+                "--harness",
+                &file_arg,
+                "--model-alias",
+                "princeps=root",
+                "--ratio-tape",
+                &tape_arg,
+                "--ratio-tape-mode",
+                mode,
+            ],
+        )
+    };
+    let recorded = daemon.run(&run_with(&url, "record")).await;
+    assert_eq!(recorded.code, 0, "{:#}", recorded.json);
+    assert_eq!(recorded.json["final_reply"], "yes none");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert!(tape.is_file(), "the tape was written");
+
+    let (quiet, asked) = endpoint(vec![text_body("never")]).await;
+    let replayed = daemon.run(&run_with(&quiet, "replay")).await;
+    assert_eq!(replayed.code, 0, "{:#}", replayed.json);
+    assert_eq!(replayed.json["final_reply"], recorded.json["final_reply"]);
+    assert!(asked.lock().unwrap().is_empty(), "a replay calls no model");
+
+    // One byte changed in the tape's body.
+    let text = std::fs::read_to_string(&tape).unwrap();
+    let at = text.find('\n').unwrap() + 20;
+    let mut bytes = text.into_bytes();
+    bytes[at] = if bytes[at] == b'a' { b'b' } else { b'a' };
+    std::fs::write(&tape, bytes).unwrap();
+    let error = try_run(&daemon, &run_with(&quiet, "replay"))
+        .await
+        .expect_err("refused");
+    assert!(format!("{error:#}").contains("was refused"), "{error:#}");
+    assert!(asked.lock().unwrap().is_empty(), "no model was called");
+}
+
+const GREETER: &str = r#"meta { name: "probe", version: "0.1.0", description: "A harness that reads a setting, for imperium run's tests" }
+
+const PROBE_MODEL: ModelRef = "princeps"
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main, model: PROBE_MODEL }
+{
+  let said = model.generate(prompt {
+    system "Answer in one word."
+    data turn.message as "question"
+  })
+  let greeting = meta.setting("greeting").unwrap_or("none")
+  { text: "{said} {greeting}", status: ReplyStatus.done }
+}
+"#;
+
+/// `meta.setting` reads the user's `[harness.settings]` only: a key set in an environment's
+/// configuration alone is `none`, with a notice; and a replay answers from the tape, whatever the
+/// configuration says now.
+#[tokio::test]
+async fn meta_setting_comes_from_the_users_config_and_replays_from_the_tape() {
+    let (url, _) = endpoint(vec![text_body("yes")]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("probe.ratio");
+    std::fs::write(&file, GREETER).unwrap();
+    let file_arg = file.display().to_string();
+    let setting = "[harness.settings.\"project:probe\"]\ngreeting = \"hi\"";
+
+    // Only in the environment's configuration: none, and the environment's notice.
+    let plain = Daemon::start(RATIO_ON).await;
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(repo.path().join(".imperium")).unwrap();
+    std::fs::write(repo.path().join(".imperium/config.toml"), setting).unwrap();
+    let list = run_args(
+        "Is it on?",
+        repo.path(),
+        &url,
+        &["--harness", &file_arg, "--model-alias", "princeps=root"],
+    );
+    let out = try_run(&plain, &list).await.expect("runs").json;
+    assert_eq!(out["final_reply"], "yes none", "{out:#}");
+    let notices = out["notices"].to_string();
+    assert!(
+        notices.contains("harness settings come only from your own config"),
+        "{notices}"
+    );
+
+    // In the user's own: answered, and recorded.
+    let configured = Daemon::start(&format!("{RATIO_ON}\n{setting}")).await;
+    let workspace = tempfile::tempdir().unwrap();
+    let tape = dir.path().join("greeting.jsonl");
+    let tape_arg = tape.display().to_string();
+    let with_tape = |url: &str, mode: &str| {
+        run_args(
+            "Is it on?",
+            workspace.path(),
+            url,
+            &[
+                "--harness",
+                &file_arg,
+                "--model-alias",
+                "princeps=root",
+                "--ratio-tape",
+                &tape_arg,
+                "--ratio-tape-mode",
+                mode,
+            ],
+        )
+    };
+    let out = try_run(&configured, &with_tape(&url, "record"))
+        .await
+        .expect("runs")
+        .json;
+    assert_eq!(out["final_reply"], "yes hi", "{out:#}");
+
+    // Replayed where the setting is gone: the tape's answer, and no model call.
+    let (quiet, asked) = endpoint(vec![text_body("never")]).await;
+    let out = try_run(&plain, &with_tape(&quiet, "replay"))
+        .await
+        .expect("replays")
+        .json;
+    assert_eq!(out["final_reply"], "yes hi", "{out:#}");
+    assert!(asked.lock().unwrap().is_empty(), "a replay calls no model");
 }

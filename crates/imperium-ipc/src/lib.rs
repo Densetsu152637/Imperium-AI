@@ -33,7 +33,7 @@ pub use unix::{Listener, Stream, connect, peer_pid};
 #[cfg(windows)]
 pub use windows::{
     ClientProcess, Listener, Stream, client_process, connect, harden_dll_search, hello_check,
-    peer_pid,
+    link_count, peer_pid,
 };
 
 #[cfg(all(test, any(unix, windows)))]

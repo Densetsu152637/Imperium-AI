@@ -27,6 +27,7 @@ mod harness;
 mod models;
 mod ops;
 mod program;
+mod store;
 mod turn;
 
 use std::collections::BTreeMap;
@@ -49,11 +50,12 @@ pub use ::ratio as lang;
 
 pub use approvals::{Answer, ApprovalDesk, ApprovalInfo};
 pub(crate) use harness::{AgentSide, run as run_harness_turn};
-pub use harness::{Harness, HarnessTurn, HarnessWatch, ROOT_MODEL};
+pub use harness::{Harness, HarnessTape, HarnessTurn, HarnessWatch, ROOT_MODEL};
 pub use models::{LastUsage, ModelEntry, UsageSink, chat_messages, estimate_tokens};
 pub use ops::{MAX_SETTING_BYTES, MainMessage, RunRecord};
 pub use program::{Program, ProgramError, compile};
-pub use turn::{Reply, TurnInput, TurnOutcome, run_turn};
+pub use store::{AgentStore, Batch, DISCARDED, Head, Keys, MemoryJournal, StoreJournal};
+pub use turn::{Reply, TapeMode, TurnExtras, TurnInput, TurnOutcome, run_turn, run_turn_with};
 
 use approvals::Pending;
 use frames::FrameRecords;
