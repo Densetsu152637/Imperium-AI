@@ -1327,30 +1327,6 @@ a folder the daemon guards (`<config>/mods`, `<config>/plugins`, `<data>/packs`,
 because the daemon answers for the absent user; the same goes for `ask_user` batches, which get
 their recommended answers. The record lists both (`permission_requests`, `questions_asked`).
 
-#### Headless runs start no process on the host
-
-The user's rule is that a headless run's commands, the read-only ones included, run only in a
-throwaway sandbox, and are denied when there is none
-([permissions plan](plans/permissions-claude-parity.md#headless-runs)). Approval cannot keep
-to it, because `full` never asks, so it is kept where processes start: an evaluation
-session's workspace is made `without_host_processes`, and every place `imperium-tools`
-starts a process refuses before it builds one (`run_command`, background commands, and a
-remote runtime's client, `docker exec`, `wsl.exe` or `ssh`, which the file tools of a remote
-environment use too), with *Commands run only in a throwaway sandbox, and none is available
-here: no throwaway sandbox yet*. The flag is on the workspace, so every subagent's workspace
-has it, in every permission mode and isolation tier; `crates/imperium-tools/tests/spawn_points.rs`
-lists the crate's spawn points and fails when one is added without saying how it keeps to
-the flag. A write delegation (`spawn_agent` with `access: "write"`) gets no worktree: an
-evaluation session has no writer trees, so it never runs `git worktree add` or `git add -A`
-in the host repository, and its writers share the session's folder. Preview servers are not
-offered (the session's tools are the engine's and the offline web tools). Code mode stays off
-in headless runs until it runs inside the throwaway sandbox (an obligation on
-[code mode stage 2](plans/code-mode.md#stage-2-the-tool-the-driver-and-dispatch)). File
-tools on local folders are unchanged. The `sandbox` block of the output says so:
-`{"mode": "auto", "available": false, "backend": null, "reason": "no throwaway sandbox yet"}`.
-The throwaway sandbox itself comes in later stages of the
-[headless sandbox plan](plans/headless-sandbox.md).
-
 **Output (schema version 2; 2 added `sandbox` and the `sandbox_unavailable` exit reason).**
 Keys: `schema_version`, `mode` (`run` or `print_prompt`),
 `engine` (`imperium_version`, the build `imperium --version` prints (for example `0.2.281-experimental (223a0d02)`; the CLI sends the same string as its handshake peer version), in `--print-prompt` output as well as run results; `protocol_version`), `task` (`id`, `source`, `prompt`, `raw`),
@@ -1406,6 +1382,30 @@ call exists, and the JSON has only `schema_version`, `mode`, `engine`, `task`, `
 `completed` (and for `--print-prompt`), 4 for `sandbox_unavailable`, 3 for any other reason,
 1 when the run could not start (bad arguments, a missing file); the JSON is printed in the
 first three cases.
+
+### Headless runs start no process on the host
+
+The user's rule is that a headless run's commands, the read-only ones included, run only in a
+throwaway sandbox, and are denied when there is none
+([permissions plan](plans/permissions-claude-parity.md#headless-runs)). Approval cannot keep
+to it, because `full` never asks, so it is kept where processes start: an evaluation
+session's workspace is made `without_host_processes`, and every place `imperium-tools`
+starts a process refuses before it builds one (`run_command`, background commands, and a
+remote runtime's client, `docker exec`, `wsl.exe` or `ssh`, which the file tools of a remote
+environment use too), with *Commands run only in a throwaway sandbox, and none is available
+here: no throwaway sandbox yet*. The flag is on the workspace, so every subagent's workspace
+has it, in every permission mode and isolation tier; `crates/imperium-tools/tests/spawn_points.rs`
+lists the crate's spawn points and fails when one is added without saying how it keeps to
+the flag. A write delegation (`spawn_agent` with `access: "write"`) gets no worktree: an
+evaluation session has no writer trees, so it never runs `git worktree add` or `git add -A`
+in the host repository, and its writers share the session's folder. Preview servers are not
+offered (the session's tools are the engine's and the offline web tools). Code mode stays off
+in headless runs until it runs inside the throwaway sandbox (an obligation on
+[code mode stage 2](plans/code-mode.md#stage-2-the-tool-the-driver-and-dispatch)). File
+tools on local folders are unchanged. The `sandbox` block of the output says so:
+`{"mode": "auto", "available": false, "backend": null, "reason": "no throwaway sandbox yet"}`.
+The throwaway sandbox itself comes in later stages of the
+[headless sandbox plan](plans/headless-sandbox.md).
 
 ### Harness variants
 
