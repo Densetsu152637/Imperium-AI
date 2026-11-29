@@ -811,8 +811,9 @@ and `environments.agent_update` (protocol 0.28)
     Ratio spec chapter 10 (at the shared pin in `harnesses/RATIO_REV`: Ratio `v0.5.1` or later
     once released; Ratio's stages 13 to 28 are the Imperium side). RatioHost stage 1 is in
     progress ([RatioHost](plans/ratio-host.md)): the engine depends on `ratio-lang` `v0.5.1`, and
-    its host runs Consul's `@turn` entry against a scripted model in tests, behind
-    `ratio.enabled` (off by default); there is no switch to select a Ratio harness yet.
+    its host runs Consul's `@turn` entry against a scripted model in tests. It is library code
+    only: nothing reaches it until stage 1b adds the turn driver and `--harness`, where
+    `ratio.enabled` (off by default) gates it.
 <!-- markdownlint-disable-next-line MD029 -->
 59. **Windows release signing and per-machine install** (planned). Windows release builds are
     Authenticode-signed (the signing service is still to be chosen,
