@@ -1147,10 +1147,6 @@ mod tests {
             ),
             (
                 ConfigSet::NAME,
-                json!({"key": "mcp.trusted_projects", "value": ["/repo"]}),
-            ),
-            (
-                ConfigSet::NAME,
                 json!({"key": "extensions.plugin_dirs", "value": ["/p"]}),
             ),
             (
@@ -1196,6 +1192,27 @@ mod tests {
                     "{who}: {method} {params}"
                 );
             }
+        }
+        // `mcp.trusted_projects` is the runtime floor's user-only key (#330): refused there first,
+        // with its own message, before this gate.
+        for (who, connection) in [
+            ("agent's command", &mut marked),
+            ("loopback", &mut loopback),
+        ] {
+            let handled = settle(connection.handle_text(&request(
+                39,
+                ConfigSet::NAME,
+                json!({"key": "mcp.trusted_projects", "value": ["/repo"]}),
+            )))
+            .await;
+            assert!(
+                matches!(
+                    error_code(&handled),
+                    Some(codes::INVALID_PARAMS | codes::FORBIDDEN)
+                ),
+                "{who}: {:?}",
+                handled.response
+            );
         }
         let _ = agent.kill();
         let _ = agent.wait();
