@@ -648,7 +648,9 @@ command beside it would carry that secret away: `mcp.<server>.…` belongs to th
 form secrets and its OAuth tokens; `_` may be spelled `-`), `plugin.<plugin>.…` to that plugin,
 and `imperium.…` and `api.openai-token` are Imperium's own, which nothing user-facing names or
 stores (`imperium secret set` refuses them). A server, web key or endpoint in the configuration
-naming another owner's secret, or one of Imperium's own, does not load; a plain name
+naming another owner's secret, or one of Imperium's own, is left out with a warning (the server
+stays, turned off and without its secret references, so no project's or environment's server of
+the same name takes its place or its OAuth tokens), and the rest loads; a plain name
 (`github`, `openrouter`) is the user's own and may be named from the user's own file. A
 connector saved over the protocol stores and names only its own `mcp.<server>.…` secrets, or a
 reference the saved server already had. An HTTP hook's `${secret:name}` header never reads an

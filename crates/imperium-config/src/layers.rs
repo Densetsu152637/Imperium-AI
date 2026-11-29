@@ -222,14 +222,24 @@ impl Config {
         &self.layers
     }
 
+    /// What [`Self::settings`] leaves out because a secret reference names another owner's
+    /// secret (see `Settings::drop_foreign_secret_references`), one line per entry, so the user is
+    /// told why a connector turned off or a key disappeared. Empty when the settings do not parse.
+    pub fn secret_reference_warnings(&self) -> Vec<String> {
+        let Ok(mut settings) = Value::Table(self.merged.clone()).try_into::<Settings>() else {
+            return Vec::new();
+        };
+        settings.apply_overrides();
+        settings.drop_foreign_secret_references()
+    }
+
     pub fn settings(&self) -> Result<Settings, ConfigError> {
         let mut settings: Settings = Value::Table(self.merged.clone())
             .try_into()
             .map_err(|error| ConfigError::Invalid(Box::new(error)))?;
         settings.apply_overrides();
-        for warning in settings.drop_foreign_secret_references() {
-            tracing::warn!("{warning}");
-        }
+        // Reported once, by `load`, in `warnings`.
+        let _ = settings.drop_foreign_secret_references();
         // `models.local.enabled` unset anywhere: off, unless local models were set up before the
         // switch existed. The built-in defaults leave it unset on purpose.
         let explicit = self
@@ -353,6 +363,7 @@ pub fn load(
     let layers = read_layers(paths, project, env, &mut warnings)?;
     let layers = drop_invalid_app_entries(layers, &mut warnings);
     let mut config = Config::from_layers(layers);
+    warnings.extend(config.secret_reference_warnings());
     config.warnings = warnings;
     Ok(config)
 }
