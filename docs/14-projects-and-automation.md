@@ -1434,12 +1434,22 @@ can comment, so nothing in it is trusted:
   status, diff and push it makes points `core.hooksPath` at an empty folder (so a hook the
   session wrote, or a repository's `.husky` hooks, never run), turns fsmonitor off, never enters
   submodules and skips the hooks again with `--no-verify`; a repository whose own config names a
-  filter, a signing program, an SSH or proxy command, a credential helper or a transport program
-  is refused before the commit or the push, and before the first fetch of the checkout (a
-  credential helper or `core.sshCommand` in the repository's config would run in the fetch). The
-  push also goes only where the pull request is: every line of `git remote get-url --push --all
-  origin` (with every `pushurl`, `url.*.insteadOf` and `pushInsteadOf` applied) must name the
-  repository being fixed over https or ssh. Plain `http://` and `git://` addresses are refused,
+  filter, a signing program, an SSH command (`core.sshCommand`), a Git proxy command
+  (`core.gitProxy`), a credential helper, a transport program, or any `http.*` setting (a proxy,
+  `sslVerify`, a CA file, `curloptResolve`, an extra header, a cookie file) or `remote.<name>.proxy`
+  (these would route the push, and the token the credential helper sends with it, through a
+  place the repository chose) is refused before the commit or the push, and before the first
+  fetch of the checkout (a credential helper or `core.sshCommand` in the repository's config
+  would run in the fetch). The push also goes only where the pull request is: every line of `git
+  remote get-url --push --all origin` (with every `pushurl`, `url.*.insteadOf` and
+  `pushInsteadOf` applied) must name the repository being fixed over https or ssh, and so must
+  every line of `git remote get-url --all origin`, the address the branch is fetched from (a
+  `pushInsteadOf` can send the push to the real repository and the fetch to another). A host is
+  read as git reads it, ending at the first `/`, `?` or `#`, and an address with a query, a
+  fragment, a backslash or white space is refused (`https://evil.com?@github.com/o/r` is the host
+  `evil.com`). After every fetch, `origin/<branch>` must be the commit GitHub reports as the pull
+  request's head, or nothing is done; Fix CI for a watched repository also refuses a pull request
+  whose branch is in a fork, as the review wake does. Plain `http://` and `git://` addresses are refused,
   and so is an SSH host alias such as `git@github.com-work:owner/repo` (it fails closed: use the
   real host name), or the fix fails with an `autofix.event` of status `failed` before anything is asked or
   pushed (and is checked again just before the push). It now shares the wake path's commit and push (the approved commit is

@@ -875,7 +875,14 @@ async fn examine(
                 not_woken(state, &repo, number, session.id(), trigger, &ids);
                 return;
             }
-            match checkout_problem(Path::new(session.project_dir()), &pr.head_ref).await {
+            match checkout_problem(
+                Path::new(session.project_dir()),
+                &repo,
+                &pr.head_ref,
+                &pr.head_sha,
+            )
+            .await
+            {
                 Some(problem) => Place::Replacement(problem),
                 None => Place::Owner(session),
             }
@@ -921,6 +928,7 @@ async fn examine(
             entry,
             before,
             branch: pr.head_ref,
+            head: pr.head_sha,
             work,
             ids,
             place,
@@ -983,7 +991,7 @@ fn ready(session: &Session) -> bool {
 /// Why the session's folder may not be worked in, when it may not (N2): it must be on the pull
 /// request's branch, at or ahead of `origin/<branch>` (not behind or diverged), with nothing
 /// uncommitted. The remote branch is fetched first so the comparison is with what is there now.
-async fn checkout_problem(dir: &Path, branch: &str) -> Option<String> {
+async fn checkout_problem(dir: &Path, repo: &str, branch: &str, head: &str) -> Option<String> {
     if branch.is_empty() || branch.starts_with('-') {
         return Some("the pull request's branch name cannot be used".to_string());
     }
@@ -994,8 +1002,16 @@ async fn checkout_problem(dir: &Path, branch: &str) -> Option<String> {
     {
         return Some(error);
     }
+    // The fetch must come from this repository (an `insteadOf` can point it elsewhere) ...
+    if let Err(error) = super::check_fetch_target(dir, repo).await {
+        return Some(error);
+    }
     if git::fetch(dir, branch).await.is_err() {
         return Some("the pull request's branch could not be fetched from origin".to_string());
+    }
+    // ... and must be the commit GitHub reports, or the push is measured against another branch.
+    if let Err(error) = git::verify_head(dir, branch, head).await {
+        return Some(error);
     }
     match git::current_branch(dir).await {
         Ok(current) if current == branch => {}
@@ -1026,6 +1042,8 @@ struct Wake {
     /// The entry as it was before the work was taken, for [`Ledger::give_back`].
     before: Entry,
     branch: String,
+    /// The commit GitHub reported as the pull request's head when the work was taken.
+    head: String,
     work: Work,
     ids: Vec<u64>,
     place: Place,
@@ -1401,6 +1419,7 @@ async fn wake(state: Arc<DaemonState>, github: Arc<dyn GitHub>, wake: Wake, runn
         entry,
         before,
         branch,
+        head,
         work,
         ids,
         place,
@@ -1478,7 +1497,8 @@ async fn wake(state: Arc<DaemonState>, github: Arc<dyn GitHub>, wake: Wake, runn
                 Work::Ci { .. } => format!("imperium/fix-pr-{number}"),
             };
             if let Err(error) =
-                super::prepare_worktree(&project, &worktree, &branch, &local_branch).await
+                super::prepare_worktree(&project, &repo, &worktree, &branch, &local_branch, &head)
+                    .await
             {
                 say("failed", None, error);
                 return;
@@ -1779,67 +1799,21 @@ pub(crate) fn defang(text: &str) -> String {
     out
 }
 
-/// Prefixes of credentials that must never be posted: GitHub, GitLab, Slack, OpenAI, Anthropic,
-/// Stripe, Google, Hugging Face and npm style keys, AWS access keys, and PEM private keys.
-const SECRET_MARKS: [&str; 19] = [
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "ghr_",
-    "github_pat_",
-    "glpat-",
-    "xoxa-",
-    "xoxb-",
-    "xoxp-",
-    "xoxs-",
-    "sk-",
-    "sk_live_",
-    "rk_live_",
-    "AIza",
-    "hf_",
-    "npm_",
-    "AKIA",
-    "PRIVATE KEY",
-];
-
-/// Whether `text` looks like it holds a credential: a word that starts with a known prefix and
-/// is long enough to be a key, a JSON web token, a connection string with a password in it
-/// (`scheme://user:password@host`), or a PEM private key. A best-effort check, not a scanner: a
-/// secret that has none of these shapes is not caught.
+/// Whether `text` looks like it holds a credential: the shapes [`crate::export`] looks for (a
+/// word that starts with a known prefix and is long enough to be a key, a JSON web token, a PEM
+/// private key; one detector for both) or a connection string with a password in it
+/// (`scheme://user:password@host`). A best-effort check, not a scanner: a secret that has none
+/// of these shapes is not caught.
 pub(crate) fn looks_secret(text: &str) -> bool {
-    if text.contains("PRIVATE KEY") {
-        return true;
-    }
-    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-        .any(|word| word.len() >= 20 && SECRET_MARKS.iter().any(|mark| word.starts_with(mark)))
-        || text
-            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
-            .any(is_jwt)
-        || has_password_in_url(text)
+    crate::export::credential_in(text).is_some() || has_password_in_url(text)
 }
 
-/// Three non-empty base64url parts joined by dots, the first starting `eyJ` (a JSON header).
-fn is_jwt(word: &str) -> bool {
-    let word = word.trim_end_matches('.');
-    let parts: Vec<&str> = word.split('.').collect();
-    word.len() >= 20
-        && parts.len() == 3
-        && parts.iter().all(|part| !part.is_empty())
-        && parts[0].starts_with("eyJ")
-}
-
-/// Whether some `scheme://user:password@host` appears with a non-empty user and password.
+/// Whether some `scheme://user:password@host` appears with a non-empty user and password. The
+/// host ends where [`crate::pr_monitor::authority_end`] says, as everywhere a URL's host is read.
 fn has_password_in_url(text: &str) -> bool {
     text.match_indices("://").any(|(at, _)| {
         let rest = &text[at + 3..];
-        let end = rest
-            .find(|c: char| {
-                c.is_whitespace()
-                    || matches!(c, '/' | '?' | '#' | '"' | '\'' | '\\' | '`' | '<' | '>')
-            })
-            .unwrap_or(rest.len());
-        let authority = &rest[..end];
+        let authority = &rest[..crate::pr_monitor::authority_end(rest)];
         authority.rsplit_once('@').is_some_and(|(userinfo, host)| {
             !host.is_empty()
                 && userinfo
@@ -2067,6 +2041,17 @@ mod tests {
         (dir, clone)
     }
 
+    /// The commit `feature` is at, in the clone and so on the origin it was pushed to.
+    fn feature_head(clone: &Path) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(clone)
+            .args(["rev-parse", "feature"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
     fn remote_branch_known(clone: &Path) -> bool {
         std::process::Command::new("git")
             .arg("-C")
@@ -2081,7 +2066,8 @@ mod tests {
     async fn a_session_folder_is_checked_before_the_fetch_can_run_anything() {
         let (_dir, clone) = clone_with_feature();
         run_git(&clone, &["config", "credential.helper", "store"]);
-        let problem = checkout_problem(&clone, "feature").await;
+        let problem =
+            checkout_problem(&clone, "owner/repo", "feature", &feature_head(&clone)).await;
         assert!(
             problem.is_some_and(|text| text.contains("credential")),
             "a credential helper in the repository's config is refused"
@@ -2089,7 +2075,10 @@ mod tests {
         assert!(!remote_branch_known(&clone), "nothing was fetched");
         // Without the key the same folder is fetched and passes.
         run_git(&clone, &["config", "--unset", "credential.helper"]);
-        assert_eq!(checkout_problem(&clone, "feature").await, None);
+        assert_eq!(
+            checkout_problem(&clone, "owner/repo", "feature", &feature_head(&clone)).await,
+            None
+        );
         assert!(remote_branch_known(&clone));
     }
 
@@ -2098,15 +2087,29 @@ mod tests {
         let (dir, clone) = clone_with_feature();
         run_git(&clone, &["config", "core.sshCommand", "ssh -v"]);
         let worktree = dir.path().join("wt");
-        let refused =
-            super::super::prepare_worktree(&clone, &worktree, "feature", "imperium/fix").await;
+        let refused = super::super::prepare_worktree(
+            &clone,
+            "owner/repo",
+            &worktree,
+            "feature",
+            "imperium/fix",
+            &feature_head(&clone),
+        )
+        .await;
         assert!(refused.is_err_and(|text| text.contains("sshcommand")));
         assert!(!remote_branch_known(&clone), "nothing was fetched");
         assert!(!worktree.exists());
         run_git(&clone, &["config", "--unset", "core.sshCommand"]);
-        super::super::prepare_worktree(&clone, &worktree, "feature", "imperium/fix")
-            .await
-            .unwrap();
+        super::super::prepare_worktree(
+            &clone,
+            "owner/repo",
+            &worktree,
+            "feature",
+            "imperium/fix",
+            &feature_head(&clone),
+        )
+        .await
+        .unwrap();
         assert!(worktree.join("a.txt").exists());
     }
 

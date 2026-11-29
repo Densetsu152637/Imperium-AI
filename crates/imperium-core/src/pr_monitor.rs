@@ -1653,20 +1653,45 @@ pub(crate) fn parse_pr_url(url: &str) -> Result<(String, u64), String> {
     Ok((format!("{owner}/{name}"), number))
 }
 
-/// `owner/name` of a git remote URL on github.com (`https://`, `ssh://` or scp-style).
+/// Where the authority of a URL ends in `rest` (the text after `scheme://`): at the first
+/// `/`, `?` or `#`, which is where git and curl end the host, or at a character no URL holds
+/// (a backslash, a quote, an angle bracket, white space) when the text is not a clean URL. The
+/// one parser every check of a remote's host goes through, so none ends the host later than git
+/// does (`https://evil.com?@github.com/o/r` is a host `evil.com`, not `github.com`).
+pub(crate) fn authority_end(rest: &str) -> usize {
+    rest.find(|c: char| {
+        c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | '\\' | '`' | '<' | '>')
+    })
+    .unwrap_or(rest.len())
+}
+
+/// `owner/name` of a git remote URL on github.com (`https://`, `ssh://` or scp-style). A remote
+/// with a query, a fragment, a backslash or white space is not one: git does not read it the way
+/// a lenient parser does.
 pub(crate) fn github_repo(remote: &str) -> Option<String> {
     let remote = remote.trim();
+    if remote
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '?' | '#' | '\\'))
+    {
+        return None;
+    }
     let path = ["https://", "http://", "ssh://", "git://"]
         .iter()
         .find_map(|scheme| remote.strip_prefix(scheme))
         .and_then(|rest| {
-            let (host, path) = rest.split_once('/')?;
-            let host = host.rsplit('@').next()?;
+            let (authority, path) = rest.split_at(authority_end(rest));
+            let path = path.strip_prefix('/')?;
+            let host = authority.rsplit('@').next()?;
             let host = host.split(':').next()?;
             host.eq_ignore_ascii_case("github.com").then_some(path)
         })
         .or_else(|| {
             let (host, path) = remote.split_once(':')?;
+            // A `/` before the first `:` makes git read a local path, not a host.
+            if host.contains('/') || host.contains("//") {
+                return None;
+            }
             let host = host.rsplit('@').next()?;
             host.eq_ignore_ascii_case("github.com").then_some(path)
         })?;
@@ -1983,6 +2008,11 @@ enabled = false
             ("git@gitlab.com:o/r.git", None),
             ("https://github.com.evil.com/o/r", None),
             ("/some/folder", None),
+            ("https://evil.com?@github.com/o/r.git", None),
+            ("https://evil.com#@github.com/o/r.git", None),
+            ("https://evil.com\\@github.com/o/r.git", None),
+            ("https://github.com/o/r.git?x=1", None),
+            ("evil/x@github.com:o/r.git", None),
         ] {
             assert_eq!(github_repo(remote).as_deref(), repo, "{remote}");
         }
