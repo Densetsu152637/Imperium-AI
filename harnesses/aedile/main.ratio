@@ -51,7 +51,7 @@ pub fn craft_of(brief: Untrusted<Str>, profile: Str?) -> Craft {
   }
   let lower = text.lower(brief)
   let code_words = ["unittest", "pytest", "cargo test", "npm test", "go test", "failing test", "the tests"]
-  if list.any(code_words, |w| text.contains(lower, w)) or re.is_match(r"\.(py|rs|ts|js|go|java|cs)\b", lower) {
+  if list.any(code_words, text.contains(lower, _)) or re.is_match(r"\.(py|rs|ts|js|go|java|cs)\b", lower) {
     Craft.code
   } else {
     Craft.general
@@ -73,8 +73,8 @@ pub fn named_check(brief: Untrusted<Str>) -> Untrusted<Str>? {
 
 /// Whether a report has its three parts, each at the start of a line.
 pub fn report_complete(report: Untrusted<Str>) -> Bool {
-  let lines = list.map(text.lines(report), |l| text.lower(text.trim(l)))
-  list.all(["done:", "verified:", "not done:"], |p| list.any(lines, |l| text.starts_with(l, p)))
+  let lines = [text.lower(text.trim(l)) for l in text.lines(report)]
+  list.all(["done:", "verified:", "not done:"], |p| list.any(lines, text.starts_with(_, p)))
 }
 
 type LoopEnd = { text: Untrusted<Str>, stopped_at_limit: Bool }

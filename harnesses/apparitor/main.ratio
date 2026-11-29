@@ -35,7 +35,7 @@ pub fn orders_of(brief: Untrusted<Str>) -> Orders {
     let t = text.trim(line)
     let lower = text.lower(t)
     if text.starts_with(lower, "tools:") {
-      tools_named = list.filter(list.map(text.split(text.after(t, ":"), ","), |x| text.trim(x)), |x| not text.is_empty(x))
+      tools_named = [text.trim(x) for x in text.split(text.after(t, ":"), ",") if not text.is_empty(text.trim(x))]
     } else if text.starts_with(lower, "output:") {
       let f = text.trim(text.after(lower, ":"))
       format = if text.starts_with(f, "json") { Format.json } else if text.starts_with(f, "lines") { Format.lines } else { Format.text }
@@ -64,7 +64,7 @@ pub fn output_ok(format: Format, reply: Untrusted<Str>) -> Bool {
 
 /// Whether a tool call is one the brief allows.
 pub fn allowed(name: Untrusted<Str>, named: [Untrusted<Str>]) -> Bool {
-  list.any(named, |t| t == name)
+  list.any(named, _ == name)
 }
 
 /// Calls are dispatched only when the brief names their tool; every other call is refused, so

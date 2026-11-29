@@ -13,7 +13,8 @@ Emperor (the root agent) and Consul (the critic) are two Ratio harnesses over on
 | `quaestor` | `main.ratio` | A subagent for data, arithmetic and audit. The model copies out the arithmetic behind its answer, and Ratio recomputes it to the precision each result is written with. The report is `ok` only when the final answer is the last step's computed result. Wrong steps go back to the model, at most twice. Every report ends with the frame's tokens, model calls and tool calls |
 
 **Status:**
-- All six packages (the five harnesses and the driver's scenarios) pass `ratio check` with no errors and no warnings, against Ratio v0.3.0 (`8573803`, spec draft 0.23, stage 12, pinned in `RATIO_REV`).
+
+- All six packages (the five harnesses and the driver's scenarios) pass `ratio check` with no errors and no warnings, against Ratio main `449f70e` (spec draft 0.29, stage 23, pinned in `RATIO_REV`). They are written in Ratio's functional forms (comprehensions, `_` placeholders, `unwrap_or`), which compile to the same IR as the hand-written forms, so behaviour is unchanged. Once Ratio tags a release that includes these forms, the pin moves to it, shared with Imperium.
 - **Consul runs.** The Rust driver in `driver/` runs Consul on Ratio's scripted host, and 16 tests pass. They cover the `critic` adapter (passing, blocking, incomplete), and the clean-plan accept, each method running in its own frame, the persona slot, a planted finding, an invented citation being dropped, a blank finding being dropped, grounding at the claim, a claim its own source refutes, recomputed arithmetic, failed methods, delta rounds, and an H2 reply that validates against Imperium-Models' `models/consul/src/consul/schema.py` (set `CONSUL_EVAL_DIR` to that folder; without it the check is skipped and says so).
 - **Emperor's plan gate runs.** Its decisions are pure, and 13 gate cases pass.
 - **The worker harnesses' decisions run.** 28 cases pass for Aedile, Apparitor and Quaestor. Their design is Imperium-Research `docs/emperor-consul-harnesses/worker-harnesses.md`. These cases found a real bug: `re.replace` replaces only the first match, so a bold `**Final answer:**` was missed. Quaestor and Apparitor now use `re.replace_all`.
@@ -30,17 +31,31 @@ bash harnesses/scripts/check.sh     # ratio check, then the driver's scripted-ho
 CI runs the same steps in the `harnesses` job of `.github/workflows/ci.yml`, which the CI gate requires.
 
 **How the driver works.**
+
 - `driver/drive/main.ratio` holds scenario functions that call Consul with fixed inputs.
 - `driver/tests/*.rs` run each scenario on Ratio's `ScriptedHost`, then check what it returns and the system prompt of every model call.
 - The host answers model calls in the order they are made. That order follows Ratio's deterministic scheduler, so every test that routes replies by position asserts that order first, so a change in Ratio's scheduling fails loudly instead of misrouting replies.
 
 **Consul as `std:consul_escalation`'s critic.** That package takes its critic from a setting, which was the user's choice. `user:consul.critic` is the adapter it loads, with type `harness(Untrusted<Str>, Untrusted<Str>, Str) -> Untrusted<Critique>`: the work, the goals and the kind (`"result"` or `"plan"`), returning Ratio's `Critique`. The mapping:
+
 - an acceptance-changing finding with high confidence is a `blocker`;
 - any other acceptance-changing finding is `major`;
 - the rest are `minor`;
 - the review passes only when it is complete, accepts, and has nothing above `minor`.
 
 Consul's own alias for its critique type is now `Review`, so it no longer shadows Ratio's `Critique`.
+
+**Arithmetic through an MCP tool (setting `calculator`).** Consul's reproduce method and Quaestor both recompute arithmetic. To use an MCP calculator instead, name the tool in the user or environment configuration:
+
+```toml
+[harness.settings."user:quaestor"]
+calculator = "mcp__<server>__<tool>"
+```
+
+Set the same key under `user:consul` for Consul.
+- The tool is called with `{ "expression": "<a> <op> <b>" }`, and the first number in its reply is the value. That number is marked with one audited `trust`, because the user's configuration chose the tool.
+- With no setting, or if the tool is absent, refused, fails or gives no number, Ratio computes the value itself. The check therefore never silently disappears, and the stated result is always compared with a computed one.
+- The run records `eval.label("arithmetic", "mcp")` when the tool answered.
 
 **Role text.** Emperor and the three workers set `system_append: prompt { system ROLE }` (Ratio v0.3.0). The host keeps the engine's own system prompt, with its policy, memory and skills layers, and appends the role text after it. That replaces the earlier per-turn notice.
 

@@ -224,7 +224,12 @@ type Rechecks = { arithmetic: [Arithmetic] }
 /// Reproduce: the model only copies out the arithmetic; Ratio recomputes it, so nothing rests on
 /// the model's word. Re-running the artifact's commands waits for a sandbox (see counter-model).
 pub harness reproduce(b: Brief) -> [Finding]
-  with { context: none, tools: [], permissions: { mode: plan }, title: "consul: reproduce" }
+  with {
+    context: none,
+    tools: { need: [], want: ["mcp__*"] },
+    permissions: { mode: plan },
+    title: "consul: reproduce",
+  }
 {
   let r = model.generate_as::<Rechecks>(prompt {
     system REPRODUCE_SYSTEM
@@ -233,12 +238,8 @@ pub harness reproduce(b: Brief) -> [Finding]
   })
   var out: [Finding] = []
   for a in r.arithmetic {
-    let actual = match a.op {
-      add => a.left + a.right,
-      sub => a.left - a.right,
-      mul => a.left * a.right,
-      div => if a.right == 0.0 { a.claimed + 1.0 } else { a.left / a.right },
-    }
+    // Division by zero cannot equal any claim, so it always differs.
+    let actual = calculated(a.left, a.op, a.right).unwrap_or(a.claimed + 1.0)
     let tolerance = 0.005 * (if actual < 0.0 { -actual } else { actual }) + 0.000001
     let off = actual - a.claimed
     if off > tolerance or off < -tolerance {
@@ -246,6 +247,43 @@ pub harness reproduce(b: Brief) -> [Finding]
     }
   }
   out
+}
+
+/// The arithmetic tool, when one is configured: an MCP tool that evaluates an expression, named
+/// by the package's `calculator` setting (`[harness.settings."<package>"] calculator =
+/// "mcp__<server>__<tool>"`, user or environment configuration only). It is called with
+/// `{ "expression": "<a> <op> <b>" }` and its reply's first number is the value. With no such
+/// setting, or when the tool is absent, refused, fails or answers without a number, Ratio computes
+/// the value itself, so a check never silently disappears. Either way the stated result is
+/// compared with a computed one, never taken on the model's word.
+/// The operands are the model's copy of the arithmetic; the call only computes, and the user's
+/// configuration chose the tool.
+@allow(model_guard)
+fn calculated(left: Float, op: Op, right: Float) -> Float? {
+  if let tool = meta.setting("calculator") {
+    if tools.has(tool) {
+      let expression = "{left} {op_text(op)} {right}"
+      if let Ok { value } = result(|| tools.call_tool(tool, json.encode({ expression: expression }))) {
+        if let m = re.find(r"-?\d+(\.\d+)?([eE][-+]?\d+)?", value.text) {
+          if let v = text.parse_float(m.text) {
+            eval.label("arithmetic", "mcp")
+            return trust(v, "a number parsed from the configured calculator tool's reply")
+          }
+        }
+      }
+      log.warn("the calculator tool did not give a number; Ratio computes the value instead")
+    }
+  }
+  local_value(left, op, right)
+}
+
+fn local_value(left: Float, op: Op, right: Float) -> Float? {
+  match op {
+    add => left + right,
+    sub => left - right,
+    mul => left * right,
+    div => if right == 0.0 { none } else { left / right },
+  }
 }
 
 fn op_text(o: Op) -> Str {
@@ -314,7 +352,7 @@ pub harness grounding(b: Brief) -> [Finding]
 
 /// The line of the sources block that starts with the URL (the eval's `- url (title): text`).
 fn source_text(sources: Untrusted<Str>, link: Untrusted<Str>) -> Untrusted<Str> {
-  list.find(text.lines(sources), |l| text.contains(l, link)) ?? sources
+  list.find(text.lines(sources), text.contains(_, link)).unwrap_or(sources)
 }
 
 fn grounded(location: Untrusted<Str>, impact: Untrusted<Str>, link: Untrusted<Str>, basis: Basis, fix: Str) -> Finding {
@@ -441,7 +479,7 @@ test "plan_structure flags a vague criterion and missing order" {
     """
   let found = plan_structure(plan)
   assert_eq(list.len(found), 2)
-  assert(list.all(found, |f| f.basis is check), "structure findings are checks")
+  assert(list.all(found, _.basis is check), "structure findings are checks")
 }
 
 test "plan_structure passes a well-formed plan" {

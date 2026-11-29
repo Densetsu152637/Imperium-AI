@@ -127,7 +127,7 @@ pub fn triage(kind: ArtifactKind, f: Features, has_prior: Bool, can: Abilities) 
       Method.defeaters,
     ],
   }
-  let kept = list.filter(base, |m| keep(m, f, can))
+  let kept = [m for m in base if keep(m, f, can)]
   if has_prior { list.push(kept, Method.delta) } else { kept }
 }
 
@@ -145,7 +145,7 @@ fn keep(m: Method, f: Features, can: Abilities) -> Bool {
 /// Why each method in `all` but not in `chosen` was left out, for the run's log and metrics.
 pub fn skipped(kind: ArtifactKind, chosen: [Method], f: Features, can: Abilities) -> [Str] {
   let all = triage(kind, f, false, { commands: true, web: true, files: true })
-  let wide = list.filter(all, |m| not list.contains(chosen, m))
+  let wide = [m for m in all if not list.contains(chosen, m)]
   list.map(wide, |m| {
     let why = match m {
       precedent => "no web search in this frame, or a headless run",
@@ -233,8 +233,8 @@ pub fn cap(found: [Finding]) -> [Finding] {
 /// The verdict follows the findings: accept with no acceptance-changing finding; reject when three
 /// or more are held with high confidence, since then the approach itself is in doubt; else revise.
 pub fn verdict(findings: [Finding]) -> Verdict {
-  let blocking = list.filter(findings, |x| x.severity is acceptance_changing)
-  let certain = list.count(blocking, |x| x.confidence is high)
+  let blocking = [x for x in findings if x.severity is acceptance_changing]
+  let certain = list.count(blocking, _.confidence is high)
   if list.is_empty(blocking) {
     Verdict.accept
   } else if certain >= 3 {
@@ -246,7 +246,7 @@ pub fn verdict(findings: [Finding]) -> Verdict {
 
 /// A summary written from the findings, without a model call.
 pub fn summary(kind: ArtifactKind, findings: [Finding], methods: [Method]) -> Str {
-  let blocking = list.count(findings, |x| x.severity is acceptance_changing)
+  let blocking = list.count(findings, _.severity is acceptance_changing)
   let n = list.len(findings)
   if n == 0 {
     "No findings: the {kind_name(kind)} holds up under {list.len(methods)} methods."
@@ -275,7 +275,7 @@ pub fn tag(m: Method, raw: Untrusted<MethodFindings>, given: [Untrusted<Str>]) -
       confidence: r.confidence,
       basis: r.basis,
       fix_or_check: r.fix_or_check,
-      sources: list.filter(list.map(r.sources ?? [], |u| normal_url(u)), |u| list.contains(given, u)),
+      sources: [u for u in [normal_url(v) for v in r.sources.unwrap_or([])] if list.contains(given, u)],
     }
   })
 }
@@ -288,7 +288,7 @@ pub fn normal_url(u: Untrusted<Str>) -> Untrusted<Str> {
 
 /// The URLs cited in a text, in order, without duplicates.
 pub fn cited_urls(s: Untrusted<Str>) -> [Untrusted<Str>] {
-  list.unique(list.map(re.find_all(URL_PATTERN, s), |m| normal_url(m.text)))
+  list.unique([normal_url(m.text) for m in re.find_all(URL_PATTERN, s)])
 }
 
 /// The URLs of the given sources (the eval's `- url (title): text` lines, or any text).
@@ -303,9 +303,9 @@ pub fn location_of(artifact: Untrusted<Str>, link: Untrusted<Str>) -> Untrusted<
   for line in text.lines(artifact) {
     let t = text.trim(line)
     if let c = re.captures(r"^(Claim \d+|Step \d+|Summary|Acceptance)\b", t) {
-      label = c.groups[1] ?? label
+      label = c.groups[1].unwrap_or(label)
     } else if let c = re.captures(r"^(\d+)[.)]\s", t) {
-      label = "Step {c.groups[1] ?? ""}"
+      label = "Step {c.groups[1].unwrap_or("")}"
     }
     if text.contains(line, link) {
       return label
