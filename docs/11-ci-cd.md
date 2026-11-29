@@ -21,6 +21,18 @@ updates.
 Jobs run only when the code they check exists (detected by `scripts/ci/detect.sh`), and the
 always-running `CI gate` job fails if any job failed, so it can be the single required check.
 
+**Documentation-only changes skip the build and test jobs.** `detect.sh` lists the paths a pull
+request or merge group changes against its base (the same comparison the presence check uses) and
+sets `code=false` when every one is under `docs/`, is a Markdown file (`*.md` anywhere), is a
+`LICENSE*` file at the root, or is under `.github/ISSUE_TEMPLATE/`. Then `rust`, `deny`,
+`script-worker`, `limits`, `web`, `python`, `python-cas` and `presence-e2e` do not run; `docs`,
+`workflows`, `source branch` and the `CI gate` always do. Anything else, including
+`.github/workflows/**`, `scripts/**` and `harnesses/**`, sets `code=true`, as does a push to
+`main` or `experimental`, a base that cannot be read, an empty diff or a path git has to quote:
+the rule fails open to more checks. The gate fails only on a `failure` or `cancelled` result, so
+a skipped job passes it, and it still fails when `detect` fails. `scripts/ci/test-detect.sh`
+checks the classification on a scratch repository.
+
 | Job         | Runs when            | Does                                                          |
 | ----------- | -------------------- | ------------------------------------------------------------- |
 | `docs`      | Always               | markdownlint, relative-link check                             |

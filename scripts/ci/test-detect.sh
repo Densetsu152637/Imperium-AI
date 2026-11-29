@@ -69,3 +69,42 @@ expect "the media job ignores the CAS sidecar" false "$(output python)"
 mkdir -p sidecars/media
 printf '[project]\n' > sidecars/media/pyproject.toml
 expect "the media sidecar" true "$(output python)"
+
+# The code output: a pull request or merge group whose every changed path is documentation skips
+# the build and test jobs; anything else, a push, or a diff that cannot be read runs them.
+code() {
+  local out
+  out="$(mktemp)"
+  EVENT_NAME="$2" DIFF_BASE="$1" GITHUB_OUTPUT="$out" bash "$detect"
+  sed -n 's/^code=//p' "$out"
+  rm -f "$out"
+}
+# changes "what" want event path... : commit the paths on top of the current head, then check.
+changes() {
+  local what="$1" want="$2" event="$3" before
+  shift 3
+  before="$(git rev-parse HEAD)"
+  for path in "$@"; do
+    mkdir -p "$(dirname "$path")"
+    printf 'x%s\n' "$RANDOM" >> "$path"
+  done
+  git add -A
+  git commit -qm "$what"
+  expect "$what" "$want" "$(code "$before" "$event")"
+}
+git add -A
+git commit -qm sidecars
+changes "docs and markdown only" false pull_request docs/a.md docs/plans/b.md README.md crates/x/README.md
+changes "a licence and an issue template" false pull_request LICENSE LICENSE-MIT .github/ISSUE_TEMPLATE/bug.yml
+changes "a non-markdown file under docs" false pull_request docs/diagram.svg
+changes "docs only in a merge group" false merge_group docs/a.md
+changes "docs only on a push" true push docs/a.md
+changes "docs and a source file" true pull_request docs/a.md crates/imperium-core/src/lib.rs
+changes "a workflow" true pull_request .github/workflows/ci.yml
+changes "a script" true pull_request scripts/ci/detect.sh
+changes "a harness" true pull_request harnesses/x/harness.toml
+changes "a workflow notes file is not an issue template" true pull_request .github/workflows/notes.txt
+changes "a text file at the top" true pull_request notes.txt
+expect "docs only with an unreadable base" true "$(code deadbeefdeadbeefdeadbeefdeadbeefdeadbeef pull_request)"
+expect "docs only with no base" true "$(code "" pull_request)"
+expect "an empty diff" true "$(code "$(git rev-parse HEAD)" pull_request)"

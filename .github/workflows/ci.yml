@@ -23,6 +23,7 @@ jobs:
       python: ${{ steps.detect.outputs.python }}
       python_cas: ${{ steps.detect.outputs.python_cas }}
       presence: ${{ steps.detect.outputs.presence }}
+      code: ${{ steps.detect.outputs.code }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,6 +33,7 @@ jobs:
         run: bash scripts/ci/test-detect.sh
       - id: detect
         env:
+          EVENT_NAME: ${{ github.event_name }}
           DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
         run: bash scripts/ci/detect.sh
 
@@ -63,7 +65,7 @@ jobs:
 
   rust:
     needs: detect
-    if: needs.detect.outputs.rust == 'true'
+    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -89,7 +91,7 @@ jobs:
 
   web:
     needs: detect
-    if: needs.detect.outputs.web == 'true'
+    if: needs.detect.outputs.web == 'true' && needs.detect.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -106,7 +108,7 @@ jobs:
 
   python:
     needs: detect
-    if: needs.detect.outputs.python == 'true'
+    if: needs.detect.outputs.python == 'true' && needs.detect.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -119,7 +121,7 @@ jobs:
   # The CAS sidecar's limits and sandbox are per OS, so its checks run on all three.
   python-cas:
     needs: detect
-    if: needs.detect.outputs.python_cas == 'true'
+    if: needs.detect.outputs.python_cas == 'true' && needs.detect.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -137,14 +139,14 @@ jobs:
   # Plugin approval end to end with the OS presence check, only when the change touches it.
   presence-e2e:
     needs: detect
-    if: needs.detect.outputs.presence == 'true'
+    if: needs.detect.outputs.presence == 'true' && needs.detect.outputs.code == 'true'
     uses: ./.github/workflows/presence-e2e.yml
 
   # Supply chain (docs/plans/code-mode.md, C1): advisories, licences and sources by cargo-deny, and
   # the Monty pin agreeing across runtimes/monty.env, the manifests and Cargo.lock.
   deny:
     needs: detect
-    if: needs.detect.outputs.rust == 'true'
+    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -162,7 +164,7 @@ jobs:
   # job names them, adds the arm runner, and records the cold start and size measurements.
   script-worker:
     needs: detect
-    if: needs.detect.outputs.rust == 'true'
+    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -195,7 +197,7 @@ jobs:
   # step summary. The `rust` job runs the same tests without the subtree (the Linux fallback).
   limits:
     needs: detect
-    if: needs.detect.outputs.rust == 'true'
+    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
