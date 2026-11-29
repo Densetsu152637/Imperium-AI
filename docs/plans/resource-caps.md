@@ -950,7 +950,7 @@ the docs it changes. Every CI test of a cap uses the bounded probes of goal 9.
 
     | Check | Linux, cgroup | Linux, fallback | Windows, job |
     | --- | --- | --- | --- |
-    | alloc bomb, 256 MiB cap, 64 MiB steps | stopped by `oom.group`, peak 256 MiB | refused by `RLIMIT_DATA` at 192 MiB | stopped, `PeakJobMemoryUsed` 1.2 to 1.25 MiB over the limit |
+    | alloc bomb, 256 MiB cap, 64 MiB steps | stopped by `oom.group`, peak 256 MiB | refused by `RLIMIT_DATA` at 192 MiB | stopped, `PeakJobMemoryUsed` 1.2 to 2.5 MiB over the limit |
     | tree of two 192 MiB holders, 256 MiB cap | n/a | stopped by the 250 ms poll, sampled peak 291 MiB | n/a |
     | fork bomb | stopped at 256 tasks | n/a | stopped at 32 processes (sampled peak 31) |
     | four-thread spin, 25% cap, 3 s | 25.5% of the machine | not enforced (reported) | 28.5% (hard cap in a nested job works) |
@@ -981,9 +981,10 @@ the docs it changes. Every CI test of a cap uses the bounded probes of goal 9.
     (or `PROC_THREAD_ATTRIBUTE_JOB_LIST` for hot sites such as hooks) before hooks spawn through
     units, and stage 8 measures it. A3 holds: every suspended process had exactly one thread,
     and a spawn refuses to resume any other count.
-  - **The job's peak tolerance.** The Windows alloc check allows 2 MiB over the cap, documented
-    in the test: the limit is checked per commit request, while the peak also counts kernel
-    charges made without one. A limit that let one more 64 MiB step through still fails.
+  - **The job's peak tolerance.** The Windows alloc check allows 8 MiB over the cap (1.2 to
+    2.5 MiB seen), documented in the test: the limit is checked per commit request, while the
+    peak also counts kernel charges made without one. A limit that let one more 64 MiB step
+    through still fails.
   - **macOS.** The 100 ms poll's overshoot is printed by the alloc test (`MEASURE alloc`); the
     test bounds it at three 64 MiB steps. The value lands in the job summary of the `limits`
     job.
