@@ -888,9 +888,12 @@ The checkpoints are also what a session's changes are reviewed against
   them. *Push-time* keys, checked before pushing and opening a pull request, add:
   `core.hooksPath`, `core.sshCommand`, `core.gitProxy`, `core.askPass`, `core.fsmonitor`,
   `core.alternateRefsCommand`, `credential.*`, `remote.*.receivepack`, `remote.*.uploadpack`,
-  `remote.*.vcs`, `url.*.insteadOf`, `url.*.pushInsteadOf`, and `protocol.*`. Each would make
+  `remote.*.vcs`, `remote.*.proxy`, `remote.*.proxyAuthMethod`, `url.*.insteadOf`,
+  `url.*.pushInsteadOf`, `protocol.*`, and every `http.*` key (proxy, TLS verification and CA,
+  name resolution, extra headers and cookies all route or expose the push). Each would make
   git run a program or reach a place the repository chose; Imperium runs nothing a repository's
-  config names, so these are done from a terminal. Your
+  config names, so these are done from a terminal. A harmless local `http.*` key such as
+  `http.postBuffer` is refused too: push such a repository from a terminal. Your
   global and system config (Git LFS, signing, credential helpers) apply as usual. Every git call
   the daemon makes for checkpoints and the review also sets `GIT_NO_LAZY_FETCH=1` and
   `GIT_ALLOW_PROTOCOL=none` (the push names its own network list), so a partial clone never
