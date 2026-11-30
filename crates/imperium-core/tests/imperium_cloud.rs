@@ -22,6 +22,7 @@ const MODEL: &str = "anthropic/claude-test";
 async fn pass_through(
     fake: Arc<imperium_cloud_fake::FakeCloud>,
     conflict_micro: Option<i64>,
+    strip_usage_after_first: bool,
 ) -> String {
     let upstream = fake.url();
     let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -33,10 +34,8 @@ async fn pass_through(
             let (fake, first) = (Arc::clone(&fake), Arc::clone(&first));
             async move {
                 // The gateway already ran and charged this call's id: its answer is lost.
-                if let (Some(micro), true) = (
-                    conflict_micro,
-                    first.swap(false, std::sync::atomic::Ordering::SeqCst),
-                ) {
+                let is_first = first.swap(false, std::sync::atomic::Ordering::SeqCst);
+                if let (Some(micro), true) = (conflict_micro, is_first) {
                     let id = headers["imperium-request-id"].to_str().unwrap().to_string();
                     fake.script_request_id(
                         fake.test_key(),
@@ -68,7 +67,25 @@ async fn pass_through(
                         );
                     }
                 }
-                (status, out, reply.bytes().await.unwrap())
+                let mut answer = reply.bytes().await.unwrap();
+                if strip_usage_after_first && !is_first {
+                    // The stream ends with no usage chunk: a charged call of unknown cost.
+                    let text = String::from_utf8_lossy(&answer).into_owned();
+                    let kept: Vec<&str> = text
+                        .split(
+                            "
+
+",
+                        )
+                        .filter(|event| !event.contains("\"usage\""))
+                        .collect();
+                    answer = Bytes::from(kept.join(
+                        "
+
+",
+                    ));
+                }
+                (status, out, answer)
             }
         }),
     );
@@ -222,7 +239,7 @@ fn cloud_config(origin: &str, extra: &str) -> String {
 #[tokio::test]
 async fn a_session_runs_on_the_gateway_and_budgets_count_its_charge() {
     let fake = Arc::new(imperium_cloud_fake::FakeCloud::start().await);
-    let origin = pass_through(Arc::clone(&fake), None).await;
+    let origin = pass_through(Arc::clone(&fake), None, false).await;
     imperium_api::cloud_host::allow_test_origin(&origin);
     let config = cloud_config(
         &origin,
@@ -300,7 +317,7 @@ async fn with_no_imperium_endpoint_a_full_session_connects_to_nothing() {
 #[tokio::test]
 async fn a_charge_that_comes_with_a_failure_is_booked() {
     let fake = Arc::new(imperium_cloud_fake::FakeCloud::start().await);
-    let origin = pass_through(Arc::clone(&fake), None).await;
+    let origin = pass_through(Arc::clone(&fake), None, false).await;
     imperium_api::cloud_host::allow_test_origin(&origin);
     fake.script_chat(imperium_cloud_fake::ChatFailure::MidStream {
         after_chunks: 1,
@@ -318,7 +335,7 @@ async fn a_charge_that_comes_with_a_failure_is_booked() {
 #[tokio::test]
 async fn a_charged_conflict_that_uses_up_a_budget_is_not_retried() {
     let fake = Arc::new(imperium_cloud_fake::FakeCloud::start().await);
-    let origin = pass_through(Arc::clone(&fake), Some(5_000)).await;
+    let origin = pass_through(Arc::clone(&fake), Some(5_000), false).await;
     imperium_api::cloud_host::allow_test_origin(&origin);
     let config = cloud_config(&origin, &endpoint_budget("block", 0.004));
     let mut daemon = daemon(&config, Some(fake.test_key().expose_secret()));
@@ -337,7 +354,7 @@ async fn a_charged_conflict_that_uses_up_a_budget_is_not_retried() {
 #[tokio::test]
 async fn a_charged_conflict_under_budget_is_retried_once_with_a_new_id() {
     let fake = Arc::new(imperium_cloud_fake::FakeCloud::start().await);
-    let origin = pass_through(Arc::clone(&fake), Some(5_000)).await;
+    let origin = pass_through(Arc::clone(&fake), Some(5_000), false).await;
     imperium_api::cloud_host::allow_test_origin(&origin);
     let config = cloud_config(&origin, &endpoint_budget("block", 1.0));
     let mut daemon = daemon(&config, Some(fake.test_key().expose_secret()));
@@ -405,4 +422,36 @@ async fn an_openai_endpoint_naming_the_cloud_key_is_refused_and_sends_nothing() 
     );
     assert!(daemon.state.resolve_model(Some("router:m")).is_err());
     assert!(fake.requests().is_empty());
+}
+
+/// A charged conflict (booked through the gate, no event) and a call with no readable charge (a
+/// zero-token event of unknown cost) in one session are each booked exactly once, at their own
+/// amount: nothing skips or doubles either.
+#[tokio::test]
+async fn a_conflict_and_an_unknown_cost_call_are_each_booked_once() {
+    let fake = Arc::new(imperium_cloud_fake::FakeCloud::start().await);
+    let origin = pass_through(Arc::clone(&fake), Some(5_000), true).await;
+    imperium_api::cloud_host::allow_test_origin(&origin);
+    let config = cloud_config(&origin, &endpoint_budget("warn", 1.0));
+    let mut daemon = daemon(&config, Some(fake.test_key().expose_secret()));
+    try_turn(&mut daemon, 2).await.unwrap();
+    // The conflict's 0.005 once, and the retry (no usage chunk) adds a call but no cost.
+    assert!((used_cost(&mut daemon, 0.005).await - 0.005).abs() < 1e-9);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let status = call(&mut daemon.connection, 91, "budgets.get", json!({}));
+    assert!((status["status"][0]["cost_usd_used"].as_f64().unwrap() - 0.005).abs() < 1e-9);
+    let usage = call(
+        &mut daemon.connection,
+        92,
+        "budgets.usage",
+        json!({"days": 1}),
+    );
+    let model = usage["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key"] == format!("imperium:{MODEL}"))
+        .expect("a row for the model")
+        .clone();
+    assert_eq!(model["calls"], 2, "{model}");
 }

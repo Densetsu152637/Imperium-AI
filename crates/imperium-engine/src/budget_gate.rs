@@ -30,7 +30,10 @@ pub trait BudgetGate: std::fmt::Debug + Send + Sync {
     /// Books a charge the Imperium Cloud gateway made that no completed call reports (a charged
     /// conflict): `cost` in `currency` (`AUD` or `USD`), or `None` for a charge of unknown amount,
     /// against `spec`. It counts at once, so the very next [`BudgetGate::check`] sees it, and the
-    /// `model_call_completed` event the caller emits for the display is not booked a second time.
-    /// A gate that keeps no accounts leaves this as it is.
-    fn record_charge(&self, _spec: &str, _cost: Option<f64>, _currency: Option<&str>) {}
+    /// caller then emits no `model_call_completed` for it. Returns whether the gate booked it; a
+    /// gate that keeps no accounts leaves this as it is (`false`), and the caller books the
+    /// charge through the event stream instead.
+    fn record_charge(&self, _spec: &str, _cost: Option<f64>, _currency: Option<&str>) -> bool {
+        false
+    }
 }

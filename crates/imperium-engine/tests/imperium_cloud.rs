@@ -25,9 +25,17 @@ const MODEL: &str = "anthropic/claude-test";
 /// A session always offers its built-in tools, and the fake answers a request that offers tools
 /// with a call to the first of them. So the model reaches the fake through a pass-through that
 /// keeps only the tool named `keep` (or none), which leaves the fake's own behaviour untouched.
-async fn gateway(keep: Option<&'static str>) -> (FakeCloud, ResolvedModel) {
-    let fake = FakeCloud::start().await;
-    let origin = pass_through(fake.url(), keep).await;
+async fn gateway(keep: Option<&'static str>) -> (Arc<FakeCloud>, ResolvedModel) {
+    gateway_with(keep, None).await
+}
+
+/// [`gateway`] where the gateway already ran and charged the first request's id (`conflict_micro`).
+async fn gateway_with(
+    keep: Option<&'static str>,
+    conflict_micro: Option<i64>,
+) -> (Arc<FakeCloud>, ResolvedModel) {
+    let fake = Arc::new(FakeCloud::start().await);
+    let origin = pass_through(Arc::clone(&fake), keep, conflict_micro).await;
     imperium_api::cloud_host::allow_test_origin(&origin);
     let model = ResolvedModel {
         spec: format!("imperium:{MODEL}"),
@@ -48,15 +56,33 @@ async fn gateway(keep: Option<&'static str>) -> (FakeCloud, ResolvedModel) {
 
 /// A server that forwards every request to `upstream` with its headers (the request id among
 /// them) and its body, less the tools other than `keep`; returns its origin.
-async fn pass_through(upstream: String, keep: Option<&'static str>) -> String {
+async fn pass_through(
+    fake: Arc<FakeCloud>,
+    keep: Option<&'static str>,
+    conflict_micro: Option<i64>,
+) -> String {
     use axum::body::Bytes;
     use axum::http::{HeaderMap, HeaderName, StatusCode};
+    let upstream = fake.url();
+    let first = Arc::new(AtomicUsize::new(0));
     let http = reqwest::Client::new();
     let app = Router::new().route(
         "/v1/chat/completions",
         post(move |headers: HeaderMap, body: Bytes| {
             let (http, upstream) = (http.clone(), upstream.clone());
+            let (fake, first) = (Arc::clone(&fake), Arc::clone(&first));
             async move {
+                if let (Some(micro), 0) = (conflict_micro, first.fetch_add(1, Ordering::SeqCst)) {
+                    let id = headers["imperium-request-id"].to_str().unwrap().to_string();
+                    fake.script_request_id(
+                        fake.test_key(),
+                        &id,
+                        imperium_cloud_fake::IdState::Charged(imperium_cloud_api::error::Charge {
+                            cost_micro: micro,
+                            currency: imperium_cloud_api::currency::Currency::Usd,
+                        }),
+                    );
+                }
                 let mut json: Value = serde_json::from_slice(&body).unwrap();
                 let kept: Vec<Value> = json["tools"]
                     .as_array()
@@ -162,6 +188,7 @@ fn spawn(
     escalation_attempts: u32,
     tools: Vec<Arc<dyn ToolProvider>>,
     max_steps: u32,
+    gate: Option<Arc<dyn imperium_engine::BudgetGate>>,
 ) -> Session {
     Session::spawn(SessionConfig {
         id: "cloud".into(),
@@ -189,7 +216,7 @@ fn spawn(
         max_steps,
         background: None,
         checkpoints: None,
-        budget_gate: None,
+        budget_gate: gate,
         auto_compact: false,
         auto_compact_at: None,
         attended: true,
@@ -263,7 +290,7 @@ async fn run_turn(session: &Session, message: &str, stop_after_tool: bool) -> Tu
 async fn a_session_on_an_imperium_model_streams_text_and_records_the_gateways_charge() {
     let (fake, model) = gateway(None).await;
     let dir = tempfile::tempdir().unwrap();
-    let session = spawn(&dir, model, Vec::new(), 0, Vec::new(), 5);
+    let session = spawn(&dir, model, Vec::new(), 0, Vec::new(), 5, None);
     let turn = run_turn(&session, "say hello", false).await;
     assert_eq!(turn.failure, None);
     assert_eq!(turn.text, "Hello from the Imperium fake.");
@@ -294,6 +321,7 @@ async fn a_session_on_an_imperium_model_runs_a_tool() {
         0,
         vec![Arc::clone(&echo) as Arc<dyn ToolProvider>],
         3,
+        None,
     );
     let turn = run_turn(&session, "use the tool", true).await;
     assert_eq!(turn.failure, None);
@@ -309,7 +337,7 @@ async fn the_engines_retry_after_a_503_uses_a_new_request_id() {
     let (fake, model) = gateway(None).await;
     fake.script_chat(ChatFailure::Unavailable);
     let dir = tempfile::tempdir().unwrap();
-    let session = spawn(&dir, model, Vec::new(), 0, Vec::new(), 5);
+    let session = spawn(&dir, model, Vec::new(), 0, Vec::new(), 5, None);
     let turn = run_turn(&session, "say hello", false).await;
     assert_eq!(turn.failure, None, "{turn:?}");
     assert_eq!(turn.text, "Hello from the Imperium fake.");
@@ -386,7 +414,15 @@ async fn a_402_is_a_budget_stop_that_no_escalation_works_around() {
         ),
     ];
     let dir = tempfile::tempdir().unwrap();
-    let session = spawn(&dir, plain("fake:model", root), catalog, 1, Vec::new(), 5);
+    let session = spawn(
+        &dir,
+        plain("fake:model", root),
+        catalog,
+        1,
+        Vec::new(),
+        5,
+        None,
+    );
     let mut events = session.subscribe();
     session.send("delegate".into()).unwrap();
     let mut notices = Vec::new();
@@ -446,9 +482,93 @@ async fn a_402_on_the_root_ends_the_turn_with_a_budget_message() {
     let (fake, model) = gateway(None).await;
     fake.script_chat(ChatFailure::CapExceeded);
     let dir = tempfile::tempdir().unwrap();
-    let session = spawn(&dir, model, Vec::new(), 1, Vec::new(), 5);
+    let session = spawn(&dir, model, Vec::new(), 1, Vec::new(), 5, None);
     let turn = run_turn(&session, "say hello", false).await;
     let failure = turn.failure.expect("the turn failed");
     assert!(failure.contains("spending cap is used up"), "{failure}");
     assert_eq!(fake.requests_to("/v1/chat/completions").len(), 1);
+}
+
+/// A gate that keeps accounts: counts what it is asked to book, and says it booked it.
+#[derive(Debug, Default)]
+struct Books {
+    charges: Mutex<Vec<Option<f64>>>,
+}
+
+impl imperium_engine::BudgetGate for Books {
+    fn check(&self, _spec: &str) -> imperium_engine::BudgetVerdict {
+        imperium_engine::BudgetVerdict::Go
+    }
+
+    fn confirm(&self, _key: &str) {}
+
+    fn record_charge(&self, _spec: &str, cost: Option<f64>, _currency: Option<&str>) -> bool {
+        self.charges.lock().unwrap().push(cost);
+        true
+    }
+}
+
+/// A gate that keeps no accounts leaves `record_charge` as it is.
+#[derive(Debug)]
+struct NoBooks;
+
+impl imperium_engine::BudgetGate for NoBooks {
+    fn check(&self, _spec: &str) -> imperium_engine::BudgetVerdict {
+        imperium_engine::BudgetVerdict::Go
+    }
+
+    fn confirm(&self, _key: &str) {}
+}
+
+/// A charged conflict is booked once: through a gate that keeps accounts (and then the turn
+/// shows a notice and emits no charge event), or through the event when the gate does not.
+#[tokio::test]
+async fn a_charged_conflict_is_booked_through_the_gate_or_the_event_never_both() {
+    for with_books in [true, false] {
+        let (fake, model) = gateway_with(None, Some(5_000)).await;
+        let books = Arc::new(Books::default());
+        let gate: Arc<dyn imperium_engine::BudgetGate> = if with_books {
+            Arc::clone(&books) as Arc<dyn imperium_engine::BudgetGate>
+        } else {
+            Arc::new(NoBooks)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let session = spawn(&dir, model, Vec::new(), 0, Vec::new(), 5, Some(gate));
+        let mut events = session.subscribe();
+        session.send("say hello".into()).unwrap();
+        let mut zero_token_costs = Vec::new();
+        let mut notices = Vec::new();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(20), events.recv())
+                .await
+                .expect("an event within 20 s")
+                .unwrap();
+            match event.event {
+                SessionEvent::ModelCallCompleted {
+                    usage, cost_usd, ..
+                } if usage.prompt_tokens == 0 && usage.completion_tokens == 0 => {
+                    zero_token_costs.push(cost_usd);
+                }
+                SessionEvent::Notice { message } => notices.push(message),
+                SessionEvent::TurnCompleted { cost_usd, .. } => {
+                    // The failed attempt's 0.005 and the call's 0.0015.
+                    assert!((cost_usd.unwrap() - 0.0065).abs() < 1e-9, "{cost_usd:?}");
+                    break;
+                }
+                SessionEvent::TurnFailed { message } => panic!("{message}"),
+                _ => {}
+            }
+        }
+        assert_eq!(fake.requests_to("/v1/chat/completions").len(), 2);
+        if with_books {
+            assert_eq!(books.charges.lock().unwrap().as_slice(), [Some(0.005)]);
+            assert!(zero_token_costs.is_empty(), "{zero_token_costs:?}");
+            assert!(
+                notices.iter().any(|notice| notice.contains("US$0.005")),
+                "{notices:?}"
+            );
+        } else {
+            assert_eq!(zero_token_costs, [Some(0.005)]);
+        }
+    }
 }

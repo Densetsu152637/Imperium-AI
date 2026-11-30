@@ -133,10 +133,6 @@ pub struct BudgetBook {
     /// Sessions whose calls count under a source (an entry point) for now, with how many
     /// holders tagged them: an auto-fix wake's turn, or a session auto-fix started.
     sources: Mutex<HashMap<String, (String, u32)>>,
-    /// Sessions' charge events already booked straight through the gate
-    /// ([`imperium_engine::BudgetGate::record_charge`]), by how many are still to come through
-    /// the event stream, which skips them.
-    booked_events: Mutex<HashMap<String, u32>>,
 }
 
 /// What an admitted call is expected to use until it is recorded.
@@ -177,27 +173,6 @@ impl BudgetBook {
             environment_limits: Mutex::default(),
             next_reservation: std::sync::atomic::AtomicU64::new(1),
             sources: Mutex::default(),
-            booked_events: Mutex::default(),
-        }
-    }
-
-    /// Notes that one charge event of `session_id` was booked already.
-    pub(crate) fn expect_booked_event(&self, session_id: &str) {
-        *lock(&self.booked_events)
-            .entry(session_id.to_string())
-            .or_insert(0) += 1;
-    }
-
-    /// Whether the next charge event of `session_id` was booked already (and so is not booked
-    /// again); consumes the note.
-    pub(crate) fn take_booked_event(&self, session_id: &str) -> bool {
-        let mut booked = lock(&self.booked_events);
-        match booked.get_mut(session_id) {
-            Some(count) if *count > 0 => {
-                *count -= 1;
-                true
-            }
-            _ => false,
         }
     }
 
@@ -762,13 +737,6 @@ pub(crate) fn watch_session(
             let Some(state) = daemon.upgrade() else {
                 return;
             };
-            // A charge the turn booked through the gate before it emitted this event.
-            if usage.prompt_tokens == 0
-                && usage.completion_tokens == 0
-                && state.budgets().take_booked_event(&session_id)
-            {
-                continue;
-            }
             // A wake's turn, or a session auto-fix started, counts under its source too.
             let call = CallUsage {
                 environment_id: environment_id.clone(),
@@ -1086,9 +1054,9 @@ impl imperium_engine::BudgetGate for CallGate {
         }
     }
 
-    fn record_charge(&self, spec: &str, cost: Option<f64>, currency: Option<&str>) {
+    fn record_charge(&self, spec: &str, cost: Option<f64>, currency: Option<&str>) -> bool {
         let Some(state) = self.state.upgrade() else {
-            return;
+            return false;
         };
         let environment_id = state
             .session(&self.session_id)
@@ -1101,9 +1069,8 @@ impl imperium_engine::BudgetGate for CallGate {
             cost_usd: cost,
             currency: currency.map(str::to_string),
         };
-        // The event that follows must not book it again.
-        state.budgets().expect_booked_event(&self.session_id);
         record(&state, &call, Some(&self.session_id));
+        true
     }
 
     fn remaining_usd(&self, spec: &str) -> Option<f64> {
@@ -1475,7 +1442,6 @@ mod tests {
             environment_limits: Mutex::default(),
             next_reservation: std::sync::atomic::AtomicU64::new(1),
             sources: Mutex::default(),
-            booked_events: Mutex::default(),
             inner: Mutex::new((
                 settings(vec![Budget {
                     id: "router".into(),
@@ -1514,7 +1480,6 @@ mod tests {
             environment_limits: Mutex::default(),
             next_reservation: std::sync::atomic::AtomicU64::new(1),
             sources: Mutex::default(),
-            booked_events: Mutex::default(),
             inner: Mutex::new((
                 settings(vec![
                     weekly_env(100, BudgetAction::Ask),
@@ -1586,7 +1551,6 @@ mod tests {
             environment_limits: Mutex::default(),
             next_reservation: std::sync::atomic::AtomicU64::new(1),
             sources: Mutex::default(),
-            booked_events: Mutex::default(),
             inner: Mutex::new((
                 settings(vec![
                     cost_budget("wide", 10.0, BudgetAction::Ask),
@@ -1623,7 +1587,6 @@ mod tests {
             environment_limits: Mutex::default(),
             next_reservation: std::sync::atomic::AtomicU64::new(1),
             sources: Mutex::default(),
-            booked_events: Mutex::default(),
             inner: Mutex::new((
                 settings(vec![cost_budget("asks", 1.0, BudgetAction::Ask)]),
                 Ledger::default(),
@@ -1638,7 +1601,6 @@ mod tests {
             environment_limits: Mutex::default(),
             next_reservation: std::sync::atomic::AtomicU64::new(1),
             sources: Mutex::default(),
-            booked_events: Mutex::default(),
             inner: Mutex::new((
                 settings(vec![cost_budget("warns", 1.0, BudgetAction::Warn)]),
                 Ledger::default(),
@@ -1725,7 +1687,6 @@ mod tests {
             environment_limits: Mutex::default(),
             next_reservation: std::sync::atomic::AtomicU64::new(1),
             sources: Mutex::default(),
-            booked_events: Mutex::default(),
             inner: Mutex::new((
                 settings(vec![Budget {
                     id: "api-cap".into(),

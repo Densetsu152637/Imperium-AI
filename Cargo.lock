@@ -2835,6 +2835,7 @@ dependencies = [
  "chrono",
  "getrandom 0.4.3",
  "imperium-api",
+ "imperium-cloud-api",
  "imperium-cloud-fake",
  "imperium-config",
  "imperium-engine",

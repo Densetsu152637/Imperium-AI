@@ -150,6 +150,25 @@ impl Charged {
     pub fn amount(&self) -> f64 {
         self.micro as f64 / 1_000_000.0
     }
+
+    /// The amount as a person reads it: the symbol, whole units and at least two decimals
+    /// (`A$25.00`, `US$0.0015`); never a bare `$`.
+    pub fn display(&self) -> String {
+        let magnitude = self.micro.unsigned_abs();
+        let fraction = format!("{:06}", magnitude % 1_000_000);
+        let trimmed = fraction.trim_end_matches('0');
+        let decimals = if trimmed.len() < 2 {
+            &fraction[..2]
+        } else {
+            trimmed
+        };
+        let sign = if self.micro < 0 { "-" } else { "" };
+        format!(
+            "{sign}{}{}.{decimals}",
+            self.currency.symbol(),
+            magnitude / 1_000_000
+        )
+    }
 }
 
 impl Usage {
@@ -184,6 +203,14 @@ impl Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_charge_is_shown_with_its_currency_symbol() {
+        let shown = |micro, currency| Charged { micro, currency }.display();
+        assert_eq!(shown(25_000_000, BillingCurrency::Aud), "A$25.00");
+        assert_eq!(shown(1_500, BillingCurrency::Usd), "US$0.0015");
+        assert_eq!(shown(-1_500_000, BillingCurrency::Aud), "-A$1.50");
+    }
 
     #[test]
     fn messages_serialise_in_the_chat_completions_format() {
