@@ -241,7 +241,14 @@ pub fn redact(text: &str) -> Cow<'_, str> {
             }
             copied = end;
         }
-        search = end.max(start);
+        // After a masked run, carry on past it. After a run too short to mask, carry on just past
+        // this prefix's first byte, so a prefix that begins inside it (`imk_live_imk_live_{key}`)
+        // is still found.
+        search = if run >= MIN_MASKED_RUN {
+            end
+        } else {
+            found + 1
+        };
     }
     if copied == 0 {
         return Cow::Borrowed(text);
@@ -524,6 +531,9 @@ mod tests {
             format!("{live}{test}{live}"),
             format!("{partial}{live}"),
             format!("a {test}{partial}{live} z"),
+            format!("{LIVE_PREFIX}{live}"),
+            format!("{TEST_PREFIX}{live}"),
+            format!("{LIVE_PREFIX}{TEST_PREFIX}{test}"),
         ] {
             let shown = redact(&text);
             assert!(hides_the_body(&shown), "{shown}");
