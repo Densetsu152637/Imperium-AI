@@ -1483,6 +1483,7 @@ impl ChatClient for Recorder {
                     completion_tokens: 1,
                     cached_tokens: 0,
                     charged: None,
+                    cost_unknown: false,
                 }),
                 finish_reason: Some("stop".into()),
                 ..Completion::default()
@@ -1954,6 +1955,7 @@ impl ChatClient for WritesThroughProxy {
                     completion_tokens: 1,
                     cached_tokens: 0,
                     charged: None,
+                    cost_unknown: false,
                 }),
                 finish_reason: Some("stop".into()),
                 ..Completion::default()

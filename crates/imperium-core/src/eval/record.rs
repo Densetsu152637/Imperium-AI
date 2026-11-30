@@ -312,5 +312,6 @@ fn estimate(messages: &[ChatMessage], completion: &Completion) -> Usage {
         completion_tokens: (reply_chars / 4) as u64,
         cached_tokens: 0,
         charged: None,
+        cost_unknown: false,
     }
 }

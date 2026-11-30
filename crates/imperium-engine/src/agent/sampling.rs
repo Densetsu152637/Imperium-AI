@@ -100,6 +100,7 @@ impl Agent {
             completion_tokens: (completion.text.chars().count() as u64).div_ceil(4),
             cached_tokens: 0,
             charged: None,
+            cost_unknown: false,
         });
         self.emit(SessionEvent::ModelCallCompleted {
             model: self.model.spec.clone(),

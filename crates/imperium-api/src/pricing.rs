@@ -42,6 +42,7 @@ mod tests {
             completion_tokens: 100_000,
             cached_tokens: 400_000,
             charged: None,
+            cost_unknown: false,
         };
         // 600k × $2 + 400k × $0.5 + 100k × $10, per million.
         assert!((pricing.cost_usd(&usage) - 2.4).abs() < 1e-9);

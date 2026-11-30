@@ -163,6 +163,7 @@ async fn handle(api: &ApiState, body: &[u8]) -> Result<Response, ApiError> {
         completion_tokens: client_cap.unwrap_or(DEFAULT_REPLY_RESERVE),
         cached_tokens: 0,
         charged: None,
+        cost_unknown: false,
     };
     let reservation = budgets::reserve_api_call(
         &daemon,
@@ -437,6 +438,7 @@ impl Call {
             completion_tokens: (reply_chars as u64).div_ceil(3),
             cached_tokens: 0,
             charged: None,
+            cost_unknown: false,
         });
         budgets::record(
             &self.daemon,
@@ -619,6 +621,7 @@ fn read_usage(value: &Value) -> Option<Usage> {
                 .and_then(|details| details.get("cached_tokens")),
         ),
         charged: None,
+        cost_unknown: false,
     })
 }
 
@@ -724,6 +727,7 @@ mod tests {
                 completion_tokens: 5,
                 cached_tokens: 10,
                 charged: None,
+                cost_unknown: false,
             })
         );
         assert_eq!(read_usage(&json!({"choices": [], "usage": null})), None);

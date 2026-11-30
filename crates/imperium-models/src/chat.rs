@@ -609,6 +609,7 @@ impl Assembler {
                     .prompt_tokens_details
                     .map_or(0, |details| details.cached_tokens),
                 charged,
+                cost_unknown: false,
             });
         }
         let Some(choice) = chunk.choices.into_iter().next() else {
@@ -759,6 +760,7 @@ mod tests {
                 completion_tokens: 5,
                 cached_tokens: 4,
                 charged: None,
+                cost_unknown: false,
             })
         );
     }

@@ -672,3 +672,42 @@ async fn a_changed_base_url_sends_nothing_and_no_key() {
         "no request, so no key, reached it"
     );
 }
+
+/// A `200` stream whose usage carries a cost in a currency this client cannot read, or no usage
+/// at all, left the charge unknown: it is marked, never read as free.
+#[tokio::test]
+async fn a_successful_stream_with_no_readable_charge_is_marked_cost_unknown() {
+    let hello = r#"data: {"choices":[{"delta":{"content":"hi"}}]}"#;
+    let bodies: [&'static str; 3] = [
+        Box::leak(
+            format!(
+                "{hello}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                r#"{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"cost_micro":5,"currency":"EUR"}}"#
+            )
+            .into_boxed_str(),
+        ),
+        Box::leak(format!("{hello}\n\ndata: [DONE]\n\n").into_boxed_str()),
+        Box::leak(
+            format!(
+                "{hello}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                r#"{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#
+            )
+            .into_boxed_str(),
+        ),
+    ];
+    for body in bodies {
+        let endpoint = answering(200, body, Arc::new(AtomicU64::new(0))).await;
+        let client = ImperiumClient::with_options(endpoint, quick());
+        let completion = ask(&client, &[], None).await.unwrap();
+        let usage = completion.usage.expect("usage is always present");
+        assert_eq!(usage.charged, None, "{body}");
+        assert!(usage.cost_unknown, "{body}");
+        assert_eq!(usage.cost(None), None, "unknown is not zero: {body}");
+    }
+    // A readable charge is not marked.
+    let fake = fake().await;
+    let client = client(&fake, quick());
+    let usage = ask(&client, &[], None).await.unwrap().usage.unwrap();
+    assert!(!usage.cost_unknown);
+    assert_eq!(usage.charged, Some(usd(1_500)));
+}

@@ -81,6 +81,7 @@ impl ChatClient for Script {
                     completion_tokens: 1,
                     cached_tokens: 0,
                     charged: None,
+                    cost_unknown: false,
                 }),
                 finish_reason: Some("stop".into()),
                 ..Completion::default()

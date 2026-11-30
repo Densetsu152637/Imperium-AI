@@ -242,6 +242,7 @@ fn question_cost(
         completion_tokens: TYPICAL_ANSWER_TOKENS,
         cached_tokens: cached,
         charged: None,
+        cost_unknown: false,
     };
     Some(QuestionCost {
         tokens: context - cached + TYPICAL_QUESTION_TOKENS + TYPICAL_ANSWER_TOKENS,

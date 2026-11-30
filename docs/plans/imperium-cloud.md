@@ -493,6 +493,14 @@ uses TLS with certificate verification on.
     opt-in exists (1.6); the session-search embedder refuses them too.
   - **Charged conflict:** the client returns it with the charge; the turn books it, checks the
     budgets again, and retries once with a new id only if they allow.
+  - **Charge bookkeeping:** a charge that comes with a failure is booked through
+    `BudgetGate::record_charge` before the gate is asked again (the event that follows is for
+    display only); a `200` stream with no readable charge is marked cost-unknown and booked as a
+    call of unknown cost, never as free.
+  - **For C4/C5 (desktop):** no desktop consumer reads `model_call_completed.cost_currency` yet
+    (`sessions.ts`, `ModFrame.tsx` and the Usage panel still read `cost_usd` alone). When C4/C5
+    show amounts, treat a missing `cost_currency` as `null`, meaning US dollars priced locally,
+    and render every gateway amount through the one currency formatting function of 1.4.
 
 ### Stage C3: sign-in, key handling and gates
 

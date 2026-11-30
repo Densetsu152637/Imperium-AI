@@ -105,6 +105,10 @@ pub struct Usage {
     /// What the Imperium Cloud gateway charged for these tokens, when they went through it. The
     /// ledger's charge is the cost: it is recorded and budgeted instead of a local price lookup.
     pub charged: Option<Charged>,
+    /// The call went through the gateway and was charged, but the amount is not known (the
+    /// stream carried no usage, or one whose cost or currency cannot be read): it is booked as a
+    /// call of unknown cost, not as free, and the usage reconciliation settles it.
+    pub cost_unknown: bool,
 }
 
 /// The billing currency of an Imperium Cloud account.
@@ -155,6 +159,7 @@ impl Usage {
         self.prompt_tokens += other.prompt_tokens;
         self.completion_tokens += other.completion_tokens;
         self.cached_tokens += other.cached_tokens;
+        self.cost_unknown |= other.cost_unknown;
         self.charged = match (self.charged, other.charged) {
             (Some(mine), Some(theirs)) if mine.currency == theirs.currency => Some(Charged {
                 micro: mine.micro.saturating_add(theirs.micro),
@@ -165,11 +170,12 @@ impl Usage {
         };
     }
 
-    /// What these tokens cost: the gateway's charge when there is one, else `pricing`'s figure
-    /// in US dollars, else nothing.
+    /// What these tokens cost: the gateway's charge when there is one, else nothing for a charge
+    /// of unknown amount, else `pricing`'s figure in US dollars, else nothing.
     pub fn cost(&self, pricing: Option<&crate::Pricing>) -> Option<f64> {
         match self.charged {
             Some(charged) => Some(charged.amount()),
+            None if self.cost_unknown => None,
             None => pricing.map(|pricing| pricing.cost_usd(self)),
         }
     }

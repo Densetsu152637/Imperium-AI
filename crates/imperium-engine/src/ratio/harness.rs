@@ -255,6 +255,7 @@ pub(crate) async fn run(
         completion_tokens: spent.output_tokens,
         cached_tokens: 0,
         charged: None,
+        cost_unknown: false,
     };
     (turn, usage)
 }
