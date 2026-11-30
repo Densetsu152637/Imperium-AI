@@ -17,6 +17,8 @@ futures-util = "0.3.34"
 getrandom = "0.4.3"
 imperium-api = { version = "0.2.0", path = "../imperium-api" }
 imperium-automation = { version = "0.2.0", path = "../imperium-automation" }
+# The Imperium Cloud wire types: sign-in, the account routes and the key format.
+imperium-cloud-api = { path = "../imperium-cloud-api" }
 imperium-config = { version = "0.2.0", path = "../imperium-config" }
 imperium-engine = { version = "0.2.0", path = "../imperium-engine" }
 imperium-extensions = { version = "0.2.0", path = "../imperium-extensions" }
@@ -103,7 +105,6 @@ harness = false
 [dev-dependencies]
 imperium-api = { path = "../imperium-api", features = ["cloud-test-origins"] }
 imperium-client = { path = "../imperium-client" }
-imperium-cloud-api = { path = "../imperium-cloud-api" }
 imperium-cloud-fake = { path = "../imperium-cloud-fake" }
 imperium-config = { path = "../imperium-config" }
 imperium-core = { path = ".", features = ["testing"] }

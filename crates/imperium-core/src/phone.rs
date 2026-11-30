@@ -51,6 +51,9 @@ const READ_METHODS: &[&str] = &[
     "pet.strip",
     "projects.list",
     "pull_requests.status",
+    // Read-only Imperium Cloud state: whether this computer is signed in, and its usage.
+    "cloud.status",
+    "cloud.usage",
 ];
 const APPROVE_METHODS: &[&str] = &["approvals.respond", "pet.interact"];
 

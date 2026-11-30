@@ -34,7 +34,8 @@ fn main() -> anyhow::Result<()> {
             EnvFilter::try_from_env("IMPERIUM_LOG").unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .with_ansi(std::io::stderr().is_terminal())
-        .with_writer(std::io::stderr)
+        // Every Imperium Cloud key is masked in the log, whoever logged it.
+        .with_writer(imperium_core::Redacting(std::io::stderr))
         .init();
     // One worker per core (Tokio's default): every agent is a task, so busy agents spread
     // across cores while idle ones cost nothing (see docs/02-architecture.md).
@@ -173,6 +174,7 @@ async fn run() -> anyhow::Result<()> {
     // After the agents started, so their sessions are known.
     daemon.sweep_orphan_scratch();
     daemon.start_scheduler();
+    daemon.start_cloud();
     // Pull-request data over the API with `gh`'s token; failed-check logs still through `gh`.
     match imperium_core::daemon_github() {
         Ok(github) => daemon.start_autofix(std::sync::Arc::new(github)),

@@ -184,6 +184,9 @@ pub mod server_features {
     /// `session.browser_control` and `session.browser_act`: the user's takeover of a session's
     /// browser, which only the desktop app on its own machine may make.
     pub const BROWSER_CONTROL: &str = "browser_control";
+    /// `cloud.sign_in_start`, `cloud.sign_in_poll`, and a `cloud.set_limits` that raises a cap:
+    /// Imperium Cloud sign-in is not offered on a server in the first release.
+    pub const CLOUD_SIGN_IN: &str = "cloud_sign_in";
 }
 
 #[cfg(test)]
