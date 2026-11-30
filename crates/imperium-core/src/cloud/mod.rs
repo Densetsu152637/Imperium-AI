@@ -53,6 +53,8 @@ pub use log::Redacting;
 /// How long a sign-in waits for the browser (or the device code) and then for the user to
 /// confirm the account.
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long a `cloud.usage` answer is reused for the same question.
+const USAGE_CACHE: Duration = Duration::from_secs(30);
 /// How often the security notices are read while signed in.
 const NOTICE_INTERVAL: Duration = Duration::from_secs(300);
 /// The first wait before a queued revocation is tried again; it doubles up to the maximum.
@@ -151,6 +153,9 @@ pub struct Cloud {
     notice_task: Mutex<Option<JoinHandle<()>>>,
     revoke_task: Mutex<Option<JoinHandle<()>>>,
     timing: Mutex<Timing>,
+    /// The last `cloud.usage` answer, reused for [`USAGE_CACHE`] so a client polling it does not
+    /// become a stream of gateway calls.
+    usage: Mutex<Option<(std::time::Instant, CloudUsageParams, CloudUsageResult)>>,
     /// Serialises what stores or deletes the key (a confirmed sign-in, a sign-out).
     keys: tokio::sync::Mutex<()>,
 }
@@ -164,6 +169,7 @@ impl Default for Cloud {
             notice_task: Mutex::default(),
             revoke_task: Mutex::default(),
             timing: Mutex::default(),
+            usage: Mutex::default(),
             keys: tokio::sync::Mutex::new(()),
         }
     }
@@ -457,6 +463,12 @@ pub(crate) async fn usage(
     params: CloudUsageParams,
 ) -> Result<CloudUsageResult, ErrorObject> {
     let key = stored_key(&state).ok_or_else(|| invalid(NOT_SIGNED_IN))?;
+    if let Some((at, asked, answer)) = &*lock(&state.cloud().usage)
+        && *asked == params
+        && at.elapsed() < USAGE_CACHE
+    {
+        return Ok(answer.clone());
+    }
     for date in [&params.from, &params.to].into_iter().flatten() {
         if !imperium_cloud_api::account::is_date(date) {
             return Err(invalid("dates are YYYY-MM-DD"));
@@ -495,7 +507,7 @@ pub(crate) async fn usage(
     }
     let report: UsageReport = serde_json::from_str(&body)
         .map_err(|_| internal("Imperium Cloud sent usage this daemon cannot read"))?;
-    Ok(CloudUsageResult {
+    let answer = CloudUsageResult {
         currency: report.currency.code().to_string(),
         group_by: serde_json::to_value(report.group_by)
             .ok()
@@ -515,7 +527,9 @@ pub(crate) async fn usage(
             .collect(),
         total_charged_micro: report.total_charged_micro,
         total_charged_display: report.total_charged_display,
-    })
+    };
+    *lock(&state.cloud().usage) = Some((std::time::Instant::now(), params, answer.clone()));
+    Ok(answer)
 }
 
 /// A sentence for a status the gateway answered an account call with.
@@ -735,6 +749,7 @@ pub(crate) async fn sign_out(state: Arc<DaemonState>) -> Result<CloudSignOutResu
         next.endpoints.clone_from(&fresh.endpoints);
     })?;
     lock(&state.cloud().notices).clear();
+    *lock(&state.cloud().usage) = None;
     tracing::info!(
         revoked = result.revoked,
         queued = result.revocation_pending,

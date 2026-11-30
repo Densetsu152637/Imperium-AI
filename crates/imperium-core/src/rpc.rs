@@ -260,7 +260,7 @@ pub struct Connection {
     terminal: terminal::TerminalLink,
     /// The Imperium Cloud sign-ins this connection started: only it may answer them, and they
     /// are declined (any key revoked) when it ends.
-    cloud_owned: Arc<std::sync::Mutex<Vec<String>>>,
+    cloud_owned: Arc<std::sync::Mutex<cloud::OwnedSignIns>>,
 }
 
 impl Connection {
@@ -569,12 +569,7 @@ impl Drop for Connection {
         self.eval_sessions.close(&self.state);
         self.terminal.close(&self.state);
         // Closing the connection closes its sign-in dialog: declined, any key revoked.
-        let owned = std::mem::take(
-            &mut *self
-                .cloud_owned
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        let owned = cloud::close_owned(&self.cloud_owned);
         crate::cloud::abandon(&self.state, &owned);
     }
 }

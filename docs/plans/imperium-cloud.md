@@ -557,6 +557,22 @@ uses TLS with certificate verification on.
     already floored, and `imperium secret set|delete imperium.*` is now also `user_only`.
   - **Fake:** `AuthorizeOutcome::NoPasskey` (the consent page mints nothing without a passkey
     assertion) and `FakeCloud::minted_keys` were added for the "no passkey, no key" check.
+  - **Security audit round 1 of C3.** A key cut short still holds its secret body (the checksum
+    is public), so redaction masks `imk_live_`/`imk_test_` followed by any run of 16 or more
+    base62 characters, and a streamed tail is masked when the stream ends. Keys are masked
+    before every truncation (`truncate_chars`, a command's output tail, a long line cut by
+    `read_file`, a page of a background command's output, whose cut edges are masked too) and
+    once more in every model request's messages, so a key in a user prompt, hook context or
+    instruction file never reaches a model. A paired phone's `cloud.status` has no account, key
+    hint or notices. A sign-in whose connection closes while it starts is cancelled; a declined
+    sign-in lets a token request already sent finish and revokes the key it minted. The loopback
+    listener drops its oldest idle reader at the cap, so the browser's redirect always gets
+    through. `cloud.usage` answers are reused for 30 seconds.
+  - **For C5 and C6.** `protect_dir_for_user` reads the command line for the folder's path, a
+    substring speed bump: `cd`, environment variables, globs and symbolic links evade it (the G4
+    residual). C5 must sign `limits.json` before it enforces the caps in it. Background commands'
+    output is kept in memory only (and masked when read); no log of it is written to disk, so
+    there is nothing further to mask there now: C6 checks again if one is added.
 
 ### Stage C4: catalogue and model picker
 

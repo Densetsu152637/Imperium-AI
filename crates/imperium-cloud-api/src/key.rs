@@ -192,10 +192,25 @@ pub fn expose_for_token_response<S: Serializer>(
     serializer.serialize_str(&key.raw)
 }
 
-/// Masks every key-shaped substring (`imk_live_` or `imk_test_` followed by 38 base62
-/// characters) to its prefix and last four characters, for error messages and logs.
+/// The shortest run of base62 characters after `imk_live_` or `imk_test_` that [`redact`]
+/// masks. The secret is the 32-character body (the checksum is public), so a key cut short,
+/// with part of its body, is masked as well as a whole one.
+pub const MIN_MASKED_RUN: usize = 16;
+
+/// Length of the base62 run at the start of `bytes`.
+fn base62_run(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric())
+        .count()
+}
+
+/// Masks every key-shaped substring: `imk_live_` or `imk_test_` followed by a run of
+/// [`MIN_MASKED_RUN`] or more base62 characters, taken greedily. A whole key (a run of exactly
+/// 38) keeps its prefix and last four characters (`imk_live_...abcd`, what `Display` prints);
+/// any other run keeps the prefix alone (`imk_live_...`). For error messages, logs, events and
+/// what is sent to a model.
 pub fn redact(text: &str) -> Cow<'_, str> {
-    let tail = BODY_LEN + CHECKSUM_LEN;
     let mut out = String::new();
     let mut copied = 0;
     let mut search = 0;
@@ -205,26 +220,63 @@ pub fn redact(text: &str) -> Cow<'_, str> {
         .min()
     {
         let start = found + LIVE_PREFIX.len();
-        let end = start + tail;
-        let is_key = text
-            .as_bytes()
-            .get(start..end)
-            .is_some_and(|bytes| bytes.iter().all(u8::is_ascii_alphanumeric));
-        if is_key {
+        let run = base62_run(&text.as_bytes()[start..]);
+        let end = start + run;
+        if run >= MIN_MASKED_RUN {
             out.push_str(&text[copied..start]);
             out.push_str("...");
-            out.push_str(&text[end - 4..end]);
+            if run == BODY_LEN + CHECKSUM_LEN {
+                out.push_str(&text[end - 4..end]);
+            }
             copied = end;
-            search = end;
-        } else {
-            search = start;
         }
+        search = end.max(start);
     }
     if copied == 0 {
         return Cow::Borrowed(text);
     }
     out.push_str(&text[copied..]);
     Cow::Owned(out)
+}
+
+/// [`redact`] for a window cut out of longer text (a page of a command's output), whose edges
+/// may cut a key in two: a window cut at its start (`cut_front`) also masks a leading run of
+/// [`MIN_MASKED_RUN`] or more base62 characters, with any end of a prefix before it (the rest of
+/// a key whose prefix was cut off), and one cut at its end (`cut_back`) also masks a trailing
+/// prefix followed by a shorter run (the start of a key). Over-masking at a cut only hides text.
+pub fn redact_window(text: &str, cut_front: bool, cut_back: bool) -> Cow<'_, str> {
+    let mut masked = redact(text).into_owned();
+    if cut_front {
+        let lead = masked
+            .bytes()
+            .take_while(|b| b.is_ascii_lowercase() || *b == b'_')
+            .count()
+            .min(LIVE_PREFIX.len() - 1);
+        let lead = (0..=lead).rev().find(|len| {
+            let head = &masked[..*len];
+            (*len == 0 || LIVE_PREFIX.ends_with(head) || TEST_PREFIX.ends_with(head))
+                && base62_run(&masked.as_bytes()[*len..]) >= MIN_MASKED_RUN
+        });
+        if let Some(lead) = lead {
+            let end = lead + base62_run(&masked.as_bytes()[lead..]);
+            masked.replace_range(..end, "...");
+        }
+    }
+    if cut_back && let Some(at) = partial_key_start(&masked) {
+        let tail = &masked[at..];
+        if let Some(prefix) = [LIVE_PREFIX, TEST_PREFIX]
+            .iter()
+            .find(|prefix| tail.starts_with(**prefix) && tail.len() > prefix.len())
+        {
+            let prefix = prefix.to_string();
+            masked.replace_range(at.., &format!("{prefix}..."));
+        }
+    }
+    if masked == text {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(masked)
+    }
 }
 
 /// [`redact`] for text that arrives in pieces (a streamed reply), where a key can be split
@@ -247,10 +299,11 @@ impl StreamRedactor {
     pub fn push(&mut self, piece: &str) -> String {
         let mut text = std::mem::take(&mut self.held);
         text.push_str(piece);
-        let masked = redact(&text).into_owned();
-        let hold_from = partial_key_start(&masked).unwrap_or(masked.len());
-        self.held = masked[hold_from..].to_string();
-        masked[..hold_from].to_string()
+        // What could still grow into a key is held raw (masking it now would let the rest of
+        // its body through, unmasked, in the next piece); what comes before it is complete.
+        let hold_from = partial_key_start(&text).unwrap_or(text.len());
+        self.held = text[hold_from..].to_string();
+        redact(&text[..hold_from]).into_owned()
     }
 
     /// Whether a tail is held back.
@@ -258,9 +311,10 @@ impl StreamRedactor {
         !self.held.is_empty()
     }
 
-    /// Ends the stream: the held tail, which is not a key.
+    /// Ends the stream: the held tail, masked like any text (a key cut short by the end of the
+    /// stream still holds part of its body).
     pub fn finish(&mut self) -> String {
-        std::mem::take(&mut self.held)
+        redact(&std::mem::take(&mut self.held)).into_owned()
     }
 }
 
@@ -414,6 +468,78 @@ mod tests {
         // The masked form is what Display prints.
         let key = ApiKey::parse(&live).unwrap();
         assert_eq!(redact(&live), key.to_string());
+    }
+
+    /// No 16 characters of the body in a row show in `text`.
+    fn hides_the_body(text: &str) -> bool {
+        (0..=BODY_LEN - MIN_MASKED_RUN).all(|at| !text.contains(&BODY[at..at + MIN_MASKED_RUN]))
+    }
+
+    /// A key cut short (its checksum or the end of its body lost to a truncation) still holds
+    /// the secret body, so it is masked too: cut at every length from 41 to 46 characters, and
+    /// followed by more text or not.
+    #[test]
+    fn a_truncated_key_is_masked() {
+        let key = key_text(LIVE_PREFIX);
+        for cut in 41..=46 {
+            for after in ["", "…", " and more", "\"}"] {
+                let text = format!("see {}{after}", &key[..cut]);
+                let shown = redact(&text);
+                assert!(hides_the_body(&shown), "{cut}: {shown}");
+                assert!(shown.contains("imk_live_..."), "{cut}: {shown}");
+                assert!(shown.ends_with(after), "{cut}: {shown}");
+            }
+        }
+        // Down to 16 body characters; fewer are left as they are (too little to matter).
+        let sixteen = &key[..LIVE_PREFIX.len() + MIN_MASKED_RUN];
+        assert_eq!(redact(sixteen), "imk_live_...");
+        let fifteen = &key[..LIVE_PREFIX.len() + MIN_MASKED_RUN - 1];
+        assert_eq!(redact(fifteen), fifteen);
+        // A run longer than a key is masked whole.
+        let longer = format!("{key}EXTRA");
+        assert_eq!(redact(&longer), "imk_live_...");
+    }
+
+    /// A stream that ends inside a key: what was held is masked on the way out.
+    #[test]
+    fn finish_masks_a_partial_key() {
+        let key = key_text(TEST_PREFIX);
+        for cut in [9 + MIN_MASKED_RUN, 41, 44, 46] {
+            let mut redactor = StreamRedactor::new();
+            let mut shown = redactor.push("x ");
+            shown.push_str(&redactor.push(&key[..cut]));
+            shown.push_str(&redactor.finish());
+            assert!(hides_the_body(&shown), "{cut}: {shown}");
+            assert_eq!(shown, "x imk_test_...", "{cut}");
+        }
+    }
+
+    /// The body of a key split between two pieces is never let out, not even its second half
+    /// after the first was masked.
+    #[test]
+    fn the_rest_of_a_key_is_not_let_out_after_its_start() {
+        let key = key_text(LIVE_PREFIX);
+        let mut redactor = StreamRedactor::new();
+        let mut shown = redactor.push(&key[..30]);
+        assert_eq!(shown, "");
+        shown.push_str(&redactor.push(&key[30..]));
+        shown.push_str(&redactor.push(" end"));
+        shown.push_str(&redactor.finish());
+        assert!(hides_the_body(&shown), "{shown}");
+    }
+
+    /// Pages cut out of longer output: a key split between two pages shows in neither.
+    #[test]
+    fn a_key_split_between_pages_is_masked_in_both() {
+        let key = key_text(LIVE_PREFIX);
+        let text = format!("start {key} end");
+        for cut in 6..text.len() {
+            let first = redact_window(&text[..cut], false, true);
+            let second = redact_window(&text[cut..], true, false);
+            let both = format!("{first}{second}");
+            assert!(hides_the_body(&both), "{cut}: {first} | {second}");
+        }
+        assert_eq!(redact_window("plain page", true, true), "plain page");
     }
 
     /// A key split across streamed pieces, at every pair of split points, never shows in what

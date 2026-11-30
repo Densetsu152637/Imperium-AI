@@ -34,7 +34,15 @@ impl Connection {
     ) -> Option<Result<Value, ErrorObject>> {
         Some(match c.method {
             CloudStatus::NAME => call::<CloudStatus>(c.params.take(), |_: CloudStatusParams| {
-                Ok(crate::cloud::status(&self.state))
+                let mut status = crate::cloud::status(&self.state);
+                // A paired phone learns whether this computer is signed in, not to which
+                // account, and not the account's security notices: those are the user's.
+                if self.allowed.is_some() {
+                    status.account = None;
+                    status.key_hint = None;
+                    status.notices.clear();
+                }
+                Ok(status)
             }),
             CloudUsage::NAME => {
                 call_later::<CloudUsage, _>(c.params.take(), c.later, |params: CloudUsageParams| {
@@ -54,7 +62,10 @@ impl Connection {
                         .and_then(|()| self.account_gate("sign in to Imperium Cloud"))
                         .and_then(|()| {
                             // A sign-in is answered only on the connection that started it.
-                            if lock_owned(&self.cloud_owned).contains(&params.sign_in_id) {
+                            if lock_owned(&self.cloud_owned)
+                                .ids
+                                .contains(&params.sign_in_id)
+                            {
                                 Ok(())
                             } else {
                                 Err(ErrorObject::new(
@@ -119,8 +130,19 @@ impl Connection {
         let state = Arc::clone(&self.state);
         let owned = Arc::clone(&self.cloud_owned);
         *later = Some(Box::pin(async move {
-            let started = crate::cloud::sign_in_start(state, params).await?;
-            lock_owned(&owned).push(started.sign_in_id.clone());
+            let started = crate::cloud::sign_in_start(Arc::clone(&state), params).await?;
+            let mut owned = lock_owned(&owned);
+            if owned.closed {
+                // The connection closed while the sign-in was starting: nobody can confirm it,
+                // so it is declined now rather than left waiting.
+                drop(owned);
+                crate::cloud::abandon(&state, std::slice::from_ref(&started.sign_in_id));
+                return Err(ErrorObject::new(
+                    codes::INTERNAL_ERROR,
+                    "the connection closed while the sign-in started; it was cancelled",
+                ));
+            }
+            owned.ids.push(started.sign_in_id.clone());
             Ok(to_value(&started))
         }));
         Ok(Value::Null)
@@ -139,7 +161,23 @@ impl Connection {
     }
 }
 
-fn lock_owned(owned: &std::sync::Mutex<Vec<String>>) -> std::sync::MutexGuard<'_, Vec<String>> {
+/// The sign-ins a connection started, and whether it has closed. Both change under one lock, so
+/// a sign-in that finishes starting as the connection closes is either taken by the close or
+/// sees it.
+#[derive(Debug, Default)]
+pub(super) struct OwnedSignIns {
+    pub(super) ids: Vec<String>,
+    pub(super) closed: bool,
+}
+
+/// Marks the connection closed and hands over its sign-ins, for declining.
+pub(super) fn close_owned(owned: &std::sync::Mutex<OwnedSignIns>) -> Vec<String> {
+    let mut owned = lock_owned(owned);
+    owned.closed = true;
+    std::mem::take(&mut owned.ids)
+}
+
+fn lock_owned(owned: &std::sync::Mutex<OwnedSignIns>) -> std::sync::MutexGuard<'_, OwnedSignIns> {
     owned
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

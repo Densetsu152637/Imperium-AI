@@ -216,18 +216,49 @@ pub fn parse_arguments<T: DeserializeOwned>(arguments: &str) -> Result<T, String
     serde_json::from_str(arguments).map_err(|error| format!("invalid arguments: {error}"))
 }
 
-/// The first `limit` characters of `text`, with an ellipsis when it was longer.
+/// The first `limit` characters of `text`, with an ellipsis when it was longer. Any Imperium
+/// key in `text` is masked first ([`mask_keys`]), so a cut never leaves part of a key's body in
+/// the clear.
 pub fn truncate_chars(text: &str, limit: usize) -> String {
+    let text = mask_keys(text);
     if text.chars().count() <= limit {
-        return text.to_string();
+        return text.into_owned();
     }
     let kept: String = text.chars().take(limit).collect();
     format!("{kept}…")
 }
 
+/// `text` with every Imperium Cloud key (`imk_live_…`, `imk_test_…`, whole or cut short)
+/// masked: see `imperium_cloud_api::key::redact`.
+pub fn mask_keys(text: &str) -> std::borrow::Cow<'_, str> {
+    imperium_cloud_api::key::redact(text)
+}
+
+/// [`mask_keys`] for a window cut out of longer text, whose edges may cut a key in two: see
+/// `imperium_cloud_api::key::redact_window`.
+pub fn mask_keys_in_window(
+    text: &str,
+    cut_front: bool,
+    cut_back: bool,
+) -> std::borrow::Cow<'_, str> {
+    imperium_cloud_api::key::redact_window(text, cut_front, cut_back)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A key cut by the truncation is masked before the cut, whatever the limit.
+    #[test]
+    fn truncation_masks_a_key_first() {
+        let key = format!("imk_test_{}", "aB3dE5gH7jK9mN1pQ3sT5vW7yZ012345abcdef");
+        let text = format!("{{\"command\":\"curl -H 'Bearer {key}'\"}}");
+        for limit in 0..text.len() + 2 {
+            let cut = truncate_chars(&text, limit);
+            assert!(!cut.contains("aB3dE5gH7jK9mN1p"), "{limit}: {cut}");
+            assert!(!cut.contains("pQ3sT5vW7yZ01234"), "{limit}: {cut}");
+        }
+    }
 
     #[test]
     fn empty_arguments_are_an_empty_object() {
