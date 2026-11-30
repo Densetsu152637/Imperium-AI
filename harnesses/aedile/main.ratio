@@ -16,7 +16,8 @@ pub const ROLE = """
   1. Checks. Before changing anything, state how you will know the task is done: the command to
      run, the file to read, or the result to observe.
   2. Plan. List small steps, each with its check.
-  3. Build. Do the steps with your tools. Read before you edit.
+  3. Build. Do the steps with your tools. Read before you edit. Change nothing the task does not
+     ask for.
   4. Verify. Run each check yourself. Do not report a check you did not run as passed.
   5. Report in three parts, each starting on its own line: "Done:" what you did; "Verified:"
      each check and its result; "Not done:" what is left or failed, or "nothing".
@@ -90,11 +91,50 @@ fn restate(conv: Conversation) -> LoopEnd {
   { text: r.text, stopped_at_limit: false }
 }
 
+/// The question a reply asks the dispatcher, if it is one (a `QUESTION:` line and nothing else).
+pub fn asked(reply: Untrusted<Str>) -> Untrusted<Str>? {
+  if let q = text.strip_prefix(text.trim(reply), QUESTION_MARK) {
+    return text.trim(q)
+  }
+  none
+}
+
 /// A reply that is a question for the dispatcher raises it at once.
 fn ask_up(r: LoopEnd) {
-  if let q = text.strip_prefix(text.trim(r.text), QUESTION_MARK) {
-    raise question(text.trim(q))
+  if let q = asked(r.text) {
+    raise question(q)
   }
+}
+
+/// Where the brief's own check stands: it passed on its last run, it failed on its last run, or
+/// it was never run.
+pub enum CheckState { passed, failed, not_run }
+
+/// The harness's own line about the brief's check, so a report never rests on the model's word
+/// that it passed: the command, and what running it gave. Empty when no check was wanted (a
+/// general brief with no `Check:` command).
+pub fn check_line(command: Untrusted<Str>?, stood: CheckState, rounds: Int, code: Bool) -> Untrusted<Str> {
+  if let c = command {
+    return match stood {
+      passed => "Harness check: `{c}` passed.",
+      failed => "Harness check: `{c}` still fails after {rounds} fix rounds.",
+      not_run => "Harness check: `{c}` was not run, so it is not verified.",
+    }
+  }
+  if code {
+    return "Harness check: not run, the brief names no `Check:` command, so the change is not verified."
+  }
+  ""
+}
+
+/// The report the dispatcher receives: the leaf return's status first (`ready` only when every
+/// check holds, else `partial`), then the model's report, then the harness's check line. A run
+/// that stopped at the step limit says what was not done.
+pub fn finished(ok: Bool, check: Untrusted<Str>, body: Untrusted<Str>, at_limit: Bool) -> Untrusted<Str> {
+  let status = if ok { "ready" } else { "partial" }
+  let limit = if at_limit { "\nNot done: stopped at the step limit." } else { "" }
+  let check_part = if text.is_empty(check) { "" } else { "\n{check}" }
+  "Status: {status}\n{body}{limit}{check_part}"
 }
 
 /// What running the brief's check gave: passed, or why not.
@@ -130,27 +170,29 @@ pub harness task(task: TaskInput) -> Report
   var r = work(conv, max_steps)
   ask_up(r)
 
-  // The code craft verifies with the brief's own test command, never with the model's word: its
-  // last run decides `ok`. A code brief without a runnable check cannot be verified, so it is
-  // not ok either.
-  var verified = not (craft is code)
-  if craft is code {
-    if let command = named_check(brief) {
-      if tools.has("run_command") {
-        var round = 0
-        loop {
-          let check = run_check(command)
-          verified = check.passed
-          eval.metric("aedile_check_passed", if check.passed { 1.0 } else { 0.0 })
-          if check.passed or round >= TEST_ROUNDS or r.stopped_at_limit {
-            break
-          }
-          round += 1
-          context.notice(conv, "The check still fails. Its output follows; fix the code, not the tests, then report again.",
-            data: text.truncate(check.output, 8000))
-          r = work(conv, max_steps)
-          ask_up(r)
+  // The brief's own `Check:` command decides, never the model's word: its last run sets `ok`. A
+  // code brief without a runnable check cannot be verified, so it is not ok either, and neither
+  // is any brief whose named check could not be run.
+  let command = named_check(brief)
+  let wants_check = craft is code or not (command == none)
+  var verified = not wants_check
+  var stood = CheckState.not_run
+  var round = 0
+  if let c = command {
+    if tools.has("run_command") {
+      loop {
+        let check = run_check(c)
+        verified = check.passed
+        stood = if check.passed { CheckState.passed } else { CheckState.failed }
+        eval.metric("aedile_check_passed", if check.passed { 1.0 } else { 0.0 })
+        if check.passed or round >= TEST_ROUNDS or r.stopped_at_limit {
+          break
         }
+        round += 1
+        context.notice(conv, "The check still fails. Its output follows; fix the code, not the tests, then report again.",
+          data: text.truncate(check.output, 8000))
+        r = work(conv, max_steps)
+        ask_up(r)
       }
     }
   }
@@ -163,5 +205,7 @@ pub harness task(task: TaskInput) -> Report
     r = restate(conv)
     ask_up(r)
   }
-  { text: r.text, ok: verified and not r.stopped_at_limit and report_complete(r.text) }
+  let ok = verified and not r.stopped_at_limit and report_complete(r.text)
+  let line = check_line(command, stood, round, craft is code)
+  { text: finished(ok, line, r.text, r.stopped_at_limit), ok: ok }
 }

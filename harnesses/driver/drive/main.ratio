@@ -95,7 +95,9 @@ pub fn gate_cases() -> [Bool] {
 }
 
 import user:aedile { craft_of, named_check, report_complete }
+import user:aedile as ae
 import user:apparitor { orders_of, output_ok, allowed }
+import user:apparitor as ap
 import user:quaestor { holds, final_number, wrong }
 import user:quaestor as q
 
@@ -152,6 +154,29 @@ pub fn worker_cases() -> [Bool] {
     // Apparitor: trailing prose after JSON fails a json contract 27
     not output_ok(orders.format, r"""{"ok": true} and that is all"""),
     not output_ok(orders.format, r"""{"a": 1} prose {"b": 2}"""),
+    // Aedile: asking up, the harness's own check line and the status 29-36
+    ae.asked("QUESTION: which file?") == "which file?",
+    ae.asked("Done: fixed it.") == none,
+    ae.check_line("cargo test parser", ae.CheckState.passed, 0, true) == "Harness check: `cargo test parser` passed.",
+    text.contains(ae.check_line("cargo test parser", ae.CheckState.failed, 3, true), "still fails after 3 fix rounds"),
+    text.contains(ae.check_line(none, ae.CheckState.not_run, 0, true), "not verified"),
+    text.is_empty(ae.check_line(none, ae.CheckState.not_run, 0, false)),
+    text.starts_with(ae.finished(true, "", "Done: x\nVerified: y\nNot done: nothing", false), "Status: ready\nDone: x"),
+    text.contains(ae.finished(false, "Harness check: c", "Done: x", true), "Status: partial\nDone: x\nNot done: stopped at the step limit.\nHarness check: c"),
+    // Apparitor: a step it cannot do is reported blocked, an unfinished run says what was not done 37-40
+    ap.blocked_reason("BLOCKED: step 2, config.toml is missing") == "step 2, config.toml is missing",
+    ap.blocked_reason("fine") == none,
+    ap.failure_text("step 2 failed", "", true) == "Status: blocked\nNot done: step 2 failed",
+    ap.failure_text("bad format", "prose", false) == "Status: partial\nNot done: bad format\nLast reply: prose",
+    // Quaestor: asking up, and notes that are empty exactly when the run is ok 41-48
+    q.asked("QUESTION: which year?") == "which year?",
+    q.asked("Final answer: 4") == none,
+    list.is_empty(q.notes([], true, false)),
+    list.len(q.notes(["1 + 1 is 2, not 3"], false, false)) == 1,
+    q.notes([], false, false) == ["Not verified: the final answer is not the result of a recomputed step."],
+    list.len(q.notes([], true, true)) == 1,
+    text.starts_with(q.report_text("Final answer: 4", "Spent: 1 tokens.", []), "Status: ready\nFinal answer: 4"),
+    text.contains(q.report_text("Final answer: 4", "Spent: 1 tokens.", ["Not done: x"]), "Status: partial"),
   ]
 }
 
