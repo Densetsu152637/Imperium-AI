@@ -232,7 +232,7 @@ impl FileSecrets {
 
     /// Moves every secret into `target` and removes them from this file; stops at the first
     /// failure, leaving the unmoved ones here. Returns how many moved.
-    pub fn drain_into(&self, target: &dyn SecretStore) -> Result<usize, SecretError> {
+    pub(crate) fn drain_into(&self, target: &dyn SecretStore) -> Result<usize, SecretError> {
         let _guard = self.lock()?;
         let mut map = self.read()?;
         let mut moved = 0;
@@ -667,6 +667,8 @@ fn io_error(action: &str, path: &Path, error: &std::io::Error) -> SecretError {
     file_error(format!("could not {action} {}: {error}", path.display()))
 }
 
+impl crate::secrets::Sealed for FileSecrets {}
+
 impl SecretStore for FileSecrets {
     fn load_raw(&self, name: &SecretName, _: &Unguarded) -> Result<Option<String>, SecretError> {
         Ok(self.read()?.get(name.as_str()).cloned())
@@ -918,6 +920,8 @@ fn backend_name(backend: SecretBackend) -> &'static str {
     }
 }
 
+impl crate::secrets::Sealed for AutoSecrets {}
+
 impl SecretStore for AutoSecrets {
     fn load_raw(
         &self,
@@ -1028,6 +1032,8 @@ mod tests {
 
     #[derive(Debug, Clone)]
     struct SharedKeychain(Arc<FakeKeychain>);
+
+    impl crate::secrets::Sealed for SharedKeychain {}
 
     impl SecretStore for SharedKeychain {
         fn load_raw(

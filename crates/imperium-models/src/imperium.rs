@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use imperium_api::cloud_host;
-use imperium_api::{BillingCurrency, Charged, Usage};
+use imperium_api::{BillingCurrency, Charged};
 use imperium_cloud_api::currency::Currency;
 use imperium_cloud_api::error::{Charge, ErrorBody, ErrorCode};
 use imperium_cloud_api::key::ApiKey;
@@ -108,18 +108,23 @@ pub struct ImperiumClient {
     options: ImperiumOptions,
 }
 
+/// The HTTP client for the gateway: it never follows a redirect, so a `307` (which would resend
+/// the prompt body, and the key with it) is reported instead of obeyed.
+fn cloud_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_default()
+}
+
 impl ImperiumClient {
-    pub fn new(http: reqwest::Client, endpoint: Endpoint) -> Self {
-        Self::with_options(http, endpoint, ImperiumOptions::default())
+    pub fn new(endpoint: Endpoint) -> Self {
+        Self::with_options(endpoint, ImperiumOptions::default())
     }
 
-    pub fn with_options(
-        http: reqwest::Client,
-        endpoint: Endpoint,
-        options: ImperiumOptions,
-    ) -> Self {
+    pub fn with_options(endpoint: Endpoint, options: ImperiumOptions) -> Self {
         Self {
-            http,
+            http: cloud_http_client(),
             endpoint,
             options,
         }
@@ -128,13 +133,7 @@ impl ImperiumClient {
     /// The key to send, after the checks that need no network: the host is the Imperium host over
     /// TLS, and the key is a well-formed Imperium key.
     fn checked_key(&self) -> Result<ApiKey, ModelError> {
-        let refuse = |message: String| {
-            ModelError::Cloud(CloudFailure {
-                kind: CloudFailureKind::NotSent,
-                message,
-                charged: None,
-            })
-        };
+        let refuse = |message: String| failure(CloudFailureKind::NotSent, message, None, false);
         cloud_host::check(&self.endpoint.base_url)
             .map_err(|refusal| refuse(format!("nothing was sent: {}", refusal.message())))?;
         let key = self.endpoint.api_key.as_deref().ok_or_else(|| {
@@ -158,10 +157,8 @@ impl ImperiumClient {
             self.endpoint.base_url.trim_end_matches('/')
         );
         let body = request_body(request, ReasoningStyle::OpenRouter);
-        let mut id = (self.options.ids)();
-        // Charges of earlier attempts of this call that ran (a `request_charged` conflict).
-        let mut booked: Option<Charged> = None;
-        let mut charged_conflicts = 0u32;
+        // One id per call; it is reused only while no answer at all has come.
+        let id = (self.options.ids)();
         let mut dropped = 0u32;
         let mut waiting_since: Option<Instant> = None;
         loop {
@@ -184,16 +181,25 @@ impl ImperiumClient {
                         dropped += 1;
                         continue;
                     }
-                    return Err(add_charge(ModelError::Http(error), booked));
+                    return Err(ModelError::Http(error));
                 }
             };
             let status = response.status();
             if status.is_success() {
-                return self.read_stream(response, booked, on_delta).await;
+                return self.read_stream(response, on_delta).await;
             }
             let wait = retry_after(response.headers());
             let text = response.text().await.unwrap_or_default();
-            let error = serde_json::from_str::<ErrorBody>(&text).ok();
+            let value: Option<serde_json::Value> = serde_json::from_str(&text).ok();
+            let error = value
+                .clone()
+                .and_then(|value| serde_json::from_value::<ErrorBody>(value).ok());
+            // The code is read from the raw body too, so a `request_charged` whose charge this
+            // client cannot read (an unknown currency, no charge at all) is still a charged one.
+            let code_text = value
+                .as_ref()
+                .and_then(|value| value["error"]["code"].as_str())
+                .unwrap_or("");
             let code = error.as_ref().map(|body| body.error.code);
             match (status.as_u16(), code) {
                 (409, Some(ErrorCode::RequestInFlight)) => {
@@ -204,38 +210,41 @@ impl ImperiumClient {
                     if started.elapsed() + pause > self.options.in_flight_wait {
                         return Err(failure(
                             CloudFailureKind::ResultLost,
-                            "the result was lost: the call was still running on the gateway when \
-                             the wait ended, and its charge is pending (the usage \
-                             reconciliation books it)"
+                            "the result was lost: the call was still running on the gateway when the wait ended, and its charge is pending (the usage reconciliation books it)"
                                 .into(),
-                            booked,
+                            None,
+                            true,
                         ));
                     }
                     tokio::time::sleep(pause).await;
                 }
-                (409, Some(ErrorCode::RequestCharged)) => {
-                    let charge = error.as_ref().and_then(|body| body.error.charge);
-                    booked = add_charged(booked, charge.map(charged));
-                    if charged_conflicts >= 1 {
-                        return Err(failure(
-                            CloudFailureKind::Failed,
-                            "the gateway answered that the call was already charged, twice".into(),
-                            booked,
-                        ));
-                    }
-                    charged_conflicts += 1;
-                    // The first attempt ran and its result was lost: book its charge, and make the
-                    // call again as a new one.
-                    id = (self.options.ids)();
-                    waiting_since = None;
-                    dropped = 0;
+                (409, _)
+                    if code == Some(ErrorCode::RequestCharged)
+                        || code_text == "request_charged" =>
+                {
+                    // The first attempt ran and its result was lost. The charge goes back to the
+                    // caller to book and to check against its budgets before the call is made
+                    // again as a new one; a charge this client cannot read is booked as a
+                    // cost-unknown event.
+                    let charge = error
+                        .as_ref()
+                        .and_then(|body| body.error.charge)
+                        .map(charged);
+                    return Err(failure(
+                        CloudFailureKind::ChargedConflict,
+                        "the gateway had already run and charged this call, and its result was lost"
+                            .into(),
+                        charge,
+                        charge.is_none(),
+                    ));
                 }
                 (401, _) => {
                     return Err(failure(
                         CloudFailureKind::KeyRevoked,
                         "the Imperium Cloud key was revoked or is not recognised; sign in again"
                             .into(),
-                        booked,
+                        None,
+                        false,
                     ));
                 }
                 (402, _) => {
@@ -246,10 +255,10 @@ impl ImperiumClient {
                     return Err(failure(
                         CloudFailureKind::BudgetStop,
                         format!(
-                            "Imperium Cloud stopped the call: the balance or a spending cap is used \
-                             up{cap}; paid work stops until you top up or the cap resets"
+                            "Imperium Cloud stopped the call: the balance or a spending cap is used up{cap}; paid work stops until you top up or the cap resets"
                         ),
-                        booked,
+                        None,
+                        false,
                     ));
                 }
                 (403 | 451, _) => {
@@ -260,18 +269,16 @@ impl ImperiumClient {
                     return Err(failure(
                         CloudFailureKind::PolicyRefused,
                         format!("Imperium Cloud refused the request's data policy: {message}"),
-                        booked,
+                        None,
+                        false,
                     ));
                 }
                 (status, _) => {
-                    return Err(add_charge(
-                        ModelError::Status {
-                            status,
-                            body: text.chars().take(2000).collect(),
-                            retry_after_s: wait,
-                        },
-                        booked,
-                    ));
+                    return Err(ModelError::Status {
+                        status,
+                        body: text.chars().take(2000).collect(),
+                        retry_after_s: wait,
+                    });
                 }
             }
         }
@@ -280,26 +287,35 @@ impl ImperiumClient {
     async fn read_stream(
         &self,
         response: reqwest::Response,
-        booked: Option<Charged>,
         on_delta: &mut (dyn FnMut(StreamDelta<'_>) + Send),
     ) -> Result<Completion, ModelError> {
+        // From the first byte of a `200` the call is dispatched, so any failure after it is
+        // charged: by the amount the gateway names, or by an amount nobody here can know.
+        let broken = |what: String| {
+            failure(
+                CloudFailureKind::Failed,
+                format!("the Imperium Cloud stream broke ({what}); the call may be charged"),
+                None,
+                true,
+            )
+        };
         let mut assembler = Assembler::trusting_the_charge();
         let mut lines = DataLines::default();
         let mut stream = response.bytes_stream();
         let mut done = false;
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|error| add_charge(ModelError::Http(error), booked))?;
+            let chunk = chunk.map_err(|error| broken(error.to_string()))?;
             for payload in lines.push(&chunk) {
                 if payload == "[DONE]" {
                     done = true;
                     break;
                 }
                 let value: serde_json::Value = serde_json::from_str(&payload)
-                    .map_err(|error| ModelError::Decode(format!("{error} in {payload}")))?;
+                    .map_err(|error| broken(format!("{error} in {payload}")))?;
                 if value.get("error").is_some() {
                     // The gateway failed after the stream began: the call is charged.
                     let body: ErrorBody = serde_json::from_value(value)
-                        .map_err(|error| ModelError::Decode(format!("{error} in {payload}")))?;
+                        .map_err(|error| broken(format!("{error} in {payload}")))?;
                     let charge = body.error.charge.map(charged);
                     let note = if body.error.estimated {
                         " (the charge is the full hold: the provider reported no usage)"
@@ -312,11 +328,12 @@ impl ImperiumClient {
                             "Imperium Cloud failed mid-stream: {}{note}",
                             body.error.message
                         ),
-                        add_charged(booked, charge),
+                        charge,
+                        charge.is_none(),
                     ));
                 }
                 let chunk: StreamChunk = serde_json::from_value(value)
-                    .map_err(|error| ModelError::Decode(format!("{error} in {payload}")))?;
+                    .map_err(|error| broken(format!("{error} in {payload}")))?;
                 let fragments = assembler.apply(chunk);
                 if let Some(thinking) = &fragments.thinking {
                     on_delta(StreamDelta::Thinking(thinking));
@@ -329,44 +346,22 @@ impl ImperiumClient {
                 break;
             }
         }
-        let mut completion = assembler.finish();
-        if let Some(charge) = booked {
-            // An earlier attempt of this call was charged (and its result lost): the usage
-            // carries that charge too.
-            let mut usage = completion.usage.unwrap_or_default();
-            usage.add(&Usage {
-                charged: Some(charge),
-                ..Usage::default()
-            });
-            completion.usage = Some(usage);
-        }
-        Ok(completion)
+        Ok(assembler.finish())
     }
 }
 
-fn failure(kind: CloudFailureKind, message: String, charged: Option<Charged>) -> ModelError {
+fn failure(
+    kind: CloudFailureKind,
+    message: String,
+    charged: Option<Charged>,
+    cost_unknown: bool,
+) -> ModelError {
     ModelError::Cloud(CloudFailure {
         kind,
         message,
         charged,
+        cost_unknown,
     })
-}
-
-/// `error` with `booked` attached when it carries no charge of its own: a received failure that
-/// follows a charged conflict still reports what that conflict charged.
-fn add_charge(error: ModelError, booked: Option<Charged>) -> ModelError {
-    match (error, booked) {
-        (error, None) => error,
-        (ModelError::Cloud(mut failure), Some(charge)) => {
-            failure.charged = add_charged(failure.charged, Some(charge));
-            ModelError::Cloud(failure)
-        }
-        (error, Some(charge)) => ModelError::Cloud(CloudFailure {
-            kind: CloudFailureKind::Failed,
-            message: format!("{error} (an earlier attempt of this call was charged)"),
-            charged: Some(charge),
-        }),
-    }
 }
 
 fn charged(charge: Charge) -> Charged {
@@ -377,18 +372,6 @@ fn charged(charge: Charge) -> Charged {
             Currency::Usd => BillingCurrency::Usd,
         },
     }
-}
-
-fn add_charged(first: Option<Charged>, second: Option<Charged>) -> Option<Charged> {
-    let mut sum = Usage {
-        charged: first,
-        ..Usage::default()
-    };
-    sum.add(&Usage {
-        charged: second,
-        ..Usage::default()
-    });
-    sum.charged
 }
 
 impl ChatClient for ImperiumClient {

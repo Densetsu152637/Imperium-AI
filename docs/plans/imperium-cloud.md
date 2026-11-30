@@ -480,7 +480,19 @@ uses TLS with certificate verification on.
   at `secret_ref` parsing, and the general `SecretStore` API refuses to read or write any
   `imperium.*` name while `CloudSecrets` can; a key with a wrong CRC suffix is refused before
   any request; CI green.
-- Status: pending. Outcome: none.
+- Status: in progress, pending merge (PR #382). Outcome: none yet. Deviations from this text:
+  - **Reserved namespace:** only `imperium.cloud` and `imperium.cloud.*` are guarded at the
+    `SecretStore` boundary (`CloudSecrets` alone reads or writes them, and the free keychain
+    functions refuse them too); the remote module's names are guarded when that module defines
+    them. Other `imperium.*` names (the keychain probe, `imperium.ratio.*`) still go through the
+    general store.
+  - **Currency (interim rule):** budgets aimed at the `imperium` endpoint count in the account's
+    billing currency (the `cost_usd` fields hold that amount, with `cost_currency` beside it,
+    protocol 0.81); C5 converts for budgets that mix currencies.
+  - **Local API:** `imperium:` rows are refused by the local OpenAI-compatible API until the C5
+    opt-in exists (1.6); the session-search embedder refuses them too.
+  - **Charged conflict:** the client returns it with the charge; the turn books it, checks the
+    budgets again, and retries once with a new id only if they allow.
 
 ### Stage C3: sign-in, key handling and gates
 

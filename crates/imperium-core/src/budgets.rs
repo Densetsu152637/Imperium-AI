@@ -47,6 +47,9 @@ pub struct CallUsage {
     pub tokens: u64,
     /// `None` when the model has no prices.
     pub cost_usd: Option<f64>,
+    /// The currency of `cost_usd` when the Imperium Cloud gateway charged it (`AUD` or `USD`);
+    /// `None` for a cost priced locally, which is in US dollars.
+    pub currency: Option<String>,
 }
 
 /// Usage in one day for one environment and model.
@@ -61,6 +64,11 @@ struct Row {
     spec: String,
     tokens: u64,
     cost_usd: f64,
+    /// The currency `cost_usd` is in: empty for US dollars priced locally, else the gateway's
+    /// charge currency (`AUD` or `USD`). A budget aimed at the `imperium` endpoint counts in the
+    /// account's currency.
+    #[serde(default)]
+    currency: String,
     calls: u64,
 }
 
@@ -342,6 +350,9 @@ impl BudgetBook {
         let row = &mut rows[index];
         row.tokens = row.tokens.saturating_add(call.tokens);
         row.cost_usd += call.cost_usd.unwrap_or(0.0).max(0.0);
+        if let Some(currency) = &call.currency {
+            row.currency.clone_from(currency);
+        }
         row.calls += 1;
         if let Some(oldest) = today.checked_sub_days(Days::new(KEEP_DAYS)) {
             let oldest = day(oldest);
@@ -717,6 +728,7 @@ pub(crate) fn watch_session(
                 model,
                 usage,
                 cost_usd,
+                cost_currency,
                 ..
             } = event.event
             else {
@@ -732,6 +744,7 @@ pub(crate) fn watch_session(
                 spec: model,
                 tokens: usage.prompt_tokens.saturating_add(usage.completion_tokens),
                 cost_usd,
+                currency: cost_currency,
             };
             record(&state, &call, Some(&session_id));
         }
@@ -973,7 +986,11 @@ fn verdict(stops: &[Stop], confirmed: bool) -> Option<&Stop> {
 
 /// The used-up budgets that stop a session's call to `model` (a catalog id or a spec) in
 /// `environment`. Budgets scoped to an entry point such as the API do not apply.
-fn stops_for(state: &DaemonState, environment: Option<&str>, model: Option<&str>) -> Vec<Stop> {
+pub(crate) fn stops_for(
+    state: &DaemonState,
+    environment: Option<&str>,
+    model: Option<&str>,
+) -> Vec<Stop> {
     let spec = model.map(|model| resolve_spec(state, model));
     state.budgets().stops(
         state.budget_today(),
@@ -1232,6 +1249,7 @@ mod tests {
             spec: spec.into(),
             tokens,
             cost_usd: cost,
+            currency: None,
         }
     }
 

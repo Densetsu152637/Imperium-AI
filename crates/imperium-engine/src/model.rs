@@ -134,7 +134,7 @@ pub fn resolve_model(
         None => None,
     };
     let base_url = if imperium && endpoint.base_url.trim().is_empty() {
-        imperium_api::cloud_host::DEFAULT_BASE_URL.to_string()
+        imperium_api::cloud_host::default_base_url()
     } else {
         endpoint.base_url.clone()
     };

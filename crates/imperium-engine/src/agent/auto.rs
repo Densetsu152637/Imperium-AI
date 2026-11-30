@@ -616,7 +616,10 @@ impl Agent {
                     &mut ignore,
                 )
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(|error| {
+                    self.book_failed_call(&error, &model.spec);
+                    error.to_string()
+                });
             drop(lease);
             result
         };
@@ -648,6 +651,7 @@ impl Agent {
                 time_to_first_token_ms: None,
                 tokens_per_sec: None,
                 cost_usd: usage.cost(model.pricing.as_ref()),
+                cost_currency: currency_of(usage),
             });
         }
         parse_verdict(&completion.text).map_err(Failure::Failed)

@@ -7,12 +7,40 @@
 //! client itself all ask [`check`], so the rule has one definition.
 //!
 //! A test points the built-in host at a loopback fake with [`allow_test_origin`], which exists
-//! only with the `cloud-test-hosts` feature (a dev-dependency feature, never a release one); that
+//! only with the `cloud-test-origins` feature (a dev-dependency feature, never a release one); that
 //! is also the only way to reach a host over plain HTTP.
 
 /// The built-in gateway address. The domain is the cloud plan's open item O15, so for now this is
 /// a reserved `.invalid` name that resolves nowhere: nothing can be sent to it by accident.
 pub const DEFAULT_BASE_URL: &str = "https://api.imperium-cloud.invalid/v1";
+
+#[cfg(feature = "cloud-test-origins")]
+static TEST_DEFAULT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The built-in host's base URL: [`DEFAULT_BASE_URL`], or in a test build the fake a test
+/// pointed it at with `set_test_default`. The config loader, model resolution and the client all
+/// read it here, so a test that sets it sees every one of them use the fake.
+pub fn default_base_url() -> String {
+    #[cfg(feature = "cloud-test-origins")]
+    if let Some(url) = TEST_DEFAULT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+    {
+        return url;
+    }
+    DEFAULT_BASE_URL.to_string()
+}
+
+/// Points the built-in host at `origin` (such as `http://127.0.0.1:41234`) for this process and
+/// names it an Imperium Cloud host, over plain HTTP. Test builds only.
+#[cfg(feature = "cloud-test-origins")]
+pub fn set_test_default(origin: &str) {
+    allow_test_origin(origin);
+    *TEST_DEFAULT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!("{origin}/v1"));
+}
 
 /// Why a `base_url` may not receive the Imperium key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,13 +117,13 @@ fn parse_origin(url: &str) -> Option<Origin> {
     })
 }
 
-#[cfg(feature = "cloud-test-hosts")]
+#[cfg(feature = "cloud-test-origins")]
 static TEST_ORIGINS: std::sync::Mutex<Vec<(String, String, u16)>> =
     std::sync::Mutex::new(Vec::new());
 
 /// Names `origin` (such as `http://127.0.0.1:41234`) an Imperium Cloud host for this process, so
 /// a test can run the `imperium` endpoint against a fake. Test builds only.
-#[cfg(feature = "cloud-test-hosts")]
+#[cfg(feature = "cloud-test-origins")]
 pub fn allow_test_origin(origin: &str) {
     if let Some(parsed) = parse_origin(origin) {
         TEST_ORIGINS
@@ -105,7 +133,7 @@ pub fn allow_test_origin(origin: &str) {
     }
 }
 
-#[cfg(feature = "cloud-test-hosts")]
+#[cfg(feature = "cloud-test-origins")]
 fn is_test_origin(origin: &Origin) -> bool {
     TEST_ORIGINS
         .lock()
@@ -116,7 +144,7 @@ fn is_test_origin(origin: &Origin) -> bool {
         })
 }
 
-#[cfg(not(feature = "cloud-test-hosts"))]
+#[cfg(not(feature = "cloud-test-origins"))]
 fn is_test_origin(_origin: &Origin) -> bool {
     false
 }

@@ -19,13 +19,34 @@ const MODEL: &str = "anthropic/claude-test";
 
 /// Forwards to the fake without the tools a session always offers (the fake answers a request
 /// that offers tools with a call to the first one), keeping headers and the answer.
-async fn pass_through(upstream: String) -> String {
+async fn pass_through(
+    fake: Arc<imperium_cloud_fake::FakeCloud>,
+    conflict_micro: Option<i64>,
+) -> String {
+    let upstream = fake.url();
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let http = reqwest::Client::new();
     let app = Router::new().route(
         "/v1/chat/completions",
         post(move |headers: HeaderMap, body: Bytes| {
             let (http, upstream) = (http.clone(), upstream.clone());
+            let (fake, first) = (Arc::clone(&fake), Arc::clone(&first));
             async move {
+                // The gateway already ran and charged this call's id: its answer is lost.
+                if let (Some(micro), true) = (
+                    conflict_micro,
+                    first.swap(false, std::sync::atomic::Ordering::SeqCst),
+                ) {
+                    let id = headers["imperium-request-id"].to_str().unwrap().to_string();
+                    fake.script_request_id(
+                        fake.test_key(),
+                        &id,
+                        imperium_cloud_fake::IdState::Charged(imperium_cloud_api::error::Charge {
+                            cost_micro: micro,
+                            currency: imperium_cloud_api::currency::Currency::Usd,
+                        }),
+                    );
+                }
                 let mut json: Value = serde_json::from_slice(&body).unwrap();
                 json.as_object_mut().unwrap().remove("tools");
                 let mut request = http
@@ -134,6 +155,13 @@ fn call(connection: &mut Connection, id: i64, method: &str, params: Value) -> Va
 }
 
 async fn run_turn(daemon: &mut Daemon, id: i64) {
+    if let Err(message) = try_turn(daemon, id).await {
+        panic!("{message}");
+    }
+}
+
+/// One turn on a new session; `Err` with the failure message when the turn failed.
+async fn try_turn(daemon: &mut Daemon, id: i64) -> Result<(), String> {
     let created = call(&mut daemon.connection, id, "session.create", json!({}));
     let session_id = created["session_id"].as_str().unwrap().to_string();
     let session = daemon.state.session(&session_id).unwrap();
@@ -147,14 +175,38 @@ async fn run_turn(daemon: &mut Daemon, id: i64) {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             match events.recv().await.unwrap().event {
-                SessionEvent::TurnCompleted { .. } => break,
-                SessionEvent::TurnFailed { message } => panic!("{message}"),
+                SessionEvent::TurnCompleted { .. } => return Ok(()),
+                SessionEvent::TurnFailed { message } => return Err(message),
                 _ => {}
             }
         }
     })
     .await
-    .expect("the turn ends within 30 s");
+    .expect("the turn ends within 30 s")
+}
+
+/// `budgets.get`'s used cost of the first budget once it equals `want` (the booking arrives
+/// through the event stream), or the last value seen.
+async fn used_cost(daemon: &mut Daemon, want: f64) -> f64 {
+    let mut last = -1.0;
+    for _ in 0..100 {
+        let status = call(&mut daemon.connection, 90, "budgets.get", json!({}));
+        last = status["status"][0]["cost_usd_used"]
+            .as_f64()
+            .unwrap_or(-1.0);
+        if (last - want).abs() < 1e-9 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    last
+}
+
+fn endpoint_budget(action: &str, cost: f64) -> String {
+    format!(
+        "[budgets]\nlimits = [{{ id = \"cloud\", scope = \"endpoint\", target = \"imperium\", \
+         window = \"daily\", cost_usd = {cost}, action = \"{action}\" }}]\n"
+    )
 }
 
 fn cloud_config(origin: &str, extra: &str) -> String {
@@ -169,8 +221,8 @@ fn cloud_config(origin: &str, extra: &str) -> String {
 /// row is ignored with a warning.
 #[tokio::test]
 async fn a_session_runs_on_the_gateway_and_budgets_count_its_charge() {
-    let fake = imperium_cloud_fake::FakeCloud::start().await;
-    let origin = pass_through(fake.url()).await;
+    let fake = Arc::new(imperium_cloud_fake::FakeCloud::start().await);
+    let origin = pass_through(Arc::clone(&fake), None).await;
     imperium_api::cloud_host::allow_test_origin(&origin);
     let config = cloud_config(
         &origin,
@@ -212,12 +264,17 @@ async fn a_session_runs_on_the_gateway_and_budgets_count_its_charge() {
     assert!(request.header("imperium-request-id").is_some());
 }
 
-/// G1: with the built-in host pointed at a recording fake and no `imperium` endpoint, a full
-/// session records no connection, whatever else is in the secret store.
+/// G1: with the built-in host pointed at a recording fake, a full session with no `imperium`
+/// endpoint records no connection, whatever else is in the secret store. The positive control
+/// uses the same fake: an `imperium` endpoint with no `base_url` does reach the built-in host.
 #[tokio::test]
 async fn with_no_imperium_endpoint_a_full_session_connects_to_nothing() {
     let fake = imperium_cloud_fake::FakeCloud::start().await;
-    imperium_api::cloud_host::allow_test_origin(&fake.url());
+    imperium_api::cloud_host::set_test_default(&fake.url());
+    assert_eq!(
+        imperium_api::cloud_host::default_base_url(),
+        format!("{}/v1", fake.url())
+    );
     let url = plain_model().await;
     let config =
         format!("[models]\ndefault = \"fake:m\"\n[endpoints.fake]\nbase_url = \"{url}\"\n");
@@ -226,12 +283,83 @@ async fn with_no_imperium_endpoint_a_full_session_connects_to_nothing() {
     run_turn(&mut daemon, 2).await;
     assert!(daemon.state.resolve_model(Some("imperium:x/y")).is_err());
     assert!(fake.requests().is_empty(), "{:?}", fake.requests());
+
+    // Positive control: the endpoint with no base_url resolves to the built-in host (the fake).
+    let config = format!(
+        "[models]\ndefault = \"imperium:{MODEL}\"\n[endpoints.imperium]\nkind = \"imperium\"\n"
+    );
+    let mut with_endpoint = self::daemon(&config, Some(fake.test_key().expose_secret()));
+    // A session offers tools, which the fake answers with a call, so the turn runs on to its step
+    // limit; the point is that the request reached the fake.
+    let _ = try_turn(&mut with_endpoint, 2).await;
+    assert!(!fake.requests_to("/v1/chat/completions").is_empty());
+}
+
+/// A mid-stream gateway error is charged: the failed turn books the charge, so `budgets.get`
+/// shows it.
+#[tokio::test]
+async fn a_charge_that_comes_with_a_failure_is_booked() {
+    let fake = Arc::new(imperium_cloud_fake::FakeCloud::start().await);
+    let origin = pass_through(Arc::clone(&fake), None).await;
+    imperium_api::cloud_host::allow_test_origin(&origin);
+    fake.script_chat(imperium_cloud_fake::ChatFailure::MidStream {
+        after_chunks: 1,
+        kind: imperium_cloud_fake::MidStreamKind::ErrorEvent,
+    });
+    let config = cloud_config(&origin, &endpoint_budget("warn", 1.0));
+    let mut daemon = daemon(&config, Some(fake.test_key().expose_secret()));
+    let failure = try_turn(&mut daemon, 2).await.unwrap_err();
+    assert!(failure.contains("failed mid-stream"), "{failure}");
+    assert!((used_cost(&mut daemon, 0.0015).await - 0.0015).abs() < 1e-9);
+}
+
+/// A charged conflict is booked before the call is made again; a budget it uses up stops the
+/// turn there, so no second request is made.
+#[tokio::test]
+async fn a_charged_conflict_that_uses_up_a_budget_is_not_retried() {
+    let fake = Arc::new(imperium_cloud_fake::FakeCloud::start().await);
+    let origin = pass_through(Arc::clone(&fake), Some(5_000)).await;
+    imperium_api::cloud_host::allow_test_origin(&origin);
+    let config = cloud_config(&origin, &endpoint_budget("block", 0.004));
+    let mut daemon = daemon(&config, Some(fake.test_key().expose_secret()));
+    let failure = try_turn(&mut daemon, 2).await.unwrap_err();
+    assert!(!failure.is_empty());
+    assert_eq!(
+        fake.requests_to("/v1/chat/completions").len(),
+        1,
+        "no second request"
+    );
+    assert!((used_cost(&mut daemon, 0.005).await - 0.005).abs() < 1e-9);
+}
+
+/// Under its budget, the charged conflict's call is made once more, with a new id, and both
+/// charges are booked.
+#[tokio::test]
+async fn a_charged_conflict_under_budget_is_retried_once_with_a_new_id() {
+    let fake = Arc::new(imperium_cloud_fake::FakeCloud::start().await);
+    let origin = pass_through(Arc::clone(&fake), Some(5_000)).await;
+    imperium_api::cloud_host::allow_test_origin(&origin);
+    let config = cloud_config(&origin, &endpoint_budget("block", 1.0));
+    let mut daemon = daemon(&config, Some(fake.test_key().expose_secret()));
+    try_turn(&mut daemon, 2).await.unwrap();
+    let ids: Vec<String> = fake
+        .requests_to("/v1/chat/completions")
+        .iter()
+        .map(|request| request.header("imperium-request-id").unwrap().to_string())
+        .collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert_ne!(ids[0], ids[1]);
+    assert!((used_cost(&mut daemon, 0.0065).await - 0.0065).abs() < 1e-9);
 }
 
 /// T9: a changed `base_url` sends no key and no request; plain HTTP to the real host is refused.
 #[tokio::test]
 async fn a_changed_base_url_sends_no_key() {
-    let stranger = imperium_cloud_fake::FakeCloud::start().await; // never named the host
+    // A fake that was never named the host (an allowed port may come back after a fake drops).
+    let mut stranger = imperium_cloud_fake::FakeCloud::start().await;
+    while imperium_api::cloud_host::is_cloud_host(&stranger.url()) {
+        stranger = imperium_cloud_fake::FakeCloud::start().await;
+    }
     let key = stranger.test_key().expose_secret().to_string();
     for url in [
         stranger.url(),

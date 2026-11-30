@@ -23,6 +23,6 @@ workspace = true
 
 [dev-dependencies]
 axum = "0.8.9"
-imperium-api = { version = "0.2.0", path = "../imperium-api", features = ["cloud-test-hosts"] }
+imperium-api = { version = "0.2.0", path = "../imperium-api", features = ["cloud-test-origins"] }
 imperium-cloud-fake = { path = "../imperium-cloud-fake" }
 tokio = { version = "1.54.1", features = ["rt", "macros", "net", "time", "io-util"] }

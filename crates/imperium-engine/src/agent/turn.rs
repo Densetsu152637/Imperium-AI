@@ -290,6 +290,8 @@ impl Agent {
         attachments: Vec<Attachment>,
         context: Option<String>,
     ) -> TurnOutcome {
+        // A budget stop belongs to the turn it ended.
+        self.budget_stopped = false;
         // The turn driver seam (docs/plans/ratio-host.md, D2): a session with a Ratio harness
         // runs its root agent's turns as the harness's `@turn` entry; every other agent, and
         // every other session, runs the native loop below.
@@ -416,6 +418,8 @@ impl Agent {
             self.compact_near_limit(&tool_texts).await;
             let mut waits = 0;
             let mut waited = std::time::Duration::ZERO;
+            // A charged conflict is retried once per call.
+            let mut charged_retried = false;
             // A reply cut short by its reservation is retried once without a cap.
             let mut uncapped = false;
             // What the reservation counted for the prompt, to compare with what it was.
@@ -534,6 +538,25 @@ impl Agent {
                 let Err(error) = &result else {
                     break (client, queue_wait, started, first_text, result);
                 };
+                // The gateway had already run and charged this call and its result was lost:
+                // the charge is booked, the budgets are checked again at the top of this loop
+                // (a used-up one stops the turn there), and the call is made once more, as a
+                // new call with a new id.
+                if error.is_charged_conflict() && !charged_retried {
+                    charged_retried = true;
+                    self.book_failed_call(error, &self.model.spec);
+                    total.add(&Usage {
+                        charged: error.charged(),
+                        ..Usage::default()
+                    });
+                    // The booking reaches the budgets through the event stream; let it land
+                    // before the gate looks.
+                    for _ in 0..3 {
+                        tokio::task::yield_now().await;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    continue;
+                }
                 if !error.is_usage_limit() {
                     break (client, queue_wait, started, first_text, result);
                 }
@@ -566,6 +589,7 @@ impl Agent {
                     let message = error.to_string();
                     // What the gateway charged for a call that failed anyway (a charged conflict,
                     // a stream that failed after it began) still counts as usage.
+                    self.book_failed_call(&error, &self.model.spec);
                     if let Some(charged) = error.charged() {
                         total.add(&Usage {
                             charged: Some(charged),
@@ -954,6 +978,40 @@ impl Agent {
         }
     }
 
+    /// Books what the gateway charged for a model call that failed anyway (a charged conflict, a
+    /// stream that failed after it began): a `ModelCallCompleted` with no tokens and the charged
+    /// cost, which budgets and the usage record count like any other call. A charge of unknown
+    /// amount is booked as a call of unknown cost, with a notice. Does nothing for a failure that
+    /// carried no charge.
+    pub(super) fn book_failed_call(&self, error: &imperium_models::ModelError, spec: &str) {
+        let charged = error.charged();
+        if charged.is_none() && !error.cost_unknown() {
+            return;
+        }
+        let usage = Usage {
+            charged,
+            ..Usage::default()
+        };
+        self.emit(SessionEvent::ModelCallCompleted {
+            model: spec.to_string(),
+            usage: token_usage(&usage),
+            duration_ms: 0,
+            queue_wait_ms: None,
+            time_to_first_token_ms: None,
+            tokens_per_sec: None,
+            cost_usd: usage.cost(None),
+            cost_currency: currency_of(&usage),
+        });
+        if charged.is_none() {
+            self.emit(SessionEvent::Notice {
+                message: format!(
+                    "a call to {spec} was charged by an amount that is not known yet; the usage \
+                     reconciliation books it"
+                ),
+            });
+        }
+    }
+
     pub(super) fn cost(&self, usage: &Usage) -> Option<f64> {
         usage.cost(self.model.pricing.as_ref())
     }
@@ -986,6 +1044,7 @@ impl Agent {
             time_to_first_token_ms: first_token.map(|first| millis(first - started)),
             tokens_per_sec,
             cost_usd: self.cost(usage),
+            cost_currency: currency_of(usage),
         }
     }
 
@@ -1154,6 +1213,7 @@ impl Agent {
                 time_to_first_token_ms: None,
                 tokens_per_sec: None,
                 cost_usd: usage.cost(model.pricing.as_ref()),
+                cost_currency: currency_of(usage),
             });
         }
         harness::parse_dereference(&completion.text, text).unwrap_or_default()
@@ -1223,6 +1283,13 @@ pub(super) fn add_cost(a: Option<f64>, b: Option<f64>) -> Option<f64> {
         (None, None) => None,
         (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
     }
+}
+
+/// The currency a gateway-charged cost is in (`AUD` or `USD`); `None` for a priced cost.
+pub(super) fn currency_of(usage: &Usage) -> Option<String> {
+    usage
+        .charged
+        .map(|charged| charged.currency.code().to_string())
 }
 
 pub(super) fn token_usage(usage: &Usage) -> TokenUsage {

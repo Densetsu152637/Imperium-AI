@@ -437,7 +437,7 @@ pub(crate) async fn test_model(
             ok: false,
             reply: String::new(),
             message: Some(
-                "Imperium Cloud models are not test-called here, since every call is charged;                  start a session on the model instead"
+                "Imperium Cloud models are not test-called here, since every call is charged; start a session on the model instead"
                     .into(),
             ),
             load_seconds: 0.0,
