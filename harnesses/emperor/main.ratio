@@ -1,7 +1,7 @@
 meta {
   name: "emperor",
   version: "0.1.0",
-  description: "Emperor, Imperium's root agent: the standard loop with stated goals, a Consul-gated plan, bounded briefs, checked results and an impasse rule",
+  description: "Emperor, Imperium's root agent: the standard loop with stated goals, a Consul-gated plan and final diff, bounded briefs, checked results and an impasse rule",
 }
 
 // Design: Imperium-Research docs/emperor-consul-harnesses/design.md, "Emperor". Emperor stays
@@ -10,11 +10,18 @@ meta {
 // of 7 are the model's, taught by the role text; steps 4, 5, 6 and the impasse half of 7 are
 // enforced here.
 
-import user:consul { consul, review_budget, PRINCEPS, FALLBACK_WINDOW, Review, Kind, script_quiet }
+import user:consul {
+  consul, improve, settled, repeats, review_budget, PRINCEPS, FALLBACK_WINDOW, Review, Kind,
+  CriticFinding, script_quiet
+}
 
-/// Plan-gate rounds per turn before Emperor proceeds with the findings still open (design.md,
-/// plan-gate rule 6).
-pub const MAX_PLAN_ROUNDS = 3
+/// Review rounds one gate may spend in a turn, improvement rounds included. A safety budget, not
+/// the stop rule: a gate stops when its reviews converge or stop making progress (the user's
+/// workflow, triage stops a and b), and only a runaway gate reaches this (stop c).
+pub const GATE_ROUND_BUDGET = 8
+
+/// Every this many rounds a gate logs its progress: rounds, findings, and what is still open.
+pub const PROGRESS_EVERY = 3
 
 /// The longest brief a subagent may be given, in characters (design.md, step 5). About a page:
 /// the goal, the check and the few facts the step needs, never Emperor's history.
@@ -132,14 +139,197 @@ fn rejected(r: ToolResult) -> Bool {
   }
 }
 
-/// The state of one turn's plan gate.
-pub type Gate = { rounds: Int, prior: Review?, open: Bool }
+/// Where a gate stands: still reviewing (findings open, or no review yet); converged (the latest
+/// review holds no acceptance-changing finding, and a later change is reviewed again); or stopped
+/// for the turn, on no progress or at the budget (workflow triage stops a, b and c).
+pub enum GateStop { reviewing, converged, no_progress, budget }
 
-/// Calls are held only while the gate still reviews: after the last round nothing is held, since
-/// no critique would follow.
-pub fn gate_holds(g: Gate) -> Bool {
-  g.rounds < MAX_PLAN_ROUNDS
+/// The state of one gate in a turn, the plan gate or the final-diff gate. `open` is true while the
+/// latest review left acceptance-changing findings open, failed or was incomplete. `raised` counts
+/// the findings raised so far, `fixed` holds those a revision resolved (to spot one coming back),
+/// and `improved` says whether the improvement round has run.
+pub type Gate = {
+  rounds: Int,
+  prior: Review?,
+  open: Bool,
+  stop: GateStop,
+  raised: Int,
+  fixed: [CriticFinding],
+  improved: Bool,
 }
+
+pub fn new_gate() -> Gate {
+  { rounds: 0, prior: none, open: false, stop: GateStop.reviewing, raised: 0, fixed: [], improved: false }
+}
+
+/// A gate holds calls and reviews changes until it stops for the turn. A converged gate still
+/// reviews the next change; after a stop nothing is held, since no critique would follow.
+pub fn gate_holds(g: Gate) -> Bool {
+  (g.stop is reviewing or g.stop is converged) and g.rounds < GATE_ROUND_BUDGET
+}
+
+/// The gate after a complete review `c`. It converges when `c` holds no acceptance-changing
+/// finding; it stops on no progress when a delta round resolves nothing and adds no new
+/// acceptance-changing finding, or only brings back findings an earlier revision resolved; it stops
+/// at the budget; otherwise it keeps reviewing.
+pub fn gate_after(g: Gate, c: Review) -> Gate {
+  let rounds = g.rounds + 1
+  let earlier: [CriticFinding] = if let p = g.prior { p.findings } else { [] }
+  let added = [x for x in c.findings if not list.any(earlier, _.id == x.id)]
+  let fixed = list.concat(g.fixed, [x for x in earlier if list.contains(c.resolved, x.id)])
+  let stop = if settled(c) {
+    GateStop.converged
+  } else if g.prior != none and stalled(added, c.resolved, g.fixed) {
+    GateStop.no_progress
+  } else if rounds >= GATE_ROUND_BUDGET {
+    GateStop.budget
+  } else {
+    GateStop.reviewing
+  }
+  {
+    ..g,
+    rounds: rounds,
+    prior: c,
+    open: not settled(c),
+    stop: stop,
+    raised: g.raised + list.len(added),
+    fixed: fixed,
+  }
+}
+
+/// No progress (workflow triage stop b). Consul's delta review already drops a new finding that
+/// repeats a standing one, so what is left to catch is a round that resolves nothing and adds
+/// nothing that blocks, and findings that oscillate: every new blocking finding is one an earlier
+/// revision resolved.
+fn stalled(added: [CriticFinding], resolved: [Untrusted<Str>], fixed: [CriticFinding]) -> Bool {
+  let blocking = [x for x in added if x.severity is acceptance_changing]
+  if list.is_empty(blocking) {
+    list.is_empty(resolved)
+  } else {
+    list.all(blocking, |x| list.any(fixed, repeats(x, _)))
+  }
+}
+
+/// The gate after a review that failed (`c` is none) or was incomplete: it stays open, and no
+/// progress can be read from it.
+pub fn gate_unreviewed(g: Gate, c: Review?) -> Gate {
+  let rounds = g.rounds + 1
+  let prior: Review? = if c != none { c } else { g.prior }
+  {
+    ..g,
+    rounds: rounds,
+    prior: prior,
+    open: true,
+    stop: if rounds >= GATE_ROUND_BUDGET { GateStop.budget } else { GateStop.reviewing },
+  }
+}
+
+/// The improvement round runs once per turn, only after the gate converged, never after no
+/// progress or at the budget (workflow: improvement pass).
+pub fn improves_now(g: Gate) -> Bool {
+  g.stop is converged and not g.improved and g.rounds < GATE_ROUND_BUDGET
+}
+
+/// The gate after its improvement round, which counts as a round.
+pub fn after_improvement(g: Gate) -> Gate {
+  { ..g, rounds: g.rounds + 1, improved: true }
+}
+
+/// The acceptance-changing findings a gate leaves open: those of its latest review.
+pub fn open_findings(g: Gate) -> [CriticFinding] {
+  if not g.open {
+    []
+  } else if let p = g.prior {
+    [x for x in p.findings if x.severity is acceptance_changing]
+  } else {
+    []
+  }
+}
+
+/// Whether this round is one on which the gate logs its progress.
+pub fn progress_due(g: Gate) -> Bool {
+  g.rounds > 0 and g.rounds % PROGRESS_EVERY == 0
+}
+
+/// Every third round: the rounds, the findings raised and resolved, and where those still open are.
+fn progress(g: Gate, name: Str) -> Gate {
+  if progress_due(g) {
+    let open = open_findings(g)
+    log.info("emperor {name} gate: {g.rounds} rounds, {g.raised} findings raised, {list.len(g.fixed)} resolved, {list.len(open)} open", data: json.stringify([x.location for x in open]))
+    eval.metric("emperor_gate_progress", math.to_float(g.rounds), tags: { gate: name })
+  }
+  g
+}
+
+fn stopped(s: GateStop) -> Str {
+  match s {
+    no_progress => "Consul's reviews of the plan have stopped making progress: the last revision resolved nothing and raised nothing new, or brought back a finding an earlier one resolved.",
+    budget => "Consul has reviewed the plan {GATE_ROUND_BUDGET} times this turn, its budget.",
+    _ => "Consul's review of the plan has stopped.",
+  }
+}
+
+/// Tools whose calls change files and whose own arguments give the change (Imperium's `edit_file`
+/// and `write_file` schemas). Ratio v0.5.1 has no engine read of a turn's changes, so the final-diff
+/// gate covers these direct edits only: files changed by commands, subagents or MCP tools are not
+/// in the diff.
+pub const EDIT_TOOLS = ["edit_file", "write_file"]
+
+type EditArgs = { path: Str, old_string: Str, new_string: Str, replace_all?: Bool }
+type WriteArgs = { path: Str, content: Str }
+
+/// The most characters of a turn's changes one review reads.
+const MAX_DIFF_CHARS = 12000
+
+/// One file-changing call's change, as a unified diff built from the call's own arguments. A
+/// `write_file` shows the whole content as added, since the earlier content is not in the call.
+/// Arguments that do not decode give none.
+pub fn change_of(c: ToolCall) -> Untrusted<Str>? {
+  if c.name == "edit_file" {
+    if let Ok { value } = result(|| json.decode::<EditArgs>(c.arguments)) {
+      let every = if value.replace_all.unwrap_or(false) { ", every occurrence" } else { "" }
+      let d = diff.unified(value.old_string, value.new_string)
+      return "File: {value.path} (edited{every})\n{d}"
+    }
+  } else if c.name == "write_file" {
+    if let Ok { value } = result(|| json.decode::<WriteArgs>(c.arguments)) {
+      let d = diff.unified("", value.content)
+      return "File: {value.path} (written in full)\n{d}"
+    }
+  }
+  none
+}
+
+/// The final-diff gate reviews when the turn made changes it has not yet reviewed.
+pub fn diff_review_due(g: Gate, edits: Int, reviewed: Int) -> Bool {
+  edits > reviewed and gate_holds(g)
+}
+
+/// The final-diff gate sends the turn back to the model when its review found acceptance-changing
+/// problems and it still reviews.
+pub fn diff_sends_back(g: Gate) -> Bool {
+  g.stop is reviewing and not list.is_empty(open_findings(g))
+}
+
+/// What a turn's changes are reviewed against: the plan's goal and its steps' checks, else the
+/// user's message.
+fn diff_goals(plan: Untrusted<Plan>?, message: UserText) -> Untrusted<Str> {
+  if let p = plan {
+    var lines: [Untrusted<Str>] = ["Goal: {p.goal}"]
+    for s in p.steps {
+      if let a = s.acceptance {
+        lines = list.push(lines, "Check for {s.title}: {a}")
+      }
+    }
+    text.join(lines, "\n")
+  } else {
+    message
+  }
+}
+
+const IMPROVE = "Consul found nothing blocking in the plan and suggests the improvements below. Adopt those worth their cost by revising the plan with update_plan, decline the rest with a reason, and leave the out-of-scope ones for your final report to the user. None of them holds anything."
+const DIFF_REVISE = "Consul reviewed this turn's changes against the plan's goal and checks and found acceptance-changing problems. Fix or rebut each with evidence before you finish."
+const OPEN_RISKS = "Before you finish: Consul's reviews this turn left the findings below open, or could not complete. In your final reply, list each as an open risk, with your position on it."
 
 /// The shortest subagent report Consul reviews. Shorter `await_tasks` texts are status lines
 /// ("still running", "timed out"), not results.
@@ -161,13 +351,20 @@ pub harness turn(turn: Turn) -> Reply
   let max_steps = session.info().max_steps
   var steps = 0
   var failures = 0
-  var gate: Gate = { rounds: 0, prior: none, open: false }
+  var gate = new_gate()
+  var diff_gate = new_gate()
   var last_plan = shape(session.plan())
   var briefs: [Untrusted<Str>] = []
+  var edits: [Untrusted<Str>] = []
+  var reviewed_edits = 0
+  var risks_told = false
 
   loop {
     if steps >= max_steps {
-      break { text: "Stopped at the step limit.", status: ReplyStatus.step_limit }
+      // No model call is left for the open-risk notice, so the reply says how many remain.
+      let open = list.len(open_findings(gate)) + list.len(open_findings(diff_gate))
+      let note = if gate.open or diff_gate.open { " Consul's reviews left {open} acceptance-changing findings open, or did not complete." } else { "" }
+      break { text: "Stopped at the step limit.{note}", status: ReplyStatus.step_limit }
     }
     let reply = model.chat(conv)
     steps += 1
@@ -176,9 +373,30 @@ pub harness turn(turn: Turn) -> Reply
       if list.any(context.pending(conv), _.kind is steering) {
         continue
       }
-      if gate.open {
-        // Rule 6: after the last round, the findings still open go into the final report.
-        eval.metric("emperor_plan_open_findings", 1.0)
+      // The final-diff gate: before the final reply, Consul reviews the turn's changes against the
+      // plan's goal and checks. Acceptance-changing findings go back to the model, under the plan
+      // gate's stop rules.
+      if diff_review_due(diff_gate, list.len(edits), reviewed_edits) {
+        reviewed_edits = list.len(edits)
+        let changes = text.truncate(text.join(edits, "\n"), MAX_DIFF_CHARS)
+        diff_gate = review_diff(conv, changes, diff_goals(session.plan(), turn.message), diff_gate, window)
+        risks_told = false
+        if diff_sends_back(diff_gate) {
+          continue
+        }
+      }
+      // Findings still open when a gate stopped, or reviews that failed, go into the final reply as
+      // open risks: one notice before the last model call, never dropped silently.
+      if not risks_told and (gate.open or diff_gate.open) {
+        risks_told = true
+        if gate.open {
+          eval.metric("emperor_plan_open_findings", 1.0)
+        }
+        if diff_gate.open {
+          eval.metric("emperor_diff_open_findings", 1.0)
+        }
+        context.notice(conv, OPEN_RISKS, data: json.stringify(list.concat(open_findings(gate), open_findings(diff_gate))))
+        continue
       }
       break { text: reply.text, status: ReplyStatus.done }
     }
@@ -205,6 +423,15 @@ pub harness turn(turn: Turn) -> Reply
       eval.metric("emperor_held_calls", math.to_float(list.count(plan, _ is hold)))
     }
 
+    // The final-diff gate's input: each file-changing call that ran, as its diff.
+    for (c, r) in list.zip(calls, results) {
+      if r.outcome is ok and list.any(EDIT_TOOLS, c.name == _) {
+        if let d = change_of(c) {
+          edits = list.push(edits, d)
+        }
+      }
+    }
+
     // Step 7, impasse: failures and refusals in a row (held calls are the gate's, not failures).
     for (r, d) in list.zip(results, plan) {
       if not (d is hold) {
@@ -217,16 +444,19 @@ pub harness turn(turn: Turn) -> Reply
       failures = 0
     }
 
-    // Plan-gate rule 3-6: Consul reviews the changed plan, as a delta review from the second round.
-    // Only a reply's own update_plan can start a review: a plan rewritten by compaction (the
-    // carried plan block is shortened) is not a plan change. When the update was refused, the
-    // held calls get no critique, so the model is told to re-issue them.
+    // Plan-gate rule 3-6: Consul reviews the changed plan, as a delta review from the second round,
+    // until the gate stops. Only a reply's own update_plan can start a review: a plan rewritten by
+    // compaction (the carried plan block is shortened) is not a plan change. When the update was
+    // refused, the held calls get no critique, so the model is told to re-issue them.
     if list.any(calls, _.name == "update_plan") {
       let h = shape(session.plan())
       if h != last_plan {
         last_plan = h
-        if let p = session.plan() {
-          gate = review_plan(conv, p, gate, window)
+        if gate_holds(gate) {
+          if let p = session.plan() {
+            gate = review_plan(conv, p, gate, turn.message, window)
+            risks_told = false
+          }
         }
       } else if plan_changing {
         context.notice(conv, "The plan update did not take effect, so no review follows. Re-issue the held calls if they are still wanted.")
@@ -251,34 +481,83 @@ pub harness turn(turn: Turn) -> Reply
 
 /// Reviews run when the plan changed, which the model decides; that is the point of the gate. A
 /// review that fails, or that is incomplete, leaves the gate open and says so (critic findings
-/// F3 and F7): Emperor never proceeds as if an unreviewed plan had been accepted.
+/// F3 and F7): Emperor never proceeds as if an unreviewed plan had been accepted. On convergence
+/// the turn's one improvement round follows.
 @allow(model_guard)
-fn review_plan(conv: Conversation, p: Untrusted<Plan>, gate: Gate, window: Int) -> Gate {
-  if gate.rounds >= MAX_PLAN_ROUNDS {
-    if gate.rounds == MAX_PLAN_ROUNDS {
-      context.notice(conv, "Consul has reviewed the plan {MAX_PLAN_ROUNDS} times this turn. Proceed, and list the findings still open in your final report.")
-    }
-    return { ..gate, rounds: gate.rounds + 1 }
-  }
+fn review_plan(conv: Conversation, p: Untrusted<Plan>, gate: Gate, scope: UserText, window: Int) -> Gate {
   eval.metric("emperor_plan_rounds", 1.0)
-  match result(|| consul(text.show(p), Kind.plan, p.goal, prior: gate.prior) with { budget: review_budget(window) }) {
+  let artifact = text.show(p)
+  match result(|| consul(artifact, Kind.plan, p.goal, prior: gate.prior) with { budget: review_budget(window) }) {
     Ok { value } => {
       let c = value
       if not list.is_empty(c.failed) {
         context.notice(conv, "Consul's review of the plan is incomplete: some of its methods failed. Treat the plan as not yet reviewed: check it yourself before acting on it.", data: json.stringify(c))
-        { rounds: gate.rounds + 1, prior: c, open: true }
-      } else if c.verdict is accept {
-        context.notice(conv, "Consul accepts the plan. Re-issue any held calls that are still wanted.")
-        { rounds: gate.rounds + 1, prior: c, open: false }
+        progress(gate_unreviewed(gate, c), "plan")
       } else {
-        context.notice(conv, "Consul reviewed the new plan before any held call ran. Fix or rebut each acceptance-changing finding with evidence, then revise the plan with update_plan or proceed.", data: json.stringify(c))
-        { rounds: gate.rounds + 1, prior: c, open: true }
+        let g = progress(gate_after(gate, c), "plan")
+        if g.stop is converged {
+          context.notice(conv, "Consul accepts the plan. Re-issue any held calls that are still wanted.")
+          if improves_now(g) { improve_plan(conv, artifact, p.goal, c, g, scope, window) } else { g }
+        } else if g.stop is reviewing {
+          context.notice(conv, "Consul reviewed the new plan before any held call ran. Fix or rebut each acceptance-changing finding with evidence, then revise the plan with update_plan or proceed.", data: json.stringify(c))
+          g
+        } else {
+          context.notice(conv, "{stopped(g.stop)} Nothing is held now. Proceed, and list each finding still open as an open risk in your final reply.", data: json.stringify(c))
+          g
+        }
       }
     },
     Err { error } => {
       context.notice(conv, "Consul's review of the plan failed. Treat the plan as not yet reviewed: check it yourself before acting on it.", data: text.show(error))
       eval.metric("emperor_review_failed", 1.0)
-      { ..gate, rounds: gate.rounds + 1, open: true }
+      progress(gate_unreviewed(gate, none), "plan")
+    },
+  }
+}
+
+/// The improvement round (workflow: improvement pass), once per turn after the plan gate converged.
+/// Consul's ideas go to the model to adopt or decline; they never hold or block anything, and a
+/// failed pass only logs.
+@allow(model_guard)
+fn improve_plan(conv: Conversation, artifact: Untrusted<Str>, goals: Untrusted<Str>, c: Review, g: Gate, scope: UserText, window: Int) -> Gate {
+  eval.metric("emperor_improvement_rounds", 1.0)
+  match result(|| improve(artifact, Kind.plan, goals, c, scope: scope) with { budget: review_budget(window) }) {
+    Ok { value } => {
+      eval.metric("emperor_improvements", math.to_float(list.len(value.improvements)))
+      if not (list.is_empty(value.improvements) and list.is_empty(value.out_of_scope)) {
+        context.notice(conv, IMPROVE, data: json.stringify({ improvements: value.improvements, out_of_scope: value.out_of_scope }))
+      }
+    },
+    Err { error } => {
+      log.warn("Consul's improvement pass failed; nothing waits on it", data: text.show(error))
+    },
+  }
+  progress(after_improvement(g), "plan")
+}
+
+/// The final-diff gate's review of the turn's changes, as a delta review from its second round.
+/// A failed or incomplete review leaves the gate open, and the open-risk notice says so.
+@allow(model_guard)
+fn review_diff(conv: Conversation, changes: Untrusted<Str>, goals: Untrusted<Str>, gate: Gate, window: Int) -> Gate {
+  eval.metric("emperor_diff_rounds", 1.0)
+  match result(|| consul(changes, Kind.diff, goals, prior: gate.prior) with { budget: review_budget(window) }) {
+    Ok { value } => {
+      let c = value
+      if not list.is_empty(c.failed) {
+        context.notice(conv, "Consul's review of this turn's changes is incomplete. Check them yourself before you finish.", data: json.stringify(c))
+        progress(gate_unreviewed(gate, c), "diff")
+      } else {
+        let g = progress(gate_after(gate, c), "diff")
+        if diff_sends_back(g) {
+          context.notice(conv, DIFF_REVISE, data: json.stringify(c))
+        }
+        g
+      }
+    },
+    Err { error } => {
+      context.notice(conv, "Consul's review of this turn's changes failed. Check them yourself before you finish.", data: text.show(error))
+      eval.metric("emperor_review_failed", 1.0)
+      progress(gate_unreviewed(gate, none), "diff")
     },
   }
 }
@@ -342,9 +621,10 @@ test "ticking off a step is not a plan change" {
   assert(shape(a) != shape(c), "a changed step is a plan change")
 }
 
-test "the gate stops holding after its last round" {
-  assert(gate_holds({ rounds: 0, prior: none, open: false }), "the first review holds")
-  assert(not gate_holds({ rounds: MAX_PLAN_ROUNDS, prior: none, open: true }), "after the cap nothing is held")
+test "the gate stops holding at its budget" {
+  assert(gate_holds(new_gate()), "the first review holds")
+  assert(not gate_holds({ ..new_gate(), rounds: GATE_ROUND_BUDGET, open: true }), "at the budget nothing is held")
+  assert(not gate_holds({ ..new_gate(), rounds: 1, open: true, stop: GateStop.no_progress }), "after no progress nothing is held")
 }
 
 // Scripted-host tests of the plan gate: they run under `imperium harness test` once RatioHost
@@ -360,7 +640,7 @@ test "a plan batched with a write holds the write until Consul has reviewed the 
     {
       tool_calls: [
         { id: "c1", name: "update_plan", arguments: plan },
-        { id: "c2", name: "edit_file", arguments: json.encode({ path: "src/parser.rs", old: "a", new: "b" }) },
+        { id: "c2", name: "edit_file", arguments: json.encode({ path: "src/parser.rs", old_string: "a", new_string: "b" }) },
       ],
     },
     // If the edit had run, its result would be in the next request and this reply would be taken.
@@ -391,10 +671,12 @@ test "a status-only update holds nothing" {
     { tool_calls: [{ id: "c1", name: "update_plan", arguments: first }] },
     { when: "Consul accepts the plan", tool_calls: [
       { id: "c2", name: "update_plan", arguments: tick },
-      { id: "c3", name: "edit_file", arguments: json.encode({ path: "src/parser.rs", old: "a", new: "b" }) },
+      { id: "c3", name: "edit_file", arguments: json.encode({ path: "src/parser.rs", old_string: "a", new_string: "b" }) },
     ] },
     { when: "EDIT-RAN", text: "THE-EDIT-RAN" },
   ])
+  // Twice: the plan review, then the final-diff gate's review of the edit.
+  script_quiet()
   script_quiet()
   eval.script_tool("update_plan", [{ ok: true, text: "Plan updated." }, { ok: true, text: "Plan updated." }])
   eval.script_tool("edit_file", [{ ok: true, text: "EDIT-RAN" }])
