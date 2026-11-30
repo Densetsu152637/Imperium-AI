@@ -75,6 +75,7 @@ fn the_gates_stop_as_the_workflow_does() {
         "a converged gate has no risks",
         "a reply with no risks is unchanged",
         "the harness appends the open risks to the reply",
+        "an incomplete review lists its findings and says it was incomplete",
     ];
     let ran = cases("stop_cases", &names);
     assert!(ran.systems.is_empty(), "the gate's stops make no model call");
@@ -112,6 +113,14 @@ fn the_final_diff_gate_decides_as_designed() {
         "new edits after a converged diff gate's rounds are spent are reported as unreviewed",
         "the step-limit reply lists unreviewed edits",
         "a diff finding is a risk with id, location and impact",
+        "a cut diff whose edits were all reviewed whole once is no cut risk",
+        "an edit only ever read in part stays below the reviewed-whole count",
+        "end of turn: new changes are reviewed",
+        "end of turn: new edits on a spent converged gate reopen it at the budget",
+        "end of turn: open risks not yet told are notified",
+        "end of turn: open risks already told end the turn",
+        "end of turn: no risks end the turn",
+        "end of turn: a stopped gate with new edits notifies the risks",
     ];
     let ran = cases("diff_cases", &names);
     assert!(ran.systems.is_empty(), "the diff gate's decisions make no model call");

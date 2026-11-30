@@ -50,7 +50,7 @@ import user:emperor {
   dispose, shape, reply_changes_plan, gate_holds, MAX_BRIEF_CHARS, GATE_ROUND_BUDGET, Gate, GateStop,
   new_gate, gate_after, gate_unreviewed, improves_now, after_improvement, open_findings,
   progress_due, change_of, diff_review_due, diff_sends_back, exhausted, out_of_rounds,
-  changes_unseen, diff_cut, diff_window, risk_lines, with_risks, MAX_DIFF_CHARS
+  changes_unseen, diff_cut, diff_window, risk_lines, with_risks, MAX_DIFF_CHARS, whole_upto, finish
 }
 
 const PLAN_JSON = r"""
@@ -324,6 +324,7 @@ pub fn stop_cases() -> [Bool] {
   })
   let spent_open = open_findings(spent)
   let at_budget = { ..converged, rounds: GATE_ROUND_BUDGET }
+  let partial = gate_unreviewed(new_gate(), critique([a], [], 1))
   let late = out_of_rounds(at_budget)
   [
     // 0-4: convergence
@@ -377,6 +378,8 @@ pub fn stop_cases() -> [Bool] {
     // 34-35: the harness appends the risks to the reply itself
     with_risks("Done.", []) == "Done.",
     with_risks("Done.", risk_lines(spent, new_gate(), 2, false, [])) == "Done.\n\nOpen risks:\n- Plan r8f1 at Step 8: Problem 8 is in a new place.\n- 2 edits not reviewed.",
+    // 36: an incomplete review lists its findings and says it was incomplete
+    risk_lines(partial, new_gate(), 0, false, []) == ["Plan f1 at Step 2: Copying while writes continue loses rows.", "Plan: the latest review was incomplete."],
   ]
 }
 
@@ -405,6 +408,11 @@ pub fn diff_cases() -> [Bool] {
   let window = diff_window(long)
   let spent_diff = out_of_rounds(gate_after({ ..new_gate(), rounds: GATE_ROUND_BUDGET - 1 }, critique([], [], 2)))
   let found = gate_after(new_gate(), critique([blocking("f1", "src/stats.py:L1", "Divides by zero.")], [], 1))
+  let near_full: Untrusted<Str> = text.repeat("A", MAX_DIFF_CHARS - 10)
+  let filler: Untrusted<Str> = text.repeat("B", MAX_DIFF_CHARS - 20)
+  let last: Untrusted<Str> = "File: last.py (edited)\nTAIL-MARKER"
+  let at_budget = gate_after({ ..new_gate(), rounds: GATE_ROUND_BUDGET - 1 }, critique([], [], 2))
+  let stopped: Gate = { ..new_gate(), rounds: 2, open: true, stop: GateStop.no_progress }
   [
     // 0-3: an edit's diff names its file and holds the removed and added lines
     text.contains(e, "File: src/stats.py (edited)"),
@@ -447,6 +455,16 @@ pub fn diff_cases() -> [Bool] {
     // 27-28: the step-limit reply lists open findings and unreviewed edits
     with_risks("Stopped at the step limit.", risk_lines(new_gate(), new_gate(), 3, false, [])) == "Stopped at the step limit.\n\nOpen risks:\n- 3 edits not reviewed.",
     risk_lines(new_gate(), found, 0, false, []) == ["Changes f1 at src/stats.py:L1: Divides by zero."],
+    // 29-30: a cut is a risk only when an edit was never reviewed whole
+    diff_cut([near_full, last]) and whole_upto([near_full, last], whole_upto([near_full], 0)) == 2,
+    whole_upto([near_full], 0) == 1 and whole_upto([near_full, filler, last], 1) == 1,
+    // 31-36: the end-of-turn decision
+    finish(new_gate(), 1, 0, [], false) is review,
+    finish(at_budget, 2, 1, [], false) is spent,
+    finish(new_gate(), 0, 0, ["1 edits not reviewed."], false) is notify,
+    finish(new_gate(), 0, 0, ["1 edits not reviewed."], true) is done,
+    finish(new_gate(), 0, 0, [], false) is done,
+    finish(stopped, 2, 1, ["1 edits not reviewed."], false) is notify,
   ]
 }
 
