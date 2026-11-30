@@ -14,7 +14,11 @@ pub const ROLE = """
   read the files, filter, join and count. Show the arithmetic that gives the answer, one step per
   line as `a op b = c`. End your reply with a final line exactly of the form
   Final answer: <number>
+  State no number that you did not compute from the data. If you cannot answer without more from
+  whoever gave you this task, reply with one line starting QUESTION: and nothing else.
   """
+
+const QUESTION_MARK = "QUESTION:"
 
 const EXTRACT = """
   Copy out every arithmetic step in this reply, in order, as its two operands, the operation
@@ -142,6 +146,32 @@ pub fn final_number(reply: Untrusted<Str>) -> Float? {
   found
 }
 
+/// The question a reply asks the dispatcher, if it is one (a `QUESTION:` line and nothing else).
+pub fn asked(reply: Untrusted<Str>) -> Untrusted<Str>? {
+  if let q = text.strip_prefix(text.trim(reply), QUESTION_MARK) {
+    return text.trim(q)
+  }
+  none
+}
+
+/// What the report could not establish, one line each: arithmetic that does not hold, a final
+/// answer no recomputed step gives, a run that stopped at the step limit. Empty exactly when the
+/// run is `ok`; an unrun or failed recomputation is therefore never read as a passed one.
+pub fn notes(bad: [Str], answer_ok: Bool, at_limit: Bool) -> [Str] {
+  let arithmetic = if list.is_empty(bad) { [] } else { ["Unresolved arithmetic: {text.join(bad, "; ")}"] }
+  let answer = if answer_ok or not list.is_empty(bad) { [] } else { ["Not verified: the final answer is not the result of a recomputed step."] }
+  let limit = if at_limit { ["Not done: stopped at the step limit."] } else { [] }
+  arithmetic + answer + limit
+}
+
+/// The report: the leaf return's status (`ready` only when nothing is unresolved, else
+/// `partial`), the model's reply, the audit line, then any notes.
+pub fn report_text(body: Untrusted<Str>, audit: Str, unresolved: [Str]) -> Untrusted<Str> {
+  let status = if list.is_empty(unresolved) { "ready" } else { "partial" }
+  let rest = if list.is_empty(unresolved) { "" } else { "\n{text.join(unresolved, "\n")}" }
+  "Status: {status}\n{body}\n\n{audit}{rest}"
+}
+
 @task @allow(model_guard)
 pub harness task(task: TaskInput) -> Report
   with { context: main, system_append: prompt { system ROLE } }
@@ -150,6 +180,9 @@ pub harness task(task: TaskInput) -> Report
   context.append_task(conv, task)
   let max_steps = session.info().max_steps
   var r = model.loop(conv, max_steps: max_steps)
+  if let q = asked(r.text) {
+    raise question(q)
+  }
   var rounds = 0
   loop {
     // A copy that does not decode is no steps, which cannot make the answer ok.
@@ -167,14 +200,18 @@ pub harness task(task: TaskInput) -> Report
       let spent_now = spent()
       // Ok only when the final answer is the result of the last step, which holds: every reported
       // number comes from a computation, never from the model's word.
-      let ok = list.is_empty(bad) and answer_computed(final_number(r.text), copied) and not (r.stopped is max_steps)
+      let answer_ok = answer_computed(final_number(r.text), copied)
+      let unresolved = notes(bad, answer_ok, r.stopped is max_steps)
+      let ok = list.is_empty(unresolved)
       let audit = "Spent: {spent_now.tokens} tokens, {spent_now.model_calls} model calls, {spent_now.tool_calls} tool calls."
-      let note = if list.is_empty(bad) { "" } else { "\nUnresolved arithmetic: {text.join(bad, "; ")}" }
-      break { text: "{r.text}\n\n{audit}{note}", ok: ok }
+      break { text: report_text(r.text, audit, unresolved), ok: ok }
     }
     rounds += 1
     context.notice(conv, "Recomputing your arithmetic, these steps do not hold. Correct them and give the final answer again.",
       data: text.join(bad, "\n"))
     r = model.loop(conv, max_steps: max_steps)
+    if let q = asked(r.text) {
+      raise question(q)
+    }
   }
 }
