@@ -429,6 +429,23 @@ pub(crate) async fn test_model(
         .prompt
         .filter(|prompt| !prompt.trim().is_empty())
         .unwrap_or_else(|| TEST_PROMPT.to_string());
+    if resolved.kind == imperium_config::IMPERIUM_KIND {
+        // A test call would bypass the client that numbers and settles its calls, and it is a
+        // charged call: an Imperium Cloud model is tried by using it.
+        return Ok(ModelTestResult {
+            model: spec,
+            ok: false,
+            reply: String::new(),
+            message: Some(
+                "Imperium Cloud models are not test-called here, since every call is charged;                  start a session on the model instead"
+                    .into(),
+            ),
+            load_seconds: 0.0,
+            seconds: 0.0,
+            completion_tokens: 0,
+            tokens_per_s: None,
+        });
+    }
     let mut result = ModelTestResult {
         model: spec.clone(),
         ok: false,

@@ -516,7 +516,7 @@ impl Agent {
                     queue_wait_ms: None,
                     time_to_first_token_ms: None,
                     tokens_per_sec: None,
-                    cost_usd: model.pricing.map(|pricing| pricing.cost_usd(usage)),
+                    cost_usd: usage.cost(model.pricing.as_ref()),
                 });
             }
             match completion {

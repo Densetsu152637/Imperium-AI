@@ -96,6 +96,7 @@ impl Agent {
             prompt_tokens: crate::sampling_summary::prompt_tokens(&request),
             completion_tokens: (completion.text.chars().count() as u64).div_ceil(4),
             cached_tokens: 0,
+            charged: None,
         });
         self.emit(SessionEvent::ModelCallCompleted {
             model: self.model.spec.clone(),

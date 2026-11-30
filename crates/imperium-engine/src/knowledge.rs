@@ -241,10 +241,11 @@ fn question_cost(
         prompt_tokens: context + TYPICAL_QUESTION_TOKENS,
         completion_tokens: TYPICAL_ANSWER_TOKENS,
         cached_tokens: cached,
+        charged: None,
     };
     Some(QuestionCost {
         tokens: context - cached + TYPICAL_QUESTION_TOKENS + TYPICAL_ANSWER_TOKENS,
-        cost_usd: model.pricing.map(|pricing| pricing.cost_usd(&usage)),
+        cost_usd: usage.cost(model.pricing.as_ref()),
     })
 }
 
@@ -1412,9 +1413,7 @@ struct Tally {
 
 impl Tally {
     fn add(&mut self, result: &ForkResult) {
-        self.usage.prompt_tokens += result.usage.prompt_tokens;
-        self.usage.completion_tokens += result.usage.completion_tokens;
-        self.usage.cached_tokens += result.usage.cached_tokens;
+        self.usage.add(&result.usage);
         self.calls += result.calls;
         self.web |= result.used_web;
     }
@@ -1423,8 +1422,7 @@ impl Tally {
         shared
             .agents
             .model(target)
-            .and_then(|model| model.pricing)
-            .map(|pricing| pricing.cost_usd(&self.usage))
+            .and_then(|model| self.usage.cost(model.pricing.as_ref()))
     }
 }
 

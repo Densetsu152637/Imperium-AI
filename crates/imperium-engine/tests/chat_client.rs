@@ -39,6 +39,7 @@ impl ChatClient for Scripted {
                     prompt_tokens: 900,
                     completion_tokens: 4,
                     cached_tokens: 0,
+                    charged: None,
                 }),
                 first_token: None,
             })

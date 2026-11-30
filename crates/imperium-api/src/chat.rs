@@ -102,6 +102,77 @@ pub struct Usage {
     pub completion_tokens: u64,
     /// Prompt tokens served from the provider's cache (a subset of `prompt_tokens`).
     pub cached_tokens: u64,
+    /// What the Imperium Cloud gateway charged for these tokens, when they went through it. The
+    /// ledger's charge is the cost: it is recorded and budgeted instead of a local price lookup.
+    pub charged: Option<Charged>,
+}
+
+/// The billing currency of an Imperium Cloud account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BillingCurrency {
+    /// Australian dollars, shown as `A$`.
+    Aud,
+    /// US dollars, shown as `US$`.
+    Usd,
+}
+
+impl BillingCurrency {
+    /// The ISO 4217 code.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Aud => "AUD",
+            Self::Usd => "USD",
+        }
+    }
+
+    /// The symbol an amount is shown with: `A$` or `US$`, never a bare `$`.
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Aud => "A$",
+            Self::Usd => "US$",
+        }
+    }
+}
+
+/// An amount the gateway charged, in micro-units (millionths) of the account's currency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Charged {
+    pub micro: i64,
+    pub currency: BillingCurrency,
+}
+
+impl Charged {
+    /// The amount in whole units of its currency.
+    pub fn amount(&self) -> f64 {
+        self.micro as f64 / 1_000_000.0
+    }
+}
+
+impl Usage {
+    /// Adds `other`'s tokens and charge to this usage. One daemon has one account, so charges
+    /// share a currency; if two ever differ, the later one is not added to the amount.
+    pub fn add(&mut self, other: &Usage) {
+        self.prompt_tokens += other.prompt_tokens;
+        self.completion_tokens += other.completion_tokens;
+        self.cached_tokens += other.cached_tokens;
+        self.charged = match (self.charged, other.charged) {
+            (Some(mine), Some(theirs)) if mine.currency == theirs.currency => Some(Charged {
+                micro: mine.micro.saturating_add(theirs.micro),
+                currency: mine.currency,
+            }),
+            (Some(mine), _) => Some(mine),
+            (None, theirs) => theirs,
+        };
+    }
+
+    /// What these tokens cost: the gateway's charge when there is one, else `pricing`'s figure
+    /// in US dollars, else nothing.
+    pub fn cost(&self, pricing: Option<&crate::Pricing>) -> Option<f64> {
+        match self.charged {
+            Some(charged) => Some(charged.amount()),
+            None => pricing.map(|pricing| pricing.cost_usd(self)),
+        }
+    }
 }
 
 #[cfg(test)]
