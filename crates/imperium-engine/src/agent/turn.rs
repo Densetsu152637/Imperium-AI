@@ -87,6 +87,7 @@ impl Agent {
                     ok: false,
                     paused: false,
                     report: format!("the subagent crashed: {error}"),
+                    budget_stopped: false,
                 },
             });
         }
@@ -269,7 +270,7 @@ impl Agent {
             text,
             ok: false,
             paused: true,
-            cost_usd: self.cost(&usage),
+            cost_usd: self.turn_cost.total(self.cost(&usage)),
             usage,
         }
     }
@@ -289,6 +290,9 @@ impl Agent {
         attachments: Vec<Attachment>,
         context: Option<String>,
     ) -> TurnOutcome {
+        // A budget stop belongs to the turn it ended.
+        self.budget_stopped = false;
+        self.turn_cost = TurnCost::default();
         // The turn driver seam (docs/plans/ratio-host.md, D2): a session with a Ratio harness
         // runs its root agent's turns as the harness's `@turn` entry; every other agent, and
         // every other session, runs the native loop below.
@@ -415,6 +419,8 @@ impl Agent {
             self.compact_near_limit(&tool_texts).await;
             let mut waits = 0;
             let mut waited = std::time::Duration::ZERO;
+            // A charged conflict is retried once per call.
+            let mut charged_retried = false;
             // A reply cut short by its reservation is retried once without a cap.
             let mut uncapped = false;
             // What the reservation counted for the prompt, to compare with what it was.
@@ -507,7 +513,7 @@ impl Agent {
                     Streamed::Paused => return self.pause_turn(total, step - 1, &reply),
                     Streamed::Stopped => {
                         self.emit(SessionEvent::Notice {
-                            message: "the model call was cancelled because the session was                                       stopped; it is sent again on resume"
+                            message: "the model call was cancelled because the session was stopped; it is sent again on resume"
                                 .into(),
                         });
                         self.hold_while_stopped(&mut attached, &holder).await;
@@ -533,6 +539,49 @@ impl Agent {
                 let Err(error) = &result else {
                     break (client, queue_wait, started, first_text, result);
                 };
+                // The gateway had already run and charged this call and its result was lost:
+                // the charge is booked, the budgets are checked again at the top of this loop
+                // (a used-up one stops the turn there), and the call is made once more, as a
+                // new call with a new id.
+                if error.is_charged_conflict() && !charged_retried {
+                    charged_retried = true;
+                    // Booked through the gate itself, so the check at the top of this loop sees
+                    // it, and only there: the ledger holds it, and the turn shows a notice. A
+                    // gate that keeps no accounts books it through the event stream instead.
+                    let charged = error.charged();
+                    let booked = self.shared.budget_gate.as_ref().is_some_and(|gate| {
+                        gate.record_charge(
+                            &self.model.spec,
+                            charged.map(|charged| charged.amount()),
+                            charged.map(|charged| charged.currency.code()),
+                        )
+                    });
+                    if booked {
+                        self.emit(SessionEvent::Notice {
+                            message: match charged {
+                                Some(charged) => format!(
+                                    "{} charged {} for a call whose result was lost; the call is \
+                                     made again",
+                                    self.model.spec,
+                                    charged.display()
+                                ),
+                                None => format!(
+                                    "{} charged a call whose result was lost, by an amount not \
+                                     known yet; the call is made again",
+                                    self.model.spec
+                                ),
+                            },
+                        });
+                    } else {
+                        self.book_failed_call(error, &self.model.spec);
+                    }
+                    self.turn_cost.add_charged(charged);
+                    total.add(&Usage {
+                        charged,
+                        ..Usage::default()
+                    });
+                    continue;
+                }
                 if !error.is_usage_limit() {
                     break (client, queue_wait, started, first_text, result);
                 }
@@ -563,6 +612,18 @@ impl Agent {
                 Ok(completion) => completion,
                 Err(error) => {
                     let message = error.to_string();
+                    // What the gateway charged for a call that failed anyway (a charged conflict,
+                    // a stream that failed after it began) still counts as usage.
+                    self.book_failed_call(&error, &self.model.spec);
+                    if let Some(charged) = error.charged() {
+                        total.add(&Usage {
+                            charged: Some(charged),
+                            ..Usage::default()
+                        });
+                    }
+                    // A used-up wallet ends paid work: this agent's task is not retried on a
+                    // stronger paid route.
+                    self.budget_stopped = error.is_budget_stop();
                     self.emit(SessionEvent::TurnFailed {
                         message: message.clone(),
                     });
@@ -573,6 +634,14 @@ impl Agent {
             // anything is stored.
             self.engine_calls(&mut completion.tool_calls);
             let usage = completion.usage.unwrap_or_default();
+            if usage.cost_unknown {
+                self.emit(SessionEvent::Notice {
+                    message: format!(
+                        "the charge for a call to {} is not known yet; the usage reconciliation books it",
+                        self.model.spec
+                    ),
+                });
+            }
             // A local model's call that the server left in the text becomes a call.
             let offered: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
             if self.model.local
@@ -599,9 +668,8 @@ impl Agent {
                     "a local prompt exceeded its reservation estimate"
                 );
             }
-            total.prompt_tokens += usage.prompt_tokens;
-            total.completion_tokens += usage.completion_tokens;
-            total.cached_tokens += usage.cached_tokens;
+            total.add(&usage);
+            self.turn_cost.add_call(&usage, self.model.pricing.as_ref());
             // A thinking model's reasoning streams before any reply text; the client marks it.
             let first_token = match (completion.first_token, first_text) {
                 (Some(marked), Some(text)) => Some(marked.min(text)),
@@ -669,7 +737,7 @@ impl Agent {
                 self.checkpoint();
                 self.emit(SessionEvent::TurnCompleted {
                     usage: token_usage(&total),
-                    cost_usd: self.cost(&total),
+                    cost_usd: self.turn_cost.total(self.cost(&total)),
                     steps: step,
                 });
                 return self.outcome(reply, true, total);
@@ -944,8 +1012,42 @@ impl Agent {
         }
     }
 
+    /// Books what the gateway charged for a model call that failed anyway (a charged conflict, a
+    /// stream that failed after it began): a `ModelCallCompleted` with no tokens and the charged
+    /// cost, which budgets and the usage record count like any other call. A charge of unknown
+    /// amount is booked as a call of unknown cost, with a notice. Does nothing for a failure that
+    /// carried no charge.
+    pub(super) fn book_failed_call(&self, error: &imperium_models::ModelError, spec: &str) {
+        let charged = error.charged();
+        if charged.is_none() && !error.cost_unknown() {
+            return;
+        }
+        let usage = Usage {
+            charged,
+            ..Usage::default()
+        };
+        self.emit(SessionEvent::ModelCallCompleted {
+            model: spec.to_string(),
+            usage: token_usage(&usage),
+            duration_ms: 0,
+            queue_wait_ms: None,
+            time_to_first_token_ms: None,
+            tokens_per_sec: None,
+            cost_usd: usage.cost(None),
+            cost_currency: currency_of(&usage),
+        });
+        if charged.is_none() {
+            self.emit(SessionEvent::Notice {
+                message: format!(
+                    "a call to {spec} was charged by an amount that is not known yet; the usage \
+                     reconciliation books it"
+                ),
+            });
+        }
+    }
+
     pub(super) fn cost(&self, usage: &Usage) -> Option<f64> {
-        self.model.pricing.map(|pricing| pricing.cost_usd(usage))
+        usage.cost(self.model.pricing.as_ref())
     }
 
     pub(super) fn call_telemetry(
@@ -976,6 +1078,7 @@ impl Agent {
             time_to_first_token_ms: first_token.map(|first| millis(first - started)),
             tokens_per_sec,
             cost_usd: self.cost(usage),
+            cost_currency: currency_of(usage),
         }
     }
 
@@ -1143,7 +1246,8 @@ impl Agent {
                 queue_wait_ms: None,
                 time_to_first_token_ms: None,
                 tokens_per_sec: None,
-                cost_usd: model.pricing.map(|pricing| pricing.cost_usd(usage)),
+                cost_usd: usage.cost(model.pricing.as_ref()),
+                cost_currency: currency_of(usage),
             });
         }
         harness::parse_dereference(&completion.text, text).unwrap_or_default()
@@ -1203,11 +1307,9 @@ pub(super) async fn signalled(signal: &mut watch::Receiver<u64>) {
 }
 
 pub(super) fn add_usage(a: &Usage, b: &Usage) -> Usage {
-    Usage {
-        prompt_tokens: a.prompt_tokens + b.prompt_tokens,
-        completion_tokens: a.completion_tokens + b.completion_tokens,
-        cached_tokens: a.cached_tokens + b.cached_tokens,
-    }
+    let mut sum = *a;
+    sum.add(b);
+    sum
 }
 
 pub(super) fn add_cost(a: Option<f64>, b: Option<f64>) -> Option<f64> {
@@ -1215,6 +1317,36 @@ pub(super) fn add_cost(a: Option<f64>, b: Option<f64>) -> Option<f64> {
         (None, None) => None,
         (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
     }
+}
+
+/// What a turn has cost so far: each call's gateway charge and each locally priced call's cost,
+/// added separately, so a turn that spans both (a model switched mid-turn) shows their sum
+/// instead of whichever [`Usage::cost`] would pick for the pooled tokens.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(super) struct TurnCost(Option<f64>);
+
+impl TurnCost {
+    /// Adds one call's cost (its gateway charge, else its price), when it has one.
+    pub(super) fn add_call(&mut self, usage: &Usage, pricing: Option<&imperium_api::Pricing>) {
+        self.0 = add_cost(self.0, usage.cost(pricing));
+    }
+
+    /// Adds a gateway charge that came with a failure.
+    pub(super) fn add_charged(&mut self, charged: Option<imperium_api::Charged>) {
+        self.0 = add_cost(self.0, charged.map(|charged| charged.amount()));
+    }
+
+    /// The turn's cost: what was added, else `pooled`'s (a turn that added nothing).
+    pub(super) fn total(self, pooled: Option<f64>) -> Option<f64> {
+        self.0.or(pooled)
+    }
+}
+
+/// The currency a gateway-charged cost is in (`AUD` or `USD`); `None` for a priced cost.
+pub(super) fn currency_of(usage: &Usage) -> Option<String> {
+    usage
+        .charged
+        .map(|charged| charged.currency.code().to_string())
 }
 
 pub(super) fn token_usage(usage: &Usage) -> TokenUsage {
@@ -1254,4 +1386,51 @@ fn thinking_finished(since: Instant) -> SessionEvent {
 
 pub(super) fn millis(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod cost_tests {
+    use super::*;
+    use imperium_api::{BillingCurrency, Charged, Pricing};
+
+    /// A turn that spans a gateway-charged call and a locally priced one shows both costs
+    /// added, not whichever `Usage::cost` would pick for the pooled tokens.
+    #[test]
+    fn a_mixed_turn_sums_the_charge_and_the_price() {
+        let priced = Pricing {
+            input_usd_per_mtok: 1.0,
+            output_usd_per_mtok: 2.0,
+            cached_input_usd_per_mtok: None,
+        };
+        let local_call = Usage {
+            prompt_tokens: 1_000_000,
+            completion_tokens: 500_000,
+            ..Usage::default()
+        };
+        let gateway_call = Usage {
+            prompt_tokens: 10,
+            completion_tokens: 10,
+            charged: Some(Charged {
+                micro: 1_500,
+                currency: BillingCurrency::Usd,
+            }),
+            ..Usage::default()
+        };
+        let mut cost = TurnCost::default();
+        assert_eq!(cost.total(None), None);
+        cost.add_call(&local_call, Some(&priced));
+        cost.add_call(&gateway_call, None);
+        cost.add_charged(Some(Charged {
+            micro: 500,
+            currency: BillingCurrency::Usd,
+        }));
+        // 1.0 + 1.0 for the priced call, 0.0015 and 0.0005 for the gateway's.
+        assert!((cost.total(None).unwrap() - 2.002).abs() < 1e-9);
+        // The pooled figure would have taken the charge alone.
+        let mut pooled = local_call;
+        pooled.add(&gateway_call);
+        assert!((pooled.cost(Some(&priced)).unwrap() - 0.0015).abs() < 1e-9);
+        // A turn that added nothing falls back to the pooled figure.
+        assert_eq!(TurnCost::default().total(Some(3.0)), Some(3.0));
+    }
 }

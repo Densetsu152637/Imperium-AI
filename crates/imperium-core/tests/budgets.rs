@@ -270,6 +270,7 @@ async fn a_used_up_budget_stops_calls_to_its_scope_not_only_new_turns() {
                 spec: format!("{endpoint}:m"),
                 tokens: 500,
                 cost_usd: None,
+                currency: None,
             },
         );
     }
@@ -330,6 +331,7 @@ async fn several_used_up_ask_budgets_are_each_asked_and_confirmed_covers_all() {
             spec: "asked:m".into(),
             tokens: 500,
             cost_usd: None,
+            currency: None,
         },
     );
     let project = tempfile::tempdir().unwrap();
@@ -382,6 +384,7 @@ async fn an_api_budget_does_not_stop_a_sessions_calls() {
             spec: "fake:m".into(),
             tokens: 500,
             cost_usd: None,
+            currency: None,
         },
     );
     let project = tempfile::tempdir().unwrap();
@@ -427,6 +430,7 @@ async fn an_approval_ends_when_the_budget_window_rolls_over() {
                 spec: "asked:m".into(),
                 tokens: 500,
                 cost_usd: None,
+                currency: None,
             },
         );
     };
@@ -493,6 +497,7 @@ async fn a_turn_start_approval_ends_when_the_budget_window_rolls_over() {
                 spec: "fake:m".into(),
                 tokens: 500,
                 cost_usd: None,
+                currency: None,
             },
         );
     }

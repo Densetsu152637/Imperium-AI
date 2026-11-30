@@ -221,6 +221,12 @@ async fn generate(
             images: Vec::new(),
         },
     ];
+    // A used-up budget stops a paid title call before it is made.
+    if model.kind == imperium_config::IMPERIUM_KIND
+        && !crate::budgets::stops_for(state, None, Some(&model.spec)).is_empty()
+    {
+        return None;
+    }
     let holder = format!("{session_id}:title");
     let call = async {
         let (endpoint, lease) = if model.local {
@@ -275,6 +281,34 @@ async fn generate(
         };
         let completion = client.stream(request, &mut |_| {}).await;
         drop(lease);
+        // A title on an Imperium Cloud model is a charged call: it is booked like the
+        // session's own calls, and a used-up budget stops it before it is made (above).
+        if model.kind == imperium_config::IMPERIUM_KIND {
+            let (usage, unknown) = match &completion {
+                Ok(done) => (done.usage.unwrap_or_default(), false),
+                Err(error) => (
+                    imperium_api::Usage {
+                        charged: error.charged(),
+                        ..imperium_api::Usage::default()
+                    },
+                    error.cost_unknown(),
+                ),
+            };
+            if usage.charged.is_some() || unknown || usage.prompt_tokens > 0 {
+                crate::budgets::record(
+                    state,
+                    &crate::budgets::CallUsage {
+                        environment_id: None,
+                        source: state.budgets().source_of(session_id),
+                        spec: model.spec.clone(),
+                        tokens: usage.prompt_tokens.saturating_add(usage.completion_tokens),
+                        cost_usd: usage.cost(None),
+                        currency: usage.charged.map(|c| c.currency.code().to_string()),
+                    },
+                    Some(session_id),
+                );
+            }
+        }
         match completion {
             Ok(completion) => Some(completion.text),
             Err(error) => {

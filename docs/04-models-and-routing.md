@@ -2062,3 +2062,16 @@ is a separate, later item ([12](12-roadmap.md)); the benchmark is how its gain w
 Every call records prompt, cached, and completion tokens, latency, time-to-first-token,
 tokens/sec, and cost. The ledger aggregates per call, agent, task, session, model, and day,
 and is exposed through `telemetry.*` ([06](06-extensibility.md#telemetry-api)).
+
+For `imperium:` models (the Imperium Cloud endpoint, `kind = "imperium"`) the cost is the amount the
+gateway charged, not a local price lookup: `cost_micro` and `currency` of the final usage chunk. The
+`model_call_completed` event carries it in `cost_usd` with the currency beside it in `cost_currency`
+(`AUD` or `USD`), and the usage ledger keeps the currency per row, so stored history says what each
+figure is. Until the local caps of stage C5 convert, a budget aimed at the `imperium` endpoint
+(`scope = "endpoint", target = "imperium"`, or a model of it) counts in the account's billing
+currency, and its `cost_usd` limit is read in that currency; mixing it with other endpoints in one
+budget adds figures of different currencies, which stays unconverted until C5. A charge that comes
+with a failure (a stream that failed after it began, a charged conflict) is booked as a call with no
+tokens, and one of unknown amount as a call of unknown cost. A `402` is a budget stop: it is never
+retried and never escalated to another paid model. The local OpenAI-compatible API refuses
+`imperium:` models until the opt-in of stage C5 exists.

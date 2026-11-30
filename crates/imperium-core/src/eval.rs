@@ -164,6 +164,20 @@ impl Prepared {
         let variant = Arc::clone(&self.run.variant);
         let extra_body = self.extra_body.clone();
         let (placeholders, pricing, preview) = (self.placeholders, self.pricing, self.preview);
+        // A session of the run that reaches an Imperium Cloud model (a subagent routed to one) is
+        // recorded and held to the ceilings like any other call, never made around them.
+        let (cloud_record, cloud_variant) = (Arc::clone(&record), Arc::clone(&variant));
+        clients.register("imperium", move |_http, endpoint| {
+            Arc::new(Recorder {
+                inner: (!preview).then(|| -> Arc<dyn ChatClient> {
+                    Arc::new(imperium_models::ImperiumClient::new(endpoint))
+                }),
+                record: Arc::clone(&cloud_record),
+                variant: Arc::clone(&cloud_variant),
+                placeholders,
+                pricing,
+            })
+        });
         clients.register("openai", move |http, endpoint| {
             let mut real = OpenAiCompatible::new(http.clone(), endpoint);
             if let Some(extra) = &extra_body {

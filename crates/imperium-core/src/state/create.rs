@@ -134,10 +134,21 @@ impl DaemonState {
         let settings = &all.media;
         let service = |endpoint: &str, model: &str| -> Option<Service> {
             let endpoint_settings = all.endpoints.get(endpoint)?;
-            let api_key = endpoint_settings
-                .api_key
-                .as_ref()
-                .and_then(|reference| self.secrets.load(&reference.secret).ok().flatten());
+            // The `imperium` endpoint is the model gateway only: no media service is built on
+            // it, and any other endpoint naming Imperium's key is refused, so the key goes to no
+            // host a media service names.
+            if imperium_config::is_imperium_kind(endpoint_settings) {
+                return None;
+            }
+            let key_secret = match imperium_config::endpoint_key_secret(endpoint, endpoint_settings)
+            {
+                Ok(secret) => secret,
+                Err(refusal) => {
+                    tracing::warn!("a media service is left out: {refusal}");
+                    return None;
+                }
+            };
+            let api_key = key_secret.and_then(|secret| self.secrets.load(&secret).ok().flatten());
             Some(Service {
                 base_url: endpoint_settings.base_url.trim_end_matches('/').to_string(),
                 api_key,
@@ -1242,5 +1253,64 @@ impl DaemonState {
         eval.harness_for(resolved, settings)
             .map(Arc::new)
             .map_err(CreateError::Harness)
+    }
+}
+
+#[cfg(test)]
+mod imperium_key_tests {
+    use std::sync::Arc;
+
+    use imperium_config::{
+        CloudSecret, CloudSecrets, Config, EndpointSettings, Layer, MemorySecrets, Paths,
+        SecretStore,
+    };
+
+    use crate::DaemonState;
+
+    fn endpoint(kind: &str, key: &str) -> EndpointSettings {
+        let text = format!(
+            "base_url = \"https://gpu.example/v1\"
+kind = \"{kind}\"
+api_key = {{ secret = \"{key}\" }}
+"
+        );
+        toml::from_str(&text).unwrap()
+    }
+
+    /// T9: a `[media]` service whose endpoint names `imperium.cloud` (set in code here, since the
+    /// loader already drops such an endpoint) is refused and built from nothing, and the
+    /// `imperium` endpoint itself is never a media backend.
+    #[test]
+    fn a_media_service_never_takes_the_cloud_key() {
+        let home = tempfile::tempdir().unwrap();
+        let mut settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        settings
+            .endpoints
+            .insert("voice".into(), endpoint("openai", "imperium.cloud"));
+        settings
+            .endpoints
+            .insert("imperium".into(), endpoint("imperium", "imperium.cloud"));
+        let speech = |endpoint: &str| -> imperium_config::MediaServiceSettings {
+            toml::from_str(&format!(
+                "endpoint = \"{endpoint}\"
+model = \"tts\"
+"
+            ))
+            .unwrap()
+        };
+        let secrets = Arc::new(MemorySecrets::new());
+        CloudSecrets::new(Arc::clone(&secrets) as Arc<dyn SecretStore>)
+            .store(CloudSecret::Key, "imk_test_secret")
+            .unwrap();
+        for endpoint in ["voice", "imperium"] {
+            settings.media.speech = Some(speech(endpoint));
+            let state = DaemonState::with_secrets(
+                Paths::under(home.path()),
+                settings.clone(),
+                None,
+                secrets.clone(),
+            );
+            assert!(state.media().is_none(), "{endpoint}");
+        }
     }
 }
