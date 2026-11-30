@@ -87,6 +87,14 @@ impl SignIn {
         })
     }
 
+    /// A sign-in holding `key` for confirmation, for tests.
+    #[cfg(test)]
+    pub(super) fn awaiting_for_tests(key: ApiKey, account: AccountInfo) -> Arc<Self> {
+        let sign_in = SignIn::new("http://127.0.0.1:9".into());
+        assert!(sign_in.offer(key, account).is_none());
+        sign_in
+    }
+
     /// The gateway this sign-in talks to.
     pub(super) fn origin(&self) -> &str {
         &self.origin

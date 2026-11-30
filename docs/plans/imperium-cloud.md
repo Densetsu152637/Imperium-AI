@@ -568,6 +568,10 @@ uses TLS with certificate verification on.
     sign-in lets a token request already sent finish and revokes the key it minted. The loopback
     listener drops its oldest idle reader at the cap, so the browser's redirect always gets
     through. `cloud.usage` answers are reused for 30 seconds.
+  - **Re-audit of C3.** A base62 run ends where another key's prefix begins (`imk` is base62
+    itself), so keys back to back, or a key right after the start of one, are each masked, in
+    whole text, streamed text and pages alike. A key still waiting for its confirmation when the
+    daemon stops is queued under `imperium.cloud.revoke_pending` rather than lost.
   - **For C5 and C6.** `protect_dir_for_user` reads the command line for the folder's path, a
     substring speed bump: `cd`, environment variables, globs and symbolic links evade it (the G4
     residual). C5 must sign `limits.json` before it enforces the caps in it. Background commands'
