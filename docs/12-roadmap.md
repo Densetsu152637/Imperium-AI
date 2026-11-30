@@ -1031,6 +1031,24 @@ and `environments.agent_update` (protocol 0.28)
     engines that are on. The `web.*` settings become the user's own on the daemon. CI uses a
     fake SearXNG and, in a live workflow, the real instance against a fake engine, never a real
     search engine ([plan](plans/local-searxng.md)).
+<!-- markdownlint-disable-next-line MD029 -->
+71. **Imperium Cloud: one key, centralised billing** (planned). An opt-in hosted service (user
+    decisions 2026-11-29): one Imperium key and one prepaid wallet reach hosted models from many
+    providers through an OpenAI-compatible gateway, as OpenRouter does. Local models stay the
+    default, and nothing contacts the cloud until the user signs in. The user creates an account
+    in the app with Google or a similar provider plus a required passkey; the key is kept only in
+    the OS keychain (redacted everywhere else). The app adds an `imperium` endpoint kind on the
+    existing Chat Completions client, a catalogue whose models enter routing only when the user
+    adds them, usage and balance panels in the account's currency (A$ or US$), and hard caps on
+    both sides: local caps checked before every call, and cloud caps that nothing on the machine
+    can raise. Sign-in, sign-out, raising caps, top-ups and subscribing are for the desktop app or
+    the user's own process alone; agents may only lower caps. A free tier is the wallet; a paid
+    tier (a monthly subscription) adds the hosted phone relay. The cloud side, in the private
+    Imperium-Cloud repository, is one Rust service on Postgres and Redis. No prompt or response
+    is stored; a no-training data policy is the default and zero data retention is opt-in. Stage
+    C1 (wire types, fake gateway, contract suite) is in progress; the paid launch waits on the
+    user's business and legal decisions, provider resale terms first
+    ([plan](plans/imperium-cloud.md)).
 
 Custom agents come from Imperium's own open-weight model (Princeps, run under the Emperor and
 Consul harness profiles, [item 67](#next-in-order)), or from agent files
