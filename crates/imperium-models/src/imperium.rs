@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use imperium_api::cloud_host;
-use imperium_api::{BillingCurrency, Charged};
+use imperium_api::{BillingCurrency, Charged, Usage};
 use imperium_cloud_api::currency::Currency;
 use imperium_cloud_api::error::{Charge, ErrorBody, ErrorCode};
 use imperium_cloud_api::key::ApiKey;
@@ -346,7 +346,21 @@ impl ImperiumClient {
                 break;
             }
         }
-        Ok(assembler.finish())
+        let mut completion = assembler.finish();
+        // A `200` answer is a charged call. A stream that ended with no usage chunk, or with one
+        // whose cost or currency cannot be read, left the charge unknown: it is booked as a call
+        // of unknown cost, never silently as free.
+        match &mut completion.usage {
+            None => {
+                completion.usage = Some(Usage {
+                    cost_unknown: true,
+                    ..Usage::default()
+                });
+            }
+            Some(usage) if usage.charged.is_none() => usage.cost_unknown = true,
+            Some(_) => {}
+        }
+        Ok(completion)
     }
 }
 

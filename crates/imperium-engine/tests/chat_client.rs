@@ -40,6 +40,7 @@ impl ChatClient for Scripted {
                     completion_tokens: 4,
                     cached_tokens: 0,
                     charged: None,
+                    cost_unknown: false,
                 }),
                 first_token: None,
             })

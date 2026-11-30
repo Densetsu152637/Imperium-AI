@@ -544,17 +544,21 @@ impl Agent {
                 // new call with a new id.
                 if error.is_charged_conflict() && !charged_retried {
                     charged_retried = true;
+                    // Booked through the gate itself, so the check at the top of this loop sees
+                    // it; the event that follows is for display and is not booked again.
+                    if let Some(gate) = &self.shared.budget_gate {
+                        let charged = error.charged();
+                        gate.record_charge(
+                            &self.model.spec,
+                            charged.map(|charged| charged.amount()),
+                            charged.map(|charged| charged.currency.code()),
+                        );
+                    }
                     self.book_failed_call(error, &self.model.spec);
                     total.add(&Usage {
                         charged: error.charged(),
                         ..Usage::default()
                     });
-                    // The booking reaches the budgets through the event stream; let it land
-                    // before the gate looks.
-                    for _ in 0..3 {
-                        tokio::task::yield_now().await;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                     continue;
                 }
                 if !error.is_usage_limit() {
@@ -609,6 +613,14 @@ impl Agent {
             // anything is stored.
             self.engine_calls(&mut completion.tool_calls);
             let usage = completion.usage.unwrap_or_default();
+            if usage.cost_unknown {
+                self.emit(SessionEvent::Notice {
+                    message: format!(
+                        "the charge for a call to {} is not known yet; the usage reconciliation                          books it",
+                        self.model.spec
+                    ),
+                });
+            }
             // A local model's call that the server left in the text becomes a call.
             let offered: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
             if self.model.local
