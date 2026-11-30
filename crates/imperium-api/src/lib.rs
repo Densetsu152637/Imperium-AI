@@ -5,6 +5,7 @@
 #![warn(unreachable_pub)]
 
 mod chat;
+pub mod cloud_host;
 mod effort;
 pub mod encoding;
 pub mod framing;
@@ -17,7 +18,7 @@ mod pricing;
 pub mod time;
 mod tools;
 
-pub use chat::{ChatMessage, FunctionCall, ToolCall, ToolSpec, Usage};
+pub use chat::{BillingCurrency, Charged, ChatMessage, FunctionCall, ToolCall, ToolSpec, Usage};
 pub use effort::{Effort, UnknownEffort, reasoning_by_name, reasoning_from_tags, template_reasons};
 pub use load::{Load, LoadView};
 pub use local::{

@@ -145,8 +145,14 @@ impl SecretError {
     }
 }
 
-/// Stores or replaces a secret in the OS keychain.
+/// Stores or replaces a secret in the OS keychain. Imperium Cloud's names are refused
+/// ([`crate::cloud_secret`]): only [`CloudSecrets`] reaches them.
 pub fn store_secret(name: &SecretName, value: &str) -> Result<(), SecretError> {
+    refuse_cloud(name)?;
+    store_secret_raw(name, value)
+}
+
+fn store_secret_raw(name: &SecretName, value: &str) -> Result<(), SecretError> {
     if value.is_empty() {
         return Err(SecretError::EmptyValue);
     }
@@ -154,8 +160,14 @@ pub fn store_secret(name: &SecretName, value: &str) -> Result<(), SecretError> {
     Ok(())
 }
 
-/// Reads a secret. Returns `None` when no secret has that name.
+/// Reads a secret. Returns `None` when no secret has that name. Imperium Cloud's names are
+/// refused, as for [`store_secret`].
 pub fn load_secret(name: &SecretName) -> Result<Option<String>, SecretError> {
+    refuse_cloud(name)?;
+    load_secret_raw(name)
+}
+
+fn load_secret_raw(name: &SecretName) -> Result<Option<String>, SecretError> {
     match keyring::Entry::new(KEYCHAIN_SERVICE, name.as_str())?.get_password() {
         Ok(value) => Ok(Some(value)),
         Err(keyring::Error::NoEntry) => Ok(None),
@@ -163,8 +175,14 @@ pub fn load_secret(name: &SecretName) -> Result<Option<String>, SecretError> {
     }
 }
 
-/// Removes a secret. Returns whether one existed.
+/// Removes a secret. Returns whether one existed. Imperium Cloud's names are refused, as for
+/// [`store_secret`].
 pub fn delete_secret(name: &SecretName) -> Result<bool, SecretError> {
+    refuse_cloud(name)?;
+    delete_secret_raw(name)
+}
+
+fn delete_secret_raw(name: &SecretName) -> Result<bool, SecretError> {
     match keyring::Entry::new(KEYCHAIN_SERVICE, name.as_str())?.delete_credential() {
         Ok(()) => Ok(true),
         Err(keyring::Error::NoEntry) => Ok(false),
@@ -172,33 +190,138 @@ pub fn delete_secret(name: &SecretName) -> Result<bool, SecretError> {
     }
 }
 
+/// The seal on [`SecretStore`]: only this crate's stores implement it, so no other type can
+/// hold a store's `*_raw` methods.
+mod sealed {
+    pub trait Sealed {}
+}
+pub(crate) use sealed::Sealed;
+
+/// Proof that the caller is this crate, which the `*_raw` methods of [`SecretStore`] ask for: only
+/// [`CloudSecrets`] (and the stores themselves, when they move or probe secrets) make one, so no
+/// other code can reach Imperium Cloud's key through a store's guard.
+#[derive(Debug)]
+pub struct Unguarded(());
+
+impl Unguarded {
+    pub(crate) fn new() -> Self {
+        Unguarded(())
+    }
+}
+
 /// Where secrets are kept. The daemon holds one `Arc<dyn SecretStore>` and hands it to every
 /// part that needs a key, so the backing store can be swapped (the OS keychain normally, memory
 /// in tests or headless runs).
-pub trait SecretStore: Send + Sync + fmt::Debug {
+///
+/// `load`, `store` and `delete` refuse Imperium Cloud's names (`imperium.cloud` and
+/// `imperium.cloud.…`, [`crate::cloud_secret`]) with [`SecretError::Reserved`], so a setting, an
+/// MCP server or a command that reached the store cannot read, replace or remove the key. Only
+/// [`CloudSecrets`] can, through the `*_raw` methods.
+pub trait SecretStore: sealed::Sealed + Send + Sync + fmt::Debug {
+    /// Reads a secret without the cloud-name guard; for [`CloudSecrets`] and the stores.
+    fn load_raw(&self, name: &SecretName, guard: &Unguarded)
+    -> Result<Option<String>, SecretError>;
+    /// Stores a secret without the cloud-name guard.
+    fn store_raw(
+        &self,
+        name: &SecretName,
+        value: &str,
+        guard: &Unguarded,
+    ) -> Result<(), SecretError>;
+    /// Removes a secret without the cloud-name guard.
+    fn delete_raw(&self, name: &SecretName, guard: &Unguarded) -> Result<bool, SecretError>;
+
     /// Reads a secret. Returns `None` when no secret has that name.
-    fn load(&self, name: &SecretName) -> Result<Option<String>, SecretError>;
+    fn load(&self, name: &SecretName) -> Result<Option<String>, SecretError> {
+        refuse_cloud(name)?;
+        self.load_raw(name, &Unguarded::new())
+    }
     /// Stores or replaces a secret; an empty value is refused.
-    fn store(&self, name: &SecretName, value: &str) -> Result<(), SecretError>;
+    fn store(&self, name: &SecretName, value: &str) -> Result<(), SecretError> {
+        refuse_cloud(name)?;
+        self.store_raw(name, value, &Unguarded::new())
+    }
     /// Removes a secret. Returns whether one existed.
-    fn delete(&self, name: &SecretName) -> Result<bool, SecretError>;
+    fn delete(&self, name: &SecretName) -> Result<bool, SecretError> {
+        refuse_cloud(name)?;
+        self.delete_raw(name, &Unguarded::new())
+    }
+}
+
+fn refuse_cloud(name: &SecretName) -> Result<(), SecretError> {
+    if crate::cloud_secret(name.as_str()) {
+        Err(SecretError::Reserved(name.to_string()))
+    } else {
+        Ok(())
+    }
+}
+
+/// The handle of the `cloud` module to Imperium Cloud's own secrets: the device key
+/// (`imperium.cloud`) and the key that signs the local caps (`imperium.cloud.limits_key`). It is
+/// the only way to load, store or delete them; [`SecretStore`] itself refuses those names.
+#[derive(Debug, Clone)]
+pub struct CloudSecrets {
+    store: std::sync::Arc<dyn SecretStore>,
+}
+
+/// One of Imperium Cloud's secrets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudSecret {
+    /// The device key, `imperium.cloud`.
+    Key,
+    /// The key that signs `limits.json`, `imperium.cloud.limits_key`.
+    LimitsKey,
+}
+
+impl CloudSecret {
+    /// The secret's name in the store.
+    pub fn name(self) -> SecretName {
+        SecretName::internal(match self {
+            CloudSecret::Key => crate::CLOUD_KEY_SECRET,
+            CloudSecret::LimitsKey => "imperium.cloud.limits_key",
+        })
+    }
+}
+
+impl CloudSecrets {
+    pub fn new(store: std::sync::Arc<dyn SecretStore>) -> Self {
+        CloudSecrets { store }
+    }
+
+    /// Reads the secret; `None` when none is stored.
+    pub fn load(&self, secret: CloudSecret) -> Result<Option<String>, SecretError> {
+        self.store.load_raw(&secret.name(), &Unguarded::new())
+    }
+
+    /// Stores or replaces the secret.
+    pub fn store(&self, secret: CloudSecret, value: &str) -> Result<(), SecretError> {
+        self.store
+            .store_raw(&secret.name(), value, &Unguarded::new())
+    }
+
+    /// Removes the secret; whether one existed.
+    pub fn delete(&self, secret: CloudSecret) -> Result<bool, SecretError> {
+        self.store.delete_raw(&secret.name(), &Unguarded::new())
+    }
 }
 
 /// Secrets in the OS keychain: [`load_secret`], [`store_secret`], and [`delete_secret`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct KeychainSecrets;
 
+impl Sealed for KeychainSecrets {}
+
 impl SecretStore for KeychainSecrets {
-    fn load(&self, name: &SecretName) -> Result<Option<String>, SecretError> {
-        load_secret(name)
+    fn load_raw(&self, name: &SecretName, _: &Unguarded) -> Result<Option<String>, SecretError> {
+        load_secret_raw(name)
     }
 
-    fn store(&self, name: &SecretName, value: &str) -> Result<(), SecretError> {
-        store_secret(name, value)
+    fn store_raw(&self, name: &SecretName, value: &str, _: &Unguarded) -> Result<(), SecretError> {
+        store_secret_raw(name, value)
     }
 
-    fn delete(&self, name: &SecretName) -> Result<bool, SecretError> {
-        delete_secret(name)
+    fn delete_raw(&self, name: &SecretName, _: &Unguarded) -> Result<bool, SecretError> {
+        delete_secret_raw(name)
     }
 }
 
@@ -231,12 +354,14 @@ impl fmt::Debug for MemorySecrets {
     }
 }
 
+impl Sealed for MemorySecrets {}
+
 impl SecretStore for MemorySecrets {
-    fn load(&self, name: &SecretName) -> Result<Option<String>, SecretError> {
+    fn load_raw(&self, name: &SecretName, _: &Unguarded) -> Result<Option<String>, SecretError> {
         Ok(self.values().get(name).cloned())
     }
 
-    fn store(&self, name: &SecretName, value: &str) -> Result<(), SecretError> {
+    fn store_raw(&self, name: &SecretName, value: &str, _: &Unguarded) -> Result<(), SecretError> {
         if value.is_empty() {
             return Err(SecretError::EmptyValue);
         }
@@ -244,7 +369,7 @@ impl SecretStore for MemorySecrets {
         Ok(())
     }
 
-    fn delete(&self, name: &SecretName) -> Result<bool, SecretError> {
+    fn delete_raw(&self, name: &SecretName, _: &Unguarded) -> Result<bool, SecretError> {
         Ok(self.values().remove(name).is_some())
     }
 }
@@ -297,15 +422,90 @@ mod tests {
         assert!("imperiums".parse::<SecretName>().is_ok());
         assert!(SecretName::stored("Bad Name").is_none());
         let store = MemorySecrets::new();
-        let own = SecretName::internal("imperium.cloud");
+        let own = SecretName::internal("imperium.ratio.key.a");
         store.store(&own, "k").unwrap();
         assert_eq!(store.load(&own).unwrap().as_deref(), Some("k"));
+    }
+
+    /// The reserved `imperium.cloud` namespace at the store boundary (cloud plan 1.1): the
+    /// general store API refuses to read, write or delete any of its names, whichever store backs
+    /// it, while `CloudSecrets` can.
+    #[test]
+    fn the_general_store_refuses_the_cloud_names_and_cloud_secrets_can_use_them() {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let stores: Vec<(&str, Arc<dyn SecretStore>)> = vec![
+            ("memory", Arc::new(MemorySecrets::new())),
+            (
+                "file",
+                Arc::new(crate::FileSecrets::new(
+                    dir.path().join("secrets.enc"),
+                    crate::KeySource::KeyFile(dir.path().join("secrets.key")),
+                )),
+            ),
+        ];
+        for (label, store) in stores {
+            for secret in [CloudSecret::Key, CloudSecret::LimitsKey] {
+                let name = secret.name();
+                assert!(
+                    matches!(store.load(&name), Err(SecretError::Reserved(_))),
+                    "{label} load {name}"
+                );
+                assert!(
+                    matches!(store.store(&name, "v"), Err(SecretError::Reserved(_))),
+                    "{label} store {name}"
+                );
+                assert!(
+                    matches!(store.delete(&name), Err(SecretError::Reserved(_))),
+                    "{label} delete {name}"
+                );
+            }
+            // A name below `imperium.cloud.` is cloud's too.
+            let nested = SecretName::internal("imperium.cloud.anything");
+            assert!(store.load(&nested).is_err(), "{label}");
+            // Other internal names (a Ratio session key) are not cloud's.
+            let ratio = SecretName::internal("imperium.ratio.key.s1");
+            store.store(&ratio, "r").unwrap();
+            assert_eq!(store.load(&ratio).unwrap().as_deref(), Some("r"), "{label}");
+
+            let cloud = CloudSecrets::new(Arc::clone(&store));
+            assert_eq!(cloud.load(CloudSecret::Key).unwrap(), None, "{label}");
+            cloud.store(CloudSecret::Key, "imk_test_x").unwrap();
+            cloud.store(CloudSecret::LimitsKey, "limits").unwrap();
+            assert_eq!(
+                cloud.load(CloudSecret::Key).unwrap().as_deref(),
+                Some("imk_test_x"),
+                "{label}"
+            );
+            // Still refused to everyone else, even with the secret present.
+            assert!(store.load(&CloudSecret::Key.name()).is_err(), "{label}");
+            assert!(cloud.delete(CloudSecret::Key).unwrap(), "{label}");
+            assert!(!cloud.delete(CloudSecret::Key).unwrap(), "{label}");
+        }
     }
 
     #[test]
     #[should_panic(expected = "not one of Imperium's own")]
     fn internal_takes_only_reserved_names() {
         let _ = SecretName::internal("openrouter");
+    }
+
+    /// The public keychain functions refuse the cloud names too (before touching the keychain).
+    #[test]
+    fn the_free_keychain_functions_refuse_the_cloud_names() {
+        for secret in [CloudSecret::Key, CloudSecret::LimitsKey] {
+            let name = secret.name();
+            assert!(matches!(load_secret(&name), Err(SecretError::Reserved(_))));
+            assert!(matches!(
+                store_secret(&name, "v"),
+                Err(SecretError::Reserved(_))
+            ));
+            assert!(matches!(
+                delete_secret(&name),
+                Err(SecretError::Reserved(_))
+            ));
+        }
     }
 
     #[test]

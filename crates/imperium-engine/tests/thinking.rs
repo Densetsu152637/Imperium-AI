@@ -47,6 +47,8 @@ impl ChatClient for Thinker {
                     prompt_tokens: 10,
                     completion_tokens: 4,
                     cached_tokens: 0,
+                    charged: None,
+                    cost_unknown: false,
                 }),
                 ..Completion::default()
             })

@@ -271,13 +271,12 @@ impl Agent {
             let completion = match result {
                 Ok(completion) => completion,
                 Err(error) => {
+                    self.book_failed_call(&error, &self.model.spec);
                     return self.ended(ForkEnd::Failed(error.to_string()), usage, calls);
                 }
             };
             let call_usage = completion.usage.unwrap_or_default();
-            usage.prompt_tokens += call_usage.prompt_tokens;
-            usage.completion_tokens += call_usage.completion_tokens;
-            usage.cached_tokens += call_usage.cached_tokens;
+            usage.add(&call_usage);
             calls += 1;
             // The call is a model call of the session: budgets and usage count it for the
             // knowledge agent.

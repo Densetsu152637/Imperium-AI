@@ -14,6 +14,7 @@ use crate::chat::{
     ChatRequest, Completion, Endpoint, ModelError, StreamDelta, stream_chat_deltas,
     stream_chat_with,
 };
+use crate::imperium::ImperiumClient;
 use crate::llamacpp;
 
 /// A streamed completion: its text, tool calls, and the usage the provider reported.
@@ -214,6 +215,7 @@ pub type ChatClientBuilder =
 /// - `openai`: an OpenAI-compatible endpoint. One on this machine may be llama.cpp, so it is
 ///   built as [`LlamaCpp`]; a server that refuses the tokenizer is not asked again.
 /// - `llamacpp`: a llama.cpp server, always asked for its tokenizer.
+/// - `imperium`: the Imperium Cloud gateway ([`ImperiumClient`]).
 pub struct ChatClients {
     builders: Vec<(String, ChatClientBuilder)>,
 }
@@ -235,6 +237,10 @@ impl Default for ChatClients {
         });
         clients.register("llamacpp", |http, endpoint| {
             Arc::new(LlamaCpp::new(http.clone(), endpoint))
+        });
+        // The gateway client makes its own HTTP client, which never follows a redirect.
+        clients.register("imperium", |_http, endpoint| {
+            Arc::new(ImperiumClient::new(endpoint))
         });
         clients
     }
@@ -331,6 +337,9 @@ mod tests {
                 .build("anthropic", &http, endpoint("https://x"))
                 .is_none()
         );
-        assert_eq!(format!("{clients:?}"), r#"["openai", "llamacpp"]"#);
+        assert_eq!(
+            format!("{clients:?}"),
+            r#"["openai", "llamacpp", "imperium"]"#
+        );
     }
 }

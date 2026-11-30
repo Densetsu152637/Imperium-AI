@@ -1218,7 +1218,23 @@ impl DaemonState {
     pub fn resolve_model(&self, requested: Option<&str>) -> Result<ResolvedModel, ModelError> {
         let settings = self.settings();
         let spec = requested.map(|requested| settings.models.spec_of(requested));
-        resolve_model(&settings, spec, |name| self.secrets.load(name))
+        resolve_model(&settings, spec, |name| self.endpoint_secret(name))
+    }
+
+    /// The secret an endpoint's key resolves to. `resolve_model` asks only for the name
+    /// `imperium_config::endpoint_key_secret` allowed that endpoint, so Imperium Cloud's key is
+    /// read here for the `imperium` endpoint on its locked host and for nothing else; the general
+    /// store refuses its name.
+    pub(crate) fn endpoint_secret(
+        &self,
+        name: &imperium_config::SecretName,
+    ) -> Result<Option<String>, imperium_config::SecretError> {
+        if name.as_str() == imperium_config::CLOUD_KEY_SECRET {
+            imperium_config::CloudSecrets::new(Arc::clone(&self.secrets))
+                .load(imperium_config::CloudSecret::Key)
+        } else {
+            self.secrets.load(name)
+        }
     }
 
     /// [`DaemonState::resolve_model`] for a model a session is going to run on: a model the
@@ -1272,7 +1288,9 @@ impl DaemonState {
             .iter()
             .filter(|entry| settings.models.row_enabled(entry))
             .filter_map(|entry| {
-                match resolve_model(&settings, Some(&entry.spec), |name| self.secrets.load(name)) {
+                match resolve_model(&settings, Some(&entry.spec), |name| {
+                    self.endpoint_secret(name)
+                }) {
                     Ok(model) => Some(CatalogModel {
                         id: entry.id.clone(),
                         model,

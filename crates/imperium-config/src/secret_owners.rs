@@ -25,6 +25,16 @@ use crate::SecretName;
 /// The prefix of Imperium's own secrets.
 pub const RESERVED_SECRET_PREFIX: &str = "imperium.";
 
+/// The device key of Imperium Cloud, which only the `imperium` endpoint (on its locked host) and
+/// [`crate::CloudSecrets`] may use.
+pub const CLOUD_KEY_SECRET: &str = "imperium.cloud";
+
+/// Whether `name` is one of Imperium Cloud's own secrets (`imperium.cloud` and
+/// `imperium.cloud.…`): the secret-store API refuses them for everyone but [`crate::CloudSecrets`].
+pub fn cloud_secret(name: &str) -> bool {
+    name == CLOUD_KEY_SECRET || name.starts_with("imperium.cloud.")
+}
+
 /// Imperium's own secrets kept under an older name, outside [`RESERVED_SECRET_PREFIX`].
 const INTERNAL_SECRETS: &[&str] = &["api.openai-token"];
 

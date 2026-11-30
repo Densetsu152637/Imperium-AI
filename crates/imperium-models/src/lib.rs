@@ -7,15 +7,17 @@
 
 mod chat;
 mod client;
+mod imperium;
 pub mod llamacpp;
 mod sse;
 
 pub use chat::{
-    ChatRequest, Completion, Endpoint, ModelError, ReasoningStyle, StreamDelta, stream_chat,
-    stream_chat_deltas, stream_chat_with,
+    ChatRequest, CloudFailure, CloudFailureKind, Completion, Endpoint, ModelError, ReasoningStyle,
+    StreamDelta, stream_chat, stream_chat_deltas, stream_chat_with,
 };
 pub use client::{
     ChatClient, ChatClientBuilder, ChatClients, ChatFuture, DEFAULT_KIND, LlamaCpp,
     OpenAiCompatible, TokenFuture, Tokenizer,
 };
+pub use imperium::{ImperiumClient, ImperiumOptions, new_request_id};
 pub use sse::DataLines;

@@ -1151,3 +1151,45 @@ async fn a_model_that_is_off_is_neither_listed_nor_served() {
     let served = post_chat(&base, &token, &chat_body("llamacpp:tiny", json!({}))).await;
     assert!(served.status().is_success(), "{}", served.status());
 }
+
+/// The local API relays with a model's own key and has no gateway client, so an Imperium Cloud
+/// row is refused even when the user exposed it: nothing reaches the gateway.
+#[tokio::test]
+async fn an_imperium_cloud_model_is_refused_by_the_local_api() {
+    let cloud = imperium_cloud_fake::FakeCloud::start().await;
+    imperium_api::cloud_host::allow_test_origin(&cloud.url());
+    let home = tempfile::tempdir().unwrap();
+    let extra = format!(
+        "[endpoints.imperium]\nkind = \"imperium\"\nbase_url = \"{}/v1\"\n\
+         [[models.catalog]]\nid = \"cloud\"\nspec = \"imperium:anthropic/claude-test\"\n\
+         location = \"cloud\"\ntier = \"strong\"\n",
+        cloud.url()
+    );
+    let mut fixture = fixture(home.path(), &extra).await;
+    imperium_config::CloudSecrets::new(fixture.secrets.clone())
+        .store(
+            imperium_config::CloudSecret::Key,
+            cloud.test_key().expose_secret(),
+        )
+        .unwrap();
+    let (base, token) = fixture.enable().await;
+    fixture
+        .call(
+            "api.set",
+            json!({"expose": ["imperium:anthropic/claude-test"]}),
+        )
+        .await;
+    let reply = post_chat(
+        &base,
+        &token,
+        &chat_body("imperium:anthropic/claude-test", json!({})),
+    )
+    .await;
+    assert!(!reply.status().is_success(), "{}", reply.status());
+    let message = reply.json::<Value>().await.unwrap()["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(message.contains("local API"), "{message}");
+    assert!(cloud.requests().is_empty(), "nothing reached the gateway");
+}
