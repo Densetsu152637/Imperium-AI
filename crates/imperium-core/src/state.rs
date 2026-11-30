@@ -549,6 +549,8 @@ impl DaemonState {
         );
         let initiative =
             crate::initiative::InitiativeBook::load(paths.data_dir().join("initiative.json"));
+        let cloud =
+            crate::cloud::Cloud::new(imperium_config::CloudSecrets::new(Arc::clone(&secrets)));
         let state = Arc::new_cyclic(|me| DaemonState {
             me: me.clone(),
             started: Instant::now(),
@@ -588,7 +590,7 @@ impl DaemonState {
             lifetime: crate::lifetime::Lifetime::new(),
             shutdown: tokio::sync::Notify::new(),
             connectors: crate::connectors::StatusCache::default(),
-            cloud: crate::cloud::Cloud::default(),
+            cloud,
             suggestions: Suggestions::new(suggest),
             runner: OnceLock::new(),
             resources: Arc::default(),

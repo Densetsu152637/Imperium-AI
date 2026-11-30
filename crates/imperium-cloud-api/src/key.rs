@@ -197,12 +197,23 @@ pub fn expose_for_token_response<S: Serializer>(
 /// with part of its body, is masked as well as a whole one.
 pub const MIN_MASKED_RUN: usize = 16;
 
-/// Length of the base62 run at the start of `bytes`.
+/// Length of the base62 run at the start of `bytes`. A run ends where another key's prefix
+/// begins: `imk` is base62 itself, so without this a run would swallow the start of a key
+/// placed right after it (`{key}{key}`) and leave that key in the clear.
 fn base62_run(bytes: &[u8]) -> usize {
-    bytes
-        .iter()
-        .take_while(|b| b.is_ascii_alphanumeric())
-        .count()
+    let mut length = 0;
+    while length < bytes.len() && bytes[length].is_ascii_alphanumeric() {
+        if length > 0 && starts_a_key(&bytes[length..]) {
+            break;
+        }
+        length += 1;
+    }
+    length
+}
+
+/// Whether `bytes` begins with `imk_live_` or `imk_test_`.
+fn starts_a_key(bytes: &[u8]) -> bool {
+    bytes.starts_with(LIVE_PREFIX.as_bytes()) || bytes.starts_with(TEST_PREFIX.as_bytes())
 }
 
 /// Masks every key-shaped substring: `imk_live_` or `imk_test_` followed by a run of
@@ -498,6 +509,47 @@ mod tests {
         // A run longer than a key is masked whole.
         let longer = format!("{key}EXTRA");
         assert_eq!(redact(&longer), "imk_live_...");
+    }
+
+    /// Keys placed right after a base62 run (another key, or the start of one) are masked
+    /// too: a run ends where the next key's prefix begins. Checked whole, and streamed split at
+    /// every position.
+    #[test]
+    fn keys_back_to_back_are_each_masked() {
+        let live = key_text(LIVE_PREFIX);
+        let test = key_text(TEST_PREFIX);
+        let partial = format!("imk_test_{}", "x".repeat(20));
+        for text in [
+            format!("{live}{live}"),
+            format!("{live}{test}{live}"),
+            format!("{partial}{live}"),
+            format!("a {test}{partial}{live} z"),
+        ] {
+            let shown = redact(&text);
+            assert!(hides_the_body(&shown), "{shown}");
+            assert!(!shown.contains("xxxxxxxxxxxxxxxx"), "{shown}");
+            for cut in 0..=text.len() {
+                let mut redactor = StreamRedactor::new();
+                let mut streamed = redactor.push(&text[..cut]);
+                streamed.push_str(&redactor.push(&text[cut..]));
+                streamed.push_str(&redactor.finish());
+                assert!(hides_the_body(&streamed), "{cut}: {streamed}");
+                assert!(!streamed.contains("xxxxxxxxxxxxxxxx"), "{cut}: {streamed}");
+            }
+            for cut in 0..text.len() {
+                let first = redact_window(&text[..cut], false, true);
+                let second = redact_window(&text[cut..], true, false);
+                assert!(
+                    hides_the_body(&format!("{first}{second}")),
+                    "{cut}: {first} | {second}"
+                );
+            }
+        }
+        // Each whole key keeps its own last four characters.
+        assert_eq!(
+            redact(&format!("{live}{live}")),
+            format!("{0}{0}", ApiKey::parse(&live).unwrap())
+        );
     }
 
     /// A stream that ends inside a key: what was held is masked on the way out.

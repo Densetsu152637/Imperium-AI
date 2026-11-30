@@ -147,6 +147,9 @@ impl Default for Timing {
 /// The daemon's Imperium Cloud state.
 #[derive(Debug)]
 pub struct Cloud {
+    /// The daemon's keychain handle for Imperium Cloud's own secrets, for what must be kept when
+    /// the daemon stops (a key that still needs revoking).
+    secrets: CloudSecrets,
     sign_ins: Mutex<HashMap<String, Arc<sign_in::SignIn>>>,
     opener: Mutex<Arc<dyn OpenUrl>>,
     notices: Mutex<Vec<CloudNotice>>,
@@ -160,9 +163,11 @@ pub struct Cloud {
     keys: tokio::sync::Mutex<()>,
 }
 
-impl Default for Cloud {
-    fn default() -> Self {
+impl Cloud {
+    /// The state of a daemon whose Imperium Cloud secrets are in `secrets`.
+    pub(crate) fn new(secrets: CloudSecrets) -> Self {
         Cloud {
+            secrets,
             sign_ins: Mutex::default(),
             opener: Mutex::new(Arc::new(SystemBrowser)),
             notices: Mutex::default(),
@@ -182,8 +187,26 @@ impl Drop for Cloud {
                 task.abort();
             }
         }
+        // A sign-in still waiting for its confirmation holds a minted key: it is queued for
+        // revoking (kept under `imperium.cloud.revoke_pending`, retried at the next start)
+        // rather than lost with the daemon.
+        let mut unconfirmed = Vec::new();
         for sign_in in lock(&self.sign_ins).values() {
+            if let Some(key) = sign_in.decline() {
+                unconfirmed.push(key);
+            }
             sign_in.stop();
+        }
+        if !unconfirmed.is_empty() {
+            let mut pending = pending_revocations(&self.secrets);
+            for key in unconfirmed {
+                if !pending.contains(&key) {
+                    pending.push(key);
+                }
+            }
+            if let Err(error) = store_pending(&self.secrets, &pending) {
+                tracing::error!(%error, "could not queue the revocation of an unconfirmed Imperium Cloud key");
+            }
         }
     }
 }
@@ -959,5 +982,36 @@ fn poll_result(
         state,
         account: account.map(wire_account),
         message,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A daemon that stops while a sign-in waits for its confirmation keeps the minted key only
+    /// to revoke it (`imperium.cloud.revoke_pending`), never as the device key.
+    #[test]
+    fn a_key_waiting_for_confirmation_is_queued_for_revoking_when_the_daemon_stops() {
+        let store: Arc<dyn imperium_config::SecretStore> =
+            Arc::new(imperium_config::MemorySecrets::new());
+        let secrets = CloudSecrets::new(Arc::clone(&store));
+        let key = ApiKey::from_body(
+            imperium_cloud_api::key::KeyKind::Test,
+            "aB3dE5gH7jK9mN1pQ3sT5vW7yZ012345",
+        )
+        .unwrap();
+        let cloud = Cloud::new(secrets.clone());
+        let sign_in = sign_in::SignIn::awaiting_for_tests(
+            key.clone(),
+            AccountInfo {
+                email: "a@example.test".into(),
+                provider: IdentityProvider::Google,
+            },
+        );
+        lock(&cloud.sign_ins).insert(sign_in.id.clone(), sign_in);
+        drop(cloud);
+        assert_eq!(pending_revocations(&secrets), [key]);
+        assert_eq!(secrets.load(CloudSecret::Key).unwrap(), None);
     }
 }
