@@ -59,6 +59,14 @@ pub enum ModelError {
     UnknownEndpoint(String),
     #[error("secret {0:?} for endpoint {1:?} is not in the keychain; run: imperium secret set {0}")]
     MissingSecret(String, String),
+    /// The `imperium` endpoint has no key yet: its key comes from signing in to Imperium Cloud,
+    /// never from `imperium secret set`.
+    #[error("not signed in to Imperium Cloud, so imperium: models cannot be called; sign in first")]
+    NotSignedIn,
+    /// The endpoint may not hold the key it names, or its `base_url` is not the host that key
+    /// belongs to (see `imperium_config::endpoint_key_secret`); nothing is sent.
+    #[error("{0}")]
+    EndpointRefused(String),
     #[error(transparent)]
     Secret(#[from] SecretError),
 }
@@ -110,20 +118,36 @@ pub fn resolve_model(
         .endpoints
         .get(endpoint_id)
         .ok_or_else(|| ModelError::UnknownEndpoint(endpoint_id.to_string()))?;
-    let api_key = match &endpoint.api_key {
-        Some(reference) => Some(load_secret(&reference.secret)?.ok_or_else(|| {
-            ModelError::MissingSecret(reference.secret.to_string(), endpoint_id.to_string())
+    // The one check every consumer of `[endpoints]` makes before it loads a key: an endpoint
+    // never holds another's key, and the Imperium Cloud key only goes to the Imperium host.
+    let key_secret = imperium_config::endpoint_key_secret(endpoint_id, endpoint)
+        .map_err(ModelError::EndpointRefused)?;
+    let imperium = imperium_config::is_imperium_kind(endpoint);
+    let api_key = match &key_secret {
+        Some(name) => Some(load_secret(name)?.ok_or_else(|| {
+            if imperium {
+                ModelError::NotSignedIn
+            } else {
+                ModelError::MissingSecret(name.to_string(), endpoint_id.to_string())
+            }
         })?),
         None => None,
     };
+    let base_url = if imperium && endpoint.base_url.trim().is_empty() {
+        imperium_api::cloud_host::DEFAULT_BASE_URL.to_string()
+    } else {
+        endpoint.base_url.clone()
+    };
     Ok(ResolvedModel {
         spec: spec.to_string(),
-        endpoint: Endpoint {
-            base_url: endpoint.base_url.clone(),
-            api_key,
-        },
+        endpoint: Endpoint { base_url, api_key },
         model: model.to_string(),
-        pricing: endpoint.pricing.get(model).copied(),
+        // The gateway's charge is the cost: a local price for an `imperium` row is ignored.
+        pricing: if imperium {
+            None
+        } else {
+            endpoint.pricing.get(model).copied()
+        },
         local: false,
         context_window,
         kind: endpoint.kind.clone(),

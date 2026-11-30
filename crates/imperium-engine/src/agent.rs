@@ -140,6 +140,9 @@ pub(crate) struct TaskReport {
     /// Paused for a steering message to the root: `report` is its progress so far.
     paused: bool,
     report: String,
+    /// It failed because the Imperium Cloud balance or a cap is used up (`402`): a budget stop,
+    /// never a reason to retry the task on another, stronger paid route.
+    budget_stopped: bool,
 }
 
 impl TaskReport {
@@ -225,6 +228,8 @@ pub(crate) struct Agent {
     /// Whether the latest tool call succeeded (only successful file calls load instruction
     /// files).
     last_tool_ok: std::sync::atomic::AtomicBool,
+    /// A model call of this agent was stopped by a used-up Imperium Cloud balance or cap (`402`).
+    budget_stopped: bool,
     /// Set while a call from the MCP bridge runs: this agent's permission requests then say so
     /// in their summary, so clients that must not answer them (the harness) can tell.
     bridged: std::sync::atomic::AtomicBool,
@@ -501,6 +506,7 @@ impl Agent {
             compact_skip_noticed: false,
             instructions: None,
             last_tool_ok: std::sync::atomic::AtomicBool::new(false),
+            budget_stopped: false,
             bridged: std::sync::atomic::AtomicBool::new(false),
             pending_rewrite: Mutex::new(None),
             rewritten_from: Mutex::new(None),
@@ -860,6 +866,7 @@ mod tests {
             ok,
             paused,
             report: text.into(),
+            budget_stopped: false,
         };
         assert!(needs_escalation(&report(false, false, "it broke")));
         assert!(needs_escalation(&report(

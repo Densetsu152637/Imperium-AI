@@ -32,7 +32,7 @@ use chacha20poly1305::{Key, KeyInit, XChaCha20Poly1305, XNonce};
 use zeroize::Zeroizing;
 
 use crate::paths::Paths;
-use crate::secrets::{KeychainSecrets, SecretError, SecretName, SecretStore};
+use crate::secrets::{KeychainSecrets, SecretError, SecretName, SecretStore, Unguarded};
 
 /// The environment variable naming a file that holds the passphrase, which selects passphrase
 /// mode. The variable holds a path, never the passphrase itself: a passphrase in the
@@ -242,7 +242,7 @@ impl FileSecrets {
                 continue;
             };
             // The file's copy is the newer one, so it replaces whatever the target holds.
-            match target.store(&secret_name, &value) {
+            match target.store_raw(&secret_name, &value, &Unguarded::new()) {
                 Ok(()) => {
                     map.remove(&name);
                     moved += 1;
@@ -668,11 +668,11 @@ fn io_error(action: &str, path: &Path, error: &std::io::Error) -> SecretError {
 }
 
 impl SecretStore for FileSecrets {
-    fn load(&self, name: &SecretName) -> Result<Option<String>, SecretError> {
+    fn load_raw(&self, name: &SecretName, _: &Unguarded) -> Result<Option<String>, SecretError> {
         Ok(self.read()?.get(name.as_str()).cloned())
     }
 
-    fn store(&self, name: &SecretName, value: &str) -> Result<(), SecretError> {
+    fn store_raw(&self, name: &SecretName, value: &str, _: &Unguarded) -> Result<(), SecretError> {
         if value.is_empty() {
             return Err(SecretError::EmptyValue);
         }
@@ -682,7 +682,7 @@ impl SecretStore for FileSecrets {
         self.write(&map)
     }
 
-    fn delete(&self, name: &SecretName) -> Result<bool, SecretError> {
+    fn delete_raw(&self, name: &SecretName, _: &Unguarded) -> Result<bool, SecretError> {
         let _guard = self.lock()?;
         let mut map = self.read()?;
         let existed = map.remove(name.as_str()).is_some();
@@ -919,13 +919,17 @@ fn backend_name(backend: SecretBackend) -> &'static str {
 }
 
 impl SecretStore for AutoSecrets {
-    fn load(&self, name: &SecretName) -> Result<Option<String>, SecretError> {
+    fn load_raw(
+        &self,
+        name: &SecretName,
+        guard: &Unguarded,
+    ) -> Result<Option<String>, SecretError> {
         if self.backend == SecretBackend::EncryptedFile {
-            return self.file.load(name);
+            return self.file.load_raw(name, guard);
         }
         // A copy still in the file is the newer one (see `migrate`); reading never moves it.
         if self.file.exists() {
-            match self.file.load(name) {
+            match self.file.load_raw(name, guard) {
                 Ok(Some(value)) => return Ok(Some(value)),
                 Ok(None) => {}
                 Err(error) => {
@@ -935,32 +939,37 @@ impl SecretStore for AutoSecrets {
                 }
             }
         }
-        self.keychain.load(name)
+        self.keychain.load_raw(name, guard)
     }
 
-    fn store(&self, name: &SecretName, value: &str) -> Result<(), SecretError> {
+    fn store_raw(
+        &self,
+        name: &SecretName,
+        value: &str,
+        guard: &Unguarded,
+    ) -> Result<(), SecretError> {
         if self.backend == SecretBackend::EncryptedFile {
-            return self.file.store(name, value);
+            return self.file.store_raw(name, value, guard);
         }
-        self.keychain.store(name, value)?;
+        self.keychain.store_raw(name, value, guard)?;
         // An older copy in the file would be read in preference to this one, so the write has
         // not taken effect until it is gone: report a failure to remove it.
         if self.file.exists() {
             self.file
-                .delete(name)
+                .delete_raw(name, guard)
                 .map_err(|error| self.leftover(error))?;
         }
         Ok(())
     }
 
-    fn delete(&self, name: &SecretName) -> Result<bool, SecretError> {
+    fn delete_raw(&self, name: &SecretName, guard: &Unguarded) -> Result<bool, SecretError> {
         if self.backend == SecretBackend::EncryptedFile {
-            return self.file.delete(name);
+            return self.file.delete_raw(name, guard);
         }
-        let in_keychain = self.keychain.delete(name)?;
+        let in_keychain = self.keychain.delete_raw(name, guard)?;
         let in_file = if self.file.exists() {
             self.file
-                .delete(name)
+                .delete_raw(name, guard)
                 .map_err(|error| self.leftover(error))?
         } else {
             false
@@ -1021,17 +1030,26 @@ mod tests {
     struct SharedKeychain(Arc<FakeKeychain>);
 
     impl SecretStore for SharedKeychain {
-        fn load(&self, name: &SecretName) -> Result<Option<String>, SecretError> {
+        fn load_raw(
+            &self,
+            name: &SecretName,
+            guard: &Unguarded,
+        ) -> Result<Option<String>, SecretError> {
             self.0.check()?;
-            self.0.inner.load(name)
+            self.0.inner.load_raw(name, guard)
         }
-        fn store(&self, name: &SecretName, value: &str) -> Result<(), SecretError> {
+        fn store_raw(
+            &self,
+            name: &SecretName,
+            value: &str,
+            guard: &Unguarded,
+        ) -> Result<(), SecretError> {
             self.0.check()?;
-            self.0.inner.store(name, value)
+            self.0.inner.store_raw(name, value, guard)
         }
-        fn delete(&self, name: &SecretName) -> Result<bool, SecretError> {
+        fn delete_raw(&self, name: &SecretName, guard: &Unguarded) -> Result<bool, SecretError> {
             self.0.check()?;
-            self.0.inner.delete(name)
+            self.0.inner.delete_raw(name, guard)
         }
     }
 

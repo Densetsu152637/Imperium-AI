@@ -1074,7 +1074,8 @@ pub(super) fn clip(text: &str, max: usize) -> String {
 /// Whether a report calls for a stronger route: the task failed, or the subagent said it is not
 /// confident (its report's first line is exactly `CONFIDENCE: LOW`). A paused task is neither.
 pub(super) fn needs_escalation(report: &TaskReport) -> bool {
-    if report.paused {
+    // A used-up wallet ends paid work: it is never a reason to try a stronger paid route.
+    if report.paused || report.budget_stopped {
         return false;
     }
     !report.ok
@@ -1320,6 +1321,7 @@ pub(super) async fn run_subagent(
             ok: answer.ok,
             paused: false,
             report: truncate(&answer.report, REPORT_CHARS),
+            budget_stopped: false,
         };
     }
     if let Some(payload) = spawned {
@@ -1383,6 +1385,7 @@ pub(super) async fn run_subagent(
             ok: false,
             paused: true,
             report: truncate(&outcome.text, REPORT_CHARS),
+            budget_stopped: false,
         };
     }
     shared.inboxes.close(&id);
@@ -1440,6 +1443,7 @@ pub(super) async fn run_subagent(
         ok: outcome.ok,
         paused: false,
         report: truncate(&outcome.text, REPORT_CHARS),
+        budget_stopped: agent.budget_stopped,
     }
 }
 

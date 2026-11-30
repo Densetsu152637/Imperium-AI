@@ -296,6 +296,13 @@ impl Settings {
     /// that exist in the table.
     pub fn validate(&self) -> Result<(), String> {
         self.budgets.validate()?;
+        if let Some((id, _)) = self
+            .endpoints
+            .iter()
+            .find(|(_, endpoint)| endpoint.base_url.trim().is_empty())
+        {
+            return Err(format!("endpoints.{id}: base_url is required"));
+        }
         let mut lowered = std::collections::BTreeSet::new();
         for name in self.plugins.marketplaces.keys() {
             if !crate::valid_marketplace_name(name) {
@@ -2708,7 +2715,12 @@ impl Settings {
                 *reference = None;
             }
         }
+        warnings.extend(crate::cloud_endpoint::apply(&mut self.endpoints));
         self.endpoints.retain(|id, endpoint| {
+            // The `imperium` endpoint's key reference was settled by `cloud_endpoint::apply`.
+            if crate::cloud_endpoint::is_imperium_kind(endpoint) {
+                return true;
+            }
             match endpoint
                 .api_key
                 .as_ref()
@@ -2728,6 +2740,9 @@ impl Settings {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct EndpointSettings {
     /// Base URL ending before `/chat/completions`, for example `https://openrouter.ai/api/v1`.
+    /// Required, except on the `imperium` endpoint, which defaults to the built-in Imperium Cloud
+    /// host (and sends its key to no other).
+    #[serde(default)]
     pub base_url: String,
     /// Keychain secret holding the API key, written as `api_key = { secret = "name" }`.
     #[serde(default)]
@@ -2736,7 +2751,8 @@ pub struct EndpointSettings {
     #[serde(default)]
     pub pricing: BTreeMap<String, Pricing>,
     /// The API the endpoint speaks, naming its model client: `openai` (OpenAI-compatible Chat
-    /// Completions, the default) or `llamacpp` (the same, with llama.cpp's tokenizer).
+    /// Completions, the default), `llamacpp` (the same, with llama.cpp's tokenizer) or
+    /// `imperium` (the Imperium Cloud gateway, only as the endpoint `imperium`).
     #[serde(default = "default_endpoint_kind")]
     pub kind: String,
 }

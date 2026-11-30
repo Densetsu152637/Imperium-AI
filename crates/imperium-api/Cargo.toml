@@ -11,6 +11,11 @@ description = "Shared types and traits for Imperium crates: chat messages, tool 
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 
+[features]
+# A test seam: lets a test name a loopback fake as the Imperium Cloud host, over plain HTTP
+# (`cloud_host::allow_test_origin`). Only dev-dependencies enable it; a release build never has it.
+cloud-test-hosts = []
+
 [lints]
 workspace = true
 

@@ -13,6 +13,7 @@
 #![warn(unreachable_pub)]
 
 mod budgets;
+mod cloud_endpoint;
 mod endpoints;
 mod environment;
 mod layers;
@@ -31,6 +32,7 @@ pub use budgets::{
     Budget, BudgetAction, BudgetScope, BudgetSettings, BudgetWindow, DEFAULT_THRESHOLDS, SOURCES,
     WeekStart, save_budgets,
 };
+pub use cloud_endpoint::{IMPERIUM_ENDPOINT, IMPERIUM_KIND, endpoint_key_secret, is_imperium_kind};
 pub use endpoints::{save_endpoint, valid_endpoint_id};
 pub use environment::{
     ENVIRONMENT_CONFIG_FILES, EnvironmentConfig, EnvironmentSettings, RepoSuggestions,
@@ -58,11 +60,12 @@ pub use registry::{
     migrate_local_switch, set_user_setting, setting,
 };
 pub use secret_owners::{
-    RESERVED_SECRET_PREFIX, SecretUser, connector_owns, foreign_reference, reserved_secret,
+    CLOUD_KEY_SECRET, RESERVED_SECRET_PREFIX, SecretUser, cloud_secret, connector_owns,
+    foreign_reference, reserved_secret,
 };
 pub use secrets::{
-    KeychainSecrets, MemorySecrets, SecretError, SecretName, SecretStore, delete_secret,
-    load_secret, store_secret,
+    CloudSecret, CloudSecrets, KeychainSecrets, MemorySecrets, SecretError, SecretName,
+    SecretStore, Unguarded, delete_secret, load_secret, store_secret,
 };
 pub use secrets_file::{
     AutoSecrets, FileSecrets, KeySource, MigrationReport, PASSPHRASE_FILE_ENV, SecretBackend,

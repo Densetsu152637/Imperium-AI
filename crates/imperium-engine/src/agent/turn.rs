@@ -87,6 +87,7 @@ impl Agent {
                     ok: false,
                     paused: false,
                     report: format!("the subagent crashed: {error}"),
+                    budget_stopped: false,
                 },
             });
         }
@@ -563,6 +564,17 @@ impl Agent {
                 Ok(completion) => completion,
                 Err(error) => {
                     let message = error.to_string();
+                    // What the gateway charged for a call that failed anyway (a charged conflict,
+                    // a stream that failed after it began) still counts as usage.
+                    if let Some(charged) = error.charged() {
+                        total.add(&Usage {
+                            charged: Some(charged),
+                            ..Usage::default()
+                        });
+                    }
+                    // A used-up wallet ends paid work: this agent's task is not retried on a
+                    // stronger paid route.
+                    self.budget_stopped = error.is_budget_stop();
                     self.emit(SessionEvent::TurnFailed {
                         message: message.clone(),
                     });
@@ -599,9 +611,7 @@ impl Agent {
                     "a local prompt exceeded its reservation estimate"
                 );
             }
-            total.prompt_tokens += usage.prompt_tokens;
-            total.completion_tokens += usage.completion_tokens;
-            total.cached_tokens += usage.cached_tokens;
+            total.add(&usage);
             // A thinking model's reasoning streams before any reply text; the client marks it.
             let first_token = match (completion.first_token, first_text) {
                 (Some(marked), Some(text)) => Some(marked.min(text)),
@@ -945,7 +955,7 @@ impl Agent {
     }
 
     pub(super) fn cost(&self, usage: &Usage) -> Option<f64> {
-        self.model.pricing.map(|pricing| pricing.cost_usd(usage))
+        usage.cost(self.model.pricing.as_ref())
     }
 
     pub(super) fn call_telemetry(
@@ -1143,7 +1153,7 @@ impl Agent {
                 queue_wait_ms: None,
                 time_to_first_token_ms: None,
                 tokens_per_sec: None,
-                cost_usd: model.pricing.map(|pricing| pricing.cost_usd(usage)),
+                cost_usd: usage.cost(model.pricing.as_ref()),
             });
         }
         harness::parse_dereference(&completion.text, text).unwrap_or_default()
@@ -1203,11 +1213,9 @@ pub(super) async fn signalled(signal: &mut watch::Receiver<u64>) {
 }
 
 pub(super) fn add_usage(a: &Usage, b: &Usage) -> Usage {
-    Usage {
-        prompt_tokens: a.prompt_tokens + b.prompt_tokens,
-        completion_tokens: a.completion_tokens + b.completion_tokens,
-        cached_tokens: a.cached_tokens + b.cached_tokens,
-    }
+    let mut sum = *a;
+    sum.add(b);
+    sum
 }
 
 pub(super) fn add_cost(a: Option<f64>, b: Option<f64>) -> Option<f64> {

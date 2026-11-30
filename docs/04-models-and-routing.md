@@ -2062,3 +2062,8 @@ is a separate, later item ([12](12-roadmap.md)); the benchmark is how its gain w
 Every call records prompt, cached, and completion tokens, latency, time-to-first-token,
 tokens/sec, and cost. The ledger aggregates per call, agent, task, session, model, and day,
 and is exposed through `telemetry.*` ([06](06-extensibility.md#telemetry-api)).
+
+For `imperium:` models (the Imperium Cloud endpoint, `kind = "imperium"`) the cost is the amount the
+gateway charged, in the account's billing currency (`cost_micro` and `currency` of the final usage
+chunk), not a local price lookup; usage records and `[budgets]` count that amount. A `402` is a
+budget stop: it is never retried and never escalated to another paid model.
