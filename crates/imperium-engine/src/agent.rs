@@ -230,6 +230,8 @@ pub(crate) struct Agent {
     last_tool_ok: std::sync::atomic::AtomicBool,
     /// A model call of this agent was stopped by a used-up Imperium Cloud balance or cap (`402`).
     budget_stopped: bool,
+    /// What the turn running now has cost.
+    turn_cost: turn::TurnCost,
     /// Set while a call from the MCP bridge runs: this agent's permission requests then say so
     /// in their summary, so clients that must not answer them (the harness) can tell.
     bridged: std::sync::atomic::AtomicBool,
@@ -507,6 +509,7 @@ impl Agent {
             instructions: None,
             last_tool_ok: std::sync::atomic::AtomicBool::new(false),
             budget_stopped: false,
+            turn_cost: turn::TurnCost::default(),
             bridged: std::sync::atomic::AtomicBool::new(false),
             pending_rewrite: Mutex::new(None),
             rewritten_from: Mutex::new(None),

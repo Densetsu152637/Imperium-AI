@@ -43,6 +43,7 @@ axum = "0.8.9"
 base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 imperium-api = { path = "../imperium-api", features = ["cloud-test-origins"] }
+imperium-cloud-api = { path = "../imperium-cloud-api" }
 imperium-cloud-fake = { path = "../imperium-cloud-fake" }
 imperium-config = { path = "../imperium-config" }
 imperium-engine = { path = ".", features = ["testing"] }
