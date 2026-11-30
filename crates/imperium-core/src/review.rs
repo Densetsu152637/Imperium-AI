@@ -666,8 +666,9 @@ pub(crate) enum Step {
 
 /// Refuses a repository whose own config (`.git/config` with its includes, and the worktree's
 /// config) has any key the step's list names ([`COMMIT_REFUSED`], [`PUSH_REFUSED`]), or, for a
-/// commit, turns on signing that the user's global config does not: those would run programs
-/// (or reach places) a repository chose, and Imperium runs nothing a repository's config names.
+/// commit, turns on signing that the user's global config does not or has a populated
+/// submodule whose own config sets drivers ([`crate::safe_git::check_submodules`]): those would
+/// run programs (or reach places) a repository chose, and Imperium runs nothing a repository's config names.
 /// The user's global config applies as usual. `what` says what to do instead.
 pub(crate) fn check_repository_config(top: &Path, step: Step, what: &str) -> Result<(), String> {
     let pattern = match step {
@@ -708,6 +709,17 @@ pub(crate) fn check_repository_config(top: &Path, step: Step, what: &str) -> Res
         found.push("commit.gpgsign".into());
     }
     found.dedup();
+    // `add` and `commit` look into a populated submodule with git run inside it, which reads
+    // the submodule's own config and so its drivers.
+    if found.is_empty()
+        && step == Step::Commit
+        && let Err(submodule) = crate::safe_git::check_submodules(top)
+    {
+        return Err(format!(
+            "{submodule}, which could make git run programs the repository chose; Imperium \
+             does not run them, so {what} from a terminal"
+        ));
+    }
     if found.is_empty() {
         Ok(())
     } else {

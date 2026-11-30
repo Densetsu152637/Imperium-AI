@@ -402,6 +402,8 @@ fn dirty_files(repo: &Path) -> Vec<String> {
         "status",
         "--porcelain",
         "--untracked-files=all",
+        // A submodule's status runs git inside it, with its own config's drivers.
+        "--ignore-submodules=all",
     ]))
     .unwrap_or_default();
     String::from_utf8_lossy(&out)
@@ -600,7 +602,9 @@ impl WriterTrees for GitWriterTrees {
                     return Err(error);
                 }
             };
-            if git(repo, &["status", "--porcelain"]).is_ok_and(|status| !status.is_empty()) {
+            if git(repo, &["status", "--porcelain", "--ignore-submodules=all"])
+                .is_ok_and(|status| !status.is_empty())
+            {
                 uncommitted.push(record.repo.clone());
             }
             trees.push(Tree {
