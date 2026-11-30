@@ -750,18 +750,32 @@ state as a commit on a private ref:
   daemon lists those keys (`git config --show-scope --includes -z --get-regexp`:
   `filter.<name>.clean`, `.smudge`, `.process`, `.required`, `diff.<name>.textconv`,
   `.command`, `diff.external`, `merge.<name>.driver`) and overrides, for that call
-  (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>`, read after every config
-  file), each one the repository's own config sets (`.git/config`, `config.worktree`, and
+  (`-c <key>=<value>`, read after every config file), each one the
+  repository's own config sets (`.git/config`, `config.worktree`, and
   what they include). The override is the user's own value from their global or system
   config, when they have one, or else nothing: a filter with no command passes contents
   through unchanged and is not required, and a diff or merge driver with no command makes git
   fail instead of running anything. The diffs the daemon reads pass `--no-ext-diff
-  --no-textconv`. When the list cannot be read, the call fails. The user's own drivers, such
+  --no-textconv`. When the list cannot be read, or a key's name holds an `=` (which `-c`
+  would split), the call fails. The user's own drivers, such
   as git-lfs, keep working in every repository: the user installed them and chose them for
   every repository, and their own git runs them in the same checkout. A repository cannot
   redirect one, since its value for the user's key gives way to the user's. Checking out a
   session worktree, committing, and pushing still refuse a repository whose own config sets
   filter drivers (see [refused repository config](#review-pane-implemented)).
+  - Submodules are never entered: every call passes `-c submodule.recurse=false`, and the
+    daemon's `status` calls pass `--ignore-submodules=all`, because git run inside a populated
+    submodule reads that submodule's own config (`.git/modules/<name>/config`), which the
+    overrides do not cover. A commit (the review's and the writers', whose `add` and `commit`
+    look into submodules) is refused when a populated submodule, or one of its own, sets any
+    of those keys in its own config. `GIT_CONFIG`, which would make `git config` read only the
+    file it names and so miss the repository's config, is dropped from git's environment.
+  - Residual risk: the keys are listed just before each call, so a process that rewrites the
+    repository's config between the listing and the call can slip a driver in. The boundary
+    against that is the `.git` floor (the safety floor asks before any write under a `.git`
+    folder), not this listing.
+  - The listing needs `git config --show-scope` (git 2.26 or newer). With an older git, every
+    daemon git call fails instead of running unchecked.
 - Its record, `<data>/sessions/<id>.checkpoints/<n>.json`, links it to the journal (its length
   when the turn started) and names the turn's message; `<n>.messages.json` keeps the root
   conversation as it was, so the conversation can be rewound too.
