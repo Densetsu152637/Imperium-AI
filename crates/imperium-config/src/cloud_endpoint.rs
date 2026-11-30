@@ -58,11 +58,11 @@ pub fn endpoint_key_secret(
             ));
         }
         let url = if endpoint.base_url.is_empty() {
-            cloud_host::DEFAULT_BASE_URL
+            cloud_host::default_base_url()
         } else {
-            &endpoint.base_url
+            endpoint.base_url.clone()
         };
-        cloud_host::check(url)
+        cloud_host::check(&url)
             .map_err(|refusal| format!("endpoints.{id}: {}", refusal.message()))?;
         return match &endpoint.api_key {
             Some(reference) if reference.secret.as_str() != CLOUD_KEY_SECRET => Err(format!(
@@ -99,7 +99,7 @@ pub(crate) fn apply(endpoints: &mut BTreeMap<String, EndpointSettings>) -> Vec<S
     });
     if let Some(endpoint) = endpoints.get_mut(IMPERIUM_ENDPOINT) {
         if endpoint.base_url.trim().is_empty() {
-            endpoint.base_url = cloud_host::DEFAULT_BASE_URL.to_string();
+            endpoint.base_url = cloud_host::default_base_url();
         }
         if !endpoint.pricing.is_empty() {
             endpoint.pricing.clear();
@@ -155,7 +155,7 @@ mod tests {
     fn the_imperium_endpoint_defaults_to_the_built_in_host_and_key() {
         let settings = load("[endpoints.imperium]\nkind = \"imperium\"\n").unwrap();
         let endpoint = &settings.endpoints["imperium"];
-        assert_eq!(endpoint.base_url, cloud_host::DEFAULT_BASE_URL);
+        assert_eq!(endpoint.base_url, cloud_host::default_base_url());
         let secret = endpoint_key_secret("imperium", endpoint).unwrap().unwrap();
         assert_eq!(secret.as_str(), CLOUD_KEY_SECRET);
         // Written out, as sign-in will.
@@ -188,7 +188,7 @@ mod tests {
         assert_eq!(lines.len(), 2, "{lines:?}");
         // Settings built in code are refused where the key is resolved.
         let stray = EndpointSettings {
-            base_url: cloud_host::DEFAULT_BASE_URL.into(),
+            base_url: cloud_host::default_base_url(),
             api_key: None,
             pricing: BTreeMap::new(),
             kind: IMPERIUM_KIND.into(),

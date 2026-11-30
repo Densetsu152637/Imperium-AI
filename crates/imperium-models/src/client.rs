@@ -238,8 +238,9 @@ impl Default for ChatClients {
         clients.register("llamacpp", |http, endpoint| {
             Arc::new(LlamaCpp::new(http.clone(), endpoint))
         });
-        clients.register("imperium", |http, endpoint| {
-            Arc::new(ImperiumClient::new(http.clone(), endpoint))
+        // The gateway client makes its own HTTP client, which never follows a redirect.
+        clients.register("imperium", |_http, endpoint| {
+            Arc::new(ImperiumClient::new(endpoint))
         });
         clients
     }

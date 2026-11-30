@@ -26,6 +26,18 @@ async fn fake() -> FakeCloud {
     fake
 }
 
+/// A fake that was never named the Imperium host. Origins are allowed for the life of the process
+/// and a dropped fake's port may come back, so one that was allowed is not used.
+async fn stranger() -> FakeCloud {
+    for _ in 0..50 {
+        let fake = FakeCloud::start().await;
+        if !imperium_api::cloud_host::is_cloud_host(&fake.url()) {
+            return fake;
+        }
+    }
+    panic!("no unallowed port");
+}
+
 fn endpoint(fake: &FakeCloud) -> Endpoint {
     Endpoint {
         base_url: format!("{}/v1", fake.url()),
@@ -60,7 +72,7 @@ fn quick() -> ImperiumOptions {
 }
 
 fn client(fake: &FakeCloud, options: ImperiumOptions) -> ImperiumClient {
-    ImperiumClient::with_options(reqwest::Client::new(), endpoint(fake), options)
+    ImperiumClient::with_options(endpoint(fake), options)
 }
 
 async fn ask(
@@ -233,10 +245,6 @@ async fn a_dropped_connection_reuses_the_id_and_a_received_5xx_does_not() {
         }
     });
     let client = ImperiumClient::with_options(
-        reqwest::Client::builder()
-            .pool_max_idle_per_host(0)
-            .build()
-            .unwrap(),
         Endpoint {
             base_url: format!("{proxy_origin}/v1"),
             api_key: Some(fake.test_key().expose_secret().to_string()),
@@ -256,7 +264,6 @@ async fn a_dropped_connection_reuses_the_id_and_a_received_5xx_does_not() {
 
     // A received 5xx or 429 is returned as it is; the next call is a new call with a new id.
     let plain = ImperiumClient::with_options(
-        reqwest::Client::new(),
         endpoint(&fake),
         ImperiumOptions {
             ids: Arc::new(|| id(50)),
@@ -309,7 +316,7 @@ async fn consecutive_calls_use_new_ids_so_a_retry_after_a_5xx_is_a_new_call() {
 }
 
 /// An in-flight `409` is asked again with the same id after a back-off until it resolves; it
-/// resolved as charged, so the charge is booked and the call is made once more with a new id.
+/// resolved as charged, so the charge comes back as a charged conflict for the caller to book.
 #[tokio::test]
 async fn an_in_flight_conflict_is_waited_out_with_the_same_id() {
     let fake = Arc::new(fake().await);
@@ -324,16 +331,17 @@ async fn an_in_flight_conflict_is_waited_out_with_the_same_id() {
             IdState::Charged(charge(7_000)),
         );
     });
-    let completion = ask(&client, &[], None).await.unwrap();
+    let error = ask(&client, &[], None).await.unwrap_err();
     let ids: Vec<String> = chat_requests(&fake).iter().map(request_id_of).collect();
-    let same = ids
-        .iter()
-        .filter(|seen| **seen == id(1).to_string())
-        .count();
-    assert!(same >= 3, "asked again with the same id: {ids:?}");
-    assert_eq!(ids.last().unwrap(), &id(2).to_string(), "{ids:?}");
-    // The first attempt's charge and the second call's both count.
-    assert_eq!(completion.usage.unwrap().charged, Some(usd(7_000 + 1_500)));
+    assert!(
+        ids.len() >= 3 && ids.iter().all(|seen| *seen == id(1).to_string()),
+        "asked again with the same id: {ids:?}"
+    );
+    assert_eq!(
+        cloud_failure(&error).kind,
+        CloudFailureKind::ChargedConflict
+    );
+    assert_eq!(error.charged(), Some(usd(7_000)));
 }
 
 #[tokio::test]
@@ -356,8 +364,11 @@ async fn an_in_flight_conflict_that_never_resolves_loses_the_result_after_the_wa
     );
 }
 
+/// A charged `409` is not retried by the client: it comes back carrying the charge, for the
+/// caller to book and to check its budgets before it calls again (which is a new call, with a
+/// new id).
 #[tokio::test]
-async fn a_charged_conflict_books_the_charge_and_retries_once_with_a_new_id() {
+async fn a_charged_conflict_returns_the_charge_and_the_next_call_has_a_new_id() {
     let fake = fake().await;
     let client = client(&fake, quick());
     fake.script_request_id(
@@ -365,26 +376,166 @@ async fn a_charged_conflict_books_the_charge_and_retries_once_with_a_new_id() {
         id(1).as_str(),
         IdState::Charged(charge(4_200)),
     );
+    let error = ask(&client, &[], None).await.unwrap_err();
+    assert_eq!(
+        cloud_failure(&error).kind,
+        CloudFailureKind::ChargedConflict
+    );
+    assert!(error.is_charged_conflict());
+    assert_eq!(error.charged(), Some(usd(4_200)));
+    assert!(!error.cost_unknown());
+    assert_eq!(
+        chat_requests(&fake).len(),
+        1,
+        "the client made no second request"
+    );
     let completion = ask(&client, &[], None).await.unwrap();
     let ids: Vec<String> = chat_requests(&fake).iter().map(request_id_of).collect();
     assert_eq!(ids, [id(1).to_string(), id(2).to_string()]);
-    assert_eq!(completion.usage.unwrap().charged, Some(usd(4_200 + 1_500)));
+    assert_eq!(completion.usage.unwrap().charged, Some(usd(1_500)));
+}
 
-    // Charged again: not retried a second time, and both charges are reported.
-    let again = self::client(&fake, quick());
-    fake.script_request_id(
-        fake.test_key(),
-        id(1).as_str(),
-        IdState::Charged(charge(100)),
+/// A raw server answering every chat request with `status` and `body`.
+async fn answering(status: u16, body: &'static str, hits: Arc<AtomicU64>) -> Endpoint {
+    use axum::routing::post;
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            hits.fetch_add(1, Ordering::SeqCst);
+            async move {
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    [("content-type", "application/json")],
+                    body,
+                )
+            }
+        }),
     );
-    fake.script_request_id(
-        fake.test_key(),
-        id(2).as_str(),
-        IdState::Charged(charge(200)),
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    imperium_api::cloud_host::allow_test_origin(&origin);
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let key = imperium_cloud_api::key::ApiKey::from_body(
+        imperium_cloud_api::key::KeyKind::Test,
+        "abcdefghijklmnopqrstuvwxyz012345",
+    )
+    .unwrap();
+    Endpoint {
+        base_url: format!("{origin}/v1"),
+        api_key: Some(key.expose_secret().to_string()),
+    }
+}
+
+/// A charged `409` whose charge cannot be read (no charge, or a currency this client does not
+/// know) is not dropped: it is still a charged conflict, booked as a cost-unknown event.
+#[tokio::test]
+async fn a_charged_conflict_with_an_unreadable_charge_is_booked_as_cost_unknown() {
+    for body in [
+        r#"{"error":{"code":"request_charged","message":"charged"}}"#,
+        r#"{"error":{"code":"request_charged","message":"charged","charge":{"cost_micro":5,"currency":"EUR"}}}"#,
+    ] {
+        let hits = Arc::new(AtomicU64::new(0));
+        let client =
+            ImperiumClient::with_options(answering(409, body, hits.clone()).await, quick());
+        let error = ask(&client, &[], None).await.unwrap_err();
+        assert!(error.is_charged_conflict(), "{body}");
+        assert_eq!(error.charged(), None, "{body}");
+        assert!(error.cost_unknown(), "{body}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// A stream that breaks after the answer began (here, a malformed event) is a charged failure of
+/// unknown cost, not a plain decode error.
+#[tokio::test]
+async fn a_decode_error_after_the_stream_began_is_a_charge_of_unknown_cost() {
+    let endpoint = answering(
+        200,
+        "data: {not json
+
+",
+        Arc::new(AtomicU64::new(0)),
+    )
+    .await;
+    let client = ImperiumClient::with_options(endpoint, quick());
+    let error = ask(&client, &[], None).await.unwrap_err();
+    assert_eq!(cloud_failure(&error).kind, CloudFailureKind::Failed);
+    assert!(error.cost_unknown());
+}
+
+/// The client never follows a redirect: a `307` would resend the prompt body and the key to
+/// wherever it points. The registry's client does not either, whatever HTTP client it is given.
+#[tokio::test]
+async fn a_redirect_is_not_followed() {
+    use axum::routing::post;
+    let landed = Arc::new(AtomicU64::new(0));
+    let hits = Arc::clone(&landed);
+    let target = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            hits.fetch_add(1, Ordering::SeqCst);
+            async { "landed" }
+        }),
     );
-    let error = ask(&again, &[], None).await.unwrap_err();
-    assert_eq!(cloud_failure(&error).charged, Some(usd(300)));
-    assert_eq!(error.charged(), Some(usd(300)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_url = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    tokio::spawn(async move { axum::serve(listener, target).await });
+    let source = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let location = target_url.clone();
+            async move {
+                (
+                    axum::http::StatusCode::TEMPORARY_REDIRECT,
+                    [("location", location)],
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    imperium_api::cloud_host::allow_test_origin(&origin);
+    tokio::spawn(async move { axum::serve(listener, source).await });
+    let key = imperium_cloud_api::key::ApiKey::from_body(
+        imperium_cloud_api::key::KeyKind::Test,
+        "abcdefghijklmnopqrstuvwxyz012345",
+    )
+    .unwrap();
+    let endpoint = Endpoint {
+        base_url: format!("{origin}/v1"),
+        api_key: Some(key.expose_secret().to_string()),
+    };
+    // Built through the registry with an HTTP client that would follow redirects.
+    let clients = imperium_models::ChatClients::default();
+    let client = clients
+        .build("imperium", &reqwest::Client::new(), endpoint)
+        .unwrap();
+    let error = client
+        .stream(
+            ChatRequest {
+                model: MODEL,
+                messages: &[ChatMessage::user("hi")],
+                tools: &[],
+                slot: None,
+                max_tokens: None,
+                effort: None,
+            },
+            &mut |_| {},
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ModelError::Status { status: 307, .. }),
+        "{error:?}"
+    );
+    assert_eq!(
+        landed.load(Ordering::SeqCst),
+        0,
+        "the redirect target saw nothing"
+    );
 }
 
 #[tokio::test]
@@ -476,7 +627,6 @@ async fn a_bad_key_is_refused_before_any_request() {
     wrong.push(if last == 'A' { 'B' } else { 'A' });
     for key in [Some(wrong), Some("not-a-key".to_string()), None] {
         let client = ImperiumClient::with_options(
-            reqwest::Client::new(),
             Endpoint {
                 base_url: format!("{}/v1", fake.url()),
                 api_key: key.clone(),
@@ -497,14 +647,13 @@ async fn a_bad_key_is_refused_before_any_request() {
 /// Imperium host, or plain HTTP to the real one, receives nothing.
 #[tokio::test]
 async fn a_changed_base_url_sends_nothing_and_no_key() {
-    let stranger = FakeCloud::start().await; // never allowed as the Imperium host
+    let stranger = stranger().await;
     for base_url in [
         format!("{}/v1", stranger.url()),
         "http://api.imperium-cloud.invalid/v1".to_string(),
         "https://api.imperium-cloud.invalid.evil.example/v1".to_string(),
     ] {
         let client = ImperiumClient::with_options(
-            reqwest::Client::new(),
             Endpoint {
                 base_url: base_url.clone(),
                 api_key: Some(stranger.test_key().expose_secret().to_string()),

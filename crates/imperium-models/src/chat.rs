@@ -189,6 +189,10 @@ pub enum CloudFailureKind {
     ResultLost,
     /// The call was refused before anything was sent (no key, a malformed key, a changed host).
     NotSent,
+    /// A `409` for an id the gateway had already run and charged: the first attempt's result was
+    /// lost. The caller books the charge (known, or unknown when `charged` is `None`), checks its
+    /// budgets again and may make the call once more, which gets a new id.
+    ChargedConflict,
     /// The gateway failed after the stream began (or answered something unusable): charged.
     Failed,
 }
@@ -202,6 +206,9 @@ pub struct CloudFailure {
     /// What the gateway charged for the calls that ended in this failure (a `request_charged`
     /// conflict, or a stream that failed after it began), to be booked.
     pub charged: Option<Charged>,
+    /// The call was (or may have been) charged, but nothing here says by how much: it is booked
+    /// as a call of unknown cost, and the usage reconciliation settles it.
+    pub cost_unknown: bool,
 }
 
 impl ModelError {
@@ -230,6 +237,29 @@ impl ModelError {
             ModelError::Cloud(failure) => failure.charged,
             _ => None,
         }
+    }
+
+    /// Whether the gateway reported that it had already run and charged this call
+    /// ([`CloudFailureKind::ChargedConflict`]).
+    pub fn is_charged_conflict(&self) -> bool {
+        matches!(
+            self,
+            ModelError::Cloud(CloudFailure {
+                kind: CloudFailureKind::ChargedConflict,
+                ..
+            })
+        )
+    }
+
+    /// Whether the call was charged by an amount that is not known.
+    pub fn cost_unknown(&self) -> bool {
+        matches!(
+            self,
+            ModelError::Cloud(CloudFailure {
+                cost_unknown: true,
+                ..
+            })
+        )
     }
 
     /// Whether the Imperium Cloud gateway stopped the call for a used-up balance or cap (`402`):

@@ -505,6 +505,9 @@ impl Agent {
                 .await;
             drop(lease);
             let completion = completion?;
+            if let Err(error) = &completion {
+                self.book_failed_call(error, &model.spec);
+            }
             // The summary was a paid call: it counts toward budgets like any other.
             if let Ok(done) = &completion
                 && let Some(usage) = &done.usage
@@ -517,6 +520,7 @@ impl Agent {
                     time_to_first_token_ms: None,
                     tokens_per_sec: None,
                     cost_usd: usage.cost(model.pricing.as_ref()),
+                    cost_currency: currency_of(usage),
                 });
             }
             match completion {

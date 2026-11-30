@@ -14,7 +14,7 @@ serde_json = "1.0.154"
 [features]
 # A test seam: lets a test name a loopback fake as the Imperium Cloud host, over plain HTTP
 # (`cloud_host::allow_test_origin`). Only dev-dependencies enable it; a release build never has it.
-cloud-test-hosts = []
+cloud-test-origins = []
 
 [lints]
 workspace = true

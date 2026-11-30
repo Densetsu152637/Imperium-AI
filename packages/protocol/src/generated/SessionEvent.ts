@@ -69,7 +69,13 @@ time_to_first_token_ms: number | null,
 /**
  * Completion tokens per second after the first token (or over the whole call).
  */
-tokens_per_sec: number | null, cost_usd: number | null, } | { "type": "context_breakdown", model: string, 
+tokens_per_sec: number | null, cost_usd: number | null, 
+/**
+ * The currency of `cost_usd` when the Imperium Cloud gateway charged it (`AUD` or
+ * `USD`, the account's billing currency); absent for a cost priced locally, which is in
+ * US dollars. The amount is the gateway's charge, not a conversion.
+ */
+cost_currency: string | null, } | { "type": "context_breakdown", model: string, 
 /**
  * Tokens the model can read per request; absent when unknown.
  */

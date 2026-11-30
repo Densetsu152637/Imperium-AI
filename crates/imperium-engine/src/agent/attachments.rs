@@ -377,6 +377,9 @@ impl Agent {
             result = tokio::time::timeout(limit, call) => match result {
                 Ok(Ok(completion)) => completion,
                 Ok(Err(error)) => {
+                    if let CallError::Model(failed) = &error {
+                        self.book_failed_call(failed, &model.spec);
+                    }
                     return Err(Failure {
                         reason: format!("{} failed: {error}", model.spec),
                         fatal: error.model_unavailable(),
@@ -402,6 +405,7 @@ impl Agent {
                 time_to_first_token_ms: None,
                 tokens_per_sec: None,
                 cost_usd: usage.cost(model.pricing.as_ref()),
+                cost_currency: currency_of(usage),
             });
         }
         let mut text = completion.text.trim().to_string();

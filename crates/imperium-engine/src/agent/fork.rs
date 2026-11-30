@@ -271,6 +271,7 @@ impl Agent {
             let completion = match result {
                 Ok(completion) => completion,
                 Err(error) => {
+                    self.book_failed_call(&error, &self.model.spec);
                     return self.ended(ForkEnd::Failed(error.to_string()), usage, calls);
                 }
             };

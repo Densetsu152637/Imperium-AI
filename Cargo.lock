@@ -2759,6 +2759,7 @@ dependencies = [
  "imperium-api",
  "imperium-automation",
  "imperium-client",
+ "imperium-cloud-api",
  "imperium-cloud-fake",
  "imperium-config",
  "imperium-core",

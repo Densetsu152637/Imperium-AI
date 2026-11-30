@@ -145,8 +145,14 @@ impl SecretError {
     }
 }
 
-/// Stores or replaces a secret in the OS keychain.
+/// Stores or replaces a secret in the OS keychain. Imperium Cloud's names are refused
+/// ([`crate::cloud_secret`]): only [`CloudSecrets`] reaches them.
 pub fn store_secret(name: &SecretName, value: &str) -> Result<(), SecretError> {
+    refuse_cloud(name)?;
+    store_secret_raw(name, value)
+}
+
+fn store_secret_raw(name: &SecretName, value: &str) -> Result<(), SecretError> {
     if value.is_empty() {
         return Err(SecretError::EmptyValue);
     }
@@ -154,8 +160,14 @@ pub fn store_secret(name: &SecretName, value: &str) -> Result<(), SecretError> {
     Ok(())
 }
 
-/// Reads a secret. Returns `None` when no secret has that name.
+/// Reads a secret. Returns `None` when no secret has that name. Imperium Cloud's names are
+/// refused, as for [`store_secret`].
 pub fn load_secret(name: &SecretName) -> Result<Option<String>, SecretError> {
+    refuse_cloud(name)?;
+    load_secret_raw(name)
+}
+
+fn load_secret_raw(name: &SecretName) -> Result<Option<String>, SecretError> {
     match keyring::Entry::new(KEYCHAIN_SERVICE, name.as_str())?.get_password() {
         Ok(value) => Ok(Some(value)),
         Err(keyring::Error::NoEntry) => Ok(None),
@@ -163,14 +175,27 @@ pub fn load_secret(name: &SecretName) -> Result<Option<String>, SecretError> {
     }
 }
 
-/// Removes a secret. Returns whether one existed.
+/// Removes a secret. Returns whether one existed. Imperium Cloud's names are refused, as for
+/// [`store_secret`].
 pub fn delete_secret(name: &SecretName) -> Result<bool, SecretError> {
+    refuse_cloud(name)?;
+    delete_secret_raw(name)
+}
+
+fn delete_secret_raw(name: &SecretName) -> Result<bool, SecretError> {
     match keyring::Entry::new(KEYCHAIN_SERVICE, name.as_str())?.delete_credential() {
         Ok(()) => Ok(true),
         Err(keyring::Error::NoEntry) => Ok(false),
         Err(error) => Err(error.into()),
     }
 }
+
+/// The seal on [`SecretStore`]: only this crate's stores implement it, so no other type can
+/// hold a store's `*_raw` methods.
+mod sealed {
+    pub trait Sealed {}
+}
+pub(crate) use sealed::Sealed;
 
 /// Proof that the caller is this crate, which the `*_raw` methods of [`SecretStore`] ask for: only
 /// [`CloudSecrets`] (and the stores themselves, when they move or probe secrets) make one, so no
@@ -192,7 +217,7 @@ impl Unguarded {
 /// `imperium.cloud.…`, [`crate::cloud_secret`]) with [`SecretError::Reserved`], so a setting, an
 /// MCP server or a command that reached the store cannot read, replace or remove the key. Only
 /// [`CloudSecrets`] can, through the `*_raw` methods.
-pub trait SecretStore: Send + Sync + fmt::Debug {
+pub trait SecretStore: sealed::Sealed + Send + Sync + fmt::Debug {
     /// Reads a secret without the cloud-name guard; for [`CloudSecrets`] and the stores.
     fn load_raw(&self, name: &SecretName, guard: &Unguarded)
     -> Result<Option<String>, SecretError>;
@@ -284,17 +309,19 @@ impl CloudSecrets {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct KeychainSecrets;
 
+impl Sealed for KeychainSecrets {}
+
 impl SecretStore for KeychainSecrets {
     fn load_raw(&self, name: &SecretName, _: &Unguarded) -> Result<Option<String>, SecretError> {
-        load_secret(name)
+        load_secret_raw(name)
     }
 
     fn store_raw(&self, name: &SecretName, value: &str, _: &Unguarded) -> Result<(), SecretError> {
-        store_secret(name, value)
+        store_secret_raw(name, value)
     }
 
     fn delete_raw(&self, name: &SecretName, _: &Unguarded) -> Result<bool, SecretError> {
-        delete_secret(name)
+        delete_secret_raw(name)
     }
 }
 
@@ -326,6 +353,8 @@ impl fmt::Debug for MemorySecrets {
             .finish_non_exhaustive()
     }
 }
+
+impl Sealed for MemorySecrets {}
 
 impl SecretStore for MemorySecrets {
     fn load_raw(&self, name: &SecretName, _: &Unguarded) -> Result<Option<String>, SecretError> {
@@ -460,6 +489,23 @@ mod tests {
     #[should_panic(expected = "not one of Imperium's own")]
     fn internal_takes_only_reserved_names() {
         let _ = SecretName::internal("openrouter");
+    }
+
+    /// The public keychain functions refuse the cloud names too (before touching the keychain).
+    #[test]
+    fn the_free_keychain_functions_refuse_the_cloud_names() {
+        for secret in [CloudSecret::Key, CloudSecret::LimitsKey] {
+            let name = secret.name();
+            assert!(matches!(load_secret(&name), Err(SecretError::Reserved(_))));
+            assert!(matches!(
+                store_secret(&name, "v"),
+                Err(SecretError::Reserved(_))
+            ));
+            assert!(matches!(
+                delete_secret(&name),
+                Err(SecretError::Reserved(_))
+            ));
+        }
     }
 
     #[test]

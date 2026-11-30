@@ -12,3 +12,6 @@ apps/desktop/src-tauri/binaries/
 # Bundled mods staged for the installers (scripts/stage-mods.mjs)
 /apps/desktop/src-tauri/mods/*
 !/apps/desktop/src-tauri/mods/.gitkeep
+
+# A test run from the crate folder can leave its data folder here.
+/crates/imperium-core/unused/
