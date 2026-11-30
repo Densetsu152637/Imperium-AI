@@ -1,0 +1,26 @@
+[package]
+name = "imperium-cloud-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Wire types, key format and contract-test suite for the Imperium Cloud gateway API; depends on no other Imperium crate so the private cloud repository can take it by git revision"
+publish = false
+
+[features]
+# The async contract-test suite (`contract::run_contract`), runnable against any base URL.
+contract = ["dep:reqwest", "dep:tokio"]
+
+[dependencies]
+base64 = "0.23.1"
+getrandom = "0.4.3"
+reqwest = { version = "0.13.5", features = ["json", "form", "query"], optional = true }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt", "time", "macros"], optional = true }
+
+[lints]
+workspace = true

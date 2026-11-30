@@ -2696,6 +2696,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "imperium-cloud-api"
+version = "0.2.0"
+dependencies = [
+ "base64 0.23.1",
+ "getrandom 0.4.3",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "imperium-cloud-fake"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "imperium-cloud-api",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "imperium-config"
 version = "0.2.0"
 dependencies = [
