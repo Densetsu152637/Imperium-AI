@@ -56,6 +56,7 @@ fn the_worker_harnesses_decide_as_designed() {
         "quaestor: the step limit is a note",
         "quaestor: a clean report is ready",
         "quaestor: a report with notes is partial",
+        "aedile: a check that fails before any fix round does not claim fix rounds",
     ];
     let ran = run("worker_cases", &[]);
     let text = ran.outcome.unwrap_or_else(|e| panic!("raised: {e}"));

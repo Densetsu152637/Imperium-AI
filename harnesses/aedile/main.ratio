@@ -117,7 +117,13 @@ pub fn check_line(command: Untrusted<Str>?, stood: CheckState, rounds: Int, code
   if let c = command {
     return match stood {
       passed => "Harness check: `{c}` passed.",
-      failed => "Harness check: `{c}` still fails after {rounds} fix rounds.",
+      failed => if rounds == 0 {
+        "Harness check: `{c}` fails, and no fix round ran."
+      } else if rounds == 1 {
+        "Harness check: `{c}` still fails after 1 fix round."
+      } else {
+        "Harness check: `{c}` still fails after {rounds} fix rounds."
+      },
       not_run => "Harness check: `{c}` was not run, so it is not verified.",
     }
   }

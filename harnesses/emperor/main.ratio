@@ -225,9 +225,21 @@ pub fn gate_unreviewed(g: Gate, c: Review?) -> Gate {
 }
 
 /// The improvement round runs once per turn, only after the gate converged, never after no
-/// progress or at the budget (workflow: improvement pass).
+/// progress or at the budget (workflow: improvement pass), and only while a round is left after it
+/// to review the revision that adopts the improvements.
 pub fn improves_now(g: Gate) -> Bool {
-  g.stop is converged and not g.improved and g.rounds < GATE_ROUND_BUDGET
+  g.stop is converged and not g.improved and g.rounds < GATE_ROUND_BUDGET - 1
+}
+
+/// A converged gate whose rounds are spent: a later change cannot be reviewed.
+pub fn exhausted(g: Gate) -> Bool {
+  g.stop is converged and g.rounds >= GATE_ROUND_BUDGET
+}
+
+/// The gate when a change arrives after its rounds are spent: open, stopped at the budget, so the
+/// change is reported as unreviewed instead of passing silently.
+pub fn out_of_rounds(g: Gate) -> Gate {
+  { ..g, open: true, stop: GateStop.budget }
 }
 
 /// The gate after its improvement round, which counts as a round.
@@ -271,33 +283,137 @@ fn stopped(s: GateStop) -> Str {
 
 /// Tools whose calls change files and whose own arguments give the change (Imperium's `edit_file`
 /// and `write_file` schemas). Ratio v0.5.1 has no engine read of a turn's changes, so the final-diff
-/// gate covers these direct edits only: files changed by commands, subagents or MCP tools are not
-/// in the diff.
+/// gate covers these direct edits only. Other calls that can change files are named in the open
+/// risks as not reviewed (`changes_unseen`).
 pub const EDIT_TOOLS = ["edit_file", "write_file"]
 
-type EditArgs = { path: Str, old_string: Str, new_string: Str, replace_all?: Bool }
+/// Commands that can change files; with the brief tools and every MCP tool, their changes are not
+/// in the diff.
+const COMMAND_TOOLS = ["run_command", "run_background"]
+
+type EditArgs = { path: Str, old_string: Str, new_string: Str, replace_all?: Json }
 type WriteArgs = { path: Str, content: Str }
 
-/// The most characters of a turn's changes one review reads.
-const MAX_DIFF_CHARS = 12000
+/// The most characters of a turn's changes one review reads; the newest are kept.
+pub const MAX_DIFF_CHARS = 12000
+
+/// The most characters of an undecoded call's raw arguments put in the diff.
+const MAX_RAW_CHARS = 2000
+
+const CUT_NOTE = "[Earlier changes were cut to fit the review: only the newest are shown, and the cut part is not reviewed.]"
 
 /// One file-changing call's change, as a unified diff built from the call's own arguments. A
 /// `write_file` shows the whole content as added, since the earlier content is not in the call.
-/// Arguments that do not decode give none.
+/// Arguments that do not decode still enter the diff, as the path (or "unknown") and the raw
+/// arguments, so an edit is never dropped. Other tools give none.
 pub fn change_of(c: ToolCall) -> Untrusted<Str>? {
   if c.name == "edit_file" {
     if let Ok { value } = result(|| json.decode::<EditArgs>(c.arguments)) {
-      let every = if value.replace_all.unwrap_or(false) { ", every occurrence" } else { "" }
+      let every = if flag(value.replace_all) { ", every occurrence" } else { "" }
       let d = diff.unified(value.old_string, value.new_string)
       return "File: {value.path} (edited{every})\n{d}"
     }
+    return undecoded(c.arguments)
   } else if c.name == "write_file" {
     if let Ok { value } = result(|| json.decode::<WriteArgs>(c.arguments)) {
       let d = diff.unified("", value.content)
       return "File: {value.path} (written in full)\n{d}"
     }
+    return undecoded(c.arguments)
   }
   none
+}
+
+/// Imperium's `lenient_flag`: true, or the text "true" in any case with spaces around it.
+fn flag(v: Json?) -> Bool {
+  if let j = v {
+    if let Ok { value } = result(|| json.decode::<Bool>(j)) {
+      return if value { true } else { false }
+    }
+    if let Ok { value } = result(|| json.decode::<Str>(j)) {
+      return if text.lower(text.trim(value)) == "true" { true } else { false }
+    }
+  }
+  false
+}
+
+fn undecoded(arguments: Json) -> Untrusted<Str> {
+  let raw = text.truncate(json.stringify(arguments), MAX_RAW_CHARS)
+  "File: {path_of(arguments)} (arguments not decoded)\n{raw}"
+}
+
+fn path_of(arguments: Json) -> Untrusted<Str> {
+  if let v = json.get(arguments, "/path") {
+    if let Ok { value } = result(|| json.decode::<Str>(v)) {
+      return value
+    }
+  }
+  "unknown"
+}
+
+/// A call that ran and can change files without its change being in the diff: a command, a
+/// subagent's brief tool, or any MCP tool.
+pub fn changes_unseen(r: ToolResult) -> Bool {
+  let ran = r.outcome is ok or r.outcome is failed
+  ran and (list.any(COMMAND_TOOLS, r.name == _) or list.any(BRIEF_TOOLS, r.name == _) or text.starts_with(r.name, "mcp__"))
+}
+
+/// Whether the turn's changes are longer than one review reads.
+pub fn diff_cut(edits: [Untrusted<Str>]) -> Bool {
+  text.len(text.join(edits, "\n")) > MAX_DIFF_CHARS
+}
+
+/// What one review reads of the turn's changes: all of them, or the newest MAX_DIFF_CHARS after a
+/// note that earlier ones were cut.
+pub fn diff_window(edits: [Untrusted<Str>]) -> Untrusted<Str> {
+  let all = text.join(edits, "\n")
+  if text.len(all) > MAX_DIFF_CHARS {
+    let tail = text.slice(all, -MAX_DIFF_CHARS)
+    "{CUT_NOTE}\n{tail}"
+  } else {
+    all
+  }
+}
+
+/// The open risks a turn ends with, one line each: every acceptance-changing finding a gate left
+/// open (id, location, short impact), a gate whose latest version was not fully reviewed, edits
+/// not reviewed, changes cut from the review, and changes made by tools the diff cannot see.
+pub fn risk_lines(plan: Gate, changes: Gate, pending: Int, cut: Bool, unseen: [Untrusted<Str>]) -> [Untrusted<Str>] {
+  var lines = list.concat(gate_risks(plan, "Plan"), gate_risks(changes, "Changes"))
+  if pending > 0 {
+    lines = list.push(lines, "{pending} edits not reviewed.")
+  }
+  if cut {
+    lines = list.push(lines, "Earlier changes were cut from the review, so they were not reviewed.")
+  }
+  if not list.is_empty(unseen) {
+    let names = text.join(list.unique(unseen), ", ")
+    lines = list.push(lines, "Changes made by {names} were not reviewed.")
+  }
+  lines
+}
+
+fn gate_risks(g: Gate, what: Str) -> [Untrusted<Str>] {
+  var lines: [Untrusted<Str>] = []
+  for f in open_findings(g) {
+    let impact = text.truncate(f.impact, 160)
+    lines = list.push(lines, "{what} {f.id} at {f.location}: {impact}")
+  }
+  if g.open and list.is_empty(lines) {
+    lines = list.push(lines, "{what}: the latest version was not fully reviewed by Consul.")
+  }
+  lines
+}
+
+/// A reply with the harness's own list of open risks appended, so they reach the user whatever the
+/// model wrote.
+pub fn with_risks(reply: Untrusted<Str>, risks: [Untrusted<Str>]) -> Untrusted<Str> {
+  if list.is_empty(risks) {
+    reply
+  } else {
+    let items = text.join(risks, "\n- ")
+    "{reply}\n\nOpen risks:\n- {items}"
+  }
 }
 
 /// The final-diff gate reviews when the turn made changes it has not yet reviewed.
@@ -329,7 +445,7 @@ fn diff_goals(plan: Untrusted<Plan>?, message: UserText) -> Untrusted<Str> {
 
 const IMPROVE = "Consul found nothing blocking in the plan and suggests the improvements below. Adopt those worth their cost by revising the plan with update_plan, decline the rest with a reason, and leave the out-of-scope ones for your final report to the user. None of them holds anything."
 const DIFF_REVISE = "Consul reviewed this turn's changes against the plan's goal and checks and found acceptance-changing problems. Fix or rebut each with evidence before you finish."
-const OPEN_RISKS = "Before you finish: Consul's reviews this turn left the findings below open, or could not complete. In your final reply, list each as an open risk, with your position on it."
+const OPEN_RISKS = "Before you finish: the risks below are still open (findings Consul's reviews left open, or changes it did not review). In your final reply, give your position on each."
 
 /// The shortest subagent report Consul reviews. Shorter `await_tasks` texts are status lines
 /// ("still running", "timed out"), not results.
@@ -357,14 +473,15 @@ pub harness turn(turn: Turn) -> Reply
   var briefs: [Untrusted<Str>] = []
   var edits: [Untrusted<Str>] = []
   var reviewed_edits = 0
+  var cut = false
+  var unseen: [Untrusted<Str>] = []
   var risks_told = false
 
   loop {
     if steps >= max_steps {
-      // No model call is left for the open-risk notice, so the reply says how many remain.
-      let open = list.len(open_findings(gate)) + list.len(open_findings(diff_gate))
-      let note = if gate.open or diff_gate.open { " Consul's reviews left {open} acceptance-changing findings open, or did not complete." } else { "" }
-      break { text: "Stopped at the step limit.{note}", status: ReplyStatus.step_limit }
+      // No model call is left for the open-risk notice, so the reply lists them itself.
+      let risks = risk_lines(gate, diff_gate, list.len(edits) - reviewed_edits, cut, unseen)
+      break { text: with_risks("Stopped at the step limit.", risks), status: ReplyStatus.step_limit }
     }
     let reply = model.chat(conv)
     steps += 1
@@ -378,27 +495,33 @@ pub harness turn(turn: Turn) -> Reply
       // gate's stop rules.
       if diff_review_due(diff_gate, list.len(edits), reviewed_edits) {
         reviewed_edits = list.len(edits)
-        let changes = text.truncate(text.join(edits, "\n"), MAX_DIFF_CHARS)
-        diff_gate = review_diff(conv, changes, diff_goals(session.plan(), turn.message), diff_gate, window)
+        cut = cut or diff_cut(edits)
+        diff_gate = review_diff(conv, diff_window(edits), diff_goals(session.plan(), turn.message), diff_gate, window)
         risks_told = false
         if diff_sends_back(diff_gate) {
           continue
         }
+      } else if exhausted(diff_gate) and list.len(edits) > reviewed_edits {
+        diff_gate = out_of_rounds(diff_gate)
+        context.notice(conv, "Consul has reviewed this turn's changes {GATE_ROUND_BUDGET} times, its budget, so the latest edits are not reviewed.")
+        risks_told = false
       }
-      // Findings still open when a gate stopped, or reviews that failed, go into the final reply as
-      // open risks: one notice before the last model call, never dropped silently.
-      if not risks_told and (gate.open or diff_gate.open) {
+      // Findings still open when a gate stopped, reviews that failed, and changes no review saw go
+      // into the final reply as open risks: one notice before the last model call, and the
+      // harness's own list appended to the reply, so they are never dropped silently.
+      let risks = risk_lines(gate, diff_gate, list.len(edits) - reviewed_edits, cut, unseen)
+      if not risks_told and not list.is_empty(risks) {
         risks_told = true
         if gate.open {
           eval.metric("emperor_plan_open_findings", 1.0)
         }
-        if diff_gate.open {
+        if diff_gate.open or cut or list.len(edits) > reviewed_edits or not list.is_empty(unseen) {
           eval.metric("emperor_diff_open_findings", 1.0)
         }
-        context.notice(conv, OPEN_RISKS, data: json.stringify(list.concat(open_findings(gate), open_findings(diff_gate))))
+        context.notice(conv, OPEN_RISKS, data: text.join(risks, "\n"))
         continue
       }
-      break { text: reply.text, status: ReplyStatus.done }
+      break { text: with_risks(reply.text, risks), status: ReplyStatus.done }
     }
 
     // Plan-gate rule 1-2: when the reply's update_plan changes the plan's shape (not only a step's
@@ -430,6 +553,9 @@ pub harness turn(turn: Turn) -> Reply
           edits = list.push(edits, d)
         }
       }
+      if changes_unseen(r) and not list.contains(unseen, r.name) {
+        unseen = list.push(unseen, r.name)
+      }
     }
 
     // Step 7, impasse: failures and refusals in a row (held calls are the gate's, not failures).
@@ -457,6 +583,10 @@ pub harness turn(turn: Turn) -> Reply
             gate = review_plan(conv, p, gate, turn.message, window)
             risks_told = false
           }
+        } else if exhausted(gate) {
+          gate = out_of_rounds(gate)
+          context.notice(conv, "{stopped(GateStop.budget)} This plan change is not reviewed: list it as an open risk in your final reply.")
+          risks_told = false
         }
       } else if plan_changing {
         context.notice(conv, "The plan update did not take effect, so no review follows. Re-issue the held calls if they are still wanted.")

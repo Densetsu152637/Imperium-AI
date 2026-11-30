@@ -49,7 +49,8 @@ const NUMBERS = """
 import user:emperor {
   dispose, shape, reply_changes_plan, gate_holds, MAX_BRIEF_CHARS, GATE_ROUND_BUDGET, Gate, GateStop,
   new_gate, gate_after, gate_unreviewed, improves_now, after_improvement, open_findings,
-  progress_due, change_of, diff_review_due, diff_sends_back
+  progress_due, change_of, diff_review_due, diff_sends_back, exhausted, out_of_rounds,
+  changes_unseen, diff_cut, diff_window, risk_lines, with_risks, MAX_DIFF_CHARS
 }
 
 const PLAN_JSON = r"""
@@ -181,6 +182,8 @@ pub fn worker_cases() -> [Bool] {
     list.len(q.notes([], true, true)) == 1,
     text.starts_with(q.report_text("Final answer: 4", "Spent: 1 tokens.", []), "Status: ready\nFinal answer: 4"),
     text.contains(q.report_text("Final answer: 4", "Spent: 1 tokens.", ["Not done: x"]), "Status: partial"),
+    // Aedile: a check that fails before any fix round says so 49
+    ae.check_line("cargo test parser", ae.CheckState.failed, 0, true) == "Harness check: `cargo test parser` fails, and no fix round ran.",
   ]
 }
 
@@ -320,6 +323,8 @@ pub fn stop_cases() -> [Bool] {
     gate_after(g, critique([blocking(id, "Step {i}", "Problem {i} is in a new place.")], gone, i))
   })
   let spent_open = open_findings(spent)
+  let at_budget = { ..converged, rounds: GATE_ROUND_BUDGET }
+  let late = out_of_rounds(at_budget)
   [
     // 0-4: convergence
     converged.stop is converged,
@@ -358,6 +363,20 @@ pub fn stop_cases() -> [Bool] {
     progress_due({ ..new_gate(), rounds: 3 }),
     progress_due({ ..new_gate(), rounds: 6 }),
     not progress_due({ ..new_gate(), rounds: 4 }) and not progress_due(new_gate()),
+    // 26-27: the improvement round runs only while a round is left to review its revision
+    improves_now({ ..converged, rounds: GATE_ROUND_BUDGET - 2 }),
+    not improves_now({ ..converged, rounds: GATE_ROUND_BUDGET - 1 }),
+    // 28-30: a change after a converged gate's rounds are spent is reported, not passed
+    exhausted(at_budget) and not exhausted(converged),
+    late.open and late.stop is budget and not gate_holds(late),
+    risk_lines(late, new_gate(), 0, false, []) == ["Plan: the latest version was not fully reviewed by Consul."],
+    // 31-33: open findings are risks with their id, location and impact
+    risk_lines(spent, new_gate(), 0, false, []) == ["Plan r8f1 at Step 8: Problem 8 is in a new place."],
+    risk_lines(stuck, new_gate(), 0, false, []) == ["Plan f1 at Step 2: Copying while writes continue loses rows."],
+    list.is_empty(risk_lines(converged, new_gate(), 0, false, [])),
+    // 34-35: the harness appends the risks to the reply itself
+    with_risks("Done.", []) == "Done.",
+    with_risks("Done.", risk_lines(spent, new_gate(), 2, false, [])) == "Done.\n\nOpen risks:\n- Plan r8f1 at Step 8: Problem 8 is in a new place.\n- 2 edits not reviewed.",
   ]
 }
 
@@ -377,6 +396,15 @@ pub fn diff_cases() -> [Bool] {
   let e = change_of(edit_call(FIRST_EDIT)).unwrap_or("")
   let every = change_of(edit_call(SECOND_EDIT)).unwrap_or("")
   let w = change_of(write).unwrap_or("")
+  let lenient = change_of(edit_call(r"""{"path": "a.py", "old_string": "x", "new_string": "y", "replace_all": " TRUE "}""")).unwrap_or("")
+  let plain = change_of(edit_call(r"""{"path": "a.py", "old_string": "x", "new_string": "y", "replace_all": "false"}""")).unwrap_or("")
+  let nameless = change_of(edit_call(r"""{"old": "a"}""")).unwrap_or("")
+  let half_write: ToolCall = { id: "c5", name: "write_file", arguments: json.parse(r"""{"path": "notes.md"}""") }
+  let big: ToolCall = { id: "c6", name: "write_file", arguments: json.encode({ path: "big.txt", content: text.repeat("A", MAX_DIFF_CHARS + 1000) }) }
+  let long = [change_of(big).unwrap_or(""), "File: last.py (edited)\nTAIL-MARKER"]
+  let window = diff_window(long)
+  let spent_diff = out_of_rounds(gate_after({ ..new_gate(), rounds: GATE_ROUND_BUDGET - 1 }, critique([], [], 2)))
+  let found = gate_after(new_gate(), critique([blocking("f1", "src/stats.py:L1", "Divides by zero.")], [], 1))
   [
     // 0-3: an edit's diff names its file and holds the removed and added lines
     text.contains(e, "File: src/stats.py (edited)"),
@@ -385,9 +413,9 @@ pub fn diff_cases() -> [Bool] {
     text.contains(every, "(edited, every occurrence)"),
     // 4: a whole-file write shows its content as added
     text.contains(w, "File: notes.md (written in full)") and text.contains(w, "+First line"),
-    // 5-6: a read, and arguments that do not decode, give no change
+    // 5-6: a read gives no change; edit arguments that do not decode still enter the diff
     change_of(read) == none,
-    change_of(wrong) == none,
+    text.contains(change_of(wrong).unwrap_or(""), "File: src/stats.py (arguments not decoded)"),
     // 7-9: the review is due only for changes not yet reviewed, while the gate holds
     diff_review_due(new_gate(), 1, 0),
     not diff_review_due(new_gate(), 1, 1),
@@ -395,7 +423,35 @@ pub fn diff_cases() -> [Bool] {
     // 10-11: only a review with open findings that still reviews sends the turn back
     diff_sends_back(gate_after(new_gate(), critique([blocking("f1", "src/stats.py:L1", "Divides by zero.")], [], 1))),
     not diff_sends_back(gate_after(new_gate(), critique([], [], 1))),
+    // 12-13: replace_all is read as Imperium reads it ("true" as text counts)
+    text.contains(lenient, "File: a.py (edited, every occurrence)"),
+    text.contains(plain, "File: a.py (edited)\n"),
+    // 14-15: an undecoded call keeps its raw arguments, with the path or "unknown"
+    text.contains(nameless, "File: unknown (arguments not decoded)") and text.contains(nameless, "old"),
+    text.contains(change_of(half_write).unwrap_or(""), "File: notes.md (arguments not decoded)"),
+    // 16-20: commands, brief tools and MCP tools that ran change files the diff cannot see
+    changes_unseen(ran("run_command", Outcome.ok)),
+    changes_unseen(ran("spawn_agent", Outcome.failed)),
+    changes_unseen(ran("mcp__files__move", Outcome.ok)),
+    not changes_unseen(ran("read_file", Outcome.ok)) and not changes_unseen(ran("edit_file", Outcome.ok)),
+    not changes_unseen(ran("run_command", Outcome.Refused { reason: "held" })),
+    // 21: they are named once each in the open risks
+    risk_lines(new_gate(), new_gate(), 0, false, ["run_command", "spawn_agent", "run_command"]) == ["Changes made by run_command, spawn_agent were not reviewed."],
+    // 22-25: a diff over the limit keeps the newest changes, says so, and the cut is a risk
+    diff_cut(long) and not diff_cut(["File: a.py (edited)"]),
+    text.starts_with(window, "[Earlier changes were cut") and text.ends_with(window, "TAIL-MARKER"),
+    text.len(window) < MAX_DIFF_CHARS + 200 and diff_window(["a", "b"]) == "a\nb",
+    risk_lines(new_gate(), new_gate(), 0, true, []) == ["Earlier changes were cut from the review, so they were not reviewed."],
+    // 26: new edits after a converged diff gate's rounds are spent are not reviewed, and say so
+    exhausted({ ..spent_diff, stop: GateStop.converged }) and not diff_review_due(spent_diff, 2, 1) and risk_lines(new_gate(), spent_diff, 1, false, []) == ["Changes: the latest version was not fully reviewed by Consul.", "1 edits not reviewed."],
+    // 27-28: the step-limit reply lists open findings and unreviewed edits
+    with_risks("Stopped at the step limit.", risk_lines(new_gate(), new_gate(), 3, false, [])) == "Stopped at the step limit.\n\nOpen risks:\n- 3 edits not reviewed.",
+    risk_lines(new_gate(), found, 0, false, []) == ["Changes f1 at src/stats.py:L1: Divides by zero."],
   ]
+}
+
+fn ran(name: Str, outcome: Outcome) -> ToolResult {
+  { call_id: "c1", name: name, outcome: outcome, text: "" }
 }
 
 /// The final-diff gate on a real Consul: the first edit's review finds a problem and the gate
