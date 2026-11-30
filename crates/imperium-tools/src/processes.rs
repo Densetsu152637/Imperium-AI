@@ -431,7 +431,13 @@ impl Processes {
             entry.command
         );
         out.push_str(&text);
-        out.push_str(&String::from_utf8_lossy(&bytes));
+        // A page of the output can cut an Imperium key in two at either edge: both halves are
+        // masked (cloud plan 1.2).
+        out.push_str(&imperium_api::mask_keys_in_window(
+            &String::from_utf8_lossy(&bytes),
+            start > 0,
+            to < end,
+        ));
         if to < end {
             out.push_str(&format!(
                 "\n[{} more bytes: call command_output again (since={to})]",
@@ -668,6 +674,7 @@ fn last_lines(text: &str) -> Vec<String> {
 
 /// `line` cut to [`NOTICE_LINE_CHARS`] characters, with an ellipsis when it was cut.
 fn clip_line(line: &str) -> String {
+    let line = imperium_api::mask_keys(line);
     let mut cut: String = line.chars().take(NOTICE_LINE_CHARS).collect();
     if line.chars().count() > NOTICE_LINE_CHARS {
         cut.push_str("...");

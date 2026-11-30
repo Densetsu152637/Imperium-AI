@@ -32,6 +32,6 @@ pub use permissions::{
 pub use pricing::Pricing;
 pub use tools::{
     BrowserTabView, Sampler, SamplingFuture, SamplingMessage, SamplingReply, SamplingRequest,
-    StartFuture, ToolCheck, ToolContext, ToolEvent, ToolFuture, ToolGroup, ToolProvider,
-    parse_arguments, truncate_chars,
+    StartFuture, ToolCheck, ToolContext, ToolEvent, ToolFuture, ToolGroup, ToolProvider, mask_keys,
+    mask_keys_in_window, parse_arguments, truncate_chars,
 };

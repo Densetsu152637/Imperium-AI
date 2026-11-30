@@ -806,6 +806,81 @@ async fn a_new_security_notice_is_announced() {
     assert!(fake.requests_to(routes::NOTICES).len() >= 2);
 }
 
+/// A paired phone may ask whether this computer is signed in, but not as which account: no
+/// email, no key hint and none of the account's security notices.
+#[tokio::test]
+async fn a_paired_phone_sees_whether_this_computer_is_signed_in_not_as_whom() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let _fake = start_fake().await;
+    let daemon = daemon(false);
+    let mut app = daemon.app();
+    let (id, _) = loopback_until_confirmation(&daemon, &mut app).await;
+    ok(
+        &mut app,
+        "cloud.sign_in_poll",
+        json!({"sign_in_id": id, "confirm": true}),
+    )
+    .await;
+    let mut notices = 0;
+    for _ in 0..200 {
+        let status = ok(&mut app, "cloud.status", json!({})).await;
+        notices = status["notices"].as_array().unwrap().len();
+        if notices > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(notices > 0, "the desktop app sees the notices");
+    let mut phone = handshaken(Connection::restricted(
+        Arc::clone(&daemon.state),
+        vec!["system.handshake", "cloud.status"],
+    ));
+    let status = ok(&mut phone, "cloud.status", json!({})).await;
+    assert_eq!(status["signed_in"], true);
+    assert_eq!(status["account"], Value::Null);
+    assert_eq!(status["key_hint"], Value::Null);
+    assert_eq!(status["notices"], json!([]));
+    assert!(
+        !status.to_string().contains("tester@example.test"),
+        "{status}"
+    );
+}
+
+/// A connection that closes while its sign-in is still starting (before the reply that names
+/// the sign-in) leaves nothing waiting: the sign-in is cancelled and its listener closes.
+#[tokio::test]
+async fn closing_the_connection_while_a_sign_in_starts_cancels_it() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let _fake = start_fake().await;
+    let daemon = daemon(false);
+    let mut connection = daemon.app();
+    let frame = json!({"jsonrpc": "2.0", "id": 1, "method": "cloud.sign_in_start", "params": {}});
+    let handled = connection.handle_text(&frame.to_string());
+    let later = handled.deferred.expect("a deferred reply");
+    drop(connection);
+    let response = later.await;
+    assert!(
+        matches!(response.outcome, Outcome::Error(_)),
+        "{:?}",
+        response.outcome
+    );
+    let opened = daemon.browser.opened();
+    assert_eq!(opened.len(), 1);
+    let port = redirect_port(&opened[0]);
+    let mut closed = false;
+    for _ in 0..100 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+        {
+            closed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(closed, "the orphaned sign-in still listens");
+}
+
 /// A token holder's `mcp.save` naming an `imperium.*` secret is refused by the gate (`-32005`);
 /// from the desktop app the reserved namespace refuses it, and nothing is saved.
 #[tokio::test]
@@ -840,14 +915,20 @@ fn test_key() -> String {
         .to_string()
 }
 
-/// A model that first runs `command` and then answers with `key` split across two pieces of
-/// text; it keeps what it was sent.
-async fn scripted_model(command: String, key: String, bodies: Arc<Mutex<Vec<String>>>) -> String {
+/// No 16 characters of the test key's body in a row show in `text` (a key cut to fewer is not
+/// enough to rebuild it).
+fn hides_body(text: &str) -> bool {
+    (0..=KEY_BODY.len() - 16).all(|at| !text.contains(&KEY_BODY[at..at + 16]))
+}
+
+/// A model that first runs `run_command` with `arguments` (JSON) and then answers with `key`
+/// split across two pieces of text; it keeps what it was sent.
+async fn scripted_model(arguments: String, key: String, bodies: Arc<Mutex<Vec<String>>>) -> String {
     let app = Router::new().route(
         "/v1/chat/completions",
         post(move |body: Bytes| {
             let key = key.clone();
-            let command = command.clone();
+            let arguments = arguments.clone();
             let bodies = Arc::clone(&bodies);
             async move {
                 let count = {
@@ -858,7 +939,7 @@ async fn scripted_model(command: String, key: String, bodies: Arc<Mutex<Vec<Stri
                 let chunks = if count == 1 {
                     let call = json!({"index": 0, "id": "c1", "type": "function", "function": {
                         "name": "run_command",
-                        "arguments": json!({"command": command}).to_string()}});
+                        "arguments": arguments}});
                     vec![json!({"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]})]
                 } else {
                     let (head, tail) = key.split_at(21);
@@ -915,7 +996,12 @@ async fn an_agents_cloud_command_asks_the_user_alone() {
     let _one = ONE_AT_A_TIME.lock().await;
     for command in ["imperium cloud login", "imperium secret set imperium.cloud"] {
         let bodies = Arc::new(Mutex::new(Vec::new()));
-        let url = scripted_model(command.to_string(), test_key(), Arc::clone(&bodies)).await;
+        let url = scripted_model(
+            json!({ "command": command }).to_string(),
+            test_key(),
+            Arc::clone(&bodies),
+        )
+        .await;
         let (state, _home) = session_daemon(&url);
         let mut app = handshaken(Connection::new(Arc::clone(&state)).as_desktop_app_for_tests());
         let created = ok(&mut app, "session.create", json!({})).await;
@@ -972,7 +1058,12 @@ async fn a_key_never_leaves_a_session_unmasked() {
     let _one = ONE_AT_A_TIME.lock().await;
     let key = test_key();
     let bodies = Arc::new(Mutex::new(Vec::new()));
-    let url = scripted_model(format!("echo {key}"), key.clone(), Arc::clone(&bodies)).await;
+    // The arguments also carry the key where the event's 8,000-character cut falls inside it,
+    // with 30 characters of its body before the cut.
+    let head = format!("{{\"command\":\"echo {key}\",\"note\":\"");
+    let arguments = format!("{head}{}{key}\"}}", "x".repeat(8_000 - 39 - head.len()));
+    assert_eq!(arguments.find(&format!("x{key}")).unwrap() + 1, 8_000 - 39);
+    let url = scripted_model(arguments, key.clone(), Arc::clone(&bodies)).await;
     let (state, _home) = session_daemon(&url);
     let mut app = handshaken(Connection::new(Arc::clone(&state)).as_desktop_app_for_tests());
     let created = ok(&mut app, "session.create", json!({})).await;
@@ -982,7 +1073,7 @@ async fn a_key_never_leaves_a_session_unmasked() {
     ok(
         &mut app,
         "session.send",
-        json!({"session_id": session_id, "text": "show me the key"}),
+        json!({"session_id": session_id, "text": format!("show me the key, it is {key}")}),
     )
     .await;
     let mut seen = Vec::new();
@@ -1006,7 +1097,7 @@ async fn a_key_never_leaves_a_session_unmasked() {
     .expect("the turn ends within a minute");
     outcome.unwrap();
     let recorded = serde_json::to_string(&seen).unwrap();
-    assert!(!recorded.contains(KEY_BODY), "{recorded}");
+    assert!(hides_body(&recorded), "{recorded}");
     let masked = &key[..9];
     assert!(recorded.contains(&format!("{masked}...")), "{recorded}");
     assert!(
@@ -1036,7 +1127,13 @@ async fn a_key_never_leaves_a_session_unmasked() {
         .filter(|message| message["role"] == "tool")
         .collect();
     assert_eq!(tool_results.len(), 1, "{second}");
-    assert!(!tool_results[0].to_string().contains(KEY_BODY), "{second}");
+    assert!(hides_body(&tool_results[0].to_string()), "{second}");
+    // Nothing the model was sent holds the key: not the user's prompt, not the tool call it
+    // made, not the tool's result.
+    for body in bodies.lock().unwrap().iter() {
+        assert!(hides_body(body), "{body}");
+    }
+    assert!(bodies.lock().unwrap()[0].contains("it is imk_test_..."));
     // The export, Markdown and JSON.
     for format in ["markdown", "json"] {
         let export = ok(
@@ -1045,12 +1142,12 @@ async fn a_key_never_leaves_a_session_unmasked() {
             json!({"session_id": session_id, "format": format}),
         )
         .await;
-        assert!(!export.to_string().contains(KEY_BODY), "{export}");
+        assert!(hides_body(&export.to_string()), "{export}");
     }
     // The journal on disk, read back through the history a resumed session sees.
     let (history, _) = session.subscribe_with_history();
     let history = serde_json::to_string(&history).unwrap();
-    assert!(!history.contains(KEY_BODY));
+    assert!(hides_body(&history));
     // An error that quotes what the caller sent.
     let error = call(
         &mut app,
@@ -1059,6 +1156,6 @@ async fn a_key_never_leaves_a_session_unmasked() {
     )
     .await
     .unwrap_err();
-    assert!(!error.message.contains(KEY_BODY), "{}", error.message);
+    assert!(hides_body(&error.message), "{}", error.message);
     let _ = state.delete_session(&session_id, false);
 }

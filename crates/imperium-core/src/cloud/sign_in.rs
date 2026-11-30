@@ -44,7 +44,7 @@ const DEVICE_CLIENT_ID: &str = "imperium-cli";
 const READ_WAIT: Duration = Duration::from_secs(5);
 /// The most a request to the listener may be.
 const MAX_HEAD: usize = 8 * 1024;
-/// The most connections to the listener read at once.
+/// The most connections to the listener read at once; past it the oldest is dropped.
 const MAX_READERS: usize = 64;
 
 /// Where a sign-in is.
@@ -70,6 +70,10 @@ pub(super) struct SignIn {
     origin: String,
     phase: Mutex<Phase>,
     task: Mutex<Option<JoinHandle<()>>>,
+    /// Set when a pending sign-in is declined: the flow stops waiting for the browser or the
+    /// device code, but a token request already on its way is let finish, so a key it minted is
+    /// revoked rather than lost.
+    cancel: tokio::sync::watch::Sender<bool>,
 }
 
 impl SignIn {
@@ -79,6 +83,7 @@ impl SignIn {
             origin,
             phase: Mutex::new(Phase::Pending),
             task: Mutex::new(None),
+            cancel: tokio::sync::watch::Sender::new(false),
         })
     }
 
@@ -114,17 +119,42 @@ impl SignIn {
     /// Declines a sign-in that has not ended: the key it holds, if any, for revoking.
     pub(super) fn decline(&self) -> Option<ApiKey> {
         let mut phase = lock(&self.phase);
-        let key = match std::mem::replace(&mut *phase, Phase::Declined) {
-            Phase::Pending => None,
-            Phase::Confirm { key, .. } => Some(key),
+        match std::mem::replace(&mut *phase, Phase::Declined) {
+            Phase::Pending => {
+                drop(phase);
+                self.cancel.send_replace(true);
+                None
+            }
+            Phase::Confirm { key, .. } => {
+                drop(phase);
+                self.stop();
+                Some(key)
+            }
             ended => {
                 *phase = ended;
-                return None;
+                None
             }
-        };
-        drop(phase);
-        self.stop();
-        key
+        }
+    }
+
+    /// Resolves once the sign-in is declined while pending.
+    fn cancelled(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut receiver = self.cancel.subscribe();
+        async move {
+            let _ = receiver.wait_for(|cancelled| *cancelled).await;
+        }
+    }
+
+    /// Offers a minted key for confirmation; when the sign-in is no longer pending (declined or
+    /// cancelled meanwhile) the key comes back, for revoking.
+    fn offer(&self, key: ApiKey, account: AccountInfo) -> Option<ApiKey> {
+        let mut phase = lock(&self.phase);
+        if matches!(*phase, Phase::Pending) {
+            *phase = Phase::Confirm { key, account };
+            None
+        } else {
+            Some(key)
+        }
     }
 
     /// Sets the outcome of a confirmation.
@@ -263,7 +293,8 @@ pub(super) async fn start_loopback(
     let task = {
         let sign_in = Arc::clone(&sign_in);
         tokio::spawn(async move {
-            let code = match wait_for_code(listener, port, &state, deadline).await {
+            let cancelled = sign_in.cancelled();
+            let code = match wait_for_code(listener, port, &state, deadline, cancelled).await {
                 Ok(code) => code,
                 Err(message) => {
                     sign_in.set(Phase::Failed(message));
@@ -287,11 +318,14 @@ pub(super) async fn start_loopback(
                 Err(error) => Err(error),
             };
             match outcome {
-                Ok((key, account)) => {
-                    if sign_in.set(Phase::Confirm { key, account }) {
-                        await_confirmation(daemon, &sign_in, deadline).await;
+                Ok((key, account)) => match sign_in.offer(key, account) {
+                    None => await_confirmation(daemon, &sign_in, deadline).await,
+                    Some(unwanted) => {
+                        if let Some(state) = daemon.upgrade() {
+                            revoke_or_queue(&state, &origin, unwanted).await;
+                        }
                     }
-                }
+                },
                 Err(message) => {
                     sign_in.set(Phase::Failed(message));
                 }
@@ -320,27 +354,34 @@ async fn wait_for_code(
     port: u16,
     state: &str,
     deadline: Instant,
+    cancelled: impl std::future::Future<Output = ()>,
 ) -> Result<String, String> {
     let (verdicts, mut answers) = mpsc::channel::<Verdict>(16);
+    tokio::pin!(cancelled);
     let mut readers = JoinSet::new();
+    let mut order = std::collections::VecDeque::new();
     let outcome = loop {
         tokio::select! {
+            () = &mut cancelled => break Err("the sign-in was declined".to_string()),
             () = tokio::time::sleep_until(deadline) => {
                 break Err("no sign-in came back from the browser within 10 minutes; start it again".to_string());
             }
             accepted = listener.accept() => {
                 let Ok((stream, _)) = accepted else { continue };
-                // Connections that send nothing cannot pile up: past the cap a new one is closed
-                // at once (the browser's own request still gets through as others time out).
-                if readers.len() >= MAX_READERS {
-                    continue;
+                // Connections that send nothing cannot pile up or crowd the browser out: past
+                // the cap the oldest one still being read is dropped, and the new one is read.
+                order.retain(|reader: &tokio::task::AbortHandle| !reader.is_finished());
+                if order.len() >= MAX_READERS
+                    && let Some(oldest) = order.pop_front()
+                {
+                    oldest.abort();
                 }
                 let verdicts = verdicts.clone();
                 let state = state.to_string();
-                readers.spawn(async move {
+                order.push_back(readers.spawn(async move {
                     let verdict = answer(stream, port, &state).await;
                     let _ = verdicts.send(verdict).await;
-                });
+                }));
             }
             Some(_) = readers.join_next() => {}
             Some(verdict) = answers.recv() => match verdict {
@@ -468,6 +509,8 @@ pub(super) async fn start_device(
         let device_code = device.device_code.clone();
         let mut interval = Duration::from_secs(device.interval.max(1));
         tokio::spawn(async move {
+            let cancelled = sign_in.cancelled();
+            tokio::pin!(cancelled);
             let poll = TokenRequest::DeviceCode {
                 device_code,
                 client_id: DEVICE_CLIENT_ID.into(),
@@ -478,7 +521,10 @@ pub(super) async fn start_device(
                         "the device code expired before it was approved; start again".to_string(),
                     );
                 }
-                tokio::time::sleep(interval).await;
+                tokio::select! {
+                    () = tokio::time::sleep(interval) => {}
+                    () = &mut cancelled => break Err("the sign-in was declined".to_string()),
+                }
                 match post_form(&format!("{origin}{}", routes::OAUTH_TOKEN), &poll.to_form()).await
                 {
                     Ok((200, body)) => break accept_token(&daemon, &origin, &body).await,
@@ -510,11 +556,14 @@ pub(super) async fn start_device(
                 }
             };
             match outcome {
-                Ok((key, account)) => {
-                    if sign_in.set(Phase::Confirm { key, account }) {
-                        await_confirmation(daemon, &sign_in, deadline).await;
+                Ok((key, account)) => match sign_in.offer(key, account) {
+                    None => await_confirmation(daemon, &sign_in, deadline).await,
+                    Some(unwanted) => {
+                        if let Some(state) = daemon.upgrade() {
+                            revoke_or_queue(&state, &origin, unwanted).await;
+                        }
                     }
-                }
+                },
                 Err(message) => {
                     sign_in.set(Phase::Failed(message));
                 }
