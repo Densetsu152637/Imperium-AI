@@ -227,6 +227,66 @@ pub fn redact(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// [`redact`] for text that arrives in pieces (a streamed reply), where a key can be split
+/// across two pieces and neither piece alone looks like one. [`StreamRedactor::push`] returns
+/// what may be shown now, masked, and holds back a tail that could still grow into a key (at
+/// most [`KEY_LEN`] - 1 characters); [`StreamRedactor::finish`] returns that tail when the
+/// stream ends or something else interrupts it (the tail is then not a key).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamRedactor {
+    held: String,
+}
+
+impl StreamRedactor {
+    /// A redactor holding nothing.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Takes the next piece; returns the masked text that is safe to show now (possibly empty).
+    pub fn push(&mut self, piece: &str) -> String {
+        let mut text = std::mem::take(&mut self.held);
+        text.push_str(piece);
+        let masked = redact(&text).into_owned();
+        let hold_from = partial_key_start(&masked).unwrap_or(masked.len());
+        self.held = masked[hold_from..].to_string();
+        masked[..hold_from].to_string()
+    }
+
+    /// Whether a tail is held back.
+    pub fn is_holding(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// Ends the stream: the held tail, which is not a key.
+    pub fn finish(&mut self) -> String {
+        std::mem::take(&mut self.held)
+    }
+}
+
+/// Where the earliest suffix of `text` begins that could still become a key with more text: a
+/// proper prefix of `imk_live_` or `imk_test_`, or one of those followed by fewer than 38
+/// base62 characters and nothing else.
+fn partial_key_start(text: &str) -> Option<usize> {
+    let window = text.len().saturating_sub(KEY_LEN - 1);
+    (window..text.len())
+        .filter(|at| text.is_char_boundary(*at))
+        .find(|at| {
+            let tail = &text[*at..];
+            [LIVE_PREFIX, TEST_PREFIX].iter().any(|prefix| {
+                if tail.len() < prefix.len() {
+                    prefix.starts_with(tail)
+                } else {
+                    tail.starts_with(prefix)
+                        && tail.len() < KEY_LEN
+                        && tail[prefix.len()..]
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric())
+                }
+            })
+        })
+}
+
 impl<'de> Deserialize<'de> for ApiKey {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
@@ -354,5 +414,37 @@ mod tests {
         // The masked form is what Display prints.
         let key = ApiKey::parse(&live).unwrap();
         assert_eq!(redact(&live), key.to_string());
+    }
+
+    /// A key split across streamed pieces, at every pair of split points, never shows in what
+    /// the redactor lets out, and the text around it comes out whole.
+    #[test]
+    fn a_key_split_across_pieces_is_masked() {
+        let key = key_text(LIVE_PREFIX);
+        let text = format!("before {key} after imk_ done");
+        for cut in 0..=text.len() {
+            for second in cut..=text.len() {
+                let mut redactor = StreamRedactor::new();
+                let mut shown = redactor.push(&text[..cut]);
+                shown.push_str(&redactor.push(&text[cut..second]));
+                shown.push_str(&redactor.push(&text[second..]));
+                shown.push_str(&redactor.finish());
+                assert!(!shown.contains(&BODY[..8]), "{cut}/{second}: {shown}");
+                assert_eq!(shown, redact(&text), "{cut}/{second}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_redactor_holds_back_only_what_could_become_a_key() {
+        let mut redactor = StreamRedactor::new();
+        assert_eq!(redactor.push("hello imk_li"), "hello ");
+        assert!(redactor.is_holding());
+        assert_eq!(redactor.push("ver"), "imk_liver");
+        assert!(!redactor.is_holding());
+        assert_eq!(redactor.push("plain text"), "plain text");
+        assert_eq!(redactor.push("imk_test_abc"), "");
+        assert_eq!(redactor.finish(), "imk_test_abc");
+        assert_eq!(redactor.finish(), "");
     }
 }

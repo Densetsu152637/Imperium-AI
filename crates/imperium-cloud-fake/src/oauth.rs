@@ -98,7 +98,10 @@ pub async fn authorize(
             .pop_front()
             .unwrap_or(AuthorizeOutcome::Approve),
     };
-    if outcome == AuthorizeOutcome::Deny {
+    if matches!(
+        outcome,
+        AuthorizeOutcome::Deny | AuthorizeOutcome::NoPasskey
+    ) {
         return redirect(&redirect_with_error(
             &query.redirect_uri,
             OAuthErrorCode::AccessDenied,

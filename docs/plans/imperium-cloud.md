@@ -5,7 +5,7 @@ its display, the relay trial, the minimum top-up and auto top-up default); revis
 security audit round 1 (client side split out of revision 1; revised after critic rounds 1 to 3,
 the in-app sign-up decision, the two account tiers, and the accepted findings of an independent
 security audit).
-Roadmap [item 71](../12-roadmap.md#next-in-order). Status: planned (no stage started).
+Roadmap [item 71](../12-roadmap.md#next-in-order). Status: in progress (C1 and C2 merged; C3 pending merge).
 
 The user decided (2026-11-29): "I think imperium would greatly benefit from the centralised
 billing model and single-key usage. Plan for this to be consolidated." **Imperium Cloud** is an
@@ -528,7 +528,35 @@ uses TLS with certificate verification on.
   reserved namespace; a notice served by the fake's `GET /v1/account/notices` reaches `notify`;
   CI green. These tests show the gates stop the plain case; they do not claim to stop an agent that
   evades them (G4).
-- Status: pending. Outcome: none.
+- Status: in progress, pending merge. Outcome: none yet. Deviations from this text:
+  - **Protocol 0.82.** `cloud.sign_in_start` takes `flow` (`loopback` or `device`) and
+    `cloud.sign_in_poll` takes `confirm`, which answers the account question (`true` stores the
+    key, `false` revokes it). A sign-in belongs to the connection that started it: only that
+    connection may poll or confirm it, and closing it declines the sign-in (any key revoked), which
+    is how "the dialog is closed" reaches the daemon. A new sign-in declines one still running, so
+    two can never race to store a key; a second sign-in while signed in is refused.
+  - **The system browser** is opened by the daemon (`OpenUrl`, the operating system's opener),
+    since the desktop and the CLI share it on a desktop; the URL is returned too, for the CLI to
+    print. `cloud.catalogue` is left to C4, which owns the catalogue.
+  - **`cloud.set_limits`** is gated (a raise as a whole when any cap is looser, the local API
+    opt-in included) and records the caps in `<data>/cloud/limits.json`, unsigned; signing,
+    defaults and enforcement are C5's. `cloud.open_top_up` takes `page` (`top_up` or `subscribe`)
+    and opens `https://account.imperium-cloud.invalid/...` until O15 names the portal.
+  - **Offline sign-out** keeps the key only under the reserved name `imperium.cloud.revoke_pending`
+    (a new `CloudSecret`, one key per line) until a retried revocation (30 s, doubling to 15 min,
+    also at daemon start) goes through; the retry contacts only the revoke route.
+  - **Notices** are announced as the `cloud.notice` notification (not to a paired phone) and kept
+    for `cloud.status`; the desktop's display and the operating-system notification are C5/C6's,
+    with the panel. Notices seen are remembered in `<data>/cloud/notices.json`.
+  - **Redaction** is done at the session's event recorder (every event, before the journal, the
+    history and clients; streamed text is held back across pieces so a split key is masked), at
+    a tool's output before the model sees it, in every outgoing frame and RPC error, in exports,
+    and in the daemon's log writer.
+  - **Floor:** `<data>/cloud/` joins the protected folders through `protect_dir_for_user` (a write,
+    or a command naming it, asks every time and is `user_only`); `imperium secret set|delete` was
+    already floored, and `imperium secret set|delete imperium.*` is now also `user_only`.
+  - **Fake:** `AuthorizeOutcome::NoPasskey` (the consent page mints nothing without a passkey
+    assertion) and `FakeCloud::minted_keys` were added for the "no passkey, no key" check.
 
 ### Stage C4: catalogue and model picker
 

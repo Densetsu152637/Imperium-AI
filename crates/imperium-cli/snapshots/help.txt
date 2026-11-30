@@ -15,6 +15,7 @@ Commands:
   memory      Your global memories. (An environment's notes are its Memory.md.)
   api         The OpenAI-compatible API other tools use your models through
   phone       Paired phones
+  cloud       Imperium Cloud: one key and one prepaid balance for hosted models (optional)
   remote      Remote hosts over SSH
   daemon      The daemon itself
   env         Environments: named sets of folders sessions work in
@@ -1804,6 +1805,122 @@ Usage: imperium phone help revoke
 Print this message or the help of the given subcommand(s)
 
 Usage: imperium phone help help
+
+===== imperium cloud =====
+Imperium Cloud: one key and one prepaid balance for hosted models (optional)
+
+Usage: imperium cloud [OPTIONS] <COMMAND>
+
+Commands:
+  login   Sign this computer in to Imperium Cloud (or create an account), in your browser
+  logout  Sign this computer out: revoke its key and remove it
+  status  Show whether this computer is signed in, as which account, and security notices
+  usage   Show what Imperium Cloud charged
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium cloud login =====
+Sign this computer in to Imperium Cloud (or create an account), in your browser
+
+Usage: imperium cloud login [OPTIONS]
+
+Options:
+      --device
+          Sign in with a code entered in a browser on any device (for a machine without one)
+
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium cloud logout =====
+Sign this computer out: revoke its key and remove it
+
+Usage: imperium cloud logout [OPTIONS]
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium cloud status =====
+Show whether this computer is signed in, as which account, and security notices
+
+Usage: imperium cloud status [OPTIONS]
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium cloud usage =====
+Show what Imperium Cloud charged
+
+Usage: imperium cloud usage [OPTIONS]
+
+Options:
+      --from <FROM>
+          First day, YYYY-MM-DD (UTC)
+
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+      --to <TO>
+          Last day, YYYY-MM-DD (UTC)
+
+      --by <BY>
+          Group by model, day or key
+
+  -h, --help
+          Print help
+
+===== imperium cloud help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium cloud help [COMMAND]
+
+Commands:
+  login   Sign this computer in to Imperium Cloud (or create an account), in your browser
+  logout  Sign this computer out: revoke its key and remove it
+  status  Show whether this computer is signed in, as which account, and security notices
+  usage   Show what Imperium Cloud charged
+  help    Print this message or the help of the given subcommand(s)
+
+===== imperium cloud help login =====
+Sign this computer in to Imperium Cloud (or create an account), in your browser
+
+Usage: imperium cloud help login
+
+===== imperium cloud help logout =====
+Sign this computer out: revoke its key and remove it
+
+Usage: imperium cloud help logout
+
+===== imperium cloud help status =====
+Show whether this computer is signed in, as which account, and security notices
+
+Usage: imperium cloud help status
+
+===== imperium cloud help usage =====
+Show what Imperium Cloud charged
+
+Usage: imperium cloud help usage
+
+===== imperium cloud help help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium cloud help help
 
 ===== imperium remote =====
 Remote hosts over SSH
@@ -3995,6 +4112,7 @@ Commands:
   memory      Your global memories. (An environment's notes are its Memory.md.)
   api         The OpenAI-compatible API other tools use your models through
   phone       Paired phones
+  cloud       Imperium Cloud: one key and one prepaid balance for hosted models (optional)
   remote      Remote hosts over SSH
   daemon      The daemon itself
   env         Environments: named sets of folders sessions work in
@@ -4429,6 +4547,37 @@ Usage: imperium help phone devices
 Unpair a phone
 
 Usage: imperium help phone revoke
+
+===== imperium help cloud =====
+Imperium Cloud: one key and one prepaid balance for hosted models (optional)
+
+Usage: imperium help cloud [COMMAND]
+
+Commands:
+  login   Sign this computer in to Imperium Cloud (or create an account), in your browser
+  logout  Sign this computer out: revoke its key and remove it
+  status  Show whether this computer is signed in, as which account, and security notices
+  usage   Show what Imperium Cloud charged
+
+===== imperium help cloud login =====
+Sign this computer in to Imperium Cloud (or create an account), in your browser
+
+Usage: imperium help cloud login
+
+===== imperium help cloud logout =====
+Sign this computer out: revoke its key and remove it
+
+Usage: imperium help cloud logout
+
+===== imperium help cloud status =====
+Show whether this computer is signed in, as which account, and security notices
+
+Usage: imperium help cloud status
+
+===== imperium help cloud usage =====
+Show what Imperium Cloud charged
+
+Usage: imperium help cloud usage
 
 ===== imperium help remote =====
 Remote hosts over SSH

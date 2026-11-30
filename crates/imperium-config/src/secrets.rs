@@ -271,6 +271,10 @@ pub enum CloudSecret {
     Key,
     /// The key that signs `limits.json`, `imperium.cloud.limits_key`.
     LimitsKey,
+    /// A device key signed out while the gateway could not be reached, kept only until its
+    /// queued revocation goes through, `imperium.cloud.revoke_pending`. It is never sent anywhere
+    /// but the revoke route.
+    PendingRevocation,
 }
 
 impl CloudSecret {
@@ -279,6 +283,7 @@ impl CloudSecret {
         SecretName::internal(match self {
             CloudSecret::Key => crate::CLOUD_KEY_SECRET,
             CloudSecret::LimitsKey => "imperium.cloud.limits_key",
+            CloudSecret::PendingRevocation => "imperium.cloud.revoke_pending",
         })
     }
 }
@@ -446,7 +451,11 @@ mod tests {
             ),
         ];
         for (label, store) in stores {
-            for secret in [CloudSecret::Key, CloudSecret::LimitsKey] {
+            for secret in [
+                CloudSecret::Key,
+                CloudSecret::LimitsKey,
+                CloudSecret::PendingRevocation,
+            ] {
                 let name = secret.name();
                 assert!(
                     matches!(store.load(&name), Err(SecretError::Reserved(_))),
