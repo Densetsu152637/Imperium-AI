@@ -95,7 +95,7 @@ These app items are prerequisites of harness work and are done before any other 
 | ID | Item | Scope | Status | Unblocks |
 | --- | --- | --- | --- | --- |
 | A0 | Consolidate and release | merge #386, #383, #373, #156, dependabot #344 and #345; promote `experimental` to `main` as 0.3.0 (RatioHost stage 2 starts after it) | planned | everything below |
-| RH-2 | [RatioHost](ratio-host.md) stage 2: conversations | `Host::chat`, `main_system`, deadlines, request seam (`response_format`, `tool_choice`, logprobs), harness agents, native-loop re-baseline; adopt HOST_API 4 | planned | H-run, H1a/b; needs R-D and R-API(a) |
+| RH-2 | [RatioHost](ratio-host.md) stage 2: conversations | `Host::chat`, `main_system`, deadlines, request seam (`response_format`, `tool_choice`, logprobs), harness agents, native-loop re-baseline; adopt HOST_API 4 | planned | H-run, H1a/b; needs R-REL (which carries R-D) and R-API(a) |
 | HS | [Headless sandbox](headless-sandbox.md) stages 2 to 4 | throwaway core, Linux bwrap, headless runs commands only in the sandbox | planned (stage 1 done, #375) | RH-3, unattended evals |
 | CAP | [Resource caps](resource-caps.md) stages 2 and 3 | daemon cgroup, settings, capped script launcher, command caps | planned (stage 1 done, #337) | unattended evals at scale (R1, W-evals) |
 | RH-3 | RatioHost stage 3: dispatch | dispatch on any conversation, `CallScope`, structured outcomes, drain clamps; milestone `--harness emperor` headless | planned | H1c, H4 |
