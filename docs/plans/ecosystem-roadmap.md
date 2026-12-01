@@ -1,6 +1,6 @@
 # Plan: Imperium ecosystem roadmap
 
-Revision: 2026-12-01, revision 2 (track order and full item list; revision 1 at `7b6db6a7` was six
+Revision: 2026-12-01, revision 3 (Princeps last: the training hold decision; revision 2 added the track order and full item list; revision 1 at `7b6db6a7` was six
 interleaved phases). Covers Ratio (the harness language), the Emperor, Consul and worker
 harnesses, the Imperium app (Imperium-AI, including RatioHost), Imperium Cloud (Imperium-Cloud
 and the app's client side), and Princeps (Imperium-Models and Imperium-Research). Imperium-Nursery
@@ -48,7 +48,7 @@ Status words: **done**, **in progress** (merged part or open PR), **planned**, *
 | 2 | Harnesses | Designs, five packages pass `ratio check`, scripted tests, H2 overlay baseline, H1c set | Pin v0.5.2, #383, fix the H2 gate failure, run Emperor and workers for real, H1 to H6 and worker evals, R1 and R3 baselines, freeze and hand off prompts | RatioHost stages 2 to 6 and 13, sandbox and caps (pulled forward) |
 | 3 | App | Phases 0 to 11 (9 to 11 in part); items 1 to 53, 56, 57, 60 | RatioHost remainder, caps, sandbox, permissions, browser, panes, editor, CAS, code mode, server package, search, signing, 1.0 | Joint review and 1.0 |
 | 4 | Cloud | App C1 to C3; cloud K0 (part), K1.0, K1.A | K1.B to K1.D, K2 to K9, C4 to C7, relay R0 to R9, business and legal | Business and legal items gate the paid launch |
-| 5 | Princeps | Speed gate, 20B-token data, SFT sets, `ncm-server`, app `ncm:` backend (#335) | Training crate, local tests, block tokenizer, 250M pretrain and fine-tune, evals, publish, 1B | One RTX 5080; the training hold |
+| 5 | Princeps | Speed gate, 20B-token data, SFT sets, `ncm-server`, app `ncm:` backend (#335) | Training crate, local tests, block tokenizer, 250M pretrain and fine-tune, evals, publish, 1B | One RTX 5080; starts only after tracks 1 to 4 are finished |
 
 `main` in Imperium-AI trails `experimental` by about 390 commits, and the README still says no
 application code exists; item A0 closes both.
@@ -250,6 +250,13 @@ model process at a time; training only when the machine is idle or the owner is 
 precision, quantised after; no Claude-made data; DeepSeek teacher calls only in discounted hours;
 no topic refusals in the base data layer.
 
+**Princeps is last (owner decision, 2026-12-01).** No track 5 work starts, including preparation
+that uses no GPU, until every item in tracks 1 to 4 is finished, the cloud platform included.
+"Finished" means every row there is done except those marked optional, deferred, candidates, or
+"only when measured" (R-27, R-28 while Q9 is open, R-DEF, RH-16, LATER, K9). This replaces the
+2026-11-26 hold ("no NCM training until the harnesses are finished"). Work already open in
+Imperium-Models (#42, #43) waits too.
+
 ### App prerequisites
 
 | ID | Item | Status | Depends on |
@@ -261,8 +268,8 @@ no topic refusals in the base data layer.
 
 | ID | Item | Status | Depends on |
 | --- | --- | --- | --- |
-| N-hold | Lift the training hold (owner decision 2026-11-26: no NCM training until the harnesses are finished) | open | owner; recommended trigger H-hand |
-| N-crate | Training crate (Burn autodiff on `ncm-model`): checkpointing, resume, evaluation during training, CI | planned, **no plan yet** | none; can be written during the hold |
+| N-hold | Start of track 5: every item in tracks 1 to 4 finished, the cloud platform included (owner decision 2026-12-01) | decided; waiting | tracks 1 to 4 |
+| N-crate | Training crate (Burn autodiff on `ncm-model`): checkpointing, resume, evaluation during training, CI | planned, **no plan yet** | N-hold |
 | N-42 | Land Imperium-Models #42 (speed backlog, hybrid reference, 1B configs, `train-memory`) and #43 (no topic refusals) | in progress | none |
 | N-3r | Regenerate 22 Emperor fine-tuning records with DeepSeek (off-peak) | waiting for the owner's go-ahead | none |
 | N-LT5-6 | Local test steps 5 and 6: hybrid reference implementation, speed gate on random weights | in progress (5 in #42; 6 run on synthetic acceptance) | none |
@@ -315,9 +322,9 @@ Where the owner's order meets a hard dependency, and how this plan resolves each
    R-24 stays in track 1 but runs as RH-14 once RH-12 and RH-13 land; the rest of track 1 does not
    wait for it.
 3. **The harness freeze does not wait for Ratio 1.0.** Ratio 1.0 follows the joint review, which
-   needs RatioHost stages 1 to 13. H-freeze pins a released Ratio tag instead, so the hand-off (and
-   with it the recommended trigger for lifting the training hold) does not wait for the review. If a
-   later `HOST_API_VERSION` bump changes prompt rendering, the frozen hashes are re-cut.
+   needs RatioHost stages 1 to 13. H-freeze pins a released Ratio tag instead, so the harness track
+   can close. Because Princeps starts only after tracks 1 to 4 (N-hold), Ratio 1.0 is out by then:
+   the frozen hashes are re-cut against it before N-3b regenerates fine-tuning data.
 4. **Princeps profile mechanics overlap RatioHost.** Princeps stage 4 and RatioHost stage 4 both
    define profile selection; D-prof decides which carries it.
 5. **Ratio's slices need app wiring.** Slices E, C and X each need host support that no RatioHost
@@ -327,14 +334,14 @@ Where the owner's order meets a hard dependency, and how this plan resolves each
    features (after PT stage 3 and R4).
 7. **Cloud runs beside earlier tracks.** It shares no code with Ratio or the harnesses, so it is not
    held behind them; the owner's decisions and the business items gate it.
-8. **Princeps preparation can start early.** N-crate, N-42, N-1B-fit, N-LT5-6, N-3r and N-LC use no GPU training and
-   may proceed during the hold; GPU training waits for N-hold.
+8. **Princeps is last.** By owner decision, no Princeps work starts early, even work that needs no
+   GPU (N-crate, N-42, N-1B-fit, N-LT5-6, N-3r, N-LC); all of track 5 waits for N-hold.
 
 ## Owner decisions
 
 | ID | Decision | Blocks | Recommendation |
 | --- | --- | --- | --- |
-| N-hold | What lifts the NCM training hold | N-LT4, N-LT7-8, N-4 onward | The harness hand-off (H-hand) |
+| N-hold | What lifts the NCM training hold | all of track 5 | **Decided 2026-12-01:** every item in tracks 1 to 4 finished, the cloud platform included |
 | D-prof | Which plan owns profile selection | RH-4, Princeps stage 4 | RatioHost stage 4, with `--profile` as an alias |
 | Q9 | Whether code mode may call harnesses (Ratio stage 28) | R-28 | Option B, after code mode's security review |
 | D-gpu | Weekly GPU hours for training (one RTX 5080 shared with evals) | N-4, N-1B | A fixed weekly block |
@@ -362,8 +369,10 @@ frontend and support runbook.
   rule, so the 1B run is the long pole.
 - **Ratio API churn.** Each `HOST_API_VERSION` bump breaks the host and may re-cut frozen prompt
   hashes; R-1.0 ends this after the joint review.
-- **The H2 gate failure.** If Consul cannot reach the gate, H-freeze slips, and with it the training
-  hold.
+- **The H2 gate failure.** If Consul cannot reach the gate, H-freeze slips, and with it every later
+  track.
+- **Princeps waits on the business items.** Track 5 starts only after the cloud launch gate (K8),
+  which needs the business and legal items; their calendar time now delays Princeps too.
 - **Branch drift.** A0 closes the `main` gap; one release per milestone keeps it closed.
 - **Princeps may not beat the stand-in.** The NCM plan's fallback designs apply, and Imperium keeps
   llama.cpp models as the default until one does.
