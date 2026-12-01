@@ -1,5 +1,5 @@
-//! A session's Ratio harness: the package its root agent's turns run instead of the native loop
-//! (docs/plans/ratio-host.md, D2), and the driver that runs one turn of it on a [`RatioHost`]
+//! A session's Ratio harness: the package its root agent's turns run instead of the native loop,
+//! and the driver that runs one turn of it on a [`RatioHost`]
 //! built from the agent's effective authority at that moment.
 //!
 //! Stage 1b runs the root agent of an evaluation session (`imperium run --headless --harness`):
@@ -49,7 +49,7 @@ pub struct Harness {
     pub card: Card,
     /// Told how every turn ended.
     pub watch: Option<Arc<dyn HarnessWatch>>,
-    /// The session's purpose keys (from its secret key, docs/plans/ratio-host.md D6).
+    /// The session's purpose keys (from its secret key).
     pub keys: Keys,
     /// Where the root agent's store is journalled and its head kept.
     pub journal: Arc<dyn StoreJournal>,
@@ -233,7 +233,7 @@ pub(crate) async fn run(
             tape: None,
         },
     };
-    // After every turn, completed or not: the store's records as one batch (D6).
+    // After every turn, completed or not: the store's records as one batch.
     if let Some(store) = harness
         .store
         .lock()

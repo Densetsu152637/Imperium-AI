@@ -1,4 +1,4 @@
-//! The plan an agent keeps with `update_plan`, carried across a compaction (roadmap item R2.12).
+//! The plan an agent keeps with `update_plan`, carried across a compaction.
 //!
 //! A compaction summarises the conversation, and the `update_plan` call with it. The agent
 //! holds the latest plan and, after a compaction, puts a compact, bounded copy in the first

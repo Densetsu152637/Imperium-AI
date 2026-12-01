@@ -1,10 +1,10 @@
-//! The caps hold on this OS (plan stage 1; goals 2 to 4 and 9). Every probe has a hard ceiling
+//! The caps hold on this OS. Every probe has a hard ceiling
 //! of its own (four times the cap, at most 1 GiB), and exits 3 at it: a cap that fails to hold
 //! fails the test rather than exhausting the runner. The probes run one at a time.
 //!
 //! On Linux the cgroup tests need a delegated subtree, named by `IMPERIUM_TEST_CGROUP` (CI's
 //! `limits` job creates one with `sudo`). Without it they are skipped, unless
-//! `IMPERIUM_REQUIRE_CGROUP=1`. Lines starting `MEASURE` are the stage 1 measurements.
+//! `IMPERIUM_REQUIRE_CGROUP=1`. Lines starting `MEASURE` are the measurements.
 
 use std::{
     sync::{Arc, Mutex},
@@ -175,7 +175,7 @@ impl Probe {
     }
 }
 
-/// Goal 2: an allocation bomb in 64 MiB steps under a 256 MiB unit is stopped, and its peak is at
+/// An allocation bomb in 64 MiB steps under a 256 MiB unit is stopped, and its peak is at
 /// most the cap (on macOS, at most the cap plus the poll's overshoot).
 #[tokio::test]
 async fn an_allocation_bomb_is_stopped_at_its_cap() {
@@ -225,7 +225,7 @@ async fn an_allocation_bomb_is_stopped_at_its_cap() {
     probe.wait_empty().await;
 }
 
-/// Goal 3: a fork bomb is stopped at its cap, and nothing of it is left.
+/// A fork bomb is stopped at its cap, and nothing of it is left.
 #[tokio::test]
 async fn a_fork_bomb_is_stopped_at_its_cap() {
     let _serial = SERIAL.lock().await;
@@ -266,7 +266,7 @@ async fn a_fork_bomb_is_stopped_at_its_cap() {
     probe.wait_empty().await;
 }
 
-/// Goal 4: a four-thread spin under a 25% cap uses at most 35% of the machine, measured as the
+/// A four-thread spin under a 25% cap uses at most 35% of the machine, measured as the
 /// unit's own CPU time. Where the mechanism cannot cap CPU, the cap is reported as not enforced.
 #[tokio::test]
 async fn a_cpu_spin_is_held_to_its_cap() {
@@ -521,7 +521,7 @@ fn unix_mechanisms(test: &str) -> Vec<Limits> {
     all
 }
 
-/// F2: descendants stay capped after the main process exits (`cmd & exit`). Two 192 MiB holders
+/// Descendants stay capped after the main process exits (`cmd & exit`). Two 192 MiB holders
 /// outlive their shell under a 256 MiB cap; the unit's tree is stopped and `finished` says so.
 #[cfg(unix)]
 #[tokio::test]
@@ -563,7 +563,7 @@ async fn descendants_stay_capped_after_the_main_process_exits() {
     }
 }
 
-/// F3: a descendant that leaves the process group (`setsid`) is still counted by the polls.
+/// A descendant that leaves the process group (`setsid`) is still counted by the polls.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_descendant_that_leaves_the_group_is_still_counted() {
@@ -596,7 +596,7 @@ async fn a_descendant_that_leaves_the_group_is_still_counted() {
     }
 }
 
-/// F4: two units prepared in one root before either starts both start (the sweep of empty unit
+/// Two units prepared in one root before either starts both start (the sweep of empty unit
 /// cgroups leaves this daemon's own alone).
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -641,7 +641,7 @@ mod windows {
         probe.wait_for("", Duration::from_secs(10)).await
     }
 
-    /// F2: a capped unit's `CREATE_BREAKAWAY_FROM_JOB` child fails to start or stays in the unit.
+    /// A capped unit's `CREATE_BREAKAWAY_FROM_JOB` child fails to start or stays in the unit.
     /// The control: the same probe in a plain job with `BREAKAWAY_OK` does break away, which
     /// shows the probe really tries.
     #[tokio::test]
@@ -726,7 +726,7 @@ mod windows {
         let _ = other.ended(Duration::from_secs(10)).await;
     }
 
-    /// L2: the nesting order holds (a unit's process is in its unit, session and total jobs),
+    /// The nesting order holds (a unit's process is in its unit, session and total jobs),
     /// and a session limit stops the session's largest unit, not the allocator that hit it.
     #[tokio::test]
     async fn a_session_limit_stops_the_largest_unit() {
@@ -785,7 +785,7 @@ mod windows {
         let _ = small.ended(Duration::from_secs(10)).await;
     }
 
-    /// A3 and the cost of the Toolhelp thread snapshot on a machine with thousands of threads.
+    /// The cost of the Toolhelp thread snapshot on a machine with thousands of threads.
     #[tokio::test]
     async fn the_thread_snapshot_is_cheap_on_a_busy_machine() {
         let _serial = SERIAL.lock().await;
@@ -825,7 +825,7 @@ mod windows {
         let _ = busy.kill().await;
     }
 
-    /// L15: whether pagefile-backed section memory counts against a job's memory limit. Either
+    /// Whether pagefile-backed section memory counts against a job's memory limit. Either
     /// answer is recorded; the probe's ceiling bounds the other.
     #[tokio::test]
     async fn section_memory_against_the_job_limit() {

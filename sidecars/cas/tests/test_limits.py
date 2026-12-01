@@ -1,8 +1,8 @@
-"""Stage 2b: the per-call limits through the front's pool (plan D3, goal 2).
+"""The per-call limits through the front's pool.
 
 The CPU spin, the fast allocation and the blocking sleep each end with `limit` naming their
 limit. On Linux and macOS the worker applies its own limits; on Windows the test workers run in
-the front's Job Objects (`WindowsSpawner`, until stage 5's broker). Measurements go to the "cas
+the front's Job Objects (`WindowsSpawner`, until the broker exists). Measurements go to the "cas
 measurements" section.
 """
 
@@ -18,7 +18,7 @@ from imperium_cas.pool import BrokerSpawner, Limits, Pool, PosixSpawner, Run, de
 from support import MEASUREMENTS, make_spawner
 
 UNIX = pytest.mark.skipif(
-    sys.platform == "win32", reason="Windows limits are the broker's Job Object (stage 5)"
+    sys.platform == "win32", reason="Windows limits are the broker's Job Object (not built yet)"
 )
 SLACK = 2.0  # seconds of scheduling noise allowed on shared CI runners
 
@@ -239,10 +239,10 @@ GOAL_2 = (
 
 
 def test_goal_2_inputs_are_refused_or_stopped_and_the_next_call_works(pools):
-    """Each goal 2 input gives `guard`, `parse` or `limit` within the wall clock plus 1 s.
+    """Each input of GOAL_2 gives `guard`, `parse` or `limit` within the wall clock plus 1 s.
 
-    Stage 2b has only the `build` call, so `expand`, `integrate` and `det` are unknown names
-    (`parse`); stage 3 runs them again through its tools."""
+    This pool has only the `build` call, so `expand`, `integrate` and `det` are unknown names
+    (`parse`); the tools tests run them again."""
     pool = pools(cpu_seconds=5, wall_seconds=10)
     for expression in GOAL_2:
         reply, elapsed = timed(pool, {"tool": "build", "expression": expression})
@@ -534,7 +534,7 @@ def test_default_spawner_on_windows_is_the_broker_stub():
         return
     assert isinstance(default_spawner({}), BrokerSpawner)
     reply = Pool(default_spawner({})).call({"tool": "build", "expression": "1"})
-    assert reply["category"] == "crashed" and "stage 5" in reply["message"]
+    assert reply["category"] == "crashed" and "not built yet" in reply["message"]
 
 
 def test_isolated_workers_give_the_same_reply():

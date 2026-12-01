@@ -198,7 +198,7 @@ export function SessionPanel({
   const sessionId = session.summary.session_id;
   const items = useMemo(() => groupToolRuns(session.entries), [session.entries]);
 
-  // Follows the newest output until the reader scrolls up (roadmap item 20).
+  // Follows the newest output until the reader scrolls up.
   const follow = useFollowScroll({
     count: items.length,
     activity: `${entryCount}:${lastLength}`,

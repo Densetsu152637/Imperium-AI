@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-/// The default `script_memory_mb` (plan C5), used when the daemon passes none.
+/// The default `script_memory_mb`, used when the daemon passes none.
 pub const DEFAULT_MEMORY_MB: u64 = 256;
 
 /// The smallest `--memory-mb`: below it the runtime itself cannot start inside the OS backstop.

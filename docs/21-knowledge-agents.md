@@ -1,7 +1,7 @@
 # 21 — Knowledge agents
 
 **Implemented**: stage 1 (engine core and contract, protocol 0.38), stage 2 (local residency) and
-stage 3 (clients and prompts, protocol 0.39) ([roadmap item 45](12-roadmap.md#next-in-order)). Agents of a session can
+stage 3 (clients and prompts, protocol 0.39). Agents of a session can
 ask questions of other agents that keep context they already loaded. A research subagent that
 read a module, a specification or a set of pages stays available as a **knowledge agent**: the
 root and other subagents ask it (`ask_agent`) instead of searching and reading the same material
@@ -285,8 +285,7 @@ be self-contained, like briefs.
 **Journal.** `knowledge_changed`, `question_asked`, `question_answered` and the forks' tool events
 are journalled like every session event, so replay rebuilds cards and the question history. A
 fork's conversation is not saved as a conversation (no `.agents` record, no messages file), but
-its question, tool calls and answer are in the journal. Export and sharing
-([19](19-sharing-and-sync.md)) treat questions and answers like other transcript content,
+its question, tool calls and answer are in the journal. Export and sharing treat questions and answers like other transcript content,
 including redaction.
 
 **Desktop** ([07](07-desktop-ui.md#agents-panel-implemented)). The Agents panel marks knowledge

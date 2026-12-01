@@ -1,5 +1,5 @@
 // The floating *Jump to latest* button over a transcript the reader has scrolled up in
-// (roadmap item 20; see `useFollowScroll`). It marks new output with a count of new items, or a
+// (see `useFollowScroll`). It marks new output with a count of new items, or a
 // dot when only streamed text arrived.
 
 import { ArrowDown } from "lucide-react";

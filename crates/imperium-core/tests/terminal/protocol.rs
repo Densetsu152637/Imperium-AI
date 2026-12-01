@@ -1,4 +1,4 @@
-//! Stage 2b: `terminal.*` over the protocol, behind the desktop-only gate (decision D2).
+//! `terminal.*` over the protocol, behind the desktop-only gate.
 //!
 //! In-process connections stand in for clients: [`Connection::new`] is what loopback TCP and the
 //! local socket give any holder of the daemon's token, a stub [`TerminalGate`] stands in for the
@@ -881,7 +881,7 @@ pub(super) fn run_helper(args: &[String]) {
 
 /// The OS sandbox tier (bubblewrap, Seatbelt) hides the terminal's device from an agent's
 /// command: it cannot open the pts the shell runs on, which the user's own process can. Fails if
-/// it can (see the plan's residual risks); skips only where the sandbox cannot run and CI does
+/// it can; skips only where the sandbox cannot run and CI does
 /// not require it.
 pub(super) async fn a_command_at_the_os_sandbox_tier_cannot_open_the_terminal_device() {
     #[cfg(any(target_os = "linux", target_os = "macos"))]

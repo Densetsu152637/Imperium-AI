@@ -1,5 +1,5 @@
 //! Model calls to the `imperium` endpoint kind through a session, against the fake gateway
-//! (cloud plan 1.1 and 1.6, stage C2): text and a tool call, the gateway's charge as the cost,
+//!: text and a tool call, the gateway's charge as the cost,
 //! the retry rules, and a `402` as a budget stop that no escalation works around.
 
 use std::sync::atomic::{AtomicUsize, Ordering};

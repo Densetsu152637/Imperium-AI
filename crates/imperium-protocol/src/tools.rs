@@ -406,7 +406,7 @@ pub fn uninstall_extension() -> ToolDefinition {
     }
 }
 
-/// Find the tools that are not in the tool list (reactive tool loading, roadmap item 61). The
+/// Find the tools that are not in the tool list (reactive tool loading). The
 /// engine appends the names of the deferred built-in tools to this description when it builds
 /// the tool, so the sentence here is the fixed part.
 pub fn tool_search() -> ToolDefinition {
@@ -518,7 +518,7 @@ mod tests {
         ] {
             assert!(root.contains(name), "{name} missing from the root prompt");
         }
-        // The response style of roadmap item 19, which the engine's root prompt also carries.
+        // The response style, which the engine's root prompt also carries.
         for rule in [
             "## Response style",
             "Lead with the result",
@@ -530,7 +530,7 @@ mod tests {
         ] {
             assert!(root.contains(rule), "{rule} missing from the root prompt");
         }
-        // The knowledge-source rule (roadmap item 61, stage 1), which the engine's prompts carry.
+        // The knowledge-source rule, which the engine's prompts carry.
         let flat = root.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(flat.contains("Settled real-world facts, arithmetic and logic"));
         assert!(prompt("brief.md").contains("knowledge"));

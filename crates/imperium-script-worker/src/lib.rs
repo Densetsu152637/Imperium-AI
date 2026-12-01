@@ -1,4 +1,4 @@
-//! The sandboxed worker behind `run_script` (code mode, stage 1 of `docs/plans/code-mode.md`).
+//! The sandboxed worker behind `run_script`.
 //!
 //! One worker process serves exactly one program. It confines itself before it reads a single
 //! request (Linux and macOS; on Windows it checks the confinement the daemon applied at launch,

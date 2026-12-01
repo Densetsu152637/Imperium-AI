@@ -78,7 +78,7 @@ pub struct PrStatus {
 pub struct ReviewComment {
     pub id: u64,
     pub author: String,
-    /// GitHub's `authorAssociation`; not enough alone to trust the author (plan F5).
+    /// GitHub's `authorAssociation`; not enough alone to trust the author.
     pub association: String,
     pub body: String,
     pub created_at: String,
@@ -118,13 +118,13 @@ impl Permission {
         }
     }
 
-    /// Only `write`, `maintain` and `admin` may wake a session (plan F5, D3).
+    /// Only `write`, `maintain` and `admin` may wake a session.
     pub fn can_write(self) -> bool {
         matches!(self, Self::Admin | Self::Maintain | Self::Write)
     }
 }
 
-/// Which merge methods a repository allows (decision D2).
+/// Which merge methods a repository allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MergeSettings {
     pub squash: bool,

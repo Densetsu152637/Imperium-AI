@@ -1,7 +1,7 @@
-//! macOS has no OS memory limit for a process (Darwin does not enforce `RLIMIT_DATA`, plan C1,
-//! F4), so the worker's memory is bounded only by Monty's limit and the `monty-alloc` hard limit
+//! macOS has no OS memory limit for a process (Darwin does not enforce `RLIMIT_DATA`),
+//! so the worker's memory is bounded only by Monty's limit and the `monty-alloc` hard limit
 //! inside the worker, which hold while no escape has happened. This watchdog is the daemon-side
-//! backstop the stage 1a review suggested: it samples the worker's physical footprint and kills
+//! backstop: it samples the worker's physical footprint and kills
 //! it once it passes the ceiling (twice `script_memory_mb`, as the OS limits elsewhere). The
 //! program then ends as out of memory.
 //!

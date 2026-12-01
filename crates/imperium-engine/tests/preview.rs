@@ -1,4 +1,4 @@
-//! Roadmap item 9: an agent opens a live preview (a command that serves a port, or a loopback
+//! An agent opens a live preview (a command that serves a port, or a loopback
 //! URL), non-loopback URLs are refused, the server stops with the session, and the agent's
 //! browser tools are refused while the user has taken the browser over.
 

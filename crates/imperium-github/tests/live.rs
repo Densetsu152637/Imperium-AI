@@ -83,7 +83,11 @@ async fn review_threads_parse_on_the_fixture_pull_request() {
     );
     for thread in &threads {
         assert!(thread.id.starts_with("PRRT_"), "{}", thread.id);
-        assert_eq!(thread.path, "docs/plans/fixture-review-thread.md");
+        assert!(
+            thread.path.ends_with("fixture-review-thread.md"),
+            "{}",
+            thread.path
+        );
         assert!(!thread.comments.is_empty());
         let comment = &thread.comments[0];
         assert!(comment.id > 0 && !comment.author.is_empty() && !comment.body.is_empty());

@@ -697,7 +697,7 @@ plugin to `extensions.disabled_plugins` and tells the agent so. A disabled plugi
 to sessions, `activate_plugin` cannot start it, and nothing in it runs until the user turns it on
 in Connectors (a setting the daemon reads at start, so it applies after a restart), and, since the
 load-time gate, is withheld until it is approved in the desktop app (a plugin installed from a git URL
-or folder is approved there from the preview of its folder, `plugins.inspect_folder`, roadmap item 60), where its
+or folder is approved there from the preview of its folder, `plugins.inspect_folder`), where its
 source (URL, commit, and the installing session) is shown. A plugin
 with neither (skills and commands only) is withheld too until approved, being an agent's. Agent-installed plugins also never
 read the daemon's environment through `${VAR}` in `.mcp.json` (see [Compatibility](#compatibility-with-existing-formats)),

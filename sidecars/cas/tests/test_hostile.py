@@ -162,7 +162,7 @@ def test_the_goal_2_inputs_never_give_a_result():
     ]
     for text in inputs:
         assert isinstance(run_one(text), CasInputError)
-    # These three parse and pass the guard: the worker's limits stop them (plan D3).
+    # These three parse and pass the guard: the worker's limits stop them.
     for text in ("(x+y+z)^5000", "exp(x^x^x)", "x"):
         assert not isinstance(run_one(text), CasInputError)
 

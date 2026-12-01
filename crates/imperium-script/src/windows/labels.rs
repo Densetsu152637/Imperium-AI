@@ -1,4 +1,4 @@
-//! The `NO_READ_UP` labels on the daemon's folders (plan C1, "Windows", N2).
+//! The `NO_READ_UP` labels on the daemon's folders.
 //!
 //! The worker runs at Low integrity. A Low process may read any file whose mandatory label does
 //! not forbid it, and Windows gives files no label by default (an implicit Medium `NO_WRITE_UP`),
@@ -8,9 +8,9 @@
 //! folder, the config folder and the environments' working folders), so everything in them,
 //! including files created or renamed into them later, is unreadable to a Low process.
 //!
-//! The worker runs in an AppContainer too (stage 1c), and the label alone does not stop an
+//! The worker runs in an AppContainer too, and the label alone does not stop an
 //! AppContainer process: at Low it read files under the Medium `NO_READ_UP` label whose access
-//! list granted its package SID (stage 1c CI; a plain Low process was refused the same files). So
+//! list granted its package SID (seen in CI; a plain Low process was refused the same files). So
 //! each folder's access list is also closed to the worker's container
 //! ([`appcontainer::close_to_containers`]): protected from what the folders above it pass down,
 //! with no allow entry for `ALL APPLICATION PACKAGES`, `ALL RESTRICTED APPLICATION PACKAGES` or

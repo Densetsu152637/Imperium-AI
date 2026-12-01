@@ -1,4 +1,4 @@
-"""A test-only worker that blocks without using CPU once it has the call (plan stage 2b).
+"""A test-only worker that blocks without using CPU once it has the call.
 
 `time.sleep` raises an audit event, so it blocks on a lock it already holds instead.
 """

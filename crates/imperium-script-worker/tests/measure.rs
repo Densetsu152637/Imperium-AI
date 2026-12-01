@@ -1,7 +1,7 @@
-//! Measurements for assumption A4 (cold start, binary size) and F12 (resident memory), for the
+//! Measurements of the cold start, binary size and resident memory, for the
 //! shipped worker without the type checker. Logged with a `MEASURE` prefix; CI runs this in
-//! release mode with `--nocapture` on every OS and the numbers are recorded in the plan. The
-//! assertions are loose floors that catch a broken worker, not the plan's targets.
+//! release mode with `--nocapture` on every OS. The assertions are loose floors that catch a
+//! broken worker, not targets.
 
 mod common;
 

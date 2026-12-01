@@ -1,4 +1,4 @@
-//! Worktrees for parallel writing subagents (roadmap item 26). A writer subagent started with
+//! Worktrees for parallel writing subagents. A writer subagent started with
 //! `access: "write"` gets a new git worktree of every repository its delegator's folders are
 //! in, on its own branch made from that repository's current `HEAD`; its file tools and
 //! commands work there, so writers running together never edit the same files. When it stops

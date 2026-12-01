@@ -75,8 +75,7 @@ struct HarnessRecord {
 }
 
 /// Where a run's commands can run. No throwaway sandbox exists yet, so none is available and
-/// every command is refused: the session's workspace starts no process on this machine
-/// (docs/plans/headless-sandbox.md, stage 1).
+/// every command is refused: the session's workspace starts no process on this machine.
 pub(crate) fn sandbox_status(mode: EvalSandboxMode) -> EvalSandbox {
     EvalSandbox {
         mode,

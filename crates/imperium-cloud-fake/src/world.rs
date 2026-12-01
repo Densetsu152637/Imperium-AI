@@ -111,7 +111,7 @@ pub enum AuthorizeOutcome {
     WrongState,
     /// An existing account whose provider (Google) session is live but which gives no passkey
     /// assertion: the consent page mints nothing and the redirect carries
-    /// `error=access_denied`, so no code exists to exchange (cloud plan 2.6: a provider session
+    /// `error=access_denied`, so no code exists to exchange (a provider session
     /// alone is never enough).
     NoPasskey,
 }

@@ -1,4 +1,4 @@
-//! Read-only calls of one model step run at the same time (roadmap R2.9, `harness.parallel_reads`)
+//! Read-only calls of one model step run at the same time (`harness.parallel_reads`)
 //! and their results go back in call order. The overlap itself is proved in the unit tests of
 //! `agent/parallel.rs` (a barrier only three overlapping jobs pass); these tests check what the
 //! model and the clients see: the same results and events as with the setting off, writes and

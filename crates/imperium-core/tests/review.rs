@@ -1,4 +1,4 @@
-//! The review pane (roadmap item 6): a session's changes since its first checkpoint as diff
+//! The review pane: a session's changes since its first checkpoint as diff
 //! hunks; accepting a hunk hides it without touching the working tree, rejecting one reverts it
 //! there; whole files are accepted or rejected too; committing asks unless a rule allows it,
 //! is refused when a rule denies it, and commits only the session's files; opening a pull

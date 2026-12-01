@@ -1,4 +1,4 @@
-//! Checkpoints and rewinding (roadmap item 6): a root turn that changes files in a git
+//! Checkpoints and rewinding: a root turn that changes files in a git
 //! repository leaves a checkpoint commit on a private ref without touching the repository's
 //! index, HEAD, or branches; `session.rewind` puts the files back (changed, deleted, and
 //! untracked ones; ignored ones are left alone), can be undone, and forks the conversation; a

@@ -181,7 +181,7 @@ async fn connect(
     Ok((stdin, stdout, stderr))
 }
 
-/// An empty folder made for one worker to start in (plan C1: an empty working folder).
+/// An empty folder made for one worker to start in.
 #[cfg(unix)]
 #[derive(Debug)]
 pub(crate) struct ScratchDir(std::path::PathBuf);

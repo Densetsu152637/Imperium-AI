@@ -1,5 +1,4 @@
-//! The engine operations a Ratio program makes (`Host::operate`), by family (docs/plans/ratio-host.md,
-//! D2 and stage 1). Stage 1 answers every operation in Consul's prepared program: the main
+//! The engine operations a Ratio program makes (`Host::operate`), by family. Stage 1 answers every operation in Consul's prepared program: the main
 //! conversation (`context.main`, `context.append_turn`, `context.append_assistant`), the run
 //! (`eval.task`, `eval.label`, `eval.metric`, `eval.is_headless`), `tools.has`, `model.window`
 //! and `meta.setting`. Any other built-in is `Unsupported`, naming it. Tool calls are not
@@ -109,7 +108,7 @@ impl RatioHost {
                 }
                 Ok(Value::unit())
             }
-            // `call_tool` answers `Unsupported` until dispatch (stage 3): no tool is had.
+            // `call_tool` answers `Unsupported` until dispatch: no tool is had.
             "tools.has" => Ok(Value::bool(false)),
             "model.window" => {
                 let named = arg(op, "model")
@@ -132,8 +131,7 @@ impl RatioHost {
             }
             "meta.setting" => self.setting(op),
             other => Err(HostError::unsupported(format!(
-                "`{other}` is not answered by RatioHost yet (docs/plans/ratio-host.md stage 1 \
-                 answers Consul's engine operations)"
+                "`{other}` is not answered by RatioHost yet"
             ))),
         }
     }
