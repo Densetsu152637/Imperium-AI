@@ -1,6 +1,6 @@
 //! `terminal.*`: the desktop app's terminals.
 //!
-//! Every method is answered only to the installed desktop app on the local socket (decision D2);
+//! Every method is answered only to the installed desktop app on the local socket;
 //! anyone else, a paired phone included, gets `-32005`. Terminal bytes are base64. Output and
 //! changes go only to connections attached to the terminal, never to other clients.
 

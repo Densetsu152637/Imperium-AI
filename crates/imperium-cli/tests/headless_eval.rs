@@ -2174,7 +2174,7 @@ async fn try_run(daemon: &Daemon, list: &[String]) -> anyhow::Result<Outcome> {
     run(&mut client, args(list)).await
 }
 
-/// Goal 1 (stage 1b): `imperium run --headless --json --harness consul` reviews the H2 plan
+/// `imperium run --headless --json --harness consul` reviews the H2 plan
 /// fixture through the daemon's agent loop against a scripted endpoint, and the JSON names the
 /// package with the registry's IR hash.
 #[tokio::test]

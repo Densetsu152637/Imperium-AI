@@ -1,9 +1,9 @@
 //! Cap units for the processes Imperium starts.
 //!
 //! A **unit** is one process tree with a memory cap, a process (or, on Linux, task) cap and an
-//! optional CPU cap. The OS enforces them where it can: a Job Object on Windows (L2), a cgroup v2
-//! child of a delegated subtree on Linux (L3), and otherwise per-process rlimits plus a poll of
-//! the tree (L3's fallback, L4 on macOS). Units can sit in a session group, and every capped unit
+//! optional CPU cap. The OS enforces them where it can: a Job Object on Windows, a cgroup v2
+//! child of a delegated subtree on Linux, and otherwise per-process rlimits plus a poll of
+//! the tree (the fallback, and macOS). Units can sit in a session group, and every capped unit
 //! sits under one total.
 //!
 //! Every process starts inside its unit: on Windows it is created suspended, assigned, then
@@ -12,10 +12,10 @@
 //! failure at any step ends the process before its code runs and [`UnitCommand::spawn`] returns a
 //! `refused_start` error. On Linux the launcher refuses inside the child, before `exec`: the unit
 //! then ends with exit code 125 (`launcher::REFUSED`), which the daemon reports as
-//! `refused_start` (stage 2).
+//! `refused_start`.
 //!
 //! When a cap stops a unit, [`Unit::ended`] says which limit, its value and the unit's peak. The
-//! unit's descendants stay capped after its main process exits (plan L14), and
+//! unit's descendants stay capped after its main process exits, and
 //! [`Unit::finished`] says how the whole tree ended.
 //!
 //! Group caps a mechanism cannot enforce (session and total caps on macOS and in the Linux
@@ -60,11 +60,11 @@ use tokio::{
     sync::{mpsc, watch},
 };
 
-/// What a unit runs, which decides its default caps and priority (L6).
+/// What a unit runs, which decides its default caps and priority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Class {
     Command,
-    /// The user's own terminals: a unit with no caps (S2).
+    /// The user's own terminals: a unit with no caps.
     Terminal,
     Mcp,
     Hook,
@@ -134,7 +134,7 @@ pub enum Limit {
 }
 
 impl Limit {
-    /// The limit's name in `resource.limited` (L10).
+    /// The limit's name in `resource.limited`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -155,7 +155,7 @@ impl Limit {
     }
 }
 
-/// How this host enforces caps (`imperium limits status`, L10).
+/// How this host enforces caps (`imperium limits status`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mechanism {
     Job,
@@ -227,7 +227,7 @@ impl fmt::Display for LimitError {
 
 impl std::error::Error for LimitError {}
 
-/// The program that puts a process in its unit on Linux before `exec`ing the real one (L3): the
+/// The program that puts a process in its unit on Linux before `exec`ing the real one: the
 /// daemon's hidden `limit` subcommand, or the test probe's `launch`.
 #[derive(Clone, Debug)]
 pub struct Launcher {
@@ -476,7 +476,7 @@ impl Unit {
     }
 
     /// Waits until nothing of the unit runs: the main process and every descendant, which stay
-    /// capped after the main process exits (L14). A cap that stopped what was left shows here as
+    /// capped after the main process exits. A cap that stopped what was left shows here as
     /// [`Ending::Limited`]; otherwise this is the main process's ending.
     pub async fn finished(&mut self) -> Ending {
         wait(&mut self.finished).await
@@ -489,7 +489,7 @@ impl Unit {
         self.os.job()
     }
 
-    /// How long the thread snapshot that found the suspended main thread took (Windows, L2).
+    /// How long the thread snapshot that found the suspended main thread took (Windows).
     #[cfg(windows)]
     #[must_use]
     pub fn snapshot_time(&self) -> Duration {
@@ -611,7 +611,7 @@ async fn supervise(
     }
     let status = status.unwrap_or_else(|_| exit_status_unknown());
     let _ = ended_tx.send(Some(ending_of(shared, &os.usage(), status)));
-    // Descendants stay in the unit and under its caps (L14) until none is left, a cap stops
+    // Descendants stay in the unit and under its caps until none is left, a cap stops
     // them, or the unit is stopped or dropped.
     while !dropped && !shared.stopped.load(Ordering::SeqCst) && shared.limited().is_none() {
         if !monitor.alive() {

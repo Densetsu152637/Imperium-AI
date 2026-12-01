@@ -873,12 +873,12 @@ impl Default for AttachmentSettings {
 }
 
 /// `[ratio]`: Ratio harnesses. Every key is the user's to set:
-/// an environment's `.imperium/config.toml` can only narrow it (D15).
+/// an environment's `.imperium/config.toml` can only narrow it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RatioSettings {
     /// Whether a non-native harness may run at all, headless runs included. Off by default
-    /// until the security review of RatioHost stage 14.
+    /// until RatioHost's security review.
     pub enabled: bool,
 }
 

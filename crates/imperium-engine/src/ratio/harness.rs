@@ -233,7 +233,7 @@ pub(crate) async fn run(
             tape: None,
         },
     };
-    // After every turn, completed or not: the store's records as one batch (D6).
+    // After every turn, completed or not: the store's records as one batch.
     if let Some(store) = harness
         .store
         .lock()

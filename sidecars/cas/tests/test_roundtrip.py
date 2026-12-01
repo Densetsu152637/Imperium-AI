@@ -1,12 +1,13 @@
-"""Stage 3: a result's text is D1's language (plan D6): it parses back to an equal value.
+"""A result's text is the input language: it parses back to an equal value.
 
 A set of small calls over every tool is run in process, and each result is parsed and built
 again (with the call's assumptions) and compared with the SymPy value the tool printed. The
 corpus runs only in limited workers (Job Objects on Windows): through `simplify`, then `equal`
 of the input and the result's text. Expressions, numbers and matrices round-trip whole, and a
 series without its `O()` term. Sets and lists are not part of the input language, so for those
-only the kind is checked. A result can hold a SymPy function outside D1's table (the derivative
-of `x!` holds `polygamma`); such a text does not parse, and the calls here avoid them.
+only the kind is checked. A result can hold a SymPy function outside the function table
+(the derivative of `x!` holds `polygamma`); such a text does not parse, and the calls here
+avoid them.
 """
 
 import sys
@@ -87,7 +88,7 @@ def assert_round_trips(tool: str, args: dict, reply: dict, value) -> None:
     if tool == "series":
         text, _, _ = text.partition(" + O(")
         value = value.removeO()
-    if isinstance(value, Boolean):  # `true`, `false` from a constant relation: printed, not D1
+    if isinstance(value, Boolean):  # `true`, `false` from a constant relation: printed only
         return
     again = Builder(args.get("assume")).expression(text)
     if isinstance(value, Rel):  # a relation (a corpus line such as `x < 1`)

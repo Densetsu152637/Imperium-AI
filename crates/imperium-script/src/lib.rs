@@ -2,11 +2,11 @@
 //!
 //! [`Launcher`] starts one confined worker per program and returns a [`ScriptRun`], which the
 //! engine drives with [`ScriptRun::next_until`] and answers with `resume_*`. The worker is
-//! untrusted: the driver accepts only the events of plan C3 and kills the worker on anything
+//! untrusted: the driver accepts only the allowed events and kills the worker on anything
 //! else, answers every `OsCall` with an error, counts every suspension against the program's
 //! budget and kills the worker when its program ends.
 //!
-//! Confinement per OS (plan C1): on Linux and macOS the worker confines itself before it reads a
+//! Confinement per OS: on Linux and macOS the worker confines itself before it reads a
 //! program; the driver adds a cgroup v2 memory limit on Linux when the daemon runs in a delegated
 //! cgroup, and a memory-footprint watchdog on macOS, which has no OS memory limit. On Windows the
 //! driver launches the worker confined (the `windows` module): suspended, with a restricted

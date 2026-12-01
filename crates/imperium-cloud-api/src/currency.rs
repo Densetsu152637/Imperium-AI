@@ -2,7 +2,7 @@
 //!
 //! Amounts on the wire are integers in **micro-units** of the account's currency (1 000 000
 //! micro-units are one dollar). Every amount shown to a person carries an unambiguous symbol,
-//! `A$` for AUD and `US$` for USD, never a bare `$` (cloud plan O16).
+//! `A$` for AUD and `US$` for USD, never a bare `$`.
 
 use std::fmt;
 

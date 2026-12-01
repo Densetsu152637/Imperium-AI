@@ -184,7 +184,7 @@ async fn a_paired_phone_approves_a_queued_action() {
     assert!(tokio_tungstenite::connect_async(again).await.is_err());
 }
 
-/// Terminal panes, D8: a paired phone gets no terminal. Every `terminal.*` call is refused with
+/// Terminal panes: a paired phone gets no terminal. Every `terminal.*` call is refused with
 /// `-32005`, including on a session that has a terminal open, and nothing is opened.
 #[tokio::test]
 async fn a_paired_phone_cannot_open_or_type_into_a_terminal() {

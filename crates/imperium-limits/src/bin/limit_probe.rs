@@ -1,4 +1,4 @@
-//! Bounded probes for the cap tests and the CI measurements (plan stage 1, goal 9). Each one
+//! Bounded probes for the cap tests and the CI measurements. Each one
 //! enforces a hard ceiling of its own, so a cap that fails to hold fails the test (exit 3)
 //! instead of exhausting the machine.
 //!
@@ -91,7 +91,7 @@ fn alloc(args: &[OsString]) -> ExitCode {
     let step = usize::try_from(number(args.first(), "STEP_MIB")).unwrap_or(1) * MIB;
     let ceiling = usize::try_from(number(args.get(1), "CEILING_MIB")).unwrap_or(1) * MIB;
     let section = args.iter().any(|arg| arg == "--section");
-    // Leave the unit's process group first (a test of the membership poll, F3).
+    // Leave the unit's process group first (a test of the membership poll).
     #[cfg(unix)]
     if args.iter().any(|arg| arg == "--setsid") {
         let _ = rustix::process::setsid();
@@ -247,7 +247,7 @@ fn breakaway() -> ExitCode {
     ExitCode::from(2)
 }
 
-/// Runs a program in an uncapped unit and reports its peaks (the L6 measurements). On Linux the
+/// Runs a program in an uncapped unit and reports its peaks (the measurements). On Linux the
 /// unit is a cgroup under `$IMPERIUM_TEST_CGROUP/measure`.
 fn measure(args: &[OsString]) -> ExitCode {
     let secs = option(args, "--secs");

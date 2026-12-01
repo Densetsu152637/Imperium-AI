@@ -143,8 +143,8 @@ challenge is issued, so nothing is recorded:
 data folder records a Docker setup of vLLM starts `vllm` from `PATH` instead of a container.
 Approvals recorded earlier (a data folder carried over from a desktop) are verified as on any
 daemon and still count: the refusals apply to making approvals, not to reading them. The
-remaining features of the plan's table (`secret_write`, `mcp_login`, `vllm_docker` as an error
-code) belong to later stages; their names are already in
+remaining features of the server table (`secret_write`, `mcp_login`, `vllm_docker` as an error
+code) are not built yet; their names are already in
 `imperium_protocol::jsonrpc::server_features`.
 
 Besides the per-method refusals, server mode is enforced where grants and approvals are decided:
@@ -157,7 +157,7 @@ from inside that it runs in a container (Docker, Podman, distrobox and toolbox m
 
 The first-start plugin migration, which on a desktop records the plugins already installed with
 a carried-over approval, records them **without** approval on a server, so a fresh data volume or
-a deleted `plugin-migration.json` approves nothing. Until stage 3's Landlock tier keeps agents'
+a deleted `plugin-migration.json` approves nothing. Until a Landlock tier keeps agents'
 commands off `/var/lib/imperium`, the authority to approve on a server is write access to the data
 volume: whoever can write `plugin-installs.json` or `skill-installs.json` there can mint a record
 (the file tools refuse those writes, but an agent's command in tier 0 can make them).
@@ -378,7 +378,7 @@ one is added without editing its callers:
 | Image generation | `ImageGenerator` (`imperium-media`) | `OpenAiImages`, `ComfyUi` | `media.image.backend` through `ImageGenerators::register` / `build` |
 | Local model leasing | `LocalModels` (`imperium-api`) | The `imperium-local` supervisor | The daemon at start |
 | Local memory residency | `ResidencyPolicy` (`imperium-local::residency`) | `Standard` (the arbiter's rules), `CorePolicy` (`imperium-core::residency`) | The daemon's residency controller installs `CorePolicy` with `Supervisor::set_policy` |
-| GitHub | `GitHub` (`imperium-github`) | `GhCli` (auto-fix today), `HttpGitHub` (the card, from stage 2) | The daemon at start |
+| GitHub | `GitHub` (`imperium-github`) | `GhCli` (auto-fix today), `HttpGitHub` (the card) | The daemon at start |
 | Model clients | `ChatClient` (`imperium-models`), with an optional `Tokenizer` | `OpenAiCompatible`, `LlamaCpp` | `endpoints.<id>.kind` (default `openai`) through `ChatClients::register` / `build`, given to each session as `SessionConfig::clients` |
 | Agent tools beyond the agent's own | `ToolProvider` (`imperium-api`) | `WebTools` (`imperium-web`, with the browser), `MediaTools` (`imperium-media`), `McpTools` (`imperium-mcp`) | The daemon for each session, as `SessionConfig::tools` |
 

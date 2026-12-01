@@ -1,12 +1,12 @@
-"""The front's backstops on macOS (plan D3): read a worker's footprint and CPU time.
+"""The front's backstops on macOS: read a worker's footprint and CPU time.
 
 macOS does not enforce `RLIMIT_AS`, so the front polls each running worker's `ri_phys_footprint`
 (`proc_pid_rusage` from `libproc`, part of `libSystem`) every 50 ms and kills it over its limit.
 Polling is not a hard cap: between two polls a worker can allocate as fast as the machine allows,
-and stage 2b measures that overshoot.
+and the tests measure that overshoot.
 
 macOS sends `SIGXCPU` at the soft `RLIMIT_CPU` limit but, unlike Linux, does not kill at the hard
-limit (measured in stage 2b), so a worker stuck in C code would run on to the wall clock. The
+limit (measured by the tests), so a worker stuck in C code would run on to the wall clock. The
 same poll reads its CPU time and the front kills it one second past the CPU limit, as Linux's
 hard limit does. `ri_user_time` and `ri_system_time` are in Mach time units, converted with
 `mach_timebase_info`. This module takes a PID and no agent data.

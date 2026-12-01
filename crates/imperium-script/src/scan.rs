@@ -1,4 +1,4 @@
-//! Refusing programs that name `eval` or `exec` (plan A2, stage 1a finding).
+//! Refusing programs that name `eval` or `exec`.
 //!
 //! Both exist inside Monty and run code built at run time, which defeats any reading of what a
 //! program calls. They add no host capability (every host effect still passes through the driver

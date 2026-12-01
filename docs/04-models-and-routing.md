@@ -1261,7 +1261,7 @@ profiles over it, not models.
   run by path there, defended by the data folder), refusing a binary inside any project folder
   (only the session workspaces, the worktree folder and the temporary folders are known to the
   CLI), confirming CUDA from `/props` (today's `ncm-server --version` prints only `0.0.0`, so the
-  user is asked), and the catalogue rows and `princeps` tag of the plan's D1. Tests cover
+  user is asked), and the catalogue rows and `princeps` tag. Tests cover
   detection, the launch line, the allowlist, approval, the copy folder and tamper refusal, the
   503 watch and the queueing with a fake launcher; nothing here has run against a real
   `ncm-server`.

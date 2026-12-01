@@ -988,7 +988,7 @@ fn ready(session: &Session) -> bool {
             && !session.workspace().permissions().is_standing())
 }
 
-/// Why the session's folder may not be worked in, when it may not (N2): it must be on the pull
+/// Why the session's folder may not be worked in, when it may not: it must be on the pull
 /// request's branch, at or ahead of `origin/<branch>` (not behind or diverged), with nothing
 /// uncommitted. The remote branch is fetched first so the comparison is with what is there now.
 async fn checkout_problem(dir: &Path, repo: &str, branch: &str, head: &str) -> Option<String> {
@@ -1506,7 +1506,7 @@ async fn wake(state: Arc<DaemonState>, github: Arc<dyn GitHub>, wake: Wake, runn
             let model = settings.github.autofix.model.clone();
             let replacement_timeout = wake_timeout(&format!("replacement:{repo}#{number}"));
             let options = match work {
-                // A failing commit in the daemon's own worktree runs as Fix CI does (D8).
+                // A failing commit in the daemon's own worktree runs as Fix CI does.
                 Work::Ci { .. } => fix_ci_options(),
                 Work::Review(_) => crate::SessionOptions {
                     // `ask` ignores allow rules and session approvals; nothing is

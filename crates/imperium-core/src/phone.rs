@@ -465,7 +465,7 @@ mod tests {
         );
         // A phone never inspects, installs or approves a plugin folder.
         assert!(allowed.iter().all(|method| !method.starts_with("plugins.")));
-        // Nor reaches a terminal (terminal panes, D8).
+        // Nor reaches a terminal.
         assert!(
             allowed
                 .iter()

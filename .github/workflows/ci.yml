@@ -200,7 +200,7 @@ jobs:
           grep MEASURE measure.log >> "$GITHUB_STEP_SUMMARY" || true
 
   # Resource caps: the cap probes on every OS, on Linux in
-  # a delegated cgroup v2 subtree that sudo creates (with a hard ceiling of its own), and the L6
+  # a delegated cgroup v2 subtree that sudo creates (with a hard ceiling of its own), and the
   # measurements (a workspace build and a headless Chromium session) as MEASURE lines in the
   # step summary. The `rust` job runs the same tests without the subtree (the Linux fallback).
   limits:

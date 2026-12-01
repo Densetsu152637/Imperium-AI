@@ -40,7 +40,7 @@ pub struct CloudStatusResult {
     /// but it stays valid in the cloud until the queued revocation goes through or the user
     /// revokes it in the web portal.
     pub revocation_pending: bool,
-    /// The local caps (enforced from stage C5).
+    /// The local caps (not enforced yet).
     pub limits: CloudLimits,
     /// Security notices from the gateway, newest first.
     pub notices: Vec<CloudNotice>,

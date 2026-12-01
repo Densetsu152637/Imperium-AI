@@ -584,7 +584,7 @@ async fn status_of(connection: &mut Connection, session: &str) -> Value {
 
 #[tokio::test]
 async fn a_restart_restores_the_binding_its_switches_and_the_last_status() {
-    // The card alone: with `fix_ci` a failing commit would wake the session (stage 8).
+    // The card alone: with `fix_ci` a failing commit would wake the session.
     let mut world = World::new("[github.autofix]\nresponders = [\"address_review\"]\n").await;
     world.fake.set_check(REPO, 7, "lint", Some("FAILURE"));
     let session = world.session();

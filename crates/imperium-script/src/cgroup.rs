@@ -1,4 +1,4 @@
-//! A cgroup v2 memory limit for workers, when the daemon runs in a delegated cgroup (plan C1).
+//! A cgroup v2 memory limit for workers, when the daemon runs in a delegated cgroup.
 //!
 //! It is an extra behind the worker's own `RLIMIT_DATA` and Monty's memory limit, so anything
 //! that does not fit is skipped rather than failed: no cgroup v2, no memory controller, a cgroup

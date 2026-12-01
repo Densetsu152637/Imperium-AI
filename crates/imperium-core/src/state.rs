@@ -309,7 +309,7 @@ fn protect_extension_dirs(paths: &Paths, settings: &Settings) {
     // Pinned policy packs: agents read their files as instructions, so a write is always asked.
     protect_dir(&paths.data_dir().join("packs"));
     // Imperium Cloud's account record, local caps and catalogue: a write, or a command naming
-    // the folder, asks every time, and only the user may answer (cloud plan 1.2).
+    // the folder, asks every time, and only the user may answer.
     imperium_policy::permissions::protect_dir_for_user(&crate::cloud::cloud_dir(paths));
     // The marketplaces' clones: a plugin installed from one is copied out of its folder.
     protect_dir(&paths.data_dir().join("marketplaces"));

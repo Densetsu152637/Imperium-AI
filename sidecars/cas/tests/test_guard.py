@@ -1,4 +1,4 @@
-"""The magnitude guard: the goal 2 refusals with their estimates, the allowed cases, the function
+"""The magnitude guard: the refusals with their estimates, the allowed cases, the function
 table's guard classes, matrices, and the rule that nothing big is ever computed."""
 
 import time
@@ -44,7 +44,7 @@ def allowed(text: str, *, expand: bool = False):
     return outcome
 
 
-# --- goal 2: each of these is refused, with its estimate, and nothing is computed -----------
+# --- each of these is refused, with its estimate, and nothing is computed -----------
 
 
 @pytest.mark.parametrize(
@@ -76,7 +76,8 @@ def test_a_thirty_by_thirty_symbolic_matrix_is_refused():
 
 
 def test_expand_of_a_big_power_is_stopped_by_limits_not_the_guard():
-    # (x+y+z)^5000 is under expand's 10,000 cap: the guard passes it and D3's limits stop it.
+    # (x+y+z)^5000 is under expand's 10,000 cap: the guard passes it and the worker's limits stop
+    # it.
     assert allowed("(x+y+z)^5000", expand=True).sym
     refused("(x+y+z)^10001", expand=True)
     refused("(x+y+z)^(10^5)", expand=True)
@@ -422,9 +423,9 @@ def test_nested_towers(text):
         assert error.digits is not None or error.message
 
 
-# --- the security review's findings (F1, F2, F4) -----------------------------------------------
+# --- the security review's findings -----------------------------------------------
 
-# F1: a symbol hid its constant parts from the guard.
+# A symbol hid its constant parts from the guard.
 SYMBOLS_HIDE_CONSTANTS = [
     "(2x)^(10^6)",
     "(2*x)^(10^6)",
@@ -436,7 +437,7 @@ SYMBOLS_HIDE_CONSTANTS = [
     "factorial(x + 10^10)",
 ]
 
-# F2: an estimate was not an upper bound (signed logs, divisors that may be tiny, poles).
+# An estimate was not an upper bound (signed logs, divisors that may be tiny, poles).
 UNSOUND_ESTIMATES = [
     "2^Max(10^70,1e-70)",
     "2^lcm(Max(10^70,1e-70),3)",
@@ -488,7 +489,7 @@ SECOND_REVIEW = [
     "binomial(10^6, Min(500000, 500001))",
 ]
 
-# R1 (third review): floor, ceiling and Mod of an unbounded value are exact integers.
+# Third review: floor, ceiling and Mod of an unbounded value are exact integers.
 THIRD_REVIEW = [
     "floor(1/exp(-10^5))^14000",
     "floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))*floor(1/exp(-2*10^5))",
@@ -500,7 +501,7 @@ THIRD_REVIEW = [
     "lcm(1/exp(-10^5), 4)",
 ]
 
-# F4: negative matrix powers are inverses.
+# Negative matrix powers are inverses.
 NEGATIVE_MATRIX_POWERS = ["[[2,1],[1,1]]^(-10^5)", "[[2,1],[1,1]]^(-10^6)"]
 
 

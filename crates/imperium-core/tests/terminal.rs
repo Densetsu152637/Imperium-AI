@@ -4,7 +4,7 @@
 //! This test binary has no libtest harness (`harness = false`): its `main` first runs
 //! [`imperium_core::run_pty_supervisor_if_asked`], as the daemon's own `main` does, so on Linux a
 //! terminal opened with the production spec re-runs **this executable** through
-//! `/proc/self/exe pty-supervisor` and the supervisor really runs (review N7). One test also
+//! `/proc/self/exe pty-supervisor` and the supervisor really runs. One test also
 //! starts the real `imperium-core` executable as the supervisor, so its `main` dispatch runs too.
 //! Every wait is bounded. The daemon's log is captured at TRACE for the whole run, so a test can
 //! check that no terminal byte reaches it.

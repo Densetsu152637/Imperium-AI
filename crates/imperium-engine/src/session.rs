@@ -1765,7 +1765,7 @@ pub(crate) struct Emitter {
 
 /// Masks Imperium Cloud keys (`imk_live_…`, `imk_test_…`) in every event a session records, so a
 /// key never reaches the journal (and so an export or a resumed session), the history or a
-/// client, `permission_requested` included (cloud plan 1.2, G3). A streamed reply can split a
+/// client, `permission_requested` included. A streamed reply can split a
 /// key across two `text_delta`s (or `thinking_delta`s), so each agent's stream is passed through
 /// a [`StreamRedactor`], which holds back a tail that could still grow into a key until the next
 /// piece, or until another event of that agent ends the stream. A status change does not end

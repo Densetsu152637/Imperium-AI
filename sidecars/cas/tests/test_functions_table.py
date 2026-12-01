@@ -1,4 +1,4 @@
-"""The function table equals the list below (guard classes D1), and nothing else can be called."""
+"""The function table equals the list below (by guard class), and nothing else can be called."""
 
 import ast
 from pathlib import Path
@@ -133,7 +133,7 @@ def test_a_name_outside_the_table_cannot_be_called(name):
 
 
 def test_the_table_module_does_not_import_sympy():
-    """Stage 1 holds names and guard classes as data; the SymPy callables come in `build.py`."""
+    """The table holds names and guard classes as data; the SymPy callables come in `build.py`."""
     import imperium_cas.functions as functions
 
     tree = ast.parse(Path(functions.__file__).read_text(encoding="utf-8"))

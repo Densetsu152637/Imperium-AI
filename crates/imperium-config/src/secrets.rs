@@ -432,7 +432,7 @@ mod tests {
         assert_eq!(store.load(&own).unwrap().as_deref(), Some("k"));
     }
 
-    /// The reserved `imperium.cloud` namespace at the store boundary (cloud plan 1.1): the
+    /// The reserved `imperium.cloud` namespace at the store boundary: the
     /// general store API refuses to read, write or delete any of its names, whichever store backs
     /// it, while `CloudSecrets` can.
     #[test]

@@ -521,7 +521,7 @@ decimal results) and `equal` (true only when proved; false with a point where th
 otherwise unknown). Each result is one text item with the plain answer and its LaTeX, plus
 structured content. The parser, guard, builder, worker, limits, pool and MCP server exist so
 far, as the `sidecars/cas/` project and its `python-cas` CI job; the sandbox, the managed
-environment and the daemon wiring are later stages.
+environment and the daemon wiring are not built yet.
 
 ### Resources, prompts, and sampling (implemented)
 
@@ -655,7 +655,7 @@ before a command writes an `IMPERIUM_…` variable into the user's lasting envir
 fish's `set -U`, or a write into a shell profile or `/etc/environment`), since some settings are
 read only from there. **On
 a server** nobody can be told from a person, so these stay open to every token holder there, as
-before (the server residual until its stage 3 keeps agents' commands off the socket); server mode
+before (the server residual until agents' commands are kept off the socket); server mode
 (`daemon.server`) is read only from the environment (`IMPERIUM_DAEMON__SERVER`), never from a file
 or `config.set`, so no agent can turn it on to open them. The desktop app makes these calls on its
 own connection only to the daemon on its own computer: a window attached to another daemon (a URL
@@ -1042,7 +1042,7 @@ web or earlier sessions, `ask_user`, delegation) still run, and the app-config t
 (`set_model_card`, `install_extension`, `uninstall_extension`) count as tools that ask in `ask`
 and `plan`; `install_extension` and `uninstall_extension` ask in every other mode too.
 
-**Woken turns are capped (implemented, pull-request card stage 7).** When the daemon wakes a
+**Woken turns are capped (implemented).** When the daemon wakes a
 session because someone wrote a review comment on its pull request
 ([14](14-projects-and-automation.md#review-comment-wake-implemented-stage-7-protocol-063)), the
 turn runs in the stricter of the session's mode and `ask`: every mode but `plan` becomes `ask`
@@ -1437,7 +1437,7 @@ person (`app_identity::InstalledApp` and `peer::may_grant`; see
 [02](02-architecture.md#protocol)). A command an agent runs at any tier holds the daemon's
 token, but fails that gate: it is not the app, and it carries the spawn mark.
 
-What the shell inherits from the daemon is cleaned (decision D6 of the plan): the start-up and
+What the shell inherits from the daemon is cleaned: the start-up and
 loader variables (`ENV`, `BASH_ENV`, `ZDOTDIR`, `PROMPT_COMMAND`, `NODE_OPTIONS`,
 `PYTHONSTARTUP`, `PERL5OPT`, `RUBYOPT`, `JAVA_TOOL_OPTIONS`, `LD_*`, `DYLD_*`, `GIT_CONFIG*`)
 and the daemon's own `IMPERIUM_*` are dropped, `PATH` keeps only its absolute entries, and on
@@ -1462,7 +1462,7 @@ command can start whatever it likes outside them). What it can still do:
 - with a per-user install (the AppImage or a folder in the user's home, a per-user Windows
   install), replace the app's binary, which the identity check then accepts.
 
-These are why the plan narrows its goals at tier 0 to the plain case: an agent's shell or an
+These are why the goals at tier 0 are narrowed to the plain case: an agent's shell or an
 `imperium` command reaching for a terminal is refused; a command set on evading the check is
 not stopped. The OS sandbox tier keeps a command from the terminal devices (tested, below);
 how far it and the container tier stop the other three is not claimed here.
@@ -1560,7 +1560,7 @@ The file tools stay tier 0 (they run in the daemon, confined to the workspace). 
 forcing tiers per model or agent, GPU flags for containers, Windows AppContainer, and a default
 dev image.
 
-**The GitHub CLI's login (implemented, pull-request card plan stage 2).** The daemon talks to
+**The GitHub CLI's login (implemented).** The daemon talks to
 GitHub itself, with the token from `gh auth token` kept in its memory. A session's commands
 (`run_command` and background commands, in every tier) and its MCP servers and hooks do not
 inherit `GH_TOKEN`, `GITHUB_TOKEN` or `GH_CONFIG_DIR` (a variable an MCP server's own `env` or
@@ -1757,7 +1757,7 @@ wired into the engine. Every bundle and CLI package already carries the worker.
     inheritable Medium `NO_READ_UP` label on the data
     folder, the config folder and the environments' working folders (when `workspaces.root` puts
     them elsewhere), and again where the working folders move. It does this only once code mode is
-    enabled (from stage 2, when `harness.code_mode` is on at start or is turned on), not on every
+    enabled (when `harness.code_mode` is on at start or is turned on), not on every
     start. Files and environments made later inherit it, and so does a file written beside and
     renamed over (the atomic-write pattern). The label does not stop a process in an AppContainer
     (it read labelled files whose access list let its container in), so the daemon also protects
@@ -1787,7 +1787,7 @@ wired into the engine. Every bundle and CLI package already carries the worker.
   is an accepted risk.
 - **The driver** is `crates/imperium-script`. It refuses a program that names `eval` or `exec`
   before any worker starts (hygiene, not a boundary: every host effect still passes through
-  dispatch). It starts one worker per program, accepts only the events of the plan's allowlist
+  dispatch). It starts one worker per program, accepts only the events of its allowlist
   (anything else kills the worker), answers every OS call with an error, counts every suspension
   against `script_suspensions` and ends the program with `AbortFeed` past it, times out a worker
   that stops answering, and kills the worker when the program ends. `Launcher::check` starts a

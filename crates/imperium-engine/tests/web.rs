@@ -349,7 +349,7 @@ async fn browser_actions_are_mirrored_as_screenshots() {
     assert!(views.iter().all(|(_, size)| *size > 100));
 }
 
-/// Roadmap 32, stage 2: an agent works with several tabs and saves a file a page offered, only
+/// An agent works with several tabs and saves a file a page offered, only
 /// after the user approves, into the session's downloads folder. Runs where Chrome, Chromium, or
 /// Edge is installed.
 #[tokio::test]

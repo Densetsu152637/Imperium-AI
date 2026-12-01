@@ -67,16 +67,16 @@ def run_recorded(func, *args, **kwargs):
     return outcome, seen
 
 
-# --- Stage 2a: spawning workers, the string trap and measurements ---
+# --- spawning workers, the string trap and measurements ---
 
 SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 TESTS = os.path.dirname(os.path.abspath(__file__))
 WORKER_TIMEOUT = 120  # seconds for a worker to start and answer; CI runners are slow
 
-# The base interpreter: what production spawns (plan D3), not the venv's redirector.
+# The base interpreter: what production spawns, not the venv's redirector.
 BASE_PYTHON = getattr(sys, "_base_executable", None) or sys.executable
 
-# Measurements printed in the pytest summary, so CI logs record them per OS (stage 2a's outcome).
+# Measurements printed in the pytest summary, so CI logs record them.
 MEASUREMENTS: list[str] = []
 
 
@@ -149,7 +149,7 @@ def install_string_trap() -> None:
                 setattr(module, name, wrappers[name])
 
 
-# --- Stage 2b: pools over test workers ---
+# --- pools over test workers ---
 
 
 def make_spawner(script: str | None = None, *extra: str):
@@ -165,7 +165,7 @@ def make_spawner(script: str | None = None, *extra: str):
     return PosixSpawner(command=command, env=worker_env())
 
 
-# --- Stage 3: isolated (`-I`) processes and the corpus as tool calls ---
+# --- isolated (`-I`) processes and the corpus as tool calls ---
 
 
 def isolated_command(module: str) -> list[str]:
@@ -173,7 +173,7 @@ def isolated_command(module: str) -> list[str]:
 
     `-I` ignores `PYTHONPATH`, so a two-line bootstrap passed with `-c` puts `src` and the venv's
     `site-packages` on `sys.path` and runs the module with `runpy` (production reaches both
-    through a `.pth` file, stage 6). `-I` also ignores `PYTHONHASHSEED`, so every such process
+    through a `.pth` file). `-I` also ignores `PYTHONHASHSEED`, so every such process
     has its own random hash seed."""
     import sysconfig
 

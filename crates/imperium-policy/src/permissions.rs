@@ -493,7 +493,7 @@ static USER_ONLY_DIRS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec
 /// every time, a command line that names it asks every time ([`guard_commands_naming`]), and the
 /// question is marked `user_only` ([`user_only_call`]), so a harness answering for an agent must
 /// not answer it. The daemon uses it for `<data>/cloud/` (the Imperium Cloud account, the local
-/// caps, the catalogue: cloud plan 1.2). A process-wide list, like [`protect_dir`]'s.
+/// caps, the catalogue). A process-wide list, like [`protect_dir`]'s.
 pub fn protect_dir_for_user(dir: &std::path::Path) {
     register(&PROTECTED_DIRS, dir);
     register(&COMMAND_GUARDED_DIRS, dir);
@@ -2571,7 +2571,7 @@ mod tests {
         ));
     }
 
-    /// Imperium Cloud on the floor (cloud plan 1.2): signing in or out, changing the local caps
+    /// Imperium Cloud on the floor: signing in or out, changing the local caps
     /// and writing or deleting one of Imperium's own secrets through the CLI ask every time and
     /// are the user's alone to answer, and so is a write to `<data>/cloud/` or a command naming
     /// it. Reading the status or usage asks nothing.

@@ -108,7 +108,7 @@ impl RatioHost {
                 }
                 Ok(Value::unit())
             }
-            // `call_tool` answers `Unsupported` until dispatch (stage 3): no tool is had.
+            // `call_tool` answers `Unsupported` until dispatch: no tool is had.
             "tools.has" => Ok(Value::bool(false)),
             "model.window" => {
                 let named = arg(op, "model")

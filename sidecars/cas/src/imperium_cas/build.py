@@ -1,4 +1,4 @@
-"""The table builder (plan D1): a guarded syntax tree into SymPy objects.
+"""The table builder: a guarded syntax tree into SymPy objects.
 
 Nothing here parses text into code. A tree from `parse.py` that passed `guard.py` is built bottom
 up through fixed tables:
@@ -108,7 +108,7 @@ from .parse import (
     postorder,
 )
 
-# The assumptions `assume` may give a symbol (plan D6).
+# The assumptions `assume` may give a symbol.
 ASSUMPTIONS = frozenset(
     {
         "real",

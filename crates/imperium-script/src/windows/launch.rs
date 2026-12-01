@@ -1,4 +1,4 @@
-//! The confined launch (plan C1, "Windows"; assumption A3).
+//! The confined launch.
 //!
 //! In order, failing closed at every step (each error names its stage):
 //!
@@ -25,7 +25,7 @@
 //! 7. `handles`: the three pipe ends are duplicated into the suspended child (`DuplicateHandle`)
 //!    and written as its standard handles into its process parameters, where `GetStdHandle`
 //!    reads them. No handle the daemon holds is ever inheritable, so a process the daemon starts
-//!    meanwhile (a `run_command`) cannot inherit a pipe end (N6, review M1).
+//!    meanwhile (a `run_command`) cannot inherit a pipe end (found in review).
 //! 8. `assign`: the process joins the job while it is still suspended.
 //! 9. `resume`: only then does its thread start.
 //!
@@ -555,7 +555,7 @@ impl Pipes {
 
 /// The only variables the worker's environment holds. An AppContainer launch rewrites the folder
 /// variables to the container's own folders (under `%LOCALAPPDATA%\Packages\<name>\AC`) and
-/// fails with `ERROR_ENVVAR_NOT_FOUND` when the block lacks them, so an empty block (stage 1b) no
+/// fails with `ERROR_ENVVAR_NOT_FOUND` when the block lacks them, so an empty block no
 /// longer works. They name folders, not secrets; nothing else of the daemon's is passed.
 pub const CONTAINER_VARIABLES: [&str; 5] =
     ["APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "USERPROFILE"];
@@ -837,7 +837,7 @@ mod tests {
     /// worker's three pipe ends: the moment another thread's spawn would race it (review M1).
     /// Starts an unrelated child the way the rest of the daemon does (Rust's `Command`, which
     /// inherits every inheritable handle), suspended, and records which of `handles` it holds: a
-    /// handle it inherited has the same value and names the same object. Under stage 1b's launch,
+    /// handle it inherited has the same value and names the same object. Under the earlier launch,
     /// whose child ends were inheritable from their creation until the launch returned, it held
     /// all three.
     pub(super) fn before_create(handles: &[HANDLE]) {

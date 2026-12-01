@@ -1,4 +1,4 @@
-//! The interface the engine drives programs through (plan C3): [`ScriptRunner`] starts a program,
+//! The interface the engine drives programs through: [`ScriptRunner`] starts a program,
 //! [`ScriptProgram`] yields its events and takes the host's answers. The engine holds an
 //! `Arc<dyn ScriptRunner>`, so the traits are object-safe and return boxed futures.
 

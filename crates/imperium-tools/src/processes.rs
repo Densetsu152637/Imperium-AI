@@ -432,7 +432,7 @@ impl Processes {
         );
         out.push_str(&text);
         // A page of the output can cut an Imperium key in two at either edge: both halves are
-        // masked (cloud plan 1.2).
+        // masked.
         out.push_str(&imperium_api::mask_keys_in_window(
             &String::from_utf8_lossy(&bytes),
             start > 0,

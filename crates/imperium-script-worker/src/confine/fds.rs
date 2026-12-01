@@ -1,4 +1,4 @@
-//! Closing every descriptor the worker inherited beyond stdin, stdout and stderr (plan C1, F1).
+//! Closing every descriptor the worker inherited beyond stdin, stdout and stderr.
 //!
 //! The daemon keeps other descriptors that are not close-on-exec (a socket, a log file, a pipe
 //! of another run). A child inherits them, and after confinement a descriptor that is already

@@ -323,8 +323,7 @@ prompt tokens on each call of a small local model. With `harness.tool_loading` o
 offered a small **fixed** list instead (5,328 bytes in the same run) and reaches every other
 tool on demand. The setting is `auto`, `on` or `off` in `[harness]`
 ([10](10-configuration.md)); `auto` is on for an agent whose own model runs on this machine and
-follows the model at turn boundaries. It is `off` by default until the measurement of plan
-stage 5. With it off nothing changes: the tools sent are byte-identical to before and dispatch is
+follows the model at turn boundaries. It is `off` by default until it is measured. With it off nothing changes: the tools sent are byte-identical to before and dispatch is
 exactly as it was.
 
 **The list.** The core tools in their usual order, then `tool_search`, then `call_tool`. The core

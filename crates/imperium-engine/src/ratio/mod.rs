@@ -168,7 +168,7 @@ fn labelled_args(args: &[(Arc<str>, Value)]) -> bool {
     args.iter().any(|(_, v)| !v.scan().is_empty())
 }
 
-/// What stage 1 answers for a tool call: tools run only with dispatch (stage 3).
+/// What stage 1 answers for a tool call: tools run only with dispatch.
 fn no_tools(tool: &str) -> HostError {
     HostError::unsupported(format!(
         "`{tool}`: a Ratio program's tool calls run only with dispatch (RatioHost stage 3); no \

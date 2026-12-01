@@ -1,4 +1,4 @@
-//! A pull request to wake sessions for, shared by the stage 8 tests (`review_replies`,
+//! A pull request to wake sessions for, shared by the review tests (`review_replies`,
 //! `injection_corpus`): fake GitHub, real Git with a local bare repository as `origin` (the
 //! checkout's `origin` names the GitHub repository and `insteadOf` reaches the bare one), and a
 //! scripted model whose every answer reports 600 prompt and 400 completion tokens.

@@ -1,4 +1,4 @@
-"""The PID rule (plan D3): spawn the base interpreter, not the venv's `python`.
+"""The PID rule: spawn the base interpreter, not the venv's `python`.
 
 On Windows the venv's `python.exe` is a redirector that starts the base interpreter as a second
 process, so the PID the spawner holds is not the worker's. Production starts the base interpreter

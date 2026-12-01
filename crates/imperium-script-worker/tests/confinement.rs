@@ -1,4 +1,4 @@
-//! OS confinement of the worker, and that it fails closed (plan C1, stage 1 tests).
+//! OS confinement of the worker, and that it fails closed.
 
 mod common;
 
@@ -101,7 +101,7 @@ fn macos_worker_cannot_read_connect_spawn_or_reach_mach_services() {
     );
 }
 
-/// F1: a descriptor the daemon left open without close-on-exec is closed before confinement, so
+/// A descriptor the daemon left open without close-on-exec is closed before confinement, so
 /// `fstat` on it gives `EBADF` inside the worker. The probe first checks it really was open.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
@@ -116,7 +116,7 @@ fn an_inherited_descriptor_is_closed_before_the_worker_is_confined() {
     assert!(seen["confined"].contains("fds:"), "{seen:?}");
 }
 
-/// N1: the fallback loop (what an old kernel or a refused `close_range` gets) closes it too.
+/// The fallback loop (what an old kernel or a refused `close_range` gets) closes it too.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn the_fallback_descriptor_loop_closes_an_inherited_descriptor() {
@@ -129,7 +129,7 @@ fn the_fallback_descriptor_loop_closes_an_inherited_descriptor() {
     assert!(seen["confined"].contains("(loop)"), "{seen:?}");
 }
 
-/// N2: the seccomp filter lets `prlimit64` and `sched_getaffinity` ask only about the worker.
+/// The seccomp filter lets `prlimit64` and `sched_getaffinity` ask only about the worker.
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_prlimit_and_affinity_are_only_about_the_worker_itself() {
@@ -149,7 +149,7 @@ fn linux_prlimit_and_affinity_are_only_about_the_worker_itself() {
     assert!(affinity > 0, "{seen:?}");
 }
 
-/// F1, fail closed: when the sweep cannot be applied the worker exits before reading a request.
+/// When the sweep cannot be applied the worker exits before reading a request.
 #[cfg(unix)]
 #[test]
 fn the_worker_exits_when_the_descriptor_sweep_is_forced_to_fail() {
@@ -165,7 +165,7 @@ fn the_worker_exits_when_the_descriptor_sweep_is_forced_to_fail() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("fds"));
 }
 
-/// F10, at the process level: when a stage cannot be applied the worker exits before reading a
+/// When a stage cannot be applied the worker exits before reading a
 /// request, and says which stage.
 #[test]
 fn the_worker_exits_without_reading_when_confinement_fails() {
@@ -200,7 +200,7 @@ fn the_worker_exits_without_reading_when_confinement_fails() {
     );
 }
 
-/// F10, through the driver: no program runs and the reason names what failed.
+/// No program runs and the reason names what failed.
 #[cfg(unix)]
 #[tokio::test]
 async fn no_program_runs_when_confinement_is_forced_to_fail() {
@@ -225,7 +225,7 @@ async fn no_program_runs_when_confinement_is_forced_to_fail() {
     assert!(common::launcher().check().await.is_ok());
 }
 
-/// F10 on Windows: every stage of the daemon's confined launch, and each of the worker's own
+/// Every stage of the daemon's confined launch, and each of the worker's own
 /// checks, fails closed. No program runs, the reason names the stage, and the slot is returned.
 #[cfg(windows)]
 #[tokio::test]

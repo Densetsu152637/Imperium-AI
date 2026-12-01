@@ -1,4 +1,4 @@
-"""The eleven tools of plan D6, as the worker runs them.
+"""The eleven tools, as the worker runs them.
 
 A request is `{"tool": <name>, "args": {...}}`; the front checked `args` against the tool's input
 schema, and every name is checked again here by the builder. Each tool parses, guards and builds
@@ -50,12 +50,12 @@ from .build import SYMPY_ERRORS, Builder, MathError, checked_name, refuse
 from .format import OUTPUT_CAP, result
 from .guard import MAX_TERMS
 
-EQUAL_SEED = 20261126  # `equal`'s random points (D6): fixed, so results are reproducible
+EQUAL_SEED = 20261126  # `equal`'s random points: fixed, so results are reproducible
 EQUAL_POINTS = 10
 EQUAL_DIGITS = 30
 EQUAL_TOLERANCE = Rational(1, 10**20)
 FACTOR_DIGITS = 100  # `factor` of an integer: at most this many digits
-LIMIT_DIRECTIONS = {"+": "+", "-": "-", "both": "+-"}  # D6's names to SymPy's `dir`
+LIMIT_DIRECTIONS = {"+": "+", "-": "-", "both": "+-"}  # the tools' names to SymPy's `dir`
 # The tools that may multiply out powers and products get the guard's expansion estimate
 # (`guard.check_expansion`); `differentiate` and `evaluate` do not expand. `expand`, whose
 # result is the expanded form, is also refused when that form would be over twice the output

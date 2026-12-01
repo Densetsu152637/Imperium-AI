@@ -101,7 +101,7 @@ fn main() -> std::process::ExitCode {
         "spawn",
         denied(std::process::Command::new(&me).arg("--noop").status()),
     );
-    // A process outside the job: the job must not allow breakaway (N1).
+    // A process outside the job: the job must not allow breakaway.
     report("breakaway", breakaway(&me));
     report("job_breakaway_ok", job_allows_breakaway());
     report("strict_handles", strict_handles());

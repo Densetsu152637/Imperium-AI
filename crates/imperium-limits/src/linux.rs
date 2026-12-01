@@ -1,4 +1,4 @@
-//! Linux: a cgroup per unit in a delegated subtree, or rlimits and a tree poll (plan L3).
+//! Linux: a cgroup per unit in a delegated subtree, or rlimits and a tree poll.
 //!
 //! Every unit starts through the launcher ([`crate::launcher`]), in its own process group. With
 //! a subtree the launcher joins the unit's cgroup before `exec`: the kernel enforces
@@ -28,7 +28,7 @@ use crate::{
 
 /// How often a cgroup unit is sampled for its peaks.
 const CGROUP_SAMPLE: Duration = Duration::from_millis(100);
-/// How often the fallback polls a unit's tree (L3).
+/// How often the fallback polls a unit's tree.
 const POLL: Duration = Duration::from_millis(250);
 /// How much an unconfined unit's OOM score is raised in the fallback.
 const OOM_ADJ: i32 = 500;
@@ -126,7 +126,7 @@ impl Limits {
             .args(&self.launcher.args)
             .arg("--class")
             .arg(spec.class.as_str());
-        // Terminal and model units sit outside the total (S2, L6).
+        // Terminal and model units sit outside the total.
         let in_total = !matches!(spec.class, Class::Terminal | Class::Model);
         let cgroup = match &self.mode {
             Mode::Cgroup(tree) => {
@@ -483,7 +483,7 @@ impl Monitor {
             }
             Kind::Fallback { pgid } => {
                 // The leader is reaped, so ids could in principle be reused: each member is
-                // signalled through a pidfd whose start time still matches (L3).
+                // signalled through a pidfd whose start time still matches.
                 let pgid = *pgid;
                 for _ in 0..50 {
                     let members = self.members(pgid);

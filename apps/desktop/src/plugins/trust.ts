@@ -116,7 +116,7 @@ export const isUpToDate = (preview: PluginPreview): boolean => !!preview.install
 export const needsApproval = (preview: PluginPreview): boolean =>
   preview.hooks.length > 0 || preview.servers.length > 0 || preview.source_kind === "folder" || preview.source_kind === "skill";
 
-/** The reason a platform cannot approve at all, or null. Windows counts no approval before signed releases (U7). */
+/** The reason a platform cannot approve at all, or null. Windows counts no approval before signed releases. */
 export function platformReason(userAgent: string): string | null {
   return /windows/i.test(userAgent) ? "Approvals do not count on Windows until signed releases. The plugin stays withheld." : null;
 }

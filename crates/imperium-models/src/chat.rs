@@ -448,7 +448,7 @@ pub(crate) fn merge_extra(body: &mut serde_json::Value, extra: &serde_json::Valu
 /// The JSON body of a streamed chat completion request.
 /// The messages in their wire shape, with every Imperium key in any text masked: a key in a user
 /// prompt, a hook's context, an instruction file or a tool's result never reaches a model, of
-/// any provider (cloud plan 1.2). Masked once here, at the request, whatever put it there.
+/// any provider. Masked once here, at the request, whatever put it there.
 fn masked_messages(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
     fn mask(value: &mut serde_json::Value) {
         match value {

@@ -1,10 +1,10 @@
-//! Windows: nested Job Objects, assigned while suspended (plan L2).
+//! Windows: nested Job Objects, assigned while suspended.
 //!
 //! The hierarchy is `total → session → unit` (a unit with no session sits under the total, and
 //! terminal and model units under nothing of ours). A job is nested by the first process
 //! assigned to it, under the job that process is in at that moment, so every spawn assigns in
 //! that order. The process is created suspended, assigned, and only then is its one thread
-//! (found with a Toolhelp thread snapshot, assumption A3) resumed. Any failure ends it before it
+//! (found with a Toolhelp thread snapshot) resumed. Any failure ends it before it
 //! runs.
 //!
 //! One completion port gets every job's messages. A memory limit on Windows makes allocations
@@ -646,7 +646,7 @@ impl Prepared {
             key,
             fail_at,
         } = self;
-        // Terminal and model units sit outside the total (S2, L6).
+        // Terminal and model units sit outside the total.
         let in_total = !matches!(spec.class, Class::Terminal | Class::Model);
         let session = match (&spec.session, in_total) {
             (Some(name), true) => Some(inner.session(name)?),
@@ -739,7 +739,7 @@ fn duplicate(process: HANDLE) -> io::Result<Handle> {
 }
 
 /// Resumes the suspended process `pid`: finds its threads with a Toolhelp snapshot, insists
-/// there is exactly one (A3), and resumes it. Returns how long the snapshot and its walk took.
+/// there is exactly one, and resumes it. Returns how long the snapshot and its walk took.
 fn resume(pid: u32) -> Result<Duration, LimitError> {
     let start = Instant::now();
     let threads = threads_of(pid).map_err(|err| LimitError::new("resume", err))?;
@@ -884,7 +884,7 @@ impl Monitor {
 
 /// Test support: commits `bytes` of pagefile-backed section memory (`CreateFileMapping` on
 /// `INVALID_HANDLE_VALUE`) and touches every page, so the `alloc --section` probe can see whether
-/// a job's memory limit counts it (L15). The mapping is leaked on purpose.
+/// a job's memory limit counts it. The mapping is leaked on purpose.
 ///
 /// # Errors
 /// When the section cannot be created or mapped (as when a job limit refuses it).

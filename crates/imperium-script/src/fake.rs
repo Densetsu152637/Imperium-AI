@@ -1,4 +1,4 @@
-//! A runner that replays scripted events, for the engine's tests (plan C3). It can send what a
+//! A runner that replays scripted events, for the engine's tests. It can send what a
 //! real worker never would (a call for a name it never looked up, a call through a forged
 //! handle, a silent worker), records every answer the host gives, and holds the host to the same
 //! rules as the real driver: one answer per suspension, nothing after the end.

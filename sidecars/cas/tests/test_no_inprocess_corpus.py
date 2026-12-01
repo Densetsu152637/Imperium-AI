@@ -91,7 +91,7 @@ def test_the_check_catches_in_process_corpus_runs():
 
 # --- Every input the test process hands to a handler is known to be small ---
 
-SMALL_DIGITS = 25_000  # the stage 1 estimate of a result's digits
+SMALL_DIGITS = 25_000  # the estimate of a result's digits
 SMALL_TERMS = 2_000  # the expansion estimate
 SMALL_SIDE = 6  # rows and columns of a matrix literal
 

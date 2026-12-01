@@ -1,4 +1,4 @@
-//! The driver's event allowlist against a worker that speaks the protocol wrongly (plan C3, F7),
+//! The driver's event allowlist against a worker that speaks the protocol wrongly,
 //! on every OS. The worker's own loop never sends these events (src/serve.rs); a misbehaving test
 //! worker does.
 
@@ -104,7 +104,7 @@ async fn an_unanswered_call_ends_the_program_when_the_next_event_is_asked_for() 
     assert!(run.resume_error("late").await.is_err());
 }
 
-/// F3: a worker that never sends an event is cut at the caller's wall deadline, not at the much
+/// A worker that never sends an event is cut at the caller's wall deadline, not at the much
 /// longer `request_timeout`.
 #[tokio::test]
 async fn the_wall_deadline_cuts_a_wait_shorter_than_the_request_timeout() {
