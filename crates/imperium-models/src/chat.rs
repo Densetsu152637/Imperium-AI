@@ -394,7 +394,7 @@ pub async fn stream_chat_deltas(
         let body = response.text().await.unwrap_or_default();
         return Err(ModelError::Status {
             status: status.as_u16(),
-            body: body.chars().take(2000).collect(),
+            body: imperium_api::mask_keys(&body).chars().take(2000).collect(),
             retry_after_s,
         });
     }
@@ -446,10 +446,36 @@ pub(crate) fn merge_extra(body: &mut serde_json::Value, extra: &serde_json::Valu
 }
 
 /// The JSON body of a streamed chat completion request.
+/// The messages in their wire shape, with every Imperium key in any text masked: a key in a user
+/// prompt, a hook's context, an instruction file or a tool's result never reaches a model, of
+/// any provider (cloud plan 1.2). Masked once here, at the request, whatever put it there.
+fn masked_messages(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+    fn mask(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::String(text) => {
+                if let std::borrow::Cow::Owned(masked) = imperium_api::mask_keys(text) {
+                    *text = masked;
+                }
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(mask),
+            serde_json::Value::Object(fields) => fields.values_mut().for_each(mask),
+            _ => {}
+        }
+    }
+    messages
+        .iter()
+        .map(|message| {
+            let mut wire = message.to_wire();
+            mask(&mut wire);
+            wire
+        })
+        .collect()
+}
+
 pub(crate) fn request_body(request: ChatRequest<'_>, style: ReasoningStyle) -> serde_json::Value {
     let mut body = json!({
         "model": request.model,
-        "messages": request.messages.iter().map(ChatMessage::to_wire).collect::<Vec<_>>(),
+        "messages": masked_messages(request.messages),
         "stream": true,
         "stream_options": { "include_usage": true },
     });

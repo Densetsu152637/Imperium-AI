@@ -8,6 +8,8 @@ repository.workspace = true
 description = "Shared types and traits for Imperium crates: chat messages, tool specs, usage and pricing, the local-model and tool-provider interfaces, and Markdown front matter"
 
 [dependencies]
+# The Imperium key format, so text cut short never carries part of a key unmasked.
+imperium-cloud-api = { path = "../imperium-cloud-api" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 

@@ -2637,6 +2637,7 @@ dependencies = [
 name = "imperium-api"
 version = "0.2.0"
 dependencies = [
+ "imperium-cloud-api",
  "serde",
  "serde_json",
  "tempfile",

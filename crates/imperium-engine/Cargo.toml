@@ -11,6 +11,8 @@ description = "Imperium sessions and the agent loop"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 getrandom = "0.4.3"
 imperium-api = { version = "0.2.0", path = "../imperium-api" }
+# The Imperium key format, to mask a key wherever it would enter a transcript.
+imperium-cloud-api = { path = "../imperium-cloud-api" }
 imperium-config = { version = "0.2.0", path = "../imperium-config" }
 imperium-extensions = { version = "0.2.0", path = "../imperium-extensions" }
 imperium-media = { version = "0.2.0", path = "../imperium-media" }
@@ -43,7 +45,6 @@ axum = "0.8.9"
 base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 imperium-api = { path = "../imperium-api", features = ["cloud-test-origins"] }
-imperium-cloud-api = { path = "../imperium-cloud-api" }
 imperium-cloud-fake = { path = "../imperium-cloud-fake" }
 imperium-config = { path = "../imperium-config" }
 imperium-engine = { path = ".", features = ["testing"] }
