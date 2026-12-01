@@ -13,6 +13,8 @@
 //! - the Connectors window's changes (`mcp.save`, `mcp.install`, `mcp.set_enabled`, `mcp.remove`,
 //!   `mcp.test`, `mcp.login`, `mcp.logout`): a connector is a command the daemon runs or a URL it
 //!   sends a keychain secret to;
+//! - the Imperium Cloud model picker's add of a catalogue model to the model table
+//!   (`cloud.add_model`): a paid model is reached only through a row the user made;
 //! - a plugin's secrets (`plugins.set_secret`, `plugins.delete_secret`);
 //! - every answer or change that approves, escalates or widens what agents may do: allowing a
 //!   permission request (`session.respond`), answering an agent's questions (`session.answer`),
@@ -44,7 +46,7 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, local_endpoint, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 40] = [
+const METHODS: [&str; 41] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
@@ -85,6 +87,7 @@ const METHODS: [&str; 40] = [
     "initiative.start",
     "schedules.run",
     "projects.message",
+    "cloud.add_model",
 ];
 /// How long the daemon may take to answer (it starts the work and answers at once).
 const LIMIT: Duration = Duration::from_secs(60);
