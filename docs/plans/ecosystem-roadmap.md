@@ -1,6 +1,6 @@
 # Plan: Imperium ecosystem roadmap
 
-Revision: 2026-12-01, revision 3 (Princeps last: the training hold decision; revision 2 added the track order and full item list; revision 1 at `7b6db6a7` was six
+Revision: 2026-12-01, revision 4 (small-model improvements from Imperium-Research `docs/separating-reasoning-and-knowledge/` added to tracks 1 and 2; revision 3: Princeps last, the training hold decision; revision 2 added the track order and full item list; revision 1 at `7b6db6a7` was six
 interleaved phases). Covers Ratio (the harness language), the Emperor, Consul and worker
 harnesses, the Imperium app (Imperium-AI, including RatioHost), Imperium Cloud (Imperium-Cloud
 and the app's client side), and Princeps (Imperium-Models and Imperium-Research). Imperium-Nursery
@@ -45,7 +45,7 @@ Status words: **done**, **in progress** (merged part or open PR), **planned**, *
 | # | Track | Done | Remaining, in short | Long pole |
 | --- | --- | --- | --- | --- |
 | 1 | Ratio | Stages 1 to 12, C, Ratio parts of 21 and 23; slices P0 to P2b, D4, F, Q2, T, R; v0.5.2 | Slices D, E, C, X, S; host API requests; stage L; joint review (24); 1.0 freeze; optional 27, 28 | Stage 24 waits on RatioHost |
-| 2 | Harnesses | Designs, five packages pass `ratio check`, scripted tests, H2 overlay baseline, H1c set | Pin v0.5.2, #383, fix the H2 gate failure, run Emperor and workers for real, H1 to H6 and worker evals, R1 and R3 baselines, freeze and hand off prompts | RatioHost stages 2 to 6 and 13, sandbox and caps (pulled forward) |
+| 2 | Harnesses | Designs, five packages pass `ratio check`, scripted tests, H2 overlay baseline, H1c set | Pin v0.5.2, #383, fix the H2 gate failure, run Emperor and workers for real, H1 to H6 and worker evals, R1 and R3 baselines, freeze and hand off prompts | RatioHost stages 2 to 7 and 13, sandbox and caps (pulled forward) |
 | 3 | App | Phases 0 to 11 (9 to 11 in part); items 1 to 53, 56, 57, 60 | RatioHost remainder, caps, sandbox, permissions, browser, panes, editor, CAS, code mode, server package, search, signing, 1.0 | Joint review and 1.0 |
 | 4 | Cloud | App C1 to C3; cloud K0 (part), K1.0, K1.A | K1.B to K1.D, K2 to K9, C4 to C7, relay R0 to R9, business and legal | Business and legal items gate the paid launch |
 | 5 | Princeps | Speed gate, 20B-token data, SFT sets, `ncm-server`, app `ncm:` backend (#335) | Training crate, local tests, block tokenizer, 250M pretrain and fine-tune, evals, publish, 1B | One RTX 5080; starts only after tracks 1 to 4 are finished |
@@ -60,13 +60,19 @@ handled under [order conflicts](#order-conflicts).
 
 | ID | Item | Scope | Status | Depends on |
 | --- | --- | --- | --- | --- |
-| R-D | Slice D: constrained decoding, typed taped `count_tokens` | `structured` and `logprobs` on the card, `GenOpts.decoding`; `HOST_API_VERSION` 4, TAPE 5, draft 0.35 | in progress: Ratio #42 | Slice R (done). The app adapts to HOST_API 4 in RH-2 |
+| R-D | Slice D: constrained decoding, typed taped `count_tokens` | `structured` and `logprobs` on the card, `GenOpts.decoding`; `HOST_API_VERSION` 4, TAPE 5, draft 0.35 | done: Ratio #42 (`4653bfd`) | Slice R (done). The app adapts to HOST_API 4 in RH-2, after R-REL |
+| R-REL | Ratio release carrying HOST_API 4 (Slice D) | tag the next Ratio release (v0.6.0 or as the release process names it) so the host and harnesses can pin it; the owner creates or approves tags | planned | R-D (done) |
 | R-API | Host API requests | (a) public prompt render function (RatioHost stage 2); (b) list a package's constant text values (O3: `--print-prompt`, Princeps hand-off); (c) a turn's full change set, so the final-diff gate in #383 sees command, subagent and MCP edits; (d) epoch in the seal domain | planned, not yet in Ratio's roadmap | none on the Ratio side |
-| R-E | Slice E: scored suites (TS-4, TS-5) | `ratio eval`, `RunRecord`, baseline comparison; no trait or tape change | planned | Slice T (done). App side: RH-LC |
+| R-E | Slice E: scored suites (TS-4, TS-5) | the remainder after Slice T built the engine: full text reports, scorer-in-package refusal, conformance suites; no trait or tape change | in progress: Ratio #43 | Slice T (done). App side: RH-LC |
 | R-C | Slice C: context budgets | `model.fit`, `prioritize`, the `fit` event; TAPE 6 | planned | R-D. App side: RH-LC (deterministic counts) |
-| R-X | Slice X: dynamic few-shot examples | pools, selection, `select` event; TAPE 7 | planned | R-C. App side: RH-LC (`embed`) |
+| R-X | Slice X: dynamic few-shot examples | pools, selection, `select` event; TAPE 7; **verified pools**: an example enters a pool only with a passed check report, and clean ("nothing wrong") examples are allowed | planned | R-C. App side: RH-LC (`embed`) |
+| R-G1 | Slice G: quote-checked extraction (`Quoted<T>`) | `{ value, quote }` mode for `model.extract` and `model.generate_as`; Ratio checks the quote is a whitespace-normalised substring of the input and drops or repairs a failing field | planned (new) | R-D |
+| R-G2 | Slice G: `think.answer_from` and `Passage` | numbered passages in; `{ answer, cites, quotes }` or `insufficient` out, ids and quotes checked by Ratio; retrieved passages become capped priority sections under `model.fit` | planned (new) | R-G1, R-C |
+| R-F | Slice F: `think.formalise` and `Computed<T>` | the model emits a typed formal object (expression, SQL, regex, constraint); a Ratio function or MCP solver evaluates it, structured errors go back for at most n repairs; a `Computed<T>` label that accept and `ok` gates can require | planned (new) | R-D; solver through `tools.mcp_call` (CAS server, item 62) or Ratio-local |
+| R-NL | `think.needs_lookup` (slice R follow-up) | knowledge-gap probe from closed-book sample agreement (`think.uncertainty`) and optional `generate_rated` confidence; feeds `model.cascade` or a lookup | planned (new) | Slice R (done) |
+| R-TC | Hard thinking cap on local backends | `budget_tokens` is ignored where a backend lacks it today; the host enforces the cap, or the default becomes `think.steps(visible: false)` with a step limit | planned (new) | R-C; RH-2 must carry the cap in its request seam (an RH-2 deliverable) |
 | R-S | Slice S: `priority n` and `examples` sugar | syntax over C and X | planned | R-C, R-X |
-| R-L | Stage L: `ratio lint` | style and suspicious-pattern rules, lint codes, conformance dir | planned, scope not written | final grammar (after R-S); the language-ready notice (not recorded as sent) |
+| R-L | Stage L: `ratio lint` | style and suspicious-pattern rules, lint codes, conformance dir; includes a rule warning when a model-stated number or boolean feeds an accept decision without `Computed<T>` (R-F) | planned, scope not written | final grammar (after R-S); the language-ready notice (not recorded as sent) |
 | R-24 | Stage 24: joint security review and hardening | independent review across Ratio and the host, fuzzing, limit tests, measured default limits; decides whether `ratio.enabled` defaults to true | blocked | RatioHost stages 1 to 13; runs as RH-14 |
 | R-1.0 | Ratio 1.0 API freeze | freeze `HOST_API_VERSION`, `TAPE_VERSION`, `IR_VERSION` until 2.0 | planned | R-24 |
 | R-27 | Stage 27 (optional): resume by replay | resume an entry from a tape | optional | pairs with RatioHost stage 16 |
@@ -89,25 +95,29 @@ These app items are prerequisites of harness work and are done before any other 
 | ID | Item | Scope | Status | Unblocks |
 | --- | --- | --- | --- | --- |
 | A0 | Consolidate and release | merge #386, #383, #373, #156, dependabot #344 and #345; promote `experimental` to `main` as 0.3.0 (RatioHost stage 2 starts after it) | planned | everything below |
-| RH-2 | [RatioHost](ratio-host.md) stage 2: conversations | `Host::chat`, `main_system`, deadlines, request seam (`response_format`, `tool_choice`, logprobs), harness agents, native-loop re-baseline; adopt HOST_API 4 | planned | H-run, H1a/b; needs R-D and R-API(a) |
+| RH-2 | [RatioHost](ratio-host.md) stage 2: conversations | `Host::chat`, `main_system`, deadlines, request seam (`response_format`, `tool_choice`, logprobs), harness agents, native-loop re-baseline; adopt HOST_API 4 | planned | H-run, H1a/b; needs R-REL (which carries R-D) and R-API(a) |
 | HS | [Headless sandbox](headless-sandbox.md) stages 2 to 4 | throwaway core, Linux bwrap, headless runs commands only in the sandbox | planned (stage 1 done, #375) | RH-3, unattended evals |
 | CAP | [Resource caps](resource-caps.md) stages 2 and 3 | daemon cgroup, settings, capped script launcher, command caps | planned (stage 1 done, #337) | unattended evals at scale (R1, W-evals) |
 | RH-3 | RatioHost stage 3: dispatch | dispatch on any conversation, `CallScope`, structured outcomes, drain clamps; milestone `--harness emperor` headless | planned | H1c, H4 |
 | RH-4 | RatioHost stage 4: profiles and selection | `--harness`, `[harness]` and `[ratio]` settings, `--print-prompt --harness`, `harnesses.list`/`check`; carries the [Princeps](princeps-local-model.md) stage 4 profile mechanics if D-prof agrees | planned | H2b, H3, H-hand; needs R-API(b) |
+| MODE | Chat and work modes (owner request 2026-12-01) | every session has a mode. **Chat** runs the built-in `native` harness (defined in the [RatioHost plan](ratio-host.md)): the model's default behaviour with no Ratio harness, but every MCP server, hook, tool, skill, plugin and permission rule the session would otherwise have. Because chat mode needs it, `native` stays selectable permanently rather than for one release after the default switch (RH-15's text changes accordingly, landing independently). **Work**: the selected harness profile drives the loop (Emperor root, Consul critic, workers). Switch per session (`--mode chat\|work`, `/mode`, a composer toggle), taking effect at the next turn and recorded in the journal; headless runs, schedules and environment agents state their mode. RH-15's default switch to `std:default` applies to work mode only. Work mode needs `ratio.enabled = true` (default false until RH-14) | planned (new) | RH-4 (harness selection and profiles); decision D-mode. RH-15 keeps `native` independently (its row) |
 | RH-5 | RatioHost stage 5: headless eval surface | complete eval flags, `imperium harness replay`, `--ratio-tape-mode` | planned | H2b, all scored evals |
 | RH-LC | App side of Ratio slices E, C and X (no RatioHost stage carries it yet) | `imperium run --suite --jobs --baseline`; deterministic token counts per text and model; `embed` through `POST /embeddings` | planned, **needs a RatioHost stage** | R-E, R-C, R-X; after RH-5 |
 | SAMP | Per-call sampling from a harness | sampling settings per model call | requested, not confirmed; lands with RH-2 or RH-4 (inferred) | H6 |
 | RH-6 | RatioHost stage 6: worker harnesses as subagents | per-subagent harness selection (item 58), `spawn_agent` `harness` argument, `@task` entries | planned | W-evals |
+| RH-7 | RatioHost stage 7: memory and session built-ins (needs stage 3 and #373, which A0 merges) | `memory.propose` and session state for harnesses | planned | W2 |
 | RH-13 | RatioHost stage 13: parity suite and built-in packages | parity suite on every PR; `std:consul_escalation` and the item 64 scenarios; depends on stages 5 and 6 | planned | H5, R-24 |
 
 ### Harness items
 
 | ID | Item | Scope | Status | Depends on |
 | --- | --- | --- | --- | --- |
-| H-pin | Pin Ratio v0.5.2 | `harnesses/RATIO_REV` | in progress: #386 | none |
+| H-pin | Pin Ratio v0.5.2, then the R-REL release | `harnesses/RATIO_REV` | in progress: #386 (v0.5.2) | R-REL for the second pin |
 | H-383 | Stop rules, improvement pass, final-diff gate, worker return contract | | in progress: #383 | R-API(c) for full gate coverage |
 | H-test | Harness `test` blocks under `ratio test` | adopt Slice T | planned | H-pin |
-| H2-fix | Make Consul pass the H2 gate | first run (2026-11-30) failed: recall 0.52 to 0.55 against 0.80, false findings about 0.6 against 0.15, 38% of runs incomplete; fix `reproduce`, cut false findings, rerun with thinking on | planned | H-383 |
+| C1 | Consul: deterministic `reproduce` | `reproduce` caused 53 of the 92 H2 failures; its `Arithmetic` schema asks the model for `Float` operands (`consul/methods.ratio:221`). Ratio finds `a op b = c` with a regex, the model copies only quoted strings, and Ratio parses them with `text.parse_float`; other methods stay fail-closed | planned (new) | R-G1 (a local quote check suffices before it) |
+| C2 | Consul: quote-anchored findings | a `quote` field on `RawFinding`; findings whose quote is not in the artifact are dropped; a `think.verify` pass per finding against its quote; absence defects go through the deterministic granularity check | planned (new) | R-G1 |
+| H2-fix | Make Consul pass the H2 gate | first run (2026-11-30) failed: recall 0.52 to 0.55 against 0.80, false findings about 0.6 against 0.15, 38% of runs incomplete; fix `reproduce`, cut false findings, rerun with thinking on | planned | H-383, C1, C2 |
 | H-run | Emperor and workers run in Imperium | loops need conversations and dispatch | blocked | RH-2, RH-3 |
 | H1a/b | Emperor against `std:default` on pilot sets (72 and 135 items) | regression check | planned | RH-2, RH-3 |
 | H1c | Emperor against stock on 64 delegation tasks | pass rate, tokens per pass | planned | RH-3, HS |
@@ -116,8 +126,15 @@ These app items are prerequisites of harness work and are done before any other 
 | H4 | Plan-gate delta reviews converge (90% or more) | target | planned | H1c |
 | H5 | `std:consul_escalation` against `std:default` subagents | report | planned | RH-13 |
 | H6 | Sampling settings against all-greedy | report, then adopt | planned | SAMP |
+| C3 | Consul: agreement filter | sample each noisy model-pass method 3 times and keep acceptance-changing findings agreed by at least 2 of 3 (`think.self_consistency`); about 3x tokens, so only the methods H2b shows to be noisy | planned (new) | H2b |
+| C4 | Consul: clean-artifact shots | about one H2 task in six is clean; add verified clean examples so Consul learns to report nothing | planned (new) | R-X (verified pools) |
+| E1 | Emperor: typed goals and checks | `Goal { statement, check }` with a runnable check; the harness, not role text, decides the stop rule | planned (new) | RH-3 |
+| E2 | Emperor: fact requests | plan steps carry `needs: [FactRequest]`; code dispatches `lookup` or `web_search` and injects numbered passages through `answer_from`; factual claims in final answers go through Consul grounding against the turn's tool results | planned (new) | R-G2, RH-3; item 69 (`lookup`, app track) or `web_search` until then |
+| E3 | Emperor: closed-book guard | `needs_lookup` plus `model.cascade`, otherwise answer "unknown" | planned (new) | R-NL, RH-2 |
+| W1 | Quaestor: solver setting | generalise the `calculator` setting to `solver` through `formalise` (CAS MCP), keeping the Ratio-local fallback | planned (new) | R-F, RH-6; item 62 for the CAS path (Ratio-local until then) |
+| W2 | Aedile: best-of-N with the check as verifier, and lessons | after two failed `Check:` runs, fork and sample 3 candidate fixes with the check picking; on `ok`, `memory.propose` a `think.reflect` lesson | planned (new) | RH-6, RH-7 (pulled forward), isolated worktrees |
 | W-sets | New worker eval sets | Apparitor scripted set; Quaestor audit set against the ledger (neither exists yet) | planned | none |
-| W-evals | Worker evals: Aedile, Apparitor, Quaestor | per the worker-harnesses design | planned | RH-6, W-sets, CAP |
+| W-evals | Worker evals: Aedile, Apparitor, Quaestor | per the worker-harnesses design | planned | RH-6, W-sets, CAP, W1, W2 |
 | R1 | Research R1: broad out-of-the-box eval (the baseline Princeps must beat) | 100+ areas, arms `plain`, `rag`, `imperium`; sandbox-only headless commands | queued | HS, CAP, RH-5 |
 | R3 | Research R3: smaller-model sweep | 1B, 500M, 100M, plus 2B and 4B | queued | R1 |
 | H-freeze | Freeze prompts, tool sets and sampling | tag the frozen harness prompts with hashes against a pinned, released Ratio tag (not Ratio 1.0, so the freeze does not wait for the joint review) | planned | H1 to H6, W-evals |
@@ -143,10 +160,10 @@ their cap units, sandbox or permission seam.
 
 | ID | Item | Status | Depends on |
 | --- | --- | --- | --- |
-| RH-7 to RH-10 | RatioHost stages 7 to 10: memory and session built-ins; context and tool built-ins; floor and plugin gates; authored and offered harnesses | planned | RH-6 |
+| RH-8 to RH-10 | RatioHost stages 8 to 10: context and tool built-ins; floor and plugin gates; authored and offered harnesses | planned | RH-6 |
 | RH-12 | RatioHost stage 12: security clients and the live view | planned | RH-4, RH-10 |
 | RH-14 | Joint security review (Ratio stage 24, R-24) | blocked | RatioHost stages 1 to 13 |
-| RH-15 | Remaining clients and the default switch to `std:default` | planned | RH-14, one release of opt-in use |
+| RH-15 | Remaining clients and the default switch to `std:default` (work mode only; `native` stays as chat mode permanently, so `ratio-host.md` stage 15 and the parity suite are revised; see MODE) | planned | RH-14, one release of opt-in use |
 | RH-16 | Resume by replay (optional) | optional | R-27 |
 | P-5 | [Princeps plan](princeps-local-model.md) stage 5: escalation hook point (rejection ledger, `agent_rejected`, `EscalationHook`, user-only binding) | planned | RH-4 |
 | 64 | Consul escalation workflow (no plan file yet) | planned | RH-13, P-5 |
@@ -317,7 +334,7 @@ verified hashes.
 
 Where the owner's order meets a hard dependency, and how this plan resolves each:
 
-1. **Harnesses need app code.** H-run and every harness eval need RatioHost stages 2 to 6 and 13,
+1. **Harnesses need app code.** H-run and every harness eval need RatioHost stages 2 to 7 and 13,
    the headless sandbox and resource-cap stages 2 and 3. Resolved: pulled into track 2, ahead of all
    other app work.
 2. **Ratio's stage 24 needs app code.** The joint review needs RatioHost stages 1 to 13. Resolved:
@@ -344,6 +361,7 @@ Where the owner's order meets a hard dependency, and how this plan resolves each
 | ID | Decision | Blocks | Recommendation |
 | --- | --- | --- | --- |
 | N-hold | What lifts the NCM training hold | all of track 5 | **Decided 2026-12-01:** every item in tracks 1 to 4 finished, the cloud platform included |
+| D-mode | Default mode for new interactive sessions, and for headless runs, schedules and environment agents | MODE | Chat for interactive sessions. Headless runs, schedules and environment agents default to chat (`native`) until the user enables Ratio (`ratio.enabled`, default false until RH-14), then to work; scored baselines such as R1 state their mode explicitly |
 | D-prof | Which plan owns profile selection | RH-4, Princeps stage 4 | RatioHost stage 4, with `--profile` as an alias |
 | Q9 | Whether code mode may call harnesses (Ratio stage 28) | R-28 | Option B, after code mode's security review |
 | D-gpu | Weekly GPU hours for training (one RTX 5080 shared with evals) | N-4, N-1B | A fixed weekly block |
