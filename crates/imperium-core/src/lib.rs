@@ -13,6 +13,8 @@ mod browser_control;
 mod budgets;
 pub use budgets::{CallGate, CallUsage};
 mod checkpoints;
+mod cloud;
+pub use cloud::{Cloud, OpenUrl, Redacting, SystemBrowser};
 pub mod code_mode;
 mod config;
 mod config_changes;

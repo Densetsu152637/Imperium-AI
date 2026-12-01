@@ -257,6 +257,11 @@ impl FakeCloud {
             .collect()
     }
 
+    /// How many keys the sign-in flows have minted (the test key is not counted).
+    pub fn minted_keys(&self) -> u64 {
+        self.w().minted
+    }
+
     /// Whether `key` is currently accepted (minted by a flow and not revoked, or the test key).
     pub fn key_is_active(&self, key: &ApiKey) -> bool {
         self.w().keys.contains_key(key.expose_secret())

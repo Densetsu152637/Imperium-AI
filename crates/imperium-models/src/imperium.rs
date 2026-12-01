@@ -276,7 +276,7 @@ impl ImperiumClient {
                 (status, _) => {
                     return Err(ModelError::Status {
                         status,
-                        body: text.chars().take(2000).collect(),
+                        body: imperium_api::mask_keys(&text).chars().take(2000).collect(),
                         retry_after_s: wait,
                     });
                 }

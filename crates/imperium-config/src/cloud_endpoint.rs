@@ -26,7 +26,10 @@ use std::collections::BTreeMap;
 
 use imperium_api::cloud_host;
 
-use crate::{CLOUD_KEY_SECRET, EndpointSettings, SecretName, reserved_secret};
+use toml_edit::{InlineTable, Item, Table, value};
+
+use crate::registry::edit_user_file;
+use crate::{CLOUD_KEY_SECRET, EndpointSettings, Paths, SecretName, SetError, reserved_secret};
 
 /// The only id an endpoint of kind [`IMPERIUM_KIND`] may have.
 pub const IMPERIUM_ENDPOINT: &str = "imperium";
@@ -80,6 +83,72 @@ pub fn endpoint_key_secret(
         Some(reference) => Ok(Some(reference.secret.clone())),
         None => Ok(None),
     }
+}
+
+/// Writes `[endpoints.imperium]` as sign-in leaves it: `kind = "imperium"` and
+/// `api_key = { secret = "imperium.cloud" }`, with no `base_url` (the built-in host). Only the
+/// daemon's `cloud` module calls this, after the key is in the keychain; an existing entry's other
+/// keys stay, but a `base_url` is removed, since a key is sent only to the built-in host. Returns
+/// the entry as loaded back. Like [`crate::save_endpoint`], the edit keeps the file's comments and
+/// is undone when it leaves the configuration invalid.
+pub fn save_imperium_endpoint(
+    paths: &Paths,
+    env: impl IntoIterator<Item = (String, String)>,
+) -> Result<EndpointSettings, SetError> {
+    let config = edit_user_file(paths, env, |document| {
+        let endpoints = document
+            .entry("endpoints")
+            .or_insert_with(|| {
+                let mut table = Table::new();
+                table.set_implicit(true);
+                Item::Table(table)
+            })
+            .as_table_mut()
+            .ok_or("endpoints is not a table")?;
+        let entry = endpoints
+            .entry(IMPERIUM_ENDPOINT)
+            .or_insert_with(|| Item::Table(Table::new()))
+            .as_table_mut()
+            .ok_or_else(|| format!("endpoints.{IMPERIUM_ENDPOINT} is not a table"))?;
+        entry["kind"] = value(IMPERIUM_KIND);
+        entry.remove("base_url");
+        let mut reference = InlineTable::new();
+        reference.insert("secret", CLOUD_KEY_SECRET.into());
+        entry["api_key"] = value(reference);
+        Ok(())
+    })?;
+    config
+        .settings()
+        .map_err(SetError::Rejected)?
+        .endpoints
+        .get(IMPERIUM_ENDPOINT)
+        .cloned()
+        .ok_or_else(|| SetError::InvalidValue {
+            key: format!("endpoints.{IMPERIUM_ENDPOINT}"),
+            message: "the entry did not load back".into(),
+        })
+}
+
+/// Removes `[endpoints.imperium]` from the user's `config.toml` (sign-out). Returns whether there
+/// was one.
+pub fn remove_imperium_endpoint(
+    paths: &Paths,
+    env: impl IntoIterator<Item = (String, String)>,
+) -> Result<bool, SetError> {
+    if !paths.user_config_file().exists() {
+        return Ok(false);
+    }
+    let mut removed = false;
+    edit_user_file(paths, env, |document| {
+        if let Some(endpoints) = document
+            .get_mut("endpoints")
+            .and_then(Item::as_table_like_mut)
+        {
+            removed = endpoints.remove(IMPERIUM_ENDPOINT).is_some();
+        }
+        Ok(())
+    })?;
+    Ok(removed)
 }
 
 /// Applies the `imperium` endpoint's rules to the loaded endpoints (see the module). Returns one
@@ -326,5 +395,36 @@ kagi_key = { secret = \"imperium.cloud\" }
     #[test]
     fn an_endpoint_other_than_imperium_still_needs_a_base_url() {
         assert!(load("[endpoints.x]\nkind = \"openai\"\n").is_err());
+    }
+
+    /// Sign-in writes only the reference, under the built-in host; sign-out removes the entry
+    /// and keeps the rest of the file.
+    #[test]
+    fn sign_in_writes_only_the_reference_and_sign_out_removes_it() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::Paths::under(home.path());
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(
+            paths.user_config_file(),
+            "# mine\n[workflow]\nenabled = false\n\n[endpoints.imperium]\nkind = \"imperium\"\n\
+             base_url = \"https://elsewhere.example/v1\"\n",
+        )
+        .unwrap();
+        let saved = save_imperium_endpoint(&paths, std::iter::empty()).unwrap();
+        assert_eq!(saved.kind, IMPERIUM_KIND);
+        assert_eq!(saved.base_url, cloud_host::default_base_url());
+        assert_eq!(saved.api_key.unwrap().secret.as_str(), CLOUD_KEY_SECRET);
+        let text = std::fs::read_to_string(paths.user_config_file()).unwrap();
+        assert!(text.starts_with("# mine"), "{text}");
+        assert!(
+            !text.contains("base_url") && !text.contains("imk_"),
+            "{text}"
+        );
+        assert!(text.contains("secret = \"imperium.cloud\""), "{text}");
+        assert!(remove_imperium_endpoint(&paths, std::iter::empty()).unwrap());
+        let text = std::fs::read_to_string(paths.user_config_file()).unwrap();
+        assert!(!text.contains("imperium"), "{text}");
+        assert!(text.starts_with("# mine"), "{text}");
+        assert!(!remove_imperium_endpoint(&paths, std::iter::empty()).unwrap());
     }
 }

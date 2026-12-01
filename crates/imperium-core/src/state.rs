@@ -309,6 +309,9 @@ fn protect_extension_dirs(paths: &Paths, settings: &Settings) {
     imperium_policy::permissions::guard_commands_naming(&paths.config_dir().join("harnesses"));
     // Pinned policy packs: agents read their files as instructions, so a write is always asked.
     protect_dir(&paths.data_dir().join("packs"));
+    // Imperium Cloud's account record, local caps and catalogue: a write, or a command naming
+    // the folder, asks every time, and only the user may answer (cloud plan 1.2).
+    imperium_policy::permissions::protect_dir_for_user(&crate::cloud::cloud_dir(paths));
     // The marketplaces' clones: a plugin installed from one is copied out of its folder.
     protect_dir(&paths.data_dir().join("marketplaces"));
     // The installed runtimes (`llama-server` and the managed vLLM environment): a write there
@@ -447,6 +450,8 @@ pub struct DaemonState {
     shutdown: tokio::sync::Notify,
     /// What `mcp.test` last learned about each connector.
     connectors: crate::connectors::StatusCache,
+    /// Imperium Cloud: sign-ins in progress, the notice reader, queued revocations.
+    cloud: crate::cloud::Cloud,
     /// Model download suggestions offered to sessions.
     suggestions: Suggestions,
     /// Runs processes for remote runtimes; a fake in tests.
@@ -544,6 +549,8 @@ impl DaemonState {
         );
         let initiative =
             crate::initiative::InitiativeBook::load(paths.data_dir().join("initiative.json"));
+        let cloud =
+            crate::cloud::Cloud::new(imperium_config::CloudSecrets::new(Arc::clone(&secrets)));
         let state = Arc::new_cyclic(|me| DaemonState {
             me: me.clone(),
             started: Instant::now(),
@@ -583,6 +590,7 @@ impl DaemonState {
             lifetime: crate::lifetime::Lifetime::new(),
             shutdown: tokio::sync::Notify::new(),
             connectors: crate::connectors::StatusCache::default(),
+            cloud,
             suggestions: Suggestions::new(suggest),
             runner: OnceLock::new(),
             resources: Arc::default(),
@@ -746,6 +754,17 @@ impl DaemonState {
     /// What connector tests last learned about each MCP server.
     pub fn connector_status(&self) -> &crate::connectors::StatusCache {
         &self.connectors
+    }
+
+    /// Imperium Cloud's state on this daemon.
+    pub fn cloud(&self) -> &crate::cloud::Cloud {
+        &self.cloud
+    }
+
+    /// Starts Imperium Cloud's background work: the security-notice reader while signed in, and
+    /// the retries of revocations queued by an offline sign-out.
+    pub fn start_cloud(self: &Arc<Self>) {
+        crate::cloud::start(self);
     }
 
     /// Model download suggestions and the live `models.suggest_downloads` switch.

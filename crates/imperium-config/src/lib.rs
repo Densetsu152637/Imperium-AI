@@ -32,7 +32,10 @@ pub use budgets::{
     Budget, BudgetAction, BudgetScope, BudgetSettings, BudgetWindow, DEFAULT_THRESHOLDS, SOURCES,
     WeekStart, save_budgets,
 };
-pub use cloud_endpoint::{IMPERIUM_ENDPOINT, IMPERIUM_KIND, endpoint_key_secret, is_imperium_kind};
+pub use cloud_endpoint::{
+    IMPERIUM_ENDPOINT, IMPERIUM_KIND, endpoint_key_secret, is_imperium_kind,
+    remove_imperium_endpoint, save_imperium_endpoint,
+};
 pub use endpoints::{save_endpoint, valid_endpoint_id};
 pub use environment::{
     ENVIRONMENT_CONFIG_FILES, EnvironmentConfig, EnvironmentSettings, RepoSuggestions,
