@@ -606,6 +606,13 @@ uses TLS with certificate verification on.
     turn `opened` into a stream of gateway calls. A failed fetch answers the earlier catalogue as
     `stale` with the reason. Entries whose id is not plain text are dropped, since an id becomes
     a spec in the user's config.
+  - **Catalogue file unsigned.** Section 1.7 has the daemon sign the catalogue file; in C4
+    `catalogue.json` is unsigned. Signing lands in C5 with `limits.json`, with the same keychain
+    key. A forged cache can misstate prices or data policy but cannot make a row routable: adds
+    are gated, ids are validated and specs are pinned to `imperium:`.
+  - **Refetch trigger.** Section 1.3 says the catalogue is fetched when the panel or the picker
+    opens; only the picker sends `opened: true`, once per opening. The Models panel does not
+    fetch.
   - **Tier suggestion** is from the output price per million tokens (under 1.50 basic, under 6
     standard, under 20 strong, else frontier, in the account's currency); the catalogue has no
     tier of its own. The user picks the tier that is written.
