@@ -1,5 +1,5 @@
 //! The `imperium` endpoint kind: the Imperium Cloud gateway, an OpenAI-compatible Chat
-//! Completions endpoint that adds request ids, a charged cost and its own errors (cloud plan 1.1).
+//! Completions endpoint that adds request ids, a charged cost and its own errors.
 //!
 //! What this client adds to [`OpenAiCompatible`](crate::OpenAiCompatible):
 //!
@@ -43,7 +43,7 @@ use crate::chat::{
 };
 use crate::client::{ChatClient, ChatFuture};
 
-/// How the client paces its retries. The defaults are the plan's; tests shorten them.
+/// How the client paces its retries. Tests shorten the defaults.
 #[derive(Clone)]
 pub struct ImperiumOptions {
     /// The longest an in-flight `409` is waited out (2 minutes).

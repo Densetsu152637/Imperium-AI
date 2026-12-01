@@ -3,8 +3,7 @@
 **Implemented (`imperium mcp-serve`).** An MCP server on standard input and output that lets an
 external agent, Claude Code in particular, use a running Imperium daemon: hand it tasks to
 orchestrate, and exercise its agents to find bugs and test features. It is the first piece of
-the MCP server bridge planned in [02](02-architecture.md#rust-workspace) and
-[12](12-roadmap.md) (item 31); the other half, which exposes Imperium's own tools to an outside
+the MCP server bridge planned in [02](02-architecture.md#rust-workspace); the other half, which exposes Imperium's own tools to an outside
 client, is [`imperium mcp-serve --tools`](#exposing-imperiums-own-tools-implemented). Nothing in
 the harness itself exposes those.
 

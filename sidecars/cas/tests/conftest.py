@@ -51,7 +51,7 @@ elif TEST_MEMORY and sys.platform == "darwin":
 
     threading.Thread(target=_watch_footprint, name="footprint cap", daemon=True).start()
 
-# Plan D1 point 4: no `str` reaches `sympify` or `parse_expr`, and nothing calls `lambdify`, for
+# No `str` reaches `sympify` or `parse_expr`, and nothing calls `lambdify`, for
 # the whole test session (test_no_string_to_sympy.py checks the trap and runs the corpus).
 # The worker's warm-up runs first, as in a worker (where it runs before the audit hook): some of
 # SymPy's lazily built tables call `sympify` on fixed strings in SymPy's own source, not on input

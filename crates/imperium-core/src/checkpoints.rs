@@ -1,4 +1,4 @@
-//! Git-based checkpoints of a session's files (roadmap item 6), and rewinding to them.
+//! Git-based checkpoints of a session's files, and rewinding to them.
 //!
 //! Before each root turn, the files of every git repository the session's folders are in are
 //! listed and hashed into the repository's object store; after the turn they are listed again,

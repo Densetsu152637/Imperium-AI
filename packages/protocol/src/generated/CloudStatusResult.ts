@@ -23,7 +23,7 @@ key_hint: string | null,
  */
 revocation_pending: boolean, 
 /**
- * The local caps (enforced from stage C5).
+ * The local caps (not enforced yet).
  */
 limits: CloudLimits, 
 /**

@@ -631,7 +631,7 @@ impl EvalSessions {
     }
 }
 
-/// `error` with any Imperium key in its message masked (cloud plan 1.2): an error can quote what
+/// `error` with any Imperium key in its message masked: an error can quote what
 /// a caller sent or a tool printed.
 fn masked_error(mut error: ErrorObject) -> ErrorObject {
     if let std::borrow::Cow::Owned(message) = imperium_cloud_api::key::redact(&error.message) {

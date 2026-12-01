@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One Ratio pin (docs/plans/ratio-host.md, D1 and D11): the harnesses in harnesses/ are checked
+# One Ratio pin: the harnesses in harnesses/ are checked
 # against the Ratio commit in harnesses/RATIO_REV, and the daemon runs them on the `ratio-lang`
 # that Cargo resolves, so the two must be the same release. This fails unless:
 #

@@ -1,4 +1,4 @@
-//! RatioHost stage 1 (docs/plans/ratio-host.md): Consul's `@turn` entry runs on Imperium's host
+//! RatioHost stage 1: Consul's `@turn` entry runs on Imperium's host
 //! against a scripted model; every engine operation of Consul's prepared program is answered;
 //! tool calls are refused; frames are checked against Imperium's own record (Ratio's contract
 //! cases); the stream is bounded and a cancelled one reports what it spent; an entry that sets
@@ -1109,7 +1109,7 @@ fn imperiums_framing_helpers_pass_ratios_vectors() {
     }
 }
 
-// ---- the store journal (docs/plans/ratio-host.md, D6) ----
+// ---- the store journal ----
 
 const KEEPER: &str = r#"meta { name: "keeper", version: "0.1.0", description: "RatioHost test probe: package state and a session cache" }
 

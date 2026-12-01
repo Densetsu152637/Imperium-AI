@@ -1,4 +1,4 @@
-//! A harness variant's tool edits at the model boundary (docs/plans/reactive-tools.md, R7).
+//! A harness variant's tool edits at the model boundary.
 //!
 //! An evaluation applies the variant's drops, renames and descriptions to the **root** agent
 //! where the engine builds a request, and reverses the names where a completion arrives, so

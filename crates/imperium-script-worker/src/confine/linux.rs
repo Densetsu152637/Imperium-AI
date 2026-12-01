@@ -1,5 +1,5 @@
 //! Linux confinement: `PR_SET_NO_NEW_PRIVS`, `RLIMIT_DATA`, Landlock where the kernel has it,
-//! and a seccomp-bpf allowlist (plan C1, N3).
+//! and a seccomp-bpf allowlist.
 //!
 //! The allowlist is what a running worker needs and nothing more: reads from stdin, writes to
 //! stdout and stderr, memory management, futexes, clocks, `getrandom`, signal handling, exit,

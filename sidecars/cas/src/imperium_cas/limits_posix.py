@@ -1,4 +1,4 @@
-"""The worker's own limits on Linux and macOS (plan D3), set after warm-up and before the hook.
+"""The worker's own limits on Linux and macOS, set after warm-up and before the hook.
 
 Applied by the worker, from the values the front put on its command line:
 
@@ -12,7 +12,7 @@ Applied by the worker, from the values the front put on its command line:
 
 `setrlimit` raises the audit event `resource.setrlimit`, so all of this must run before the
 audit hook is installed. Windows has none of these: there the limits are only requested on the
-command line, and stage 5's broker applies them through the worker's Job Object.
+command line, and the broker (not built yet) applies them through the worker's Job Object.
 """
 
 import math

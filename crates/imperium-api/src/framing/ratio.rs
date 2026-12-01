@@ -5,8 +5,8 @@
 //!
 //! They are tested against Ratio's shared vectors (`conformance/framing/vectors.jsonl` of the
 //! pinned `ratio-lang`, in `imperium-engine`'s tests), so Imperium and Ratio frame text byte
-//! for byte alike; the native loop moves onto them in RatioHost stage 2
-//! (docs/plans/ratio-host.md, D5). The rules and tables follow Ratio's `ratio_ir::prompts` and
+//! for byte alike; the native loop moves onto them later.
+//! The rules and tables follow Ratio's `ratio_ir::prompts` and
 //! `ratio_eval::prompt::framing` at the pin; a Ratio release that changes them fails the vector
 //! test until they are updated here.
 //!

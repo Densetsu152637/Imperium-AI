@@ -1,5 +1,5 @@
 //! Installing and removing skills, plugins, and UI mods in the user's config folder, as agents
-//! do with `install_extension` and `uninstall_extension` (roadmap item 22).
+//! do with `install_extension` and `uninstall_extension`.
 //!
 //! An install fetches the source (a `git clone` of a URL, or a copy of a local folder) into a
 //! staging folder beside the target, checks that it is the kind it claims to be, writes where it

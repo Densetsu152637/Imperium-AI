@@ -1,4 +1,4 @@
-//! Windows confinement of the worker (plan C1, "Windows"; stage 1b and 1c tests). A probe is
+//! Windows confinement of the worker. A probe is
 //! launched through the daemon's confined launch and reports what it can do.
 //!
 //! The probe runs in the worker's AppContainer, which reads only what names its package SID (or
@@ -7,7 +7,7 @@
 //! every container would be, so a denial below is the daemon's doing (`labels::apply`) and not
 //! only the default access lists'. In CI the denial comes from the access lists `labels::apply`
 //! closes to the container, not from the `NO_READ_UP` label: the container reads past the label
-//! when an access list lets it in (plan stage 1c).
+//! when an access list lets it in.
 #![cfg(windows)]
 #![allow(unsafe_code)]
 
@@ -234,7 +234,7 @@ async fn a_low_worker_cannot_write_read_the_daemons_files_reach_the_daemon_or_sp
     );
     assert!(seen["pipe"].starts_with("denied"), "{seen:?}");
     assert!(seen["spawn"].starts_with("denied"), "{seen:?}");
-    // N1: the job refuses a process that asks to leave it (`ERROR_ACCESS_DENIED`), and does not
+    // The job refuses a process that asks to leave it (`ERROR_ACCESS_DENIED`), and does not
     // allow breakaway at all.
     assert!(
         seen["breakaway"].starts_with("denied") && seen["breakaway"].contains("os error 5"),
@@ -257,7 +257,7 @@ async fn a_low_worker_cannot_write_read_the_daemons_files_reach_the_daemon_or_sp
         !probed.folder.exists(),
         "the working folder outlived the probe"
     );
-    // C9: the user's Credential Manager entries and the network are closed to the container.
+    // The user's Credential Manager entries and the network are closed to the container.
     eprintln!("KEYRING container_read={}", seen["cred_read"]);
     eprintln!(
         "NETWORK container_connect={} remote={} system_root={}",
@@ -351,7 +351,7 @@ async fn labels_are_set_once_and_cover_files_created_and_renamed_later() {
     }
     let moved = reads.len();
     assert_eq!(seen[&format!("read_{}", moved + 2)], "allowed", "{seen:?}");
-    // A file moved in keeps the descriptor it had (plan C1, N2): no label. One whose descriptor
+    // A file moved in keeps the descriptor it had: no label. One whose descriptor
     // never named the container stays closed to it.
     assert!(
         seen[&format!("read_{}", moved + 1)].starts_with("denied"),

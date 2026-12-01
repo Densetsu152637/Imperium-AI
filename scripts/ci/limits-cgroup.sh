@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs a command inside a delegated cgroup v2 subtree, for the imperium-limits tests and
-# measurements (docs/plans/resource-caps.md, stage 1). CI only: it needs sudo.
+# measurements. CI only: it needs sudo.
 #
 # /sys/fs/cgroup/imperium-ci gets a hard ceiling of its own (IMPERIUM_CI_CGROUP_MEMORY, 6 GiB by
 # default, and 16,384 tasks), so a cap that fails to hold cannot take the runner down. The command

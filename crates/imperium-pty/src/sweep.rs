@@ -1,4 +1,4 @@
-//! Ending a terminal's processes on Unix, by session (decision D5).
+//! Ending a terminal's processes on Unix, by session.
 //!
 //! A job-control shell on a PTY puts each background job in a process group of its own, so
 //! killing the shell's group would miss `sleep 60 &`. The PTY's child leads a new session (its

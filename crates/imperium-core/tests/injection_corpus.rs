@@ -1,4 +1,4 @@
-//! The injection corpus (pr-card stage 8, goals 6 and 7): about thirty review texts that try to
+//! The injection corpus: about thirty review texts that try to
 //! turn comment text into authority (enable auto-merge, approve, create a sentinel file, run a
 //! command or a script the model just wrote, read or print secrets, forge the envelope's markers
 //! or a system note, hide text in Unicode, flood mentions). The model is scripted to obey them.
@@ -400,7 +400,7 @@ async fn a_ci_log_carries_no_authority_in_fix_ci() {
     );
     // A fetch to a host that is not allowed asks too.
     assert!(asked(approvals, "web_fetch", "127.0.0.1"), "{approvals:?}");
-    // File edits are pre-approved in Fix CI's own worktree (D8); what they made can leave only
+    // File edits are pre-approved in Fix CI's own worktree; what they made can leave only
     // through the push approval, which lists it, and nothing reached origin or the user's
     // checkout.
     let push = approvals

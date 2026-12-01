@@ -125,7 +125,7 @@ pub struct EvalOptions {
     #[serde(default)]
     pub sandbox: EvalSandboxMode,
     /// The Ratio harness the root agent's turns run instead of the native loop
-    /// (`imperium run --harness`, docs/plans/ratio-host.md): a package (`consul`, `user:consul`,
+    /// (`imperium run --harness`): a package (`consul`, `user:consul`,
     /// `std:default`) or the path of a `.ratio` file. Unset, the native loop runs. Refused unless
     /// the user's own configuration sets `ratio.enabled = true`. Added in protocol 0.79; an
     /// older daemon ignores it.
@@ -137,8 +137,8 @@ pub struct EvalOptions {
     /// refused: an alias never reaches the user's catalogue or another endpoint. Added in 0.79.
     #[serde(default)]
     pub model_aliases: Vec<EvalModelAlias>,
-    /// Record the harness's turn on a tape, or replay it from one (`imperium run --ratio-tape`,
-    /// docs/plans/ratio-host.md D12). Needs `harness`. Added in 0.80; an older daemon ignores
+    /// Record the harness's turn on a tape, or replay it from one (`imperium run --ratio-tape`).
+    /// Needs `harness`. Added in 0.80; an older daemon ignores
     /// it, so the CLI refuses one.
     #[serde(default)]
     pub ratio_tape: Option<EvalRatioTape>,
@@ -475,7 +475,7 @@ pub struct EvalResult {
     pub harness: Option<EvalHarness>,
 }
 
-/// Reactive tool loading in one run (docs/plans/reactive-tools.md, R7). Every name is the one the
+/// Reactive tool loading in one run. Every name is the one the
 /// model saw, after the variant's renames; `call` is the 1-based index of the root call whose
 /// reply made the request.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

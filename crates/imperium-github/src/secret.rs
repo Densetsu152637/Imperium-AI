@@ -39,7 +39,7 @@ pub trait TokenSource: Send + Sync {
     fn token(&self) -> TokenFuture<'_>;
 }
 
-/// `gh auth token` for `github.com`, the signed-in `gh` account (decision D1).
+/// `gh auth token` for `github.com`, the signed-in `gh` account.
 #[derive(Debug, Default)]
 pub struct GhAuthToken;
 

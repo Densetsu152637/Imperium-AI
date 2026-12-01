@@ -1,10 +1,10 @@
 """The frozen function table: names, guard classes and argument counts, as data.
 
-This is the whole list of callables the input language can name (plan D1). It holds no SymPy
-import: stage 2a's `build.py` maps each name to an explicitly imported SymPy callable, and a test
+This is the whole list of callables the input language can name. It holds no SymPy
+import: `build.py` maps each name to an explicitly imported SymPy callable, and a test
 checks that the two tables have the same names. A name that is not here cannot be called.
 
-Guard classes (plan D1 and D2):
+Guard classes:
 
 - `symbolic`: SymPy leaves these unevaluated on exact constants, or returns small exact values.
 - `root`: `Pow` with a rational exponent (`sqrt(2)^(10^6)` is an eager integer power).

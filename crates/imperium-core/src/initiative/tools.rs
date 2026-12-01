@@ -204,10 +204,10 @@ mod tests {
 
     #[test]
     fn a_suggestion_needs_every_field_and_a_source() {
-        let ok = r#"{"title":"Tidy","prompt":"tidy the roadmap","reason":"it drifted","source":"docs/12-roadmap.md#next"}"#;
+        let ok = r#"{"title":"Tidy","prompt":"tidy the roadmap","reason":"it drifted","source":"docs/backlog.md#next"}"#;
         assert_eq!(
             checked_suggestion(ok).unwrap().source,
-            "docs/12-roadmap.md#next"
+            "docs/backlog.md#next"
         );
         let no_source =
             r#"{"title":"Tidy","prompt":"tidy the roadmap","reason":"it drifted","source":"  "}"#;

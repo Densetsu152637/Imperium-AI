@@ -1,5 +1,5 @@
-//! The plan survives a compaction (R2.12), and stale tool results are cleared before a summary
-//! is written (R2.7): a conversation that reaches the compaction threshold first has the
+//! The plan survives a compaction, and stale tool results are cleared before a summary
+//! is written: a conversation that reaches the compaction threshold first has the
 //! results of repeatable tools from older turns replaced by stubs, and is only summarised when
 //! that does not free enough room.
 

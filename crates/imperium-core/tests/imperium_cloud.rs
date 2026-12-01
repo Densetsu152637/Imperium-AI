@@ -1,4 +1,4 @@
-//! The `imperium` endpoint kind through the daemon (cloud plan 1.1 and 1.5, stage C2): a session
+//! The `imperium` endpoint kind through the daemon: a session
 //! on `imperium:` runs against the fake gateway, budgets count the gateway's charge, the key
 //! goes only to the locked host, and with no `imperium` endpoint nothing connects (G1).
 

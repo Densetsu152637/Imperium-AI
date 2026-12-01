@@ -278,7 +278,7 @@ pub(crate) struct Agent {
     /// list (never more than the delegator had); the profile, the rules and the safety floor
     /// still apply to every call.
     named: Option<NamedAgent>,
-    /// Reactive tool loading (docs/plans/reactive-tools.md): whether the agent's deferred
+    /// Reactive tool loading: whether the agent's deferred
     /// tools are numerous enough to be worth a loader; decided once.
     loader_worth: std::sync::OnceLock<bool>,
     /// Whether `activate_plugin` stays offered for the whole session; decided once.
@@ -945,7 +945,7 @@ mod single_call_tests {
 mod prompt_tests {
     use super::{KNOWLEDGE_SOURCE, PROVERB, RESPONSE_STYLE, root_prompt, subagent_prompt};
 
-    /// The rules of roadmap item 19 stay in the root prompt: change them on purpose, here too.
+    /// The response-style rules stay in the root prompt: change them on purpose, here too.
     #[test]
     fn the_root_prompt_keeps_the_response_style() {
         for rule in [

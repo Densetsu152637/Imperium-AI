@@ -1,6 +1,6 @@
-"""The CAS's MCP front (plan D6): `tools/list` and `tools/call` over stdio. It never imports SymPy.
+"""The CAS's MCP front: `tools/list` and `tools/call` over stdio. It never imports SymPy.
 
-The SDK's low-level server serves the eleven tools of D6. Each call's arguments are checked
+The SDK's low-level server serves the eleven tools. Each call's arguments are checked
 against the tool's input schema here (the worker's builder checks every name again), then the
 call goes to the pool, which runs it in a fresh worker under its limits. The deadline counts
 from when the call arrived. An MCP `notifications/cancelled` cancels the handler, which cancels
@@ -11,7 +11,7 @@ and a `LaTeX:` line) and `structuredContent` with the reply's fields. An error i
 error (`isError`) with the one-line category message.
 
 The `initialize` reply's `serverInfo` carries `confinement` (`landlock`, `no-landlock` or
-`not-linux`), and without Landlock its `instructions` hold the one-line note of D4.
+`not-linux`), and without Landlock its `instructions` hold a one-line note.
 """
 
 import itertools
@@ -29,7 +29,7 @@ from .pool import Pool
 
 VERSION = "0.1.0"
 NO_LANDLOCK_NOTE = "Landlock unavailable: programs in /usr can be started inside the sandbox"
-# D1's identifier pattern `[A-Za-z][A-Za-z0-9]*(_[A-Za-z0-9]+)*`, written shorter (the same
+# The identifier pattern `[A-Za-z][A-Za-z0-9]*(_[A-Za-z0-9]+)*`, written shorter (the same
 # language: a letter, then letters or digits, each optionally after one underscore). It ends in
 # `(?![\s\S])`, a true end of string in both Python and ECMA-262 regular expressions: `$` also
 # matches before a final newline in Python (so `x` and a newline would pass), and `\Z` is not
@@ -242,7 +242,7 @@ class Front:
 
 
 def confinement_middleware(confinement: str):
-    """Add `confinement` to the `initialize` reply's `serverInfo` (plan D4)."""
+    """Add `confinement` to the `initialize` reply's `serverInfo`."""
 
     async def middleware(ctx, call_next):
         result = await call_next(ctx)

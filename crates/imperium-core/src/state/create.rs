@@ -474,7 +474,7 @@ impl DaemonState {
         )?;
         // An evaluation session (a headless run) never starts a process on this machine, in any
         // permission mode and any tier: its commands run only in a throwaway sandbox, and none
-        // exists yet (docs/plans/headless-sandbox.md). The flag is on the workspace, so every
+        // exists yet. The flag is on the workspace, so every
         // subagent's workspace and every background command has it too.
         if eval.is_some() {
             workspace = workspace.without_host_processes();
@@ -864,7 +864,7 @@ impl DaemonState {
             .as_ref()
             .map_or_else(|| session_attended(&options), |eval| eval.flags.attended);
         let eval_flags = eval.as_ref().map(|eval| eval.flags.clone());
-        // A run's Ratio harness (docs/plans/ratio-host.md, stage 1b): only when the user's own
+        // A run's Ratio harness: only when the user's own
         // configuration turns `ratio.enabled` on and the environment's does not turn it off.
         let ratio_harness = match eval.as_ref() {
             Some(eval) => match &eval.harness {

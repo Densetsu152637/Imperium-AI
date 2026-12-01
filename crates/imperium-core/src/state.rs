@@ -260,8 +260,7 @@ fn protect_extension_dirs(paths: &Paths, settings: &Settings) {
     // tool: `write_file` and `edit_file` refuse (they do not ask) in every mode, whatever a rule
     // or an answer says. Only these paths, not the whole config folder: on macOS the config,
     // data and cache folders are one folder, which also holds the workspaces and worktrees.
-    // `harnesses` holds the user's Ratio packages, which run with the user's trust
-    // (docs/plans/ratio-host.md, D7).
+    // `harnesses` holds the user's Ratio packages, which run with the user's trust.
     for folder in [
         "skills",
         "agents",
@@ -310,7 +309,7 @@ fn protect_extension_dirs(paths: &Paths, settings: &Settings) {
     // Pinned policy packs: agents read their files as instructions, so a write is always asked.
     protect_dir(&paths.data_dir().join("packs"));
     // Imperium Cloud's account record, local caps and catalogue: a write, or a command naming
-    // the folder, asks every time, and only the user may answer (cloud plan 1.2).
+    // the folder, asks every time, and only the user may answer.
     imperium_policy::permissions::protect_dir_for_user(&crate::cloud::cloud_dir(paths));
     // The marketplaces' clones: a plugin installed from one is copied out of its folder.
     protect_dir(&paths.data_dir().join("marketplaces"));

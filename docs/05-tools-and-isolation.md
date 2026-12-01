@@ -495,7 +495,7 @@ sampling is refused unless enabled (below). A remote server that wants an OAuth 
 reported as needing one, and the user signs in to it on purpose
 ([OAuth for remote servers](#oauth-for-remote-servers-implemented)).
 
-**Planned (roadmap item 62, stage 3 of the [CAS plan](plans/cas-mcp.md) in progress):** a built-in
+**Planned (in progress):** a built-in
 computer algebra server, `imperium_cas`, backed by SymPy and started per session like any stdio
 server. Agent text never reaches `sympify`, `parse_expr` or `eval`: a hand-written parser reads a
 small infix language, a size guard refuses runaway numbers before anything is computed, and a
@@ -521,7 +521,7 @@ decimal results) and `equal` (true only when proved; false with a point where th
 otherwise unknown). Each result is one text item with the plain answer and its LaTeX, plus
 structured content. The parser, guard, builder, worker, limits, pool and MCP server exist so
 far, as the `sidecars/cas/` project and its `python-cas` CI job; the sandbox, the managed
-environment and the daemon wiring are later stages.
+environment and the daemon wiring are not built yet.
 
 ### Resources, prompts, and sampling (implemented)
 
@@ -655,7 +655,7 @@ before a command writes an `IMPERIUM_…` variable into the user's lasting envir
 fish's `set -U`, or a write into a shell profile or `/etc/environment`), since some settings are
 read only from there. **On
 a server** nobody can be told from a person, so these stay open to every token holder there, as
-before (the server residual until its stage 3 keeps agents' commands off the socket); server mode
+before (the server residual until agents' commands are kept off the socket); server mode
 (`daemon.server`) is read only from the environment (`IMPERIUM_DAEMON__SERVER`), never from a file
 or `config.set`, so no agent can turn it on to open them. The desktop app makes these calls on its
 own connection only to the daemon on its own computer: a window attached to another daemon (a URL
@@ -1042,7 +1042,7 @@ web or earlier sessions, `ask_user`, delegation) still run, and the app-config t
 (`set_model_card`, `install_extension`, `uninstall_extension`) count as tools that ask in `ask`
 and `plan`; `install_extension` and `uninstall_extension` ask in every other mode too.
 
-**Woken turns are capped (implemented, pull-request card stage 7).** When the daemon wakes a
+**Woken turns are capped (implemented).** When the daemon wakes a
 session because someone wrote a review comment on its pull request
 ([14](14-projects-and-automation.md#review-comment-wake-implemented-stage-7-protocol-063)), the
 turn runs in the stricter of the session's mode and `ask`: every mode but `plan` becomes `ask`
@@ -1201,7 +1201,7 @@ checks are and are not):
   (`python -c "import subprocess; …"` is unseen); an agent's `run_command` that reads the
   daemon's endpoint file could call the daemon RPC under the policy tier (a residual, see the
   credential list above). A launch-time hash check of the runtime binary is not done: it is a
-  residual, on the roadmap as a manifest of the executable plus the libraries it loads.
+  residual that a manifest of the executable plus the libraries it loads would close.
 - Writing into the installed mods (`<config>/mods`) and the daemon's approvals file
   (`mod-approvals.json`), which a mod approval vouches for; and into the installed plugins
   (`<config>/plugins`), the marketplace clones (`<data>/marketplaces`) and the plugin records
@@ -1216,7 +1216,7 @@ checks are and are not):
 
 #### What holds, and what is a speed bump
 
-Under the `policy` tier the command-text part of the floor (the command lines it reads, `imperium` and its arguments included) is best effort: a speed bump against an agent's mistakes, not a boundary. A command obfuscated far enough (built by an interpreter or a script, or spelled in a way the reader does not take apart) can get past it. Stronger than the text floor are the daemon's own checks, which do not read command text, so no spelling trick gets past them: the runtime RPCs (`runtime.install`, `runtime.update`, `runtime.update_external`, `runtime.set_server`), `config.set` of the runtime binary keys, `mcp.trusted_projects` and the `terminal` settings, and `models.set_config` with `extra_args` are answered only to a process of the user's own on the local socket, and `imperium runtime vllm setup|remove` refuse in a process an agent's command started (`refuse_for_agents`). These are **guards, not boundaries**: both decide from the caller's process ancestry and the daemon's spawned mark, so they stop an agent's ordinary shell, but a process the agent detaches outside its own tree with the mark cleared (through WMI or the Task Scheduler, a double fork left under init, or, on Windows, a parent that has already exited) is not caught. The only boundary against an agent trying to evade them is the OS or container isolation tier, which the user has decided becomes the default where it is supported ([permissions plan, stage 0c](plans/permissions-claude-parity.md#stage-0c-the-os-tier-as-the-default)). A way past the text floor is a follow-up to fix, not a hole in that boundary.
+Under the `policy` tier the command-text part of the floor (the command lines it reads, `imperium` and its arguments included) is best effort: a speed bump against an agent's mistakes, not a boundary. A command obfuscated far enough (built by an interpreter or a script, or spelled in a way the reader does not take apart) can get past it. Stronger than the text floor are the daemon's own checks, which do not read command text, so no spelling trick gets past them: the runtime RPCs (`runtime.install`, `runtime.update`, `runtime.update_external`, `runtime.set_server`), `config.set` of the runtime binary keys, `mcp.trusted_projects` and the `terminal` settings, and `models.set_config` with `extra_args` are answered only to a process of the user's own on the local socket, and `imperium runtime vllm setup|remove` refuse in a process an agent's command started (`refuse_for_agents`). These are **guards, not boundaries**: both decide from the caller's process ancestry and the daemon's spawned mark, so they stop an agent's ordinary shell, but a process the agent detaches outside its own tree with the mark cleared (through WMI or the Task Scheduler, a double fork left under init, or, on Windows, a parent that has already exited) is not caught. The only boundary against an agent trying to evade them is the OS or container isolation tier, which the user has decided becomes the default where it is supported. A way past the text floor is a follow-up to fix, not a hole in that boundary.
 
 The floor is a **best-effort guard against an agent's mistakes, not a security boundary**: it
 reads the command line, so a script, an alias, or a program that deletes files itself passes
@@ -1428,7 +1428,7 @@ change anything are that mutation and `disablePullRequestAutoMerge`.
 
 ### The user's terminals (implemented)
 
-The desktop app's terminal panes ([plan](plans/terminal-file-panes.md)) run the user's own shell
+The desktop app's terminal panes run the user's own shell
 in a session's working folder. That shell is the user's, not an agent's: it runs **outside every
 isolation tier and permission rule**, keeps `GH_TOKEN` and the like, and has no resource caps. So
 no agent reaches it: no tool, hook, MCP bridge method, mod or export touches a terminal, and the
@@ -1437,7 +1437,7 @@ person (`app_identity::InstalledApp` and `peer::may_grant`; see
 [02](02-architecture.md#protocol)). A command an agent runs at any tier holds the daemon's
 token, but fails that gate: it is not the app, and it carries the spawn mark.
 
-What the shell inherits from the daemon is cleaned (decision D6 of the plan): the start-up and
+What the shell inherits from the daemon is cleaned: the start-up and
 loader variables (`ENV`, `BASH_ENV`, `ZDOTDIR`, `PROMPT_COMMAND`, `NODE_OPTIONS`,
 `PYTHONSTARTUP`, `PERL5OPT`, `RUBYOPT`, `JAVA_TOOL_OPTIONS`, `LD_*`, `DYLD_*`, `GIT_CONFIG*`)
 and the daemon's own `IMPERIUM_*` are dropped, `PATH` keeps only its absolute entries, and on
@@ -1462,7 +1462,7 @@ command can start whatever it likes outside them). What it can still do:
 - with a per-user install (the AppImage or a folder in the user's home, a per-user Windows
   install), replace the app's binary, which the identity check then accepts.
 
-These are why the plan narrows its goals at tier 0 to the plain case: an agent's shell or an
+These are why the goals at tier 0 are narrowed to the plain case: an agent's shell or an
 `imperium` command reaching for a terminal is refused; a command set on evading the check is
 not stopped. The OS sandbox tier keeps a command from the terminal devices (tested, below);
 how far it and the container tier stop the other three is not claimed here.
@@ -1560,7 +1560,7 @@ The file tools stay tier 0 (they run in the daemon, confined to the workspace). 
 forcing tiers per model or agent, GPU flags for containers, Windows AppContainer, and a default
 dev image.
 
-**The GitHub CLI's login (implemented, pull-request card plan stage 2).** The daemon talks to
+**The GitHub CLI's login (implemented).** The daemon talks to
 GitHub itself, with the token from `gh auth token` kept in its memory. A session's commands
 (`run_command` and background commands, in every tier) and its MCP servers and hooks do not
 inherit `GH_TOKEN`, `GITHUB_TOKEN` or `GH_CONFIG_DIR` (a variable an MCP server's own `env` or
@@ -1706,7 +1706,7 @@ home folder cannot write `<config>` or `<data>`.
 
 ### Programs (`run_script`): the interpreter worker (implemented in part)
 
-Code mode ([plan](plans/code-mode.md), roadmap item 65) is **not reachable yet**: there is no
+Code mode is **not reachable yet**: there is no
 `run_script` tool and no setting. What exists is the worker that will run the programs, the
 daemon-side driver and the interface the engine will drive it through, built and tested but not
 wired into the engine. Every bundle and CLI package already carries the worker.
@@ -1757,7 +1757,7 @@ wired into the engine. Every bundle and CLI package already carries the worker.
     inheritable Medium `NO_READ_UP` label on the data
     folder, the config folder and the environments' working folders (when `workspaces.root` puts
     them elsewhere), and again where the working folders move. It does this only once code mode is
-    enabled (from stage 2, when `harness.code_mode` is on at start or is turned on), not on every
+    enabled (when `harness.code_mode` is on at start or is turned on), not on every
     start. Files and environments made later inherit it, and so does a file written beside and
     renamed over (the atomic-write pattern). The label does not stop a process in an AppContainer
     (it read labelled files whose access list let its container in), so the daemon also protects
@@ -1784,10 +1784,10 @@ wired into the engine. Every bundle and CLI package already carries the worker.
     later program to read. It holds only what escaped programs wrote.
   What remains after an escape from the interpreter on Windows (reading a file an access list
   opens to every container, the shared container folder, CPU and memory up to the job's limits)
-  is the accepted risk the plan records ([C9](plans/code-mode.md#windows-confinement-mitigation-and-accepted-risk)).
+  is an accepted risk.
 - **The driver** is `crates/imperium-script`. It refuses a program that names `eval` or `exec`
   before any worker starts (hygiene, not a boundary: every host effect still passes through
-  dispatch). It starts one worker per program, accepts only the events of the plan's allowlist
+  dispatch). It starts one worker per program, accepts only the events of its allowlist
   (anything else kills the worker), answers every OS call with an error, counts every suspension
   against `script_suspensions` and ends the program with `AbortFeed` past it, times out a worker
   that stops answering, and kills the worker when the program ends. `Launcher::check` starts a

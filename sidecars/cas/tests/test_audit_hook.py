@@ -19,7 +19,7 @@ from test_worker import call
 FORBIDDEN = ("open", "socket", "subprocess", "compile", "exec", "import")
 
 
-# Actions whose exception reaches the worker's own handling (stage 2b's crash wrapper).
+# Actions whose exception reaches the worker's own handling (the crash wrapper).
 ESCAPES = ("escape", "bad-str", "memory", "rlimits", "ring", "nsimplify")
 
 

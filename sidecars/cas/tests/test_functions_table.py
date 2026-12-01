@@ -1,7 +1,6 @@
-"""The function table equals the list in the plan (D1), and nothing else can be called."""
+"""The function table equals the list below (by guard class), and nothing else can be called."""
 
 import ast
-import re
 from pathlib import Path
 
 import pytest
@@ -9,38 +8,56 @@ import pytest
 from imperium_cas.functions import CONSTANTS, FUNCTIONS, GUARD_CLASSES
 from imperium_cas.parse import ParseError, parse
 
-PLAN = Path(__file__).resolve().parents[3] / "docs" / "plans" / "cas-mcp.md"
+# The list the input language may name, by guard class. Changing a name here is a deliberate
+# decision: the table in `imperium_cas.functions` must change with it.
+EXPECTED_TABLE: dict[str, set[str]] = {
+    "symbolic": {
+        "Abs",
+        "acos",
+        "acosh",
+        "acot",
+        "arg",
+        "asin",
+        "asinh",
+        "atan",
+        "atan2",
+        "atanh",
+        "conjugate",
+        "cos",
+        "cosh",
+        "cot",
+        "coth",
+        "csc",
+        "erf",
+        "exp",
+        "im",
+        "ln",
+        "log",
+        "re",
+        "sec",
+        "sign",
+        "sin",
+        "sinh",
+        "tan",
+        "tanh",
+    },
+    "root": {"cbrt", "root", "sqrt"},
+    "select": {"Max", "Min", "Mod", "ceiling", "floor", "gcd", "lcm"},
+    "digits": {"binomial", "factorial", "fibonacci", "gamma", "lucas"},
+    "capped": {"bernoulli", "catalan", "harmonic", "isprime", "nextprime", "prevprime", "prime"},
+}
 
 
-def plan_table() -> dict[str, set[str]]:
-    """Read D1's table: guard class -> names. The plan's text is the list this test enforces."""
-    lines = PLAN.read_text(encoding="utf-8").splitlines()
-    start = next(i for i, line in enumerate(lines) if line.startswith("| Guard class"))
-    table: dict[str, set[str]] = {}
-    for line in lines[start + 2 :]:
-        if not line.startswith("|"):
-            break
-        columns = [column.strip() for column in line.strip().strip("|").split(" | ")]
-        guard_class = re.search(r"`(\w+)`", columns[0]).group(1)
-        names: set[str] = set()
-        for span in re.findall(r"`([^`]+)`", columns[1]):
-            names.update(span.split())
-        table[guard_class] = names
-    return table
+def test_the_expected_table_has_its_shape():
+    assert set(EXPECTED_TABLE) == set(GUARD_CLASSES)
+    assert sum(len(names) for names in EXPECTED_TABLE.values()) == 50
 
 
-def test_the_plan_table_is_found():
-    table = plan_table()
-    assert set(table) == set(GUARD_CLASSES)
-    assert sum(len(names) for names in table.values()) == 50
-
-
-def test_the_table_equals_the_plan_list():
-    table = plan_table()
+def test_the_table_equals_the_expected_list():
     ours: dict[str, set[str]] = {}
     for function in FUNCTIONS.values():
         ours.setdefault(function.guard_class, set()).add(function.name)
-    assert ours == table
+    assert ours == EXPECTED_TABLE
 
 
 def test_every_name_has_one_entry_and_a_known_class():
@@ -116,7 +133,7 @@ def test_a_name_outside_the_table_cannot_be_called(name):
 
 
 def test_the_table_module_does_not_import_sympy():
-    """Stage 1 holds names and guard classes as data; the SymPy callables come in `build.py`."""
+    """The table holds names and guard classes as data; the SymPy callables come in `build.py`."""
     import imperium_cas.functions as functions
 
     tree = ast.parse(Path(functions.__file__).read_text(encoding="utf-8"))

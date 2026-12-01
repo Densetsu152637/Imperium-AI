@@ -1,4 +1,4 @@
-"""Length-prefixed JSON frames between the front and a worker (plan D3, pipe framing).
+"""Length-prefixed JSON frames between the front and a worker.
 
 A frame is a 4-byte big-endian length, then that many bytes of UTF-8 JSON holding one object.
 The reader checks the length against its cap before it reads or allocates the body, so a hostile
@@ -23,7 +23,7 @@ CPU = 67  # `SIGXCPU`: the CPU limit's soft limit (its hard limit is a `SIGKILL`
 CRASHED = 70  # any other exception after the hook, or a request read without the hook
 REFUSED = 77  # the audit hook saw an event outside the allow-list
 
-# Command-line limits: name -> (smallest, largest, default), from plan D3.
+# Command-line limits: name -> (smallest, largest, default).
 LIMITS = {"--cpu-seconds": (1, 120, 15), "--memory-mib": (64, 8192, 1024)}
 WALL_SECONDS = (1, 300, 20)  # the front's wall clock: smallest, largest, default
 

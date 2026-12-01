@@ -280,7 +280,7 @@ pub async fn fix_ci(
     }
 }
 
-/// How a Fix CI session runs (D8): `ask` mode with only the file tools pre-approved, so every
+/// How a Fix CI session runs: `ask` mode with only the file tools pre-approved, so every
 /// command asks, and its model calls count toward the auto-fix budget. Its worktree belongs to
 /// the daemon and its push is gated on the measured `origin/<branch>..HEAD` diff, which is why
 /// it is not capped like a wake of the user's own session.

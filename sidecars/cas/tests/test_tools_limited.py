@@ -1,4 +1,4 @@
-"""Stage 3: the tools' refusals of blow-ups, checked in limited workers, never in process.
+"""The tools' refusals of blow-ups, checked in limited workers, never in process.
 
 These inputs are huge if a refusal ever regresses (`(x+y+z)^5000` has 12.5 million terms), so
 each runs in a worker under its CPU, memory and wall-clock limits (a Job Object on Windows): a

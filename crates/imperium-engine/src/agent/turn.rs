@@ -293,7 +293,7 @@ impl Agent {
         // A budget stop belongs to the turn it ended.
         self.budget_stopped = false;
         self.turn_cost = TurnCost::default();
-        // The turn driver seam (docs/plans/ratio-host.md, D2): a session with a Ratio harness
+        // The turn driver seam: a session with a Ratio harness
         // runs its root agent's turns as the harness's `@turn` entry; every other agent, and
         // every other session, runs the native loop below.
         if self.can_delegate

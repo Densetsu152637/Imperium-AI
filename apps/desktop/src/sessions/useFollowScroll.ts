@@ -1,4 +1,4 @@
-// Follows a scrolling transcript as an agent writes, with free scroll (roadmap item 20). The
+// Follows a scrolling transcript as an agent writes, with free scroll. The
 // session panel and the subagent view share it; the rules are in `follow.ts`.
 //
 // - While following, any growth (new entries, streamed text, a tool group opening, Markdown

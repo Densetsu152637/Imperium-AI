@@ -1119,7 +1119,7 @@ Help.
             "{:?}",
             gate.withheld
         );
-        // The folder preview (item 60's path) names where an agent got it.
+        // The folder preview names where an agent got it.
         let preview =
             crate::plugin_install::inspect_folder(&state, &folder_params("from-url")).unwrap();
         assert!(

@@ -1,5 +1,5 @@
 //! Emperor's plan gate, run on Ratio's scripted host. Its loop needs conversation `model.chat`,
-//! which arrives with RatioHost (stage 13); the gate's decisions are pure and run now.
+//! which arrives with RatioHost; the gate's decisions are pure and run now.
 
 use harness_driver::run;
 
