@@ -609,7 +609,7 @@ uses TLS with certificate verification on.
   - **Catalogue file unsigned.** Section 1.7 has the daemon sign the catalogue file; in C4
     `catalogue.json` is unsigned. Signing lands in C5 with `limits.json`, with the same keychain
     key. A forged cache can misstate prices or data policy but cannot make a row routable: adds
-    are gated, ids are validated and specs are pinned to `imperium:`.
+    are gated, ids are validated and specs are pinned to `imperium:`. It can still list a model the user never saw in the real catalogue; adding it writes a row the gateway refuses if the model does not exist.
   - **Refetch trigger.** Section 1.3 says the catalogue is fetched when the panel or the picker
     opens; only the picker sends `opened: true`, once per opening. The Models panel does not
     fetch.
@@ -643,7 +643,7 @@ uses TLS with certificate verification on.
   chunk keeps its worst case booked; lowering a cap works from any local caller but the phone,
   raising (alone or mixed with lowering) works only through the gate (G4, plain case); a
   tampered or missing `limits.json` blocks cloud calls (rollback to an older validly signed copy
-  is not detected locally; the cloud caps cover it); the signing key is stored under the reserved
+  is not detected locally; the cloud caps cover it); `catalogue.json` is signed with the same key, and a bad or missing signature blocks `cloud.add_model` and forces a refetch; the signing key is stored under the reserved
   name `imperium.cloud.limits_key` and the general `SecretStore` cannot read it; the local API
   (`source = "api"`) gets an error on an `imperium:` model and its routing skips `imperium:` rows
   until the user opts in through the gate, a token holder's attempt to opt in gets `-32005`, and

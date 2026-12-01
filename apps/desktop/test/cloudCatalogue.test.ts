@@ -93,7 +93,7 @@ test("opening the picker asks for the catalogue exactly once, however often the 
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(seen.length, 1);
   // The app hands the picker one caller per connection, not a new function each render.
-  assert.match(src("App.tsx"), /const cloudCall = useMemo\(\(\) => \(client \?/);
+  assert.match(src("App.tsx"), /const cloudCall = useMemo\(\(\) => \(client \?.*\), \[client\]\);/);
   assert.match(src("App.tsx"), /call=\{cloudCall\}/);
 });
 
