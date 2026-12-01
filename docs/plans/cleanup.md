@@ -2,14 +2,13 @@
 
 **Status:** implemented as one pull request (see [as built](#as-built)); the text below is the plan
 as it was approved, with the two wording points of decision 1 settled when the work started.
-Revised after the first plan review. This is the last roadmap item
-([12](../12-roadmap.md), item 46). It is **one pull request** against `experimental`, opened
-after every other roadmap pull request has merged, and merged with a **merge commit** (not
+Revised after the first plan review. It is **one pull request** against `experimental`, opened
+after every other planned pull request has merged, and merged with a **merge commit** (not
 squashed) so its commit structure survives. This document is the plan for that pull request:
 the evidence, the decisions, the order of commits, what is out of scope, how the result is
 checked, and how it is reviewed.
 
-Figures were measured on `experimental` at `a08de87` (roadmap 34c, #189, merged). Line counts
+Figures were measured on `experimental` at `a08de87` (#189, merged). Line counts
 include in-file test modules. Measure them again when the work starts.
 
 ## Goal and rules
@@ -366,8 +365,7 @@ field becomes more visible.
 ### Group G: documentation
 
 [02](../02-architecture.md) crate table and repository layout corrected to what exists;
-[07](../07-desktop-ui.md) where it names desktop files; [12](../12-roadmap.md) item 46 marked
-implemented; every owner document touched by a stage checked against the final code.
+[07](../07-desktop-ui.md) where it names desktop files; every owner document touched by a stage checked against the final code.
 
 ### Group H: supervisor split (last, optional)
 

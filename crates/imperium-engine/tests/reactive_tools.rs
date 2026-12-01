@@ -1,4 +1,4 @@
-//! Reactive tool loading, stage 2a (docs/plans/reactive-tools.md): with `harness.tool_loading`
+//! Reactive tool loading, stage 2a: with `harness.tool_loading`
 //! on, an agent is offered a fixed core list with `tool_search` and `call_tool` and reaches every
 //! other tool of its universe through them, with the checks of a direct call; with it off (the
 //! default) nothing changes. The model is a script, the MCP server and the plugin are fakes.
@@ -1615,7 +1615,7 @@ async fn auto_follows_the_model_between_turns_and_the_list_returns_byte_for_byte
     );
 }
 
-// Stage 3 (docs/plans/reactive-tools.md): sessions, compaction, subagents and named agents.
+// Stage 3: sessions, compaction, subagents and named agents.
 
 /// The whole sentence the loader adds to the system prompt.
 const LOADER_FULL: &str = "Tools that are not in your tool list are used in two steps: tool_search finds them and shows their parameters, and call_tool runs one by name with those arguments.";

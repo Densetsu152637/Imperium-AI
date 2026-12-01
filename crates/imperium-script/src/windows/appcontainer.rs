@@ -238,7 +238,7 @@ impl Closing {
     /// all (`D:NO_ACCESS_CONTROL`, everyone may do anything), or an allow entry (effective or
     /// inheritable) for `ALL APPLICATION PACKAGES` (`AC`), `ALL RESTRICTED APPLICATION PACKAGES`
     /// or the worker's package SID. Another container's package or capability SID (the CAS
-    /// container's grant on its runtime folder, plan cas-mcp) does not reach the worker and is
+    /// container's grant on its runtime folder) does not reach the worker and is
     /// kept.
     #[must_use]
     pub fn opens(&self, sddl: &str) -> bool {
@@ -536,7 +536,7 @@ mod tests {
 
     #[test]
     fn another_containers_grant_survives() {
-        // The CAS container's read and execute on its runtime folder (plan cas-mcp), and a
+        // The CAS container's read and execute on its runtime folder, and a
         // capability SID: neither reaches the worker's container.
         let closing = closing();
         let current = "D:AI(A;OICIID;FA;;;SY)(A;OICI;0x1200a9;;;S-1-15-2-99-88)\

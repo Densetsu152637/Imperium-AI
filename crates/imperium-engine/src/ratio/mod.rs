@@ -1,5 +1,5 @@
 //! RatioHost: Imperium as a host of Ratio, the language the Emperor, Consul and worker
-//! harnesses are written in (docs/plans/ratio-host.md). [`RatioHost`] implements Ratio's
+//! harnesses are written in. [`RatioHost`] implements Ratio's
 //! [`Host`] trait over the engine, so a Ratio package can be an agent's loop while Imperium keeps
 //! every authority decision: the frame records (`open_frame` checks every child against
 //! Imperium's own record of its parent), the budgets ([`BudgetGate`] before every model call),
@@ -634,7 +634,7 @@ impl Host for RatioHost {
     }
 
     fn is_secret_path(&self, _frame: &FrameCtx, _path: &str) -> bool {
-        // `ratio.secrets` is off (docs/plans/ratio-host.md, D14): no value is labelled.
+        // `ratio.secrets` is off: no value is labelled.
         false
     }
 

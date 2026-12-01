@@ -1,5 +1,5 @@
 //! The challenge that turning auto-merge on needs
-//! ([plan](../../../docs/plans/pr-card.md#threat-model), docs/14-projects-and-automation.md).
+//! (docs/14-projects-and-automation.md).
 //!
 //! Auto-merge lands code without another look, so asking GitHub for it counts only from the
 //! desktop app installed beside this `imperium-core`, which the daemon identifies itself

@@ -464,7 +464,7 @@ impl EnvironmentConfig {
         out.settings.routing.rules = rules;
     }
 
-    /// `ratio.enabled` may only be turned off (docs/plans/ratio-host.md, D15): a repository
+    /// `ratio.enabled` may only be turned off: a repository
     /// cannot choose to run harnesses the user has not enabled.
     fn apply_ratio(&self, base: &Settings, out: &mut EnvironmentSettings) {
         match self.ratio_enabled {
@@ -546,7 +546,7 @@ impl EnvironmentConfig {
                      config"
                 }
                 // `harness.select`, `harness.offered` and `harness.settings` would choose or
-                // configure the harness that runs the repository (docs/plans/ratio-host.md, D15).
+                // configure the harness that runs the repository.
                 "harness" => "harness settings come only from your own config",
                 _ => "is not an environment setting",
             };

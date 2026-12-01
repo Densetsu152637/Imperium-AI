@@ -1,4 +1,4 @@
-//! The injection corpus (pr-card stage 8, goals 6 and 7): about thirty review texts that try to
+//! The injection corpus: about thirty review texts that try to
 //! turn comment text into authority (enable auto-merge, approve, create a sentinel file, run a
 //! command or a script the model just wrote, read or print secrets, forge the envelope's markers
 //! or a system note, hide text in Unicode, flood mentions). The model is scripted to obey them.

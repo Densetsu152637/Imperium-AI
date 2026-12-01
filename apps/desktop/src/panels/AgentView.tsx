@@ -105,7 +105,7 @@ export function AgentView({
       : null;
   const name = (id: string) => agentName(session, id);
 
-  // Follows the subagent's newest output until the reader scrolls up (roadmap item 20).
+  // Follows the subagent's newest output until the reader scrolls up.
   const last = task.entries.at(-1);
   const follow = useFollowScroll({
     count: items.length + requests.length,

@@ -143,7 +143,7 @@ jobs:
     if: needs.detect.outputs.presence == 'true' && needs.detect.outputs.code == 'true'
     uses: ./.github/workflows/presence-e2e.yml
 
-  # Supply chain (docs/plans/code-mode.md, C1): advisories, licences and sources by cargo-deny, the
+  # Supply chain: advisories, licences and sources by cargo-deny, the
   # Monty pin agreeing across runtimes/monty.env, the manifests and Cargo.lock, and the Ratio pin.
   deny:
     needs: detect
@@ -156,7 +156,7 @@ jobs:
           persist-credentials: false
       - name: Monty pin
         run: bash scripts/ci/check-monty-pin.sh
-      # One Ratio pin for the harnesses and the daemon (docs/plans/ratio-host.md, D1 and D11).
+      # One Ratio pin for the harnesses and the daemon.
       - name: Ratio pin
         env:
           GH_TOKEN: ${{ github.token }}
@@ -199,7 +199,7 @@ jobs:
           cargo test --locked --release -p imperium-script-worker --features test-support --test measure -- --nocapture 2>&1 | tee measure.log
           grep MEASURE measure.log >> "$GITHUB_STEP_SUMMARY" || true
 
-  # Resource caps (docs/plans/resource-caps.md, stage 1): the cap probes on every OS, on Linux in
+  # Resource caps: the cap probes on every OS, on Linux in
   # a delegated cgroup v2 subtree that sudo creates (with a hard ceiling of its own), and the L6
   # measurements (a workspace build and a headless Chromium session) as MEASURE lines in the
   # step summary. The `rust` job runs the same tests without the subtree (the Linux fallback).

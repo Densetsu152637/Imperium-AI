@@ -260,8 +260,7 @@ fn protect_extension_dirs(paths: &Paths, settings: &Settings) {
     // tool: `write_file` and `edit_file` refuse (they do not ask) in every mode, whatever a rule
     // or an answer says. Only these paths, not the whole config folder: on macOS the config,
     // data and cache folders are one folder, which also holds the workspaces and worktrees.
-    // `harnesses` holds the user's Ratio packages, which run with the user's trust
-    // (docs/plans/ratio-host.md, D7).
+    // `harnesses` holds the user's Ratio packages, which run with the user's trust.
     for folder in [
         "skills",
         "agents",

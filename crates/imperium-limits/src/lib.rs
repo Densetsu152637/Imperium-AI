@@ -1,4 +1,4 @@
-//! Cap units for the processes Imperium starts ([resource caps plan](../../../docs/plans/resource-caps.md), L1).
+//! Cap units for the processes Imperium starts.
 //!
 //! A **unit** is one process tree with a memory cap, a process (or, on Linux, task) cap and an
 //! optional CPU cap. The OS enforces them where it can: a Job Object on Windows (L2), a cgroup v2

@@ -1,4 +1,4 @@
-//! Agents manage the app config (roadmap item 22): `set_model_card`, `install_extension` and
+//! Agents manage the app config: `set_model_card`, `install_extension` and
 //! `uninstall_extension` change the user's Imperium config through the daemon, not through the
 //! session's files, so they work in any session, inside an environment's folders or not. Each
 //! is a tool of its own, so permission rules deny one by name. Cards run without asking in the

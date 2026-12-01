@@ -1,4 +1,4 @@
-//! Branching sessions and comparing models (roadmap item 7).
+//! Branching sessions and comparing models.
 //!
 //! A branch is a new session whose journal and root conversation are copies of the source's up
 //! to a point. It is an ordinary session in every other way: it runs on its own, can be branched

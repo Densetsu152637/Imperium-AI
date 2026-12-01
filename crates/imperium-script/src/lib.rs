@@ -1,4 +1,4 @@
-//! Daemon side of `run_script` (code mode, stage 1 of `docs/plans/code-mode.md`).
+//! Daemon side of `run_script`.
 //!
 //! [`Launcher`] starts one confined worker per program and returns a [`ScriptRun`], which the
 //! engine drives with [`ScriptRun::next_until`] and answers with `resume_*`. The worker is

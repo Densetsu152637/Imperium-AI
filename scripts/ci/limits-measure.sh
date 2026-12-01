@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The L6 measurements of docs/plans/resource-caps.md (stage 1): the peak tasks, processes and
+# The resource-cap measurements: the peak tasks, processes and
 # memory of a real build of this workspace and of a headless Chromium session, each run in an
 # uncapped cgroup unit by `limit_probe measure`. Prints MEASURE lines. CI only (Linux, sudo).
 set -euo pipefail

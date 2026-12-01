@@ -1,4 +1,4 @@
-//! `terminal.*` (stage 2b of `docs/plans/terminal-file-panes.md`): the desktop-only gate of
+//! `terminal.*`: the desktop-only gate of
 //! decision D2, and each connection's attachments.
 //!
 //! **The gate.** Terminals are uncapped and run outside every isolation tier, so they are

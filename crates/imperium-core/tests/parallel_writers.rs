@@ -1,4 +1,4 @@
-//! Worktrees for parallel writing subagents (roadmap item 26): writers started with
+//! Worktrees for parallel writing subagents: writers started with
 //! `access: "write"` work in git worktrees of their own, read-only subagents keep sharing the
 //! delegator's folders, each writer's work comes back as a commit on its branch with a merge
 //! report (conflicts reported, never resolved), and the worktrees go with the session on the

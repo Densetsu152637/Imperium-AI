@@ -1,4 +1,4 @@
-//! A harness agent's persistent store and its journal (docs/plans/ratio-host.md, D6).
+//! A harness agent's persistent store and its journal.
 //!
 //! Every agent that runs a harness has one Ratio [`SessionStore`] for the life of its session,
 //! given to every turn. After every turn, completed or not, the records it took

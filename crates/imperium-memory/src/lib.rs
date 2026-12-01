@@ -657,7 +657,7 @@ mod tests {
         ));
         assert!(matches!(key, Err(MemoryError::LooksSecret(_))));
         assert_eq!(
-            looks_secret("see docs/12-roadmap.md and https://example.com/a/b"),
+            looks_secret("see docs/backlog.md and https://example.com/a/b"),
             None
         );
         assert!(looks_secret("ghp_0123456789abcdefghijABCDEFGHIJ").is_some());

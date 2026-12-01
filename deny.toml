@@ -1,4 +1,4 @@
-# cargo-deny policy (docs/plans/code-mode.md, C1 "Pinning and supply chain"): known vulnerabilities,
+# cargo-deny policy: known vulnerabilities,
 # licences (Monty bundles parts of the Python standard library under Python-2.0.1), and sources
 # limited to crates.io. Run in CI by the `deny` job and weekly by .github/workflows/advisories.yml.
 
@@ -77,5 +77,5 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # Ratio (the harness language) is not on crates.io: its release tag, pinned by
-# scripts/ci/check-ratio-pin.sh to harnesses/RATIO_REV (docs/plans/ratio-host.md, D1).
+# scripts/ci/check-ratio-pin.sh to harnesses/RATIO_REV.
 allow-git = ["https://github.com/Densetsu152637/Ratio"]

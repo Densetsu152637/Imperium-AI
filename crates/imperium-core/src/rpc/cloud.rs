@@ -1,4 +1,4 @@
-//! `cloud.*` and who may call each (docs/plans/imperium-cloud.md, 1.2 and 1.7).
+//! `cloud.*` and who may call each.
 //!
 //! - Sign-in (`cloud.sign_in_start`, `cloud.sign_in_poll`), sign-out, a `cloud.set_limits` that
 //!   raises a cap, and `cloud.open_top_up` are the user's own: answered only to the desktop app

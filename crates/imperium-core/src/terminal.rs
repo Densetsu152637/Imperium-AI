@@ -1,4 +1,4 @@
-//! The daemon's terminals (stage 2a of `docs/plans/terminal-file-panes.md`): shells on pseudo
+//! The daemon's terminals: shells on pseudo
 //! terminals, started for the desktop app in a session's working folder.
 //!
 //! Each terminal belongs to a running session (four at most) and the daemon holds sixteen at

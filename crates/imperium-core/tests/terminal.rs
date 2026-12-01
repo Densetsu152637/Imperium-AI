@@ -1,4 +1,4 @@
-//! Stages 2a and 2b of `docs/plans/terminal-file-panes.md`: the daemon's terminal service, called
+//! The daemon's terminal service, called
 //! in process, and `terminal.*` over the protocol behind the desktop-only gate ([`protocol`]).
 //!
 //! This test binary has no libtest harness (`harness = false`): its `main` first runs

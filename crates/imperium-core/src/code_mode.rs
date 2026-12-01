@@ -1,4 +1,4 @@
-//! The daemon's part of code mode's confinement (docs/plans/code-mode.md, C1 "Windows").
+//! The daemon's part of code mode's confinement.
 //!
 //! On Windows the worker runs at Low integrity, so everything Imperium keeps must carry a Medium
 //! `NO_READ_UP` label a Low process cannot read past. The label is inherited, so files and

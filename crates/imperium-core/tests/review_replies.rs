@@ -1,4 +1,4 @@
-//! Replies, Fix CI on the wake path, and the auto-fix budget (pr-card stage 8). A wake for
+//! Replies, Fix CI on the wake path, and the auto-fix budget. A wake for
 //! review comments on the diff replies in each comment's thread with the session's summary,
 //! defanged and with a footer, only after the user approved its exact text (or edited it), at
 //! most `comment_replies_per_hour` per pull request; `comment = "auto"` posts without asking. A

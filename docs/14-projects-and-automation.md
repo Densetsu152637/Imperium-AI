@@ -602,7 +602,7 @@ paths go through the same checks as folders (`..` and links resolved, the deepes
 grant decides, so a read-only grant inside a worktree still makes that part read-only), and
 deny rules still win. The system prompt names the worktrees beside the environment's folders.
 
-**Implemented: a worktree folder per environment** (roadmap item 57). An environment can set its
+**Implemented: a worktree folder per environment.** An environment can set its
 own worktrees folder (`worktree_dir`, an absolute path on this machine, in `environments.create`
 and `environments.update`; the *Worktrees folder* field in the environment's window, beside
 *Project worktrees*). Its sessions that start in a worktree, and the worktrees of its
@@ -619,7 +619,7 @@ The **Project worktrees** switch in the environment's window (`project_worktrees
 own worktree (above) keeps to its worktrees, so its edits stay apart from your checkout, and
 remote runtimes do not get project worktrees.
 
-**Implemented: worktrees for parallel writers** (roadmap item 26). `spawn_agent` takes
+**Implemented: worktrees for parallel writers.** `spawn_agent` takes
 `access: "read" | "write"` (default `read`). A **read** subagent shares its delegator's folders,
 as before. A **write** subagent works in git worktrees of its own, so writers running at the
 same time never edit the same files. A write subagent is refused while the session is in plan
@@ -721,7 +721,7 @@ max_disk_gb = 50                # per project; new worktrees are refused above t
 
 ### Checkpoints and rewinding
 
-**Implemented: git-based checkpoints** (roadmap item 6). Checkpoints are kept in git, not in a
+**Implemented: git-based checkpoints.** Checkpoints are kept in git, not in a
 snapshot store of their own. Before each root turn, the daemon lists the files of every git
 repository the session's folders are in (an environment folder, a session's own worktree, or a
 linked worktree, each by its own working tree) and hashes them into the repository's object
@@ -779,7 +779,7 @@ The result lists the files written back and removed, the undo checkpoint, and th
 
 ### Branching and comparison
 
-**Implemented** (roadmap item 7). A branch is a new session made from a copy of another's
+**Implemented.** A branch is a new session made from a copy of another's
 journal and root conversation, so it continues independently; nothing is merged back.
 
 `session.branch { session_id, at?, title?, worktree? }` (`/branch` in `imperium chat`):
@@ -1211,8 +1211,7 @@ daemon's memory only and is never written to a prompt, tool result, journal, log
 reply. Auto-fix needs a user's token: an app installation token cannot name "the signed-in user's
 pull requests" and is reported as a failure.
 
-**Pull requests bound to sessions (implemented, [pull-request card plan](plans/pr-card.md),
-stage 3).** A session can be bound to a pull request: `pull_requests.bind` takes the session and
+**Pull requests bound to sessions (implemented).** A session can be bound to a pull request: `pull_requests.bind` takes the session and
 the URL (`https://github.com/<owner>/<repo>/pull/<n>`, optionally followed by `/files`,
 `/commits` or `/checks`, a query or a fragment; nothing else) and answers with the pull request's
 **status**. The repository must be the session's `origin` remote (read from the folder's git

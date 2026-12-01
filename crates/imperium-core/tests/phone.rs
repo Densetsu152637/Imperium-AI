@@ -1,6 +1,6 @@
 //! Phase 11 exit criterion: a paired phone approves a queued action. The phone app is served,
 //! pairing exchanges a one-time code for a token, and the phone's connection is limited to its
-//! scopes. Also the interim transport rules (docs/plans/phone-transport.md): the listener binds
+//! scopes. Also the interim transport rules: the listener binds
 //! loopback only unless the network is allowed, guessing pairing codes is cut short, the
 //! daemon never sends a device token back, and a session followed twice sends each event once.
 

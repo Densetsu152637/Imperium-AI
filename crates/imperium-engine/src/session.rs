@@ -137,8 +137,7 @@ pub struct SessionOptions {
     pub tool_edits: imperium_protocol::methods::ToolEdits,
     /// Told what the root agent's tools are and which of them it reaches on demand.
     pub tool_watch: Option<Arc<dyn crate::ToolWatch>>,
-    /// Runs the root agent's turns as this Ratio harness instead of the native loop
-    /// (docs/plans/ratio-host.md, D2).
+    /// Runs the root agent's turns as this Ratio harness instead of the native loop.
     pub ratio_harness: Option<Arc<crate::ratio::Harness>>,
     /// Held by every read a step runs ahead together before it reads (tests only).
     #[cfg(feature = "testing")]

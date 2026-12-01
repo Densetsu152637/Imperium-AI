@@ -149,7 +149,7 @@ $("pair").onclick = async () => {
 };
 $("forget").onclick = () => { try { localStorage.removeItem(KEY); } catch {} location.reload(); };
 
-// Plain http beyond this device crosses the network unencrypted (docs/plans/phone-transport.md).
+// Plain http beyond this device crosses the network unencrypted.
 const local = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
 // Tailscale addresses and names: WireGuard encrypts the link, so a milder note.
 const tailnet = /^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\./.test(location.hostname)

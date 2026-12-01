@@ -1,4 +1,4 @@
-//! Reactive tool loading (docs/plans/reactive-tools.md, stage 2a): with `harness.tool_loading`
+//! Reactive tool loading: with `harness.tool_loading`
 //! on, an agent is offered a small fixed list (the core tools, `tool_search` and `call_tool`)
 //! and reaches every other tool of its universe by searching for it and calling it by name.
 //!
@@ -31,8 +31,7 @@ fn inner_arguments(arguments: Value) -> String {
 /// The call a stored call stands for: the inner tool's name and arguments for a `call_tool`
 /// call, the call itself for any other (or for a `call_tool` call whose arguments cannot be
 /// read, which ran as nothing). The conversation keeps the outer call, so every place that
-/// reads calls back out of messages by name goes through this (docs/plans/reactive-tools.md,
-/// R9).
+/// reads calls back out of messages by name goes through this.
 pub(crate) fn effective_call(call: &ToolCall) -> Cow<'_, ToolCall> {
     if call.function.name != CALL_TOOL {
         return Cow::Borrowed(call);

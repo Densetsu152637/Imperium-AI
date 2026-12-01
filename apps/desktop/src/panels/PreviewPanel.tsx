@@ -1,4 +1,4 @@
-// The live preview (roadmap item 9): the page the open session's project serves, shown beside
+// The live preview: the page the open session's project serves, shown beside
 // the chat. An agent opens it with `preview_open` (a dev server it starts, or a localhost
 // address); the user can also type an address. Only loopback pages are shown (preview.ts); the
 // dev server reloads the page itself when files change, and Reload fetches it again.

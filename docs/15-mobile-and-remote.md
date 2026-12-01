@@ -40,7 +40,7 @@ such as `tailscale serve --bg http://127.0.0.1:7681` (HTTPS with a certificate t
 on your tailnet only) or an SSH tunnel. `phone.allow_lan` serves the network directly, with
 nothing added by the listener; `imperium phone pair` and the phone page warn when it is reachable
 that way. The staged fix (TLS from the daemon, then a PAKE-authenticated Noise channel for the
-native app) is in the [phone transport plan](plans/phone-transport.md).
+native app) is planned.
 
 Not yet: everything under [Pairing](#pairing) and [Connectivity](#connectivity) below (QR
 pairing, key exchange, end-to-end encryption, mDNS, the relay), push notifications, the Tauri
@@ -54,8 +54,7 @@ mobile app, replying to sessions from the phone, and per-device scope editing.
 - Receive notifications: session finished, approval needed, schedule failed, budget reached.
 - View artefacts (files, diffs, images, audio). Not in scope: running models on the phone, or
   editing large codebases on the phone. The desktop's Files and Terminal panels are not offered to
-  a phone: a paired phone cannot read a session's folders through `files.*` or use a terminal
-  ([plan](plans/terminal-file-panes.md), decision D8).
+  a phone: a paired phone cannot read a session's folders through `files.*` or use a terminal.
 
 ## Pairing
 

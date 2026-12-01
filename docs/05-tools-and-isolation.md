@@ -495,7 +495,7 @@ sampling is refused unless enabled (below). A remote server that wants an OAuth 
 reported as needing one, and the user signs in to it on purpose
 ([OAuth for remote servers](#oauth-for-remote-servers-implemented)).
 
-**Planned (roadmap item 62, stage 3 of the [CAS plan](plans/cas-mcp.md) in progress):** a built-in
+**Planned (in progress):** a built-in
 computer algebra server, `imperium_cas`, backed by SymPy and started per session like any stdio
 server. Agent text never reaches `sympify`, `parse_expr` or `eval`: a hand-written parser reads a
 small infix language, a size guard refuses runaway numbers before anything is computed, and a
@@ -1201,7 +1201,7 @@ checks are and are not):
   (`python -c "import subprocess; …"` is unseen); an agent's `run_command` that reads the
   daemon's endpoint file could call the daemon RPC under the policy tier (a residual, see the
   credential list above). A launch-time hash check of the runtime binary is not done: it is a
-  residual, on the roadmap as a manifest of the executable plus the libraries it loads.
+  residual that a manifest of the executable plus the libraries it loads would close.
 - Writing into the installed mods (`<config>/mods`) and the daemon's approvals file
   (`mod-approvals.json`), which a mod approval vouches for; and into the installed plugins
   (`<config>/plugins`), the marketplace clones (`<data>/marketplaces`) and the plugin records
@@ -1216,7 +1216,7 @@ checks are and are not):
 
 #### What holds, and what is a speed bump
 
-Under the `policy` tier the command-text part of the floor (the command lines it reads, `imperium` and its arguments included) is best effort: a speed bump against an agent's mistakes, not a boundary. A command obfuscated far enough (built by an interpreter or a script, or spelled in a way the reader does not take apart) can get past it. Stronger than the text floor are the daemon's own checks, which do not read command text, so no spelling trick gets past them: the runtime RPCs (`runtime.install`, `runtime.update`, `runtime.update_external`, `runtime.set_server`), `config.set` of the runtime binary keys, `mcp.trusted_projects` and the `terminal` settings, and `models.set_config` with `extra_args` are answered only to a process of the user's own on the local socket, and `imperium runtime vllm setup|remove` refuse in a process an agent's command started (`refuse_for_agents`). These are **guards, not boundaries**: both decide from the caller's process ancestry and the daemon's spawned mark, so they stop an agent's ordinary shell, but a process the agent detaches outside its own tree with the mark cleared (through WMI or the Task Scheduler, a double fork left under init, or, on Windows, a parent that has already exited) is not caught. The only boundary against an agent trying to evade them is the OS or container isolation tier, which the user has decided becomes the default where it is supported ([permissions plan, stage 0c](plans/permissions-claude-parity.md#stage-0c-the-os-tier-as-the-default)). A way past the text floor is a follow-up to fix, not a hole in that boundary.
+Under the `policy` tier the command-text part of the floor (the command lines it reads, `imperium` and its arguments included) is best effort: a speed bump against an agent's mistakes, not a boundary. A command obfuscated far enough (built by an interpreter or a script, or spelled in a way the reader does not take apart) can get past it. Stronger than the text floor are the daemon's own checks, which do not read command text, so no spelling trick gets past them: the runtime RPCs (`runtime.install`, `runtime.update`, `runtime.update_external`, `runtime.set_server`), `config.set` of the runtime binary keys, `mcp.trusted_projects` and the `terminal` settings, and `models.set_config` with `extra_args` are answered only to a process of the user's own on the local socket, and `imperium runtime vllm setup|remove` refuse in a process an agent's command started (`refuse_for_agents`). These are **guards, not boundaries**: both decide from the caller's process ancestry and the daemon's spawned mark, so they stop an agent's ordinary shell, but a process the agent detaches outside its own tree with the mark cleared (through WMI or the Task Scheduler, a double fork left under init, or, on Windows, a parent that has already exited) is not caught. The only boundary against an agent trying to evade them is the OS or container isolation tier, which the user has decided becomes the default where it is supported. A way past the text floor is a follow-up to fix, not a hole in that boundary.
 
 The floor is a **best-effort guard against an agent's mistakes, not a security boundary**: it
 reads the command line, so a script, an alias, or a program that deletes files itself passes
@@ -1428,7 +1428,7 @@ change anything are that mutation and `disablePullRequestAutoMerge`.
 
 ### The user's terminals (implemented)
 
-The desktop app's terminal panes ([plan](plans/terminal-file-panes.md)) run the user's own shell
+The desktop app's terminal panes run the user's own shell
 in a session's working folder. That shell is the user's, not an agent's: it runs **outside every
 isolation tier and permission rule**, keeps `GH_TOKEN` and the like, and has no resource caps. So
 no agent reaches it: no tool, hook, MCP bridge method, mod or export touches a terminal, and the
@@ -1706,7 +1706,7 @@ home folder cannot write `<config>` or `<data>`.
 
 ### Programs (`run_script`): the interpreter worker (implemented in part)
 
-Code mode ([plan](plans/code-mode.md), roadmap item 65) is **not reachable yet**: there is no
+Code mode is **not reachable yet**: there is no
 `run_script` tool and no setting. What exists is the worker that will run the programs, the
 daemon-side driver and the interface the engine will drive it through, built and tested but not
 wired into the engine. Every bundle and CLI package already carries the worker.
@@ -1784,7 +1784,7 @@ wired into the engine. Every bundle and CLI package already carries the worker.
     later program to read. It holds only what escaped programs wrote.
   What remains after an escape from the interpreter on Windows (reading a file an access list
   opens to every container, the shared container folder, CPU and memory up to the job's limits)
-  is the accepted risk the plan records ([C9](plans/code-mode.md#windows-confinement-mitigation-and-accepted-risk)).
+  is an accepted risk.
 - **The driver** is `crates/imperium-script`. It refuses a program that names `eval` or `exec`
   before any worker starts (hygiene, not a boundary: every host effect still passes through
   dispatch). It starts one worker per program, accepts only the events of the plan's allowlist

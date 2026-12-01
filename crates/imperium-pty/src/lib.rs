@@ -1,5 +1,5 @@
 //! Runs a shell on a pseudo terminal on Linux, macOS and Windows, with no knowledge of sessions
-//! or the protocol (stage 1 of `docs/plans/terminal-file-panes.md`).
+//! or the protocol.
 //!
 //! [`Pty::spawn`] starts the program on a PTY (`openpty` on Unix, ConPTY on Windows) from one
 //! dedicated spawner thread. A reader thread fills a 1 MiB ring of output addressed by a running

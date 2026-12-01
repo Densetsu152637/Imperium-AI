@@ -1,4 +1,4 @@
-//! The Linux per-terminal supervisor (decision D5 of `docs/plans/terminal-file-panes.md`).
+//! The Linux per-terminal supervisor.
 //!
 //! The PTY's child is the daemon's own executable re-run as
 //! `imperium-core pty-supervisor --daemon <pid>:<start time> -- <shell> <args>`. The supervisor

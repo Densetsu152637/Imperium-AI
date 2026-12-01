@@ -1,5 +1,5 @@
 //! `cloud.*`: Imperium Cloud sign-in and sign-out, the account's status and usage, the local
-//! caps and the portal's top-up page (docs/plans/imperium-cloud.md, 1.2).
+//! caps and the portal's top-up page.
 //!
 //! Who may call: `cloud.sign_in_start`, `cloud.sign_in_poll`, `cloud.sign_out`,
 //! `cloud.open_top_up` and a `cloud.set_limits` that raises any cap are answered only to the
