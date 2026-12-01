@@ -45,7 +45,7 @@ Status words: **done**, **in progress** (merged part or open PR), **planned**, *
 | # | Track | Done | Remaining, in short | Long pole |
 | --- | --- | --- | --- | --- |
 | 1 | Ratio | Stages 1 to 12, C, Ratio parts of 21 and 23; slices P0 to P2b, D4, F, Q2, T, R; v0.5.2 | Slices D, E, C, X, S; host API requests; stage L; joint review (24); 1.0 freeze; optional 27, 28 | Stage 24 waits on RatioHost |
-| 2 | Harnesses | Designs, five packages pass `ratio check`, scripted tests, H2 overlay baseline, H1c set | Pin v0.5.2, #383, fix the H2 gate failure, run Emperor and workers for real, H1 to H6 and worker evals, R1 and R3 baselines, freeze and hand off prompts | RatioHost stages 2 to 6 and 13, sandbox and caps (pulled forward) |
+| 2 | Harnesses | Designs, five packages pass `ratio check`, scripted tests, H2 overlay baseline, H1c set | Pin v0.5.2, #383, fix the H2 gate failure, run Emperor and workers for real, H1 to H6 and worker evals, R1 and R3 baselines, freeze and hand off prompts | RatioHost stages 2 to 7 and 13, sandbox and caps (pulled forward) |
 | 3 | App | Phases 0 to 11 (9 to 11 in part); items 1 to 53, 56, 57, 60 | RatioHost remainder, caps, sandbox, permissions, browser, panes, editor, CAS, code mode, server package, search, signing, 1.0 | Joint review and 1.0 |
 | 4 | Cloud | App C1 to C3; cloud K0 (part), K1.0, K1.A | K1.B to K1.D, K2 to K9, C4 to C7, relay R0 to R9, business and legal | Business and legal items gate the paid launch |
 | 5 | Princeps | Speed gate, 20B-token data, SFT sets, `ncm-server`, app `ncm:` backend (#335) | Training crate, local tests, block tokenizer, 250M pretrain and fine-tune, evals, publish, 1B | One RTX 5080; starts only after tracks 1 to 4 are finished |
@@ -60,7 +60,8 @@ handled under [order conflicts](#order-conflicts).
 
 | ID | Item | Scope | Status | Depends on |
 | --- | --- | --- | --- | --- |
-| R-D | Slice D: constrained decoding, typed taped `count_tokens` | `structured` and `logprobs` on the card, `GenOpts.decoding`; `HOST_API_VERSION` 4, TAPE 5, draft 0.35 | done: Ratio #42 (`4653bfd`) | Slice R (done). The app adapts to HOST_API 4 in RH-2 |
+| R-D | Slice D: constrained decoding, typed taped `count_tokens` | `structured` and `logprobs` on the card, `GenOpts.decoding`; `HOST_API_VERSION` 4, TAPE 5, draft 0.35 | done: Ratio #42 (`4653bfd`) | Slice R (done). The app adapts to HOST_API 4 in RH-2, after R-REL |
+| R-REL | Ratio release carrying HOST_API 4 (Slice D) | tag the next Ratio release (v0.6.0 or as the release process names it) so the host and harnesses can pin it; the owner creates or approves tags | planned | R-D (done) |
 | R-API | Host API requests | (a) public prompt render function (RatioHost stage 2); (b) list a package's constant text values (O3: `--print-prompt`, Princeps hand-off); (c) a turn's full change set, so the final-diff gate in #383 sees command, subagent and MCP edits; (d) epoch in the seal domain | planned, not yet in Ratio's roadmap | none on the Ratio side |
 | R-E | Slice E: scored suites (TS-4, TS-5) | the remainder after Slice T built the engine: full text reports, scorer-in-package refusal, conformance suites; no trait or tape change | in progress: Ratio #43 | Slice T (done). App side: RH-LC |
 | R-C | Slice C: context budgets | `model.fit`, `prioritize`, the `fit` event; TAPE 6 | planned | R-D. App side: RH-LC (deterministic counts) |
@@ -69,7 +70,7 @@ handled under [order conflicts](#order-conflicts).
 | R-G2 | Slice G: `think.answer_from` and `Passage` | numbered passages in; `{ answer, cites, quotes }` or `insufficient` out, ids and quotes checked by Ratio; retrieved passages become capped priority sections under `model.fit` | planned (new) | R-G1, R-C |
 | R-F | Slice F: `think.formalise` and `Computed<T>` | the model emits a typed formal object (expression, SQL, regex, constraint); a Ratio function or MCP solver evaluates it, structured errors go back for at most n repairs; a `Computed<T>` label that accept and `ok` gates can require | planned (new) | R-D; solver through `tools.mcp_call` (CAS server, item 62) or Ratio-local |
 | R-NL | `think.needs_lookup` (slice R follow-up) | knowledge-gap probe from closed-book sample agreement (`think.uncertainty`) and optional `generate_rated` confidence; feeds `model.cascade` or a lookup | planned (new) | Slice R (done) |
-| R-TC | Hard thinking cap on local backends | `budget_tokens` is ignored where a backend lacks it today; the host enforces the cap, or the default becomes `think.steps(visible: false)` with a step limit | planned (new) | R-C; app side in RH-2's request seam |
+| R-TC | Hard thinking cap on local backends | `budget_tokens` is ignored where a backend lacks it today; the host enforces the cap, or the default becomes `think.steps(visible: false)` with a step limit | planned (new) | R-C; RH-2 must carry the cap in its request seam (an RH-2 deliverable) |
 | R-S | Slice S: `priority n` and `examples` sugar | syntax over C and X | planned | R-C, R-X |
 | R-L | Stage L: `ratio lint` | style and suspicious-pattern rules, lint codes, conformance dir; includes a rule warning when a model-stated number or boolean feeds an accept decision without `Computed<T>` (R-F) | planned, scope not written | final grammar (after R-S); the language-ready notice (not recorded as sent) |
 | R-24 | Stage 24: joint security review and hardening | independent review across Ratio and the host, fuzzing, limit tests, measured default limits; decides whether `ratio.enabled` defaults to true | blocked | RatioHost stages 1 to 13; runs as RH-14 |
@@ -103,14 +104,14 @@ These app items are prerequisites of harness work and are done before any other 
 | RH-LC | App side of Ratio slices E, C and X (no RatioHost stage carries it yet) | `imperium run --suite --jobs --baseline`; deterministic token counts per text and model; `embed` through `POST /embeddings` | planned, **needs a RatioHost stage** | R-E, R-C, R-X; after RH-5 |
 | SAMP | Per-call sampling from a harness | sampling settings per model call | requested, not confirmed; lands with RH-2 or RH-4 (inferred) | H6 |
 | RH-6 | RatioHost stage 6: worker harnesses as subagents | per-subagent harness selection (item 58), `spawn_agent` `harness` argument, `@task` entries | planned | W-evals |
-| RH-7 | RatioHost stage 7: memory and session built-ins | `memory.propose` and session state for harnesses | planned | W2 |
+| RH-7 | RatioHost stage 7: memory and session built-ins (needs stage 3 and #373, which A0 merges) | `memory.propose` and session state for harnesses | planned | W2 |
 | RH-13 | RatioHost stage 13: parity suite and built-in packages | parity suite on every PR; `std:consul_escalation` and the item 64 scenarios; depends on stages 5 and 6 | planned | H5, R-24 |
 
 ### Harness items
 
 | ID | Item | Scope | Status | Depends on |
 | --- | --- | --- | --- | --- |
-| H-pin | Pin Ratio v0.5.2 | `harnesses/RATIO_REV` | in progress: #386 | none |
+| H-pin | Pin Ratio v0.5.2, then the R-REL release | `harnesses/RATIO_REV` | in progress: #386 (v0.5.2) | R-REL for the second pin |
 | H-383 | Stop rules, improvement pass, final-diff gate, worker return contract | | in progress: #383 | R-API(c) for full gate coverage |
 | H-test | Harness `test` blocks under `ratio test` | adopt Slice T | planned | H-pin |
 | C1 | Consul: deterministic `reproduce` | `reproduce` caused 53 of the 92 H2 failures; its `Arithmetic` schema asks the model for `Float` operands (`consul/methods.ratio:221`). Ratio finds `a op b = c` with a regex, the model copies only quoted strings, and Ratio parses them with `text.parse_float`; other methods stay fail-closed | planned (new) | R-G1 (a local quote check suffices before it) |
@@ -332,7 +333,7 @@ verified hashes.
 
 Where the owner's order meets a hard dependency, and how this plan resolves each:
 
-1. **Harnesses need app code.** H-run and every harness eval need RatioHost stages 2 to 6 and 13,
+1. **Harnesses need app code.** H-run and every harness eval need RatioHost stages 2 to 7 and 13,
    the headless sandbox and resource-cap stages 2 and 3. Resolved: pulled into track 2, ahead of all
    other app work.
 2. **Ratio's stage 24 needs app code.** The joint review needs RatioHost stages 1 to 13. Resolved:
