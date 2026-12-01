@@ -6,8 +6,9 @@
 //! desktop app installed beside the daemon, or to a process of the user's own on the local
 //! socket; everyone else (a paired phone, a mod's page, a plain token holder, an agent's
 //! command) gets `-32005`. A `cloud.set_limits` that only lowers caps is answered to any local
-//! caller but a paired phone. `cloud.status` and `cloud.usage` are read-only and open to every
-//! authenticated client. On a server (`daemon.server`) sign-in and raising a cap are `-32010`
+//! caller but a paired phone. `cloud.status`, `cloud.usage` and `cloud.catalogue` are read-only
+//! and open to every authenticated client; `cloud.add_model`, which writes a model-table row, is
+//! answered like sign-in. On a server (`daemon.server`) sign-in and raising a cap are `-32010`
 //! with the feature `cloud_sign_in`.
 
 use super::*;
@@ -334,4 +335,142 @@ pub struct CloudOpenTopUpResult {
     pub url: String,
     /// Whether the system browser was opened at `url`.
     pub opened: bool,
+}
+
+/// `cloud.catalogue`: the models Imperium Cloud offers (`GET /v1/models`), cached in
+/// `<data>/cloud/catalogue.json`. Answered only while signed in (signed out it is empty and the
+/// gateway is not asked). `opened: true` says the panel or the picker was just opened, so the
+/// catalogue is fetched again; otherwise it is fetched at most once an hour. A catalogue row is
+/// never routable until the user adds it with `cloud.add_model`.
+#[derive(Debug)]
+pub struct CloudCatalogue;
+
+impl Method for CloudCatalogue {
+    const NAME: &'static str = "cloud.catalogue";
+    type Params = CloudCatalogueParams;
+    type Result = CloudCatalogueResult;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CloudCatalogueParams {
+    /// The Models panel or the picker was just opened: fetch again instead of using the cache.
+    #[serde(default)]
+    pub opened: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CloudCatalogueResult {
+    /// A device key is stored; when false nothing was asked of the gateway and `models` is empty.
+    pub signed_in: bool,
+    /// The account's billing currency (`AUD` or `USD`) the prices are in; absent when empty.
+    pub currency: Option<String>,
+    /// RFC 3339 UTC time of the fetch the models come from.
+    pub fetched_at: Option<String>,
+    /// The models are from an earlier fetch because the latest one failed (see `error`).
+    pub stale: bool,
+    /// Why the catalogue could not be fetched, in words for the user.
+    pub error: Option<String>,
+    pub models: Vec<CloudCatalogueModel>,
+}
+
+/// One catalogue entry, ready to show and to add.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CloudCatalogueModel {
+    /// The catalogue id, `<provider>/<model>`.
+    pub id: String,
+    /// What the model table's `spec` becomes: `imperium:<id>`.
+    pub spec: String,
+    /// The provider.
+    pub owned_by: String,
+    #[ts(type = "number")]
+    pub context_window: u64,
+    #[ts(type = "number")]
+    pub max_output: u64,
+    pub tools: bool,
+    pub vision: bool,
+    pub reasoning: bool,
+    pub prompt_caching: bool,
+    /// The tags the added row gets: `vision`, `reasoning`, `no-tools`.
+    pub tags: Vec<String>,
+    /// The tier the picker suggests (`basic`, `standard`, `strong`, `frontier`), from the
+    /// output price; the user picks the tier that is written.
+    #[ts(type = "\"basic\" | \"standard\" | \"strong\" | \"frontier\"")]
+    pub suggested_tier: String,
+    pub pricing: CloudModelPricing,
+    /// One entry per provider route.
+    pub data_policy: Vec<CloudRoutePolicy>,
+    /// The model table already has this model.
+    pub added: bool,
+}
+
+/// Prices per million tokens in the account's currency.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CloudModelPricing {
+    /// `AUD` or `USD`.
+    pub currency: String,
+    /// The daily price version the prices were converted at.
+    pub price_version: String,
+    #[ts(type = "number")]
+    pub input_micro_per_mtok: i64,
+    #[ts(type = "number")]
+    pub cached_input_micro_per_mtok: i64,
+    #[ts(type = "number")]
+    pub output_micro_per_mtok: i64,
+    #[ts(type = "number")]
+    pub reasoning_micro_per_mtok: i64,
+    /// The prices as shown, with `A$` or `US$`, never a bare `$`.
+    pub input_display: String,
+    pub cached_input_display: String,
+    pub output_display: String,
+    pub reasoning_display: String,
+}
+
+/// What one provider route does with API data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CloudRoutePolicy {
+    pub provider: String,
+    pub trains_on_data: bool,
+    /// Days the provider keeps data; absent when unknown.
+    pub retention_days: Option<u32>,
+    /// A zero-data-retention arrangement covers the route.
+    pub zdr: bool,
+    pub regions: Vec<String>,
+}
+
+/// `cloud.add_model`: adds a catalogue model to the model table, as a `[[models.catalog]]` row
+/// with `location = "cloud"`, the given tier, tags from the model's capabilities and its
+/// context window. The row comes from the daemon's cached catalogue, not from the caller. Only
+/// the desktop app, or a process of the user's own on the local socket, may call it: a paid model
+/// is reached only through a row the user made.
+#[derive(Debug)]
+pub struct CloudAddModel;
+
+impl Method for CloudAddModel {
+    const NAME: &'static str = "cloud.add_model";
+    type Params = CloudAddModelParams;
+    type Result = CloudAddModelResult;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CloudAddModelParams {
+    /// The catalogue id.
+    pub id: String,
+    /// `basic`, `standard`, `strong` or `frontier`.
+    #[ts(type = "\"basic\" | \"standard\" | \"strong\" | \"frontier\"")]
+    pub tier: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CloudAddModelResult {
+    /// The new row's `id`.
+    pub row_id: String,
+    /// The new row's `spec`.
+    pub spec: String,
 }

@@ -589,7 +589,34 @@ uses TLS with certificate verification on.
   with a fresh catalogue and `prefer = "cloud"` never picks an un-added model); the picker writes
   a valid `[[models.catalog]]` row; the catalogue is fetched only while signed in; web tests
   green in CI.
-- Status: pending. Outcome: none.
+- Status: in progress, pending merge. Outcome: none yet. Deviations from this text:
+  - **Protocol 0.83.** `cloud.catalogue` (`opened` true when the panel or picker was just opened,
+    which fetches again; the result is empty and `signed_in` false when signed out, with no
+    request made) and a new write method, `cloud.add_model` (`id`, `tier`): the Models panel had
+    no way to write a `[[models.catalog]]` row (structured lists are edited in the file), so the
+    picker needs one. The daemon builds the row from its own cached entry, never from the
+    caller's text, and the call has the sign-in gate (the desktop app or the user's own process;
+    `-32005` to anyone else), since a paid model is reached only through a row the user made.
+    The desktop's own connection allows it (`apps/desktop/src-tauri/src/runtime_call.rs`), and
+    `imperium-config` gains `save_catalog_entry`, which appends the row to the user's
+    `config.toml` keeping its comments and is undone if the file no longer loads.
+  - **Cache and fetch.** `<data>/cloud/catalogue.json` holds the entries, the time and the key's
+    hint (never the key); a cache from another key is not used. Fetches are never closer than
+    two seconds apart, whoever asks, so a paired phone (which may call `cloud.catalogue`) cannot
+    turn `opened` into a stream of gateway calls. A failed fetch answers the earlier catalogue as
+    `stale` with the reason. Entries whose id is not plain text are dropped, since an id becomes
+    a spec in the user's config.
+  - **Tier suggestion** is from the output price per million tokens (under 1.50 basic, under 6
+    standard, under 20 strong, else frontier, in the account's currency); the catalogue has no
+    tier of its own. The user picks the tier that is written.
+  - **Prices** are formatted once, in `crates/imperium-core/src/cloud/money.rs`, and the desktop
+    shows the daemon's strings. A row on the `imperium` endpoint shows *billed by Imperium
+    Cloud* in the Models panel rather than a local price (the gateway's charge is the cost).
+  - **Routing** needed no change: routing reads only `[[models.catalog]]` rows, so a catalogue
+    entry is data until `cloud.add_model` writes it; the unit test in
+    `crates/imperium-core/src/cloud/catalogue_tests.rs` runs real routing over every tier,
+    location and tag with `prefer = "cloud"` and a cheaper catalogue model, before and after
+    the add.
 
 ### Stage C5: usage, balance and local hard caps
 

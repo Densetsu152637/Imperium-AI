@@ -34,7 +34,7 @@ pub use budgets::{
 };
 pub use cloud_endpoint::{
     IMPERIUM_ENDPOINT, IMPERIUM_KIND, endpoint_key_secret, is_imperium_kind,
-    remove_imperium_endpoint, save_imperium_endpoint,
+    remove_imperium_endpoint, save_catalog_entry, save_imperium_endpoint,
 };
 pub use endpoints::{save_endpoint, valid_endpoint_id};
 pub use environment::{
