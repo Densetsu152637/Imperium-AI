@@ -42,6 +42,23 @@ export const loadCatalogue = (call: Call, opened: boolean): Promise<CloudCatalog
 export const addCloudModel = (call: Call, model: Pick<CloudCatalogueModel, "id">, tier: CloudTier): Promise<CloudAddModelResult> =>
   call<CloudAddModelResult>("cloud.add_model", { id: model.id, tier });
 
+/**
+ * What the picker does once, when it opens: asks for a fresh catalogue (`opened: true`) and hands
+ * the answer or the failure to the callbacks, unless cancelled first. Returns the cancel function.
+ * The picker runs it from an effect with no dependencies, so a re-render of the app (a daemon
+ * event, a refreshed model table) never asks again.
+ */
+export function fetchOnOpen(call: Call, onResult: (result: CloudCatalogueResult) => void, onError: (failure: unknown) => void): () => void {
+  let live = true;
+  loadCatalogue(call, true).then(
+    (answer) => live && onResult(answer),
+    (failure) => live && onError(failure),
+  );
+  return () => {
+    live = false;
+  };
+}
+
 /** The tier the picker starts on for a model: the daemon's suggestion, from its output price. */
 export const startingTier = (model: Pick<CloudCatalogueModel, "suggested_tier">): CloudTier => model.suggested_tier;
 

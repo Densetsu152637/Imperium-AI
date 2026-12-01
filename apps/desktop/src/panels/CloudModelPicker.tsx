@@ -6,7 +6,7 @@
 // "A$" or "US$"; this file formats no amount.
 
 import { Plus } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { CloudCatalogueModel, CloudCatalogueResult } from "@imperium/protocol";
 
@@ -23,8 +23,8 @@ import {
   catalogueNote,
   CLOUD_TIERS,
   contextLabel,
+  fetchOnOpen,
   filterCatalogue,
-  loadCatalogue,
   NOT_ROUTED_NOTE,
   priceLine,
   routeLine,
@@ -57,17 +57,11 @@ export function CloudModelPicker({
   const [busy, setBusy] = useState<string | null>(null);
   const [added, setAdded] = useState<Record<string, string>>({});
 
-  // Opening the picker asks the daemon for a fresh catalogue.
-  useEffect(() => {
-    let live = true;
-    loadCatalogue(call, true).then(
-      (answer) => live && setResult(answer),
-      (failure) => live && setError(message(failure)),
-    );
-    return () => {
-      live = false;
-    };
-  }, [call]);
+  // Opening the picker asks the daemon for a fresh catalogue, once: the caller is held in a ref, so
+  // a new `call` function on an app re-render does not ask again.
+  const callRef = useRef(call);
+  callRef.current = call;
+  useEffect(() => fetchOnOpen(callRef.current, setResult, (failure) => setError(message(failure))), []);
 
   const shown = useMemo(() => filterCatalogue(result?.models ?? [], query), [result, query]);
   const note = result ? catalogueNote(result) : null;

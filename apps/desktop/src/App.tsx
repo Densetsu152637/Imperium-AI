@@ -583,6 +583,8 @@ export function App() {
   }, [connect]);
 
   const client = status.kind === "connected" ? status.client : null;
+  // One caller per connection, so the picker is not handed a new function on every render.
+  const cloudCall = useMemo(() => (client ? <T,>(method: string, params?: unknown) => client.call<T>(method, params) : null), [client]);
 
   // The daemon keeps a copy of the hidden models (`models.hidden`), so agents' list_models
   // leaves them out too. Only the main window writes it, and only when it differs.
@@ -1816,9 +1818,9 @@ export function App() {
           onClose={() => setDeleting(null)}
         />
       )}
-      {cloudPicker && client && (
+      {cloudPicker && cloudCall && (
         <CloudModelPicker
-          call={(method, params) => client.call(method, params)}
+          call={cloudCall}
           callAsUser={(method, params) => userCaller.call(method, params ?? {})}
           onClose={() => setCloudPicker(false)}
           onAdded={refreshModels}

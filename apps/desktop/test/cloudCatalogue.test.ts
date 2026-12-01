@@ -15,6 +15,7 @@ import {
   catalogueNote,
   contextLabel,
   filterCatalogue,
+  fetchOnOpen,
   isCloudSpec,
   loadCatalogue,
   priceLine,
@@ -68,6 +69,36 @@ test("the catalogue is asked for with `opened`, and the add sends only the id an
     ["cloud.catalogue", { opened: false }],
     ["cloud.add_model", { id: "anthropic/claude-test", tier: "frontier" }],
   ]);
+});
+
+test("opening the picker asks for the catalogue exactly once, however often the app re-renders", async () => {
+  // The picker runs `fetchOnOpen` from an effect with no dependencies, holding `call` in a ref.
+  const picker = src("panels/CloudModelPicker.tsx");
+  assert.match(picker, /useEffect\(\(\) => fetchOnOpen\(callRef\.current, [^\n]*\), \[\]\);/);
+  assert.doesNotMatch(picker, /loadCatalogue/);
+  const asked: unknown[] = [];
+  const call = async <T>(method: string, params?: unknown): Promise<T> => {
+    asked.push([method, params]);
+    return { signed_in: true, models: [] } as T;
+  };
+  const seen: unknown[] = [];
+  const cancel = fetchOnOpen(call, (result) => seen.push(result), () => assert.fail("no failure"));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(asked, [["cloud.catalogue", { opened: true }]]);
+  assert.equal(seen.length, 1);
+  // Cancelled before the answer: nothing is delivered.
+  const late = fetchOnOpen(call, (result) => seen.push(result), () => undefined);
+  late();
+  cancel();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(seen.length, 1);
+  // The app hands the picker one caller per connection, not a new function each render.
+  assert.match(src("App.tsx"), /const cloudCall = useMemo\(\(\) => \(client \?/);
+  assert.match(src("App.tsx"), /call=\{cloudCall\}/);
+});
+
+test("model-table prices are US dollars, never a bare dollar sign", () => {
+  assert.match(src("panels/ModelsPanel.tsx"), /`US\$\$\{row\.input_usd_per_mtok \?\? 0\} \/ US\$\$\{row\.output_usd_per_mtok \?\? 0\}`/);
 });
 
 test("the picker starts on the tier the daemon suggests", () => {
@@ -137,16 +168,14 @@ test("no bare dollar sign in the picker's files: amounts are never formatted in 
       const before = code.slice(Math.max(0, match.index - 2), match.index);
       return !(before.endsWith("A") || before.endsWith("US"));
     });
-    // The Models panel's older USD columns are not Imperium Cloud prices and keep their own header.
-    const allowed = file === "panels/ModelsPanel.tsx" ? 4 : 0;
-    assert.ok(bare.length <= allowed, `${file}: ${bare.length} bare dollar signs`);
+    assert.equal(bare.length, 0, `${file}: ${bare.length} bare dollar signs`);
   }
 });
 
 test("the picker adds through the app's own connection and reads through the webview's", () => {
   const picker = src("panels/CloudModelPicker.tsx");
   assert.match(picker, /addCloudModel\(callAsUser,/);
-  assert.match(picker, /loadCatalogue\(call,/);
+  assert.match(picker, /fetchOnOpen\(callRef\.current,/);
   const app = src("App.tsx");
   assert.match(app, /callAsUser=\{\(method, params\) => userCaller\.call\(method, params \?\? \{\}\)\}/);
 });

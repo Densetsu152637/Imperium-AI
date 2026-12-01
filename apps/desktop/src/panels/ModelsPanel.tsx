@@ -42,7 +42,7 @@ const formatPrice = (row: ModelRow): string =>
     ? "billed by Imperium Cloud"
     : row.input_usd_per_mtok === null && row.output_usd_per_mtok === null
     ? "free"
-    : `$${row.input_usd_per_mtok ?? 0} / $${row.output_usd_per_mtok ?? 0}`;
+    : `US$${row.input_usd_per_mtok ?? 0} / US$${row.output_usd_per_mtok ?? 0}`;
 
 export function ModelsPanel({
   table,
@@ -174,7 +174,7 @@ export function ModelsPanel({
             {header("id", "Id")}
             {header("location", "Where")}
             {header("tier", "Tier")}
-            {header("price", "$/Mtok in/out")}
+            {header("price", "US$/Mtok in/out")}
             <th>Tags</th>
             <th>
               <span className="visually-hidden">Favourite or hide</span>

@@ -469,5 +469,44 @@ async fn only_the_users_own_call_adds_a_model() {
     )
     .await;
     assert_eq!(refused.unwrap_err().code, codes::FORBIDDEN);
+    // An agent's command (it carries the spawn mark) on the local socket is refused too.
+    let mut agent = agents_command();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let now = imperium_api::time::unix_ms() / 1000;
+    let mut agents =
+        handshaken(Connection::new(Arc::clone(&daemon.state)).with_peer(Some((agent.id(), now))));
+    let refused = call(
+        &mut agents,
+        "cloud.add_model",
+        json!({"id": "anthropic/claude-test", "tier": "strong"}),
+    )
+    .await;
+    let _ = agent.kill();
+    let _ = agent.wait();
+    assert_eq!(
+        refused.unwrap_err().code,
+        codes::FORBIDDEN,
+        "an agent's command"
+    );
     assert_eq!(daemon.config(), before);
+}
+
+/// A command an agent ran (it carries the spawn mark), on the local socket.
+fn agents_command() -> std::process::Child {
+    let mut program = if cfg!(windows) {
+        let mut program = std::process::Command::new("ping");
+        program.args(["-n", "6", "127.0.0.1"]);
+        program
+    } else {
+        let mut program = std::process::Command::new("sleep");
+        program.arg("5");
+        program
+    };
+    program
+        .env(imperium_tools::SPAWNED_MARK, "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
 }
