@@ -90,12 +90,17 @@ impl Agent {
             )
             .await;
         drop(lease);
+        if let Err(error) = &completion {
+            self.book_failed_call(error, &self.model.spec);
+        }
         let completion = completion.map_err(|error| error.to_string())?;
         // A provider that reports no usage is counted by estimate, so budgets still see the call.
         let usage = completion.usage.unwrap_or(Usage {
             prompt_tokens: crate::sampling_summary::prompt_tokens(&request),
             completion_tokens: (completion.text.chars().count() as u64).div_ceil(4),
             cached_tokens: 0,
+            charged: None,
+            cost_unknown: false,
         });
         self.emit(SessionEvent::ModelCallCompleted {
             model: self.model.spec.clone(),
@@ -105,6 +110,7 @@ impl Agent {
             time_to_first_token_ms: None,
             tokens_per_sec: None,
             cost_usd: self.cost(&usage),
+            cost_currency: currency_of(&usage),
         });
         Ok(SamplingReply {
             text: completion.text,

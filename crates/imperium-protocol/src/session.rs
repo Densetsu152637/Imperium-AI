@@ -120,6 +120,11 @@ pub enum SessionEvent {
         /// Completion tokens per second after the first token (or over the whole call).
         tokens_per_sec: Option<f64>,
         cost_usd: Option<f64>,
+        /// The currency of `cost_usd` when the Imperium Cloud gateway charged it (`AUD` or
+        /// `USD`, the account's billing currency); absent for a cost priced locally, which is in
+        /// US dollars. The amount is the gateway's charge, not a conversion.
+        #[serde(default)]
+        cost_currency: Option<String>,
     },
     /// What the model read on the call just completed, by category, from the request exactly as
     /// sent; follows that call's `model_call_completed`. When the provider reported

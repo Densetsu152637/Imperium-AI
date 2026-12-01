@@ -2,8 +2,7 @@
 
 Revision: 2026-11-23, revision 6 (plan review rounds 4 and 5: the OS tier's daemon escape and the
 limits of PR 240, the container tier's folder precondition, pidfd start time, the Windows release
-checks); written against `experimental` at `88e8fd50` (last updated). Roadmap
-[item 51](../12-roadmap.md#next-in-order). Status: implemented (stages 1 to 11); the
+checks); written against `experimental` at `88e8fd50` (last updated). Status: implemented (stages 1 to 11); the
 threat-model check of stage 11 is dated 2026-11-24.
 
 Imperium already loads Claude Code plugins from folders and lets agents install one from a git
@@ -88,8 +87,7 @@ Made by the user on 2026-11-22 (U1 to U3) and 2026-11-23 (U4 to U7).
 - **U4. Only the installed desktop app's native dialog approves.** An approval that lets a
   plugin's hooks or servers run counts only when it comes from the native dialog of the
   installed desktop app, identified by the daemon as described in
-  [who may approve](#who-may-approve). CLI approvals do not count until roadmap
-  [item 30](../12-roadmap.md#next-in-order)'s stronger caller check exists: a process detached
+  [who may approve](#who-may-approve). CLI approvals do not count until a stronger caller check exists: a process detached
   with a clean environment passes `peer::may_grant` (as `crates/imperium-core/src/peer.rs`
   documents) and could approve with no dialog at all.
 - **U5. The threat model has a documented limit.** Approvals guard against the user accidentally
@@ -107,8 +105,7 @@ Made by the user on 2026-11-22 (U1 to U3) and 2026-11-23 (U4 to U7).
   available, the dialog alone counts and the approval is labelled `dialog-only`
   ([presence](#presence-check-per-os)).
 - **U7. No new code-plugin approvals on Windows until releases are signed.** Until Windows
-  release builds are Authenticode-signed and installed per-machine (roadmap
-  [item 59](../12-roadmap.md#next-in-order)), no new approval counts on Windows. Carried-over
+  release builds are Authenticode-signed and installed per-machine, no new approval counts on Windows. Carried-over
   approvals and plugins without hooks or servers keep working.
 
 ## Threat model
@@ -201,7 +198,7 @@ Non-goals (each with what would reopen it):
   They are reported as unsupported with the source type named. Reopen when a marketplace the user
   wants is published only that way (including the official one, if stage 2 finds it is).
 - **Sandboxing plugin hooks and MCP servers.** They run as today: as the user, outside the
-  isolation tier ([assumptions](#assumptions)). Reopen with roadmap work on running local servers
+  isolation tier ([assumptions](#assumptions)). Reopen with work on running local servers
   and hooks inside the isolation tier ([05](../05-tools-and-isolation.md#mcp)).
 - **Claude Code command features that run code**: `!` shell lines in command templates and
   `allowed-tools` front matter. Imperium's commands stay text; the inspection flags them.
@@ -453,8 +450,7 @@ An approval is **counted** when all of these hold, checked by the daemon:
    step, read at build time; never a file or an environment variable read at run time), and its
    own executable lies under the per-machine Program Files folder as returned by
    `SHGetKnownFolderPath(FOLDERID_ProgramFiles)` (never the `%ProgramFiles%` variable, which the
-   caller's environment controls). Until roadmap
-   [item 59](../12-roadmap.md#next-in-order) ships both, no new approval counts on Windows.
+   caller's environment controls). Until both ship, no new approval counts on Windows.
 
 The desktop's flow: the Plugins window asks the app's Rust side through a Tauri command
 (`plugin_approve`); the Rust side requests a challenge, shows a **native dialog**
@@ -1252,7 +1248,7 @@ stage 1 starts (threat-model case 3 relies on it). Met: #240 merged into `experi
   Decisions: the peer's environment is not read on Windows (user decision; the app checks its
   own in stage 8b); **no workflow sets `IMPERIUM_SIGNED_BUILD`**, because no step Authenticode-signs
   Windows builds yet, and setting it in the shared "Build desktop bundles" step would mark
-  unsigned per-machine MSI builds as signed; roadmap item 59's signing step sets it. Tests: the
+  unsigned per-machine MSI builds as signed; the Windows signing step sets it. Tests: the
   handle across exit; a process created after the accept; the image path and the test binary
   refused; `release_gate` cases; `may_count` refusing everything but `dev` in a test build; a child
   test run with `IMPERIUM_SIGNED_BUILD` set, a file of that name beside the binary and
@@ -1575,7 +1571,7 @@ stage 1 starts (threat-model case 3 relies on it). Met: #240 merged into `experi
   (`scripts/ci/presence-e2e/drive.py`, "Plugins window: install, approve, enable, update, uninstall, undo", doc 11):
   it drives the window through tauri-driver and polkit and checks each step through `imperium plugin list`; the
   macOS presence prompt itself stays unverified (item 59). A folder that did not come from a marketplace could not be approved
-  from the window (the daemon had no preview for a folder); [item 60](../12-roadmap.md#next-in-order) added it (see
+  from the window (the daemon had no preview for a folder); item 60 added it (see
   "Follow-up: item 60" below), outside stage 11, whose scope is `install_extension`, docs and close-out; a real `update_available` flag would still replace
   stage 9's proxy.
 
@@ -1584,7 +1580,7 @@ stage 1 starts (threat-model case 3 relies on it). Met: #240 merged into `experi
 - Objective: `install_extension` with `kind = "plugin"` accepts `source = "name@marketplace"`
   (recorded with `origin = agent`, withheld with code), with its schema text; a final pass over
   05, 06, 07, 10, 11 and 14, including the [threat model](#threat-model) and
-  [remaining gaps](#remaining-gaps); roadmap item 51 marked implemented; the official marketplace
+  [remaining gaps](#remaining-gaps); the official marketplace
   browsed live and one plugin inspected, installed and approved on a platform that can approve,
   recorded with the marketplace's commit.
 - Depends on: stages 6 and 10.
@@ -1688,7 +1684,7 @@ stage 1 starts (threat-model case 3 relies on it). Met: #240 merged into `experi
   daemon escape; the OS tier still holds only within its limits (the loopback port, abstract
   unix sockets such as X11, other user files, the macOS runtime folder and keychain).
 - **`dialog-only` approvals** where no presence check exists rest on a click.
-- **Platforms that cannot approve.** Windows until [item 59](../12-roadmap.md#next-in-order), and
+- **Platforms that cannot approve.** Windows until its release builds are signed and installed per-machine, and
   machines without the desktop app; plugins with code stay withheld there and the UI says why.
 - **Launchers and scripts outside the pin** make the hash cover only what is on disk.
 - **`config.set extensions.plugin_dirs`** from any token holder adds an ungated folder.

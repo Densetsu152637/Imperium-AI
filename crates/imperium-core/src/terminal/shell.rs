@@ -1,5 +1,4 @@
-//! Which program a terminal runs and with what environment (decision D6 of
-//! `docs/plans/terminal-file-panes.md`).
+//! Which program a terminal runs and with what environment.
 //!
 //! The program is always an absolute path chosen without the working folder or a `PATH` entry
 //! inside the session's folders: the working folder is a repository that may hold a planted

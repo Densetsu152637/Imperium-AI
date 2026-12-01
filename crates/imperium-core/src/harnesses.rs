@@ -1,4 +1,4 @@
-//! The harness registry (docs/plans/ratio-host.md, D7): where a Ratio package named by a run
+//! The harness registry: where a Ratio package named by a run
 //! comes from, and the trust it has.
 //!
 //! | Name | Source | Trust |

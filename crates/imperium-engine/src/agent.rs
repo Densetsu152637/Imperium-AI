@@ -140,6 +140,9 @@ pub(crate) struct TaskReport {
     /// Paused for a steering message to the root: `report` is its progress so far.
     paused: bool,
     report: String,
+    /// It failed because the Imperium Cloud balance or a cap is used up (`402`): a budget stop,
+    /// never a reason to retry the task on another, stronger paid route.
+    budget_stopped: bool,
 }
 
 impl TaskReport {
@@ -225,6 +228,10 @@ pub(crate) struct Agent {
     /// Whether the latest tool call succeeded (only successful file calls load instruction
     /// files).
     last_tool_ok: std::sync::atomic::AtomicBool,
+    /// A model call of this agent was stopped by a used-up Imperium Cloud balance or cap (`402`).
+    budget_stopped: bool,
+    /// What the turn running now has cost.
+    turn_cost: turn::TurnCost,
     /// Set while a call from the MCP bridge runs: this agent's permission requests then say so
     /// in their summary, so clients that must not answer them (the harness) can tell.
     bridged: std::sync::atomic::AtomicBool,
@@ -271,7 +278,7 @@ pub(crate) struct Agent {
     /// list (never more than the delegator had); the profile, the rules and the safety floor
     /// still apply to every call.
     named: Option<NamedAgent>,
-    /// Reactive tool loading (docs/plans/reactive-tools.md): whether the agent's deferred
+    /// Reactive tool loading: whether the agent's deferred
     /// tools are numerous enough to be worth a loader; decided once.
     loader_worth: std::sync::OnceLock<bool>,
     /// Whether `activate_plugin` stays offered for the whole session; decided once.
@@ -501,6 +508,8 @@ impl Agent {
             compact_skip_noticed: false,
             instructions: None,
             last_tool_ok: std::sync::atomic::AtomicBool::new(false),
+            budget_stopped: false,
+            turn_cost: turn::TurnCost::default(),
             bridged: std::sync::atomic::AtomicBool::new(false),
             pending_rewrite: Mutex::new(None),
             rewritten_from: Mutex::new(None),
@@ -860,6 +869,7 @@ mod tests {
             ok,
             paused,
             report: text.into(),
+            budget_stopped: false,
         };
         assert!(needs_escalation(&report(false, false, "it broke")));
         assert!(needs_escalation(&report(
@@ -935,7 +945,7 @@ mod single_call_tests {
 mod prompt_tests {
     use super::{KNOWLEDGE_SOURCE, PROVERB, RESPONSE_STYLE, root_prompt, subagent_prompt};
 
-    /// The rules of roadmap item 19 stay in the root prompt: change them on purpose, here too.
+    /// The response-style rules stay in the root prompt: change them on purpose, here too.
     #[test]
     fn the_root_prompt_keeps_the_response_style() {
         for rule in [

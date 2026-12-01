@@ -791,6 +791,9 @@ fn changes_agents(args: &[String]) -> bool {
         // runtime is the `runtime` check below.
         || after("models", &["pull"])
         || after("config", &["undo"])
+        // Signs this computer in to or out of Imperium Cloud, or changes its local spending
+        // caps: the user's own account and money.
+        || after("cloud", &["login", "logout", "limits"])
         || changes_web_setting(args)
         || changes_secret(args)
         || changes_access(args)
@@ -859,6 +862,40 @@ pub(crate) fn command_refused(line: &str) -> bool {
     expand_braces(&flat, &mut budget)
         .iter()
         .any(|variant| refused_words(variant))
+}
+
+/// Whether a command line reaches the user's Imperium Cloud account through the CLI: `imperium
+/// cloud login|logout|limits`, or `imperium secret set|delete` of an `imperium.…` name. The floor
+/// asks about these every time (see [`changes_agents`]); this says the question is the user's
+/// alone, so a harness answering for an agent must not answer it (`user_only`). Read on the whole
+/// line, quotes, escapes and shell punctuation removed, so a false alarm only marks a question
+/// that asks anyway.
+pub(crate) fn cloud_account_command(line: &str) -> bool {
+    let flat = unescape(&line.replace('`', "")).to_ascii_lowercase();
+    let words: Vec<&str> = flat
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '{' | '}'))
+        .map(|word| word.trim_matches(|c| matches!(c, '"' | '\'')))
+        .filter(|word| !word.is_empty())
+        .collect();
+    if !words
+        .iter()
+        .any(|word| program_names(word).iter().any(|name| name == "imperium"))
+    {
+        return false;
+    }
+    let after = |group: &str, subs: &[&str]| {
+        words
+            .iter()
+            .position(|word| *word == group)
+            .is_some_and(|at| words[at + 1..].iter().any(|word| subs.contains(word)))
+    };
+    after("cloud", &["login", "logout", "limits"])
+        || (after("secret", &["set", "delete"])
+            && words.iter().any(|word| {
+                word.starts_with(crate::permissions::IMPERIUM_SECRET_PREFIX)
+                    // A glob that could name one (`imperium.*`, `imperium.cl?ud`).
+                    || (word.starts_with("imperium") && word.contains(['*', '?', '[']))
+            }))
 }
 
 /// The most words a brace list may be expanded into when a line is read.

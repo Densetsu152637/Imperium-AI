@@ -11,6 +11,8 @@ description = "Imperium sessions and the agent loop"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 getrandom = "0.4.3"
 imperium-api = { version = "0.2.0", path = "../imperium-api" }
+# The Imperium key format, to mask a key wherever it would enter a transcript.
+imperium-cloud-api = { path = "../imperium-cloud-api" }
 imperium-config = { version = "0.2.0", path = "../imperium-config" }
 imperium-extensions = { version = "0.2.0", path = "../imperium-extensions" }
 imperium-media = { version = "0.2.0", path = "../imperium-media" }
@@ -21,8 +23,8 @@ imperium-policy = { version = "0.2.0", path = "../imperium-policy" }
 imperium-tools = { version = "0.2.0", path = "../imperium-tools" }
 imperium-workflow = { version = "0.2.0", path = "../imperium-workflow" }
 # Ratio, the language the harnesses are written in, at the shared pin: the release tag whose
-# commit `harnesses/RATIO_REV` names (docs/plans/ratio-host.md, D1 and D11;
-# scripts/ci/check-ratio-pin.sh checks they agree). Not on crates.io.
+# commit `harnesses/RATIO_REV` names
+# (scripts/ci/check-ratio-pin.sh checks they agree). Not on crates.io.
 ratio-lang = { git = "https://github.com/Densetsu152637/Ratio", tag = "v0.5.1" }
 reqwest = "0.13.5"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -42,6 +44,8 @@ workspace = true
 axum = "0.8.9"
 base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+imperium-api = { path = "../imperium-api", features = ["cloud-test-origins"] }
+imperium-cloud-fake = { path = "../imperium-cloud-fake" }
 imperium-config = { path = "../imperium-config" }
 imperium-engine = { path = ".", features = ["testing"] }
 imperium-extensions = { path = "../imperium-extensions" }

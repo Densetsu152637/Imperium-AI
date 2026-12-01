@@ -2,7 +2,9 @@ use std::fmt;
 use std::time::Instant;
 
 use futures_util::StreamExt;
-use imperium_api::{ChatMessage, Effort, FunctionCall, ToolCall, ToolSpec, Usage};
+use imperium_api::{
+    BillingCurrency, Charged, ChatMessage, Effort, FunctionCall, ToolCall, ToolSpec, Usage,
+};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -165,6 +167,48 @@ pub enum ModelError {
     },
     #[error("could not decode the model's stream: {0}")]
     Decode(String),
+    /// The Imperium Cloud gateway refused or failed the call in a way the client reports as it
+    /// is, rather than as an HTTP status to retry.
+    #[error("{}", .0.message)]
+    Cloud(CloudFailure),
+}
+
+/// What kind of refusal or failure the Imperium Cloud gateway gave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudFailureKind {
+    /// `401`: the key was revoked or is unknown; sign in again. Never retried.
+    KeyRevoked,
+    /// `402`: the balance or a cloud cap is used up. A budget stop: never retried, never
+    /// escalated to another paid model.
+    BudgetStop,
+    /// `403` (a weaker data policy than the account default) or `451` (no route meets the
+    /// request's data policy or region). Reported, never retried with a weaker policy.
+    PolicyRefused,
+    /// A `409` for an id still in flight did not resolve within the allowed time: the result is
+    /// lost and the charge, if any, is booked later by the usage reconciliation.
+    ResultLost,
+    /// The call was refused before anything was sent (no key, a malformed key, a changed host).
+    NotSent,
+    /// A `409` for an id the gateway had already run and charged: the first attempt's result was
+    /// lost. The caller books the charge (known, or unknown when `charged` is `None`), checks its
+    /// budgets again and may make the call once more, which gets a new id.
+    ChargedConflict,
+    /// The gateway failed after the stream began (or answered something unusable): charged.
+    Failed,
+}
+
+/// A gateway answer the client reports as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudFailure {
+    pub kind: CloudFailureKind,
+    /// A sentence for the user.
+    pub message: String,
+    /// What the gateway charged for the calls that ended in this failure (a `request_charged`
+    /// conflict, or a stream that failed after it began), to be booked.
+    pub charged: Option<Charged>,
+    /// The call was (or may have been) charged, but nothing here says by how much: it is booked
+    /// as a call of unknown cost, and the usage reconciliation settles it.
+    pub cost_unknown: bool,
 }
 
 impl ModelError {
@@ -186,6 +230,50 @@ impl ModelError {
         self.to_string().contains("Context size has been exceeded")
     }
 
+    /// What the gateway charged for a call that failed anyway (a charged `409`, a stream that
+    /// failed after it began), which usage and budgets still count.
+    pub fn charged(&self) -> Option<Charged> {
+        match self {
+            ModelError::Cloud(failure) => failure.charged,
+            _ => None,
+        }
+    }
+
+    /// Whether the gateway reported that it had already run and charged this call
+    /// ([`CloudFailureKind::ChargedConflict`]).
+    pub fn is_charged_conflict(&self) -> bool {
+        matches!(
+            self,
+            ModelError::Cloud(CloudFailure {
+                kind: CloudFailureKind::ChargedConflict,
+                ..
+            })
+        )
+    }
+
+    /// Whether the call was charged by an amount that is not known.
+    pub fn cost_unknown(&self) -> bool {
+        matches!(
+            self,
+            ModelError::Cloud(CloudFailure {
+                cost_unknown: true,
+                ..
+            })
+        )
+    }
+
+    /// Whether the Imperium Cloud gateway stopped the call for a used-up balance or cap (`402`):
+    /// a budget stop, never retried and never moved to another paid model.
+    pub fn is_budget_stop(&self) -> bool {
+        matches!(
+            self,
+            ModelError::Cloud(CloudFailure {
+                kind: CloudFailureKind::BudgetStop,
+                ..
+            })
+        )
+    }
+
     /// When the provider says to retry, in seconds, if it said.
     pub fn retry_after_s(&self) -> Option<u64> {
         match self {
@@ -197,7 +285,7 @@ impl ModelError {
 
 /// Seconds to wait from `Retry-After` (seconds) or common reset headers (seconds, or an RFC
 /// 3339 time).
-fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     let names = [
         "retry-after",
         "x-ratelimit-reset-requests",
@@ -306,7 +394,7 @@ pub async fn stream_chat_deltas(
         let body = response.text().await.unwrap_or_default();
         return Err(ModelError::Status {
             status: status.as_u16(),
-            body: body.chars().take(2000).collect(),
+            body: imperium_api::mask_keys(&body).chars().take(2000).collect(),
             retry_after_s,
         });
     }
@@ -337,7 +425,7 @@ pub async fn stream_chat_deltas(
 /// that `chat_template_kwargs` objects are merged: the engine's own keys (`enable_thinking`)
 /// stay unless `extra` names them, so an explicit `--chat-template-kwargs` with other keys does
 /// not drop the engine's switch.
-fn merge_extra(body: &mut serde_json::Value, extra: &serde_json::Value) {
+pub(crate) fn merge_extra(body: &mut serde_json::Value, extra: &serde_json::Value) {
     let (Some(fields), Some(extra)) = (body.as_object_mut(), extra.as_object()) else {
         return;
     };
@@ -358,10 +446,36 @@ fn merge_extra(body: &mut serde_json::Value, extra: &serde_json::Value) {
 }
 
 /// The JSON body of a streamed chat completion request.
-fn request_body(request: ChatRequest<'_>, style: ReasoningStyle) -> serde_json::Value {
+/// The messages in their wire shape, with every Imperium key in any text masked: a key in a user
+/// prompt, a hook's context, an instruction file or a tool's result never reaches a model, of
+/// any provider. Masked once here, at the request, whatever put it there.
+fn masked_messages(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+    fn mask(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::String(text) => {
+                if let std::borrow::Cow::Owned(masked) = imperium_api::mask_keys(text) {
+                    *text = masked;
+                }
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(mask),
+            serde_json::Value::Object(fields) => fields.values_mut().for_each(mask),
+            _ => {}
+        }
+    }
+    messages
+        .iter()
+        .map(|message| {
+            let mut wire = message.to_wire();
+            mask(&mut wire);
+            wire
+        })
+        .collect()
+}
+
+pub(crate) fn request_body(request: ChatRequest<'_>, style: ReasoningStyle) -> serde_json::Value {
     let mut body = json!({
         "model": request.model,
-        "messages": request.messages.iter().map(ChatMessage::to_wire).collect::<Vec<_>>(),
+        "messages": masked_messages(request.messages),
         "stream": true,
         "stream_options": { "include_usage": true },
     });
@@ -394,7 +508,7 @@ fn request_body(request: ChatRequest<'_>, style: ReasoningStyle) -> serde_json::
 }
 
 #[derive(Debug, Deserialize)]
-struct StreamChunk {
+pub(crate) struct StreamChunk {
     #[serde(default)]
     choices: Vec<StreamChoice>,
     #[serde(default)]
@@ -448,6 +562,26 @@ struct WireUsage {
     completion_tokens: u64,
     #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
+    /// The Imperium Cloud gateway's addition: what the ledger charged, in micro-units of
+    /// `currency`.
+    #[serde(default)]
+    cost_micro: Option<i64>,
+    #[serde(default)]
+    currency: Option<String>,
+}
+
+impl WireUsage {
+    fn charge(&self) -> Option<Charged> {
+        let currency = match self.currency.as_deref()? {
+            "AUD" => BillingCurrency::Aud,
+            "USD" => BillingCurrency::Usd,
+            _ => return None,
+        };
+        Some(Charged {
+            micro: self.cost_micro?,
+            currency,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -463,7 +597,10 @@ fn function_kind() -> String {
 
 /// Accumulates streamed deltas; tool calls arrive in fragments keyed by index.
 #[derive(Debug, Default)]
-struct Assembler {
+pub(crate) struct Assembler {
+    /// Whether the endpoint's `usage.cost_micro` is the gateway's charge (only the Imperium Cloud
+    /// client says so; any other endpoint's figure is ignored).
+    pub(crate) trust_charge: bool,
     text: String,
     tool_calls: Vec<ToolCall>,
     usage: Option<Usage>,
@@ -473,21 +610,32 @@ struct Assembler {
 
 /// What one chunk carried for display: reasoning and reply text.
 #[derive(Debug, Default, PartialEq)]
-struct Fragments {
-    thinking: Option<String>,
-    text: Option<String>,
+pub(crate) struct Fragments {
+    pub(crate) thinking: Option<String>,
+    pub(crate) text: Option<String>,
 }
 
 impl Assembler {
+    /// An assembler that takes the stream's `usage.cost_micro` as the gateway's charge.
+    pub(crate) fn trusting_the_charge() -> Self {
+        Assembler {
+            trust_charge: true,
+            ..Assembler::default()
+        }
+    }
+
     /// Applies one chunk and returns its reasoning and text fragments, if any.
-    fn apply(&mut self, chunk: StreamChunk) -> Fragments {
+    pub(crate) fn apply(&mut self, chunk: StreamChunk) -> Fragments {
         if let Some(usage) = chunk.usage {
+            let charged = usage.charge().filter(|_| self.trust_charge);
             self.usage = Some(Usage {
                 prompt_tokens: usage.prompt_tokens,
                 completion_tokens: usage.completion_tokens,
                 cached_tokens: usage
                     .prompt_tokens_details
                     .map_or(0, |details| details.cached_tokens),
+                charged,
+                cost_unknown: false,
             });
         }
         let Some(choice) = chunk.choices.into_iter().next() else {
@@ -546,7 +694,7 @@ impl Assembler {
         }
     }
 
-    fn finish(self) -> Completion {
+    pub(crate) fn finish(self) -> Completion {
         Completion {
             text: self.text,
             tool_calls: self.tool_calls,
@@ -636,7 +784,9 @@ mod tests {
             Some(Usage {
                 prompt_tokens: 12,
                 completion_tokens: 5,
-                cached_tokens: 4
+                cached_tokens: 4,
+                charged: None,
+                cost_unknown: false,
             })
         );
     }

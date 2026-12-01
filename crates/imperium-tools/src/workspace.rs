@@ -74,8 +74,7 @@ pub struct Workspace {
     no_host_processes: bool,
 }
 
-/// Why a workspace without host processes refuses a command: no throwaway sandbox exists yet
-/// (docs/plans/headless-sandbox.md, stage 1).
+/// Why a workspace without host processes refuses a command: no throwaway sandbox exists yet.
 pub const NO_HOST_PROCESSES_REASON: &str = "no throwaway sandbox yet";
 
 /// What a tool that would start a process is told in a workspace without host processes.

@@ -18,12 +18,12 @@ whole life of the worker, so that PID cannot be reused meanwhile. The job has:
 
 The job starts with conservative limits (the call's limits plus a warm-up allowance) and is
 armed when the worker reports ready: CPU used so far + the CPU limit, and committed memory so far
-+ the memory limit, the same baseline as Linux (plan D3). Arming only lowers the limits.
++ the memory limit, the same baseline as Linux. Arming only lowers the limits.
 
-This is the front creating processes, which plan D3 rejects for production (inside the
-AppContainer the front cannot start processes, and stage 5's broker owns the jobs). It is used
-by the tests on Windows, so every test worker there runs limited, and by a front started with
-`IMPERIUM_CAS_WINDOWS_JOBS=1` until stage 5.
+This is the front creating processes, which production rejects (inside the
+AppContainer the front cannot start processes, and the broker, not built yet, owns the jobs).
+It is used by the tests on Windows, so every test worker there runs limited, and by a front
+started with `IMPERIUM_CAS_WINDOWS_JOBS=1` until the broker exists.
 """
 
 import ctypes

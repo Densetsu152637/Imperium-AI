@@ -102,11 +102,115 @@ pub struct Usage {
     pub completion_tokens: u64,
     /// Prompt tokens served from the provider's cache (a subset of `prompt_tokens`).
     pub cached_tokens: u64,
+    /// What the Imperium Cloud gateway charged for these tokens, when they went through it. The
+    /// ledger's charge is the cost: it is recorded and budgeted instead of a local price lookup.
+    pub charged: Option<Charged>,
+    /// The call went through the gateway and was charged, but the amount is not known (the
+    /// stream carried no usage, or one whose cost or currency cannot be read): it is booked as a
+    /// call of unknown cost, not as free, and the usage reconciliation settles it.
+    pub cost_unknown: bool,
+}
+
+/// The billing currency of an Imperium Cloud account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BillingCurrency {
+    /// Australian dollars, shown as `A$`.
+    Aud,
+    /// US dollars, shown as `US$`.
+    Usd,
+}
+
+impl BillingCurrency {
+    /// The ISO 4217 code.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Aud => "AUD",
+            Self::Usd => "USD",
+        }
+    }
+
+    /// The symbol an amount is shown with: `A$` or `US$`, never a bare `$`.
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Aud => "A$",
+            Self::Usd => "US$",
+        }
+    }
+}
+
+/// An amount the gateway charged, in micro-units (millionths) of the account's currency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Charged {
+    pub micro: i64,
+    pub currency: BillingCurrency,
+}
+
+impl Charged {
+    /// The amount in whole units of its currency.
+    pub fn amount(&self) -> f64 {
+        self.micro as f64 / 1_000_000.0
+    }
+
+    /// The amount as a person reads it: the symbol, whole units and at least two decimals
+    /// (`A$25.00`, `US$0.0015`); never a bare `$`.
+    pub fn display(&self) -> String {
+        let magnitude = self.micro.unsigned_abs();
+        let fraction = format!("{:06}", magnitude % 1_000_000);
+        let trimmed = fraction.trim_end_matches('0');
+        let decimals = if trimmed.len() < 2 {
+            &fraction[..2]
+        } else {
+            trimmed
+        };
+        let sign = if self.micro < 0 { "-" } else { "" };
+        format!(
+            "{sign}{}{}.{decimals}",
+            self.currency.symbol(),
+            magnitude / 1_000_000
+        )
+    }
+}
+
+impl Usage {
+    /// Adds `other`'s tokens and charge to this usage. One daemon has one account, so charges
+    /// share a currency; if two ever differ, the later one is not added to the amount.
+    pub fn add(&mut self, other: &Usage) {
+        self.prompt_tokens += other.prompt_tokens;
+        self.completion_tokens += other.completion_tokens;
+        self.cached_tokens += other.cached_tokens;
+        self.cost_unknown |= other.cost_unknown;
+        self.charged = match (self.charged, other.charged) {
+            (Some(mine), Some(theirs)) if mine.currency == theirs.currency => Some(Charged {
+                micro: mine.micro.saturating_add(theirs.micro),
+                currency: mine.currency,
+            }),
+            (Some(mine), _) => Some(mine),
+            (None, theirs) => theirs,
+        };
+    }
+
+    /// What these tokens cost: the gateway's charge when there is one, else nothing for a charge
+    /// of unknown amount, else `pricing`'s figure in US dollars, else nothing.
+    pub fn cost(&self, pricing: Option<&crate::Pricing>) -> Option<f64> {
+        match self.charged {
+            Some(charged) => Some(charged.amount()),
+            None if self.cost_unknown => None,
+            None => pricing.map(|pricing| pricing.cost_usd(self)),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_charge_is_shown_with_its_currency_symbol() {
+        let shown = |micro, currency| Charged { micro, currency }.display();
+        assert_eq!(shown(25_000_000, BillingCurrency::Aud), "A$25.00");
+        assert_eq!(shown(1_500, BillingCurrency::Usd), "US$0.0015");
+        assert_eq!(shown(-1_500_000, BillingCurrency::Aud), "-A$1.50");
+    }
 
     #[test]
     fn messages_serialise_in_the_chat_completions_format() {

@@ -1691,7 +1691,7 @@ button.task-open:hover {
   vertical-align: -0.1em;
 }
 
-/* Branching and comparison (roadmap item 7). The branch action sits quietly beside a message and shows
+/* Branching and comparison. The branch action sits quietly beside a message and shows
    on hover or focus; branches are indented, one-line rows under their source; a comparison is columns. */
 .message {
   position: relative;

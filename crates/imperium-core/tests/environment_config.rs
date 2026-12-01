@@ -1,4 +1,4 @@
-//! Roadmap 27: an environment's own `.imperium/config.toml` can only narrow the user's settings
+//! An environment's own `.imperium/config.toml` can only narrow the user's settings
 //! (and never makes Imperium run anything), a session can be narrowed to a subfolder or mounted
 //! read-only, and schedules and project agents attach to an environment.
 

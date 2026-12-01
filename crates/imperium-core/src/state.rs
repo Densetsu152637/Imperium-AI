@@ -260,8 +260,7 @@ fn protect_extension_dirs(paths: &Paths, settings: &Settings) {
     // tool: `write_file` and `edit_file` refuse (they do not ask) in every mode, whatever a rule
     // or an answer says. Only these paths, not the whole config folder: on macOS the config,
     // data and cache folders are one folder, which also holds the workspaces and worktrees.
-    // `harnesses` holds the user's Ratio packages, which run with the user's trust
-    // (docs/plans/ratio-host.md, D7).
+    // `harnesses` holds the user's Ratio packages, which run with the user's trust.
     for folder in [
         "skills",
         "agents",
@@ -309,6 +308,9 @@ fn protect_extension_dirs(paths: &Paths, settings: &Settings) {
     imperium_policy::permissions::guard_commands_naming(&paths.config_dir().join("harnesses"));
     // Pinned policy packs: agents read their files as instructions, so a write is always asked.
     protect_dir(&paths.data_dir().join("packs"));
+    // Imperium Cloud's account record, local caps and catalogue: a write, or a command naming
+    // the folder, asks every time, and only the user may answer.
+    imperium_policy::permissions::protect_dir_for_user(&crate::cloud::cloud_dir(paths));
     // The marketplaces' clones: a plugin installed from one is copied out of its folder.
     protect_dir(&paths.data_dir().join("marketplaces"));
     // The installed runtimes (`llama-server` and the managed vLLM environment): a write there
@@ -447,6 +449,8 @@ pub struct DaemonState {
     shutdown: tokio::sync::Notify,
     /// What `mcp.test` last learned about each connector.
     connectors: crate::connectors::StatusCache,
+    /// Imperium Cloud: sign-ins in progress, the notice reader, queued revocations.
+    cloud: crate::cloud::Cloud,
     /// Model download suggestions offered to sessions.
     suggestions: Suggestions,
     /// Runs processes for remote runtimes; a fake in tests.
@@ -544,6 +548,8 @@ impl DaemonState {
         );
         let initiative =
             crate::initiative::InitiativeBook::load(paths.data_dir().join("initiative.json"));
+        let cloud =
+            crate::cloud::Cloud::new(imperium_config::CloudSecrets::new(Arc::clone(&secrets)));
         let state = Arc::new_cyclic(|me| DaemonState {
             me: me.clone(),
             started: Instant::now(),
@@ -583,6 +589,7 @@ impl DaemonState {
             lifetime: crate::lifetime::Lifetime::new(),
             shutdown: tokio::sync::Notify::new(),
             connectors: crate::connectors::StatusCache::default(),
+            cloud,
             suggestions: Suggestions::new(suggest),
             runner: OnceLock::new(),
             resources: Arc::default(),
@@ -746,6 +753,17 @@ impl DaemonState {
     /// What connector tests last learned about each MCP server.
     pub fn connector_status(&self) -> &crate::connectors::StatusCache {
         &self.connectors
+    }
+
+    /// Imperium Cloud's state on this daemon.
+    pub fn cloud(&self) -> &crate::cloud::Cloud {
+        &self.cloud
+    }
+
+    /// Starts Imperium Cloud's background work: the security-notice reader while signed in, and
+    /// the retries of revocations queued by an offline sign-out.
+    pub fn start_cloud(self: &Arc<Self>) {
+        crate::cloud::start(self);
     }
 
     /// Model download suggestions and the live `models.suggest_downloads` switch.
@@ -1218,7 +1236,23 @@ impl DaemonState {
     pub fn resolve_model(&self, requested: Option<&str>) -> Result<ResolvedModel, ModelError> {
         let settings = self.settings();
         let spec = requested.map(|requested| settings.models.spec_of(requested));
-        resolve_model(&settings, spec, |name| self.secrets.load(name))
+        resolve_model(&settings, spec, |name| self.endpoint_secret(name))
+    }
+
+    /// The secret an endpoint's key resolves to. `resolve_model` asks only for the name
+    /// `imperium_config::endpoint_key_secret` allowed that endpoint, so Imperium Cloud's key is
+    /// read here for the `imperium` endpoint on its locked host and for nothing else; the general
+    /// store refuses its name.
+    pub(crate) fn endpoint_secret(
+        &self,
+        name: &imperium_config::SecretName,
+    ) -> Result<Option<String>, imperium_config::SecretError> {
+        if name.as_str() == imperium_config::CLOUD_KEY_SECRET {
+            imperium_config::CloudSecrets::new(Arc::clone(&self.secrets))
+                .load(imperium_config::CloudSecret::Key)
+        } else {
+            self.secrets.load(name)
+        }
     }
 
     /// [`DaemonState::resolve_model`] for a model a session is going to run on: a model the
@@ -1272,7 +1306,9 @@ impl DaemonState {
             .iter()
             .filter(|entry| settings.models.row_enabled(entry))
             .filter_map(|entry| {
-                match resolve_model(&settings, Some(&entry.spec), |name| self.secrets.load(name)) {
+                match resolve_model(&settings, Some(&entry.spec), |name| {
+                    self.endpoint_secret(name)
+                }) {
                     Ok(model) => Some(CatalogModel {
                         id: entry.id.clone(),
                         model,

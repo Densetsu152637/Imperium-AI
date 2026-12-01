@@ -233,7 +233,7 @@ async fn a_custom_provider_is_offered_and_its_calls_need_approval() {
     );
     let system = first["messages"][0]["content"].as_str().unwrap();
     assert!(system.ends_with("Keep notes with note_add."), "{system}");
-    // The assembled root prompt keeps the response style (roadmap item 19) in its base part.
+    // The assembled root prompt keeps the response style in its base part.
     let base = system.split("\n\nKeep notes").next().unwrap();
     for rule in [
         "Replies: lead with the result.",

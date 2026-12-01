@@ -1,11 +1,11 @@
 //! Runs a shell on a pseudo terminal on Linux, macOS and Windows, with no knowledge of sessions
-//! or the protocol (stage 1 of `docs/plans/terminal-file-panes.md`).
+//! or the protocol.
 //!
 //! [`Pty::spawn`] starts the program on a PTY (`openpty` on Unix, ConPTY on Windows) from one
 //! dedicated spawner thread. A reader thread fills a 1 MiB ring of output addressed by a running
 //! byte offset ([`Replay`]) and calls subscribers; [`Pty::write`] hands input to a writer thread
 //! through a bounded queue and never blocks the caller; [`Pty::end`] ends the shell, its
-//! background jobs and everything they started (decision D5): on Unix by session, on Linux
+//! background jobs and everything they started: on Unix by session, on Linux
 //! through the per-terminal [`supervisor`], on Windows through a Job Object and a walk of the
 //! process tree.
 //!
@@ -810,7 +810,7 @@ impl Pty {
         self.shared.wait_exit(timeout)
     }
 
-    /// Ends the shell, its background jobs and their children (decision D5), and returns how the
+    /// Ends the shell, its background jobs and their children, and returns how the
     /// shell ended. It blocks for up to a few seconds; call it from a blocking thread.
     pub fn end(&self) -> Option<Exit> {
         let terminator = lock(&self.terminator).take();

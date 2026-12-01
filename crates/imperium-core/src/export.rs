@@ -718,6 +718,9 @@ pub(crate) fn render(
             serde_json::to_string_pretty(&transcript).unwrap_or_else(|_| "{}".into())
         }
     };
+    // A key in a transcript recorded before keys were masked, or split across pieces of text
+    // the transcript joins, is masked here too.
+    let content = imperium_cloud_api::key::redact(&content).into_owned();
     SessionExportResult {
         format,
         filename: filename(title, session_id, format),

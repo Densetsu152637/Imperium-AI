@@ -2637,6 +2637,7 @@ dependencies = [
 name = "imperium-api"
 version = "0.2.0"
 dependencies = [
+ "imperium-cloud-api",
  "serde",
  "serde_json",
  "tempfile",
@@ -2759,6 +2760,8 @@ dependencies = [
  "imperium-api",
  "imperium-automation",
  "imperium-client",
+ "imperium-cloud-api",
+ "imperium-cloud-fake",
  "imperium-config",
  "imperium-core",
  "imperium-engine",
@@ -2833,6 +2836,8 @@ dependencies = [
  "chrono",
  "getrandom 0.4.3",
  "imperium-api",
+ "imperium-cloud-api",
+ "imperium-cloud-fake",
  "imperium-config",
  "imperium-engine",
  "imperium-extensions",
@@ -3008,7 +3013,10 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "futures-util",
+ "getrandom 0.4.3",
  "imperium-api",
+ "imperium-cloud-api",
+ "imperium-cloud-fake",
  "reqwest",
  "serde",
  "serde_json",

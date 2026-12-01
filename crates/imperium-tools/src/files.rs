@@ -101,7 +101,12 @@ pub(crate) async fn read_file_in(
         if chars + length > budget {
             if last == start {
                 // The first line alone is past the budget (a minified file): its start is shown.
-                out.extend(numbered.chars().take(budget.saturating_sub(chars)));
+                // Masked before the cut, so no part of an Imperium key is left in the clear.
+                out.extend(
+                    imperium_api::mask_keys(&numbered)
+                        .chars()
+                        .take(budget.saturating_sub(chars)),
+                );
                 out.push('\n');
                 oversize = true;
             }

@@ -1,6 +1,6 @@
 //! Emperor's gates, run on Ratio's scripted host. Its loop needs conversation `model.chat`, which
-//! arrives with RatioHost (stage 13); the gates' decisions are pure and run now, and the final-diff
-//! gate runs on a real Consul.
+//! arrives with RatioHost; the gates' decisions are pure and run now, and the final-diff gate runs
+//! on a real Consul.
 
 use harness_driver::{Ran, run};
 

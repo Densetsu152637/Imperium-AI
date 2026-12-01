@@ -691,9 +691,12 @@ impl Agent {
                             .filter(|_| !(floored && check.command.is_none())),
                         sticky,
                         floored,
-                        // Installing or removing an extension is the user's call alone.
-                        check.command.is_none()
-                            && matches!(name, "install_extension" | "uninstall_extension"),
+                        // Installing or removing an extension is the user's call alone, and
+                        // so is a command reaching the Imperium Cloud account.
+                        (check.command.is_none()
+                            && matches!(name, "install_extension" | "uninstall_extension"))
+                            || (floored
+                                && imperium_policy::permissions::user_only_call(kind, &target)),
                     )
                     .await
             {
@@ -752,6 +755,12 @@ impl Agent {
         if ok && let Some(fork) = &self.fork {
             fork.note_tool(tool);
         }
+        // An Imperium key in a tool's output is masked before the model, the transcript or
+        // any client sees it: only the prefix and last four characters stay.
+        let output = match imperium_cloud_api::key::redact(&output) {
+            std::borrow::Cow::Borrowed(_) => output,
+            std::borrow::Cow::Owned(masked) => masked,
+        };
         self.emit(SessionEvent::ToolFinished {
             call_id: call.id.clone(),
             ok,
@@ -1203,9 +1212,12 @@ impl Agent {
                         floored,
                         // The floor's own judgement, on the path as it resolves (`target`), not
                         // as the model spelled it: a write to a project's extension files.
+                        // And a command or a write that reaches the Imperium Cloud account
+                        // (`imperium cloud login`, `<data>/cloud/`).
                         floored
-                            && matches!(&target, Target::Path { absolute, .. }
-                                if imperium_policy::permissions::project_extension_file(absolute)),
+                            && (matches!(&target, Target::Path { absolute, .. }
+                                if imperium_policy::permissions::project_extension_file(absolute))
+                                || imperium_policy::permissions::user_only_call(kind, &target)),
                     )
                     .await
             {

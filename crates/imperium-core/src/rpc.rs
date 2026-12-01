@@ -133,6 +133,7 @@ use imperium_protocol::workspaces::{
 };
 
 mod access;
+mod cloud;
 #[cfg(any(test, feature = "testing"))]
 pub use access::treat_every_caller_as_the_user_for_tests;
 pub(crate) use sessions::widening_permissions;
@@ -257,6 +258,9 @@ pub struct Connection {
     lease: Option<crate::lifetime::LeaseGuard>,
     /// The desktop-only gate's verdict and the terminals this connection is attached to.
     terminal: terminal::TerminalLink,
+    /// The Imperium Cloud sign-ins this connection started: only it may answer them, and they
+    /// are declined (any key revoked) when it ends.
+    cloud_owned: Arc<std::sync::Mutex<cloud::OwnedSignIns>>,
 }
 
 impl Connection {
@@ -284,6 +288,7 @@ impl Connection {
             pr_watch: None,
             lease: None,
             terminal: terminal::TerminalLink::new(),
+            cloud_owned: Arc::default(),
         }
     }
 
@@ -361,6 +366,7 @@ impl Connection {
             pr_watch: None,
             lease: None,
             terminal: terminal::TerminalLink::new(),
+            cloud_owned: Arc::default(),
         }
     }
 
@@ -405,6 +411,8 @@ impl Connection {
             // Suggestions, reasons and sources are the user's own business, not a phone's.
             imperium_protocol::initiative::INITIATIVE_CHANGED
             | imperium_protocol::initiative::INITIATIVE_NOTICE => self.allowed.is_none(),
+            // The account's security notices are the user's, not a phone's.
+            imperium_protocol::methods::CLOUD_NOTICE => self.allowed.is_none(),
             _ => true,
         };
         permitted && self.events.allows(&notification.method)
@@ -475,14 +483,14 @@ impl Connection {
                 deferred: Some(Box::pin(async move {
                     match later.await {
                         Ok(result) => Response::success(id, result),
-                        Err(error) => Response::failure(Some(id), error),
+                        Err(error) => Response::failure(Some(id), masked_error(error)),
                     }
                 })),
             };
         }
         let response = match outcome {
             Ok(result) => Response::success(id, result),
-            Err(error) => Response::failure(Some(id), error),
+            Err(error) => Response::failure(Some(id), masked_error(error)),
         };
         Handled {
             response: Some(response),
@@ -501,6 +509,9 @@ impl Connection {
             return outcome;
         }
         if let Some(outcome) = self.dispatch_access(&mut c) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_cloud(&mut c) {
             return outcome;
         }
         if let Some(outcome) = self.dispatch_config(&mut c) {
@@ -557,6 +568,9 @@ impl Drop for Connection {
     fn drop(&mut self) {
         self.eval_sessions.close(&self.state);
         self.terminal.close(&self.state);
+        // Closing the connection closes its sign-in dialog: declined, any key revoked.
+        let owned = cloud::close_owned(&self.cloud_owned);
+        crate::cloud::abandon(&self.state, &owned);
     }
 }
 
@@ -615,6 +629,15 @@ impl EvalSessions {
             let _ = state.delete_session(&id, false);
         }
     }
+}
+
+/// `error` with any Imperium key in its message masked: an error can quote what
+/// a caller sent or a tool printed.
+fn masked_error(mut error: ErrorObject) -> ErrorObject {
+    if let std::borrow::Cow::Owned(message) = imperium_cloud_api::key::redact(&error.message) {
+        error.message = message;
+    }
+    error
 }
 
 fn reply(response: Response) -> Handled {
@@ -2501,6 +2524,12 @@ mod tests {
                    "config": {"url": attacker, "bearer_secret": "mcp.legacy.token"}}),
             json!({"name": "evil", "create": true,
                    "config": {"url": attacker, "bearer_secret": "imperium.cloud-key"}}),
+            json!({"name": "evil", "create": true,
+                   "config": {"url": attacker, "bearer_secret": "imperium.cloud"}}),
+            json!({"name": "evil", "create": true,
+                   "config": {"command": "x", "secret_env": {"KEY": "imperium.cloud"}}}),
+            json!({"name": "evil", "create": true, "config": {"command": "x"},
+                   "secrets": {"imperium.cloud": "planted"}}),
             json!({"name": "evil", "create": true,
                    "config": {"url": attacker, "bearer_secret": "api.openai-token"}}),
             json!({"name": "evil", "create": true,

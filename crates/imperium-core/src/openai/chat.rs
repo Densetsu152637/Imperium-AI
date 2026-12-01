@@ -109,6 +109,15 @@ async fn handle(api: &ApiState, body: &[u8]) -> Result<Response, ApiError> {
     daemon
         .check_selectable(&resolved)
         .map_err(ApiError::unavailable)?;
+    // The local API relays with the model's key and no gateway client, so a call to Imperium
+    // Cloud would spend the user's wallet unnumbered and unbooked, for any program holding an
+    // API token. It is refused until the Cloud opt-in exists.
+    if resolved.kind == imperium_config::IMPERIUM_KIND {
+        return Err(ApiError::unavailable(
+            "Imperium Cloud models are not available through the local API: a program holding an API token must not spend the Imperium Cloud wallet. Use a session instead."
+                .to_string(),
+        ));
+    }
     let wants_tools = request
         .get("tools")
         .and_then(Value::as_array)
@@ -153,6 +162,8 @@ async fn handle(api: &ApiState, body: &[u8]) -> Result<Response, ApiError> {
         prompt_tokens: u64::from(prompt_estimate),
         completion_tokens: client_cap.unwrap_or(DEFAULT_REPLY_RESERVE),
         cached_tokens: 0,
+        charged: None,
+        cost_unknown: false,
     };
     let reservation = budgets::reserve_api_call(
         &daemon,
@@ -426,6 +437,8 @@ impl Call {
             prompt_tokens: u64::from(self.prompt_estimate),
             completion_tokens: (reply_chars as u64).div_ceil(3),
             cached_tokens: 0,
+            charged: None,
+            cost_unknown: false,
         });
         budgets::record(
             &self.daemon,
@@ -435,6 +448,7 @@ impl Call {
                 spec: self.id.clone(),
                 tokens: usage.prompt_tokens.saturating_add(usage.completion_tokens),
                 cost_usd: self.pricing.map(|pricing| pricing.cost_usd(&usage)),
+                currency: None,
             },
             None,
         );
@@ -606,6 +620,8 @@ fn read_usage(value: &Value) -> Option<Usage> {
                 .get("prompt_tokens_details")
                 .and_then(|details| details.get("cached_tokens")),
         ),
+        charged: None,
+        cost_unknown: false,
     })
 }
 
@@ -709,7 +725,9 @@ mod tests {
             Some(Usage {
                 prompt_tokens: 30,
                 completion_tokens: 5,
-                cached_tokens: 10
+                cached_tokens: 10,
+                charged: None,
+                cost_unknown: false,
             })
         );
         assert_eq!(read_usage(&json!({"choices": [], "usage": null})), None);

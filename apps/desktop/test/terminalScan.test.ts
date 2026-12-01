@@ -1,5 +1,4 @@
-// Nothing a mod, a mod's frame or the mod host can send reaches a terminal (terminal panes, D2,
-// D7 and D15 of docs/plans/terminal-file-panes.md). Terminals are only for the user's keystrokes
+// Nothing a mod, a mod's frame or the mod host can send reaches a terminal (terminal panes). Terminals are only for the user's keystrokes
 // in the desktop app; these tests read the sources that define what a mod may call.
 
 import assert from "node:assert/strict";

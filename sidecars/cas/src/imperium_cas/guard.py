@@ -1,16 +1,16 @@
-"""The magnitude guard (plan D2): a bottom-up size estimate over the parsed tree.
+"""The magnitude guard: a bottom-up size estimate over the parsed tree.
 
 Every node gets a conservative estimate of what SymPy could build from it, and the guard never
 computes a value. It is a first line of defence, not a proof: the estimates are built to be upper
 bounds for the cases the review found, but SymPy simplifies in ways this model does not know, so
-the worker's CPU, memory and wall-clock limits (plan D3) remain the real backstop. Two things
+the worker's CPU, memory and wall-clock limits remain the real backstop. Two things
 are deliberately outside it:
 
 - A symbol counts as an exact unit constant (`1`), so the constant parts of an expression that
   also holds symbols are always sized (`(2x)^(10^6)` is as big as `2^(10^6)`, and so is
   `(x+1)^(10^6)`: a conservative refusal). What a symbol could cancel or become is not modelled.
 - A matrix with symbolic entries is sized by its entries' digits, and its power is capped at
-  1,000; how far symbolic entries grow under a product is bounded only by D3's limits (stage 2b).
+  1,000; how far symbolic entries grow under a product is bounded only by the worker's limits.
 
 An estimate (`Est`) carries:
 
@@ -29,7 +29,7 @@ An estimate (`Est`) carries:
   other digits and capped functions.
 
 A node whose size is 100,000 digits or more is a `GuardError` that names the estimate. What the
-guard cannot see is stopped by the worker's resource limits (plan D3).
+guard cannot see is stopped by the worker's resource limits.
 
 The tree walk is iterative, so a long left-leaning chain (`1+1+1+...`) cannot reach Python's
 recursion limit.
@@ -712,13 +712,13 @@ def check(root, *, expand: bool = False):
     return values[0]
 
 
-# --- Stage 3: how big an expression gets when a tool expands it ---
+# --- how big an expression gets when a tool expands it ---
 #
 # `expand`, `simplify`, `factor`, `solve`, `integrate`, `series`, `limit`, `equal` and `matrix`
 # may multiply out powers and products of sums, which the magnitude estimate above does not see:
 # `(x+y+z)^5000` is a small number of digits but 12.5 million terms. This second estimate is a
 # heuristic first line, refusing the obvious blow-ups before SymPy starts; the worker's limits
-# (plan D3) stay the backstop for everything it does not model.
+# stay the backstop for everything it does not model.
 #
 # Per node it bounds the number of terms of the fully expanded form and the digits of its
 # largest coefficient: a sum adds terms, a product multiplies them, and `p^e` for a `k`-term base

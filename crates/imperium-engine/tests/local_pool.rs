@@ -85,6 +85,8 @@ fn usage(prompt_tokens: u64, completion_tokens: u64) -> Option<Usage> {
         prompt_tokens,
         completion_tokens,
         cached_tokens: 0,
+        charged: None,
+        cost_unknown: false,
     })
 }
 

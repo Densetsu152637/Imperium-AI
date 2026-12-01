@@ -192,7 +192,7 @@ Use pnpm for installs and scripts. **Why:** the user's workspaces rely on pnpm w
 ## Editing and forgetting (implemented)
 
 `memory_remember` saves or replaces a whole memory. To keep a note current without rewriting it,
-the root agent also has two tools (item R2.11 of the research roadmap):
+the root agent also has two tools:
 
 - **`memory_edit(name, old_string, new_string, scope?)`** replaces exactly one occurrence of
   `old_string` in the memory's body, with the rules of `edit_file`: the string must match exactly

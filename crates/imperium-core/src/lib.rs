@@ -13,6 +13,8 @@ mod browser_control;
 mod budgets;
 pub use budgets::{CallGate, CallUsage};
 mod checkpoints;
+mod cloud;
+pub use cloud::{Cloud, OpenUrl, Redacting, SystemBrowser};
 pub mod code_mode;
 mod config;
 mod config_changes;
@@ -112,8 +114,7 @@ pub use writers::GitWriterTrees;
 pub const BUILD_VERSION: &str = env!("IMPERIUM_BUILD_VERSION_STRING");
 
 /// The hidden `pty-supervisor` subcommand: on Linux each terminal's PTY child is the daemon's
-/// own executable re-run through `/proc/self/exe` (decision D5 of
-/// `docs/plans/terminal-file-panes.md`). Call it first thing in `main`, before a runtime,
+/// own executable re-run through `/proc/self/exe`. Call it first thing in `main`, before a runtime,
 /// logging or configuration exist; it never returns when asked to supervise, and does nothing
 /// otherwise (or off Linux).
 pub fn run_pty_supervisor_if_asked() {

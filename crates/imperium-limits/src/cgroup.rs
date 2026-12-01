@@ -1,4 +1,4 @@
-//! Linux cgroup v2: the daemon's delegated subtree and the units in it (plan L3).
+//! Linux cgroup v2: the daemon's delegated subtree and the units in it.
 //!
 //! Every operation works on an opened directory, with every later file opened relative to it,
 //! and reads a written value back (M5): a path swapped between a check and a write cannot

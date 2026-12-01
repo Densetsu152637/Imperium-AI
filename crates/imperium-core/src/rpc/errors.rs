@@ -66,6 +66,11 @@ pub(crate) fn unavailable_on_server(feature: &'static str) -> ErrorObject {
              the desktop app on its own machine may drive it"
         }
         f::CONTAINER_TIER => imperium_config::CONTAINER_TIER_ON_SERVER,
+        f::CLOUD_SIGN_IN => {
+            "signing in to Imperium Cloud, and raising its local caps, are unavailable on a \
+             server (daemon.server) in this release: use the desktop app or the CLI on your own \
+             computer"
+        }
         _ => "unavailable on a server (daemon.server)",
     };
     unavailable_on_server_with(feature, message)

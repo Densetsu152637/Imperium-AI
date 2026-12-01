@@ -1,4 +1,4 @@
-"""Plan D1 point 4: the only strings that reach SymPy are validated symbol names.
+"""The only strings that reach SymPy are validated symbol names.
 
 conftest.py installs the trap for the whole session: `sympify` and `parse_expr` fail on any
 `str` and `lambdify` on any call, in every module that bound them. This file checks that the trap

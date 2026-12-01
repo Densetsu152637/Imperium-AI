@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 /// The version of the JSON this command prints.
 /// Version 2 added the `sandbox` block and the `sandbox_unavailable` exit reason (exit code 4).
 /// Version 3 added `harness` (the Ratio harness that ran, or `{ "name": "native" }`) and `ratio`
-/// (what it recorded), docs/plans/ratio-host.md D8.
+/// (what it recorded).
 pub const SCHEMA_VERSION: u32 = 3;
 
 /// What `{workspace}` stands for in a prompt that is printed without a real folder.

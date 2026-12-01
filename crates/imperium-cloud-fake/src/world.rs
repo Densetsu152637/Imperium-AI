@@ -109,6 +109,11 @@ pub enum AuthorizeOutcome {
     Deny,
     /// Redirect with a code and a `state` that is not the one sent.
     WrongState,
+    /// An existing account whose provider (Google) session is live but which gives no passkey
+    /// assertion: the consent page mints nothing and the redirect carries
+    /// `error=access_denied`, so no code exists to exchange (a provider session
+    /// alone is never enough).
+    NoPasskey,
 }
 
 /// How a device code ends.
@@ -173,13 +178,16 @@ pub struct World {
     pub charges: Vec<ChargeEntry>,
     pub requests: Vec<Recorded>,
     pub seq: u64,
+    /// Keys minted by a sign-in flow so far.
+    pub minted: u64,
     counter: u64,
 }
 
 impl World {
     pub fn new(cfg: FakeConfig) -> Self {
         let notice = Notice {
-            id: "notice-1".to_string(),
+            // Ids from `next_id` start at `notice-1`.
+            id: "notice-0".to_string(),
             kind: NoticeKind::CapChange,
             message: format!(
                 "Your daily cap changed to {}.",
@@ -202,6 +210,7 @@ impl World {
             charges: Vec::new(),
             requests: Vec::new(),
             seq: 0,
+            minted: 0,
             counter: 0,
         }
     }
@@ -218,6 +227,7 @@ impl World {
     /// Mints a test key the fake then accepts.
     pub fn mint_active_key(&mut self, label: &str) -> ApiKey {
         let key = mint_key(KeyKind::Test);
+        self.minted += 1;
         self.keys.insert(
             key.expose_secret().to_string(),
             KeyInfo {

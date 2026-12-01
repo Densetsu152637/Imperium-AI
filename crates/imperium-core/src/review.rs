@@ -1,4 +1,4 @@
-//! The review pane (roadmap item 6): what a session changed since one of its checkpoints, file by
+//! The review pane: what a session changed since one of its checkpoints, file by
 //! file as unified diff hunks. Accepting a hunk keeps it and stops showing it (it joins the
 //! review's base, a commit on `refs/imperium/review/<session>`); rejecting one reverts it in the
 //! working tree. Then the changed files are committed, or the branch is pushed and a pull

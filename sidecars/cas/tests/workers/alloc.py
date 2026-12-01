@@ -1,4 +1,4 @@
-"""A test-only worker that allocates as fast as it can once it has the call (plan stage 2b).
+"""A test-only worker that allocates as fast as it can once it has the call.
 
 Each chunk is written (not zero pages), so it counts in the resident size and the footprint.
 """

@@ -30,7 +30,7 @@ pub const MAX_BRIEF_CHARS = 2400
 /// Failed or refused tool results in a row before the impasse rule fires (design.md, step 7).
 pub const IMPASSE_AFTER = 3
 
-/// Tools whose calls run during a plan review: they only read (the read-only class of the R2.9
+/// Tools whose calls run during a plan review: they only read (the read-only class of the
 /// parallel reads, and Ratio's `abort` cancellation class).
 pub const READ_ONLY = ["read_file", "grep", "glob", "list_dir", "web_search", "web_fetch", "tool_search"]
 

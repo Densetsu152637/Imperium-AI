@@ -482,6 +482,49 @@ pub fn protect_dir(dir: &std::path::Path) {
     register(&PROTECTED_DIRS, dir);
 }
 
+/// The prefix of Imperium's own secret names (`imperium.cloud`, ...): `imperium secret set|delete`
+/// of one is the user's own call ([`user_only_call`]).
+pub const IMPERIUM_SECRET_PREFIX: &str = "imperium.";
+
+/// Folders whose writes are the user's alone to approve ([`protect_dir_for_user`]).
+static USER_ONLY_DIRS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// [`protect_dir`] for a folder only the user may approve changes to: a write under it asks
+/// every time, a command line that names it asks every time ([`guard_commands_naming`]), and the
+/// question is marked `user_only` ([`user_only_call`]), so a harness answering for an agent must
+/// not answer it. The daemon uses it for `<data>/cloud/` (the Imperium Cloud account, the local
+/// caps, the catalogue). A process-wide list, like [`protect_dir`]'s.
+pub fn protect_dir_for_user(dir: &std::path::Path) {
+    register(&PROTECTED_DIRS, dir);
+    register(&COMMAND_GUARDED_DIRS, dir);
+    register(&USER_ONLY_DIRS, dir);
+}
+
+/// Whether the question a floored call asks is the user's alone (`user_only` on its
+/// `permission_requested`): a command that signs Imperium Cloud in or out, changes its local
+/// caps (`imperium cloud login|logout|limits`) or writes or deletes one of Imperium's own
+/// secrets (`imperium secret set|delete imperium.…`), a command naming a folder of
+/// [`protect_dir_for_user`], and a write under one. Like the rest of the floor this reads the
+/// command line: it stops the plain case, not an agent set on evading it.
+pub fn user_only_call(kind: CallKind, target: &Target) -> bool {
+    match (kind, target) {
+        (CallKind::Execute, Target::Command(line)) => {
+            crate::floor::cloud_account_command(line) || line_names_any(&USER_ONLY_DIRS, line)
+        }
+        (CallKind::Edit, Target::Path { absolute, .. }) => under_any(&USER_ONLY_DIRS, absolute),
+        _ => false,
+    }
+}
+
+/// Whether `line` names a folder of `list` (as [`command_names_guarded_dir`] reads a line).
+fn line_names_any(list: &std::sync::Mutex<Vec<String>>, line: &str) -> bool {
+    let flat = normalise_dir(&line.replace(['"', '\''], ""));
+    list.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|dir| flat.contains(dir.as_str()))
+}
+
 /// Adds `path` as given and as it resolves (see [`protect_dir`]) to `list`.
 fn register(list: &std::sync::Mutex<Vec<String>>, path: &std::path::Path) {
     let mut forms = vec![normalise_dir(&path.to_string_lossy())];
@@ -2526,6 +2569,81 @@ mod tests {
             CallKind::Edit,
             &path(&canonical.join("elsewhere/x.js"))
         ));
+    }
+
+    /// Imperium Cloud on the floor: signing in or out, changing the local caps
+    /// and writing or deleting one of Imperium's own secrets through the CLI ask every time and
+    /// are the user's alone to answer, and so is a write to `<data>/cloud/` or a command naming
+    /// it. Reading the status or usage asks nothing.
+    #[test]
+    fn imperium_cloud_commands_and_files_ask_every_time_and_are_the_users_alone() {
+        let command = |line: &str| Target::Command(line.to_string());
+        for line in [
+            "imperium cloud login",
+            "imperium cloud login --device",
+            "imperium --remote box cloud logout",
+            "imperium cloud limits --daily 5",
+            "imperium secret set imperium.cloud",
+            "imperium secret delete imperium.cloud",
+            "imperium secret set 'imperium.cloud.limits_key'",
+            "bash -c \"imperium cloud login\"",
+            "C:/Tools/imperium.exe cloud logout",
+        ] {
+            assert!(
+                safety_floor(CallKind::Execute, &command(line)),
+                "{line} is floored"
+            );
+            assert!(
+                user_only_call(CallKind::Execute, &command(line)),
+                "{line} is the user's alone"
+            );
+        }
+        for line in [
+            "imperium cloud status",
+            "imperium cloud usage",
+            "echo cloud login",
+        ] {
+            assert!(!safety_floor(CallKind::Execute, &command(line)), "{line}");
+            assert!(!user_only_call(CallKind::Execute, &command(line)), "{line}");
+        }
+        // Another secret still asks (the floor covers `secret set` of any name), but it is not
+        // one of Imperium's own.
+        assert!(safety_floor(
+            CallKind::Execute,
+            &command("imperium secret set openrouter")
+        ));
+        assert!(!user_only_call(
+            CallKind::Execute,
+            &command("imperium secret set openrouter")
+        ));
+
+        let base = tempfile::tempdir().unwrap();
+        let cloud = base.path().join("data").join("cloud");
+        protect_dir_for_user(&cloud);
+        let canonical = base.path().canonicalize().unwrap();
+        let file = canonical
+            .join("data/cloud/limits.json")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let path = Target::Path {
+            absolute: file.clone(),
+            relative: None,
+        };
+        assert!(safety_floor(CallKind::Edit, &path));
+        assert!(user_only_call(CallKind::Edit, &path));
+        let copy = command(&format!("cp forged.json {file}"));
+        assert!(safety_floor(CallKind::Execute, &copy));
+        assert!(user_only_call(CallKind::Execute, &copy));
+        let elsewhere = Target::Path {
+            absolute: canonical
+                .join("data/other.json")
+                .to_string_lossy()
+                .replace('\\', "/"),
+            relative: None,
+        };
+        assert!(!user_only_call(CallKind::Edit, &elsewhere));
+        // A read is never the floor's.
+        assert!(!user_only_call(CallKind::Read, &path));
     }
 
     /// In a capped turn every call but a read asks, every time: a tool that never asks (web

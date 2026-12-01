@@ -54,6 +54,8 @@ pub(crate) fn cost_ceiling(pricing: Option<&Pricing>, request: &SamplingRequest)
             prompt_tokens: prompt_tokens(request),
             completion_tokens: u64::from(request.max_tokens),
             cached_tokens: 0,
+            charged: None,
+            cost_unknown: false,
         })
     })
 }

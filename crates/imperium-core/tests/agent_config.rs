@@ -1,4 +1,4 @@
-//! Agents manage the app config (roadmap item 22): `set_model_card`, `install_extension` and
+//! Agents manage the app config: `set_model_card`, `install_extension` and
 //! `uninstall_extension` change the user's config through the daemon from a session in an
 //! unrelated folder; every change is journalled with where installs came from, `config.undo`
 //! reverses it, and permission rules deny or ask before a change is made. Sources are local

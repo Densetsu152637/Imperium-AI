@@ -1,5 +1,5 @@
 //! Models: Ratio's model names to Imperium's chat clients, a rendered request to chat messages,
-//! and the stream every model call goes through (docs/plans/ratio-host.md, D3).
+//! and the stream every model call goes through.
 //!
 //! A rendered request is sent as it is: [`Rendered::system`] is the system message (its parts
 //! joined with blank lines) and each message one chat message with the same role and text.

@@ -41,7 +41,7 @@ const MAX_PINGS: u32 = 64;
 /// The most stderr text kept for a failure reason.
 const STDERR_KEEP: usize = 4096;
 
-/// Per-program limits (plan C5). The interpreter's own limits travel to the worker in
+/// Per-program limits. The interpreter's own limits travel to the worker in
 /// `Configure`; the driver enforces the rest.
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -51,7 +51,7 @@ pub struct Limits {
     pub exec: Duration,
     /// `script_suspensions`: suspensions of any kind (calls, name lookups, OS calls) allowed.
     pub suspensions: usize,
-    /// Added to `exec` for the fixed `request_timeout` (5 s in the plan).
+    /// Added to `exec` for the fixed `request_timeout` (5 s).
     pub request_slack: Duration,
 }
 
@@ -401,7 +401,7 @@ impl ScriptRun {
         self.process.id()
     }
 
-    /// Time from spawning the worker to its answer to `Configure`: the cold start of plan A4.
+    /// Time from spawning the worker to its answer to `Configure`: the cold start.
     #[must_use]
     pub fn startup(&self) -> Duration {
         self.startup
@@ -539,7 +539,7 @@ impl ScriptRun {
 
     /// As [`next`](Self::next), but the program ends with [`ScriptError::WallBudget`] and its
     /// worker is killed when `deadline` passes before an event the host must handle arrives. The
-    /// engine passes the program's wall-clock deadline (plan C5); time the host spends answering
+    /// engine passes the program's wall-clock deadline; time the host spends answering
     /// calls between `next` calls is its own to account for.
     pub async fn next_until(&mut self, deadline: Option<Instant>) -> ScriptEvent {
         self.deadline = deadline;
@@ -790,7 +790,7 @@ impl ScriptRun {
         self.suspensions > self.limits.suspensions
     }
 
-    /// `AbortFeed` instead of an answer (N1): the program ends with "too many requests".
+    /// `AbortFeed` instead of an answer: the program ends with "too many requests".
     async fn abort_over_budget(&mut self) -> ScriptEvent {
         let exception = MontyException::new(
             ExcType::RuntimeError,

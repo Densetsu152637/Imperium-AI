@@ -1,4 +1,4 @@
-// Following a transcript as an agent writes (roadmap item 20). While following, new output keeps
+// Following a transcript as an agent writes. While following, new output keeps
 // the view at the bottom; any scroll up stops following and leaves the reader's place alone until
 // they jump back or scroll to the bottom again. The rules live here as pure functions so they are
 // tested without a DOM; `useFollowScroll` wires them to the conversation element.

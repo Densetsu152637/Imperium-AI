@@ -106,7 +106,7 @@ struct Orphans {
     list: Vec<Retry>,
 }
 
-/// A session's binding: its pull request and its own switches (stage 7 acts on them).
+/// A session's binding: its pull request and its own switches.
 #[derive(Debug, Clone)]
 struct Binding {
     key: Key,

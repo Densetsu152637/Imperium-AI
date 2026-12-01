@@ -6,6 +6,13 @@ method approvals.respond
 method budgets.get
 method budgets.set
 method budgets.usage
+method cloud.open_top_up
+method cloud.set_limits
+method cloud.sign_in_poll
+method cloud.sign_in_start
+method cloud.sign_out
+method cloud.status
+method cloud.usage
 method config.changes
 method config.describe
 method config.set
@@ -163,6 +170,7 @@ notification approval.requested
 notification autofix.event
 notification budgets.alert
 notification budgets.changed
+notification cloud.notice
 notification environments.changed
 notification initiative.changed
 notification initiative.notice

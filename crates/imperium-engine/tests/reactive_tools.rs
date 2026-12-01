@@ -1,4 +1,4 @@
-//! Reactive tool loading, stage 2a (docs/plans/reactive-tools.md): with `harness.tool_loading`
+//! Reactive tool loading: with `harness.tool_loading`
 //! on, an agent is offered a fixed core list with `tool_search` and `call_tool` and reaches every
 //! other tool of its universe through them, with the checks of a direct call; with it off (the
 //! default) nothing changes. The model is a script, the MCP server and the plugin are fakes.
@@ -752,7 +752,7 @@ fn tool_values(request: &Seen) -> Vec<Value> {
     serde_json::from_str(&request.tools_json).unwrap()
 }
 
-/// R2.3: across a session's consecutive root requests the system prompt and the tool list are
+/// Across a session's consecutive root requests the system prompt and the tool list are
 /// byte-identical prefixes of the next request's, so a provider's prompt cache and a local
 /// runtime's slot keep reusing them. The session changes a plugin (activated), an MCP server
 /// (it lists another tool) and the knowledge agents (one is kept) along the way; each only
@@ -1482,6 +1482,8 @@ impl ChatClient for Recorder {
                     prompt_tokens: 100,
                     completion_tokens: 1,
                     cached_tokens: 0,
+                    charged: None,
+                    cost_unknown: false,
                 }),
                 finish_reason: Some("stop".into()),
                 ..Completion::default()
@@ -1613,7 +1615,7 @@ async fn auto_follows_the_model_between_turns_and_the_list_returns_byte_for_byte
     );
 }
 
-// Stage 3 (docs/plans/reactive-tools.md): sessions, compaction, subagents and named agents.
+// Sessions, compaction, subagents and named agents.
 
 /// The whole sentence the loader adds to the system prompt.
 const LOADER_FULL: &str = "Tools that are not in your tool list are used in two steps: tool_search finds them and shows their parameters, and call_tool runs one by name with those arguments.";
@@ -1952,6 +1954,8 @@ impl ChatClient for WritesThroughProxy {
                     prompt_tokens: 100,
                     completion_tokens: 1,
                     cached_tokens: 0,
+                    charged: None,
+                    cost_unknown: false,
                 }),
                 finish_reason: Some("stop".into()),
                 ..Completion::default()

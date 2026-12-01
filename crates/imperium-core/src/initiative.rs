@@ -1411,7 +1411,7 @@ pub(crate) fn check_source(
     let source = source.trim();
     let refused = || {
         format!(
-            "source {source:?} is not something you read in this environment: name a file or folder inside its folders (for example docs/12-roadmap.md#next) or a session id from the list"
+            "source {source:?} is not something you read in this environment: name a file or folder inside its folders (for example docs/backlog.md#next) or a session id from the list"
         )
     };
     if source.is_empty() {
@@ -1911,11 +1911,11 @@ mod tests {
     #[test]
     fn a_source_is_named_in_the_brief_once() {
         assert_eq!(
-            with_source("Improve my timeline", Some("docs/12-roadmap.md#next")),
-            "Improve my timeline\n\n(From docs/12-roadmap.md#next.)"
+            with_source("Improve my timeline", Some("docs/backlog.md#next")),
+            "Improve my timeline\n\n(From docs/backlog.md#next.)"
         );
-        let cited = "Do item 3 of docs/12-roadmap.md";
-        assert_eq!(with_source(cited, Some("docs/12-roadmap.md")), cited);
+        let cited = "Do item 3 of docs/backlog.md";
+        assert_eq!(with_source(cited, Some("docs/backlog.md")), cited);
         assert_eq!(with_source("x", None), "x");
     }
 

@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use imperium_api::{Effort, PermissionMode, ToolProvider};
+use imperium_cloud_api::key::StreamRedactor;
 use imperium_config::RoutingSettings;
 use imperium_protocol::methods::SessionHold;
 use imperium_protocol::session::{
@@ -136,8 +137,7 @@ pub struct SessionOptions {
     pub tool_edits: imperium_protocol::methods::ToolEdits,
     /// Told what the root agent's tools are and which of them it reaches on demand.
     pub tool_watch: Option<Arc<dyn crate::ToolWatch>>,
-    /// Runs the root agent's turns as this Ratio harness instead of the native loop
-    /// (docs/plans/ratio-host.md, D2).
+    /// Runs the root agent's turns as this Ratio harness instead of the native loop.
     pub ratio_harness: Option<Arc<crate::ratio::Harness>>,
     /// Held by every read a step runs ahead together before it reads (tests only).
     #[cfg(feature = "testing")]
@@ -354,6 +354,7 @@ impl Session {
             events: events.clone(),
             controls: Arc::clone(&controls),
             agents: Arc::clone(&agents),
+            mask: Mutex::new(KeyMask::default()),
         });
         if config.resume {
             reset_after_restart(&emitter, &history);
@@ -1758,6 +1759,117 @@ pub(crate) struct Emitter {
     events: broadcast::Sender<AgentEvent>,
     controls: Arc<Controls>,
     agents: Arc<AgentStore>,
+    /// Masks Imperium keys before an event is journaled, kept or sent.
+    mask: Mutex<KeyMask>,
+}
+
+/// Masks Imperium Cloud keys (`imk_live_…`, `imk_test_…`) in every event a session records, so a
+/// key never reaches the journal (and so an export or a resumed session), the history or a
+/// client, `permission_requested` included. A streamed reply can split a
+/// key across two `text_delta`s (or `thinking_delta`s), so each agent's stream is passed through
+/// a [`StreamRedactor`], which holds back a tail that could still grow into a key until the next
+/// piece, or until another event of that agent ends the stream. A status change does not end
+/// it: it can come between two pieces of one reply.
+#[derive(Debug, Default)]
+struct KeyMask {
+    streams: HashMap<String, Streams>,
+}
+
+#[derive(Debug, Default)]
+struct Streams {
+    text: StreamRedactor,
+    thinking: StreamRedactor,
+    thinking_at: Option<u64>,
+}
+
+impl Streams {
+    fn flush_text(&mut self, agent_id: &str, out: &mut Vec<AgentEvent>) {
+        let text = self.text.finish();
+        if !text.is_empty() {
+            out.push(AgentEvent {
+                agent_id: agent_id.to_string(),
+                event: SessionEvent::TextDelta { text },
+            });
+        }
+    }
+
+    fn flush_thinking(&mut self, agent_id: &str, out: &mut Vec<AgentEvent>) {
+        let text = self.thinking.finish();
+        if !text.is_empty() {
+            out.push(AgentEvent {
+                agent_id: agent_id.to_string(),
+                event: SessionEvent::ThinkingDelta {
+                    text,
+                    at_ms: self.thinking_at,
+                },
+            });
+        }
+    }
+}
+
+impl KeyMask {
+    /// The events to record in place of `event`: none (a piece held back), one, or a held tail
+    /// followed by the event.
+    fn mask(&mut self, event: AgentEvent) -> Vec<AgentEvent> {
+        let AgentEvent { agent_id, event } = event;
+        let mut out = Vec::new();
+        let streams = self.streams.entry(agent_id.clone()).or_default();
+        match event {
+            SessionEvent::TextDelta { text } => {
+                streams.flush_thinking(&agent_id, &mut out);
+                let text = streams.text.push(&text);
+                if !text.is_empty() {
+                    out.push(AgentEvent {
+                        agent_id: agent_id.clone(),
+                        event: SessionEvent::TextDelta { text },
+                    });
+                }
+            }
+            SessionEvent::ThinkingDelta { text, at_ms } => {
+                streams.flush_text(&agent_id, &mut out);
+                streams.thinking_at = at_ms;
+                let text = streams.thinking.push(&text);
+                if !text.is_empty() {
+                    out.push(AgentEvent {
+                        agent_id: agent_id.clone(),
+                        event: SessionEvent::ThinkingDelta { text, at_ms },
+                    });
+                }
+            }
+            event @ SessionEvent::StatusChanged { .. } => out.push(AgentEvent {
+                agent_id: agent_id.clone(),
+                event: masked(event),
+            }),
+            event => {
+                streams.flush_text(&agent_id, &mut out);
+                streams.flush_thinking(&agent_id, &mut out);
+                out.push(AgentEvent {
+                    agent_id: agent_id.clone(),
+                    event: masked(event),
+                });
+            }
+        }
+        if !streams.text.is_holding() && !streams.thinking.is_holding() {
+            self.streams.remove(&agent_id);
+        }
+        out
+    }
+}
+
+/// `event` with every key in its text masked ([`imperium_cloud_api::key::redact`] over its JSON
+/// form, which keeps the JSON valid: a key is base62 inside one string).
+fn masked(event: SessionEvent) -> SessionEvent {
+    let Ok(text) = serde_json::to_string(&event) else {
+        return event;
+    };
+    match imperium_cloud_api::key::redact(&text) {
+        std::borrow::Cow::Borrowed(_) => event,
+        std::borrow::Cow::Owned(masked) => {
+            serde_json::from_str(&masked).unwrap_or_else(|_| SessionEvent::Notice {
+                message: "An event that held an Imperium key was withheld.".into(),
+            })
+        }
+    }
 }
 
 impl Emitter {
@@ -1793,6 +1905,14 @@ impl Emitter {
     }
 
     fn record(&self, event: AgentEvent) {
+        // Under the mask's lock, so an agent's held piece and what follows it keep their order.
+        let mut mask = lock(&self.mask);
+        for event in mask.mask(event) {
+            self.record_masked(event);
+        }
+    }
+
+    fn record_masked(&self, event: AgentEvent) {
         if let Err(error) = lock(&self.journal).record(&event) {
             tracing::warn!(session = %self.session_id, %error, "could not write the session journal");
         }
@@ -2152,6 +2272,115 @@ impl Emitter {
 mod tests {
     use super::*;
     use imperium_protocol::session::TokenCountMethod;
+
+    /// A valid-looking test key (the redaction matches the shape, not the checksum).
+    const KEY: &str = "imk_test_aB3dE5gH7jK9mN1pQ3sT5vW7yZ012345abcdef";
+
+    fn at(agent: &str, event: SessionEvent) -> AgentEvent {
+        AgentEvent {
+            agent_id: agent.into(),
+            event,
+        }
+    }
+
+    fn shown(events: &[AgentEvent]) -> String {
+        serde_json::to_string(events).unwrap()
+    }
+
+    /// A key split across two text pieces, with a status change between them, comes out
+    /// masked; the text around it is whole, and another agent's stream is not held up.
+    #[test]
+    fn a_key_streamed_in_pieces_never_reaches_the_record() {
+        let mut mask = KeyMask::default();
+        let mut out = Vec::new();
+        let (head, tail) = KEY.split_at(20);
+        out.extend(mask.mask(at(
+            ROOT_AGENT,
+            SessionEvent::TextDelta {
+                text: format!("your key is {head}"),
+            },
+        )));
+        out.extend(mask.mask(at(
+            ROOT_AGENT,
+            SessionEvent::StatusChanged {
+                status: SessionStatus::Working,
+                detail: None,
+            },
+        )));
+        out.extend(mask.mask(at(
+            "t1",
+            SessionEvent::TextDelta {
+                text: "other agent".into(),
+            },
+        )));
+        out.extend(mask.mask(at(
+            ROOT_AGENT,
+            SessionEvent::TextDelta {
+                text: format!("{tail}, keep it safe"),
+            },
+        )));
+        out.extend(mask.mask(at(
+            ROOT_AGENT,
+            SessionEvent::TurnCompleted {
+                usage: Default::default(),
+                cost_usd: None,
+                steps: 1,
+            },
+        )));
+        let text = shown(&out);
+        assert!(!text.contains(&KEY[9..20]), "{text}");
+        assert!(!text.contains(&KEY[20..40]), "{text}");
+        let reply: String = out
+            .iter()
+            .filter(|event| event.agent_id == ROOT_AGENT)
+            .filter_map(|event| match &event.event {
+                SessionEvent::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reply, "your key is imk_test_...cdef, keep it safe");
+        assert!(text.contains("other agent"));
+        assert!(mask.streams.is_empty());
+    }
+
+    /// A key in a tool's arguments, its output, a permission question or an error is masked in
+    /// the recorded event.
+    #[test]
+    fn a_key_in_any_event_is_masked() {
+        let mut mask = KeyMask::default();
+        let events = [
+            SessionEvent::ToolStarted {
+                call_id: "c".into(),
+                tool: "run_command".into(),
+                summary: format!("curl -H 'Authorization: Bearer {KEY}'"),
+                arguments: Some(format!("{{\"command\":\"echo {KEY}\"}}")),
+            },
+            SessionEvent::PermissionRequested {
+                request_id: 1,
+                tool: "run_command".into(),
+                summary: format!("echo {KEY}"),
+                suggested_rule: None,
+                user_only: None,
+            },
+            SessionEvent::ToolFinished {
+                call_id: "c".into(),
+                ok: true,
+                output: KEY.into(),
+                tool: None,
+                duration_ms: None,
+            },
+            SessionEvent::TurnFailed {
+                message: format!("401 for {KEY}"),
+            },
+        ];
+        for event in events {
+            let out = mask.mask(at(ROOT_AGENT, event));
+            assert_eq!(out.len(), 1);
+            let text = shown(&out);
+            assert!(!text.contains(&KEY[9..30]), "{text}");
+            assert!(text.contains("imk_test_...cdef"), "{text}");
+        }
+    }
 
     fn compacted(agent: &str, kept_context: bool) -> AgentEvent {
         AgentEvent {

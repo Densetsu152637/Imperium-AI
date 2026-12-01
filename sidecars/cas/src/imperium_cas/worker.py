@@ -1,7 +1,7 @@
-"""A single-use worker (plan D3): warm up, lock down, answer one call, exit.
+"""A single-use worker: warm up, lock down, answer one call, exit.
 
 Started by the front as `python -I -B -m imperium_cas.worker [--cpu-seconds N]
-[--memory-mib N]` (a missing limit takes D3's default: 15 s and 1 GiB). In order it:
+[--memory-mib N]` (a missing limit takes the default: 15 s and 1 GiB). In order it:
 
 1. reads its limits from the command line;
 2. warms up: imports SymPy through `build` and builds every table entry and the shapes the tools
@@ -28,11 +28,11 @@ Which limits hold where:
   requested here, because macOS does not enforce `RLIMIT_AS`: the front polls the footprint and
   kills the worker over the limit (`pool.py`, `limits_macos.py`). The wall clock is the front's.
 - **Windows:** nothing is applied here; both limits are only requested on the command line.
-  Stage 5's broker applies them through the worker's Job Object.
+  The broker (not built yet) applies them through the worker's Job Object.
 
 **The worker must not be spawned in production without these limits:** on Unix only through
 `pool.PosixSpawner`, which always passes them and enforces the wall clock (and, on macOS, the
-memory poll); on Windows only through the broker (stage 5), never through `PosixSpawner`.
+memory poll); on Windows only through the broker (not built yet), never through `PosixSpawner`.
 
 The front maps the exit status (`pool.py`): `MEMORY` and `CPU` (or the hard limit's `SIGKILL`)
 are `limit`, `REFUSED` is `refused`, and `FRAME`, `CRASHED` and anything else are `crashed`.
@@ -72,8 +72,8 @@ if sys.platform != "win32":
 MAX_INT_DIGITS = 100_000
 
 # Audit events a warmed-up worker may raise while it handles a call, measured over the hostile
-# corpus and every table entry (stage 2a) and over the eleven tools (stage 3,
-# tests/test_audit_hook.py): only `array.__new__`, which SymPy's prime sieve raises each time it
+# corpus and every table entry and over the eleven tools
+# (tests/test_audit_hook.py): only `array.__new__`, which SymPy's prime sieve raises each time it
 # grows (`factorial(25000)`, `prime(10^6)`). `compile`, `exec`, `import`, `open`, `os.*`,
 # `subprocess.*`, `socket.*` and `ctypes.*` must never be added.
 ALLOWED_EVENTS: frozenset[str] = frozenset({"array.__new__"})
@@ -115,8 +115,8 @@ def parse_limits(argv: list[str]) -> dict[str, int]:
 
 
 def build_call(request: dict) -> dict:
-    """Parse, guard and build one expression and return its text: the worker's own check call
-    (stage 2a), which tests use. The front never sends it; it offers only the eleven tools."""
+    """Parse, guard and build one expression and return its text: the worker's own check call,
+    which tests use. The front never sends it; it offers only the eleven tools."""
     expression = request.get("expression")
     if not isinstance(expression, str):
         return {"ok": False, "category": "parse", "message": "parse: expression must be a string"}

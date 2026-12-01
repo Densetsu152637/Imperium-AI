@@ -191,7 +191,7 @@ pub struct Settings {
     /// `[harness]`: aids for small models (see docs/03-agent-engine.md#harness-aids-for-small-models).
     #[serde(default)]
     pub harness: HarnessSettings,
-    /// `[ratio]`: harnesses written in Ratio (docs/plans/ratio-host.md). Off unless the user's
+    /// `[ratio]`: harnesses written in Ratio. Off unless the user's
     /// own config turns it on; an environment's config can only turn it off.
     #[serde(default)]
     pub ratio: RatioSettings,
@@ -296,6 +296,13 @@ impl Settings {
     /// that exist in the table.
     pub fn validate(&self) -> Result<(), String> {
         self.budgets.validate()?;
+        if let Some((id, _)) = self
+            .endpoints
+            .iter()
+            .find(|(_, endpoint)| endpoint.base_url.trim().is_empty())
+        {
+            return Err(format!("endpoints.{id}: base_url is required"));
+        }
         let mut lowered = std::collections::BTreeSet::new();
         for name in self.plugins.marketplaces.keys() {
             if !crate::valid_marketplace_name(name) {
@@ -768,7 +775,7 @@ pub struct HarnessSettings {
     pub clarify_below: f64,
     /// Offer a small fixed tool list (the core file and command tools, `tool_search` and
     /// `call_tool`) and reach every other tool on demand, instead of sending every tool's
-    /// schema on every call (docs/plans/reactive-tools.md). `auto` is on for an agent whose
+    /// schema on every call. `auto` is on for an agent whose
     /// own model runs on this machine. It stays `off` by default.
     pub tool_loading: HarnessMode,
     /// Save a tool result too large for the conversation to a file in the session's results
@@ -796,7 +803,7 @@ pub struct HarnessSettings {
     pub parallel_reads: u32,
     /// `[harness.settings."<package>"]`: short text values a Ratio package reads with
     /// `meta.setting(key)`, by its qualified name (`user:consul`); from the user's own
-    /// configuration only (docs/plans/ratio-host.md, D8 and D15). The rest of `[harness]` is the
+    /// configuration only. The rest of `[harness]` is the
     /// aids above; `select` and `offered` join them when harness selection lands.
     pub settings: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -865,13 +872,13 @@ impl Default for AttachmentSettings {
     }
 }
 
-/// `[ratio]`: Ratio harnesses (docs/plans/ratio-host.md, D8). Every key is the user's to set:
-/// an environment's `.imperium/config.toml` can only narrow it (D15).
+/// `[ratio]`: Ratio harnesses. Every key is the user's to set:
+/// an environment's `.imperium/config.toml` can only narrow it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RatioSettings {
     /// Whether a non-native harness may run at all, headless runs included. Off by default
-    /// until the security review of RatioHost stage 14.
+    /// until RatioHost's security review.
     pub enabled: bool,
 }
 
@@ -969,7 +976,7 @@ impl Default for ResumeSettings {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PhoneSettings {
     /// Address to serve phones on, such as `127.0.0.1:7681`. The listener speaks plain HTTP and
-    /// WebSocket (docs/plans/phone-transport.md), so only a loopback address is accepted unless
+    /// WebSocket, so only a loopback address is accepted unless
     /// `allow_lan` is set; reach it from a phone through an encrypting proxy such as
     /// `tailscale serve`.
     #[serde(default)]
@@ -2708,7 +2715,12 @@ impl Settings {
                 *reference = None;
             }
         }
+        warnings.extend(crate::cloud_endpoint::apply(&mut self.endpoints));
         self.endpoints.retain(|id, endpoint| {
+            // The `imperium` endpoint's key reference was settled by `cloud_endpoint::apply`.
+            if crate::cloud_endpoint::is_imperium_kind(endpoint) {
+                return true;
+            }
             match endpoint
                 .api_key
                 .as_ref()
@@ -2728,6 +2740,9 @@ impl Settings {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct EndpointSettings {
     /// Base URL ending before `/chat/completions`, for example `https://openrouter.ai/api/v1`.
+    /// Required, except on the `imperium` endpoint, which defaults to the built-in Imperium Cloud
+    /// host (and sends its key to no other).
+    #[serde(default)]
     pub base_url: String,
     /// Keychain secret holding the API key, written as `api_key = { secret = "name" }`.
     #[serde(default)]
@@ -2736,7 +2751,8 @@ pub struct EndpointSettings {
     #[serde(default)]
     pub pricing: BTreeMap<String, Pricing>,
     /// The API the endpoint speaks, naming its model client: `openai` (OpenAI-compatible Chat
-    /// Completions, the default) or `llamacpp` (the same, with llama.cpp's tokenizer).
+    /// Completions, the default), `llamacpp` (the same, with llama.cpp's tokenizer) or
+    /// `imperium` (the Imperium Cloud gateway, only as the endpoint `imperium`).
     #[serde(default = "default_endpoint_kind")]
     pub kind: String,
 }

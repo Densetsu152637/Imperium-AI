@@ -1,4 +1,4 @@
-//! The Linux launcher (plan L3, "Joining with no window"): it puts its own process in the unit,
+//! The Linux launcher: it puts its own process in the unit,
 //! checks that it is there, sets the rlimits, and then `exec`s the program. `exec` replaces it,
 //! so no extra process stays and nothing of the program runs outside the unit. It needs no
 //! `unsafe` (file writes, `setrlimit` and `CommandExt::exec`).

@@ -1,6 +1,6 @@
 //! The worker harnesses' decisions (Aedile, Apparitor, Quaestor), run on Ratio's scripted host.
 //! Their loops need conversation `model.chat` and `model.loop`, which arrive with RatioHost
-//! (stage 13).
+//!.
 
 use harness_driver::run;
 

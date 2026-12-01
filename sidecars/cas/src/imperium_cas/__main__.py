@@ -1,11 +1,11 @@
-"""The CAS server's entry point: `python -I -B -m imperium_cas` (plan D3, D4, D6).
+"""The CAS server's entry point: `python -I -B -m imperium_cas`.
 
 The Landlock execute rule is applied by the first statements here, before any other import (the
 MCP SDK, `pool`) and before stdin is read; `tests/test_landlock.py` checks both. Then the MCP
 server (`server.py`) serves stdin and stdout through the pool until stdin ends.
 """
 
-from imperium_cas.landlock import confine  # noqa: I001 - must stay first (plan D4, R2-3)
+from imperium_cas.landlock import confine  # noqa: I001 - must stay first
 
 CONFINEMENT = confine()
 
