@@ -38,7 +38,7 @@ status headers, several of which lag merged code):
 | Princeps | [Princeps plan](princeps-local-model.md); Imperium-Research `docs/next-concept-modelling/plan.md` and R4; Imperium-Models `models/ncm/` |
 
 Status words: **done**, **in progress** (merged part or open PR), **planned**, **blocked**,
-**deferred**.
+**deferred**, **held** (track 5 work waiting for N-hold, even where a PR is already open).
 
 ## Summary
 
@@ -121,7 +121,7 @@ These app items are prerequisites of harness work and are done before any other 
 | R1 | Research R1: broad out-of-the-box eval (the baseline Princeps must beat) | 100+ areas, arms `plain`, `rag`, `imperium`; sandbox-only headless commands | queued | HS, CAP, RH-5 |
 | R3 | Research R3: smaller-model sweep | 1B, 500M, 100M, plus 2B and 4B | queued | R1 |
 | H-freeze | Freeze prompts, tool sets and sampling | tag the frozen harness prompts with hashes against a pinned, released Ratio tag (not Ratio 1.0, so the freeze does not wait for the joint review) | planned | H1 to H6, W-evals |
-| H-hand | Hand-off to Princeps | frozen system prompts with hashes, `<tools>` JSON, sampling settings; the NCM session confirms receipt | planned, last harness item | H-freeze, RH-4 `--print-prompt` (interim: driver export) |
+| H-hand | Hand-off to Princeps | frozen system prompts with hashes, `<tools>` JSON, sampling settings, published and tagged in `harnesses/`; the hand-off is finished when the tag exists | planned, last harness item | H-freeze, RH-4 `--print-prompt` (interim: driver export) |
 
 Housekeeping: Research R5 does not yet record #383, #386 or the H2 gate failure, and R2's table is
 stale.
@@ -253,7 +253,9 @@ no topic refusals in the base data layer.
 **Princeps is last (owner decision, 2026-12-01).** No track 5 work starts, including preparation
 that uses no GPU, until every item in tracks 1 to 4 is finished, the cloud platform included.
 "Finished" means every row there is done except those marked optional, deferred, candidates, or
-"only when measured" (R-27, R-28 while Q9 is open, R-DEF, RH-16, LATER, K9). This replaces the
+"only when measured" (R-27, R-28 while Q9 is open, R-DEF, RH-16, LATER, K9, relay R9). Every
+other row blocks, including TSC, item 11, PHONE and P9-10. Every row in this track depends on
+N-hold, whether or not its table says so, and its status is **held** until N-hold is met. This replaces the
 2026-11-26 hold ("no NCM training until the harnesses are finished"). Work already open in
 Imperium-Models (#42, #43) waits too.
 
@@ -261,8 +263,8 @@ Imperium-Models (#42, #43) waits too.
 
 | ID | Item | Status | Depends on |
 | --- | --- | --- | --- |
-| P-2a | [Princeps plan](princeps-local-model.md) stage 2a: user-built `ncm-server` (copy on approval, launch re-hash) | planned | stage 1 (done, #335) |
-| P-6 | Princeps plan stage 6: eval wiring (`profile` and server `timings` in headless JSON) | planned | P-2a, RH-4 |
+| P-2a | [Princeps plan](princeps-local-model.md) stage 2a: user-built `ncm-server` (copy on approval, launch re-hash) | planned | stage 1 (done, #335); N-hold |
+| P-6 | Princeps plan stage 6: eval wiring (`profile` and server `timings` in headless JSON) | planned | P-2a, RH-4; N-hold |
 
 ### Gates before pretraining
 
@@ -270,14 +272,14 @@ Imperium-Models (#42, #43) waits too.
 | --- | --- | --- | --- |
 | N-hold | Start of track 5: every item in tracks 1 to 4 finished, the cloud platform included (owner decision 2026-12-01) | decided; waiting | tracks 1 to 4 |
 | N-crate | Training crate (Burn autodiff on `ncm-model`): checkpointing, resume, evaluation during training, CI | planned, **no plan yet** | N-hold |
-| N-42 | Land Imperium-Models #42 (speed backlog, hybrid reference, 1B configs, `train-memory`) and #43 (no topic refusals) | in progress | none |
-| N-3r | Regenerate 22 Emperor fine-tuning records with DeepSeek (off-peak) | waiting for the owner's go-ahead | none |
-| N-LT5-6 | Local test steps 5 and 6: hybrid reference implementation, speed gate on random weights | in progress (5 in #42; 6 run on synthetic acceptance) | none |
-| N-1B-fit | 1B `train-memory` fit check and 1B shapes in the speed gate | in progress (configs in #42) | N-42 |
+| N-42 | Land Imperium-Models #42 (speed backlog, hybrid reference, 1B configs, `train-memory`) and #43 (no topic refusals) | held | N-hold |
+| N-3r | Regenerate 22 Emperor fine-tuning records with DeepSeek (off-peak) | waiting for the owner's go-ahead | N-hold |
+| N-LT5-6 | Local test steps 5 and 6: hybrid reference implementation, speed gate on random weights | held (5 in #42; 6 run on synthetic acceptance) | N-hold |
+| N-1B-fit | 1B `train-memory` fit check and 1B shapes in the speed gate | held (configs in #42) | N-42; N-hold |
 | N-LT4 | Local test step 4: 20M learning check | planned | N-crate, N-hold |
 | N-LT7-8 | Local test steps 7 and 8: tokenizer pilot, 20M hybrid against fallback against tokens (decides the architecture on real acceptance) | planned | N-crate, N-hold |
 | N-3a | Stage 3a: block tokenizer (`ncm-blocktok-32`), frozen once it passes | planned | N-LT7-8 |
-| N-LC | Long-context data (about 1B tokens at 64k) | planned, **unspecified** | none |
+| N-LC | Long-context data (about 1B tokens at 64k) | planned, **unspecified** | N-hold |
 | N-3b | Fine-tuning data re-keyed to the frozen harness prompts, with `lookup` traces | planned, **not in any plan** | H-hand; item 69 for `lookup` |
 
 ### Princeps-Lite 250M
@@ -288,7 +290,7 @@ Imperium-Models (#42, #43) waits too.
 | N-5 | Long-context extension (YaRN to 1M) | planned | N-4, N-LC |
 | N-6 | Base evaluation: bits per byte, benchmarks, speed, acceptance | planned | N-5 |
 | N-7 | Fine-tune each base on the union of the Emperor and Consul sets | planned | N-6, N-3b |
-| N-8 | Runtime hardening: constrained output, quantisation, 1M context, parity tests (`ncm-server` queue items) | in progress | none |
+| N-8 | Runtime hardening: constrained output, quantisation, 1M context, parity tests (`ncm-server` queue items) | held | N-hold |
 | N-9 | Evaluate in Imperium under both harnesses against the R1 baseline (`imperium run --headless --json`) | planned | N-7, RH-4, P-6, R1 |
 | N-10 | 1M-token context check | planned | N-7 |
 | N-11 | Write-up and ablations | planned | N-9 |
