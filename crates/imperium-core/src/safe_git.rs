@@ -57,22 +57,60 @@ pub(crate) fn command(dir: &Path) -> Command {
     let mut command = base(dir);
     // Command-line config (`-c`), which git reads after every config file, in every git version
     // the listing works in.
+    // The call fails instead of running with drivers it could not neutralise.
     match overrides {
-        Some(overrides) if overrides.iter().all(|(key, _)| !key.contains('=')) => {
+        None => refuse(&mut command, Refusal::Unreadable),
+        // `-c` would split the name at its `=`.
+        Some(overrides) if overrides.iter().any(|(key, _)| key.contains('=')) => {
+            refuse(&mut command, Refusal::EqualsInName);
+        }
+        Some(overrides) => {
             for (key, value) in overrides {
                 command.arg("-c").arg(format!("{key}={value}"));
             }
         }
-        // The drivers could not be read, or a name holds an `=` (where `-c` would split it):
-        // the call fails instead of running with them.
-        _ => refuse(&mut command),
     }
     command
 }
 
-/// Makes `command` fail before git does anything: git refuses an empty `-c` key.
-fn refuse(command: &mut Command) {
-    command.args(["-c", ""]);
+/// Why [`command`] made a call fail.
+#[derive(Clone, Copy)]
+enum Refusal {
+    Unreadable,
+    EqualsInName,
+}
+
+/// What a refused key starts with; git names the key when it rejects it.
+const REFUSED: &str = "imperium-refused:";
+
+impl Refusal {
+    /// The `-c` key: without a dot, so git rejects it ("key does not contain a section")
+    /// before it does anything.
+    fn key(self) -> &'static str {
+        match self {
+            Refusal::Unreadable => "imperium-refused:driver-list-unreadable",
+            Refusal::EqualsInName => "imperium-refused:driver-name-holds-equals",
+        }
+    }
+
+    /// The reason, for the error message.
+    fn reason(self) -> &'static str {
+        match self {
+            Refusal::Unreadable => {
+                "the repository's filter, diff and merge drivers could not be listed (git 2.26 \
+                 or newer is needed), so git was not run"
+            }
+            Refusal::EqualsInName => {
+                "the repository's config names a filter, diff or merge driver with an `=` in \
+                 its name, which Imperium cannot turn off, so git was not run"
+            }
+        }
+    }
+}
+
+/// Makes `command` fail before git does anything, with `why` in its error.
+fn refuse(command: &mut Command, why: Refusal) {
+    command.args(["-c", why.key()]);
 }
 
 /// Config keys that name a program git runs on a file's contents, for files the attributes
@@ -158,7 +196,8 @@ pub(crate) fn check_submodules(top: &Path) -> Result<(), String> {
 }
 
 fn check_submodules_in(top: &Path, prefix: &str, depth: usize) -> Result<(), String> {
-    let listed = run(command(top).args(["ls-files", "-z", "--stage"]))
+    // `ls-files --stage` reads only the index (no file contents), so it runs no driver.
+    let listed = run(base(top).args(["ls-files", "-z", "--stage"]))
         .map_err(|error| format!("its submodules could not be listed ({error})"))?;
     for record in listed.split(|byte| *byte == 0).filter(|r| !r.is_empty()) {
         let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
@@ -296,10 +335,23 @@ fn failure(command: &Command, stderr: &[u8]) -> String {
         .flatten()
         .next()
         .unwrap_or_default();
-    format!(
-        "git {sub} failed: {}",
-        String::from_utf8_lossy(stderr).trim()
-    )
+    let stderr = String::from_utf8_lossy(stderr);
+    if stderr.contains(REFUSED)
+        && let Some(why) = [Refusal::Unreadable, Refusal::EqualsInName]
+            .into_iter()
+            .find(|why| args.iter().any(|arg| arg == why.key()))
+    {
+        return format!("git {sub} refused: {}", why.reason());
+    }
+    format!("git {sub} failed: {}", stderr.trim())
+}
+
+/// `git status --porcelain` in `dir`, submodules left out: git run inside a populated submodule
+/// reads that submodule's own config, and so its drivers.
+pub(crate) fn status(dir: &Path) -> Command {
+    let mut command = command(dir);
+    command.args(["status", "--porcelain", "--ignore-submodules=all"]);
+    command
 }
 
 /// Output as trimmed text.
@@ -625,17 +677,8 @@ mod tests {
 
         // The daemon's status (as the writers run it), its index diffs and a checkpoint enter
         // no submodule.
-        daemon(
-            top,
-            &[
-                "status",
-                "--porcelain",
-                "--untracked-files=all",
-                "--ignore-submodules=all",
-            ],
-        )
-        .unwrap();
-        daemon(top, &["status", "--porcelain", "--ignore-submodules=all"]).unwrap();
+        run(status(top).arg("--untracked-files=all")).unwrap();
+        run(&mut status(top)).unwrap();
         daemon(
             top,
             &["diff", "--cached", "-z", "--name-only", "--no-ext-diff"],
@@ -773,11 +816,18 @@ mod tests {
         set(dir.path(), &["init", "-q"]);
         run(base(dir.path()).arg("status")).unwrap();
         let mut git = base(dir.path());
-        refuse(&mut git);
+        refuse(&mut git, Refusal::Unreadable);
         git.arg("status");
-        assert!(run(&mut git).is_err(), "git refuses an empty key");
+        let error = run(&mut git).unwrap_err();
+        assert_eq!(
+            error,
+            format!("git status refused: {}", Refusal::Unreadable.reason())
+        );
+        assert!(error.contains("could not be listed"), "{error}");
         // A driver whose name holds an `=`, which `-c` cannot name, refuses the call too.
         set(dir.path(), &["config", "filter.a=b.clean", "echo never"]);
-        assert!(run(command(dir.path()).arg("status")).is_err());
+        let error = run(command(dir.path()).arg("status")).unwrap_err();
+        assert!(error.starts_with("git status refused: "), "{error}");
+        assert!(error.contains("with an `=` in its name"), "{error}");
     }
 }

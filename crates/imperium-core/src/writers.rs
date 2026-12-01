@@ -398,14 +398,8 @@ fn short(sha: &str) -> &str {
 
 /// The files with uncommitted changes in the checkout at `repo`.
 fn dirty_files(repo: &Path) -> Vec<String> {
-    let out = safe_git::run(safe_git::command(repo).args([
-        "status",
-        "--porcelain",
-        "--untracked-files=all",
-        // A submodule's status runs git inside it, with its own config's drivers.
-        "--ignore-submodules=all",
-    ]))
-    .unwrap_or_default();
+    let out =
+        safe_git::run(safe_git::status(repo).arg("--untracked-files=all")).unwrap_or_default();
     String::from_utf8_lossy(&out)
         .lines()
         .filter_map(|line| line.get(3..))
@@ -602,8 +596,8 @@ impl WriterTrees for GitWriterTrees {
                     return Err(error);
                 }
             };
-            if git(repo, &["status", "--porcelain", "--ignore-submodules=all"])
-                .is_ok_and(|status| !status.is_empty())
+            if safe_git::run(&mut safe_git::status(repo))
+                .is_ok_and(|status| !safe_git::text(&status).is_empty())
             {
                 uncommitted.push(record.repo.clone());
             }

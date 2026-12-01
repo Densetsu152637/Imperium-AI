@@ -757,7 +757,8 @@ state as a commit on a private ref:
   through unchanged and is not required, and a diff or merge driver with no command makes git
   fail instead of running anything. The diffs the daemon reads pass `--no-ext-diff
   --no-textconv`. When the list cannot be read, or a key's name holds an `=` (which `-c`
-  would split), the call fails. The user's own drivers, such
+  would split), the call fails before git does anything, with an error that says which
+  (`git <command> refused: ...`). The user's own drivers, such
   as git-lfs, keep working in every repository: the user installed them and chose them for
   every repository, and their own git runs them in the same checkout. A repository cannot
   redirect one, since its value for the user's key gives way to the user's. Checking out a
