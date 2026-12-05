@@ -281,3 +281,43 @@ async fn a_conflict_comes_after_review_feedback_and_before_failing_checks() {
     let seen = world.run(Poll::Monitor, approve_all, END).await;
     assert_eq!(seen.events[0]["trigger"], "ci", "{seen:?}");
 }
+
+#[tokio::test]
+async fn a_stop_before_the_turn_starts_puts_the_merge_back() {
+    let mut world = World::new(merge_and_resolve(), "").await;
+    diverge(&world);
+    let session = world.new_session();
+    world.arm(&session).await;
+    // A blocking budget that is already spent stops the wake before its turn starts.
+    world
+        .rpc(
+            "budgets.set",
+            json!({
+                "week_start": "monday", "month_start_day": 1, "thresholds": [100],
+                "limits": [{"id": "", "name": "", "scope": "endpoint", "target": "fake",
+                            "window": "daily", "tokens": 100, "cost_usd": null,
+                            "thresholds": null, "action": "block"}]
+            }),
+        )
+        .await
+        .unwrap();
+    world.daemon.budgets().record(
+        chrono::Local::now().date_naive(),
+        &imperium_core::CallUsage {
+            environment_id: None,
+            source: None,
+            spec: "fake:m".into(),
+            tokens: 500,
+            cost_usd: None,
+            currency: None,
+        },
+    );
+    world.fake.set_mergeable(REPO, 7, "CONFLICTING", "DIRTY");
+    let before = world.origin_head();
+    let seen = world.run(Poll::Monitor, approve_all, END).await;
+    assert_eq!(seen.statuses, ["failed"], "{seen:?}");
+    // The checkout is not left in the middle of the merge the daemon started.
+    assert!(!world.clone.join(".git").join("MERGE_HEAD").exists());
+    assert!(git(&world.clone, &["status", "--porcelain"]).is_empty());
+    assert_eq!(world.origin_head(), before);
+}

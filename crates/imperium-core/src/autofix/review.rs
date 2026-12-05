@@ -1268,6 +1268,9 @@ enum Owned {
     /// the wake message was taken back out of the queue, and the work goes back.
     Raced,
     Failed(String),
+    /// It stopped before the turn started (a budget stop, a session that closed): nothing
+    /// ran, so the merge the daemon started can be put back.
+    NotStarted(String),
 }
 
 /// Waits for the turn the wake message starts. Permission requests become approvals (once the
@@ -1461,13 +1464,13 @@ async fn owner_turn(
     if let Err(stop) = crate::budgets::check(state, session.id(), false) {
         drop(hold);
         announce_session(state, session);
-        return Owned::Failed(stop.message);
+        return Owned::NotStarted(stop.message);
     }
     let id = session.reserve_message_id();
     if session.send_as(id.clone(), prompt.to_string()).is_err() {
         drop(hold);
         announce_session(state, session);
-        return Owned::Failed("the session closed before it started".to_string());
+        return Owned::NotStarted("the session closed before it started".to_string());
     }
     let (mut started, mut reply) = (false, String::new());
     let timeout = wake_timeout(session.id());
@@ -1675,6 +1678,15 @@ async fn wake(state: Arc<DaemonState>, github: Arc<dyn GitHub>, wake: Wake, runn
                     return;
                 }
                 Owned::Failed(message) => {
+                    state.pr_monitor().ledger().clear_raced(&repo, number);
+                    say("failed", Some(id), message);
+                    return;
+                }
+                Owned::NotStarted(message) => {
+                    // Nothing ran, so the user's checkout is not left in the middle of a merge.
+                    if merge_base.is_some() {
+                        let _ = git::abort_merge(Path::new(session.project_dir())).await;
+                    }
                     state.pr_monitor().ledger().clear_raced(&repo, number);
                     say("failed", Some(id), message);
                     return;

@@ -206,8 +206,8 @@ const MARKER_SCAN_FILES: usize = 2000;
 
 /// The staged files (changed from `HEAD`) that hold a conflict marker pair, as `path:line`. The
 /// staged blobs are read as they are (`git cat-file`: no filter, no textconv, no attribute), so
-/// `conflict-marker-size`, `binary` and `-diff` cannot hide a marker; a blob with a NUL byte is
-/// binary and skipped, one over [`MARKER_SCAN_BYTES`] is skipped too.
+/// `conflict-marker-size`, `binary` and `-diff` cannot hide a marker, and a blob with a NUL byte is scanned too; one over
+/// [`MARKER_SCAN_BYTES`] is skipped.
 pub async fn conflict_markers(worktree: &Path) -> Result<Vec<String>, String> {
     let names = run(
         worktree,
@@ -239,9 +239,6 @@ pub async fn conflict_markers(worktree: &Path) -> Result<Vec<String>, String> {
         let blob = run(worktree, &["cat-file", "blob", &object], &[]).await?;
         // A deleted file has no staged blob.
         if !blob.status.success() || blob.stdout.len() > MARKER_SCAN_BYTES {
-            continue;
-        }
-        if blob.stdout.contains(&0) {
             continue;
         }
         if let Some(line) = first_marker_pair(&String::from_utf8_lossy(&blob.stdout)) {
@@ -545,12 +542,13 @@ mod tests {
         for name in ["a.txt", "b.txt", "c.txt"] {
             std::fs::write(dir.path().join(name), marked).unwrap();
         }
-        // What the base added: a Markdown underline, and a file that has a NUL byte.
+        // What the base added: a Markdown underline (not a marker), and a blob with a NUL byte
+        // that holds a marker pair (scanned like any other).
         std::fs::write(dir.path().join("d.md"), "Title\n=======\ntext\n").unwrap();
-        std::fs::write(dir.path().join("e.bin"), b"\0<<<<<<< x\n>>>>>>> y\n").unwrap();
+        std::fs::write(dir.path().join("e.bin"), b"x\0\n<<<<<<< x\n>>>>>>> y\n").unwrap();
         stage_all(dir.path()).await.unwrap();
         let found = conflict_markers(dir.path()).await.unwrap();
-        assert_eq!(found, ["a.txt:2", "b.txt:2", "c.txt:2"]);
+        assert_eq!(found, ["a.txt:2", "b.txt:2", "c.txt:2", "e.bin:2"]);
     }
 
     #[tokio::test]
