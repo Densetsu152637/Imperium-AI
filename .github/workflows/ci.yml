@@ -88,6 +88,9 @@ jobs:
         env:
           # The OS isolation tier's tests must run here (bubblewrap, Seatbelt), not skip.
           IMPERIUM_REQUIRE_OS_SANDBOX: ${{ runner.os == 'Windows' && '0' || '1' }}
+          # The CAS confinement profile's tests (and Landlock's execve rule on Linux) likewise.
+          IMPERIUM_REQUIRE_CONFINE: ${{ runner.os == 'Windows' && '0' || '1' }}
+          IMPERIUM_REQUIRE_LANDLOCK: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: bash scripts/check-rust.sh
 
   web:
@@ -241,6 +244,31 @@ jobs:
         shell: bash
         run: grep MEASURE limits.log | tee -a "$GITHUB_STEP_SUMMARY" || true
 
+  # The CAS confinement profile on a second Linux kernel and userland. Ubuntu 24.04 restricts
+  # unprivileged user namespaces through AppArmor, so bubblewrap may not run there: the test then
+  # asserts that the profile either works or reports `Unavailable` with a reason, and never runs
+  # the program unconfined (`IMPERIUM_REQUIRE_CONFINE=0`; the `rust` job requires it on 22.04).
+  confine-24:
+    name: confine (ubuntu-24.04)
+    needs: detect
+    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install bubblewrap
+        run: sudo timeout 300 apt-get -o Acquire::Retries=3 install -y --no-install-recommends bubblewrap
+      - name: Confinement tests
+        env:
+          IMPERIUM_REQUIRE_CONFINE: "0"
+        run: cargo test --locked -p imperium-tools --test confine -- --nocapture --test-threads=1
+
   # Work lands on experimental; main only takes experimental, once it has been released there.
   source:
     name: source branch
@@ -310,7 +338,7 @@ jobs:
   gate:
     name: CI gate
     if: always()
-    needs: [detect, docs, workflows, rust, deny, script-worker, limits, web, python, python-cas, presence-e2e, harnesses, source]
+    needs: [detect, docs, workflows, rust, deny, script-worker, limits, confine-24, web, python, python-cas, presence-e2e, harnesses, source]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

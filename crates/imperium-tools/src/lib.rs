@@ -4,6 +4,7 @@
 
 #![warn(unreachable_pub)]
 
+pub mod confine;
 mod exec;
 mod files;
 mod invocation;
