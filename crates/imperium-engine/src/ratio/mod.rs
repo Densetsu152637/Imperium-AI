@@ -19,7 +19,7 @@
 //! awaits it.
 
 // The host this module is written for (Ratio chapter 10, "Versions").
-const _: () = assert!(::ratio::HOST_API_VERSION == 3);
+const _: () = assert!(::ratio::HOST_API_VERSION == 4);
 
 mod approvals;
 mod frames;
@@ -37,9 +37,10 @@ use std::time::Instant;
 use ::ratio::frame::{FrameCtx, FrameKind, FrameOrigin, Location, Mode, Scope};
 use ::ratio::host::{
     ApprovalKind, ApprovalRequest, ChatRequest as RatioChatRequest, ConvId, ConvSelector,
-    Countable, DeniedBy, Digest, EffectCtx, FrameOutcome, Host, HostError, HostFuture, Labelled,
-    ModelCard, ModelRef, ModelRequest, ModelResponse, ModelStream, Operation, RatioEvent, SinkRule,
-    StreamItem, ToolClass, ToolInvocation, ToolOutcome, WallClock, operation_rule,
+    CountMethod, Countable, DeniedBy, Digest, EffectCtx, FrameOutcome, Host, HostError, HostFuture,
+    Labelled, ModelCard, ModelRef, ModelRequest, ModelResponse, ModelStream, Operation, RatioEvent,
+    SinkRule, StreamItem, TokenCount, ToolClass, ToolInvocation, ToolOutcome, WallClock,
+    operation_rule,
 };
 use ::ratio::{Labels, Prepared, Value};
 
@@ -548,6 +549,8 @@ impl Host for RatioHost {
                             usage: end.usage,
                             tokens: None,
                             finish: end.finish,
+                            // No constrained decoding yet.
+                            constrained: None,
                         });
                     }
                     StreamItem::Failed(e, _) => return Err(e),
@@ -583,8 +586,14 @@ impl Host for RatioHost {
     fn count_tokens(
         self: Arc<Self>,
         frame: FrameCtx,
+        _cx: Option<EffectCtx>,
+        _model: ModelRef,
         what: Countable,
-    ) -> HostFuture<Result<u64, HostError>> {
+    ) -> HostFuture<Result<TokenCount, HostError>> {
+        let estimated = |text: &str| TokenCount {
+            tokens: estimate_tokens(text),
+            method: CountMethod::Estimated,
+        };
         let (text, labelled) = match what {
             Countable::Text(t) => {
                 let labelled = t.is_labelled();
@@ -593,20 +602,24 @@ impl Host for RatioHost {
             Countable::Rendered(r) => (models::rendered_text(&r), !r.labels().is_empty()),
         };
         let Some(entry) = self.frame_model(&frame).cloned() else {
-            return ready(Ok(estimate_tokens(&text)));
+            return ready(Ok(estimated(&text)));
         };
         // A secret is never sent to a hosted model's tokenizer: it is estimated instead.
         if labelled && entry.location != Location::Local {
-            return ready(Ok(estimate_tokens(&text)));
+            return ready(Ok(estimated(&text)));
         }
         self.spawn(async move {
             match entry.client.tokenizer() {
                 Some(tokenizer) => match tokenizer.count_tokens(&text).await {
-                    Ok(n) => Ok(n),
+                    // The model's own tokenizer, through its server.
+                    Ok(n) => Ok(TokenCount {
+                        tokens: n,
+                        method: CountMethod::Exact,
+                    }),
                     // The server could not count: the estimate, as the engine does.
-                    Err(_) => Ok(estimate_tokens(&text)),
+                    Err(_) => Ok(estimated(&text)),
                 },
-                None => Ok(estimate_tokens(&text)),
+                None => Ok(estimated(&text)),
             }
         })
     }
