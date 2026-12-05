@@ -45,6 +45,23 @@ fn no_hooks() -> Result<&'static Path, String> {
 /// name programs (filters, signing programs, transports) are refused by the caller before a
 /// commit or push.
 async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let output = run(dir, args, &[]).await?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// [`git`] without judging the exit status, with more environment variables set.
+async fn run(
+    dir: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Result<std::process::Output, String> {
     let no_hooks = no_hooks()?;
     let mut command = tokio::process::Command::new("git");
     for name in DROPPED_ENV {
@@ -61,20 +78,14 @@ async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
         .env("GIT_CONFIG_VALUE_2", "false")
         .env("GIT_CONFIG_KEY_3", "push.recurseSubmodules")
         .env("GIT_CONFIG_VALUE_3", "no")
+        .envs(env.iter().copied())
         .arg("-C")
         .arg(dir)
         .args(args)
         .output()
         .await
         .map_err(|error| format!("could not run git: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(output)
 }
 
 /// Makes `worktree` a checkout of `origin/<branch>` as of now, on a local branch named
@@ -111,23 +122,98 @@ pub async fn prepare_worktree(
 /// Commits every change in the worktree; false when there was nothing to commit.
 pub async fn commit_all(worktree: &Path, message: &str) -> Result<bool, String> {
     git(worktree, &["add", "-A"]).await?;
-    if git(
-        worktree,
-        &[
-            "diff",
-            "--cached",
-            "--quiet",
-            "--no-ext-diff",
-            "--no-textconv",
-        ],
-    )
-    .await
-    .is_ok()
+    // A merge that is still open is concluded even when its result equals the branch (every
+    // conflict resolved to the branch's own side).
+    if !merge_in_progress(worktree).await
+        && git(
+            worktree,
+            &[
+                "diff",
+                "--cached",
+                "--quiet",
+                "--no-ext-diff",
+                "--no-textconv",
+            ],
+        )
+        .await
+        .is_ok()
     {
         return Ok(false);
     }
     git(worktree, &["commit", "--no-verify", "-m", message]).await?;
     Ok(true)
+}
+
+/// Whether a merge is open in the worktree (`MERGE_HEAD` exists): started, not yet committed.
+pub async fn merge_in_progress(worktree: &Path) -> bool {
+    git(worktree, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+        .await
+        .is_ok()
+}
+
+/// Stages every change, untracked files included (what [`commit_all`] starts with).
+pub async fn stage_all(worktree: &Path) -> Result<(), String> {
+    git(worktree, &["add", "-A"]).await.map(|_| ())
+}
+
+/// The staged lines that are conflict markers a merge left in a file (`<<<<<<<`, `=======`,
+/// `>>>>>>>`), as `path:line`, from `git diff --cached --check`.
+pub async fn conflict_markers(worktree: &Path) -> Result<Vec<String>, String> {
+    let output = run(
+        worktree,
+        &[
+            "diff",
+            "--cached",
+            "--check",
+            "--no-ext-diff",
+            "--no-textconv",
+        ],
+        &[("LC_ALL", "C"), ("LANGUAGE", "C")],
+    )
+    .await?;
+    // Exit 2 is "problems found" (whitespace problems too); anything else is an error.
+    match output.status.code() {
+        Some(0 | 2) => {}
+        _ => {
+            return Err(format!(
+                "git diff --check failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            line.strip_suffix(": leftover conflict marker")
+                .map(str::to_string)
+        })
+        .collect())
+}
+
+/// Whether `origin/<branch>` is `rev` or one of its ancestors: `rev` contains everything the
+/// remote branch has.
+pub async fn contains_origin(worktree: &Path, branch: &str, rev: &str) -> bool {
+    let base = format!("origin/{branch}");
+    git(worktree, &["merge-base", "--is-ancestor", &base, rev])
+        .await
+        .is_ok()
+}
+
+/// How many commits a push of `rev` would add to `origin/<branch>` along first parents: a merge
+/// of the base branch counts as one, not as every commit it brings in.
+pub async fn merge_commits_ahead_of(
+    worktree: &Path,
+    branch: &str,
+    rev: &str,
+) -> Result<u64, String> {
+    let range = format!("origin/{branch}..{rev}");
+    git(
+        worktree,
+        &["rev-list", "--count", "--first-parent", &range, "--"],
+    )
+    .await?
+    .parse()
+    .map_err(|error| format!("unexpected commit count: {error}"))
 }
 
 /// Every address a fetch from `origin` comes from, as git resolves them (`git remote get-url

@@ -752,7 +752,7 @@ agents* and `imperium config changes` / `imperium config undo <id>` show and und
 
 Hook events: `session.start`, `session.end`, `prompt.submit`, `turn.start`, `turn.end`,
 `tool.before`, `tool.after`, `agent.spawn`, `agent.complete`, `permission.requested`,
-`model.before`, `model.after`, `compact.before`, `notification`.
+`github.pr.review`, `model.before`, `model.after`, `compact.before`, `notification`.
 
 - A hook is a command (any executable receiving JSON on stdin) or an HTTP endpoint.
 - `tool.before` and `prompt.submit` hooks can allow, deny, or rewrite, and `tool.after` hooks
@@ -765,8 +765,8 @@ Hook events: `session.start`, `session.end`, `prompt.submit`, `turn.start`, `tur
   plugin hooks and servers.
 
 **Implemented:** hooks for `session.start`, `session.end`, `prompt.submit`, `turn.start`,
-`turn.end`, `tool.before`, `tool.after`, `agent.spawn`, `agent.complete`, and
-`permission.requested` (payloads [below](#hook-payloads)), from `[[hooks]]` in the user configuration
+`turn.end`, `tool.before`, `tool.after`, `agent.spawn`, `agent.complete`,
+`permission.requested`, and `github.pr.review` (payloads [below](#hook-payloads)), from `[[hooks]]` in the user configuration
 and from installed plugins (a project's own hooks are not run, since opening a repository
 would run its commands). A hook runs through the shell in the project folder with
 `IMPERIUM_PROJECT_DIR` (and `CLAUDE_PROJECT_DIR`) set and receives the event as JSON on stdin
@@ -811,8 +811,9 @@ tool events also get `tool_name`, and a hook's `matcher` filters tool events and
 | `permission.requested` | `agent_id`, `tool`, `summary` (the request is shown to the user at the same time) |
 | `agent.spawn` | the new subagent's task details |
 | `agent.complete` | `task_id`, `ok`, `report` |
+| `github.pr.review` | `session_id`, `repo`, `pull_request`, `comments`: a list of `{id, kind, author, write_access}` for the reviews and comments that arrived on the session's bound pull request (`kind` is `review`, `review_comment` or `conversation_comment`; `author` is the login GitHub gave; no text of the comment is sent) |
 
-`session.end`, `turn.start`, `turn.end`, and `permission.requested` only observe, and a block
+`session.end`, `turn.start`, `turn.end`, `permission.requested`, and `github.pr.review` only observe, and a block
 decision from them is ignored. A hook cannot answer a permission request, so no hook can approve
 what a rule, a profile, or the safety floor leaves to the user
 ([05](05-tools-and-isolation.md#rules)). They also run **detached**: the daemon starts them in

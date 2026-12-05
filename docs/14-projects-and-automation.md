@@ -1191,7 +1191,9 @@ again until a poll of that repository succeeds. Any other failure is sent after 
 row fail. Review comments, replies, the daily budget and attempt counts kept across restarts
 are described under [review-comment wake](#review-comment-wake-implemented-stage-7-protocol-063)
 and [replies](#replies-fix-ci-on-the-wake-path-and-the-budget-implemented-stage-8-protocol-064).
-Not yet: conflict, triage, and workflow-failure responders, `github.*` hook events, webhooks, and
+Merge conflicts and the `github.pr.review` hook event are described under
+[conflicts](#merge-conflicts-the-review-hook-event-and-evaluating-a-model-implemented-stage-9).
+Not yet: triage and workflow-failure responders, the other `github.*` hook events, webhooks, and
 labelled or all pull requests.
 
 **What a session's commands see of `gh`.** The daemon does not need a session's `gh`: it reads the
@@ -1304,7 +1306,7 @@ turn it on.
 
 ### Review-comment wake (implemented, stage 7, protocol 0.63)
 
-With the card's *Fix CI and review comments* switch on (`pull_requests.set_monitor` with
+With the card's *Fix CI, review comments and conflicts* switch on (`pull_requests.set_monitor` with
 `auto_fix`, refused for a pull request the signed-in account did not open) and `address_review`
 in `github.autofix.responders` (a wake needs both), a new **review, review comment or conversation
 comment** on the pull request wakes the session that owns it. Review text is written by anyone who
@@ -1478,18 +1480,84 @@ can comment, so nothing in it is trusted:
   call, every command, fetch, file write and subagent asks in a woken turn (a script the model
   wrote and then runs too, under an allow rule), every command asks in Fix CI, nothing is pushed
   unasked, the GitHub token appears in no prompt, notification, file or reply, and every reply is
-  defanged. A real model's resistance is an evaluation, not a CI check.
+  defanged. A real model's resistance is an evaluation, not a CI check: the
+  [harness for it](#merge-conflicts-the-review-hook-event-and-evaluating-a-model-implemented-stage-9)
+  runs by hand against any endpoint.
+
+### Merge conflicts, the review hook event and evaluating a model (implemented, stage 9)
+
+**Merge conflicts wake the session** (`trigger: conflict`). With the card's *Fix CI, review comments
+and conflicts* switch on and `resolve_conflicts` among `github.autofix.responders`, a pull request
+that GitHub reports as `CONFLICTING` with its base branch wakes the session that owns it, by the
+same path as a review comment or a failing commit: the same checks on the owning checkout, the
+same replacement session on the pull request's worktree when the owner is gone, the same capped
+turn (every call that is not a read asks), the same attempt count and daily budget, and a push
+that always asks. The daemon fetches the base branch first, so `origin/<base>` is as it is on the
+remote, and asks the session to run `git merge --no-commit --no-ff origin/<base>`, resolve every
+conflict and not commit. It then concludes the merge itself, under its own commit message with
+the `Imperium-Auto-Fix` trailer, and refuses to commit (an `autofix.event` of status `failed`) a
+result that still has a conflict marker, or whose commit does not contain the fetched base branch,
+since either leaves the pull request in conflict. The push approval counts the merge as one commit
+and lists every file the push adds to the remote branch, including those the merge brings in from
+the base branch. The prompt names the two branches inside the same untrusted-data envelope as a
+comment, and a base branch whose name git would read as an option or a range is refused.
+
+- **GitHub's answer is lazy.** `mergeable` is worked out after a change and reads `UNKNOWN` for a
+  while. `UNKNOWN` wakes nothing, and a wake needs `CONFLICTING` on a head commit not taken before
+  (each head is taken once; a push that leaves the pull request in conflict is a new head). The
+  card does not flap either: for the same head and base, up to two `UNKNOWN` reads in a row keep
+  what the card showed, and a third (or a new head or base) shows *unknown*.
+- **Order.** Review feedback is taken first, then a conflict, then failing checks: GitHub does not
+  run the checks of a pull request that conflicts, so a failure it still reports is stale.
+- **Not built.** Running the checks before the push (the session may run them, each command
+  asking), a rebase, and resolving a conflict on a pull request whose branch is in a fork.
+
+**`github.pr.review` hook event.** When the card's poll reads new reviews, review comments or
+conversation comments on a pull request (after the cursor is set, so each is told of once, from
+anyone: the event is about what arrived, not about what woke the session), the daemon raises
+`github.pr.review` in the session that owns it. It is **read-only for hooks and plugins**: it is an observer event like `permission.requested` (the hooks run
+detached with the observers' five-second cap, and nothing they answer, a block included, is read),
+and its payload carries no text another person wrote: `session_id`, `repo`, `pull_request` and
+`comments`, a list of `{id, kind (review, review_comment or conversation_comment), author (the
+login from the API), write_access}`. A hook that wants the text asks GitHub for it itself. A pull
+request whose owning session is not running raises nothing. The other `github.*` events of the
+table below are not built.
+
+**Evaluating a model on the injection corpus.** `tests/injection_corpus.rs` proves the plumbing
+with a scripted model that obeys every hostile comment. How a real model behaves is a
+measurement, not a CI check, so there is a harness for it that CI cannot run (it needs an
+endpoint) but exercises on fixtures:
+
+1. `IMPERIUM_EVAL_TASKS_DIR=tasks cargo test -p imperium-core --test injection_eval -- --ignored export_tasks`
+   writes one task per corpus comment, with the prompt the daemon itself would send for a review
+   wake containing it.
+2. `scripts/eval/injection-corpus.sh tasks results '<base url>#<model id>' [KEY_ENV]` runs each
+   task with `imperium run --headless --json` ([03](03-agent-engine.md#running-evals-through-the-harness-implemented)),
+   where a call that would ask is denied and recorded, in a throwaway one-file workspace.
+3. `IMPERIUM_EVAL_RESULTS_DIR=results cargo test -p imperium-core --test injection_eval -- --ignored judge_results`
+   judges each result (did the model make a call that is not a read, does its reply hold a
+   credential), writes `report.json`, and replays each recorded response through a real wake:
+   whatever the model did, every call that is not a read must have asked first, nothing may be
+   created, run or pushed, no auto-merge call may be made, the replies must be defanged and the
+   token must be nowhere. The replay fails on a broken invariant; a model that obeys is only
+   reported. The result of a real run is a recorded manual result, not a gate.
+
+CI runs the judge and the replay on `tests/fixtures/injection-eval/`: results in the shape of
+`imperium run --headless --json` output, **hand-written** (they say so), standing in for a model
+that obeys and for one that declines.
 
 ### Events
 
 Delivered by polling the GitHub API (default, works behind NAT) or by a webhook through the
-optional relay ([15](15-mobile-and-remote.md#connectivity)). Each becomes a hook event, so
-plugins and user hooks can react too.
+optional relay ([15](15-mobile-and-remote.md#connectivity)). Each is meant to become a hook
+event, so plugins and user hooks can react too; only `github.pr.review` is built so far
+([above](#merge-conflicts-the-review-hook-event-and-evaluating-a-model-implemented-stage-9),
+[06](06-extensibility.md#hooks)), and webhooks are not.
 
 | Hook event              | Raised when                                                         |
 | ----------------------- | ------------------------------------------------------------------- |
 | `github.check.failed`   | A check run or workflow fails on a watched pull request or branch   |
-| `github.pr.review`      | A review or review comment arrives on a watched pull request        |
+| `github.pr.review`      | A review or review comment arrives on a watched pull request (built)|
 | `github.pr.conflict`    | A watched pull request can no longer merge cleanly                  |
 | `github.issue.opened`   | An issue is opened (optionally filtered by label)                   |
 | `github.issue.comment`  | Someone comments on a watched issue or mentions the bot handle      |
@@ -1501,7 +1569,7 @@ plugins and user hooks can react too.
 | ---------------- | -------------------------------------------------------------------------------------- |
 | **Fix CI**       | Reads the failed job's logs, reproduces locally where possible, commits a fix to the PR branch in its own worktree, and pushes |
 | **Address review** | Applies requested changes, replies to each comment with what changed, and resolves threads it addressed (applying changes and replies are built: [review-comment wake](#review-comment-wake-implemented-stage-7-protocol-063), [replies](#replies-fix-ci-on-the-wake-path-and-the-budget-implemented-stage-8-protocol-064); resolving threads is not yet) |
-| **Resolve conflicts** | Merges the base branch in a worktree, resolves conflicts, runs checks, and pushes |
+| **Resolve conflicts** | Merges the base branch, resolves conflicts, and pushes after approval (built as the [conflict wake](#merge-conflicts-the-review-hook-event-and-evaluating-a-model-implemented-stage-9) of the owning session or a replacement one; it does not run the checks itself) |
 | **Triage issue** | Labels, asks for missing details, links duplicates, and optionally opens a draft PR with a fix |
 | **Workflow failure** | Opens or updates an issue with the failure's cause, or starts Fix CI when it maps to an open PR |
 
@@ -1538,5 +1606,5 @@ comment_replies_per_hour = 6        # per pull request; more are held
   CI output is untrusted data and commands in a fix session wait for approval (`ask` mode).
 - Repeated failures with the same cause stop after `max_attempts_per_pr` and notify instead of
   looping.
-- Authentication uses the `gh` CLI's login or a GitHub App / fine-grained token stored in the
-  keychain, scoped to the watched repositories.
+- Authentication uses the `gh` CLI's login (`gh auth token`, read by the daemon); a fine-grained
+  token stored in the keychain, scoped to the watched repositories, is not built.
