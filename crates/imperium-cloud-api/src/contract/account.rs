@@ -146,7 +146,7 @@ pub(super) async fn usage(ctx: &Ctx) -> CaseResult {
     ] {
         let mut request = ctx
             .get(routes::USAGE)
-            .query(&[("from", "2000-01-01"), ("to", "2999-12-31")]);
+            .query(&[("from", "2026-01-01"), ("to", "2026-01-30")]);
         if let Some(group_by) = group_by {
             let name = serde_json::to_value(group_by).map_err(|e| e.to_string())?;
             request = request.query(&[("group_by", name.as_str().unwrap_or("model"))]);
@@ -192,6 +192,18 @@ pub(super) async fn usage_bad_query(ctx: &Ctx) -> CaseResult {
         let reply = ctx.send(ctx.get(routes::USAGE).query(&query)).await?;
         reply.expect_error(400, &[ErrorCode::InvalidRequest])?;
     }
+    pass()
+}
+
+pub(super) async fn usage_window_cap(ctx: &Ctx) -> CaseResult {
+    // The gateway answers at most 366 days; a longer window would be a full-history ledger scan.
+    let reply = ctx
+        .send(
+            ctx.get(routes::USAGE)
+                .query(&[("from", "2025-01-01"), ("to", "2026-12-31")]),
+        )
+        .await?;
+    reply.expect_error(400, &[ErrorCode::InvalidRequest])?;
     pass()
 }
 

@@ -79,6 +79,28 @@ pub fn is_date(text: &str) -> bool {
     (1..=12).contains(&month) && (1..=31).contains(&day)
 }
 
+/// The longest window, in days, that `GET /v1/account/usage` answers; a longer one is refused
+/// with 400 `invalid_request`, so a key holder cannot force a full-history ledger scan.
+pub const MAX_USAGE_WINDOW_DAYS: i64 = 366;
+
+/// Days since 1970-01-01 of a `YYYY-MM-DD` date, or `None` when it is not a date shape.
+pub fn day_number(text: &str) -> Option<i64> {
+    if !is_date(text) {
+        return None;
+    }
+    let year: i64 = text[0..4].parse().ok()?;
+    let month: i64 = text[5..7].parse().ok()?;
+    let day: i64 = text[8..10].parse().ok()?;
+    // Days-from-civil (proleptic Gregorian).
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400;
+    let shifted = (month + 9) % 12;
+    let doy = (153 * shifted + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
 /// The answer of `GET /v1/account/usage`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageReport {
@@ -211,6 +233,17 @@ mod tests {
             serde_json::from_str::<Tier>("\"enterprise\"").unwrap(),
             Tier::Unknown
         );
+    }
+
+    #[test]
+    fn day_numbers_count_days() {
+        assert_eq!(day_number("1970-01-01"), Some(0));
+        assert_eq!(day_number("2000-03-01"), Some(11_017));
+        assert_eq!(
+            day_number("2024-12-31"),
+            day_number("2024-01-01").map(|d| d + 365)
+        );
+        assert_eq!(day_number("nope"), None);
     }
 
     #[test]
