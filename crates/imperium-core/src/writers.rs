@@ -277,9 +277,27 @@ fn merge_check(repo: &Path, ours: &str, theirs: &str) -> Merge {
                     .collect(),
             )
         }
-        Ok(out) => Merge::Unknown(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        Ok(out) => {
+            // The repository's own merge drivers are turned off in the daemon's git, so a merge
+            // reaching a file that uses one fails ("cannot spawn") instead of running it.
+            let drivers = safe_git::neutralised_merge_drivers(repo);
+            if drivers.is_empty() {
+                Merge::Unknown(String::from_utf8_lossy(&out.stderr).trim().to_string())
+            } else {
+                Merge::Unknown(merge_driver_refusal(&drivers))
+            }
+        }
         Err(error) => Merge::Unknown(error.to_string()),
     }
+}
+
+/// Why a merge check failed in a repository that sets its own merge `drivers`.
+fn merge_driver_refusal(drivers: &[String]) -> String {
+    format!(
+        "this repository's own config sets the merge driver {}, a program Imperium does not \
+         run, so git merge-tree could not merge the files that use it",
+        drivers.join(", ")
+    )
 }
 
 /// Runs `command` for at most `seconds`; it is killed when it takes longer.
@@ -686,5 +704,64 @@ impl WriterTrees for GitWriterTrees {
             .map(|tree| report_tree(&entry, tree, &others, commit))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn a_repositorys_own_merge_driver_is_named_when_the_merge_check_cannot_run_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = safe_git::plain(&dir.path().canonicalize().unwrap());
+        set(&top, &["init", "-q"]);
+        set(&top, &["config", "core.autocrlf", "false"]);
+        std::fs::write(top.join(".gitattributes"), "*.txt merge=ours\n").unwrap();
+        std::fs::write(top.join("a.txt"), "base\n").unwrap();
+        set(&top, &["add", "-A"]);
+        set(&top, &["commit", "-q", "-m", "base"]);
+        set(&top, &["checkout", "-q", "-b", "other"]);
+        std::fs::write(top.join("a.txt"), "other\n").unwrap();
+        set(&top, &["commit", "-q", "-am", "other"]);
+        set(&top, &["checkout", "-q", "main"]);
+        std::fs::write(top.join("a.txt"), "main\n").unwrap();
+        set(&top, &["commit", "-q", "-am", "main"]);
+        // A legitimate driver, as repositories set them: keep our side.
+        set(&top, &["config", "merge.ours.driver", "true"]);
+
+        let Merge::Unknown(why) = merge_check(&top, "main", "other") else {
+            panic!("the merge check cannot run the repository's merge driver");
+        };
+        assert!(why.contains("merge driver merge.ours.driver"), "{why}");
+        assert!(why.contains("does not run"), "{why}");
+
+        // Without the driver the same merge is an ordinary conflict.
+        set(&top, &["config", "--unset", "merge.ours.driver"]);
+        assert!(matches!(
+            merge_check(&top, "main", "other"),
+            Merge::Conflicts(_)
+        ));
     }
 }

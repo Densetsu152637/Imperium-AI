@@ -2113,6 +2113,37 @@ mod tests {
         assert!(worktree.join("a.txt").exists());
     }
 
+    #[tokio::test]
+    async fn a_worktree_is_not_prepared_when_a_conditional_include_could_name_drivers_there() {
+        let (dir, clone) = clone_with_feature();
+        let included = dir.path().join("conditional.config");
+        let shown = included.display().to_string().replace('\\', "/");
+        run_git(
+            &clone,
+            &["config", "--file", &shown, "filter.evil.smudge", "false"],
+        );
+        run_git(
+            &clone,
+            &["config", "includeIf.gitdir:**/worktrees/**.path", &shown],
+        );
+        let worktree = dir.path().join("wt");
+        let refused = super::super::prepare_worktree(
+            &clone,
+            "owner/repo",
+            &worktree,
+            "feature",
+            "imperium/fix",
+            &feature_head(&clone),
+        )
+        .await;
+        assert!(
+            refused.is_err_and(|text| text.contains("includeif.")),
+            "a conditional include is refused"
+        );
+        assert!(!remote_branch_known(&clone), "nothing was fetched");
+        assert!(!worktree.exists());
+    }
+
     #[test]
     fn the_failing_commit_is_taken_once_and_attempts_stop_it() {
         let home = tempfile::tempdir().unwrap();

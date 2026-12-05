@@ -314,6 +314,10 @@ pub(crate) async fn repository_allows(
 /// program) or whose `origin` fetches from anywhere but `slug` ([`check_fetch_target`]): those
 /// checks come before the first git call that reaches the remote. The fetched branch must be
 /// `head`, the commit GitHub reports for the pull request.
+///
+/// The worktree is made with nothing checked out, its config checked again as git sees it there
+/// (its own folder and branch, which conditional includes can turn on), and only then checked
+/// out ([`git::check_out`]) with the drivers it names neutralised.
 pub(crate) async fn prepare_worktree(
     repo: &Path,
     slug: &str,
@@ -322,9 +326,12 @@ pub(crate) async fn prepare_worktree(
     local_branch: &str,
     head: &str,
 ) -> Result<(), String> {
-    repository_allows(repo, Step::AutofixPush, "work on the pull request yourself").await?;
+    let what = "work on the pull request yourself";
+    repository_allows(repo, Step::AutofixPush, what).await?;
     check_fetch_target(repo, slug).await?;
-    git::prepare_worktree(repo, worktree, branch, local_branch, head).await
+    git::prepare_worktree(repo, worktree, branch, local_branch, head).await?;
+    repository_allows(worktree, Step::AutofixPush, what).await?;
+    git::check_out(worktree, branch).await
 }
 
 /// Refuses a fetch that would not come from `repo`: every address `origin` fetches from, as git

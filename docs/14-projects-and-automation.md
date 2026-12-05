@@ -771,6 +771,20 @@ state as a commit on a private ref:
     look into submodules) is refused when a populated submodule, or one of its own, sets any
     of those keys in its own config. `GIT_CONFIG`, which would make `git config` read only the
     file it names and so miss the repository's config, is dropped from git's environment.
+  - Conditional includes: the listing runs in the folder the call runs in, so git evaluates
+    `includeIf "gitdir:..."` and `"onbranch:..."` there. A new worktree (a session's, a
+    writer's, auto-fix's) is a different folder and branch, and the checkout `worktree add`
+    starts runs there, so worktrees are added with `--no-checkout`, the repository config is
+    checked again inside the new worktree, and the checkout is a `reset --hard` run there with
+    that worktree's overrides. Checking out, committing and pushing also refuse a repository
+    whose own config sets any `includeIf.*` key, whatever its condition.
+  - Auto-fix's git (fetch, worktree, commit, status, push) neutralises the same keys the same
+    way, read with the same listing, with the overrides passed as `GIT_CONFIG_COUNT`,
+    `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`. Only driver keys are overridden: the
+    user's credential helper (global config) still answers the push.
+  - A repository with its own merge driver (`merge.<name>.driver`, such as `merge.ours.driver
+    = true`) gets a writer report that says the merge could not be checked because that driver
+    is not run, naming it.
   - Residual risk: the keys are listed just before each call, so a process that rewrites the
     repository's config between the listing and the call can slip a driver in. The boundary
     against that is the `.git` floor (the safety floor asks before any write under a `.git`
@@ -916,7 +930,9 @@ The checkpoints are also what a session's changes are reviewed against
 - **Refused repository config.** The repository's own config (`.git/config` with its includes,
   or the worktree's config) is checked against two lists. *Commit-time* keys, which `git add`,
   `git commit`, or a checkout would run: `filter.*.clean`, `filter.*.smudge`,
-  `filter.*.process`, `gpg.*program`, `gpg.ssh.defaultKeyCommand`, and, for a commit,
+  `filter.*.process`, `gpg.*program`, `gpg.ssh.defaultKeyCommand`, any conditional include
+  (`includeIf.*`, on every list: git started in a new worktree's folder or on its branch would
+  read config this check does not see), and, for a commit,
   `commit.gpgSign = true` when your global config does not turn signing on. Committing and
   making a session's worktree check only these (a worktree skips the signing check), so a local
   `protocol.version`, credential helper, or `core.hooksPath` (hooks are off anyway) does not block

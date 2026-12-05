@@ -18,6 +18,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use imperium_github::git::{DRIVER_LISTING, driver_overrides};
+
 /// A hooks folder that holds no hooks.
 #[cfg(windows)]
 const NO_HOOKS: &str = "core.hooksPath=NUL";
@@ -113,73 +115,31 @@ fn refuse(command: &mut Command, why: Refusal) {
     command.args(["-c", why.key()]);
 }
 
-/// Config keys that name a program git runs on a file's contents, for files the attributes
-/// (`.gitattributes`, `info/attributes`) send to that driver: filters on checkout, `add`,
-/// `status`, `diff`, `stash` and the rest; textconv and external diff commands on porcelain
-/// diffs, `log -p`, `show` and `blame`; merge drivers on any merge, `merge-tree` included.
-const DRIVER_KEYS: &str = r"^(filter\..+\.(clean|smudge|process|required)|diff\..+\.(textconv|command)|diff\.external|merge\..+\.driver)$";
-
-/// The overrides that neutralise the drivers the repository at `dir` sets in its own config,
-/// or `None` when they could not be read.
+/// The overrides that neutralise the drivers the repository at `dir` sets in its own config
+/// (as git sees it in `dir`: conditional includes follow its folder and branch), or `None` when
+/// they could not be read. The keys and the reading are shared with the auto-fix git
+/// ([`imperium_github::git::driver_overrides`]).
 fn drivers(dir: &Path) -> Option<Vec<(String, String)>> {
-    let output = base(dir)
-        .args([
-            "config",
-            "--show-scope",
-            "--includes",
-            "-z",
-            "--get-regexp",
-            DRIVER_KEYS,
-        ])
-        .output()
-        .ok()?;
+    let output = base(dir).args(DRIVER_LISTING).output().ok()?;
     match output.status.code() {
-        Some(0) => overrides(&output.stdout),
+        Some(0) => driver_overrides(&output.stdout),
         // Nothing matched.
         Some(1) => Some(Vec::new()),
         _ => None,
     }
 }
 
-/// From `git config --show-scope -z --get-regexp` output (`scope NUL key LF value NUL`, in the
-/// order git reads them), an override for each key a scope other than the user's own (`system`,
-/// `global`) sets: the user's last value for that key, or the neutral one (no command; a filter
-/// not required). `None` when the listing cannot be read whole.
-fn overrides(listing: &[u8]) -> Option<Vec<(String, String)>> {
-    let mut fields = listing.split(|byte| *byte == 0);
-    let mut user: Vec<(String, String)> = Vec::new();
-    let mut repository: Vec<String> = Vec::new();
-    while let Some(scope) = fields.next() {
-        if scope.is_empty() {
-            // The listing's end.
-            break;
-        }
-        let scope = std::str::from_utf8(scope).ok()?;
-        let entry = std::str::from_utf8(fields.next()?).ok()?;
-        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
-        if key.is_empty() {
-            return None;
-        }
-        if matches!(scope, "system" | "global") {
-            user.retain(|(known, _)| known != key);
-            user.push((key.to_string(), value.to_string()));
-        } else if !repository.iter().any(|known| known == key) {
-            repository.push(key.to_string());
-        }
-    }
-    Some(
-        repository
-            .into_iter()
-            .map(|key| {
-                let value = match user.iter().find(|(known, _)| *known == key) {
-                    Some((_, value)) => value.clone(),
-                    None if key.ends_with(".required") => "false".to_string(),
-                    None => String::new(),
-                };
-                (key, value)
-            })
-            .collect(),
-    )
+/// The repository's own merge drivers (`merge.<name>.driver`) that [`command`] turns off in
+/// `dir`: a merge that reaches a file using one fails ("cannot spawn") instead of running it.
+pub(crate) fn neutralised_merge_drivers(dir: &Path) -> Vec<String> {
+    drivers(dir)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(key, value)| {
+            key.starts_with("merge.") && key.ends_with(".driver") && value.is_empty()
+        })
+        .map(|(key, _)| key)
+        .collect()
 }
 
 /// How deep [`check_submodules`] follows submodules of submodules before it refuses.
@@ -635,6 +595,86 @@ mod tests {
         evil.assert_nothing_ran("worktree");
     }
 
+    /// A repository whose `.gitattributes` sends every file to `filter.evil`, whose smudge
+    /// command only a file `.git/config` includes under `condition` (`includeIf`) names: the
+    /// repository's main checkout never sees it.
+    fn conditional_evil(condition: &str) -> Evil {
+        let evil = evil_repo("* filter=evil", &[]);
+        let included = evil.spare.join("conditional.config");
+        let shown = included.display().to_string().replace('\\', "/");
+        let key = "filter.evil.smudge";
+        let program = program(&evil.marker, key, "smudge");
+        set(&evil.top, &["config", "--file", &shown, key, &program]);
+        set(
+            &evil.top,
+            &["config", &format!("includeIf.{condition}.path"), &shown],
+        );
+        evil
+    }
+
+    /// A session worktree of `evil` on `branch` runs no smudge filter that a conditional include
+    /// names, whether the repository's own git would see it there or not.
+    fn conditional_filter_never_runs(evil: &Evil, branch: &str, probe: &str) {
+        // The driver is real: git as a person runs it, in a linked worktree on such a branch.
+        let shown = evil.spare.join("probe").display().to_string();
+        let _ = plain_git(
+            &evil.top,
+            &["worktree", "add", "-q", "-b", probe, "--", &shown],
+        );
+        assert!(evil.ran().is_some(), "the test's conditional filter runs");
+        std::fs::remove_file(&evil.marker).unwrap();
+
+        let folders = [evil.top.display().to_string()];
+        let result = crate::worktrees::create(&folders, branch, Some(&evil.spare.join("trees")));
+        evil.assert_nothing_ran("a session worktree");
+        let refused = result.unwrap_err();
+        assert!(refused.contains("includeif."), "{refused}");
+
+        // Past that refusal, as the session worktree is made: added with nothing checked out,
+        // then checked and checked out inside it, where git sees the conditional include.
+        let tree = evil.spare.join("unchecked");
+        let shown = tree.display().to_string();
+        set(
+            &evil.top,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--no-checkout",
+                "-b",
+                branch,
+                "--",
+                &shown,
+            ],
+        );
+        evil.assert_nothing_ran("a worktree added with nothing checked out");
+        let refused = crate::review::check_repository_config(
+            &tree,
+            crate::review::Step::Checkout,
+            "add the worktree",
+        )
+        .unwrap_err();
+        assert!(refused.contains("filter.evil.smudge"), "{refused}");
+        daemon(&tree, &["reset", "-q", "--hard", "HEAD"]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tree.join("a.txt")).unwrap(),
+            "main\n"
+        );
+        evil.assert_nothing_ran("the checkout inside the worktree");
+    }
+
+    #[test]
+    fn a_filter_a_gitdir_conditional_include_names_never_runs_in_a_session_worktree() {
+        let evil = conditional_evil("gitdir:**/worktrees/**");
+        conditional_filter_never_runs(&evil, "imperium/session", "probe");
+    }
+
+    #[test]
+    fn a_filter_an_onbranch_conditional_include_names_never_runs_in_a_session_worktree() {
+        let evil = conditional_evil("onbranch:imperium/**");
+        conditional_filter_never_runs(&evil, "imperium/session", "imperium/probe");
+    }
+
     #[test]
     fn a_submodules_own_filter_drivers_never_run_in_the_daemons_git() {
         let evil = evil_repo("", &[]);
@@ -763,7 +803,7 @@ mod tests {
     }
 
     fn overrides_of(listing: &str) -> Option<Vec<(String, String)>> {
-        overrides(listing.as_bytes())
+        driver_overrides(listing.as_bytes())
     }
 
     #[test]
