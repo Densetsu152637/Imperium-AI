@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use imperium_api::time::unix_ms;
+use imperium_config::SecretError;
 use imperium_extensions::marketplace::Source as PluginSource;
 use imperium_extensions::plugins::{self, Plugin, inside};
 use imperium_protocol::methods::{
@@ -1113,20 +1114,49 @@ fn secret_target(
     Ok((plugin, secret))
 }
 
+/// Why `plugins.set_secret` or `plugins.delete_secret` failed: a refused request, or the secret
+/// store, whose [`SecretError::ReadOnly`] the protocol reports as `-32010` (`secret_write`).
+#[derive(Debug)]
+pub(crate) enum SecretFailure {
+    Refused(String),
+    Store(SecretError),
+}
+
+impl From<String> for SecretFailure {
+    fn from(message: String) -> Self {
+        SecretFailure::Refused(message)
+    }
+}
+
+impl std::fmt::Display for SecretFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SecretFailure::Refused(message) => f.write_str(message),
+            SecretFailure::Store(error) => error.fmt(f),
+        }
+    }
+}
+
 /// `plugins.set_secret`. The value goes to the secret store and nowhere else, and not into a
 /// result or an error.
 pub(crate) fn set_secret(
     state: &DaemonState,
     params: PluginsSetSecretParams,
-) -> Result<PluginsSecretResult, String> {
+) -> Result<PluginsSecretResult, SecretFailure> {
     let (plugin, secret) = secret_target(state, &params.name, &params.variable)?;
+    if state.secrets().read_only() {
+        // Before the value is looked at: nothing a client sends is stored or echoed.
+        return Err(SecretFailure::Store(SecretError::ReadOnly(
+            secret.to_string(),
+        )));
+    }
     if params.value.is_empty() || params.value.len() > 64 * 1024 {
-        return Err("a secret value must be 1 byte to 64 KiB".into());
+        return Err("a secret value must be 1 byte to 64 KiB".to_string().into());
     }
     state
         .secrets()
         .store(&secret, &params.value)
-        .map_err(|error| format!("could not save the secret: {error}"))?;
+        .map_err(SecretFailure::Store)?;
     Ok(PluginsSecretResult {
         name: plugin.name,
         variable: params.variable,
@@ -1139,12 +1169,12 @@ pub(crate) fn set_secret(
 pub(crate) fn delete_secret(
     state: &DaemonState,
     params: PluginsDeleteSecretParams,
-) -> Result<PluginsSecretResult, String> {
+) -> Result<PluginsSecretResult, SecretFailure> {
     let (plugin, secret) = secret_target(state, &params.name, &params.variable)?;
     let changed = state
         .secrets()
         .delete(&secret)
-        .map_err(|error| format!("could not delete the secret: {error}"))?;
+        .map_err(SecretFailure::Store)?;
     Ok(PluginsSecretResult {
         name: plugin.name,
         variable: params.variable,
@@ -1196,7 +1226,14 @@ pub(crate) async fn uninstall(
         kept_at: change.kept_at.clone().unwrap_or_default(),
         change_id: change.id,
         notes: {
-            if params.delete_secrets {
+            if params.delete_secrets && state.secrets().read_only() {
+                // Docker secrets are the stack's, not the daemon's: the plugin is uninstalled and
+                // its secret files stay where the operator put them.
+                notes.push(
+                    "the plugin's secrets were left: they are Docker secrets, so remove their                      files from the stack's secrets yourself"
+                        .to_string(),
+                );
+            } else if params.delete_secrets {
                 let deleted = secrets
                     .iter()
                     .filter(|(plugin, variable)| {
@@ -2571,12 +2608,18 @@ mod tests {
         // A variable no server names, a name too long, and a second spelling are refused, and an
         // error never holds the value.
         for variable in ["OTHER".to_string(), "A".repeat(52), "foo".to_string()] {
-            let error = set_secret(&state, secret_params("keyed", &variable, value)).unwrap_err();
+            let error = set_secret(&state, secret_params("keyed", &variable, value))
+                .unwrap_err()
+                .to_string();
             assert!(!error.contains(value), "{error}");
         }
-        let long = set_secret(&state, secret_params("keyed", &"A".repeat(52), value)).unwrap_err();
+        let long = set_secret(&state, secret_params("keyed", &"A".repeat(52), value))
+            .unwrap_err()
+            .to_string();
         assert!(long.contains("cannot be a secret"), "{long}");
-        let second = set_secret(&state, secret_params("keyed", "foo", value)).unwrap_err();
+        let second = set_secret(&state, secret_params("keyed", "foo", value))
+            .unwrap_err()
+            .to_string();
         assert!(second.contains("one saved secret"), "{second}");
 
         let done = set_secret(&state, secret_params("KEYED", "API_KEY", value)).unwrap();
@@ -2641,7 +2684,9 @@ mod tests {
             &manual.join(".mcp.json"),
             r#"{"mcpServers": {"s": {"command": "x", "env": {"K": "${KEY}"}}}}"#,
         );
-        let error = set_secret(&state, secret_params("manual", "KEY", "v")).unwrap_err();
+        let error = set_secret(&state, secret_params("manual", "KEY", "v"))
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("marketplace or by an agent"), "{error}");
     }
 

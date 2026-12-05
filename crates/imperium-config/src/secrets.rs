@@ -130,6 +130,16 @@ pub enum SecretError {
     Keychain(#[from] keyring::Error),
     #[error("encrypted secret file: {0}")]
     File(String),
+    /// A write to the read-only directory store ([`crate::DirectorySecrets`]): the secret is a
+    /// Docker secret, which the daemon never writes. The text names the secret and never a value.
+    #[error(
+        "secrets on this server are Docker secrets: add the file `{0}` to the stack's secrets and restart"
+    )]
+    ReadOnly(String),
+    /// The directory store cannot give this secret: it is not a plain file, is too large, or
+    /// cannot be read. The text names the secret and the reason, never the content.
+    #[error("the secret file `{name}` cannot be used: {reason}")]
+    Unusable { name: String, reason: String },
 }
 
 impl SecretError {
@@ -230,6 +240,12 @@ pub trait SecretStore: sealed::Sealed + Send + Sync + fmt::Debug {
     ) -> Result<(), SecretError>;
     /// Removes a secret without the cloud-name guard.
     fn delete_raw(&self, name: &SecretName, guard: &Unguarded) -> Result<bool, SecretError>;
+
+    /// Whether the store refuses every write ([`crate::DirectorySecrets`]): the daemon then
+    /// answers a secret write with `-32010` and starts nothing that would need to mint a secret.
+    fn read_only(&self) -> bool {
+        false
+    }
 
     /// Reads a secret. Returns `None` when no secret has that name.
     fn load(&self, name: &SecretName) -> Result<Option<String>, SecretError> {

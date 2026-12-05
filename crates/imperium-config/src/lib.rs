@@ -25,6 +25,7 @@ mod permissions;
 mod registry;
 mod secret_owners;
 mod secrets;
+mod secrets_dir;
 mod secrets_file;
 mod settings;
 
@@ -70,8 +71,10 @@ pub use secrets::{
     CloudSecret, CloudSecrets, KeychainSecrets, MemorySecrets, SecretError, SecretName,
     SecretStore, Unguarded, delete_secret, load_secret, store_secret,
 };
+pub use secrets_dir::{DirectorySecrets, MAX_SECRET_FILE_BYTES};
 pub use secrets_file::{
     AutoSecrets, FileSecrets, KeySource, MigrationReport, PASSPHRASE_FILE_ENV, SecretBackend,
+    directory_backend_recorded, forget_directory_backend, record_directory_backend,
 };
 pub use settings::CONTAINER_TIER_ON_SERVER;
 pub use settings::{
@@ -91,4 +94,5 @@ pub use settings::{
     WorkspacesSettings, WritePolicy, default_workspaces_root, is_local_endpoint, moves_listener,
     same_marketplace_source,
 };
+pub use settings::{GITHUB_TOKEN_SECRET, GithubTokenSource, SecretsSettings, SecretsStore};
 pub use settings::{SuggestionCandidate, default_suggestions, is_local_spec};

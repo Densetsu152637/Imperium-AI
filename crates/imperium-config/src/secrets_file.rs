@@ -793,6 +793,42 @@ fn write_backend_record(path: &Path, backend: SecretBackend) -> Result<(), Secre
     write_private_atomically(path, text.as_bytes())
 }
 
+/// The record's text when the daemon reads secrets from the read-only directory store
+/// (`secrets.store = "directory"`).
+const DIRECTORY_RECORD: &str = "directory";
+
+/// Records in the data folder (`secrets.backend`) that the daemon uses the read-only directory
+/// store, so `imperium secret` follows it and refuses writes instead of opening the keychain or
+/// the encrypted file. Called by the daemon at start.
+pub fn record_directory_backend(paths: &Paths) -> Result<(), SecretError> {
+    let path = paths.data_dir().join("secrets.backend");
+    if let Some(parent) = path.parent() {
+        create_private_dir(parent)?;
+    }
+    write_private_atomically(
+        &path,
+        format!(
+            "{DIRECTORY_RECORD}
+"
+        )
+        .as_bytes(),
+    )
+}
+
+/// Whether the daemon recorded the read-only directory store.
+pub fn directory_backend_recorded(paths: &Paths) -> bool {
+    fs::read_to_string(paths.data_dir().join("secrets.backend"))
+        .is_ok_and(|text| text.trim() == DIRECTORY_RECORD)
+}
+
+/// Removes a record of the directory store, when the daemon starts with another store (so the CLI
+/// does not keep following a record that is no longer true).
+pub fn forget_directory_backend(paths: &Paths) {
+    if directory_backend_recorded(paths) {
+        let _ = fs::remove_file(paths.data_dir().join("secrets.backend"));
+    }
+}
+
 impl AutoSecrets {
     /// For the daemon: decides the backend now, records it in the data folder (`secrets.backend`)
     /// for the CLI to follow, and keeps it. Fails when passphrase mode is asked for and the

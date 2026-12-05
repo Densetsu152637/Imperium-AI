@@ -65,6 +65,9 @@ pub(crate) fn unavailable_on_server(feature: &'static str) -> ErrorObject {
             "taking over a session's browser is unavailable on a server (daemon.server): only \
              the desktop app on its own machine may drive it"
         }
+        f::MCP_LOGIN => {
+            "signing in to an MCP server (mcp.login) is unavailable on a server (daemon.server):              its tokens need a writable store and its redirect cannot reach a browser elsewhere;              a remote MCP server that takes a static token gets it as a Docker secret, named in              `bearer_secret` or `secret_env`"
+        }
         f::CONTAINER_TIER => imperium_config::CONTAINER_TIER_ON_SERVER,
         f::CLOUD_SIGN_IN => {
             "signing in to Imperium Cloud, and raising its local caps, are unavailable on a \
@@ -74,6 +77,47 @@ pub(crate) fn unavailable_on_server(feature: &'static str) -> ErrorObject {
         _ => "unavailable on a server (daemon.server)",
     };
     unavailable_on_server_with(feature, message)
+}
+
+/// `-32010` for a write the read-only secret store refused: `data` is `{feature: "secret_write",
+/// secret}` and the text says to add the file `secret` to the stack's secrets. It carries the
+/// secret's name and never a value.
+pub(crate) fn secret_write_refused(secret: &str) -> ErrorObject {
+    ErrorObject {
+        data: Some(json!({
+            "feature": imperium_protocol::jsonrpc::server_features::SECRET_WRITE,
+            "secret": secret,
+        })),
+        ..ErrorObject::new(
+            codes::UNAVAILABLE_ON_SERVER,
+            imperium_config::SecretError::ReadOnly(secret.to_string()).to_string(),
+        )
+    }
+}
+
+/// The reply for a failed `plugins.set_secret` or `plugins.delete_secret`: `-32010` when the store
+/// is read-only, else the request was refused.
+pub(super) fn secret_refusal(failure: crate::plugin_install::SecretFailure) -> ErrorObject {
+    use crate::plugin_install::SecretFailure;
+    match failure {
+        SecretFailure::Refused(message) => ErrorObject::new(codes::INVALID_PARAMS, message),
+        SecretFailure::Store(error @ imperium_config::SecretError::ReadOnly(_)) => {
+            secret_failure(&error, "")
+        }
+        SecretFailure::Store(error) => ErrorObject::new(
+            codes::INVALID_PARAMS,
+            format!("could not change the secret: {error}"),
+        ),
+    }
+}
+
+/// The reply for a failed secret store call: `-32010` for a refused write
+/// ([`secret_write_refused`]), else an internal error saying `what` failed.
+pub(crate) fn secret_failure(error: &imperium_config::SecretError, what: &str) -> ErrorObject {
+    match error {
+        imperium_config::SecretError::ReadOnly(secret) => secret_write_refused(secret),
+        other => ErrorObject::new(codes::INTERNAL_ERROR, format!("{what}: {other}")),
+    }
 }
 
 /// [`unavailable_on_server`] with its own `message`.

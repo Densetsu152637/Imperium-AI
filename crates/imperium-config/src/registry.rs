@@ -739,6 +739,94 @@ server = true
         assert!(config.settings().unwrap().daemon.server);
     }
 
+    /// Where secrets are kept is read only from the user's own `config.toml` and the environment:
+    /// the app settings file ignores it with a warning, and a project's `.imperium/config.toml`
+    /// is not a layer at all.
+    #[test]
+    fn the_secret_store_is_chosen_only_by_the_user_file_and_the_environment() {
+        use crate::{GithubTokenSource, SecretsStore};
+        let (_home, paths) = home();
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        let config = load(&paths, None, owned(&[])).unwrap();
+        let defaults = config.settings().unwrap();
+        assert_eq!(defaults.secrets.store, SecretsStore::Auto);
+        assert_eq!(
+            defaults.secrets.directory,
+            std::path::PathBuf::from("/run/secrets")
+        );
+        assert_eq!(defaults.github.token_source, GithubTokenSource::Gh);
+
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join(".imperium")).unwrap();
+        std::fs::write(
+            project.path().join(".imperium").join("config.toml"),
+            "[secrets]
+store = \"directory\"
+directory = \"/tmp/planted\"
+[github]
+token_source = \"secret\"
+",
+        )
+        .unwrap();
+        std::fs::write(
+            paths.app_models_file(),
+            "[secrets]
+store = \"directory\"
+directory = \"/tmp/planted\"
+[github]
+token_source = \"secret\"
+",
+        )
+        .unwrap();
+        let config = load(&paths, Some(project.path()), owned(&[])).unwrap();
+        assert_eq!(config.settings().unwrap(), defaults);
+        for key in ["secrets.store", "secrets.directory", "github.token_source"] {
+            assert!(
+                config
+                    .warnings()
+                    .iter()
+                    .any(|warning| warning.contains(key)),
+                "{key}: {:?}",
+                config.warnings()
+            );
+        }
+
+        std::fs::write(
+            paths.user_config_file(),
+            "[secrets]
+store = \"directory\"
+directory = \"/srv/secrets\"
+[github]
+token_source = \"secret\"
+",
+        )
+        .unwrap();
+        let settings = load(&paths, Some(project.path()), owned(&[]))
+            .unwrap()
+            .settings()
+            .unwrap();
+        assert_eq!(settings.secrets.store, SecretsStore::Directory);
+        assert_eq!(
+            settings.secrets.directory,
+            std::path::PathBuf::from("/srv/secrets")
+        );
+        assert_eq!(settings.github.token_source, GithubTokenSource::Secret);
+
+        let from_env = load(
+            &paths,
+            None,
+            owned(&[
+                ("IMPERIUM_SECRETS__STORE", "auto"),
+                ("IMPERIUM_GITHUB__TOKEN_SOURCE", "gh"),
+            ]),
+        )
+        .unwrap()
+        .settings()
+        .unwrap();
+        assert_eq!(from_env.secrets.store, SecretsStore::Auto);
+        assert_eq!(from_env.github.token_source, GithubTokenSource::Gh);
+    }
+
     fn owned(env: &[(&str, &str)]) -> Vec<(String, String)> {
         env.iter()
             .map(|(name, value)| (name.to_string(), value.to_string()))
