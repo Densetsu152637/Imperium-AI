@@ -164,6 +164,7 @@ fn the_copy_has_a_manifest_and_leaves_secrets_out() {
         ("keys/server.pem", "pem"),
         ("credentials.json", "{}"),
         ("deploy/cert.pfx", "pfx"),
+        ("tools/credentials.toml", "token"),
     ]);
     let prepared = world.prepare(&ws, CopyOptions::default());
     let copy = copy_of(&prepared);
@@ -176,6 +177,7 @@ fn the_copy_has_a_manifest_and_leaves_secrets_out() {
         "keys/server.pem",
         "credentials.json",
         "deploy/cert.pfx",
+        "tools/credentials.toml",
     ] {
         assert!(!copy.join(left_out).exists(), "{left_out} was copied");
         assert!(
@@ -304,6 +306,64 @@ fn the_copy_cap_refuses_before_anything_is_copied() {
         },
     )
     .unwrap();
+}
+
+#[test]
+fn a_file_that_grows_past_the_cap_after_the_walk_stops_at_the_cap() {
+    let world = World::new();
+    let ws = world.project(&[("grow.bin", "0123456789")]);
+    let grown = ws.join("grow.bin");
+    let hook: imperium_sandbox::OpenHook = Arc::new(move |rel: &str| {
+        if rel == "grow.bin" {
+            fs::write(&grown, vec![b'x'; 1_000_000]).unwrap();
+        }
+    });
+    let destination = world.dir().join("dest");
+    fs::create_dir(&destination).unwrap();
+    let error = copy_workspace(
+        &ws,
+        &destination,
+        &CopyOptions {
+            max_bytes: 20,
+            open_hook: Some(hook),
+            ..CopyOptions::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(error, SandboxError::CopyTooLarge { .. }),
+        "{error}"
+    );
+    // What was written is bounded by the cap (plus the one byte that shows it was passed).
+    let written = fs::metadata(destination.join("grow.bin")).unwrap().len();
+    assert!(written <= 21, "{written} bytes were written");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_folder_being_walked_cannot_be_renamed_on_windows() {
+    let world = World::new();
+    let ws = world.project(&[("sub/a.txt", "a"), ("sub/b.txt", "b")]);
+    let moved = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&moved);
+    let (from, to) = (ws.join("sub"), ws.join("sub-moved"));
+    let hook: imperium_sandbox::OpenHook = Arc::new(move |rel: &str| {
+        if rel == "sub/a.txt" {
+            seen.lock().unwrap().push(fs::rename(&from, &to).is_err());
+        }
+    });
+    let prepared = world.prepare(
+        &ws,
+        CopyOptions {
+            open_hook: Some(hook),
+            ..CopyOptions::default()
+        },
+    );
+    // The folder's handle was open without delete sharing, so the rename was refused.
+    assert_eq!(*moved.lock().unwrap(), [true]);
+    assert_eq!(get(&copy_of(&prepared), "sub/a.txt"), "a");
+    assert!(ws.join("sub").is_dir() && !ws.join("sub-moved").exists());
 }
 
 #[test]
@@ -523,6 +583,45 @@ fn a_read_grant_is_checked_against_the_floor() {
     let cargo = home.join(".cargo").join("bin");
     fs::create_dir_all(&cargo).unwrap();
     assert!(check_read_grant(&world.host, &cargo).is_ok());
+    // The same tool chain folder with a credentials file inside is not a grant: the walk looks
+    // through a grant that lies in home.
+    let toolchain = home.join(".cargo");
+    assert!(check_read_grant(&world.host, &toolchain).is_ok());
+    put(&toolchain, "credentials.toml", "token = 'x'");
+    refused(&toolchain);
+    assert!(check_read_grant(&world.host, &cargo).is_ok());
+    // A credential folder is refused outright, and so is a folder that holds one.
+    for credential in [
+        ".gnupg",
+        ".config/gh",
+        ".password-store",
+        ".local/share/keyrings",
+    ] {
+        let folder = home.join(credential);
+        fs::create_dir_all(&folder).unwrap();
+        refused(&folder);
+    }
+    let mixed = home.join("mixed");
+    put(&mixed, "deep/ok.txt", "fine");
+    assert!(check_read_grant(&world.host, &mixed).is_ok());
+    put(&mixed, "deep/er/id_rsa", "key");
+    refused(&mixed);
+}
+
+#[test]
+fn a_grant_with_too_many_entries_or_too_deep_a_tree_is_refused() {
+    let world = World::new();
+    let deep = world.host.home.clone().unwrap().join("deep");
+    let mut folder = deep.clone();
+    for level in 0..20 {
+        folder = folder.join(format!("d{level}"));
+    }
+    fs::create_dir_all(&folder).unwrap();
+    let error = check_read_grant(&world.host, &deep).err();
+    assert!(
+        matches!(error, Some(SandboxError::GrantRefused { .. })),
+        "{error:?}"
+    );
 }
 
 // ---- Extraction and apply --------------------------------------------------------------------------

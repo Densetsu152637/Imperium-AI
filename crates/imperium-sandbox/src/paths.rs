@@ -8,9 +8,13 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use imperium_policy::permissions::{floor_path_patterns, glob};
+use imperium_policy::permissions::{floor_path_patterns, glob, refused_access};
 
-use crate::SandboxError;
+use crate::{
+    SandboxError,
+    fsx::Dir,
+    walk::{FileSlot, Visitor, walk},
+};
 
 /// Whether this host compares file names without regard to case.
 pub(crate) const FOLDS_CASE: bool = cfg!(any(windows, target_os = "macos"));
@@ -63,6 +67,10 @@ impl HostPaths {
             ".azure",
             ".kube",
             ".docker",
+            ".gnupg",
+            ".config/gh",
+            ".password-store",
+            ".local/share/keyrings",
         ]
         .iter()
         .map(|part| home.join(part))
@@ -188,6 +196,12 @@ pub fn check_workspace(host: &HostPaths, workspace: &Path) -> Result<PathBuf, Sa
     if !canonical.is_dir() {
         return Err(refuse_workspace(&canonical, "it is not a folder"));
     }
+    if refused_access(&canonical.to_string_lossy()) {
+        return Err(refuse_workspace(
+            &canonical,
+            "it lies inside a folder the safety floor keeps agents out of",
+        ));
+    }
     let ws = key(&canonical);
     let contains_or_is = |folder: &Path| within(&key(&resolve(folder)), &ws);
     if let Some(home) = &host.home
@@ -258,6 +272,11 @@ pub fn check_read_grant(host: &HostPaths, grant: &Path) -> Result<PathBuf, Sandb
             return Err(refuse(format!("it is, contains or lies inside {what}")));
         }
     }
+    if refused_access(&canonical.to_string_lossy()) {
+        return Err(refuse(
+            "it lies inside a folder the safety floor keeps agents out of".to_owned(),
+        ));
+    }
     for part in canonical.components() {
         if let Component::Normal(name) = part
             && is_secret_name(&name.to_string_lossy())
@@ -268,5 +287,92 @@ pub fn check_read_grant(host: &HostPaths, grant: &Path) -> Result<PathBuf, Sandb
             )));
         }
     }
+    // A folder inside home may hold a credential file or folder (a tool chain's own
+    // `credentials.toml`, a keyring): look inside before granting it.
+    let inside_home = host
+        .home
+        .as_ref()
+        .is_some_and(|home| within(&path, &key(&resolve(home))));
+    if inside_home {
+        let protected: Vec<Vec<String>> = host
+            .protected()
+            .into_iter()
+            .map(|(_, folder)| key(&resolve(&folder)))
+            .filter(|folder| !folder.is_empty())
+            .collect();
+        let mut scan = GrantScan {
+            base: &canonical,
+            protected,
+            entries: 0,
+            problem: None,
+        };
+        let root = Dir::open_root(&canonical).map_err(|error| {
+            SandboxError::io(format!("opening the grant {}", canonical.display()), error)
+        })?;
+        walk(&root, &None, &mut scan)?;
+        if let Some(problem) = scan.problem {
+            return Err(refuse(problem));
+        }
+    }
     Ok(canonical)
+}
+
+/// The most entries, and the deepest folder nesting, a grant inside home is looked through.
+const GRANT_MAX_ENTRIES: usize = 20_000;
+const GRANT_MAX_DEPTH: usize = 16;
+
+/// Looks through a grant for secret names and credential folders, without following links.
+struct GrantScan<'a> {
+    base: &'a Path,
+    protected: Vec<Vec<String>>,
+    entries: usize,
+    problem: Option<String>,
+}
+
+impl GrantScan<'_> {
+    fn note(&mut self, rel: &str, is_dir: bool) -> bool {
+        self.entries += 1;
+        if self.problem.is_some() {
+            return false;
+        }
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        if crate::copy::is_secret(name) {
+            self.problem = Some(format!("it holds {rel}, a name the safety floor guards"));
+        } else if self.entries > GRANT_MAX_ENTRIES {
+            self.problem = Some("it holds too many entries to check".to_owned());
+        } else if is_dir {
+            if rel.matches('/').count() >= GRANT_MAX_DEPTH {
+                self.problem = Some("it nests too deep to check".to_owned());
+            } else {
+                let mut here = self.base.to_path_buf();
+                here.extend(rel.split('/'));
+                let here = key(&here);
+                if self.protected.iter().any(|folder| within(&here, folder)) {
+                    self.problem = Some(format!("it holds {rel}, a folder kept out of reach"));
+                }
+            }
+        }
+        self.problem.is_none()
+    }
+}
+
+impl Visitor for GrantScan<'_> {
+    fn dir(&mut self, rel: &str) -> Result<bool, SandboxError> {
+        Ok(self.note(rel, true))
+    }
+    fn file(&mut self, rel: &str, _slot: &FileSlot<'_>) -> Result<(), SandboxError> {
+        self.note(rel, false);
+        Ok(())
+    }
+    fn link(&mut self, rel: &str, _target: Option<String>) -> Result<(), SandboxError> {
+        self.note(rel, false);
+        Ok(())
+    }
+    fn special(&mut self, rel: &str, _what: &'static str) -> Result<(), SandboxError> {
+        self.note(rel, false);
+        Ok(())
+    }
+    fn unreadable(&mut self, _rel: &str, _error: &io::Error) -> Result<(), SandboxError> {
+        Ok(())
+    }
 }

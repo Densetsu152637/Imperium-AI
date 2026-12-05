@@ -95,8 +95,16 @@ mod imp {
             Ok(names)
         }
 
+        /// The device this folder is on.
         #[allow(clippy::unnecessary_cast)]
-        pub(crate) fn kind(&self, name: &OsStr) -> io::Result<(Kind, u64)> {
+        pub(crate) fn device(&self) -> Option<u64> {
+            rustix::fs::fstat(&self.fd)
+                .ok()
+                .map(|stat| stat.st_dev as u64)
+        }
+
+        #[allow(clippy::unnecessary_cast)]
+        pub(crate) fn kind(&self, name: &OsStr) -> io::Result<(Kind, u64, Option<u64>)> {
             let stat = rustix::fs::statat(&self.fd, plain(name)?, AtFlags::SYMLINK_NOFOLLOW)?;
             let size = u64::try_from(stat.st_size).unwrap_or(0);
             let kind = match FileType::from_raw_mode(stat.st_mode) {
@@ -108,7 +116,7 @@ mod imp {
                 FileType::CharacterDevice | FileType::BlockDevice => Kind::Special("device"),
                 _ => Kind::Special("special"),
             };
-            Ok((kind, size))
+            Ok((kind, size, Some(stat.st_dev as u64)))
         }
 
         pub(crate) fn open_dir(&self, name: &OsStr) -> io::Result<Self> {
@@ -186,8 +194,32 @@ mod imp {
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
+    /// A folder, held open for as long as the `Dir` lives: with every ancestor's handle too, and
+    /// none of them shared for delete, so no folder on the way down can be renamed or swapped
+    /// for a link while the walk is below it.
     pub(crate) struct Dir {
         path: PathBuf,
+        held: Vec<File>,
+    }
+
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+
+    /// Opens a folder as itself, not shared for delete, and checks the handle.
+    fn open_held(path: &Path) -> io::Result<File> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other("a reparse point"));
+        }
+        if !meta.is_dir() {
+            return Err(io::Error::other("not a folder"));
+        }
+        Ok(file)
     }
 
     fn plain(name: &OsStr) -> io::Result<&OsStr> {
@@ -223,10 +255,14 @@ mod imp {
 
     impl Dir {
         pub(crate) fn open_root(path: &Path) -> io::Result<Self> {
-            open_plain(path, true)?;
             Ok(Self {
                 path: path.to_path_buf(),
+                held: vec![open_held(path)?],
             })
+        }
+
+        pub(crate) fn device(&self) -> Option<u64> {
+            None
         }
 
         pub(crate) fn list(&self) -> io::Result<Vec<OsString>> {
@@ -238,7 +274,7 @@ mod imp {
             Ok(names)
         }
 
-        pub(crate) fn kind(&self, name: &OsStr) -> io::Result<(Kind, u64)> {
+        pub(crate) fn kind(&self, name: &OsStr) -> io::Result<(Kind, u64, Option<u64>)> {
             let meta = std::fs::symlink_metadata(self.path.join(plain(name)?))?;
             let kind = if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                 Kind::Link
@@ -249,13 +285,19 @@ mod imp {
             } else {
                 Kind::Special("special")
             };
-            Ok((kind, meta.len()))
+            Ok((kind, meta.len(), None))
         }
 
         pub(crate) fn open_dir(&self, name: &OsStr) -> io::Result<Self> {
             let path = self.path.join(plain(name)?);
-            open_plain(&path, true)?;
-            Ok(Self { path })
+            let handle = open_held(&path)?;
+            let mut held = self
+                .held
+                .iter()
+                .map(File::try_clone)
+                .collect::<io::Result<Vec<_>>>()?;
+            held.push(handle);
+            Ok(Self { path, held })
         }
 
         pub(crate) fn open_file(&self, name: &OsStr) -> io::Result<(File, FileInfo)> {

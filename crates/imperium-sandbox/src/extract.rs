@@ -412,7 +412,7 @@ fn descend(
     for part in parts {
         let name = OsStr::new(part);
         let found = match dir.kind(name) {
-            Ok((kind, _)) => Some(kind),
+            Ok((kind, _, _)) => Some(kind),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
@@ -504,13 +504,13 @@ fn file_sha(dir: &Dir, name: &OsStr) -> io::Result<Option<String>> {
     match dir.kind(name) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
-        Ok((Kind::File, _)) => {
+        Ok((Kind::File, _, _)) => {
             let (mut file, _) = dir.open_file(name)?;
             Ok(Some(hash_file(&mut file)?.0))
         }
-        Ok((Kind::Link, _)) => Err(io::Error::other("host_is_link")),
-        Ok((Kind::Dir, _)) => Err(io::Error::other("host_is_folder")),
-        Ok((Kind::Special(_), _)) => Err(io::Error::other("host_is_special")),
+        Ok((Kind::Link, _, _)) => Err(io::Error::other("host_is_link")),
+        Ok((Kind::Dir, _, _)) => Err(io::Error::other("host_is_folder")),
+        Ok((Kind::Special(_), _, _)) => Err(io::Error::other("host_is_special")),
     }
 }
 

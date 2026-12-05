@@ -23,6 +23,7 @@ use crate::{
 
 /// Names that the secret patterns do not hold, which a copy leaves out as well.
 const EXTRA_SECRET_PATTERNS: &[&str] = &[
+    "credentials.toml",
     "*.p12",
     "*.pfx",
     "id_dsa*",
@@ -66,7 +67,7 @@ pub struct Excluded {
 pub struct Skipped {
     pub path: String,
     /// `fifo`, `socket`, `device`, `special`, `reparse_point`, `link_unsupported`,
-    /// `non_utf8_name`, `too_deep`, `unreadable` or `changed_during_copy`.
+    /// `non_utf8_name`, `too_deep`, `mount_point`, `unreadable` or `changed_during_copy`.
     pub reason: String,
 }
 
@@ -124,7 +125,7 @@ pub(crate) fn is_extra_secret(name: &str) -> bool {
         .any(|pattern| glob(pattern, name, FOLDS_CASE))
 }
 
-fn is_secret(name: &str) -> bool {
+pub(crate) fn is_secret(name: &str) -> bool {
     is_secret_name(name) || is_extra_secret(name)
 }
 
@@ -249,10 +250,18 @@ impl Writer<'_> {
             .create_new(true)
             .open(&target)
             .map_err(|error| io_error("creating", error))?;
-        // `io::copy` from one file to another uses the kernel's copy where there is one
-        // (`copy_file_range` on Linux).
-        let copied =
-            io::copy(&mut source, &mut out).map_err(|error| io_error("copying to", error))?;
+        // At most one byte past what the cap leaves, so a file that grew since the walk, or a
+        // special file that reads without end, cannot fill the disk before the cap is checked.
+        let allowed = if self.options.max_bytes > 0 {
+            self.options
+                .max_bytes
+                .saturating_sub(self.report.copy_bytes)
+                .saturating_add(1)
+        } else {
+            u64::MAX
+        };
+        let copied = io::copy(&mut io::Read::take(&mut source, allowed), &mut out)
+            .map_err(|error| io_error("copying to", error))?;
         drop(out);
         set_mode(&target, &info);
         // The manifest holds what the copy contains, read back from the copy.
