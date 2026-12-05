@@ -10,14 +10,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 RATIO="${RATIO:-ratio}"
-VERSION="0.5.1"
-DRAFT="0.31"
+VERSION="0.5.2"
+DRAFT="0.33"
 
 version="$("$RATIO" --version)"
 echo "$version"
 # The crate version and the spec draft must both match the pin (harnesses/RATIO_REV).
 case "$version" in
-  "ratio $VERSION "*"spec draft $DRAFT"*) ;;
+  "ratio $VERSION "*"spec draft $DRAFT,"*) ;;
   *) echo "error: these harnesses are checked against ratio $VERSION, spec draft $DRAFT (harnesses/RATIO_REV)" >&2; exit 1 ;;
 esac
 
