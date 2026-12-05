@@ -298,10 +298,14 @@ struct Hunk {
 }
 
 fn hunks(old: &str, new: &str) -> Vec<Hunk> {
-    hunks_of(&TextDiff::configure().diff_lines(old, new))
+    hunks_of(
+        &TextDiff::configure()
+            .algorithm(similar::Algorithm::RawMyers)
+            .diff_lines(old, new),
+    )
 }
 
-fn hunks_of(diff: &TextDiff<'_, '_, '_, str>) -> Vec<Hunk> {
+fn hunks_of(diff: &TextDiff<'_, '_, str>) -> Vec<Hunk> {
     diff.grouped_ops(CONTEXT)
         .into_iter()
         .filter_map(|group| {
@@ -453,12 +457,15 @@ fn apply_hunk(
     id: &str,
     action: ReviewAction,
 ) -> Result<String, String> {
-    let diff = TextDiff::configure().diff_lines(old, new);
+    let diff = TextDiff::configure()
+        .algorithm(similar::Algorithm::RawMyers)
+        .diff_lines(old, new);
     let found = hunks_of(&diff)
         .into_iter()
         .find(|hunk| hunk_id(path, hunk) == id)
         .ok_or("that hunk has changed since it was shown; review the file again")?;
-    let (old_lines, new_lines) = (diff.old_slices(), diff.new_slices());
+    let old_lines: Vec<&str> = diff.iter_old_slices().collect();
+    let new_lines: Vec<&str> = diff.iter_new_slices().collect();
     let parts: [&[&str]; 3] = match action {
         ReviewAction::Accept => [
             &old_lines[..found.old.start],
@@ -1400,5 +1407,45 @@ mod tests {
         assert!(args.contains(&"--recurse-submodules=no"));
         let at = args.iter().position(|arg| *arg == "--").unwrap();
         assert_eq!(&args[at..], ["--", "origin", "refs/heads/main"]);
+    }
+
+    /// similar 3 changed its default Myers to take non-minimal shortcuts when two big blocks share
+    /// little, which moved hunk boundaries and so every hunk id. The diff is pinned to the minimal
+    /// script: the shared block stays out of both hunks.
+    #[test]
+    fn hunks_keep_the_minimal_script_across_a_sparse_shared_block() {
+        let side = |tag: &str| {
+            let mut text = String::new();
+            for i in 0..100 {
+                text.push_str(&format!(
+                    "{tag} first {i}
+"
+                ));
+            }
+            text.push_str(
+                &"shared line
+"
+                .repeat(20),
+            );
+            for i in 0..100 {
+                text.push_str(&format!(
+                    "{tag} last {i}
+"
+                ));
+            }
+            text
+        };
+        let found = hunks(&side("old"), &side("new"));
+        let ranges: Vec<_> = found
+            .iter()
+            .map(|hunk| (hunk.old.clone(), hunk.new.clone()))
+            .collect();
+        assert_eq!(ranges, [(0..103, 0..103), (117..220, 117..220)]);
+        let shared = found
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .filter(|line| line.starts_with(" shared line"))
+            .count();
+        assert_eq!(shared, 6, "only the context lines around the block");
     }
 }
