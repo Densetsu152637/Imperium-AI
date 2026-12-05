@@ -328,10 +328,6 @@ fn loopback_addresses(base_url: &str, resolve: Resolver<'_>) -> Option<(String, 
     {
         return None;
     }
-    // A percent-encoded host is refused rather than decoded.
-    if url.authority().contains('%') {
-        return None;
-    }
     let port = url.port_or_known_default()?;
     let host = url.host_str()?.to_string();
     let bare = host.trim_start_matches('[').trim_end_matches(']');
@@ -434,6 +430,8 @@ mod tests {
             "http://localhost.:1234/v1",
             "http://[::1]:8080/v1",
             "http://[::ffff:127.0.0.1]:8080/v1",
+            // The parser decodes the host, and the connection uses the same decoding.
+            "http://%6c%6f%63%61%6c%68%6f%73%74:8080/v1",
             "http://2130706433:8080/v1",
             "http://0177.0.0.1:8080/v1",
             "http://0x7f.0.0.1:8080/v1",
@@ -449,7 +447,6 @@ mod tests {
             "http://localhost.evil.com/v1",
             "http://127.0.0.1.nip.io/v1",
             "http://[::ffff:10.0.0.1]/v1",
-            "http://%6c%6f%63%61%6c%68%6f%73%74:8080/v1",
             "http://[fe80::1%25eth0]:8080/v1",
             "http://0.0.0.0:8080/v1",
             "http://[::]:8080/v1",
