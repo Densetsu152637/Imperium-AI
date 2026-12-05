@@ -13,7 +13,7 @@ use imperium_policy::permissions::{floor_path_patterns, glob, refused_access};
 use crate::{
     SandboxError,
     fsx::Dir,
-    walk::{FileSlot, Visitor, walk},
+    walk::{FileSlot, Visitor, walk_on},
 };
 
 /// Whether this host compares file names without regard to case.
@@ -300,21 +300,33 @@ pub fn check_read_grant(host: &HostPaths, grant: &Path) -> Result<PathBuf, Sandb
             .map(|(_, folder)| key(&resolve(&folder)))
             .filter(|folder| !folder.is_empty())
             .collect();
-        let mut scan = GrantScan {
-            base: &canonical,
-            protected,
-            entries: 0,
-            problem: None,
-        };
-        let root = Dir::open_root(&canonical).map_err(|error| {
-            SandboxError::io(format!("opening the grant {}", canonical.display()), error)
-        })?;
-        walk(&root, &None, &mut scan)?;
-        if let Some(problem) = scan.problem {
+        let problem = scan_grant(&canonical, protected, None)?;
+        if let Some(problem) = problem {
             return Err(refuse(problem));
         }
     }
     Ok(canonical)
+}
+
+/// Looks through the grant at `base`; `device` is the device it counts as being on (the folder's
+/// own when none is given). Returns why it must be refused, if it must.
+fn scan_grant(
+    base: &Path,
+    protected: Vec<Vec<String>>,
+    device: Option<Option<u64>>,
+) -> Result<Option<String>, SandboxError> {
+    let mut scan = GrantScan {
+        base,
+        protected,
+        entries: 0,
+        problem: None,
+    };
+    let root = Dir::open_root(base).map_err(|error| {
+        SandboxError::io(format!("opening the grant {}", base.display()), error)
+    })?;
+    let device = device.unwrap_or_else(|| root.device());
+    walk_on(&root, device, &None, &mut scan)?;
+    Ok(scan.problem)
 }
 
 /// The most entries, and the deepest folder nesting, a grant inside home is looked through.
@@ -368,11 +380,56 @@ impl Visitor for GrantScan<'_> {
         self.note(rel, false);
         Ok(())
     }
-    fn special(&mut self, rel: &str, _what: &'static str) -> Result<(), SandboxError> {
+    fn special(&mut self, rel: &str, what: &'static str) -> Result<(), SandboxError> {
         self.note(rel, false);
+        // What lies behind a mount point cannot be looked through: fail closed.
+        if what == "mount_point" && self.problem.is_none() {
+            self.problem = Some(format!("{rel} is a mount point, which it cannot check"));
+        }
         Ok(())
     }
-    fn unreadable(&mut self, _rel: &str, _error: &io::Error) -> Result<(), SandboxError> {
+    fn unreadable(&mut self, rel: &str, _error: &io::Error) -> Result<(), SandboxError> {
+        // An entry that cannot be read cannot be vouched for: fail closed.
+        if self.problem.is_none() {
+            self.problem = Some(format!("{rel} cannot be read to check it"));
+        }
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mount_point_under_a_home_grant_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+        std::fs::write(dir.path().join("bin/tool"), "x").unwrap();
+        let base = canonical(dir.path()).unwrap();
+        // On its own device the grant is fine.
+        assert_eq!(scan_grant(&base, Vec::new(), None).unwrap(), None);
+        // With every entry on another device than the root, the folder is a mount point.
+        let elsewhere = Some(Some(u64::MAX));
+        let problem = scan_grant(&base, Vec::new(), elsewhere).unwrap();
+        assert!(problem.is_some_and(|text| text.contains("mount point")));
+    }
+
+    #[test]
+    fn an_unreadable_folder_under_a_home_grant_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let hidden = dir.path().join("hidden");
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::write(hidden.join("id_note"), "x").unwrap();
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // A process that can read it anyway (root) cannot show the case.
+        let readable = std::fs::read_dir(&hidden).is_ok();
+        let base = canonical(dir.path()).unwrap();
+        let problem = scan_grant(&base, Vec::new(), None).unwrap();
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !readable {
+            assert!(problem.is_some_and(|text| text.contains("cannot be read")));
+        }
     }
 }
