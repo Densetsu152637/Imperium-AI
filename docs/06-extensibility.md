@@ -811,7 +811,7 @@ tool events also get `tool_name`, and a hook's `matcher` filters tool events and
 | `permission.requested` | `agent_id`, `tool`, `summary` (the request is shown to the user at the same time) |
 | `agent.spawn` | the new subagent's task details |
 | `agent.complete` | `task_id`, `ok`, `report` |
-| `github.pr.review` | `session_id`, `repo`, `pull_request`, `comments`: a list of `{id, kind, author, write_access}` for the reviews and comments that arrived on the session's bound pull request (`kind` is `review`, `review_comment` or `conversation_comment`; `author` is the login GitHub gave; no text of the comment is sent) |
+| `github.pr.review` | `session_id`, `repo`, `pull_request`, `comments`: a list of `{id, kind, author, write_access}` for the reviews and comments that arrived on the session's bound pull request while its auto-fix switch is on and `address_review` is a responder, once each per daemon run (`kind` is `review`, `review_comment` or `conversation_comment`; `author` is the login GitHub gave; no text of the comment is sent) |
 
 `session.end`, `turn.start`, `turn.end`, `permission.requested`, and `github.pr.review` only observe, and a block
 decision from them is ignored. A hook cannot answer a permission request, so no hook can approve

@@ -1493,11 +1493,19 @@ same path as a review comment or a failing commit: the same checks on the owning
 same replacement session on the pull request's worktree when the owner is gone, the same capped
 turn (every call that is not a read asks), the same attempt count and daily budget, and a push
 that always asks. The daemon fetches the base branch first, so `origin/<base>` is as it is on the
-remote, and asks the session to run `git merge --no-commit --no-ff origin/<base>`, resolve every
-conflict and not commit. It then concludes the merge itself, under its own commit message with
-the `Imperium-Auto-Fix` trailer, and refuses to commit (an `autofix.event` of status `failed`) a
-result that still has a conflict marker, or whose commit does not contain the fetched base branch,
-since either leaves the pull request in conflict. The push approval counts the merge as one commit
+remote, and **starts the merge itself** (`git merge --no-commit --no-ff origin/<base>` through
+its own safe git, before the session's turn: no repository hook runs, the environment is cleaned,
+and a repository whose config names a merge driver, a filter or a program for the fetch is
+refused). The session only resolves the conflicts, removes the markers and marks each file with
+`git add`; it is told not to merge, abort or commit. The daemon then concludes the merge itself,
+under its own commit message with the `Imperium-Auto-Fix` trailer, and refuses to commit (an
+`autofix.event` of status `failed`) while a path is still unmerged (`git ls-files -u`, checked
+before anything is staged), when a staged file holds a conflict marker pair (`<<<<<<<` and
+`>>>>>>>`; the blobs are read as they are, so `.gitattributes` cannot hide a marker, and a lone
+`=======` underline is not one), or when the commit does not contain the fetched base branch.
+A turn that never started (the user's own got the session first) puts the merge back
+(`git merge --abort`) and the work is tried again; a base that is already merged says so and
+wakes nothing. The base fetch is tried twice, so a network blip does not use up the head. The push approval counts the merge as one commit
 and lists every file the push adds to the remote branch, including those the merge brings in from
 the base branch. The prompt names the two branches inside the same untrusted-data envelope as a
 comment, and a base branch whose name git would read as an option or a range is refused.
@@ -1515,7 +1523,12 @@ comment, and a base branch whose name git would read as an option or a range is 
 **`github.pr.review` hook event.** When the card's poll reads new reviews, review comments or
 conversation comments on a pull request (after the cursor is set, so each is told of once, from
 anyone: the event is about what arrived, not about what woke the session), the daemon raises
-`github.pr.review` in the session that owns it. It is **read-only for hooks and plugins**: it is an observer event like `permission.requested` (the hooks run
+`github.pr.review` in the session that owns it. It is raised for pull requests whose auto-fix
+switch is on (only those are polled), with `address_review` among the responders, for comments
+whose permission lookup worked (one whose lookup failed is read again at the next pass and told
+of then), and once per comment while the daemon runs: a wake that is handed back reads its
+comments again but does not tell the hook twice (the told-list is in memory, so a restart may
+tell once more). It is **read-only for hooks and plugins**: it is an observer event like `permission.requested` (the hooks run
 detached with the observers' five-second cap, and nothing they answer, a block included, is read),
 and its payload carries no text another person wrote: `session_id`, `repo`, `pull_request` and
 `comments`, a list of `{id, kind (review, review_comment or conversation_comment), author (the

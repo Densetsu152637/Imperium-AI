@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use imperium_engine::Session;
+use imperium_github::git::MergeStart;
 use imperium_github::{GitHub, ReviewComment, git};
 use imperium_protocol::methods::SESSION_UPDATED;
 use imperium_protocol::session::{
@@ -188,6 +189,10 @@ struct Inner {
     budget_stopped: HashSet<(Key, String)>,
     /// How many wakes in a row ended without the session starting its turn.
     raced: HashMap<Key, u32>,
+    /// The comments the `github.pr.review` hook was told of in this run, by kind and id. A
+    /// wake that is handed back puts the cursor back and reads the comments again; this keeps
+    /// the hook from hearing of them twice.
+    told: HashMap<Key, HashSet<(&'static str, u64)>>,
 }
 
 /// The daemon's wake state, kept in the data folder.
@@ -543,6 +548,27 @@ impl Ledger {
         *count
     }
 
+    /// The arrivals the hook was not told of yet, recorded as told now. At most
+    /// [`TOLD_KEPT`] ids are kept per pull request (the oldest are forgotten first).
+    fn untold(&self, repo: &str, number: u64, arrived: &[Arrival]) -> Vec<Arrival> {
+        let mut inner = self.lock();
+        let told = inner.told.entry(key_of(repo, number)).or_default();
+        let fresh: Vec<Arrival> = arrived
+            .iter()
+            .filter(|a| told.insert((a.kind.hook_name(), a.id)))
+            .cloned()
+            .collect();
+        if told.len() > TOLD_KEPT {
+            // Ids only grow, so the smallest are the oldest.
+            let mut ids: Vec<(&'static str, u64)> = told.iter().copied().collect();
+            ids.sort_by_key(|(_, id)| *id);
+            for gone in ids.into_iter().take(told.len() - TOLD_KEPT) {
+                told.remove(&gone);
+            }
+        }
+        fresh
+    }
+
     fn clear_raced(&self, repo: &str, number: u64) {
         self.lock().raced.remove(&key_of(repo, number));
     }
@@ -571,7 +597,7 @@ pub(crate) fn budget_spent(state: &DaemonState) -> Option<String> {
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Kind {
     Review,
     Inline,
@@ -614,12 +640,20 @@ impl Kind {
     }
 }
 
-/// Raises `github.pr.review` in the session that owns the pull request, once the cursor is past
-/// the comments (so a comment is told of once, and a wake that is handed back does not tell of
-/// it again). The event only observes: a hook's answer is never read, it runs detached with the
-/// observers' time cap, and the payload carries no comment text, so a hook (a plugin's too) can
-/// react to the fact and look at GitHub itself.
+/// Raises `github.pr.review` in the session that owns the pull request, for the comments of a
+/// pass whose permission lookup worked (a comment whose lookup failed is read again next pass
+/// and told of then), once the cursor is past them. Each comment is told of once per run of the
+/// daemon: a wake that is handed back puts the cursor back and reads them again, but the
+/// ledger's told-list keeps the hook from hearing of them twice. Only a pull request whose
+/// auto-fix switch is on is polled, and only with `address_review` among the responders. The event
+/// only observes: a hook's answer is never read, it runs detached with the observers' time
+/// cap, and the payload carries no comment text, so a hook (a plugin's too) can react to the
+/// fact and look at GitHub itself.
 fn raise_review_hook(state: &DaemonState, entry: &Entry, arrived: &[Arrival]) {
+    let arrived = &state
+        .pr_monitor()
+        .ledger()
+        .untold(&entry.repo, entry.number, arrived);
     if arrived.is_empty() {
         return;
     }
@@ -1046,6 +1080,8 @@ async fn examine(
 /// How many wakes in a row may end without the session starting its turn before the user is
 /// told.
 const RACED_LIMIT: u32 = 5;
+/// How many comment ids the hook's told-list keeps per pull request.
+const TOLD_KEPT: usize = 1000;
 
 /// Counts a pass that could not wake the owning session, and tells the user at every
 /// [`RACED_LIMIT`]th in a row: the work is not taken and is looked at again.
@@ -1141,6 +1177,21 @@ async fn checkout_problem(dir: &Path, repo: &str, branch: &str, head: &str) -> O
         Ok(true) => None,
         _ => Some("the session's folder has uncommitted changes".to_string()),
     }
+}
+
+fn already_merged(base: &str) -> String {
+    format!(
+        "this branch already has everything origin/{} has, so there is nothing to merge (GitHub's answer about conflicts may be out of date)",
+        neutralise(base, false)
+    )
+}
+
+/// Fetches the base branch into `dir` and starts merging it (no commit), as the daemon's own
+/// safe git. [`fetch_base`] first checks that the repository's config names no program the fetch
+/// or the merge would run (a credential helper, a merge driver, a filter).
+async fn begin_merge(dir: &Path, repo: &str, base: &str) -> Result<MergeStart, String> {
+    fetch_base(dir, repo, base).await?;
+    git::start_merge(dir, base).await
 }
 
 /// Fetches the base branch into `dir` after the checks that come before any git call that
@@ -1588,13 +1639,22 @@ async fn wake(state: Arc<DaemonState>, github: Arc<dyn GitHub>, wake: Wake, runn
     let (dir, session_id, summary) = match place {
         Place::Owner(session) => {
             let id = session.id().to_string();
-            // The session finds the base branch as it is on the remote now.
-            if let Some(base) = merge_base
-                && let Err(error) = fetch_base(Path::new(session.project_dir()), &repo, base).await
-            {
-                state.pr_monitor().ledger().clear_raced(&repo, number);
-                say("failed", Some(id), error);
-                return;
+            // The daemon fetches the base branch and starts the merge itself; the session only
+            // resolves what conflicts.
+            if let Some(base) = merge_base {
+                match begin_merge(Path::new(session.project_dir()), &repo, base).await {
+                    Ok(MergeStart::UpToDate) => {
+                        state.pr_monitor().ledger().clear_raced(&repo, number);
+                        say("nothing", Some(id), already_merged(base));
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        state.pr_monitor().ledger().clear_raced(&repo, number);
+                        say("failed", Some(id), error);
+                        return;
+                    }
+                }
             }
             let on_start = || say("started", Some(id.clone()), doing.clone());
             match owner_turn(&state, &session, &prompt, &on_start).await {
@@ -1603,7 +1663,11 @@ async fn wake(state: Arc<DaemonState>, github: Arc<dyn GitHub>, wake: Wake, runn
                     (PathBuf::from(session.project_dir()), Some(id), summary)
                 }
                 Owned::Raced => {
-                    // Not woken: the work is looked at again at the next pass.
+                    // Not woken: the merge that was started is put back, and the work is
+                    // looked at again at the next pass.
+                    if merge_base.is_some() {
+                        let _ = git::abort_merge(Path::new(session.project_dir())).await;
+                    }
                     let ledger = state.pr_monitor().ledger();
                     ledger.give_back(&state, &before);
                     state.pr_monitor().announce_flags(&state, &repo, number);
@@ -1643,11 +1707,18 @@ async fn wake(state: Arc<DaemonState>, github: Arc<dyn GitHub>, wake: Wake, runn
                 say("failed", None, error);
                 return;
             }
-            if let Some(base) = merge_base
-                && let Err(error) = fetch_base(&worktree, &repo, base).await
-            {
-                say("failed", None, error);
-                return;
+            if let Some(base) = merge_base {
+                match begin_merge(&worktree, &repo, base).await {
+                    Ok(MergeStart::UpToDate) => {
+                        say("nothing", None, already_merged(base));
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        say("failed", None, error);
+                        return;
+                    }
+                }
             }
             let model = settings.github.autofix.model.clone();
             let replacement_timeout = wake_timeout(&format!("replacement:{repo}#{number}"));

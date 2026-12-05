@@ -52,8 +52,10 @@ pub enum HookEvent {
     TurnEnd,
     PermissionRequested,
     /// A review, review comment or conversation comment arrived on a pull request bound to the
-    /// session. Raised by the daemon from its own poll, observer only, and its payload names the
-    /// comments (ids, kinds, logins) without their text.
+    /// session whose auto-fix switch is on, with `address_review` among the responders. Raised by
+    /// the daemon from its own poll once per comment (a comment whose permission lookup failed is
+    /// told of at the pass that succeeds), observer only; the payload names the comments (ids,
+    /// kinds, logins) without their text.
     GithubPrReview,
 }
 

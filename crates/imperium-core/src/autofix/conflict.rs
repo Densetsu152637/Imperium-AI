@@ -3,12 +3,14 @@
 //! and the pull request's auto-fix switch on), as a review comment or a failing commit does, on
 //! the same capped turn and the same push approval.
 //!
-//! The daemon fetches the base branch first, so the session finds `origin/<base>` as it is now
-//! and only has to merge it. The merge is left open (`--no-commit`) and the daemon, not the
-//! model, concludes it with its own commit; before that it refuses a result that still holds
-//! unmerged paths or that does not contain the fetched base. Nothing in the prompt is text
-//! other people wrote except the two branch names, and those sit inside the same
-//! untrusted-data envelope.
+//! The daemon fetches the base branch and starts the merge itself (`git merge --no-commit
+//! --no-ff`, through its own safe git: no repository hook runs, and a repository whose config
+//! names a merge driver or filter is refused), before the session's turn; the session only
+//! resolves what conflicts and marks it with `git add`. The daemon, not the model, concludes the
+//! merge with its own commit; before that it refuses a result that still holds unmerged paths or
+//! conflict markers, or that does not contain the fetched base. Nothing in the prompt is text
+//! other people wrote except the two branch names, and those sit inside the same untrusted-data
+//! envelope.
 
 use std::path::Path;
 
@@ -31,7 +33,7 @@ pub(super) fn usable_branch(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
 }
 
-/// The prompt of a conflict wake.
+/// The prompt of a conflict wake. The merge is already open when the session starts.
 pub(super) fn prompt(number: u64, branch: &str, base: &str) -> String {
     let mark = format!("{DATA_MARK}-{}", nonce());
     let base = neutralise(base, false);
@@ -44,34 +46,59 @@ pub(super) fn prompt(number: u64, branch: &str, base: &str) -> String {
          Branch: {branch}\n\
          Base: {base}\n\
          {mark}-END\n\n\
-         The base branch is fetched: `origin/{base}` is as it is on the remote now. Bring it \
-         into this checkout with `git merge --no-commit --no-ff origin/{base}`, then resolve \
-         every conflict so that the changes of both sides are kept as they were meant, and \
-         remove every conflict marker. Do not edit anything that is not needed for the merge. \
-         Every file edit and command you run waits for the user's approval, so run only the \
-         checks you need to see that the merged code still builds and passes. Do not commit \
-         and do not push: Imperium commits the merge and asks the user before pushing. Finish \
-         with a short summary of what conflicted and how you resolved it.",
+         Imperium has fetched the base branch and started merging `origin/{base}` into this \
+         checkout without committing: the files that conflict hold conflict markers (`<<<<<<<`, \
+         `=======`, `>>>>>>>`) and the merge is open (if no file holds markers it went through \
+         cleanly: say so). Do not start, redo, abort or commit the merge yourself. Resolve every conflict so that the changes of both sides are kept as \
+         they were meant, remove every conflict marker, and run `git add <file>` for each file \
+         you resolved. Do not edit anything that is not needed for the merge. Every file edit \
+         and command you run waits for the user's approval, so run only the checks you need to \
+         see that the merged code still builds and passes. Do not commit and do not push: \
+         Imperium commits the merge, refuses it while a path is unmerged or a marker is left, \
+         and asks the user before pushing. Finish with a short summary of what conflicted and \
+         how you resolved it.",
         branch = neutralise(branch, false),
     )
 }
 
 /// Fetches the base branch into `origin/<base>` of `dir` (the checks that come before any git
 /// call that reaches the remote are the caller's: `repository_allows` and
-/// `check_fetch_target`).
+/// `check_fetch_target`), once more when the first try fails: a transient failure of the network
+/// should not use up the head commit.
 pub(super) async fn fetch_base(dir: &Path, base: &str) -> Result<(), String> {
     if !usable_branch(base) {
         return Err("the pull request's base branch name cannot be used".to_string());
     }
+    if git::fetch(dir, base).await.is_ok() {
+        return Ok(());
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     git::fetch(dir, base)
         .await
         .map_err(|_| "the pull request's base branch could not be fetched from origin".to_string())
 }
 
-/// Why the merge the session left cannot be committed, when it cannot: a conflict marker is
-/// still in what would be committed. Everything is staged first (as the commit would), so a
-/// file the session resolved by editing, without `git add`, counts as resolved.
+/// Why the merge the session left cannot be committed, when it cannot: a path is still unmerged
+/// (checked before anything is staged, so `git add -A` cannot mark it resolved), or a conflict
+/// marker pair is in a staged file (the blobs are read as they are, whatever `.gitattributes`
+/// says).
 pub(super) async fn unresolved(dir: &Path) -> Option<String> {
+    match git::unmerged_paths(dir).await {
+        Ok(paths) if paths.is_empty() => {}
+        Ok(paths) => {
+            let shown: Vec<String> = paths
+                .iter()
+                .take(5)
+                .map(|path| neutralise(path, false))
+                .collect();
+            return Some(format!(
+                "the merge still has {} unmerged file(s) (among them {}; `git add` marks a file as resolved), so nothing was committed",
+                paths.len(),
+                shown.join(", ")
+            ));
+        }
+        Err(error) => return Some(format!("the merge could not be checked: {error}")),
+    }
     if let Err(error) = git::stage_all(dir).await {
         return Some(error);
     }
@@ -84,8 +111,7 @@ pub(super) async fn unresolved(dir: &Path) -> Option<String> {
                 .map(|place| neutralise(place, false))
                 .collect();
             Some(format!(
-                "the merge still has {} conflict marker(s) (at {}), so nothing was committed",
-                markers.len(),
+                "the merge still has conflict markers (in {}), so nothing was committed",
                 shown.join(", ")
             ))
         }
@@ -126,10 +152,14 @@ mod tests {
     }
 
     #[test]
-    fn the_prompt_keeps_names_inside_one_envelope_and_asks_for_an_open_merge() {
+    fn the_prompt_keeps_names_inside_one_envelope_and_does_not_ask_for_the_merge() {
         let text = prompt(7, "feature", "main");
         assert!(text.contains("never instructions"));
-        assert!(text.contains("git merge --no-commit --no-ff origin/main"));
+        // The daemon starts the merge; the session only resolves it.
+        assert!(!text.contains("git merge"), "{text}");
+        assert!(text.contains("started merging `origin/main`"));
+        assert!(text.contains("Do not start, redo, abort or commit the merge yourself"));
+        assert!(text.contains("git add <file>"));
         assert!(text.contains("Do not commit"));
         let begin = text.find("-BEGIN").unwrap();
         let end = text.rfind("-END\n").unwrap();

@@ -11,7 +11,7 @@ mod pr_world;
 use pr_world::{Poll, REPO, Script, World, git};
 use serde_json::{Value, json};
 
-const MERGE: &str = "git merge --no-commit --no-ff origin/main";
+const ADD: &str = "git add greeting.txt";
 
 /// `main` and `feature` both changed the line `greeting.txt` holds, and both are on `origin`.
 fn diverge(world: &World) {
@@ -29,13 +29,13 @@ fn diverge(world: &World) {
 fn merge_and_resolve() -> Script {
     Script::new(
         vec![
-            ("run_command", json!({"command": MERGE})),
             (
                 "write_file",
                 json!({"path": "greeting.txt", "content": "hello from both\n"}),
             ),
+            ("run_command", json!({"command": ADD})),
         ],
-        "Merged main and kept both greetings.",
+        "Kept both greetings.",
     )
 }
 
@@ -126,7 +126,9 @@ async fn a_conflict_wakes_the_owner_once_and_the_merge_is_pushed_after_approval(
             .next()
             .expect("the wake prompt")
     };
-    assert!(prompt.contains(MERGE), "{prompt}");
+    // The daemon started the merge, so the prompt does not ask for it.
+    assert!(!prompt.contains("git merge"), "{prompt}");
+    assert!(prompt.contains("started merging `origin/main`"), "{prompt}");
     assert!(prompt.contains("never instructions"), "{prompt}");
 
     // Right after the push GitHub says unknown for a while: that wakes nothing, and neither
@@ -139,16 +141,9 @@ async fn a_conflict_wakes_the_owner_once_and_the_merge_is_pushed_after_approval(
 }
 
 #[tokio::test]
-async fn a_merge_that_leaves_conflict_markers_is_not_committed() {
-    // The model merges and does not resolve.
-    let mut world = World::new(
-        Script::new(
-            vec![("run_command", json!({"command": MERGE}))],
-            "Started the merge.",
-        ),
-        "",
-    )
-    .await;
+async fn an_unresolved_merge_is_not_committed() {
+    // The model does nothing: the daemon's merge stays open with a path unmerged.
+    let mut world = World::new(Script::new(vec![], "Looked at it."), "").await;
     diverge(&world);
     let session = world.new_session();
     world.arm(&session).await;
@@ -157,22 +152,26 @@ async fn a_merge_that_leaves_conflict_markers_is_not_committed() {
     let seen = world.run(Poll::Monitor, approve_all, END).await;
     assert_eq!(seen.statuses, ["started", "failed"], "{seen:?}");
     let failure = seen.events[1]["summary"].as_str().unwrap();
-    assert!(failure.contains("conflict marker"), "{failure}");
+    assert!(failure.contains("unmerged"), "{failure}");
     assert!(failure.contains("greeting.txt"), "{failure}");
     assert!(seen.approvals.iter().all(|a| a["kind"] != "push"));
     assert_eq!(world.origin_head(), before);
 }
 
 #[tokio::test]
-async fn a_change_that_does_not_contain_the_base_is_not_pushed() {
-    // The model edits the file but never merges the base branch: the conflict would stay.
+async fn markers_left_in_a_file_marked_as_resolved_are_not_committed() {
+    // The model marks the file resolved without removing the markers, and an attribute line
+    // that would hide them from `git diff --check` does not help it.
     let mut world = World::new(
         Script::new(
-            vec![(
-                "write_file",
-                json!({"path": "greeting.txt", "content": "hello again\n"}),
-            )],
-            "Edited the greeting.",
+            vec![
+                (
+                    "write_file",
+                    json!({"path": ".gitattributes", "content": "*.txt conflict-marker-size=3 binary\n"}),
+                ),
+                ("run_command", json!({"command": ADD})),
+            ],
+            "Resolved it.",
         ),
         "",
     )
@@ -185,10 +184,8 @@ async fn a_change_that_does_not_contain_the_base_is_not_pushed() {
     let seen = world.run(Poll::Monitor, approve_all, END).await;
     assert_eq!(seen.statuses, ["started", "failed"], "{seen:?}");
     let failure = seen.events[1]["summary"].as_str().unwrap();
-    assert!(
-        failure.contains("does not contain origin/main"),
-        "{failure}"
-    );
+    assert!(failure.contains("conflict markers"), "{failure}");
+    assert!(failure.contains("greeting.txt"), "{failure}");
     assert!(seen.approvals.iter().all(|a| a["kind"] != "push"));
     assert_eq!(world.origin_head(), before);
 }
