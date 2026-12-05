@@ -26,9 +26,8 @@ use std::sync::{Arc, Mutex};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use chacha20poly1305::aead::rand_core::RngCore;
-use chacha20poly1305::aead::{Aead, OsRng, Payload};
-use chacha20poly1305::{Key, KeyInit, XChaCha20Poly1305, XNonce};
+use chacha20poly1305::aead::{Aead, Payload};
+use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use zeroize::Zeroizing;
 
 use crate::paths::Paths;
@@ -305,9 +304,11 @@ impl FileSecrets {
         }
         let key = self.key_for(&envelope.kdf, false)?;
         let aad = Envelope::associated_data(envelope.version, &envelope.kdf);
-        let plain = XChaCha20Poly1305::new(Key::from_slice(&key[..]))
+        let plain = XChaCha20Poly1305::new_from_slice(&key[..])
+            .map_err(|_| file_error("the secret file's key is the wrong length"))?
             .decrypt(
-                XNonce::from_slice(&nonce),
+                &XNonce::try_from(&nonce[..])
+                    .map_err(|_| file_error("the secret file's nonce is the wrong length"))?,
                 Payload {
                     msg: &ciphertext,
                     aad: &aad,
@@ -343,11 +344,13 @@ impl FileSecrets {
         );
         // A fresh random nonce per write; 192 bits make a repeat negligible.
         let mut nonce = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce);
+        fill_random(&mut nonce)?;
         let aad = Envelope::associated_data(FORMAT_VERSION, &kdf);
-        let ciphertext = XChaCha20Poly1305::new(Key::from_slice(&key[..]))
+        let ciphertext = XChaCha20Poly1305::new_from_slice(&key[..])
+            .map_err(|_| file_error("the secret file's key is the wrong length"))?
             .encrypt(
-                XNonce::from_slice(&nonce),
+                &XNonce::try_from(&nonce[..])
+                    .map_err(|_| file_error("the secret file's nonce is the wrong length"))?,
                 Payload {
                     msg: &plain,
                     aad: &aad,
@@ -380,7 +383,7 @@ impl FileSecrets {
             KeySource::KeyFile(_) => KdfHeader::Keyfile,
             KeySource::Passphrase(_) => {
                 let mut salt = [0u8; SALT_LEN];
-                OsRng.fill_bytes(&mut salt);
+                fill_random(&mut salt)?;
                 KdfHeader::Argon2id {
                     salt: BASE64.encode(salt),
                     cost: self.cost,
@@ -503,7 +506,7 @@ fn read_key_file(path: &Path, may_create: bool) -> Result<Zeroizing<[u8; KEY_LEN
         ))),
         None => {
             let mut key = Zeroizing::new([0u8; KEY_LEN]);
-            OsRng.fill_bytes(&mut key[..]);
+            fill_random(&mut key[..])?;
             if let Some(parent) = path.parent() {
                 create_private_dir(parent)?;
             }
@@ -616,7 +619,7 @@ fn open_private(path: &Path) -> std::io::Result<fs::File> {
 /// syncs the folder so the rename survives a crash.
 fn write_private_atomically(path: &Path, bytes: &[u8]) -> Result<(), SecretError> {
     let mut suffix = [0u8; 8];
-    OsRng.fill_bytes(&mut suffix);
+    fill_random(&mut suffix)?;
     let suffix: String = suffix.iter().map(|byte| format!("{byte:02x}")).collect();
     let temp = path.with_extension(format!("{suffix}.tmp"));
     let write = || -> std::io::Result<()> {
@@ -657,6 +660,12 @@ fn decode(text: &str, what: &str) -> Result<Vec<u8>, SecretError> {
     BASE64
         .decode(text)
         .map_err(|_| file_error(format!("the secret file's {what} is not valid base64")))
+}
+
+/// Fills `buffer` from the operating system's random source.
+fn fill_random(buffer: &mut [u8]) -> Result<(), SecretError> {
+    getrandom::fill(buffer)
+        .map_err(|error| file_error(format!("the system's random source failed: {error}")))
 }
 
 fn file_error(message: impl Into<String>) -> SecretError {

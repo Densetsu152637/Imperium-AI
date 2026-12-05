@@ -301,7 +301,7 @@ fn hunks(old: &str, new: &str) -> Vec<Hunk> {
     hunks_of(&TextDiff::configure().diff_lines(old, new))
 }
 
-fn hunks_of(diff: &TextDiff<'_, '_, '_, str>) -> Vec<Hunk> {
+fn hunks_of(diff: &TextDiff<'_, '_, str>) -> Vec<Hunk> {
     diff.grouped_ops(CONTEXT)
         .into_iter()
         .filter_map(|group| {
@@ -458,7 +458,8 @@ fn apply_hunk(
         .into_iter()
         .find(|hunk| hunk_id(path, hunk) == id)
         .ok_or("that hunk has changed since it was shown; review the file again")?;
-    let (old_lines, new_lines) = (diff.old_slices(), diff.new_slices());
+    let old_lines: Vec<&str> = diff.iter_old_slices().collect();
+    let new_lines: Vec<&str> = diff.iter_new_slices().collect();
     let parts: [&[&str]; 3] = match action {
         ReviewAction::Accept => [
             &old_lines[..found.old.start],

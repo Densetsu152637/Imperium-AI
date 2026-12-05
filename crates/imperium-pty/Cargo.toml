@@ -29,7 +29,7 @@ signal-hook = "0.4.6"
 # The System32 folder from SHGetKnownFolderPath through dirs-sys's safe wrapper (as imperium-core
 # does), so `taskkill` is never found through an environment variable or the search path.
 dirs-sys = "0.5.0"
-windows-sys = { version = "0.101.0", features = ["Win32_UI_Shell"] }
+windows-sys = { version = "0.61.2", features = ["Win32_UI_Shell"] }
 # The terminal's processes run in a Job Object that kills every process in it when closed.
 win32job = "2.1.0"
 

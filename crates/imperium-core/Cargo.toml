@@ -83,7 +83,7 @@ imperium-script = { version = "0.2.0", path = "../imperium-script" }
 # Check 7 of plugin approvals: the per-machine Program Files folder from
 # SHGetKnownFolderPath(FOLDERID_ProgramFiles) through dirs-sys's safe wrapper.
 dirs-sys = "0.5.0"
-windows-sys = { version = "0.101.0", features = ["Win32_UI_Shell"] }
+windows-sys = { version = "0.61.2", features = ["Win32_UI_Shell"] }
 # The daemon puts itself in a kill-on-close job, so its children end with it however it dies.
 win32job = "2.1.0"
 # The `pwsh.exe` that PowerShell's installer registered under App Paths (`terminal/shell.rs`).
