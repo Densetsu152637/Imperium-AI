@@ -5,10 +5,10 @@ local runtimes (llama.cpp, vLLM) and any hosted endpoint, delegates work across 
 models in parallel, and exposes everything — tokens, throughput, cost, hardware — to a
 React interface that users can restyle, extend, or replace.
 
-> **Status:** under active development on the `experimental` branch (about 150 merged pull
-> requests). The core, CLI, and desktop app run today; installers ship on the experimental
-> release channel. Features still being built are listed under [In progress](#in-progress).
-> The full design lives in [`docs/`](docs/README.md).
+> **Status:** under active development on the `experimental` branch. The core, CLI, and
+> desktop app run today; installers ship on the experimental release channel. Features that
+> are only partly built are listed under [In progress](#in-progress). The design documents
+> live in [`docs/`](docs/README.md).
 
 ## What makes it different
 
@@ -60,18 +60,30 @@ React interface that users can restyle, extend, or replace.
 - **Desktop:** tiling, detachable panels and saved layouts, command palette, session search,
   attachments and push-to-talk, native notifications, self-update on main and experimental
   channels, and the Nursery: moddable pixel pets that act out what agents are doing.
+- **Terminal and code mode:** terminal panes in the desktop app, and a code mode in which an
+  agent writes a script that calls tools inside a confined worker process.
+- **Headless runs:** `imperium run --headless` drives the agent loop without the app; headless
+  runs never start a process on the host outside a throwaway sandbox.
 - **Phone:** pair a phone to follow, steer, and approve sessions through a scoped web app.
 - **Platforms:** installers for Windows, macOS, and Linux built in CI.
 
 ## In progress
 
-- Training the default root agent ("Emperor") towards the working style of frontier agents.
-- Richer persistent-agent behaviour and project automation.
-- Hook and mod extras, policy-pack updates, and an Imperium MCP server.
-- Session sharing and sync (designed, not built), more web and browser tooling, and desktop gaps
-  such as rebindable shortcuts.
+Built in part, and not yet complete:
 
-See the [roadmap](docs/12-roadmap.md) for the full list.
+- **Ratio harnesses.** The Emperor (root), Consul (critic) and worker harnesses are Ratio
+  packages in [`harnesses/`](harnesses/README.md). Consul runs through the agent loop with
+  `imperium run --harness`; the Emperor and worker loops are not wired in yet. They are meant
+  to run over one local model, Princeps, which is not released.
+- **Local NCM runtime.** `ncm-server` is supported alongside llama.cpp and vLLM, with no
+  published model weights yet.
+- **Imperium Cloud.** The client has the `imperium` endpoint kind, sign-in, key handling and
+  gates, tested against a fake gateway. The hosted service is not part of this repository.
+- **Code mode, terminal panes and sandboxing.** The first stages are in; further
+  confinement and resource caps are still being added.
+- **Persistent agents and project automation.** Schedules, initiative and memory work; richer
+  behaviour is still being fleshed out.
+- **Web and browser tooling**, which is still being extended.
 
 ## Install
 
