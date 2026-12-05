@@ -38,11 +38,11 @@ imperium-policy = { version = "0.2.0", path = "../imperium-policy" }
 imperium-tools = { version = "0.2.0", path = "../imperium-tools" }
 imperium-web = { version = "0.2.0", path = "../imperium-web" }
 imperium-workflow = { version = "0.2.0", path = "../imperium-workflow" }
-notify-rust = "4.18.2"
+notify-rust = "4.19.0"
 reqwest = { version = "0.13.5", features = ["json", "stream"] }
 serde = "1.0.229"
 serde_json = "1.0.154"
-similar = "2.7.0"
+similar = "3.2.1"
 sha2 = "0.11.1"
 sysinfo = { version = "0.38.4", default-features = false, features = ["system"] }
 thiserror = "2.0.21"
@@ -83,9 +83,9 @@ imperium-script = { version = "0.2.0", path = "../imperium-script" }
 # Check 7 of plugin approvals: the per-machine Program Files folder from
 # SHGetKnownFolderPath(FOLDERID_ProgramFiles) through dirs-sys's safe wrapper.
 dirs-sys = "0.5.0"
-windows-sys = { version = "0.61.2", features = ["Win32_UI_Shell"] }
+windows-sys = { version = "0.101.0", features = ["Win32_UI_Shell"] }
 # The daemon puts itself in a kill-on-close job, so its children end with it however it dies.
-win32job = "2.0.3"
+win32job = "2.1.0"
 # The `pwsh.exe` that PowerShell's installer registered under App Paths (`terminal/shell.rs`).
 winreg = "0.56.0"
 
