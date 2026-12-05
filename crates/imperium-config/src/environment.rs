@@ -151,6 +151,8 @@ pub struct EnvironmentConfig {
     routing_rules: Vec<RoutingRule>,
     budgets: Vec<Budget>,
     ratio_enabled: Option<bool>,
+    /// The `[limits]` table as written; checked leaf by leaf against the user's caps.
+    limits: Option<Table>,
     refused: Vec<String>,
 }
 
@@ -259,6 +261,7 @@ impl EnvironmentConfig {
         self.apply_routing(base, &mut out);
         self.apply_budgets(&mut out);
         self.apply_ratio(base, &mut out);
+        self.apply_limits(base, &mut out);
         if let Err(error) = out.settings.validate() {
             // Narrowing cannot make the settings inconsistent on its own, but the user's own
             // might be; never start a session on settings that do not hold together.
@@ -480,6 +483,22 @@ impl EnvironmentConfig {
         }
     }
 
+    /// `[limits]` narrows: each leaf no wider than the user's own caps applies, and a wider one
+    /// is refused (a repository cannot raise a cap or turn protection down).
+    fn apply_limits(&self, base: &Settings, out: &mut EnvironmentSettings) {
+        let Some(requested) = &self.limits else {
+            return;
+        };
+        let (accepted, refused) = base
+            .limits
+            .narrow(requested, crate::ram_for(base.hardware.ram_mb));
+        out.refused.extend(refused);
+        if !accepted.is_empty() {
+            out.settings.limits = base.limits.with(&accepted);
+            out.applied.extend(crate::limits::leaves(&accepted));
+        }
+    }
+
     fn apply_budgets(&self, out: &mut EnvironmentSettings) {
         for budget in &self.budgets {
             out.applied.push(format!("budgets: {}", budget.id));
@@ -517,6 +536,9 @@ impl EnvironmentConfig {
         }
         if let Some(budgets) = self.section(&mut table, "budgets") {
             self.read_budgets(budgets);
+        }
+        if let Some(limits) = self.section(&mut table, "limits") {
+            self.limits = Some(limits);
         }
         if let Some(mut ratio) = self.section(&mut table, "ratio") {
             if let Some(value) = ratio.remove("enabled") {
@@ -929,6 +951,46 @@ mod tests {
 
     fn quoted(dir: &tempfile::TempDir) -> String {
         dir.path().display().to_string().replace('\\', "/")
+    }
+
+    /// A project's `[limits]` can lower a cap, never raise one or turn protection down.
+    #[test]
+    fn a_project_can_only_lower_the_caps() {
+        let asks = project(&[(
+            "config.toml",
+            "[limits]
+commands.memory_mb = 1024
+mcp.memory_mb = 999999
+mode = \"off\"
+             watchdog.enabled = false
+[limits.environments.env1.commands]
+memory_mb = 999999",
+        )]);
+        let out = applied(
+            &asks,
+            "[limits]
+commands.memory_mb = 4096",
+        );
+        assert_eq!(
+            out.settings.limits.commands.memory_mb,
+            crate::Cap::Value(1024),
+            "lower is taken"
+        );
+        assert_eq!(out.settings.limits.mcp.memory_mb, crate::Cap::Auto);
+        assert_eq!(out.settings.limits.mode, crate::LimitMode::Enforce);
+        assert!(out.settings.limits.watchdog.enabled);
+        assert!(out.settings.limits.environments.is_empty());
+        assert_eq!(
+            out.applied
+                .iter()
+                .filter(|line| line.starts_with("limits."))
+                .count(),
+            1,
+            "{:?}",
+            out.applied
+        );
+        assert_eq!(out.refused.len(), 4, "{:?}", out.refused);
+        assert!(out.refused.iter().all(|line| line.starts_with("limits.")));
     }
 
     /// `ratio.enabled` from an environment may only turn it off; its other `[ratio]` keys and
