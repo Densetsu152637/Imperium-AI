@@ -28,6 +28,10 @@ fn daemon(home: &Path, args: &[&str], envs: &[(&str, &str)]) -> Child {
         .args(args)
         .env("IMPERIUM_HOME", home)
         .env_remove("IMPERIUM_CGROUP_ROOT")
+        // No user bus: a runner with a systemd user manager would otherwise find a scope first
+        // (the order is: its own cgroup, a scope, the configured root).
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
