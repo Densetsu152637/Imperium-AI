@@ -4,7 +4,7 @@ meta {
   description: "Emperor, Imperium's root agent: the standard loop with stated goals, a Consul-gated plan and final diff, bounded briefs, checked results and an impasse rule",
 }
 
-// Design: Imperium-Research docs/emperor-consul-harnesses/design.md, "Emperor". Emperor stays
+// Emperor stays
 // close to `std:default` (Ratio spec chapter 08) so it remains predictable and comparable with the
 // stock loop in eval H1; it adds the seven steps of the design. Steps 1, 2, 3 and the stopping half
 // of 7 are the model's, taught by the role text; steps 4, 5, 6 and the impasse half of 7 are
@@ -286,7 +286,7 @@ fn stopped(s: GateStop) -> Str {
 }
 
 /// Tools whose calls change files and whose own arguments give the change (Imperium's `edit_file`
-/// and `write_file` schemas). Ratio v0.5.1 has no engine read of a turn's changes, so the final-diff
+/// and `write_file` schemas). Ratio v0.5.2 has no engine read of a turn's changes, so the final-diff
 /// gate covers these direct edits only. Other calls that can change files are named in the open
 /// risks as not reviewed (`changes_unseen`).
 pub const EDIT_TOOLS = ["edit_file", "write_file"]

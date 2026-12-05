@@ -4,7 +4,7 @@ meta {
   description: "Quaestor, Imperium's data and audit subagent: answers quantitative questions with tools, recomputes every reported figure, and reports what the work cost",
 }
 
-// Design: Imperium-Research docs/emperor-consul-harnesses/worker-harnesses.md. The model proposes
+// The model proposes
 // queries and copies out the arithmetic behind its answer; Ratio recomputes that arithmetic, so a
 // reported number never rests on the model's word. Every report ends with the frame's spend, the
 // audit half of the role.
