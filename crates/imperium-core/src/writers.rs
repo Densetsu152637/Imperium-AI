@@ -751,11 +751,20 @@ mod tests {
         // A legitimate driver, as repositories set them: keep our side.
         set(&top, &["config", "merge.ours.driver", "true"]);
 
-        let Merge::Unknown(why) = merge_check(&top, "main", "other") else {
-            panic!("the merge check cannot run the repository's merge driver");
-        };
+        // The driver (`true`, which keeps our side) would make the merge clean, so it never
+        // runs. Older git fails the merge on the emptied driver ("cannot spawn"), which the
+        // report names; newer git takes an empty driver as none and merges as text.
+        match merge_check(&top, "main", "other") {
+            Merge::Unknown(why) => {
+                assert!(why.contains("merge driver merge.ours.driver"), "{why}");
+                assert!(why.contains("does not run"), "{why}");
+            }
+            Merge::Conflicts(files) => assert_eq!(files, ["a.txt"]),
+            Merge::Clean => panic!("the repository's merge driver ran"),
+        }
+        // The message names each driver.
+        let why = merge_driver_refusal(&["merge.ours.driver".to_string()]);
         assert!(why.contains("merge driver merge.ours.driver"), "{why}");
-        assert!(why.contains("does not run"), "{why}");
 
         // Without the driver the same merge is an ordinary conflict.
         set(&top, &["config", "--unset", "merge.ours.driver"]);
