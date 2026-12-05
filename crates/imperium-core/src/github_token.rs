@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use imperium_config::{GITHUB_TOKEN_SECRET, GithubTokenSource, SecretName, SecretStore};
 use imperium_github::{
     DaemonGitHub, GhAuthToken, GhCli, HttpGitHub, Secret, TokenFuture, TokenSource,
 };
@@ -88,10 +89,50 @@ impl TokenSource for GhThenEnv {
     }
 }
 
+/// The token in the secret [`GITHUB_TOKEN_SECRET`] (`github.token`), read from the secret store
+/// at each request, so replacing the Docker secret file and restarting the stack is enough.
+/// `github.token_source = "secret"` uses only this source: no `gh` login and no `GH_TOKEN` or
+/// `GITHUB_TOKEN` is consulted. Errors name the secret and never hold a value.
+pub struct SecretToken {
+    secrets: Arc<dyn SecretStore>,
+}
+
+impl SecretToken {
+    pub fn new(secrets: Arc<dyn SecretStore>) -> Self {
+        Self { secrets }
+    }
+}
+
+impl TokenSource for SecretToken {
+    fn token(&self) -> TokenFuture<'_> {
+        Box::pin(async move {
+            let name = GITHUB_TOKEN_SECRET
+                .parse::<SecretName>()
+                .map_err(|error| error.to_string())?;
+            match self.secrets.load(&name) {
+                Ok(Some(value)) if !value.trim().is_empty() => Ok(Secret::new(value.trim())),
+                Ok(_) => Err(format!(
+                    "no GitHub token: add the secret `{GITHUB_TOKEN_SECRET}` (on a server, the Docker secret file of that name) and restart"
+                )),
+                // `SecretError`'s text names the secret and the reason, never the content.
+                Err(error) => Err(format!("could not read the GitHub token: {error}")),
+            }
+        })
+    }
+}
+
 /// What the daemon uses: pull-request data over `https://api.github.com` with the token from
-/// [`GhThenEnv`], and `gh` for failed-check logs.
-pub fn daemon_github() -> Result<DaemonGitHub, String> {
-    let api = HttpGitHub::api(Arc::new(GhThenEnv::standard()))?;
+/// `source` ([`GhThenEnv`] for `gh`, [`SecretToken`] for `secret`), and `gh` for failed-check
+/// logs.
+pub fn daemon_github(
+    source: GithubTokenSource,
+    secrets: Arc<dyn SecretStore>,
+) -> Result<DaemonGitHub, String> {
+    let tokens: Arc<dyn TokenSource> = match source {
+        GithubTokenSource::Gh => Arc::new(GhThenEnv::standard()),
+        GithubTokenSource::Secret => Arc::new(SecretToken::new(secrets)),
+    };
+    let api = HttpGitHub::api(tokens)?;
     Ok(DaemonGitHub::new(Arc::new(api), Arc::new(GhCli)))
 }
 
@@ -115,6 +156,51 @@ mod tests {
                 .find(|(key, _)| *key == name)
                 .map(|(_, value)| (*value).to_string())
         })
+    }
+
+    /// The `secret` source reads `github.token` from the store, and nothing else: not `gh`, not
+    /// the environment, and an error never holds a value.
+    #[tokio::test]
+    async fn the_secret_source_reads_the_github_token_secret_and_leaks_nothing() {
+        use imperium_config::{DirectorySecrets, MemorySecrets};
+        let sentinel = "ghp_SENTINEL0123456789abcdef";
+        let store = Arc::new(MemorySecrets::new());
+        let source = SecretToken::new(store.clone());
+        let missing = source.token().await.err().unwrap();
+        assert!(missing.contains("github.token"), "{missing}");
+        store
+            .store(
+                &GITHUB_TOKEN_SECRET.parse().unwrap(),
+                &format!(
+                    "{sentinel}
+"
+                ),
+            )
+            .unwrap();
+        assert_eq!(source.token().await.unwrap().expose(), sentinel);
+
+        // From a folder of Docker secrets: the file, one trailing newline trimmed.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("github.token"),
+            format!(
+                "{sentinel}
+"
+            ),
+        )
+        .unwrap();
+        let docker = SecretToken::new(Arc::new(DirectorySecrets::new(dir.path())));
+        assert_eq!(docker.token().await.unwrap().expose(), sentinel);
+        // A file over the cap is an error that names the secret and not the content.
+        std::fs::write(
+            dir.path().join("github.token"),
+            format!("{sentinel}{}", "x".repeat(70_000)),
+        )
+        .unwrap();
+        let refused = docker.token().await.err().unwrap();
+        assert!(refused.contains("github.token"), "{refused}");
+        assert!(!refused.contains(sentinel), "{refused}");
+        assert!(!refused.contains("xxxxxxxx"), "{refused}");
     }
 
     #[tokio::test]

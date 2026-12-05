@@ -25,3 +25,52 @@ fn a_server_refuses_to_set_up_vllm_in_docker() {
     // Nothing was set up.
     assert!(!home.path().join("data").join("vllm").exists());
 }
+
+/// `imperium secret set|delete` follows the daemon's store: with Docker secrets it fails before
+/// reading a value, names the secret and nothing else, and writes nowhere (not the folder, the
+/// data folder or the encrypted file).
+#[test]
+fn secret_commands_are_refused_when_secrets_are_docker_secrets() {
+    use std::io::Write;
+    let home = tempfile::tempdir().unwrap();
+    let secrets = tempfile::tempdir().unwrap();
+    std::fs::write(secrets.path().join("kept"), "kept-value\n").unwrap();
+    let value = "sentinel-secret-value";
+    for args in [["secret", "set", "kept"], ["secret", "delete", "kept"]] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_imperium"))
+            .env("IMPERIUM_HOME", home.path())
+            .env("IMPERIUM_SECRETS__STORE", "directory")
+            .env("IMPERIUM_SECRETS__DIRECTORY", secrets.path())
+            .env("IMPERIUM_NO_DAEMON_SPAWN", "1")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the imperium binary runs");
+        let _ = child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{value}\n").as_bytes());
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("Docker secrets") && stderr.contains("`kept`"),
+            "{args:?}: {stderr}"
+        );
+        assert!(!stderr.contains(value) && !stdout.contains(value));
+    }
+    // Nothing changed anywhere.
+    assert_eq!(
+        std::fs::read_to_string(secrets.path().join("kept")).unwrap(),
+        "kept-value\n"
+    );
+    assert_eq!(std::fs::read_dir(secrets.path()).unwrap().count(), 1);
+    for stray in ["secrets.enc", "secrets.key"] {
+        assert!(!home.path().join("data").join(stray).exists(), "{stray}");
+        assert!(!home.path().join("config").join(stray).exists(), "{stray}");
+    }
+}

@@ -345,7 +345,11 @@ fn read_layers(
     }
     let app = paths.app_models_file();
     match Layer::from_file(&app, Source::App(app.clone())) {
-        Ok(layer) => layers.extend(layer.map(|layer| without_environment_only(layer, warnings))),
+        Ok(layer) => {
+            layers.extend(layer.map(|layer| {
+                without_user_only(without_environment_only(layer, warnings), warnings)
+            }))
+        }
         Err(error @ ConfigError::Parse { .. }) => {
             warnings.push(format!("ignored the app settings file: {error}"));
         }
@@ -408,18 +412,54 @@ pub fn replace_app_layer(mut layers: Vec<Layer>, file: PathBuf, table: Table) ->
 /// The server image sets it in the environment.
 pub(crate) const ENVIRONMENT_ONLY_SETTINGS: &[&str] = &["daemon.server"];
 
+/// Settings read only from the user's own `config.toml` and the environment, never from the app
+/// settings file (which the desktop app and `config.set` write, and an agent's command can reach)
+/// or a project's files (which are not layers at all): where secrets are kept and where the
+/// GitHub token comes from.
+pub(crate) const USER_ONLY_SETTINGS: &[&str] =
+    &["secrets.store", "secrets.directory", "github.token_source"];
+
+/// `layer` without the [`USER_ONLY_SETTINGS`], each one it held named in `warnings`.
+fn without_user_only(layer: Layer, warnings: &mut Vec<String>) -> Layer {
+    without_keys(
+        layer,
+        USER_ONLY_SETTINGS,
+        |_| "read only from your own config.toml and the environment".to_string(),
+        warnings,
+    )
+}
+
 /// `layer` without the [`ENVIRONMENT_ONLY_SETTINGS`], each one it held named in `warnings`.
-fn without_environment_only(mut layer: Layer, warnings: &mut Vec<String>) -> Layer {
-    for key in ENVIRONMENT_ONLY_SETTINGS {
+fn without_environment_only(layer: Layer, warnings: &mut Vec<String>) -> Layer {
+    without_keys(
+        layer,
+        ENVIRONMENT_ONLY_SETTINGS,
+        |key| {
+            format!(
+                "read only from the environment (IMPERIUM_{}), never from a file",
+                key.to_ascii_uppercase().replace('.', "__")
+            )
+        },
+        warnings,
+    )
+}
+
+fn without_keys(
+    mut layer: Layer,
+    keys: &[&str],
+    why: impl Fn(&str) -> String,
+    warnings: &mut Vec<String>,
+) -> Layer {
+    for key in keys {
         let (path, leaf) = key.rsplit_once('.').expect("a dotted key");
         let parts: Vec<&str> = path.split('.').collect();
         if let Some(table) = section_mut(&mut layer.table, &parts)
             && table.remove(leaf).is_some()
         {
             warnings.push(format!(
-                "{}: ignored {key}: it is read only from the environment (IMPERIUM_{}), never                  from a file",
+                "{}: ignored {key}: it is {}",
                 layer.source,
-                key.to_ascii_uppercase().replace('.', "__")
+                why(key)
             ));
         }
     }
