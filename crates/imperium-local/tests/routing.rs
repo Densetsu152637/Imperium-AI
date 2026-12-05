@@ -9,13 +9,15 @@ use std::time::Duration;
 use axum::Router;
 use axum::routing::post;
 use futures_util::StreamExt;
+use imperium_api::LocalModels;
+use imperium_api::Pricing;
 use imperium_config::{LlamaCppSettings, Location, Preference, RoutingSettings, Tier};
-use imperium_engine::{CatalogModel, LocalModels, ResolvedModel, Session, SessionConfig};
+use imperium_engine::{CatalogModel, ResolvedModel, Session, SessionConfig};
 use imperium_local::gguf::GgufInfo;
 use imperium_local::hardware::{Gpu, Hardware};
 use imperium_local::scan::LocalModel;
 use imperium_local::supervisor::{LaunchFuture, LaunchSpec, Launcher, Server, Supervisor};
-use imperium_models::{Endpoint, Pricing};
+use imperium_models::Endpoint;
 use imperium_protocol::session::SessionEvent;
 use imperium_tools::Workspace;
 
@@ -150,6 +152,7 @@ fn supervisor(launcher: Arc<FakeLlama>, vram_gib: u64) -> Arc<Supervisor> {
         find_existing: true,
         auto_install: false,
         update_external: "off".into(),
+        check_updates: false,
         idle_unload_s: 900,
         context: 4096.into(),
         parallel: 1,
@@ -261,8 +264,19 @@ async fn delegate(local: Arc<Supervisor>) -> Vec<String> {
         budget_gate: None,
         auto_compact: false,
         auto_compact_at: None,
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: imperium_config::HarnessSettings {
+            dereference: imperium_config::HarnessMode::Off,
+            state: imperium_config::HarnessMode::Off,
+            hints: imperium_config::HarnessMode::Off,
+            clarify: imperium_config::HarnessMode::Off,
+            ..Default::default()
+        },
         keep_agent_state: true,
         effort: Default::default(),
+        knowledge: Default::default(),
         journal_path: dir.path().join("journal.jsonl"),
     })
     .unwrap();

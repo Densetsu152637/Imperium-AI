@@ -17,14 +17,14 @@ implemented behaviour and to mark anything still aspirational.
 | 09  | [Media generation](09-media-generation.md)        | Image, video, and audio models                                |
 | 10  | [Configuration](10-configuration.md)              | Config layers, schema, secrets                                |
 | 11  | [CI/CD and releases](11-ci-cd.md)                 | Checks, release channels, bundles, runtime packs              |
-| 12  | [Roadmap](12-roadmap.md)                          | Phased delivery and exit criteria                             |
 | 13  | [Decisions](13-decisions.md)                      | Decision log and open questions                               |
 | 14  | [Projects and automation](14-projects-and-automation.md) | Projects, project agents, schedules                    |
 | 15  | [Mobile and remote](15-mobile-and-remote.md)      | Phone app, pairing, connectivity                              |
 | 16  | [Pets](16-pets.md)                                | Pixel companions driven by agent state                        |
 | 17  | [Memory](17-memory.md)                            | Global and environment memory: storage, recall, writing, privacy  |
 | 18  | [Workflow contract](18-workflow-contract.md)      | Public contract for custom workflows; context retrieval (RAG) |
-| 19  | [Sharing and sync](19-sharing-and-sync.md)        | Session bundles, redaction, import; team sync design (designed) |
+| 20  | [Claude harness](20-claude-harness.md)            | `imperium mcp-serve`: Claude Code drives sessions and tests agents |
+| 21  | [Knowledge agents](21-knowledge-agents.md)        | Subagents that keep loaded context and answer other agents' questions (stage 1 implemented) |
 
 ## Conventions
 

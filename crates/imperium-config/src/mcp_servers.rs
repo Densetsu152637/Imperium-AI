@@ -204,11 +204,12 @@ fn write_server(table: &mut dyn TableLike, server: &McpServerSettings) {
             .timeout_s
             .map(|seconds| Value::from(i64::try_from(seconds).unwrap_or(i64::MAX))),
     );
+    set_key(table, "sampling", server.sampling.then(|| true.into()));
     set_key(table, "catalog", text(&server.catalog));
 }
 
 /// Sets or removes one key, keeping an existing value's comments and spacing.
-fn set_key(table: &mut dyn TableLike, key: &str, value: Option<Value>) {
+pub(crate) fn set_key(table: &mut dyn TableLike, key: &str, value: Option<Value>) {
     match value {
         Some(mut value) => match table.get_mut(key).and_then(Item::as_value_mut) {
             Some(existing) => {

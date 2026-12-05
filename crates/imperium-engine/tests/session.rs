@@ -4,13 +4,13 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::post;
+use imperium_api::Pricing;
+use imperium_api::{PermissionMode, PermissionRule, RuleAction};
 use imperium_engine::{ResolvedModel, Session, SessionConfig};
-use imperium_models::{Endpoint, Pricing};
+use imperium_models::Endpoint;
+use imperium_policy::permissions::{Permissions, SharedRules};
 use imperium_protocol::session::{AgentEvent, PermissionDecision, SessionEvent};
 use imperium_tools::Workspace;
-use imperium_tools::permissions::{
-    PermissionMode, PermissionRule, Permissions, RuleAction, SharedRules,
-};
 use tokio::sync::broadcast;
 
 /// A fake endpoint that replays one scripted SSE body per request.
@@ -128,8 +128,13 @@ fn config(endpoint: Endpoint, dir: &std::path::Path, workspace: Workspace) -> Se
         budget_gate: None,
         auto_compact: false,
         auto_compact_at: None,
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: Default::default(),
         keep_agent_state: true,
         effort: Default::default(),
+        knowledge: Default::default(),
         journal_path: dir.join(".journal/test.jsonl"),
     }
 }
@@ -266,6 +271,38 @@ async fn a_denied_command_does_not_run() {
     assert!(!dir.path().join("ran.txt").exists());
 }
 
+#[tokio::test]
+async fn always_this_session_on_a_command_covers_that_exact_command_only() {
+    let endpoint = scripted_endpoint(vec![
+        tool_call_body("run_command", r#"{"command":"echo one > one.txt"}"#),
+        tool_call_body("run_command", r#"{"command":"echo two > two.txt"}"#),
+        tool_call_body("run_command", r#"{"command":"echo one > one.txt"}"#),
+        text_body("Done."),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let session = start(endpoint, dir.path());
+    let mut events = session.subscribe();
+    session.send("run them".into()).unwrap();
+    let (seen, asked) = run_turn(&session, &mut events, PermissionDecision::AllowForSession).await;
+    // Allowing `echo one` for the session did not allow `echo two`, which asked in its turn;
+    // `echo one` again ran without asking.
+    let summaries: Vec<&String> = seen
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::PermissionRequested { summary, .. } => Some(summary),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked, ["run_command", "run_command"], "{summaries:?}");
+    assert!(summaries[0].contains("echo one"), "{summaries:?}");
+    assert!(summaries[1].contains("echo two"), "{summaries:?}");
+    assert_eq!(finished(&seen).len(), 3, "{seen:?}");
+    assert!(finished(&seen).iter().all(|(ok, _)| *ok), "{seen:?}");
+    assert!(dir.path().join("one.txt").exists());
+    assert!(dir.path().join("two.txt").exists());
+}
+
 fn rules(list: &[(&str, &str, RuleAction)]) -> SharedRules {
     SharedRules::new(
         list.iter()
@@ -281,15 +318,14 @@ fn rules(list: &[(&str, &str, RuleAction)]) -> SharedRules {
 #[tokio::test]
 async fn an_allow_rule_runs_a_command_without_asking() {
     let endpoint = scripted_endpoint(vec![
-        tool_call_body("run_command", r#"{"command":"echo ran > ran.txt"}"#),
+        tool_call_body("run_command", r#"{"command":"mkdir made"}"#),
         text_body("Done."),
     ])
     .await;
     let dir = tempfile::tempdir().unwrap();
-    // `echo` is allowed globally; the redirection into a file is not covered by a pattern,
-    // so the environment allows the whole tool instead.
+    // `mkdir` is allowed globally; the environment's rule for every command is not applied.
     let permissions = Permissions::new(
-        rules(&[("run_command", "echo", RuleAction::Allow)]),
+        rules(&[("run_command", "mkdir", RuleAction::Allow)]),
         rules(&[("run_command", "", RuleAction::Allow)]),
     );
     let workspace = Workspace::new(dir.path())
@@ -309,7 +345,7 @@ async fn an_allow_rule_runs_a_command_without_asking() {
         next(&mut events).await,
         SessionEvent::ToolFinished { ok: true, .. }
     ));
-    assert!(dir.path().join("ran.txt").exists());
+    assert!(dir.path().join("made").is_dir());
 }
 
 #[tokio::test]
@@ -803,6 +839,81 @@ async fn background_commands_are_killed_when_the_session_stops() {
     assert_eq!(processes.running(), 0, "stopping the session kills it");
 }
 
+/// A subagent that started a background command and finished: the command is stopped and its
+/// entry leaves the session's table (the root's own commands are not touched).
+#[tokio::test]
+async fn a_finished_subagents_background_commands_are_released() {
+    let slow = if cfg!(windows) {
+        "ping -n 60 127.0.0.1"
+    } else {
+        "sleep 60"
+    };
+    let root_calls = Arc::new(AtomicUsize::new(0));
+    let sub_calls = Arc::new(AtomicUsize::new(0));
+    let (roots, subs) = (Arc::clone(&root_calls), Arc::clone(&sub_calls));
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let (roots, subs) = (Arc::clone(&roots), Arc::clone(&subs));
+            async move {
+                let system = body["messages"][0]["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let reply = if system.starts_with("You are an Imperium subagent") {
+                    match subs.fetch_add(1, Ordering::SeqCst) {
+                        0 => tool_call_body(
+                            "run_command",
+                            &serde_json::json!({"command": slow, "background": true}).to_string(),
+                        ),
+                        _ => text_body("report"),
+                    }
+                } else if system.starts_with("You are Imperium, a coding agent") {
+                    match roots.fetch_add(1, Ordering::SeqCst) {
+                        0 => tool_call_body("spawn_agent", r#"{"brief":"start a server"}"#),
+                        1 => tool_call_body("await_tasks", "{}"),
+                        _ => text_body("Done."),
+                    }
+                } else {
+                    text_body("Title")
+                };
+                ([("content-type", "text/event-stream")], reply)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let endpoint = Endpoint {
+        base_url,
+        api_key: None,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let session = start(endpoint, dir.path());
+    session.set_permission_mode(PermissionMode::Full);
+    let mut events = session.subscribe();
+    session.send("serve".into()).unwrap();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .expect("an event within 10 s")
+            .unwrap();
+        match event.event {
+            SessionEvent::TurnCompleted { .. } if event.agent_id == "root" => break,
+            SessionEvent::TurnFailed { message } => panic!("{} failed: {message}", event.agent_id),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        sub_calls.load(Ordering::SeqCst),
+        2,
+        "the subagent ran its command"
+    );
+    let processes = session.workspace().processes().clone();
+    assert_eq!(processes.running(), 0, "its command was stopped");
+    assert!(processes.ended("p1").is_err(), "its entry is gone");
+}
+
 /// The personality joins the root agent's system prompt after its reply rules, and never a
 /// subagent's.
 #[tokio::test]
@@ -883,4 +994,122 @@ async fn only_the_root_prompt_carries_the_personality_after_the_reply_rules() {
     for system in others {
         assert!(!system.contains("MARKER-7f3a"), "{system}");
     }
+}
+
+/// A fake endpoint like [`scripted_endpoint`] that also records every request body.
+async fn recording_endpoint(
+    bodies: Vec<String>,
+) -> (Endpoint, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let bodies = Arc::new(bodies);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+            let index = calls.fetch_add(1, Ordering::SeqCst);
+            let body = bodies[index.min(bodies.len() - 1)].clone();
+            recorded.lock().unwrap().push(request);
+            async move { ([("content-type", "text/event-stream")], body) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (
+        Endpoint {
+            base_url,
+            api_key: None,
+        },
+        seen,
+    )
+}
+
+/// The text of every message in `request` that carries a background-command notice.
+fn notices(request: &serde_json::Value) -> Vec<String> {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_str())
+        .filter(|text| text.contains("<background-notice>"))
+        .map(str::to_string)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_background_command_that_ends_is_reported_to_the_agent_once() {
+    let (background, wait) = if cfg!(windows) {
+        (
+            "ping -n 2 127.0.0.1 > NUL & echo finished-ok & exit 2",
+            "ping -n 4 127.0.0.1 > NUL",
+        )
+    } else {
+        ("sleep 1; echo finished-ok; exit 2", "sleep 3")
+    };
+    let (endpoint, requests) = recording_endpoint(vec![
+        tool_call_body(
+            "run_command",
+            &serde_json::json!({"command": background, "background": true}).to_string(),
+        ),
+        // A foreground command that outlasts the background one.
+        tool_call_body(
+            "run_command",
+            &serde_json::json!({"command": wait}).to_string(),
+        ),
+        text_body("Noted."),
+        text_body("Still noted."),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let session = start(endpoint, dir.path());
+    session.set_permission_mode(PermissionMode::Full);
+    let mut events = session.subscribe();
+    session.send("serve".into()).unwrap();
+    let (seen, asked) = run_turn(&session, &mut events, PermissionDecision::Deny).await;
+    assert!(asked.is_empty(), "{asked:?}");
+    // Clients are shown it too, as an ordinary notice.
+    assert!(
+        seen.iter().any(|event| matches!(event,
+            SessionEvent::Notice { message } if message.contains("p1") && message.contains("code 2"))),
+        "{seen:?}"
+    );
+    session.send("anything else?".into()).unwrap();
+    run_turn(&session, &mut events, PermissionDecision::Deny).await;
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    // Still running when the second call is made: nothing to report yet.
+    assert!(notices(&requests[1]).is_empty());
+    // Ended during the foreground command: told at the next safe point, as a user message
+    // after the complete tool round.
+    let told = notices(&requests[2]);
+    assert_eq!(told.len(), 1, "{told:?}");
+    for part in ["p1", "exited with code 2", "finished-ok", "command_output"] {
+        assert!(told[0].contains(part), "{part}: {}", told[0]);
+    }
+    let messages = requests[2]["messages"].as_array().unwrap();
+    assert_eq!(messages.last().unwrap()["role"], "user");
+    assert_eq!(messages[messages.len() - 2]["role"], "tool");
+    // The next turn carries it in the history, and nothing new: it is never told twice.
+    assert_eq!(notices(&requests[3]).len(), 1);
+}
+
+#[tokio::test]
+async fn a_foreground_command_gets_no_notice() {
+    let (endpoint, requests) = recording_endpoint(vec![
+        tool_call_body("run_command", r#"{"command":"echo hi && exit 1"}"#),
+        text_body("Done."),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let session = start(endpoint, dir.path());
+    session.set_permission_mode(PermissionMode::Full);
+    let mut events = session.subscribe();
+    session.send("run it".into()).unwrap();
+    run_turn(&session, &mut events, PermissionDecision::Deny).await;
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|request| notices(request).is_empty()));
 }

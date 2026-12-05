@@ -22,7 +22,10 @@ use tokio::sync::broadcast;
 use crate::state::DaemonState;
 
 /// The source of calls that come through the OpenAI-compatible API server.
-pub const SOURCE_API: &str = "api";
+pub(crate) const SOURCE_API: &str = "api";
+/// The source of the model calls of auto-fix wakes: a woken turn of a session, and the sessions
+/// auto-fix starts. `github.autofix.budget_usd_per_day` counts them.
+pub(crate) const SOURCE_AUTOFIX: &str = "autofix";
 
 /// How many days of usage are kept.
 const KEEP_DAYS: u64 = 400;
@@ -44,6 +47,9 @@ pub struct CallUsage {
     pub tokens: u64,
     /// `None` when the model has no prices.
     pub cost_usd: Option<f64>,
+    /// The currency of `cost_usd` when the Imperium Cloud gateway charged it (`AUD` or `USD`);
+    /// `None` for a cost priced locally, which is in US dollars.
+    pub currency: Option<String>,
 }
 
 /// Usage in one day for one environment and model.
@@ -58,6 +64,11 @@ struct Row {
     spec: String,
     tokens: u64,
     cost_usd: f64,
+    /// The currency `cost_usd` is in: empty for US dollars priced locally, else the gateway's
+    /// charge currency (`AUD` or `USD`). A budget aimed at the `imperium` endpoint counts in the
+    /// account's currency.
+    #[serde(default)]
+    currency: String,
     calls: u64,
 }
 
@@ -119,6 +130,9 @@ pub struct BudgetBook {
     /// the user's, but not part of their settings (they are never saved).
     environment_limits: Mutex<BTreeMap<String, Vec<Budget>>>,
     next_reservation: std::sync::atomic::AtomicU64,
+    /// Sessions whose calls count under a source (an entry point) for now, with how many
+    /// holders tagged them: an auto-fix wake's turn, or a session auto-fix started.
+    sources: Mutex<HashMap<String, (String, u32)>>,
 }
 
 /// What an admitted call is expected to use until it is recorded.
@@ -158,6 +172,7 @@ impl BudgetBook {
             reserved: Mutex::new(Vec::new()),
             environment_limits: Mutex::default(),
             next_reservation: std::sync::atomic::AtomicU64::new(1),
+            sources: Mutex::default(),
         }
     }
 
@@ -250,6 +265,47 @@ impl BudgetBook {
         lock(&self.reserved).retain(|held| held.id != id);
     }
 
+    /// Counts `session_id`'s model calls under `source` from now on, until as many
+    /// [`BudgetBook::untag_session`] calls as tags were made.
+    pub fn tag_session(&self, session_id: &str, source: &str) {
+        let mut sources = lock(&self.sources);
+        let entry = sources
+            .entry(session_id.to_string())
+            .or_insert_with(|| (source.to_string(), 0));
+        entry.0 = source.to_string();
+        entry.1 += 1;
+    }
+
+    /// Drops one tag of [`BudgetBook::tag_session`].
+    pub fn untag_session(&self, session_id: &str) {
+        let mut sources = lock(&self.sources);
+        if let Some(entry) = sources.get_mut(session_id) {
+            entry.1 = entry.1.saturating_sub(1);
+            if entry.1 == 0 {
+                sources.remove(session_id);
+            }
+        }
+    }
+
+    /// The source `session_id`'s calls count under now, if any.
+    pub fn source_of(&self, session_id: &str) -> Option<String> {
+        lock(&self.sources)
+            .get(session_id)
+            .map(|(source, _)| source.clone())
+    }
+
+    /// What calls from `source` cost today (local time), in US dollars.
+    pub fn spent_today(&self, today: NaiveDate, source: &str) -> f64 {
+        let scope = Budget {
+            scope: BudgetScope::Source,
+            target: source.to_string(),
+            window: BudgetWindow::Daily,
+            ..Budget::default()
+        };
+        let (days, ..) = self.usage(today, 1, Some(&scope));
+        days.iter().map(|day| day.cost_usd).sum()
+    }
+
     pub fn settings(&self) -> BudgetSettings {
         lock(&self.inner).0.clone()
     }
@@ -294,6 +350,9 @@ impl BudgetBook {
         let row = &mut rows[index];
         row.tokens = row.tokens.saturating_add(call.tokens);
         row.cost_usd += call.cost_usd.unwrap_or(0.0).max(0.0);
+        if let Some(currency) = &call.currency {
+            row.currency.clone_from(currency);
+        }
         row.calls += 1;
         if let Some(oldest) = today.checked_sub_days(Days::new(KEEP_DAYS)) {
             let oldest = day(oldest);
@@ -388,6 +447,23 @@ impl BudgetBook {
             .collect()
     }
 
+    /// The room left in the cost limits of the budgets over a call from `origin` that block,
+    /// the smallest of them; `None` when none has a cost limit. A budget that asks or warns is
+    /// left out: the person can approve going past an ask budget (and may already have), so it
+    /// is no ceiling, and calls in flight are not counted.
+    pub fn remaining_cost_usd(&self, today: NaiveDate, origin: Origin<'_>) -> Option<f64> {
+        self.standings(today)
+            .into_iter()
+            .filter(|standing| {
+                standing.budget.action == BudgetAction::Block && applies(&standing.budget, origin)
+            })
+            .filter_map(|standing| {
+                let limit = standing.budget.cost_usd.filter(|limit| *limit > 0.0)?;
+                Some((limit - standing.cost_usd).max(0.0))
+            })
+            .reduce(f64::min)
+    }
+
     /// The used-up budget, among those over a call from `origin`, that has the strongest action
     /// (block over ask); `None` when new turns may start.
     pub fn gate(&self, today: NaiveDate, origin: Origin<'_>) -> Option<Stop> {
@@ -464,8 +540,7 @@ impl BudgetBook {
             }
         };
         let temporary = path.with_extension("json.tmp");
-        let written =
-            std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, path));
+        let written = imperium_api::fs::replace_file(path, &temporary, text);
         if let Err(error) = written {
             tracing::warn!(path = %path.display(), %error, "could not save the usage ledger");
         }
@@ -605,7 +680,7 @@ fn weekday(start: WeekStart) -> Weekday {
 }
 
 /// The window holding `today`: its first day and the day after its last.
-pub fn window(
+pub(crate) fn window(
     kind: BudgetWindow,
     today: NaiveDate,
     settings: &BudgetSettings,
@@ -635,7 +710,7 @@ pub fn window(
 // ---- the daemon side ----
 
 /// Records a session's model calls and sends the alerts they set off.
-pub fn watch_session(
+pub(crate) fn watch_session(
     state: &Arc<DaemonState>,
     session_id: String,
     environment_id: Option<String>,
@@ -653,6 +728,7 @@ pub fn watch_session(
                 model,
                 usage,
                 cost_usd,
+                cost_currency,
                 ..
             } = event.event
             else {
@@ -661,12 +737,14 @@ pub fn watch_session(
             let Some(state) = daemon.upgrade() else {
                 return;
             };
+            // A wake's turn, or a session auto-fix started, counts under its source too.
             let call = CallUsage {
                 environment_id: environment_id.clone(),
-                source: None,
+                source: state.budgets().source_of(&session_id),
                 spec: model,
                 tokens: usage.prompt_tokens.saturating_add(usage.completion_tokens),
                 cost_usd,
+                currency: cost_currency,
             };
             record(&state, &call, Some(&session_id));
         }
@@ -674,7 +752,7 @@ pub fn watch_session(
 }
 
 /// Records a call today, sends its alerts, and tells clients the new standings.
-pub fn record(state: &DaemonState, call: &CallUsage, session_id: Option<&str>) {
+pub(crate) fn record(state: &DaemonState, call: &CallUsage, session_id: Option<&str>) {
     let today = Local::now().date_naive();
     let fired = state.budgets().record(today, call);
     for alert in fired {
@@ -736,6 +814,7 @@ fn label(state: &DaemonState, budget: &Budget) -> String {
             .map_or_else(|_| budget.target.clone(), |env| env.name),
         BudgetScope::Endpoint | BudgetScope::Model => budget.target.clone(),
         BudgetScope::Source if budget.target == SOURCE_API => "API calls".to_string(),
+        BudgetScope::Source if budget.target == SOURCE_AUTOFIX => "Auto-fix wakes".to_string(),
         BudgetScope::Source => budget.target.clone(),
     };
     format!("{scope}, {window}")
@@ -749,7 +828,7 @@ fn environment_label(state: &DaemonState, id: &str) -> String {
 }
 
 /// The budgets and their standings, for `budgets.get` and `budgets.changed`.
-pub fn result(state: &DaemonState) -> wire::BudgetsResult {
+pub(crate) fn result(state: &DaemonState) -> wire::BudgetsResult {
     let book = state.budgets();
     let today = Local::now().date_naive();
     wire::BudgetsResult {
@@ -777,12 +856,12 @@ fn invalid(message: impl Into<String>) -> ErrorObject {
 }
 
 /// `budgets.get`.
-pub fn get(state: &DaemonState) -> Result<wire::BudgetsResult, ErrorObject> {
+pub(crate) fn get(state: &DaemonState) -> Result<wire::BudgetsResult, ErrorObject> {
     Ok(result(state))
 }
 
 /// `budgets.set`: gives new budgets ids, saves them, and applies them at once.
-pub fn set(
+pub(crate) fn set(
     state: &DaemonState,
     params: wire::BudgetSettings,
 ) -> Result<wire::BudgetsResult, ErrorObject> {
@@ -809,7 +888,7 @@ fn new_id(limits: &[Budget]) -> String {
 }
 
 /// `budgets.usage`.
-pub fn usage(
+pub(crate) fn usage(
     state: &DaemonState,
     params: wire::BudgetsUsageParams,
 ) -> Result<wire::UsageReport, ErrorObject> {
@@ -869,7 +948,11 @@ pub fn usage(
 /// The `-32008` error for a turn a used-up budget stops, unless every budget that stops it
 /// only asks and was confirmed. An approval is remembered for the session's later model calls
 /// ([`CallGate`]).
-pub fn check(state: &DaemonState, session_id: &str, confirmed: bool) -> Result<(), ErrorObject> {
+pub(crate) fn check(
+    state: &DaemonState,
+    session_id: &str,
+    confirmed: bool,
+) -> Result<(), ErrorObject> {
     let Some(session) = state.session(session_id) else {
         return Ok(());
     };
@@ -903,7 +986,11 @@ fn verdict(stops: &[Stop], confirmed: bool) -> Option<&Stop> {
 
 /// The used-up budgets that stop a session's call to `model` (a catalog id or a spec) in
 /// `environment`. Budgets scoped to an entry point such as the API do not apply.
-fn stops_for(state: &DaemonState, environment: Option<&str>, model: Option<&str>) -> Vec<Stop> {
+pub(crate) fn stops_for(
+    state: &DaemonState,
+    environment: Option<&str>,
+    model: Option<&str>,
+) -> Vec<Stop> {
     let spec = model.map(|model| resolve_spec(state, model));
     state.budgets().stops(
         state.budget_today(),
@@ -965,6 +1052,41 @@ impl imperium_engine::BudgetGate for CallGate {
         if let Some(state) = self.state.upgrade() {
             state.confirm_budget(key);
         }
+    }
+
+    fn record_charge(&self, spec: &str, cost: Option<f64>, currency: Option<&str>) -> bool {
+        let Some(state) = self.state.upgrade() else {
+            return false;
+        };
+        let environment_id = state
+            .session(&self.session_id)
+            .and_then(|session| state.summary(&session).environment_id);
+        let call = CallUsage {
+            environment_id,
+            source: state.budgets().source_of(&self.session_id),
+            spec: spec.to_string(),
+            tokens: 0,
+            cost_usd: cost,
+            currency: currency.map(str::to_string),
+        };
+        record(&state, &call, Some(&self.session_id));
+        true
+    }
+
+    fn remaining_usd(&self, spec: &str) -> Option<f64> {
+        let state = self.state.upgrade()?;
+        let environment = state
+            .session(&self.session_id)
+            .and_then(|session| state.summary(&session).environment_id);
+        let spec = (!spec.is_empty()).then(|| resolve_spec(&state, spec));
+        state.budgets().remaining_cost_usd(
+            state.budget_today(),
+            Origin {
+                environment: environment.as_deref(),
+                spec: spec.as_deref(),
+                source: None,
+            },
+        )
     }
 }
 
@@ -1146,6 +1268,7 @@ mod tests {
             spec: spec.into(),
             tokens,
             cost_usd: cost,
+            currency: None,
         }
     }
 
@@ -1318,6 +1441,7 @@ mod tests {
             reserved: Mutex::new(Vec::new()),
             environment_limits: Mutex::default(),
             next_reservation: std::sync::atomic::AtomicU64::new(1),
+            sources: Mutex::default(),
             inner: Mutex::new((
                 settings(vec![Budget {
                     id: "router".into(),
@@ -1355,6 +1479,7 @@ mod tests {
             reserved: Mutex::new(Vec::new()),
             environment_limits: Mutex::default(),
             next_reservation: std::sync::atomic::AtomicU64::new(1),
+            sources: Mutex::default(),
             inner: Mutex::new((
                 settings(vec![
                     weekly_env(100, BudgetAction::Ask),
@@ -1409,6 +1534,79 @@ mod tests {
             book.gate(date("2026-11-16"), origin(Some("e1"), Some("a:small")))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn the_room_left_is_the_smallest_cost_limit_that_blocks() {
+        let cost_budget = |id: &str, usd: f64, action: BudgetAction| Budget {
+            id: id.into(),
+            window: BudgetWindow::Daily,
+            cost_usd: Some(usd),
+            action,
+            ..Budget::default()
+        };
+        let book = BudgetBook {
+            path: None,
+            reserved: Mutex::new(Vec::new()),
+            environment_limits: Mutex::default(),
+            next_reservation: std::sync::atomic::AtomicU64::new(1),
+            sources: Mutex::default(),
+            inner: Mutex::new((
+                settings(vec![
+                    cost_budget("wide", 10.0, BudgetAction::Ask),
+                    cost_budget("tight", 2.0, BudgetAction::Block),
+                    // Only warns, or asks (which the person may have approved): no ceiling.
+                    cost_budget("warns", 0.5, BudgetAction::Warn),
+                    // A token limit has no dollar room.
+                    Budget {
+                        id: "tokens".into(),
+                        window: BudgetWindow::Daily,
+                        tokens: Some(100),
+                        action: BudgetAction::Block,
+                        ..Budget::default()
+                    },
+                ]),
+                Ledger::default(),
+            )),
+        };
+        let today = date("2026-11-10");
+        let here = origin(None, Some("a:small"));
+        assert_eq!(book.remaining_cost_usd(today, here), Some(2.0));
+        book.record(today, &call(None, "a:small", 10, Some(1.5)));
+        assert_eq!(book.remaining_cost_usd(today, here), Some(0.5));
+        // Spent past the limit: no room, never negative.
+        book.record(today, &call(None, "a:small", 10, Some(9.0)));
+        assert_eq!(book.remaining_cost_usd(today, here), Some(0.0));
+        // The next day the limits are whole again.
+        assert_eq!(book.remaining_cost_usd(date("2026-11-11"), here), Some(2.0));
+        // An ask budget that is used up (and approved) is no ceiling for sampling; only a
+        // blocking one is.
+        let asks = BudgetBook {
+            path: None,
+            reserved: Mutex::new(Vec::new()),
+            environment_limits: Mutex::default(),
+            next_reservation: std::sync::atomic::AtomicU64::new(1),
+            sources: Mutex::default(),
+            inner: Mutex::new((
+                settings(vec![cost_budget("asks", 1.0, BudgetAction::Ask)]),
+                Ledger::default(),
+            )),
+        };
+        asks.record(today, &call(None, "a:small", 10, Some(5.0)));
+        assert_eq!(asks.remaining_cost_usd(today, here), None);
+        // With no blocking cost limit there is nothing to compare against.
+        let none = BudgetBook {
+            path: None,
+            reserved: Mutex::new(Vec::new()),
+            environment_limits: Mutex::default(),
+            next_reservation: std::sync::atomic::AtomicU64::new(1),
+            sources: Mutex::default(),
+            inner: Mutex::new((
+                settings(vec![cost_budget("warns", 1.0, BudgetAction::Warn)]),
+                Ledger::default(),
+            )),
+        };
+        assert_eq!(none.remaining_cost_usd(today, here), None);
     }
 
     #[test]
@@ -1488,6 +1686,7 @@ mod tests {
             reserved: Mutex::new(Vec::new()),
             environment_limits: Mutex::default(),
             next_reservation: std::sync::atomic::AtomicU64::new(1),
+            sources: Mutex::default(),
             inner: Mutex::new((
                 settings(vec![Budget {
                     id: "api-cap".into(),
@@ -1515,5 +1714,30 @@ mod tests {
         let stop = book.gate(today, api).expect("the API budget is used up");
         assert_eq!(stop.budget.id, "api-cap");
         assert!(book.gate(today, origin(None, Some("llamacpp:m"))).is_none());
+    }
+
+    #[test]
+    fn a_tagged_sessions_calls_count_toward_its_source_today() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = BudgetBook::load(dir.path().join("usage.json"), settings(Vec::new()));
+        let today = date("2026-11-11");
+        book.record(today, &call(None, "openrouter:m", 10, Some(0.25)));
+        book.tag_session("s1", SOURCE_AUTOFIX);
+        book.tag_session("s1", SOURCE_AUTOFIX);
+        assert_eq!(book.source_of("s1").as_deref(), Some(SOURCE_AUTOFIX));
+        book.record(
+            today,
+            &CallUsage {
+                source: book.source_of("s1"),
+                ..call(None, "openrouter:m", 10, Some(0.5))
+            },
+        );
+        assert!((book.spent_today(today, SOURCE_AUTOFIX) - 0.5).abs() < 1e-9);
+        assert_eq!(book.spent_today(date("2026-11-12"), SOURCE_AUTOFIX), 0.0);
+        // Two holders tagged it: it counts under the source until both let go.
+        book.untag_session("s1");
+        assert!(book.source_of("s1").is_some());
+        book.untag_session("s1");
+        assert_eq!(book.source_of("s1"), None);
     }
 }

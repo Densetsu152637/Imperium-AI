@@ -5,36 +5,47 @@
 //! CPU. Callers talk to a [`Session`] over channels and receive its
 //! [`AgentEvent`](imperium_protocol::session::AgentEvent)s by subscribing.
 
+#![warn(unreachable_pub)]
+
 mod agent;
 mod agents;
 mod artefacts;
 mod branch;
 mod breakdown;
+pub mod bridge;
 mod budget_gate;
 mod checkpoints;
 mod compact;
+mod harness;
 mod instructions;
 mod journal;
+mod knowledge;
 mod launcher;
 mod model;
+mod plan;
 mod queue;
 mod quiet;
+pub mod ratio;
+#[cfg(feature = "testing")]
+mod read_gate;
+mod replay;
+mod review;
+mod sampling_summary;
 mod session;
+mod spill;
 mod status;
 mod title;
+mod tool_edits;
 
 pub use agents::agents_dir;
 pub use branch::{BranchPlan, mark_turn, plan_branch, plan_branch_at_end, turns_path};
 pub use budget_gate::{BudgetGate, BudgetVerdict};
 pub use checkpoints::TurnCheckpoints;
 pub use compact::SwitchError;
-pub use imperium_api::{
-    AcquireError, AcquireFuture, Availability, Load, LoadView, LoadedFuture, LocalLease,
-    LocalModels, LocalPresence, LocalRequest, LocalWait, Priority, ResumeFuture, SuspendFuture,
-    ToolCheck, ToolContext, ToolEvent, ToolFuture, ToolGroup, ToolProvider,
-};
 pub use imperium_models::{ChatClient, ChatClients, ChatRequest, Endpoint};
+pub use instructions::{INIT_FILE, init_prompt};
 pub use journal::{journalled_model, messages_path, read_events as journal_events};
+pub use knowledge::{KnowledgeAnswer, KnowledgeConfig, ModelAvailability};
 pub use launcher::{LaunchFuture, LaunchRequest, SessionLauncher};
 pub use model::{
     CatalogModel, ModelError, ResolvedModel, Routed, TaskRequest, escalate, resolve_model, route,
@@ -42,9 +53,18 @@ pub use model::{
 };
 pub use queue::QueueError;
 pub use quiet::{Background, RunNow, Waited, wait_for_quiet};
-pub use session::{Session, SessionClosed, SessionConfig, SessionMemory, new_session_id};
+#[cfg(feature = "testing")]
+pub use read_gate::ReadGate;
+pub use replay::{ReplayAnswer, ReplayRequest, ReplayRole, SubagentReplay};
+pub use review::{ReviewArgs, ReviewEffort, ReviewKind, ReviewTarget, review_prompt};
+pub use session::{
+    BridgeError, Session, SessionClosed, SessionConfig, SessionMemory, SessionOptions,
+    new_session_id,
+};
+pub use spill::{SAVED_TO, SPILL_MARKER, results_dir};
 pub use status::next_attempt;
 pub use title::task_title;
+pub use tool_edits::ToolWatch;
 
 /// The resume policy used when nothing is configured: wait for the provider's reset, retrying
 /// every five minutes, for up to twelve hours.

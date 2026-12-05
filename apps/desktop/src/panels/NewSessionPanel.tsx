@@ -9,10 +9,16 @@ import { useEffect, useRef, useState } from "react";
 
 import type { ConfigDescribeResult, EnvironmentInfo, LocalModelRow, ModelRow } from "@imperium/protocol";
 
+import { IconButton } from "../components/IconButton";
+import { Notice } from "../components/Notice";
 import { Select } from "../components/Select";
 import { Switch } from "../components/Switch";
 import type { DaemonClient } from "../daemon/client";
-import { useSettings } from "../settings";
+import { environmentById } from "../environments/byId";
+import { houseModelSuggestion } from "../models/houseModels";
+import { useChangeSettings, useSettings } from "../settings/settings";
+import { HouseModelCard } from "./HouseModelCard";
+import { modelIsOff } from "../models/modelAvailability";
 import { asSpec, modelOptions } from "./ModelSelect";
 import { ModelSetup } from "./ModelSetup";
 
@@ -37,8 +43,12 @@ type Props = {
   onSelectEnvironment: (id: string) => void;
   models: ModelRow[];
   localModels: LocalModelRow[];
+  /** `models.local.enabled`: local models are on. While off, first run skips them. */
+  localOn?: boolean;
   /** `models.default` as the daemon applies it (from `models.local`); undefined until known. */
   defaultModel?: string | null;
+  /** Whether the daemon has reported the model table and the local models; false hides the house-model card. */
+  modelsLoaded: boolean;
   client: DaemonClient | null;
   /** Creates the session and sends the message; rejects with the daemon's reason. */
   onCreate: (options: NewSessionOptions) => Promise<void>;
@@ -75,13 +85,16 @@ export function NewSessionPanel({
   onSelectEnvironment,
   models,
   localModels,
+  localOn = true,
   defaultModel,
+  modelsLoaded,
   client,
   onCreate,
   onModelsChanged,
   onOpenLocalModels,
 }: Props) {
   const settings = useSettings();
+  const changeSettings = useChangeSettings();
   const [draft, setDraft] = useState("");
   // Undefined until the user picks: then the configured default applies.
   const [chosenModel, setChosenModel] = useState<string | undefined>(undefined);
@@ -98,7 +111,7 @@ export function NewSessionPanel({
   // The selected environment, else Home (built in, so there is always a choice made), else a
   // pinned one, else the first.
   const environment =
-    environments.find((env) => env.id === environmentId) ??
+    environmentById(environments, environmentId) ??
     environments.find((env) => env.builtin) ??
     environments.find((env) => env.pinned) ??
     environments[0] ??
@@ -108,10 +121,27 @@ export function NewSessionPanel({
   const narrowable = environment !== null && environment.folders.length > 0;
   const narrowed = narrowable && (subfolder.trim() !== "" || readOnly);
   // The daemon's live default wins: it changes at once when a model is made the default.
-  const defaultSpec = asSpec(models, defaultModel !== undefined ? defaultModel : defaults.model);
-  const usable = models.some((row) => row.endpoint_configured) || localModels.some((row) => !row.problem);
+  const configuredDefault = asSpec(models, defaultModel !== undefined ? defaultModel : defaults.model);
+  // A default that is switched off ("Use this model") counts as none: a session cannot start on it.
+  const defaultIsOff = configuredDefault !== null && modelIsOff(configuredDefault, models, localModels);
+  const defaultSpec = defaultIsOff ? null : configuredDefault;
+  const usable = models.some((row) => row.endpoint_configured) || localModels.some((row) => !row.problem && row.enabled);
   const needsSetup = client !== null && !defaultSpec && !usable;
-  const model = chosenModel ?? defaultSpec ?? "";
+  const houseModels = needsSetup
+    ? houseModelSuggestion(
+        {
+          hostedConfigured: models.filter((row) => row.endpoint_configured).length,
+          localFound: localModels.length,
+          defaultModel: defaultSpec,
+          loaded: modelsLoaded,
+          localEnabled: localOn,
+        },
+        settings.houseModelsDismissed,
+      )
+    : [];
+  // A choice made before its model was switched off no longer stands.
+  const chosen = chosenModel !== undefined && modelIsOff(chosenModel, models, localModels) ? undefined : chosenModel;
+  const model = chosen ?? defaultSpec ?? "";
   const options = [
     // Without a configured default a session may start with no model; its messages wait.
     ...(defaultSpec ? [] : [{ value: "", label: "No model", description: "Pick one later; messages wait until then" }]),
@@ -163,12 +193,20 @@ export function NewSessionPanel({
       </div>
 
       {error && (
-        <p className="error new-session-error" role="alert">
+        <Notice tone="danger" className="new-session-error">
           {error}
-        </p>
+        </Notice>
       )}
 
-      {needsSetup && <ModelSetup client={client} onChanged={onModelsChanged} onDownload={onOpenLocalModels} />}
+      {houseModels.length > 0 && (
+        <HouseModelCard
+          models={houseModels}
+          client={client}
+          onDismiss={() => changeSettings((current) => ({ ...current, houseModelsDismissed: true }))}
+          onStarted={onModelsChanged}
+        />
+      )}
+      {needsSetup && <ModelSetup client={client} onChanged={onModelsChanged} onDownload={onOpenLocalModels} localOff={!localOn} />}
 
       <form
         className="composer"
@@ -193,15 +231,15 @@ export function NewSessionPanel({
           }}
           rows={1}
         />
-        <button
+        <IconButton
           type="submit"
+          icon={ArrowUp}
+          label="Start session"
+          tooltip={blocker ?? (draft.trim() ? "Start the session and send this message" : "Start the session")}
+          variant="primary"
           className="send"
           disabled={blocker !== null || creating}
-          aria-label="Start session"
-          title={blocker ?? (draft.trim() ? "Start the session and send this message" : "Start the session")}
-        >
-          <ArrowUp aria-hidden="true" />
-        </button>
+        />
       </form>
 
       <div className="session-footer new-session-options" role="group" aria-label="New session options">
@@ -226,12 +264,17 @@ export function NewSessionPanel({
             onChange={setChosenModel}
             options={options}
           />
+          {defaultIsOff && (
+            <small className="muted" role="note">
+              Your default model is off; pick one.
+            </small>
+          )}
         </span>
         {narrowable && (
           <>
             <input
               type="text"
-              className="new-session-subfolder"
+              className="field new-session-subfolder"
               aria-label="Only this subfolder"
               placeholder="Whole environment"
               title="Narrow the session to one folder inside the environment: an absolute path, or relative to its first folder"

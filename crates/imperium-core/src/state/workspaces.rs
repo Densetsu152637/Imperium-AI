@@ -17,12 +17,15 @@ use super::DaemonState;
 use crate::workspaces::{self, MoveMethod, MoveProgress};
 
 /// The setting that names the folder.
-pub const ROOT_SETTING: &str = "workspaces.root";
+pub(crate) const ROOT_SETTING: &str = "workspaces.root";
 
 impl DaemonState {
     /// The folder that holds the environments' working folders now.
     pub fn workspaces_root(&self) -> PathBuf {
-        self.settings().workspaces.root(&self.paths)
+        let root = self.settings().workspaces.root(&self.paths);
+        // A changed `workspaces.root` is a folder commands may write inside the guarded ones.
+        imperium_tools::leave_writable_in_guards([root.clone()]);
+        root
     }
 
     /// Makes the session's scratch folder; `None` (logged) when it cannot be made, and the
@@ -108,6 +111,8 @@ impl DaemonState {
     /// the move is refused while any is; idle ones are restarted afterwards so their scratch
     /// folder is the new one. A failure at any step puts everything back.
     pub fn move_workspaces(&self, target: &str) -> Result<WorkspacesMoveResult, String> {
+        // A move that the last client started must be seen through, not cut short by an exit.
+        let _job = self.lifetime.begin_job("moving the working folders");
         let default = imperium_config::default_workspaces_root(&self.paths);
         let target = target.trim();
         let new = if target.is_empty() {
@@ -159,6 +164,9 @@ impl DaemonState {
                     busy.join(", ")
                 ));
             }
+            // Code mode: no worker starts from here until the new place is labelled (Windows);
+            // dropped if the move fails.
+            let labelling = crate::code_mode::move_starting();
             // Stage: the data is at the new place; any originals are still there.
             let staged = workspaces::stage(&old, &new, &mut |step: MoveProgress| {
                 self.announce(
@@ -212,6 +220,9 @@ impl DaemonState {
             if let Err(error) = workspaces::record_root(self.paths.data_dir(), &new) {
                 tracing::warn!(%error, "could not record where the working folders are");
             }
+            // Code mode's labels follow the working folders to their new place (Windows), when
+            // code mode is enabled.
+            crate::code_mode::follow_move(&self.paths, &new, labelling);
             *self
                 .workspaces_warning
                 .lock()
@@ -482,7 +493,24 @@ fn open_with_system(path: &Path) -> Result<(), String> {
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // On Windows the daemon's own job ends its children with it; a folder or file opened for the
+    // user is theirs, and stays open when the daemon exits. The job allows the breakaway, and
+    // where it does not (an outer job that forbids it) the program starts inside it.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        if command
+            .creation_flags(CREATE_BREAKAWAY_FROM_JOB)
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+        command.creation_flags(0);
+    }
+    command
         .spawn()
         .map(|_| ())
         .map_err(|error| format!("could not open {}: {error}", path.display()))

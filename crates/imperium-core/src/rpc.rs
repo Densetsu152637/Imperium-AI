@@ -19,24 +19,43 @@ use imperium_protocol::initiative::{
 use imperium_protocol::jsonrpc::{ErrorObject, Request, RequestId, Response, codes};
 use imperium_protocol::methods::{
     Accepted, ApprovalList, ApprovalListParams, ApprovalListResult, ApprovalRespond,
-    ApprovalRespondParams, ApprovalRespondResult, Handshake, HandshakeParams, HandshakeResult,
-    LocalModelList, LocalModelListParams, Method, ModInspect, ModInspectParams, ModInstall,
-    ModInstallParams, ModList, ModListParams, ModelList, ModelListParams, Peer, PetInteract,
-    PetInteractParams, PetInteractResult, PetList, PetListParams, PetListResult, PetStrip,
-    PetStripParams, PetStripResult, PhoneDevices, PhoneDevicesParams, PhoneDevicesResult,
+    ApprovalRespondParams, ApprovalRespondResult, BridgedToolInfo, Handshake, HandshakeParams,
+    HandshakeResult, LocalModelList, LocalModelListParams, Method, ModInspect, ModInspectParams,
+    ModInstall, ModInstallParams, ModList, ModListParams, ModelList, ModelListParams, Peer,
+    PetInteract, PetInteractParams, PetInteractResult, PetList, PetListParams, PetListResult,
+    PetStrip, PetStripParams, PetStripResult, PhoneDevices, PhoneDevicesParams, PhoneDevicesResult,
     PhonePair, PhonePairParams, PhonePairResult, PhoneRevoke, PhoneRevokeParams, PhoneRevokeResult,
     Ping, PingParams, PingResult, ProjectAgentRow, ProjectList, ProjectListParams,
     ProjectListResult, ProjectMessage, ProjectMessageParams, ProjectMessageResult, ScheduleList,
     ScheduleListParams, ScheduleListResult, ScheduleRun, ScheduleRunParams, ScheduleRunResult,
     SessionAnswer, SessionAnswerParams, SessionCreate, SessionCreateParams, SessionCreateResult,
-    SessionDelete, SessionDeleteParams, SessionExport, SessionExportParams, SessionList,
-    SessionListParams, SessionListResult, SessionRespond, SessionRespondParams, SessionSearch,
-    SessionSearchParams, SessionSend, SessionSendParams, SessionSubscribe, SessionSubscribeParams,
-    SessionSubscribeResult, Shutdown, ShutdownParams, ShutdownResult,
+    SessionDelete, SessionDeleteParams, SessionErase, SessionEraseParams, SessionExport,
+    SessionExportParams, SessionList, SessionListParams, SessionListResult, SessionRespond,
+    SessionRespondParams, SessionRunTool, SessionRunToolParams, SessionRunToolResult,
+    SessionSearch, SessionSearchParams, SessionSend, SessionSendParams, SessionSubscribe,
+    SessionSubscribeParams, SessionSubscribeResult, SessionToolResult, SessionToolResultParams,
+    SessionToolResultResult, SessionTools, SessionToolsParams, SessionToolsResult, Shutdown,
+    ShutdownParams, ShutdownResult,
 };
 use imperium_protocol::methods::{ApiGet, ApiGetParams, ApiSet, ApiToken};
 use imperium_protocol::methods::{
     EventsSubscribe, EventsSubscribeParams, EventsUnsubscribe, EventsUnsubscribeParams,
+};
+use imperium_protocol::methods::{
+    PluginsApprovalChallenge, PluginsApprovalChallengeParams, PluginsApprove, PluginsApproveParams,
+    PluginsBrowse, PluginsDeleteSecret, PluginsDeleteSecretParams, PluginsDismissSuggestion,
+    PluginsDismissSuggestionParams, PluginsInspect, PluginsInspectFolder, PluginsInstall,
+    PluginsList, PluginsListParams, PluginsMarketplaceAdd, PluginsMarketplaceList,
+    PluginsMarketplaceListParams, PluginsMarketplaceRefresh, PluginsMarketplaceRemove,
+    PluginsSetEnabled, PluginsSetEnabledParams, PluginsSetSecret, PluginsSetSecretParams,
+    PluginsSuggestions, PluginsSuggestionsParams, PluginsUninstall, PluginsUpdate,
+};
+use imperium_protocol::methods::{
+    SessionEvalCreate, SessionEvalCreateParams, SessionEvalResult, SessionEvalResultParams,
+    SessionPromptPreview,
+};
+use imperium_protocol::methods::{
+    SystemLease, SystemLeaseParams, SystemLeaseResult, SystemLifetime, SystemLifetimeParams,
 };
 use imperium_protocol::permissions::{
     PermissionsAddRule, PermissionsGet, PermissionsGetParams, PermissionsSet,
@@ -50,6 +69,9 @@ use tokio::sync::broadcast;
 use crate::environments::EnvironmentError;
 use crate::state::{CreateError, DaemonState, SessionOptions};
 use imperium_engine::ModelError;
+use imperium_protocol::methods::{
+    BuiltinCommand, SessionAttach, SessionBuiltin, SessionFiles, SessionInit, VoiceTranscribe,
+};
 use imperium_protocol::methods::{
     ConfigChanges, ConfigChangesParams, ConfigChangesResult, ConfigDescribe, ConfigDescribeParams,
     ConfigSet, ConfigSetParams, ConfigUndo, ConfigUndoParams, PersonalitiesList,
@@ -66,13 +88,14 @@ use imperium_protocol::methods::{
     ModelDownloadCancelResult, ModelDownloads, ModelDownloadsParams, ModelDownloadsResult,
 };
 use imperium_protocol::methods::{
-    McpCatalog, McpCatalogParams, McpInstall, McpList, McpListParams, McpRemove, McpSave,
-    McpSetEnabled, McpTest,
+    McpCatalog, McpCatalogParams, McpInstall, McpList, McpListParams, McpLogin, McpLogout,
+    McpRemove, McpSave, McpSetEnabled, McpTest,
 };
 use imperium_protocol::methods::{
-    ModelAddEndpoint, ModelAddEndpointParams, ModelFolderAdd, ModelFolderRemove, ModelTest,
-    ModelUse, ModelUseParams, RuntimeInstall, RuntimeSetServer, RuntimeStatus,
-    RuntimeUpdateExternal,
+    ModelAddEndpoint, ModelAddEndpointParams, ModelFolderAdd, ModelFolderRemove, ModelRescan,
+    ModelTest, ModelUse, ModelUseParams, RuntimeCheckUpdate, RuntimeCheckUpdateParams,
+    RuntimeInstall, RuntimeInstallParams, RuntimeSetServer, RuntimeStatus, RuntimeUpdate,
+    RuntimeUpdateExternal, RuntimeUpdateParams,
 };
 use imperium_protocol::methods::{
     ModelBench, ModelBenchCancel, ModelBenchCancelParams, ModelBenchCancelResult,
@@ -86,11 +109,12 @@ use imperium_protocol::methods::{
     SystemResourcesSubscribe, SystemResourcesSubscribeParams, SystemResourcesSubscribeResult,
 };
 use imperium_protocol::methods::{
-    SessionAgentCancel, SessionAgentCancelParams, SessionAgentCancelResult, SessionAgentResume,
+    SessionAgentAsk, SessionAgentAskParams, SessionAgentAskResult, SessionAgentCancel,
+    SessionAgentCancelParams, SessionAgentCancelResult, SessionAgentKnowledge,
+    SessionAgentKnowledgeParams, SessionAgentKnowledgeResult, SessionAgentResume,
     SessionAgentResumeParams, SessionAgentResumeResult, SessionAgents, SessionAgentsParams,
     SessionAgentsResult,
 };
-use imperium_protocol::methods::{SessionAttach, SessionAttachParams, VoiceTranscribe};
 use imperium_protocol::methods::{
     SessionBranch, SessionBranchParams, SessionBrowserAct, SessionBrowserControl, SessionCompare,
     SessionCompareParams, SessionComparePick, SessionComparePickParams, SessionSuggestionRespond,
@@ -107,6 +131,27 @@ use imperium_protocol::methods::{
 use imperium_protocol::workspaces::{
     WorkspacesMove, WorkspacesOpen, WorkspacesWhere, WorkspacesWhereParams,
 };
+
+mod access;
+mod cloud;
+#[cfg(any(test, feature = "testing"))]
+pub use access::treat_every_caller_as_the_user_for_tests;
+pub(crate) use sessions::widening_permissions;
+mod config;
+mod connectors;
+mod environments;
+mod errors;
+mod models;
+mod pets;
+mod policy;
+mod pull_requests;
+mod sessions;
+mod system;
+mod terminal;
+use errors::*;
+#[cfg(feature = "testing")]
+pub use terminal::testing as terminal_gate_testing;
+pub use terminal::{TerminalCaller, TerminalFrames, TerminalGate};
 
 /// A session's events, to be forwarded to this connection as notifications.
 #[derive(Debug)]
@@ -166,6 +211,16 @@ impl std::fmt::Debug for Handled {
     }
 }
 
+/// One request on its way to the group of methods that handles it.
+struct Dispatch<'a> {
+    method: &'a str,
+    params: Option<Value>,
+    /// Work that replies later, set by [`call_later`].
+    later: &'a mut Option<Later>,
+    /// The subscription a call starts.
+    subscription: &'a mut Option<Subscription>,
+}
+
 /// Per-connection protocol state. The first call must be `system.handshake`.
 #[derive(Debug)]
 pub struct Connection {
@@ -173,10 +228,39 @@ pub struct Connection {
     handshake_done: bool,
     /// For a paired phone: the only methods it may call.
     allowed: Option<Vec<&'static str>>,
+    /// What the client called itself in the handshake.
+    client_name: Option<String>,
+    /// The evaluation sessions this connection made (a prompt preview's too, while it runs):
+    /// deleted when it ends.
+    eval_sessions: Arc<EvalSessions>,
+    /// The process id of the other end and when (Unix seconds) the connection was accepted, for
+    /// a connection on the local socket.
+    peer: Option<(u32, u64)>,
+    /// The process id the daemon is judged by when a caller must be a person's own process
+    /// (its own, outside a test).
+    daemon_pid: u32,
+    /// The identity of the other end of a local-socket connection, for plugin approvals.
+    identity: Option<Arc<crate::app_identity::Peer>>,
+    /// The plugin-approval challenges issued to this connection and not yet answered.
+    challenges: crate::app_identity::Challenges,
+    /// The auto-merge challenges issued to this connection and not yet answered.
+    auto_merge_challenges: crate::automerge::Challenges,
+    /// Set by a test that stands in for the desktop app: the connection counts as the app.
+    #[cfg(feature = "testing")]
+    desktop_app_for_tests: bool,
     /// Set while this connection watches resources (`system.resources_subscribe`).
     resources: Option<crate::resources::Watch>,
     /// The topics chosen with `events.subscribe`; narrows what `receives` lets through.
     events: crate::events::EventFilter,
+    /// Held from the first `pull_requests.*` call until the connection ends.
+    pr_watch: Option<crate::pr_monitor::Watch>,
+    /// Held from `system.lease` until the connection ends.
+    lease: Option<crate::lifetime::LeaseGuard>,
+    /// The desktop-only gate's verdict and the terminals this connection is attached to.
+    terminal: terminal::TerminalLink,
+    /// The Imperium Cloud sign-ins this connection started: only it may answer them, and they
+    /// are declined (any key revoked) when it ends.
+    cloud_owned: Arc<std::sync::Mutex<cloud::OwnedSignIns>>,
 }
 
 impl Connection {
@@ -190,9 +274,76 @@ impl Connection {
             state,
             handshake_done: false,
             allowed: None,
+            client_name: None,
+            eval_sessions: Arc::default(),
+            peer: None,
+            daemon_pid: std::process::id(),
+            identity: None,
+            challenges: crate::app_identity::Challenges::default(),
+            auto_merge_challenges: crate::automerge::Challenges::default(),
+            #[cfg(feature = "testing")]
+            desktop_app_for_tests: false,
             resources: None,
             events: crate::events::EventFilter::default(),
+            pr_watch: None,
+            lease: None,
+            terminal: terminal::TerminalLink::new(),
+            cloud_owned: Arc::default(),
         }
+    }
+
+    /// This connection judged as if the daemon had process id `daemon_pid`, so a test can stand
+    /// a child process in for a person's own terminal.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_daemon_pid(mut self, daemon_pid: u32) -> Self {
+        self.daemon_pid = daemon_pid;
+        self
+    }
+
+    /// This connection, with the process id of its other end and when it was accepted (a
+    /// local-socket connection).
+    #[must_use]
+    pub fn with_peer(mut self, peer: Option<(u32, u64)>) -> Self {
+        self.peer = peer;
+        self
+    }
+
+    /// This connection, with the identity of its other end taken at accept (a local-socket
+    /// connection).
+    #[must_use]
+    pub(crate) fn with_identity(
+        mut self,
+        identity: Option<Arc<crate::app_identity::Peer>>,
+    ) -> Self {
+        self.identity = identity;
+        self
+    }
+
+    /// This connection, standing in for the desktop app: the identity check that only the
+    /// installed desktop app passes is skipped. For tests of what the app alone may do; there is
+    /// no such switch in a release build.
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn as_desktop_app_for_tests(mut self) -> Self {
+        self.desktop_app_for_tests = true;
+        self
+    }
+
+    /// This connection, with `gate` deciding whether it may use terminals instead of the
+    /// desktop-app check. For tests; there is no such switch in a release build.
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn with_terminal_gate(mut self, gate: Arc<dyn TerminalGate>) -> Self {
+        self.terminal.gate = gate;
+        self
+    }
+
+    /// The `terminal.output` and `terminal.changed` notifications of the terminals this
+    /// connection is attached to, for the transport to write to this connection alone (never
+    /// through the broadcast path or its topic filter). Taken once; `None` afterwards.
+    pub fn terminal_frames(&mut self) -> Option<TerminalFrames> {
+        self.terminal.take_frames()
     }
 
     /// A connection limited to `allowed` methods (a paired phone's scopes).
@@ -201,8 +352,46 @@ impl Connection {
             state,
             handshake_done: false,
             allowed: Some(allowed),
+            client_name: None,
+            eval_sessions: Arc::default(),
+            peer: None,
+            daemon_pid: std::process::id(),
+            identity: None,
+            challenges: crate::app_identity::Challenges::default(),
+            auto_merge_challenges: crate::automerge::Challenges::default(),
+            #[cfg(feature = "testing")]
+            desktop_app_for_tests: false,
             resources: None,
             events: crate::events::EventFilter::default(),
+            pr_watch: None,
+            lease: None,
+            terminal: terminal::TerminalLink::new(),
+            cloud_owned: Arc::default(),
+        }
+    }
+
+    /// Whether this connection may start evaluation sessions: it is not a paired phone's, it
+    /// says it is the `imperium` command, and it came in on the local socket (a page in the
+    /// app's window, such as a mod's, reaches the daemon over loopback TCP with the token and
+    /// can call itself anything).
+    pub(crate) fn may_eval(&self) -> bool {
+        self.allowed.is_none()
+            && self.client_name.as_deref() == Some(imperium_protocol::methods::EVAL_CLIENT)
+            && (self.peer.is_some() || self.state.eval_over_tcp())
+    }
+
+    /// Whether the daemon runs as a server (`daemon.server`).
+    fn on_server(&self) -> bool {
+        self.state.settings().daemon.server
+    }
+
+    /// `-32010` for the desktop-only `feature` when the daemon runs as a server. Called at the
+    /// top of the method, before any peer is looked at or any challenge is issued.
+    fn refuse_on_server(&self, feature: &'static str) -> Result<(), ErrorObject> {
+        if self.on_server() {
+            Err(errors::unavailable_on_server(feature))
+        } else {
+            Ok(())
         }
     }
 
@@ -222,6 +411,8 @@ impl Connection {
             // Suggestions, reasons and sources are the user's own business, not a phone's.
             imperium_protocol::initiative::INITIATIVE_CHANGED
             | imperium_protocol::initiative::INITIATIVE_NOTICE => self.allowed.is_none(),
+            // The account's security notices are the user's, not a phone's.
+            imperium_protocol::methods::CLOUD_NOTICE => self.allowed.is_none(),
             _ => true,
         };
         permitted && self.events.allows(&notification.method)
@@ -252,10 +443,11 @@ impl Connection {
     }
 
     fn handle(&mut self, request: Request) -> Handled {
-        let mut subscription = None;
-        let mut later = None;
+        let mut subscription: Option<Subscription> = None;
+        let mut later: Option<Later> = None;
+        let params = request.params;
         let outcome = match request.method.as_str() {
-            Handshake::NAME => call::<Handshake>(request.params, |params| self.handshake(params)),
+            Handshake::NAME => call::<Handshake>(params, |params| self.handshake(params)),
             _ if !self.handshake_done => Err(ErrorObject::new(
                 codes::HANDSHAKE_REQUIRED,
                 "call system.handshake first",
@@ -271,728 +463,17 @@ impl Connection {
                     format!("{method} is not allowed for this device"),
                 ))
             }
-            PhonePair::NAME => call::<PhonePair>(request.params, |_: PhonePairParams| {
-                Ok(PhonePairResult {
-                    pairing: self.state.devices().new_code(),
-                    url: self.state.phone_url(),
-                })
+            // Params are named: an object, or absent. Refused here, once, before any group's
+            // gate runs, because serde reads a JSON array as the params struct too (field by
+            // position), so a gate that looked a field up by name in the raw params would see
+            // nothing in an array and the decoded call would still go ahead.
+            method if !named(params.as_ref()) => Err(positional(method)),
+            method => self.dispatch(Dispatch {
+                method,
+                params,
+                later: &mut later,
+                subscription: &mut subscription,
             }),
-            PhoneDevices::NAME => call::<PhoneDevices>(request.params, |_: PhoneDevicesParams| {
-                Ok(PhoneDevicesResult {
-                    devices: self.state.devices().list(),
-                })
-            }),
-            PhoneRevoke::NAME => {
-                call::<PhoneRevoke>(request.params, |params: PhoneRevokeParams| {
-                    let found = self
-                        .state
-                        .devices()
-                        .revoke(&params.id)
-                        .map_err(|message| ErrorObject::new(codes::INTERNAL_ERROR, message))?;
-                    Ok(PhoneRevokeResult { found })
-                })
-            }
-            EventsSubscribe::NAME => {
-                call::<EventsSubscribe>(request.params, |params: EventsSubscribeParams| {
-                    self.events.subscribe(&params.topics)?;
-                    Ok(self.events.selection())
-                })
-            }
-            EventsUnsubscribe::NAME => {
-                call::<EventsUnsubscribe>(request.params, |params: EventsUnsubscribeParams| {
-                    self.events.unsubscribe(&params.topics)?;
-                    Ok(self.events.selection())
-                })
-            }
-            SystemResources::NAME => call_later::<SystemResources, _>(
-                request.params,
-                &mut later,
-                |_: SystemResourcesParams| {
-                    let state = Arc::clone(&self.state);
-                    async move { Ok(crate::resources::snapshot(&state).await) }
-                },
-            ),
-            SystemResourcesSubscribe::NAME => call::<SystemResourcesSubscribe>(
-                request.params,
-                |params: SystemResourcesSubscribeParams| {
-                    let monitor = Arc::clone(self.state.resource_monitor());
-                    if !params.on {
-                        self.resources = None;
-                    } else if self.resources.is_none() {
-                        self.resources = Some(monitor.watch(&self.state));
-                    }
-                    Ok(SystemResourcesSubscribeResult {
-                        on: params.on,
-                        interval_ms: u32::try_from(monitor.interval().as_millis())
-                            .unwrap_or(u32::MAX),
-                    })
-                },
-            ),
-            ModelUnload::NAME => call_later::<ModelUnload, _>(
-                request.params,
-                &mut later,
-                |params: ModelUnloadParams| {
-                    let state = Arc::clone(&self.state);
-                    async move {
-                        state
-                            .unload_local_model(&params.model)
-                            .await
-                            .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))?;
-                        Ok(ModelUnloadResult { unloaded: true })
-                    }
-                },
-            ),
-            Shutdown::NAME => call::<Shutdown>(request.params, |_: ShutdownParams| {
-                tracing::info!("a client asked imperium-core to stop");
-                self.state.request_shutdown();
-                Ok(ShutdownResult {
-                    pid: std::process::id(),
-                })
-            }),
-            ConfigDescribe::NAME => {
-                call::<ConfigDescribe>(request.params, |_: ConfigDescribeParams| {
-                    crate::config::describe(&self.state)
-                })
-            }
-            WorkspacesWhere::NAME => {
-                call::<WorkspacesWhere>(request.params, |_: WorkspacesWhereParams| {
-                    Ok(self.state.workspaces_where())
-                })
-            }
-            WorkspacesMove::NAME => {
-                call_later::<WorkspacesMove, _>(request.params, &mut later, |params| {
-                    let state = Arc::clone(&self.state);
-                    async move {
-                        tokio::task::spawn_blocking(move || state.move_workspaces(&params.path))
-                            .await
-                            .map_err(|error| refused(error.to_string()))?
-                            .map_err(refused)
-                    }
-                })
-            }
-            WorkspacesOpen::NAME => call::<WorkspacesOpen>(request.params, |p| {
-                self.state
-                    .open_workspace(&p.environment_id, &p.target)
-                    .map_err(refused)?;
-                Ok(Accepted {})
-            }),
-            // Changing the working folders' place can move a lot of files: it runs off the
-            // connection, so progress notifications go out while it works and other calls are
-            // answered meanwhile.
-            ConfigSet::NAME
-                if request
-                    .params
-                    .as_ref()
-                    .and_then(|params| params.get("key"))
-                    .and_then(Value::as_str)
-                    == Some(crate::state::WORKSPACES_ROOT_SETTING) =>
-            {
-                call_later::<ConfigSet, _>(request.params, &mut later, |params| {
-                    let state = Arc::clone(&self.state);
-                    async move {
-                        tokio::task::spawn_blocking(move || crate::config::set(&state, params))
-                            .await
-                            .map_err(|error| refused(error.to_string()))?
-                    }
-                })
-            }
-            ConfigSet::NAME => call::<ConfigSet>(request.params, |params: ConfigSetParams| {
-                crate::config::set(&self.state, params)
-            }),
-            PersonalitiesList::NAME => {
-                call::<PersonalitiesList>(request.params, |_: PersonalitiesListParams| {
-                    Ok(crate::config::personalities(&self.state))
-                })
-            }
-            McpList::NAME => call::<McpList>(request.params, |_: McpListParams| {
-                Ok(crate::connectors::list(&self.state))
-            }),
-            McpCatalog::NAME => call::<McpCatalog>(request.params, |_: McpCatalogParams| {
-                Ok(crate::connectors::catalog(&self.state))
-            }),
-            McpSave::NAME => call::<McpSave>(request.params, |params| {
-                crate::connectors::save(&self.state, params)
-            }),
-            McpInstall::NAME => call::<McpInstall>(request.params, |params| {
-                crate::connectors::install(&self.state, params)
-            }),
-            McpSetEnabled::NAME => call::<McpSetEnabled>(request.params, |params| {
-                crate::connectors::set_enabled(&self.state, params)
-            }),
-            McpRemove::NAME => call::<McpRemove>(request.params, |params| {
-                crate::connectors::remove(&self.state, params)
-            }),
-            ApiGet::NAME => call::<ApiGet>(request.params, |_: ApiGetParams| {
-                Ok(crate::openai::status(&self.state))
-            }),
-            ApiSet::NAME => call_later::<ApiSet, _>(request.params, &mut later, |params| {
-                crate::openai::set(Arc::clone(&self.state), params)
-            }),
-            ApiToken::NAME => call::<ApiToken>(request.params, |params| {
-                crate::openai::token(&self.state, params)
-            }),
-            BudgetsGet::NAME => call::<BudgetsGet>(request.params, |_: BudgetsGetParams| {
-                crate::budgets::get(&self.state)
-            }),
-            BudgetsSet::NAME => call::<BudgetsSet>(request.params, |params| {
-                crate::budgets::set(&self.state, params)
-            }),
-            BudgetsUsage::NAME => call::<BudgetsUsage>(request.params, |params| {
-                crate::budgets::usage(&self.state, params)
-            }),
-            PermissionsGet::NAME => {
-                call::<PermissionsGet>(request.params, |_: PermissionsGetParams| {
-                    crate::permissions::get(&self.state)
-                })
-            }
-            PermissionsSet::NAME => call::<PermissionsSet>(request.params, |params| {
-                crate::permissions::set(&self.state, params)
-            }),
-            PermissionsAddRule::NAME => call::<PermissionsAddRule>(request.params, |params| {
-                crate::permissions::add_rule(&self.state, params)
-            }),
-            McpTest::NAME => call_later::<McpTest, _>(request.params, &mut later, |params| {
-                crate::connectors::test(Arc::clone(&self.state), params)
-            }),
-            Ping::NAME => call::<Ping>(request.params, |_: PingParams| {
-                Ok(PingResult {
-                    uptime_ms: self.state.uptime_ms(),
-                })
-            }),
-            SessionCreate::NAME => call::<SessionCreate>(request.params, |params| {
-                let (result, events) = self.create_session(params)?;
-                subscription = Some(Subscription {
-                    session_id: result.session_id.clone(),
-                    events,
-                });
-                Ok(result)
-            }),
-            EnvironmentTestRuntime::NAME => {
-                call_later::<EnvironmentTestRuntime, _>(request.params, &mut later, |params| {
-                    let state = Arc::clone(&self.state);
-                    async move {
-                        let env = state.environments().find(&params.id).map_err(|error| {
-                            ErrorObject::new(codes::INVALID_PARAMS, error.to_string())
-                        })?;
-                        let runner = state.runner();
-                        Ok(
-                            crate::runtimes::test(&env.runtime, runner.as_ref(), cfg!(windows))
-                                .await,
-                        )
-                    }
-                })
-            }
-            method if method.starts_with("environments.") => {
-                self.environment_call(method, request.params)
-            }
-            InitiativeGet::NAME => call::<InitiativeGet>(request.params, |params| {
-                crate::initiative::get(&self.state, params)
-            }),
-            InitiativeStart::NAME => call::<InitiativeStart>(request.params, |params| {
-                crate::initiative::start_suggestion(&self.state, params)
-            }),
-            InitiativeDismiss::NAME => call::<InitiativeDismiss>(request.params, |params| {
-                crate::initiative::dismiss(&self.state, params).map(|()| Accepted {})
-            }),
-            InitiativeReview::NAME => call::<InitiativeReview>(request.params, |params| {
-                crate::initiative::review_now(&self.state, params).map(|()| Accepted {})
-            }),
-            ModelList::NAME => call::<ModelList>(request.params, |_: ModelListParams| {
-                Ok(self.state.model_table())
-            }),
-            PetList::NAME => call::<PetList>(request.params, |_: PetListParams| {
-                Ok(match self.state.pets() {
-                    Some(pets) => PetListResult {
-                        pets: pets.pets(),
-                        selected: Some(pets.selected().to_string()),
-                        state: pets.state(),
-                    },
-                    // Pets are off (or none loaded): still list what is installed.
-                    None => PetListResult {
-                        pets: crate::pets::discover_installed(&self.state)
-                            .0
-                            .iter()
-                            .map(crate::pets::pet_info)
-                            .collect(),
-                        selected: None,
-                        state: None,
-                    },
-                })
-            }),
-            PetStrip::NAME => call::<PetStrip>(request.params, |params: PetStripParams| {
-                let png = match self.state.pets() {
-                    Some(pets) => pets.strip(params.pet_id.as_deref(), &params.animation),
-                    // Without the engine there is no selected pet, so one must be named.
-                    None => params.pet_id.as_deref().and_then(|id| {
-                        crate::pets::strip_of(
-                            &crate::pets::discover_installed(&self.state).0,
-                            id,
-                            &params.animation,
-                        )
-                    }),
-                }
-                .ok_or_else(|| {
-                    ErrorObject::new(
-                        codes::INVALID_PARAMS,
-                        format!("the pet does not draw {}", params.animation),
-                    )
-                })?;
-                Ok(PetStripResult {
-                    png_base64: base64::engine::general_purpose::STANDARD.encode(png),
-                })
-            }),
-            PetInteract::NAME => {
-                call::<PetInteract>(request.params, |params: PetInteractParams| {
-                    if let Some(pets) = self.state.pets() {
-                        let animation = match params.kind.as_str() {
-                            "hide" => "duck-in",
-                            "show" => "pop-out",
-                            _ => "petted",
-                        };
-                        pets.report(
-                            "user".into(),
-                            imperium_pets::PetEvent::Once(animation.into()),
-                        );
-                    }
-                    Ok(PetInteractResult {})
-                })
-            }
-            ProjectList::NAME => call::<ProjectList>(request.params, |_: ProjectListParams| {
-                Ok(ProjectListResult {
-                    agents: self
-                        .state
-                        .project_agents()
-                        .list()
-                        .into_iter()
-                        .map(|(project, session_id)| ProjectAgentRow {
-                            project: project.display().to_string(),
-                            session_id,
-                        })
-                        .collect(),
-                })
-            }),
-            ProjectMessage::NAME => {
-                call::<ProjectMessage>(request.params, |params: ProjectMessageParams| {
-                    Ok(ProjectMessageResult {
-                        delivered: self
-                            .state
-                            .tell_project_agent(std::path::Path::new(&params.project), params.text),
-                    })
-                })
-            }
-            SessionControl::NAME => {
-                call_later::<SessionControl, _>(request.params, &mut later, |params| {
-                    self.control(params)
-                })
-            }
-            ApprovalList::NAME => call::<ApprovalList>(request.params, |_: ApprovalListParams| {
-                Ok(ApprovalListResult {
-                    approvals: self.state.approvals().list(),
-                })
-            }),
-            ApprovalRespond::NAME => {
-                call::<ApprovalRespond>(request.params, |params: ApprovalRespondParams| {
-                    Ok(ApprovalRespondResult {
-                        found: self.state.approvals().respond(params.id, params.approve),
-                    })
-                })
-            }
-            ScheduleList::NAME => call::<ScheduleList>(request.params, |_: ScheduleListParams| {
-                Ok(self
-                    .state
-                    .scheduler()
-                    .map(|scheduler| scheduler.list())
-                    .unwrap_or(ScheduleListResult {
-                        schedules: Vec::new(),
-                    }))
-            }),
-            ScheduleRun::NAME => {
-                call::<ScheduleRun>(request.params, |params: ScheduleRunParams| {
-                    let scheduler = self.state.scheduler().ok_or_else(|| {
-                        ErrorObject::new(codes::INTERNAL_ERROR, "the scheduler is not running")
-                    })?;
-                    let started = scheduler
-                        .run_now(&self.state, &params.id)
-                        .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))?;
-                    Ok(ScheduleRunResult { started })
-                })
-            }
-            ModList::NAME => call::<ModList>(request.params, |_: ModListParams| {
-                let mut listing =
-                    crate::mods::list(&self.state.mods_dir(), &crate::mods::bundled_roots());
-                crate::mod_install::apply_approvals(&self.state, &mut listing);
-                Ok(listing)
-            }),
-            ModInspect::NAME => call_later::<ModInspect, _>(
-                request.params,
-                &mut later,
-                |params: ModInspectParams| {
-                    let state = Arc::clone(&self.state);
-                    async move {
-                        crate::mod_install::inspect(&state, params)
-                            .await
-                            .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
-                    }
-                },
-            ),
-            ModInstall::NAME => call_later::<ModInstall, _>(
-                request.params,
-                &mut later,
-                |params: ModInstallParams| {
-                    let state = Arc::clone(&self.state);
-                    async move {
-                        crate::mod_install::install(&state, params)
-                            .await
-                            .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
-                    }
-                },
-            ),
-            ConfigChanges::NAME => {
-                call::<ConfigChanges>(request.params, |_: ConfigChangesParams| {
-                    Ok(ConfigChangesResult {
-                        changes: crate::config_changes::list(&self.state),
-                    })
-                })
-            }
-            ConfigUndo::NAME => call::<ConfigUndo>(request.params, |params: ConfigUndoParams| {
-                crate::config_changes::undo(&self.state, params.id)
-                    .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
-            }),
-            ModelConfig::NAME => call::<ModelConfig>(request.params, |_: ModelConfigParams| {
-                Ok(crate::model_config::config(&self.state))
-            }),
-            ModelSetConfig::NAME => {
-                call::<ModelSetConfig>(request.params, |params: ModelSetConfigParams| {
-                    crate::model_config::set_config(&self.state, params)
-                        .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
-                })
-            }
-            LocalModelList::NAME => {
-                call::<LocalModelList>(request.params, |_: LocalModelListParams| {
-                    Ok(self.state.local_models())
-                })
-            }
-            ModelFolderAdd::NAME => {
-                call_later::<ModelFolderAdd, _>(request.params, &mut later, |params| {
-                    crate::onboarding::add_folder(Arc::clone(&self.state), params)
-                })
-            }
-            ModelFolderRemove::NAME => {
-                call_later::<ModelFolderRemove, _>(request.params, &mut later, |params| {
-                    crate::onboarding::remove_folder(Arc::clone(&self.state), params)
-                })
-            }
-            ModelUse::NAME => call::<ModelUse>(request.params, |params: ModelUseParams| {
-                crate::onboarding::use_model(&self.state, params)
-            }),
-            ModelAddEndpoint::NAME => {
-                call::<ModelAddEndpoint>(request.params, |params: ModelAddEndpointParams| {
-                    crate::onboarding::add_endpoint(&self.state, params)
-                })
-            }
-            ModelTest::NAME => call_later::<ModelTest, _>(request.params, &mut later, |params| {
-                crate::onboarding::test_model(Arc::clone(&self.state), params)
-            }),
-            RuntimeStatus::NAME => {
-                call_later::<RuntimeStatus, _>(request.params, &mut later, |_| {
-                    let state = Arc::clone(&self.state);
-                    async move { Ok(crate::onboarding::runtime_status(state).await) }
-                })
-            }
-            RuntimeSetServer::NAME => {
-                call_later::<RuntimeSetServer, _>(request.params, &mut later, |params| {
-                    crate::onboarding::set_server(Arc::clone(&self.state), params)
-                })
-            }
-            RuntimeInstall::NAME => {
-                call_later::<RuntimeInstall, _>(request.params, &mut later, |_| {
-                    crate::onboarding::install_runtime(Arc::clone(&self.state))
-                })
-            }
-            RuntimeUpdateExternal::NAME => {
-                call_later::<RuntimeUpdateExternal, _>(request.params, &mut later, |_| {
-                    crate::llama_runtime::update_external(Arc::clone(&self.state))
-                })
-            }
-            HfFiles::NAME => call_later::<HfFiles, _>(request.params, &mut later, |params| {
-                crate::downloads::files(Arc::clone(&self.state), params)
-            }),
-            ModelDownload::NAME => {
-                call_later::<ModelDownload, _>(request.params, &mut later, |params| {
-                    crate::downloads::start(Arc::clone(&self.state), params)
-                })
-            }
-            ModelDownloads::NAME => {
-                call::<ModelDownloads>(request.params, |_: ModelDownloadsParams| {
-                    Ok(ModelDownloadsResult {
-                        jobs: self.state.downloads().list(),
-                    })
-                })
-            }
-            ModelDownloadCancel::NAME => {
-                call::<ModelDownloadCancel>(request.params, |params: ModelDownloadCancelParams| {
-                    Ok(ModelDownloadCancelResult {
-                        found: self.state.downloads().cancel(&self.state, &params.job_id),
-                    })
-                })
-            }
-            ModelBench::NAME => call::<ModelBench>(request.params, |params| {
-                crate::bench::start(Arc::clone(&self.state), params)
-            }),
-            ModelBenchResults::NAME => {
-                call::<ModelBenchResults>(request.params, |params: ModelBenchResultsParams| {
-                    Ok(crate::bench::results(&self.state, params))
-                })
-            }
-            ModelBenchCancel::NAME => {
-                call::<ModelBenchCancel>(request.params, |params: ModelBenchCancelParams| {
-                    Ok(ModelBenchCancelResult {
-                        found: self.state.bench().cancel(&self.state, &params.run_id),
-                    })
-                })
-            }
-            SessionList::NAME => call::<SessionList>(request.params, |_: SessionListParams| {
-                // Running sessions, then archived ones (marked `archived`).
-                let mut sessions: Vec<_> = self
-                    .state
-                    .sessions()
-                    .iter()
-                    .map(|session| self.state.summary(session))
-                    .collect();
-                sessions.extend(self.state.archived_sessions());
-                Ok(SessionListResult { sessions })
-            }),
-            SessionExport::NAME => call_later::<SessionExport, _>(
-                request.params,
-                &mut later,
-                |params: SessionExportParams| {
-                    let state = Arc::clone(&self.state);
-                    async move { blocking(move || crate::export::export(&state, &params)).await }
-                },
-            ),
-            SessionSearch::NAME => call_later::<SessionSearch, _>(
-                request.params,
-                &mut later,
-                |params: SessionSearchParams| {
-                    let state = Arc::clone(&self.state);
-                    async move {
-                        state
-                            .search_sessions(params)
-                            .await
-                            .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
-                    }
-                },
-            ),
-            SessionSubscribe::NAME => {
-                call::<SessionSubscribe>(request.params, |params: SessionSubscribeParams| {
-                    // An archived session's history comes from its journal; nothing follows.
-                    if let Some(history) = self.state.archived_history(&params.session_id) {
-                        return Ok(SessionSubscribeResult { history });
-                    }
-                    let (history, events) =
-                        self.session(&params.session_id)?.subscribe_with_history();
-                    subscription = Some(Subscription {
-                        session_id: params.session_id,
-                        events,
-                    });
-                    Ok(SessionSubscribeResult { history })
-                })
-            }
-            SessionSend::NAME => {
-                call::<SessionSend>(request.params, |params: SessionSendParams| {
-                    let session = self.session(&params.session_id)?;
-                    // A message that starts a turn waits on the session's budgets; steering
-                    // joins a running turn, which always finishes.
-                    let steering = params.mode == Some(imperium_protocol::session::SendMode::Steer)
-                        && session.status().0 == imperium_protocol::session::SessionStatus::Working;
-                    if !steering {
-                        crate::budgets::check(
-                            &self.state,
-                            &params.session_id,
-                            params.confirm_budget == Some(true),
-                        )?;
-                    }
-                    // A person writing to background work wants an answer now: it stops giving
-                    // way to the load.
-                    if session.is_background() {
-                        self.state.release_run_now(&session);
-                    }
-                    let attachments =
-                        crate::attachments::verify(&self.state, &session, &params.attachments)?;
-                    let id = session
-                        .send_with_attachments(
-                            params.text,
-                            attachments,
-                            params.mode.unwrap_or_default(),
-                            params.agent_id.as_deref(),
-                        )
-                        .map_err(queue_error)?;
-                    Ok(SessionSendResult { id })
-                })
-            }
-            SessionAttach::NAME => {
-                call::<SessionAttach>(request.params, |params: SessionAttachParams| {
-                    let session = self.session(&params.session_id)?;
-                    crate::attachments::attach(&self.state, &session, params)
-                })
-            }
-            VoiceTranscribe::NAME => {
-                call_later::<VoiceTranscribe, _>(request.params, &mut later, |params| {
-                    crate::attachments::transcribe(Arc::clone(&self.state), params)
-                })
-            }
-            SessionQueue::NAME => {
-                call::<SessionQueue>(request.params, |params: SessionQueueParams| {
-                    self.queue(params)
-                })
-            }
-            SessionAgents::NAME => {
-                call::<SessionAgents>(request.params, |params: SessionAgentsParams| {
-                    Ok(SessionAgentsResult {
-                        agents: self.session(&params.session_id)?.agents(),
-                    })
-                })
-            }
-            SessionAgentResume::NAME => {
-                call::<SessionAgentResume>(request.params, |params: SessionAgentResumeParams| {
-                    let model = self
-                        .session(&params.session_id)?
-                        .resume_agent(&params.agent_id, params.text)
-                        .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))?;
-                    Ok(SessionAgentResumeResult {
-                        agent_id: params.agent_id,
-                        model,
-                    })
-                })
-            }
-            SessionCheckpoints::NAME => call_later::<SessionCheckpoints, _>(
-                request.params,
-                &mut later,
-                |params: SessionCheckpointsParams| {
-                    let state = Arc::clone(&self.state);
-                    async move {
-                        blocking(move || crate::checkpoints::list(&state, &params.session_id)).await
-                    }
-                },
-            ),
-            SessionRewind::NAME => call_later::<SessionRewind, _>(
-                request.params,
-                &mut later,
-                |params: SessionRewindParams| {
-                    let state = Arc::clone(&self.state);
-                    async move { blocking(move || crate::checkpoints::rewind(&state, &params)).await }
-                },
-            ),
-            SessionBranch::NAME => call_later::<SessionBranch, _>(
-                request.params,
-                &mut later,
-                |params: SessionBranchParams| {
-                    let state = Arc::clone(&self.state);
-                    async move { blocking(move || state.branch(&params)).await }
-                },
-            ),
-            SessionCompare::NAME => call_later::<SessionCompare, _>(
-                request.params,
-                &mut later,
-                |params: SessionCompareParams| {
-                    let state = Arc::clone(&self.state);
-                    async move {
-                        state
-                            .compare(params)
-                            .await
-                            .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
-                    }
-                },
-            ),
-            SessionComparePick::NAME => {
-                call::<SessionComparePick>(request.params, |params: SessionComparePickParams| {
-                    self.state
-                        .compare_pick(&params)
-                        .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
-                })
-            }
-            SessionReview::NAME => call_later::<SessionReview, _>(
-                request.params,
-                &mut later,
-                |params: SessionReviewParams| {
-                    let state = Arc::clone(&self.state);
-                    async move { blocking(move || crate::review::review(&state, &params)).await }
-                },
-            ),
-            SessionReviewHunk::NAME => call_later::<SessionReviewHunk, _>(
-                request.params,
-                &mut later,
-                |params: SessionReviewHunkParams| {
-                    let state = Arc::clone(&self.state);
-                    async move { blocking(move || crate::review::act_on_hunk(&state, &params)).await }
-                },
-            ),
-            SessionReviewCommit::NAME => call_later::<SessionReviewCommit, _>(
-                request.params,
-                &mut later,
-                |params: SessionReviewCommitParams| {
-                    let state = Arc::clone(&self.state);
-                    async move { blocking(move || crate::review::commit(&state, &params)).await }
-                },
-            ),
-            SessionReviewPullRequest::NAME => call_later::<SessionReviewPullRequest, _>(
-                request.params,
-                &mut later,
-                |params: SessionReviewPullRequestParams| {
-                    let state = Arc::clone(&self.state);
-                    async move { blocking(move || crate::review::pull_request(&state, &params)).await }
-                },
-            ),
-            SessionAgentCancel::NAME => {
-                call::<SessionAgentCancel>(request.params, |params: SessionAgentCancelParams| {
-                    self.session(&params.session_id)?
-                        .cancel_agent(&params.agent_id)
-                        .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))?;
-                    Ok(SessionAgentCancelResult {})
-                })
-            }
-            SessionBrowserControl::NAME => {
-                call_later::<SessionBrowserControl, _>(request.params, &mut later, |params| {
-                    crate::browser_control::control(Arc::clone(&self.state), params)
-                })
-            }
-            SessionBrowserAct::NAME => {
-                call_later::<SessionBrowserAct, _>(request.params, &mut later, |params| {
-                    crate::browser_control::act(Arc::clone(&self.state), params)
-                })
-            }
-            SessionSuggestionRespond::NAME => {
-                call_later::<SessionSuggestionRespond, _>(request.params, &mut later, |params| {
-                    crate::suggestions::respond(Arc::clone(&self.state), params)
-                })
-            }
-            SessionDelete::NAME => {
-                call::<SessionDelete>(request.params, |params: SessionDeleteParams| {
-                    self.state
-                        .delete_session(&params.session_id, params.remove_worktrees)
-                        .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
-                })
-            }
-            SessionAnswer::NAME => {
-                call::<SessionAnswer>(request.params, |params: SessionAnswerParams| {
-                    self.session(&params.session_id)?
-                        .answer(params.request_id, params.answers)
-                        .map_err(stopped)?;
-                    Ok(Accepted {})
-                })
-            }
-            SessionRespond::NAME => {
-                call::<SessionRespond>(request.params, |params: SessionRespondParams| {
-                    self.session(&params.session_id)?
-                        .respond(params.request_id, params.decision)
-                        .map_err(stopped)?;
-                    Ok(Accepted {})
-                })
-            }
-            other => Err(ErrorObject::new(
-                codes::METHOD_NOT_FOUND,
-                format!("unknown method {other:?}"),
-            )),
         };
         let id = request.id;
         if let (Ok(_), Some(later)) = (&outcome, later) {
@@ -1002,14 +483,14 @@ impl Connection {
                 deferred: Some(Box::pin(async move {
                     match later.await {
                         Ok(result) => Response::success(id, result),
-                        Err(error) => Response::failure(Some(id), error),
+                        Err(error) => Response::failure(Some(id), masked_error(error)),
                     }
                 })),
             };
         }
         let response = match outcome {
             Ok(result) => Response::success(id, result),
-            Err(error) => Response::failure(Some(id), error),
+            Err(error) => Response::failure(Some(id), masked_error(error)),
         };
         Handled {
             response: Some(response),
@@ -1018,542 +499,145 @@ impl Connection {
         }
     }
 
+    /// Hands the request to the group that knows its method.
+    fn dispatch(&mut self, mut c: Dispatch<'_>) -> Result<Value, ErrorObject> {
+        // First: every method naming terminals is gated before its params are read.
+        if let Some(outcome) = self.dispatch_terminal(&mut c) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_system(&mut c) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_access(&mut c) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_cloud(&mut c) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_config(&mut c) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_connectors(&mut c) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_policy(&mut c) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_pets(&mut c) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_models(&mut c) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_environments(&mut c) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_pull_requests(&mut c) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_sessions(&mut c) {
+            return outcome;
+        }
+        Err(ErrorObject::new(
+            codes::METHOD_NOT_FOUND,
+            format!("unknown method {:?}", c.method),
+        ))
+    }
+
     fn handshake(&mut self, params: HandshakeParams) -> Result<HandshakeResult, ErrorObject> {
         if !PROTOCOL_VERSION.is_compatible_with(params.protocol) {
             return Err(incompatible(params.protocol));
         }
         self.handshake_done = true;
+        self.client_name = Some(params.client.name.clone());
         Ok(HandshakeResult {
             daemon: Peer {
                 name: "imperium-core".into(),
-                version: env!("CARGO_PKG_VERSION").into(),
+                version: crate::BUILD_VERSION.into(),
             },
             protocol: PROTOCOL_VERSION,
+            server: self.on_server(),
         })
     }
+}
 
-    fn create_session(
-        &self,
-        params: SessionCreateParams,
-    ) -> Result<(SessionCreateResult, broadcast::Receiver<AgentEvent>), ErrorObject> {
-        let model = params.model.as_deref();
-        // A model picked for the session is checked without loading it; its first turn loads it.
-        if model.is_some()
-            && let Ok(resolved) = self.state.resolve_model(model)
-        {
-            self.state
-                .check_selectable(&resolved)
-                .map_err(|error| ErrorObject::new(codes::MODEL_UNAVAILABLE, error))?;
-        }
-        // Without a model (and no models.default) the session still starts; it waits for one.
-        let options = || SessionOptions {
-            may_wait_for_model: true,
-            worktree: params.worktree.unwrap_or(false),
-            worktree_branch: params.worktree_branch.clone(),
-            subfolder: params.subfolder.clone(),
-            read_only: params.read_only.unwrap_or(false),
-            ..SessionOptions::default()
-        };
-        let created = match (&params.environment_id, &params.project_dir) {
-            (Some(env), _) => self.state.create_in_environment(env, model, options()),
-            // A bare folder: the environment it is the working directory of, made if needed.
-            (None, Some(dir)) => match self.state.environments().for_folder(dir) {
-                Ok(env) => {
-                    let created = self.state.create_in_environment(&env.id, model, options());
-                    self.state.announce_environments();
-                    created
-                }
-                Err(error) => Err(error.into()),
-            },
-            // No environment or project chosen: the built-in Home environment.
-            (None, None) => {
-                self.state
-                    .create_in_environment(crate::environments::HOME_ID, model, options())
-            }
-        };
-        let (session, events) = created.map_err(|error| {
-            let code = match &error {
-                CreateError::Project(..)
-                | CreateError::Environment(_)
-                | CreateError::Runtime(_)
-                | CreateError::Worktree(_) => codes::INVALID_PARAMS,
-                CreateError::Model(ModelError::NoDefault) => {
-                    return ErrorObject::new(
-                        codes::MODEL_UNAVAILABLE,
-                        "No model chosen and no default model is configured. Pick a model for \
-                         the session, or set models.default in Settings → Models.",
-                    );
-                }
-                CreateError::Model(_) => codes::MODEL_UNAVAILABLE,
-                CreateError::Start(_) => codes::INTERNAL_ERROR,
-            };
-            ErrorObject::new(code, error.to_string())
-        })?;
-        let summary = self.state.summary(&session);
-        Ok((
-            SessionCreateResult {
-                session_id: session.id().to_string(),
-                model: session.model(),
-                isolation: session.isolation().to_string(),
-                environment_id: summary.environment_id,
-                folders: summary.folders,
-                worktrees: summary.worktrees,
-            },
-            events,
-        ))
+impl Drop for Connection {
+    /// The evaluation sessions this connection made go with it, so a client that vanishes
+    /// leaves no session running (or the model's key held); and it is detached from every
+    /// terminal, so a terminal nothing else watches ends after the hour unattached.
+    fn drop(&mut self) {
+        self.eval_sessions.close(&self.state);
+        self.terminal.close(&self.state);
+        // Closing the connection closes its sign-in dialog: declined, any key revoked.
+        let owned = cloud::close_owned(&self.cloud_owned);
+        crate::cloud::abandon(&self.state, &owned);
+    }
+}
+
+/// The evaluation sessions one connection made, shared with the previews it started (which run
+/// on after the request returns). Closing it deletes them all, and any registered later.
+#[derive(Debug, Default)]
+pub(crate) struct EvalSessions {
+    inner: std::sync::Mutex<EvalSessionList>,
+}
+
+#[derive(Debug, Default)]
+struct EvalSessionList {
+    closed: bool,
+    ids: Vec<String>,
+}
+
+impl EvalSessions {
+    fn list(&self) -> std::sync::MutexGuard<'_, EvalSessionList> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The `environments.*` methods; every change is announced to all clients.
-    fn environment_call(&self, method: &str, params: Option<Value>) -> Result<Value, ErrorObject> {
-        let envs = self.state.environments();
-        let failed = |error: EnvironmentError| {
-            let code = match error {
-                EnvironmentError::Save(_) | EnvironmentError::ReadOnly(_) => codes::INTERNAL_ERROR,
-                _ => codes::INVALID_PARAMS,
-            };
-            ErrorObject::new(code, error.to_string())
-        };
-        let result = match method {
-            EnvironmentList::NAME => {
-                return call::<EnvironmentList>(params, |_: EnvironmentListParams| {
-                    Ok(self.state.environment_list())
-                });
-            }
-            EnvironmentConfigGet::NAME => {
-                return call::<EnvironmentConfigGet>(params, |p: EnvironmentRef| {
-                    let env = envs.find(&p.id).map_err(failed)?;
-                    Ok(self.state.environment_config(&env.id))
-                });
-            }
-            EnvironmentCreate::NAME => {
-                call::<EnvironmentCreate>(params, |p: EnvironmentCreateParams| {
-                    let env = envs.create(p).map_err(failed)?;
-                    self.state.sync_environment_agent(&env.id);
-                    Ok(envs.get(&env.id).unwrap_or(env))
-                })
-            }
-            EnvironmentUpdate::NAME => {
-                call::<EnvironmentUpdate>(params, |p: EnvironmentUpdateParams| {
-                    let id = p.id.clone();
-                    let renamed = p.name.is_some();
-                    let runtime_changed = p.runtime.is_some();
-                    let permissions_changed = p.permissions.is_some();
-                    let env = envs.update(p).map_err(failed)?;
-                    if permissions_changed {
-                        // Running sessions follow the new rules from their next call.
-                        self.state
-                            .permissions()
-                            .set_environment(&id, &env.permissions.rules);
-                    }
-                    if runtime_changed {
-                        // The agents' tools follow the new runtime from their next start.
-                        crate::project_agent::restart_environment_agents(&self.state, &id, None);
-                    } else {
-                        self.state.sync_environment_agent(&id);
-                    }
-                    if renamed {
-                        crate::project_agent::retitle_environment_agents(&self.state, &id);
-                    }
-                    Ok(envs.get(&id).unwrap_or(env))
-                })
-            }
-            EnvironmentAgentList::NAME => {
-                return call::<EnvironmentAgentList>(params, |p: EnvironmentAgentListParams| {
-                    let env = envs.get(&p.environment_id).ok_or_else(|| {
-                        failed(EnvironmentError::NotFound(p.environment_id.clone()))
-                    })?;
-                    Ok(EnvironmentAgentListResult { agents: env.agents })
-                });
-            }
-            EnvironmentAgentCreate::NAME => {
-                call::<EnvironmentAgentCreate>(params, |p: EnvironmentAgentCreateParams| {
-                    // Checked before the agent is added, so a refused profile adds nothing.
-                    let permissions = p
-                        .permissions
-                        .as_ref()
-                        .map(crate::permissions::checked_agent_permissions)
-                        .transpose()
-                        .map_err(|message| failed(EnvironmentError::Invalid(message)))?;
-                    let agent = envs
-                        .add_agent(&p.environment_id, &p.name, p.role.as_deref())
-                        .map_err(failed)?;
-                    if let Some(initiative) = p.initiative {
-                        envs.set_agent_initiative(&p.environment_id, &agent.id, initiative)
-                            .map_err(failed)?;
-                        if initiative == imperium_protocol::initiative::Initiative::Act {
-                            self.state
-                                .initiative()
-                                .postpone_review(&agent.id, crate::initiative::now_ms());
-                        }
-                    }
-                    let agent = match &permissions {
-                        Some(permissions) => envs
-                            .set_agent_permissions(&p.environment_id, &agent.id, permissions)
-                            .map_err(failed)?,
-                        None => agent,
-                    };
-                    // Started at once; an environment without folders starts it when one is
-                    // added. Whether it did, and if not why, goes back with it.
-                    let failed = crate::project_agent::sync_environment_agent_report(
-                        &self.state,
-                        &p.environment_id,
-                    );
-                    let agent = self.agent_of(&p.environment_id, &agent.id).unwrap_or(agent);
-                    let reason = failed
-                        .into_iter()
-                        .find(|(id, _)| *id == agent.id)
-                        .map(|(_, reason)| reason);
-                    Ok(EnvironmentAgentCreated {
-                        started: self.state.project_agents().agent(&agent.id).is_some(),
-                        reason,
-                        agent,
-                    })
-                })
-            }
-            EnvironmentAgentUpdate::NAME => {
-                call::<EnvironmentAgentUpdate>(params, |p: EnvironmentAgentUpdateParams| {
-                    let permissions = p
-                        .permissions
-                        .as_ref()
-                        .map(crate::permissions::checked_agent_permissions)
-                        .transpose()
-                        .map_err(|message| failed(EnvironmentError::Invalid(message)))?;
-                    let before = self.agent_of(&p.environment_id, &p.agent_id);
-                    let was_act = before.as_ref().is_some_and(|agent| {
-                        agent.initiative == imperium_protocol::initiative::Initiative::Act
-                    });
-                    let agent = envs
-                        .update_agent(
-                            &p.environment_id,
-                            &p.agent_id,
-                            p.name.as_deref(),
-                            p.role.as_deref(),
-                        )
-                        .map_err(failed)?;
-                    // A changed profile applies at once to the agent's running sessions and
-                    // to the ones it started, without a restart.
-                    let agent = match &permissions {
-                        Some(permissions) => {
-                            let agent = envs
-                                .set_agent_permissions(&p.environment_id, &agent.id, permissions)
-                                .map_err(failed)?;
-                            self.state
-                                .permissions()
-                                .set_agent(&agent.id, &agent.permissions);
-                            self.state
-                                .agent_permissions_changed(&agent.id, &agent.permissions);
-                            agent
-                        }
-                        None => agent,
-                    };
-                    // Only a changed name or role restarts the agent (resuming its
-                    // conversation); saving the same values leaves it running untouched.
-                    let changed = before.is_none_or(|before| {
-                        before.name != agent.name || before.role != agent.role
-                    });
-                    let could_not_start = if changed {
-                        let could_not_start = crate::project_agent::restart_environment_agents(
-                            &self.state,
-                            &p.environment_id,
-                            Some(&agent.id),
-                        );
-                        crate::project_agent::retitle_environment_agents(
-                            &self.state,
-                            &p.environment_id,
-                        );
-                        could_not_start
-                    } else {
-                        Vec::new()
-                    };
-                    if let Some(initiative) = p.initiative {
-                        // Applies from the agent's next look; nothing restarts.
-                        envs.set_agent_initiative(&p.environment_id, &agent.id, initiative)
-                            .map_err(failed)?;
-                        // The first review after `act` is turned on is a full interval away, so
-                        // the user can see what the agent suggests before it starts anything.
-                        if initiative == imperium_protocol::initiative::Initiative::Act && !was_act
-                        {
-                            self.state
-                                .initiative()
-                                .postpone_review(&agent.id, crate::initiative::now_ms());
-                        }
-                        crate::initiative::announce(&self.state, &agent.id);
-                    }
-                    let agent = self.agent_of(&p.environment_id, &agent.id).unwrap_or(agent);
-                    let reason = could_not_start
-                        .into_iter()
-                        .find(|(id, _)| *id == agent.id)
-                        .map(|(_, reason)| reason);
-                    Ok(EnvironmentAgentCreated {
-                        started: self.state.project_agents().agent(&agent.id).is_some(),
-                        reason,
-                        agent,
-                    })
-                })
-            }
-            EnvironmentAgentDelete::NAME => {
-                call::<EnvironmentAgentDelete>(params, |p: EnvironmentAgentRef| {
-                    envs.remove_agent(&p.environment_id, &p.agent_id)
-                        .map_err(failed)?;
-                    self.state.sync_environment_agent(&p.environment_id);
-                    self.state.initiative().forget_agent(&p.agent_id);
-                    Ok(Accepted {})
-                })
-            }
-            EnvironmentDelete::NAME => call::<EnvironmentDelete>(params, |p: EnvironmentRef| {
-                let agents: Vec<String> = envs
-                    .get(&p.id)
-                    .map(|env| env.agents.iter().map(|agent| agent.id.clone()).collect())
-                    .unwrap_or_default();
-                envs.delete(&p.id).map_err(failed)?;
-                self.state.sync_environment_agent(&p.id);
-                for agent in agents {
-                    self.state.initiative().forget_agent(&agent);
-                }
-                Ok(Accepted {})
-            }),
-            EnvironmentAddFolder::NAME => {
-                call::<EnvironmentAddFolder>(params, |p: EnvironmentFolderParams| {
-                    let env = envs.add_folder(&p.id, &p.folder).map_err(failed)?;
-                    // An agent waiting for a first folder can start now.
-                    self.state.sync_environment_agent(&p.id);
-                    Ok(envs.get(&p.id).unwrap_or(env))
-                })
-            }
-            EnvironmentRemoveFolder::NAME => {
-                call::<EnvironmentRemoveFolder>(params, |p: EnvironmentFolderParams| {
-                    envs.remove_folder(&p.id, &p.folder).map_err(failed)
-                })
-            }
-            other => Err(ErrorObject::new(
-                codes::METHOD_NOT_FOUND,
-                format!("unknown method {other:?}"),
-            )),
-        };
-        if result.is_ok() {
-            self.state.announce_environments();
-        }
-        result
-    }
-
-    fn agent_of(
-        &self,
-        environment_id: &str,
-        agent_id: &str,
-    ) -> Option<imperium_protocol::agents::EnvironmentAgent> {
-        self.state
-            .environments()
-            .get(environment_id)?
-            .agents
-            .into_iter()
-            .find(|agent| agent.id == agent_id)
-    }
-
-    /// `session.control`. Most actions apply at once; switching models and compacting wait for
-    /// the session (compaction asks a model for a summary).
-    fn control(
-        &self,
-        params: SessionControlParams,
-    ) -> impl Future<Output = Result<SessionControlResult, ErrorObject>> + Send + 'static {
-        let state = Arc::clone(&self.state);
-        async move {
-            // Archiving works on archived sessions too (which are not running).
-            match params.action.as_str() {
-                "archive" => {
-                    state.archive(&params.session_id).map_err(archive_error)?;
-                    return Ok(SessionControlResult::default());
-                }
-                "unarchive" => {
-                    state.unarchive(&params.session_id).map_err(archive_error)?;
-                    return Ok(SessionControlResult::default());
-                }
-                // Archived sessions can be renamed too.
-                "rename" => {
-                    let title = params.title.as_deref().ok_or_else(|| {
-                        ErrorObject::new(codes::INVALID_PARAMS, "rename needs title")
-                    })?;
-                    let renamed =
-                        state
-                            .set_title(&params.session_id, title, true)
-                            .map_err(|error| {
-                                ErrorObject::new(
-                                    codes::INTERNAL_ERROR,
-                                    format!("could not record the title: {error}"),
-                                )
-                            })?;
-                    if !renamed {
-                        return Err(ErrorObject::new(
-                            codes::SESSION_NOT_FOUND,
-                            "no such session",
-                        ));
-                    }
-                    return Ok(SessionControlResult::default());
-                }
-                _ => {}
-            }
-            let session = state
-                .session(&params.session_id)
-                .ok_or_else(|| ErrorObject::new(codes::SESSION_NOT_FOUND, "no such session"))?;
-            let fitted = match params.action.as_str() {
-                "set_resume_policy" => {
-                    session.set_resume_policy(params.resume_policy);
-                    None
-                }
-                "stop" => {
-                    session.stop();
-                    None
-                }
-                "resume" => {
-                    session.resume_work();
-                    None
-                }
-                "resume_now" => {
-                    session.resume_now();
-                    if session.run_now().released() {
-                        state.release_run_now(&session);
-                    }
-                    None
-                }
-                "watch" => {
-                    let (Some(repo), Some(number)) = (params.repo, params.pull_request) else {
-                        return Err(ErrorObject::new(
-                            codes::INVALID_PARAMS,
-                            "watch needs repo and pull_request",
-                        ));
-                    };
-                    state.watch(&session, Some((repo, number)));
-                    None
-                }
-                "unwatch" => {
-                    state.watch(&session, None);
-                    None
-                }
-                "set_model" => {
-                    let model = state
-                        .resolve_model(params.model.as_deref())
-                        .map_err(|error| {
-                            ErrorObject::new(codes::MODEL_UNAVAILABLE, error.to_string())
-                        })?;
-                    // Checked, not loaded: the session's next turn loads it.
-                    state
-                        .check_selectable(&model)
-                        .map_err(|error| ErrorObject::new(codes::MODEL_UNAVAILABLE, error))?;
-                    Some(session.set_model(model).await.map_err(switch_error)?)
-                }
-                "compact" => Some(session.compact().await.map_err(switch_error)?),
-                "set_effort" => {
-                    let effort = params
-                        .effort
-                        .as_deref()
-                        .ok_or_else(|| {
-                            ErrorObject::new(codes::INVALID_PARAMS, "set_effort needs effort")
-                        })?
-                        .parse::<imperium_api::Effort>()
-                        .map_err(|error| {
-                            ErrorObject::new(codes::INVALID_PARAMS, error.to_string())
-                        })?;
-                    state.set_effort(&session, effort);
-                    return Ok(SessionControlResult {
-                        effort: Some(session.effort().as_str().to_string()),
-                        reasoning: Some(
-                            session
-                                .model()
-                                .is_some_and(|model| state.model_reasons(&model)),
-                        ),
-                        ..SessionControlResult::default()
-                    });
-                }
-                "set_permission_mode" => {
-                    let mode = params
-                        .permission_mode
-                        .as_deref()
-                        .ok_or_else(|| {
-                            ErrorObject::new(
-                                codes::INVALID_PARAMS,
-                                "set_permission_mode needs permission_mode",
-                            )
-                        })?
-                        .parse::<imperium_api::PermissionMode>()
-                        .map_err(|error| {
-                            ErrorObject::new(codes::INVALID_PARAMS, error.to_string())
-                        })?;
-                    state.set_permission_mode(&session, mode);
-                    return Ok(SessionControlResult {
-                        permission_mode: Some(session.permission_mode().as_str().to_string()),
-                        ..SessionControlResult::default()
-                    });
-                }
-                "set_pinned" => {
-                    let pinned = params.pinned.ok_or_else(|| {
-                        ErrorObject::new(codes::INVALID_PARAMS, "set_pinned needs pinned")
-                    })?;
-                    state.set_pinned(&session, pinned).map_err(|error| {
-                        ErrorObject::new(
-                            codes::INTERNAL_ERROR,
-                            format!("could not record the pin: {error}"),
-                        )
-                    })?;
-                    None
-                }
-                other => {
-                    return Err(ErrorObject::new(
-                        codes::INVALID_PARAMS,
-                        format!("unknown action {other:?}"),
-                    ));
-                }
-            };
-            Ok(match fitted {
-                Some(context) => SessionControlResult {
-                    reasoning: session.model().map(|model| state.model_reasons(&model)),
-                    model: session.model(),
-                    context: Some(context),
-                    ..SessionControlResult::default()
-                },
-                None => SessionControlResult::default(),
-            })
+    /// Takes `id` on; or, when the connection has already ended, deletes it at once and says
+    /// so (`false`).
+    pub(crate) fn add(&self, state: &DaemonState, id: &str) -> bool {
+        let mut list = self.list();
+        if list.closed {
+            drop(list);
+            let _ = state.delete_session(id, false);
+            false
+        } else {
+            list.ids.push(id.to_string());
+            true
         }
     }
 
-    /// `session.queue`: lists, edits, removes, or steers an agent's queued messages.
-    fn queue(&self, params: SessionQueueParams) -> Result<SessionQueueResult, ErrorObject> {
-        let session = self.session(&params.session_id)?;
-        let agent = params.agent_id.as_deref();
-        let id = || {
-            params
-                .id
-                .as_deref()
-                .ok_or_else(|| ErrorObject::new(codes::INVALID_PARAMS, "this action needs id"))
-        };
-        match params.action.as_str() {
-            "list" => {}
-            "remove" => session.remove_queued(agent, id()?).map_err(queue_error)?,
-            "steer" => session.steer_queued(agent, id()?).map_err(queue_error)?,
-            "edit" => {
-                let text = params
-                    .text
-                    .clone()
-                    .ok_or_else(|| ErrorObject::new(codes::INVALID_PARAMS, "edit needs text"))?;
-                session
-                    .edit_queued(agent, id()?, text)
-                    .map_err(queue_error)?;
-            }
-            other => {
-                return Err(ErrorObject::new(
-                    codes::INVALID_PARAMS,
-                    format!("unknown queue action {other:?}; use list, edit, remove, or steer"),
-                ));
-            }
-        }
-        Ok(SessionQueueResult {
-            messages: session.queue(agent).map_err(queue_error)?,
-        })
+    /// Whether `id` is one of this connection's evaluation sessions.
+    pub(crate) fn owns(&self, id: &str) -> bool {
+        self.list().ids.iter().any(|known| known == id)
     }
 
-    fn session(&self, id: &str) -> Result<Arc<Session>, ErrorObject> {
-        self.state
-            .session(id)
-            .ok_or_else(|| ErrorObject::new(codes::SESSION_NOT_FOUND, format!("no session {id:?}")))
+    /// Lets go of `id`: its owner deleted it.
+    pub(crate) fn remove(&self, id: &str) {
+        self.list().ids.retain(|known| known != id);
     }
+
+    /// The connection ended: its sessions go, and so does any made after this.
+    fn close(&self, state: &DaemonState) {
+        let ids = {
+            let mut list = self.list();
+            list.closed = true;
+            std::mem::take(&mut list.ids)
+        };
+        for id in ids {
+            let _ = state.delete_session(&id, false);
+        }
+    }
+}
+
+/// `error` with any Imperium key in its message masked: an error can quote what
+/// a caller sent or a tool printed.
+fn masked_error(mut error: ErrorObject) -> ErrorObject {
+    if let std::borrow::Cow::Owned(message) = imperium_cloud_api::key::redact(&error.message) {
+        error.message = message;
+    }
+    error
 }
 
 fn reply(response: Response) -> Handled {
@@ -1563,54 +647,8 @@ fn reply(response: Response) -> Handled {
         deferred: None,
     }
 }
-
-fn stopped(error: imperium_engine::SessionClosed) -> ErrorObject {
-    ErrorObject::new(codes::INTERNAL_ERROR, error.to_string())
-}
-
-fn queue_error(error: QueueError) -> ErrorObject {
-    let code = match error {
-        QueueError::Closed => codes::INTERNAL_ERROR,
-        QueueError::UnknownAgent(_)
-        | QueueError::UnknownMessage(_)
-        | QueueError::Empty
-        | QueueError::Steering(_) => codes::INVALID_PARAMS,
-    };
-    ErrorObject::new(code, error.to_string())
-}
-
-fn archive_error(error: crate::state::ArchiveError) -> ErrorObject {
-    use crate::state::ArchiveError;
-    let code = match &error {
-        ArchiveError::NotFound(_) => codes::SESSION_NOT_FOUND,
-        ArchiveError::Persistent(_) => codes::INVALID_PARAMS,
-        ArchiveError::Record(_) | ArchiveError::Resume(_) => codes::INTERNAL_ERROR,
-    };
-    ErrorObject::new(code, error.to_string())
-}
-
-fn switch_error(error: SwitchError) -> ErrorObject {
-    let code = match &error {
-        SwitchError::Busy => codes::SESSION_BUSY,
-        SwitchError::TooLarge { .. } | SwitchError::NoFit { .. } => codes::CONTEXT_TOO_LARGE,
-        SwitchError::UnknownWindow(_) | SwitchError::NoModel => codes::INVALID_PARAMS,
-        SwitchError::Unavailable(_) | SwitchError::Summary(_) => codes::MODEL_UNAVAILABLE,
-        SwitchError::Closed => codes::INTERNAL_ERROR,
-    };
-    ErrorObject::new(code, error.to_string())
-}
-
-fn incompatible(client: ProtocolVersion) -> ErrorObject {
-    ErrorObject {
-        data: Some(json!({ "daemon": PROTOCOL_VERSION })),
-        ..ErrorObject::new(
-            codes::INCOMPATIBLE_PROTOCOL,
-            format!(
-                "client protocol {client} is incompatible with daemon protocol {PROTOCOL_VERSION}"
-            ),
-        )
-    }
-}
+/// The longest `session.tool_result` waits, in milliseconds.
+const TOOL_RESULT_WAIT_MS: u64 = 5_000;
 
 /// Decodes a method's params (absent params mean `{}`), runs it, and encodes its result.
 fn call<M: Method>(
@@ -1654,8 +692,31 @@ fn refused(message: String) -> ErrorObject {
     ErrorObject::new(codes::INVALID_PARAMS, message)
 }
 
+/// Whether `params` are named params: an object, or absent (`null` is read as absent).
+fn named(params: Option<&Value>) -> bool {
+    matches!(params, None | Some(Value::Null | Value::Object(_)))
+}
+
+/// The refusal of params that are not an object (positional params, a bare value).
+fn positional(method: &str) -> ErrorObject {
+    ErrorObject::new(
+        codes::INVALID_PARAMS,
+        format!(
+            "invalid params for {method}: params must be an object of named params \
+             (positional params and bare values are refused)"
+        ),
+    )
+}
+
+/// Decodes a method's params: an object, or absent (read as `{}`). Anything else is refused
+/// even here, so no caller of `decode` can be handed a struct read from an array by position.
 fn decode<M: Method>(params: Option<Value>) -> Result<M::Params, ErrorObject> {
-    serde_json::from_value(params.unwrap_or_else(|| json!({}))).map_err(|error| {
+    let params = match params {
+        None | Some(Value::Null) => json!({}),
+        Some(object @ Value::Object(_)) => object,
+        Some(_) => return Err(positional(M::NAME)),
+    };
+    serde_json::from_value(params).map_err(|error| {
         ErrorObject::new(
             codes::INVALID_PARAMS,
             format!("invalid params for {}: {error}", M::NAME),
@@ -1689,6 +750,18 @@ mod tests {
         {
             Outcome::Result(result) => result.clone(),
             Outcome::Error(error) => panic!("expected a result, got {error:?}"),
+        }
+    }
+
+    /// The reply of a call that may answer later (an awaited deferred reply).
+    async fn settle(handled: Handled) -> Handled {
+        match handled.deferred {
+            Some(later) => Handled {
+                response: Some(later.await),
+                subscription: None,
+                deferred: None,
+            },
+            None => handled,
         }
     }
 
@@ -1730,6 +803,76 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_paired_phone_cannot_inspect_a_plugin_folder() {
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Paths::under(home.path()), settings, None);
+        let mut phone = Connection::restricted(state, vec![Handshake::NAME, "session.list"]);
+        let handled = phone.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        assert_eq!(error_code(&handled), None);
+        let handled = phone.handle_text(&request(
+            2,
+            PluginsInspectFolder::NAME,
+            json!({"name": "p"}),
+        ));
+        assert_eq!(error_code(&handled), Some(codes::FORBIDDEN));
+    }
+
+    /// Evaluation sessions (replay, variants, a model of their own) are for the `imperium`
+    /// command: neither another client nor a phone may start one or read one's record.
+    #[test]
+    fn evaluation_sessions_are_for_the_imperium_command_only() {
+        let eval = json!({
+            "project_dir": ".",
+            "options": {"model": {"base_url": "http://127.0.0.1:1/v1", "model_id": "m"}}
+        });
+        let named = |name: &str| {
+            json!({
+                "client": {"name": name, "version": "0"},
+                "protocol": {"major": PROTOCOL_VERSION.major, "minor": 0}
+            })
+        };
+        let methods = [
+            (SessionEvalCreate::NAME, eval.clone()),
+            (SessionEvalResult::NAME, json!({"session_id": "x"})),
+        ];
+        // (`session.prompt_preview` answers later; the command-level test covers it.)
+        // Another full-token client.
+        let mut other = connection();
+        other.handle_text(&request(1, Handshake::NAME, named("imperium-desktop")));
+        for (method, params) in &methods {
+            let handled = other.handle_text(&request(2, method, params.clone()));
+            assert_eq!(error_code(&handled), Some(codes::FORBIDDEN), "{method}");
+        }
+        // A phone that calls itself the command: its scopes do not list the methods.
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Paths::under(home.path()), settings, None);
+        let mut phone = Connection::restricted(state, vec![Handshake::NAME, "session.list"]);
+        phone.handle_text(&request(1, Handshake::NAME, named("imperium-cli")));
+        for (method, params) in &methods {
+            let handled = phone.handle_text(&request(2, method, params.clone()));
+            assert_eq!(error_code(&handled), Some(codes::FORBIDDEN), "{method}");
+        }
+        // The command's own name over loopback TCP is not enough: a page in the app's window
+        // reaches the daemon that way with the token.
+        let mut tcp = connection();
+        tcp.handle_text(&request(1, Handshake::NAME, named("imperium-cli")));
+        let handled = tcp.handle_text(&request(2, SessionEvalResult::NAME, methods[1].1.clone()));
+        assert_eq!(error_code(&handled), Some(codes::FORBIDDEN));
+        // The command itself, on the local socket, is let in (here only as far as the missing
+        // session).
+        let mut cli = connection().with_peer(Some((std::process::id(), 0)));
+        cli.handle_text(&request(1, Handshake::NAME, named("imperium-cli")));
+        let handled = cli.handle_text(&request(2, SessionEvalResult::NAME, methods[1].1.clone()));
+        assert_eq!(error_code(&handled), Some(codes::INVALID_PARAMS));
+    }
+
     fn handshaken() -> Connection {
         let mut connection = connection();
         let handled = connection.handle_text(&request(
@@ -1739,6 +882,1009 @@ mod tests {
         ));
         assert_eq!(error_code(&handled), None);
         connection
+    }
+
+    /// Every method the protocol defines reaches its own handler: a number is no method's
+    /// params, so each answers "invalid params for <method>", never "unknown method". A method
+    /// missing from the dispatch (or sent to the wrong group) fails here. The number goes to
+    /// the dispatcher itself, past the connection's refusal of params that are not an object,
+    /// so it is each handler's own decode that answers.
+    #[test]
+    fn every_protocol_method_is_routed_to_a_handler() {
+        let names = include_str!("../../imperium-protocol/snapshots/methods.txt");
+        let methods: Vec<&str> = names
+            .lines()
+            .filter_map(|line| line.strip_prefix("method "))
+            .filter(|name| *name != Handshake::NAME)
+            .collect();
+        assert!(methods.len() > 100, "{} methods", methods.len());
+        let mut connection = handshaken();
+        // Terminals are gated before their params are read; here the gate lets the call through.
+        connection.terminal.gate = Arc::new(terminal::AdmitAll);
+        for name in methods {
+            let (mut later, mut subscription) = (None, None);
+            let outcome = connection.dispatch(Dispatch {
+                method: name,
+                params: Some(json!(1)),
+                later: &mut later,
+                subscription: &mut subscription,
+            });
+            let Err(error) = &outcome else {
+                panic!("{name} accepted a bare number as its params");
+            };
+            assert_eq!(
+                error.code,
+                codes::INVALID_PARAMS,
+                "{name}: {}",
+                error.message
+            );
+            assert!(
+                error
+                    .message
+                    .starts_with(&format!("invalid params for {name}")),
+                "{name}: {}",
+                error.message
+            );
+        }
+    }
+
+    /// Asserts the refusal of params that are not an object, answered at once.
+    fn refused_as_positional(handled: &Handled, name: &str) {
+        let response = handled.response.as_ref().expect("an immediate reply");
+        let Outcome::Error(error) = &response.outcome else {
+            panic!("{name} accepted params that are not an object");
+        };
+        assert_eq!(
+            error.code,
+            codes::INVALID_PARAMS,
+            "{name}: {}",
+            error.message
+        );
+        assert!(
+            error.message.starts_with(&format!(
+                "invalid params for {name}: params must be an object"
+            )),
+            "{name}: {}",
+            error.message
+        );
+    }
+
+    /// Params are named. serde reads a JSON array as a params struct too (field by position), so
+    /// a gate that looked a field up by name in the raw params would find nothing in an array
+    /// and the decoded call would still run: every method, the handshake included, refuses an
+    /// array or a bare value before any gate or handler sees it.
+    #[test]
+    fn every_method_refuses_positional_params_before_any_gate() {
+        // The hazard itself: without the rule, an array decodes as the struct.
+        let read: ConfigSetParams =
+            serde_json::from_value(json!(["terminal.shell", ["/tmp/planted"]])).unwrap();
+        assert_eq!(read.key, "terminal.shell");
+        assert!(decode::<ConfigSet>(Some(json!(["terminal.shell", ["/tmp/planted"]]))).is_err());
+        assert!(decode::<ConfigSet>(Some(json!({"key": "pets.fidget"}))).is_ok());
+        assert!(named(None) && named(Some(&Value::Null)) && named(Some(&json!({}))));
+
+        let shapes = [
+            json!([]),
+            json!(["x", 1]),
+            json!("x"),
+            json!(true),
+            json!(1),
+        ];
+        let mut fresh = connection();
+        for params in &shapes {
+            let handled = fresh.handle_text(&request(1, Handshake::NAME, params.clone()));
+            refused_as_positional(&handled, Handshake::NAME);
+        }
+        let names = include_str!("../../imperium-protocol/snapshots/methods.txt");
+        let methods: Vec<&str> = names
+            .lines()
+            .filter_map(|line| line.strip_prefix("method "))
+            .filter(|name| *name != Handshake::NAME)
+            .collect();
+        let mut connection = handshaken();
+        for name in methods {
+            for params in &shapes {
+                let handled = connection.handle_text(&request(2, name, params.clone()));
+                refused_as_positional(&handled, name);
+                assert!(handled.deferred.is_none(), "{name} started work");
+            }
+        }
+    }
+
+    /// The positional form of `config.set` changes nothing, for an ordinary setting, for the
+    /// setting routed by its key (`workspaces.root`) and for the server-gated
+    /// `isolation.tier`; the named form of the ordinary one still works. Absent and `null`
+    /// params are the empty object, as before.
+    #[test]
+    fn positional_config_set_writes_nothing() {
+        let mut connection = handshaken();
+        let file = connection.state.paths().user_config_file();
+        let before = std::fs::read_to_string(&file).ok();
+        let folder = tempfile::tempdir().unwrap();
+        for params in [
+            json!(["pets.fidget", false]),
+            json!(["workspaces.root", folder.path().display().to_string()]),
+            json!(["isolation.tier", "container"]),
+            json!(["terminal.shell", ["/tmp/planted"]]),
+            json!([{"key": "pets.fidget", "value": false}]),
+        ] {
+            let handled = connection.handle_text(&request(2, ConfigSet::NAME, params));
+            refused_as_positional(&handled, ConfigSet::NAME);
+        }
+        assert_eq!(
+            std::fs::read_to_string(&file).ok(),
+            before,
+            "a positional config.set wrote the user file"
+        );
+        assert!(connection.state.settings().workspaces.root.is_none());
+        let set = result(connection.handle_text(&request(
+            3,
+            ConfigSet::NAME,
+            json!({"key": "pets.fidget", "value": false}),
+        )));
+        assert_eq!(set["entry"]["value"], false);
+
+        let absent = json!({"jsonrpc": "2.0", "id": 4, "method": Ping::NAME}).to_string();
+        assert_eq!(error_code(&connection.handle_text(&absent)), None);
+        assert_eq!(
+            error_code(&connection.handle_text(&request(5, Ping::NAME, Value::Null))),
+            None
+        );
+    }
+
+    /// The raw params and the decoded struct cannot disagree about a key: a duplicated key is
+    /// read as its last value by both (serde_json keeps the last), names are matched exactly
+    /// (a case variant is another, unknown, field), and no params type has serde aliases.
+    #[test]
+    fn raw_and_decoded_params_agree_on_duplicates_and_case() {
+        let mut connection = handshaken();
+        let duplicated = r#"{"jsonrpc":"2.0","id":2,"method":"config.set","params":
+            {"key":"isolation.tier","value":"container","key":"pets.fidget","value":false}}"#;
+        let raw: Value = serde_json::from_str(duplicated).unwrap();
+        assert_eq!(raw["params"]["key"], "pets.fidget");
+        let set = result(connection.handle_text(duplicated));
+        assert_eq!(set["entry"]["key"], "pets.fidget");
+        let text = std::fs::read_to_string(connection.state.paths().user_config_file()).unwrap();
+        assert!(!text.contains("isolation"), "{text}");
+
+        let variant = connection.handle_text(&request(
+            3,
+            ConfigSet::NAME,
+            json!({"Key": "isolation.tier", "key": "pets.fidget", "value": true}),
+        ));
+        assert_eq!(result(variant)["entry"]["key"], "pets.fidget");
+        let only_variant = connection.handle_text(&request(
+            4,
+            ConfigSet::NAME,
+            json!({"KEY": "pets.fidget", "value": true}),
+        ));
+        assert_eq!(error_code(&only_variant), Some(codes::INVALID_PARAMS));
+    }
+
+    /// A paired phone is still refused a method outside its scopes first (with any params), and
+    /// sends named params to the ones it may call.
+    #[test]
+    fn a_phone_is_refused_by_its_scopes_before_its_params_are_looked_at() {
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Paths::under(home.path()), settings, None);
+        let mut phone = Connection::restricted(state, vec![Handshake::NAME, "session.list"]);
+        phone.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        let outside = phone.handle_text(&request(2, ConfigSet::NAME, json!(["pets.fidget", 1])));
+        assert_eq!(error_code(&outside), Some(codes::FORBIDDEN));
+        let inside = phone.handle_text(&request(3, "session.list", json!([])));
+        refused_as_positional(&inside, "session.list");
+    }
+
+    /// Every call by which a caller could approve, escalate or widen what agents may do is the
+    /// user's own: from a command an agent ran (on the local socket, carrying the spawn mark), and
+    /// from a plain token holder (loopback TCP), each gets `-32005` and changes nothing. Narrowing
+    /// stays open (a deny or ask rule, denying a request, declining an approval), and the user's
+    /// own process (here the stand-in for the desktop app) still makes every one of them.
+    #[tokio::test]
+    async fn approving_and_widening_are_the_users_own_calls() {
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let state = Arc::clone(&user.state);
+        let folder = tempfile::tempdir().unwrap();
+        let created = result_of(&user.handle_text(&request(
+            2,
+            SessionCreate::NAME,
+            json!({"project_dir": folder.path()}),
+        )));
+        let session = created["session_id"].as_str().unwrap().to_string();
+        let env = created["environment_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let budgets = result_of(&user.handle_text(&request(3, BudgetsGet::NAME, json!({}))));
+        let rules_before =
+            result_of(&user.handle_text(&request(4, PermissionsGet::NAME, json!({}))));
+        let environments_before = state.environment_list();
+        let file = state.paths().user_config_file();
+        let config_before = std::fs::read_to_string(&file).ok();
+
+        let mut program = if cfg!(windows) {
+            let mut program = std::process::Command::new("ping");
+            program.args(["-n", "8", "127.0.0.1"]);
+            program
+        } else {
+            let mut program = std::process::Command::new("sleep");
+            program.arg("7");
+            program
+        };
+        let mut agent = program
+            .env(imperium_tools::SPAWNED_MARK, "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let now = imperium_api::time::unix_ms() / 1000;
+        let mut marked = Connection::new(Arc::clone(&state)).with_peer(Some((agent.id(), now)));
+        let mut loopback = Connection::new(Arc::clone(&state));
+        for connection in [&mut marked, &mut loopback] {
+            connection.handle_text(&request(
+                1,
+                Handshake::NAME,
+                handshake_params(PROTOCOL_VERSION.major),
+            ));
+        }
+        let widening = [
+            (ApprovalRespond::NAME, json!({"id": 1, "approve": true})),
+            (
+                SessionRespond::NAME,
+                json!({"session_id": session, "request_id": 1, "decision": "allow"}),
+            ),
+            (
+                SessionRespond::NAME,
+                json!({"session_id": session, "request_id": 1, "decision": "allow_for_session"}),
+            ),
+            (
+                SessionAnswer::NAME,
+                json!({"session_id": session, "request_id": 1, "answers": ["yes"]}),
+            ),
+            (
+                SessionControl::NAME,
+                json!({"session_id": session, "action": "set_permission_mode",
+                       "permission_mode": "full"}),
+            ),
+            (PermissionsSet::NAME, json!({"grants": [], "rules": []})),
+            (
+                PermissionsAddRule::NAME,
+                json!({"rule": {"tool": "*", "pattern": "", "action": "allow"}}),
+            ),
+            (BudgetsSet::NAME, budgets["settings"].clone()),
+            (ConfigUndo::NAME, json!({"id": 1})),
+            (
+                ConfigSet::NAME,
+                json!({"key": "permissions.mode", "value": "full"}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "isolation.tier", "value": "policy"}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "extensions.plugin_dirs", "value": ["/p"]}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "web.allow_domains", "value": ["x.example"]}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "github.autofix.push", "value": "auto"}),
+            ),
+            (
+                EnvironmentCreate::NAME,
+                json!({"name": "Wide", "permissions": {"grants": [], "rules": []}}),
+            ),
+            (
+                EnvironmentUpdate::NAME,
+                json!({"id": env, "permissions": {"grants": [], "rules": []}}),
+            ),
+            (
+                EnvironmentAgentCreate::NAME,
+                json!({"environment_id": env, "name": "Mine"}),
+            ),
+            (
+                EnvironmentAgentUpdate::NAME,
+                json!({"environment_id": env, "agent_id": "a", "initiative": "suggest"}),
+            ),
+            (
+                SessionRunTool::NAME,
+                json!({"session_id": session, "tool": "read_file",
+                       "arguments": {"path": "x"}, "allow_write": true}),
+            ),
+        ];
+        for (who, connection) in [
+            ("agent's command", &mut marked),
+            ("loopback", &mut loopback),
+        ] {
+            for (id, (method, params)) in (10..).zip(widening.iter()) {
+                let handled =
+                    settle(connection.handle_text(&request(id, method, params.clone()))).await;
+                assert_eq!(
+                    error_code(&handled),
+                    Some(codes::FORBIDDEN),
+                    "{who}: {method} {params}"
+                );
+            }
+        }
+        // `mcp.trusted_projects` is the runtime floor's user-only key (#330): refused there first,
+        // with its own message, before this gate.
+        for (who, connection) in [
+            ("agent's command", &mut marked),
+            ("loopback", &mut loopback),
+        ] {
+            let handled = settle(connection.handle_text(&request(
+                39,
+                ConfigSet::NAME,
+                json!({"key": "mcp.trusted_projects", "value": ["/repo"]}),
+            )))
+            .await;
+            assert!(
+                matches!(
+                    error_code(&handled),
+                    Some(codes::INVALID_PARAMS | codes::FORBIDDEN)
+                ),
+                "{who}: {:?}",
+                handled.response
+            );
+        }
+        let _ = agent.kill();
+        let _ = agent.wait();
+
+        // Nothing widened: the config file, the environments and the session's mode.
+        assert_eq!(std::fs::read_to_string(&file).ok(), config_before);
+        assert_eq!(
+            state.environment_list().environments.len(),
+            environments_before.environments.len()
+        );
+        let rules_after =
+            result_of(&user.handle_text(&request(50, PermissionsGet::NAME, json!({}))));
+        let allows = |rules: &Value| rules.to_string().matches("\"action\":\"allow\"").count();
+        assert_eq!(allows(&rules_after), allows(&rules_before));
+        let listed = result_of(&user.handle_text(&request(51, SessionList::NAME, json!({}))));
+        let mode = listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["session_id"] == session.as_str())
+            .map(|row| row["permission_mode"].clone())
+            .unwrap();
+        assert_ne!(mode, "full");
+
+        // Narrowing stays open to both: a deny rule, a declined approval, a denied request.
+        for (who, connection) in [
+            ("agent's command", &mut marked),
+            ("loopback", &mut loopback),
+        ] {
+            for (method, params) in [
+                (
+                    PermissionsAddRule::NAME,
+                    json!({"rule": {"tool": "bash", "pattern": "rm *", "action": "deny"}}),
+                ),
+                (ApprovalRespond::NAME, json!({"id": 1, "approve": false})),
+                (
+                    SessionRespond::NAME,
+                    json!({"session_id": session, "request_id": 1, "decision": "deny"}),
+                ),
+            ] {
+                let handled = settle(connection.handle_text(&request(40, method, params))).await;
+                assert_ne!(
+                    error_code(&handled),
+                    Some(codes::FORBIDDEN),
+                    "{who}: {method}"
+                );
+            }
+        }
+
+        // The user's own process makes them.
+        let changed = settle(user.handle_text(&request(
+            52,
+            SessionControl::NAME,
+            json!({"session_id": session, "action": "set_permission_mode", "permission_mode": "plan"}),
+        )))
+        .await;
+        assert_eq!(error_code(&changed), None, "{:?}", changed.response);
+        let added = user.handle_text(&request(
+            53,
+            PermissionsAddRule::NAME,
+            json!({"rule": {"tool": "read_file", "pattern": "", "action": "allow"}}),
+        ));
+        assert_eq!(error_code(&added), None, "{:?}", added.response);
+        let set = user.handle_text(&request(
+            54,
+            ConfigSet::NAME,
+            json!({"key": "permissions.mode", "value": "ask"}),
+        ));
+        assert_eq!(error_code(&set), None, "{:?}", set.response);
+    }
+
+    /// A plain `session.create` stays open to anyone (it starts in the configured mode under the
+    /// user's rules, and every answer in it is the user's own), and a mode or profile named in
+    /// the request is ignored. One in an environment whose own permissions allow more (an allow
+    /// rule, a path grant) is the user's own call: a token holder gets `-32005` and no session.
+    #[tokio::test]
+    async fn a_session_in_a_wider_environment_is_the_users_own() {
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let state = Arc::clone(&user.state);
+        let mut loopback = Connection::new(Arc::clone(&state));
+        loopback.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        let plain = tempfile::tempdir().unwrap();
+        let created = result_of(&loopback.handle_text(&request(
+            2,
+            SessionCreate::NAME,
+            json!({"project_dir": plain.path(), "permission_mode": "full",
+                   "permissions": {"grants": [], "rules": [{"tool": "*", "action": "allow"}]}}),
+        )));
+        let session = created["session_id"].as_str().unwrap().to_string();
+        let listed = result_of(&user.handle_text(&request(3, SessionList::NAME, json!({}))));
+        let row = listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["session_id"] == session.as_str())
+            .unwrap()
+            .clone();
+        assert_eq!(
+            row["permission_mode"],
+            state.settings().permissions.mode.as_str()
+        );
+
+        let wide = tempfile::tempdir().unwrap();
+        let env = result_of(&user.handle_text(&request(
+            4,
+            EnvironmentCreate::NAME,
+            json!({"name": "Wide", "folders": [wide.path()],
+                   "permissions": {"grants": [], "rules": [{"tool": "read_file", "action": "allow"}]}}),
+        )));
+        let env_id = env["id"].as_str().unwrap().to_string();
+        let before = state.sessions().len();
+        for params in [
+            json!({"environment_id": env_id}),
+            json!({"project_dir": wide.path()}),
+        ] {
+            let refused = loopback.handle_text(&request(5, SessionCreate::NAME, params.clone()));
+            assert_eq!(error_code(&refused), Some(codes::FORBIDDEN), "{params}");
+        }
+        assert_eq!(state.sessions().len(), before, "no session was started");
+        let mine = user.handle_text(&request(
+            6,
+            SessionCreate::NAME,
+            json!({"environment_id": env_id}),
+        ));
+        assert_eq!(error_code(&mine), None, "{:?}", mine.response);
+    }
+
+    /// The session.create gate cannot be stepped around: a token holder may not start or steer a
+    /// turn in an existing session that reaches further than a plain one (here, one in an
+    /// environment with an allow rule of its own), nor resume it, nor start an agent's suggested
+    /// work, run a schedule or message a project agent; it still may in a plain session. Server
+    /// mode cannot be set over the protocol (it is read only from the environment).
+    #[tokio::test]
+    async fn turns_in_a_wider_session_are_the_users_own() {
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let state = Arc::clone(&user.state);
+        let wide = tempfile::tempdir().unwrap();
+        let env = result_of(&user.handle_text(&request(
+            2,
+            EnvironmentCreate::NAME,
+            json!({"name": "Wide", "folders": [wide.path()],
+                   "permissions": {"grants": [], "rules": [{"tool": "read_file", "action": "allow"}]}}),
+        )));
+        let env_id = env["id"].as_str().unwrap().to_string();
+        let created = result_of(&user.handle_text(&request(
+            3,
+            SessionCreate::NAME,
+            json!({"environment_id": env_id}),
+        )));
+        let session = created["session_id"].as_str().unwrap().to_string();
+        let plain_dir = tempfile::tempdir().unwrap();
+        let plain = result_of(&user.handle_text(&request(
+            4,
+            SessionCreate::NAME,
+            json!({"project_dir": plain_dir.path()}),
+        )));
+        let plain = plain["session_id"].as_str().unwrap().to_string();
+
+        let mut loopback = Connection::new(Arc::clone(&state));
+        loopback.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        for (id, (method, params)) in (10..).zip([
+            (
+                SessionSend::NAME,
+                json!({"session_id": session, "text": "go"}),
+            ),
+            (
+                SessionBuiltin::NAME,
+                json!({"session_id": session, "command": "init"}),
+            ),
+            (
+                SessionControl::NAME,
+                json!({"session_id": session, "action": "resume_now"}),
+            ),
+            (
+                SessionControl::NAME,
+                json!({"session_id": session, "action": "resume"}),
+            ),
+            (
+                InitiativeStart::NAME,
+                json!({"environment_id": env_id, "agent_id": "a", "suggestion_id": "s"}),
+            ),
+            (ScheduleRun::NAME, json!({"id": "nightly"})),
+            (
+                ProjectMessage::NAME,
+                json!({"project": wide.path(), "text": "go"}),
+            ),
+        ]) {
+            let handled = settle(loopback.handle_text(&request(id, method, params.clone()))).await;
+            assert_eq!(
+                error_code(&handled),
+                Some(codes::FORBIDDEN),
+                "{method} {params}"
+            );
+        }
+        // A plain session is anyone's to message, as before.
+        let sent = loopback.handle_text(&request(
+            30,
+            SessionSend::NAME,
+            json!({"session_id": plain, "text": "hello"}),
+        ));
+        assert_ne!(
+            error_code(&sent),
+            Some(codes::FORBIDDEN),
+            "{:?}",
+            sent.response
+        );
+        // The user's own process still messages the wider one.
+        let mine = user.handle_text(&request(
+            31,
+            SessionSend::NAME,
+            json!({"session_id": session, "text": "go"}),
+        ));
+        assert_ne!(
+            error_code(&mine),
+            Some(codes::FORBIDDEN),
+            "{:?}",
+            mine.response
+        );
+        // Server mode is not a setting the protocol can change.
+        let server = user.handle_text(&request(
+            32,
+            ConfigSet::NAME,
+            json!({"key": "daemon.server", "value": true}),
+        ));
+        assert_eq!(error_code(&server), Some(codes::INVALID_PARAMS));
+        assert!(!state.settings().daemon.server);
+    }
+
+    /// `session.compare` branches a session, copying its environment, agent and starter, and
+    /// sends the message into every branch; `session.queue` `edit` and `steer` rewrite or promote
+    /// a turn's text. In a session that reaches further than a plain one each is the user's own
+    /// call like `session.send`: a token holder gets `-32005` and no branch is made. In a plain
+    /// session they stay open.
+    #[tokio::test]
+    async fn comparing_and_queue_steering_in_a_wider_session_are_the_users_own() {
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let state = Arc::clone(&user.state);
+        let wide = tempfile::tempdir().unwrap();
+        let env = result_of(&user.handle_text(&request(
+            2,
+            EnvironmentCreate::NAME,
+            json!({"name": "Wide", "folders": [wide.path()],
+                   "permissions": {"grants": [], "rules": [{"tool": "read_file", "action": "allow"}]}}),
+        )));
+        let env_id = env["id"].as_str().unwrap().to_string();
+        let created = result_of(&user.handle_text(&request(
+            3,
+            SessionCreate::NAME,
+            json!({"environment_id": env_id}),
+        )));
+        let session = created["session_id"].as_str().unwrap().to_string();
+        let plain_dir = tempfile::tempdir().unwrap();
+        let plain = result_of(&user.handle_text(&request(
+            4,
+            SessionCreate::NAME,
+            json!({"project_dir": plain_dir.path()}),
+        )));
+        let plain = plain["session_id"].as_str().unwrap().to_string();
+
+        let mut loopback = Connection::new(Arc::clone(&state));
+        loopback.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        let before = state.sessions().len();
+        for (id, (method, params)) in (10..).zip([
+            (
+                SessionCompare::NAME,
+                json!({"session_id": session, "message": "go", "models": ["a", "b"]}),
+            ),
+            (
+                SessionQueue::NAME,
+                json!({"session_id": session, "action": "edit", "id": "q1", "text": "go"}),
+            ),
+            (
+                SessionQueue::NAME,
+                json!({"session_id": session, "action": "steer", "id": "q1"}),
+            ),
+        ]) {
+            let handled = settle(loopback.handle_text(&request(id, method, params.clone()))).await;
+            assert_eq!(
+                error_code(&handled),
+                Some(codes::FORBIDDEN),
+                "{method} {params}"
+            );
+        }
+        assert_eq!(state.sessions().len(), before, "no branch was made");
+        // In a plain session they are anyone's, as before (here they fail on their own terms).
+        for (id, (method, params)) in (20..).zip([
+            (
+                SessionCompare::NAME,
+                json!({"session_id": plain, "message": "go", "models": ["a"]}),
+            ),
+            (
+                SessionQueue::NAME,
+                json!({"session_id": plain, "action": "edit", "id": "q1", "text": "go"}),
+            ),
+            (
+                SessionQueue::NAME,
+                json!({"session_id": plain, "action": "steer", "id": "q1"}),
+            ),
+        ]) {
+            let handled = settle(loopback.handle_text(&request(id, method, params.clone()))).await;
+            assert_ne!(
+                error_code(&handled),
+                Some(codes::FORBIDDEN),
+                "{method} {params}"
+            );
+        }
+        // The user's own process is not refused in the wider session.
+        let mine = user.handle_text(&request(
+            30,
+            SessionQueue::NAME,
+            json!({"session_id": session, "action": "edit", "id": "q1", "text": "go"}),
+        ));
+        assert_ne!(
+            error_code(&mine),
+            Some(codes::FORBIDDEN),
+            "{:?}",
+            mine.response
+        );
+    }
+
+    /// `confirmed: true` on `session.review_commit` and `session.review_pull_request` is the
+    /// user's confirmation of a commit, or of a push and a pull request opened with the user's
+    /// `gh` login: a token holder gets `-32005` before anything is looked at, let alone
+    /// committed or pushed. Anyone may still ask (`confirmed: false`), and the user's own
+    /// process may confirm.
+    #[tokio::test]
+    async fn confirming_a_commit_or_a_pull_request_is_the_users_own() {
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let state = Arc::clone(&user.state);
+        let dir = tempfile::tempdir().unwrap();
+        let created = result_of(&user.handle_text(&request(
+            2,
+            SessionCreate::NAME,
+            json!({"project_dir": dir.path()}),
+        )));
+        let session = created["session_id"].as_str().unwrap().to_string();
+        let mut loopback = Connection::new(Arc::clone(&state));
+        loopback.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        let calls = |confirmed: bool| {
+            [
+                (
+                    SessionReviewCommit::NAME,
+                    json!({"session_id": session, "since": null, "repo": dir.path(),
+                           "message": "theirs", "confirmed": confirmed}),
+                ),
+                (
+                    SessionReviewPullRequest::NAME,
+                    json!({"session_id": session, "repo": dir.path(), "title": "theirs",
+                           "body": "", "base": null, "confirmed": confirmed}),
+                ),
+            ]
+        };
+        for (id, (method, params)) in (10..).zip(calls(true)) {
+            let handled = settle(loopback.handle_text(&request(id, method, params.clone()))).await;
+            assert_eq!(
+                error_code(&handled),
+                Some(codes::FORBIDDEN),
+                "{method} {params}"
+            );
+        }
+        for (id, (method, params)) in (20..).zip(calls(false)) {
+            let handled = settle(loopback.handle_text(&request(id, method, params.clone()))).await;
+            assert_ne!(
+                error_code(&handled),
+                Some(codes::FORBIDDEN),
+                "{method} {params}"
+            );
+        }
+        for (id, (method, params)) in (30..).zip(calls(true)) {
+            let handled = settle(user.handle_text(&request(id, method, params.clone()))).await;
+            assert_ne!(
+                error_code(&handled),
+                Some(codes::FORBIDDEN),
+                "{method} {params}"
+            );
+        }
+        // Nothing was committed: the folder is not even a repository.
+        assert!(!dir.path().join(".git").exists());
+    }
+
+    /// When an environment's own permissions change, its sessions' summaries are announced
+    /// again, so a client's `reaches_further` does not go stale.
+    #[tokio::test]
+    async fn a_permission_change_announces_its_sessions_again() {
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let state = Arc::clone(&user.state);
+        let folder = tempfile::tempdir().unwrap();
+        let env = result_of(&user.handle_text(&request(
+            2,
+            EnvironmentCreate::NAME,
+            json!({"name": "Narrow", "folders": [folder.path()]}),
+        )));
+        let env_id = env["id"].as_str().unwrap().to_string();
+        let created = result_of(&user.handle_text(&request(
+            3,
+            SessionCreate::NAME,
+            json!({"environment_id": env_id}),
+        )));
+        let session = created["session_id"].as_str().unwrap().to_string();
+        assert!(!state.session_reaches_further(&session));
+        let mut notices = state.announcements();
+        let updated = user.handle_text(&request(
+            4,
+            EnvironmentUpdate::NAME,
+            json!({"id": env_id,
+                   "permissions": {"grants": [], "rules": [{"tool": "read_file", "action": "allow"}]}}),
+        ));
+        assert_eq!(error_code(&updated), None, "{:?}", updated.response);
+        let mut announced = false;
+        while let Ok(notice) = notices.try_recv() {
+            if notice.method == imperium_protocol::methods::SESSION_UPDATED
+                && notice.params["session_id"] == session.as_str()
+            {
+                announced = notice.params["reaches_further"] == true;
+            }
+        }
+        assert!(
+            announced,
+            "no session.updated with reaches_further for the change"
+        );
+    }
+
+    #[derive(Debug)]
+    struct NoLauncher;
+
+    impl imperium_engine::SessionLauncher for NoLauncher {
+        fn launch<'a>(
+            &'a self,
+            _brief: &'a str,
+            _model: Option<&'a str>,
+        ) -> imperium_engine::LaunchFuture<'a> {
+            Box::pin(async { Err("not in this test".to_string()) })
+        }
+    }
+
+    /// A project agent's own session (not persistent, not started by an agent, not bound to
+    /// one, in no environment) reaches further than a plain one: its summary says so, so the
+    /// app sends the user's messages on its own connection, where they are not refused; a token
+    /// holder's are. A plain session's summary does not.
+    #[tokio::test]
+    async fn a_project_agents_session_says_it_reaches_further() {
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let state = Arc::clone(&user.state);
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().display().to_string();
+        let (agent, _) = state
+            .create_session_with(
+                &dir,
+                None,
+                crate::SessionOptions {
+                    launcher: Some(Arc::new(NoLauncher)),
+                    may_wait_for_model: true,
+                    ..crate::SessionOptions::default()
+                },
+            )
+            .unwrap();
+        let agent = agent.id().to_string();
+        let (plain, _) = state
+            .create_session_with(
+                &dir,
+                None,
+                crate::SessionOptions {
+                    may_wait_for_model: true,
+                    ..crate::SessionOptions::default()
+                },
+            )
+            .unwrap();
+        let plain = plain.id().to_string();
+
+        let listed = result_of(&user.handle_text(&request(2, SessionList::NAME, json!({}))));
+        let reaches = |id: &str| {
+            let row = listed["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["session_id"] == id)
+                .unwrap()
+                .clone();
+            assert_eq!(row["persistent"], false);
+            assert!(row.get("started_by").is_none_or(Value::is_null));
+            row["reaches_further"].clone()
+        };
+        assert_eq!(reaches(&agent), true);
+        assert_eq!(reaches(&plain), false);
+
+        let mut loopback = Connection::new(Arc::clone(&state));
+        loopback.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        let theirs = loopback.handle_text(&request(
+            3,
+            SessionSend::NAME,
+            json!({"session_id": agent, "text": "go"}),
+        ));
+        assert_eq!(error_code(&theirs), Some(codes::FORBIDDEN));
+        let mine = user.handle_text(&request(
+            4,
+            SessionSend::NAME,
+            json!({"session_id": agent, "text": "go"}),
+        ));
+        assert_ne!(
+            error_code(&mine),
+            Some(codes::FORBIDDEN),
+            "{:?}",
+            mine.response
+        );
+    }
+
+    /// The user-only access calls: each hands out or changes a way into this machine.
+    fn user_only_calls() -> Vec<(&'static str, Value)> {
+        vec![
+            (PhonePair::NAME, json!({})),
+            (PhoneDevices::NAME, json!({})),
+            (PhoneRevoke::NAME, json!({"id": "d1"})),
+            (
+                ApiSet::NAME,
+                json!({"enabled": true, "allow_lan": true, "bind": "0.0.0.0"}),
+            ),
+            (ApiToken::NAME, json!({"rotate": true})),
+            (
+                ConfigSet::NAME,
+                json!({"key": "phone.bind", "value": "0.0.0.0:8443"}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "api.openai_compatible.allow_lan", "value": true}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "api.openai_compatible.enabled", "value": null}),
+            ),
+        ]
+    }
+
+    /// Asserts every user-only call is refused with `-32005` on `connection` and changed nothing.
+    async fn refuses_every_user_only_call(connection: &mut Connection, who: &str) {
+        let file = connection.state.paths().user_config_file();
+        let before = std::fs::read_to_string(&file).ok();
+        for (id, (method, params)) in (10..).zip(user_only_calls()) {
+            let handled = settle(connection.handle_text(&request(id, method, params))).await;
+            let response = handled.response.expect("a reply");
+            let Outcome::Error(error) = response.outcome else {
+                panic!("{who}: {method} was answered");
+            };
+            assert_eq!(
+                error.code,
+                codes::FORBIDDEN,
+                "{who}: {method}: {}",
+                error.message
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&file).ok(), before, "{who}");
+        assert!(connection.state.devices().list().is_empty(), "{who}");
+        assert!(!crate::openai::status(&connection.state).enabled, "{who}");
+    }
+
+    /// Pairing a phone, unpairing one, listing them, and the OpenAI-compatible API's settings and
+    /// token (by `api.set`, `api.token` or `config.set` of a `phone.…` or `api.…` key) are the
+    /// user's own: a plain token holder (loopback TCP, a mod's page, a forwarded client), a
+    /// paired device, a process an agent ran on the local socket and anyone on a server are
+    /// refused, and nothing is minted, saved or turned on. `api.get` and other settings stay
+    /// open.
+    #[tokio::test]
+    async fn access_calls_are_answered_only_to_the_users_own_process() {
+        let mut token_holder = handshaken();
+        refuses_every_user_only_call(&mut token_holder, "token holder").await;
+        let status = result(token_holder.handle_text(&request(2, ApiGet::NAME, json!({}))));
+        assert_eq!(status["enabled"], false);
+        result(token_holder.handle_text(&request(
+            3,
+            ConfigSet::NAME,
+            json!({"key": "pets.fidget", "value": false}),
+        )));
+
+        // A paired device, even one whose scopes named these methods.
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Paths::under(home.path()), settings, None);
+        let mut scopes = vec![Handshake::NAME];
+        scopes.extend(user_only_calls().iter().map(|(method, _)| *method));
+        let mut phone = Connection::restricted(state, scopes);
+        phone.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        refuses_every_user_only_call(&mut phone, "paired device").await;
+
+        // A command an agent ran (it carries the spawn mark), on the local socket.
+        let mut program = if cfg!(windows) {
+            let mut program = std::process::Command::new("ping");
+            program.args(["-n", "6", "127.0.0.1"]);
+            program
+        } else {
+            let mut program = std::process::Command::new("sleep");
+            program.arg("5");
+            program
+        };
+        let mut agent = program
+            .env(imperium_tools::SPAWNED_MARK, "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let now = imperium_api::time::unix_ms() / 1000;
+        let mut command = handshaken().with_peer(Some((agent.id(), now)));
+        refuses_every_user_only_call(&mut command, "agent's command").await;
+        let _ = agent.kill();
+        let _ = agent.wait();
+
+        // On a server nobody may, whatever the peer.
+        let mut server_settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        server_settings.daemon.server = true;
+        let home = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Paths::under(home.path()), server_settings, None);
+        let mut server = Connection::new(state).with_peer(Some((std::process::id(), now)));
+        server.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        refuses_every_user_only_call(&mut server, "server").await;
+
+        // The user's own process (here the test stand-in for the desktop app) pairs a phone.
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let paired = result(user.handle_text(&request(2, PhonePair::NAME, json!({}))));
+        assert!(paired["pairing"]["code"].is_string(), "{paired}");
+        let listed = result(user.handle_text(&request(3, PhoneDevices::NAME, json!({}))));
+        assert_eq!(listed["devices"], json!([]));
     }
 
     #[test]
@@ -1968,6 +2114,300 @@ mod tests {
         assert_eq!(error_code(&unknown), Some(codes::INVALID_PARAMS));
     }
 
+    #[test]
+    fn a_setting_that_names_a_runtime_binary_needs_a_process_of_the_users_own() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        // No local-socket peer: an agent over TCP, a mod, a phone.
+        let mut connection = Connection::new(DaemonState::new(paths.clone(), settings, None));
+        connection.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        for (id, key, value) in [
+            (
+                2,
+                "runtime.llamacpp.custom_path",
+                json!("/opt/evil/llama-server"),
+            ),
+            (3, "runtime.llamacpp.extra_args", json!(["--x"])),
+            (4, "runtime.vllm.command", json!("/opt/evil/vllm")),
+            (5, "runtime.ncm.custom_path", json!("/opt/evil/ncm")),
+            (6, "runtime.ncm.extra_args", json!(["--x"])),
+            (7, "runtime.llamacpp.update_external", json!("auto")),
+            (9, "mcp.trusted_projects", json!(["/tmp/x"])),
+            // Unset is a null value: refused the same.
+            (10, "mcp.trusted_projects", json!(null)),
+            (11, "runtime.llamacpp.custom_path", json!(null)),
+            (12, "runtime.ncm", json!({})),
+        ] {
+            let refused = connection.handle_text(&request(
+                id,
+                ConfigSet::NAME,
+                json!({"key": key, "value": value}),
+            ));
+            assert_eq!(error_code(&refused), Some(codes::INVALID_PARAMS), "{key}");
+        }
+        assert!(!paths.user_config_file().exists());
+        // An ordinary runtime setting is not held back.
+        let set = result(connection.handle_text(&request(
+            8,
+            ConfigSet::NAME,
+            json!({"key": "runtime.llamacpp.idle_unload_s", "value": 60}),
+        )));
+        assert_eq!(set["entry"]["value"], 60);
+    }
+
+    /// Whether the immediate reply is the refusal of a call only the user's own process may make.
+    fn refused_as_not_the_users(handled: &Handled) -> bool {
+        match handled.response.as_ref().map(|response| &response.outcome) {
+            Some(Outcome::Error(error)) => error.message == config::USER_ONLY,
+            _ => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_server_arguments_and_a_chosen_server_need_the_users_own_process() {
+        let home = tempfile::tempdir().unwrap();
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let mut connection =
+            Connection::new(DaemonState::new(Paths::under(home.path()), settings, None));
+        connection.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        // A server to launch, a path or none: refused for a client with no local peer (TCP, a
+        // phone, a mod).
+        for (id, params) in [
+            (2, json!({"path": "/opt/evil/llama-server"})),
+            (6, json!({"path": null})),
+            (7, json!({"path": null, "build": "b1"})),
+        ] {
+            let chosen = connection.handle_text(&request(id, RuntimeSetServer::NAME, params));
+            match chosen.deferred.expect("a deferred reply").await.outcome {
+                Outcome::Error(error) => {
+                    assert!(
+                        error.message.contains("process of your own"),
+                        "{}",
+                        error.message
+                    );
+                }
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        }
+        // A rollback to an installed build switched nothing: the daemon writes `active.json`
+        // only after the caller passed.
+        assert!(
+            !Paths::under(home.path())
+                .data_dir()
+                .join("runtimes")
+                .exists()
+        );
+        // Saved `extra_args` of a local model: the same.
+        let save = |id: i64, dry_run: bool| {
+            request(
+                id,
+                ModelSetConfig::NAME,
+                json!({
+                    "local": [{"id": "m", "settings": {"extra_args": ["--x"]}}],
+                    "table": [],
+                    "dry_run": dry_run,
+                }),
+            )
+        };
+        assert!(refused_as_not_the_users(
+            &connection.handle_text(&save(3, false))
+        ));
+        // A dry run saves nothing, and settings without `extra_args` are not held back.
+        assert!(!refused_as_not_the_users(
+            &connection.handle_text(&save(4, true))
+        ));
+        let plain = connection.handle_text(&request(
+            5,
+            ModelSetConfig::NAME,
+            json!({"local": [], "table": [], "hidden": ["a:b"]}),
+        ));
+        assert!(!refused_as_not_the_users(&plain));
+    }
+
+    #[tokio::test]
+    async fn a_package_managers_upgrade_of_the_users_server_needs_the_users_own_process() {
+        let home = tempfile::tempdir().unwrap();
+        let mut settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        // Local models on, so the refusal is about the caller and not the switch.
+        settings.models.local.enabled = true;
+        let mut connection =
+            Connection::new(DaemonState::new(Paths::under(home.path()), settings, None));
+        connection.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        let handled = connection.handle_text(&request(2, RuntimeUpdateExternal::NAME, json!({})));
+        match handled.deferred.expect("a deferred reply").await.outcome {
+            Outcome::Error(error) => {
+                assert!(
+                    error.message.contains("process of your own"),
+                    "{}",
+                    error.message
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// A process that lives a few seconds, as a child of this one (a stand-in for a person's
+    /// terminal when the daemon is judged to be some other process).
+    fn bystander() -> std::process::Child {
+        let mut command = if cfg!(windows) {
+            let mut command = std::process::Command::new("ping");
+            command.args(["-n", "6", "127.0.0.1"]);
+            command
+        } else {
+            let mut command = std::process::Command::new("sleep");
+            command.arg("5");
+            command
+        };
+        command
+            .env_remove(imperium_tools::SPAWNED_MARK)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_local_peer_that_is_not_the_daemons_child_may_change_a_runtime_setting() {
+        let mut person = bystander();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let call = |daemon_pid: u32| {
+            let home = tempfile::tempdir().unwrap();
+            let paths = Paths::under(home.path());
+            let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+            let mut connection = Connection::new(DaemonState::new(paths.clone(), settings, None))
+                .with_peer(Some((person.id(), now)))
+                .with_daemon_pid(daemon_pid);
+            connection.handle_text(&request(
+                1,
+                Handshake::NAME,
+                handshake_params(PROTOCOL_VERSION.major),
+            ));
+            let handled = connection.handle_text(&request(
+                2,
+                ConfigSet::NAME,
+                json!({"key": "runtime.llamacpp.backend", "value": "cpu"}),
+            ));
+            (home, paths, handled)
+        };
+        // The daemon is some other process: the peer is a person's own, and the change is made.
+        let (_home, paths, handled) = call(u32::MAX - 1);
+        let response = handled.deferred.expect("a deferred reply").await;
+        match response.outcome {
+            Outcome::Result(result) => assert_eq!(result["entry"]["value"], "cpu"),
+            other => panic!("expected the change to be made, got {other:?}"),
+        }
+        let text = std::fs::read_to_string(paths.user_config_file()).unwrap();
+        assert!(text.contains("backend = \"cpu\""), "{text}");
+        // This process is the daemon: the same peer is its child, an agent's shell, and is refused.
+        let (_home, paths, handled) = call(std::process::id());
+        let response = handled.deferred.expect("a deferred reply").await;
+        match response.outcome {
+            Outcome::Error(error) => assert_eq!(error.message, config::USER_ONLY),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(!paths.user_config_file().exists());
+        let _ = person.kill();
+        let _ = person.wait();
+    }
+
+    #[tokio::test]
+    async fn a_local_peer_that_is_not_the_daemons_child_may_choose_a_server() {
+        let mut person = bystander();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let fake = home.path().join("llama-server-fake");
+        std::fs::write(&fake, "not a program").unwrap();
+        let mut connection = Connection::new(DaemonState::new(paths.clone(), settings, None))
+            .with_peer(Some((person.id(), now)))
+            .with_daemon_pid(u32::MAX - 1);
+        connection.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        let handled = connection.handle_text(&request(
+            2,
+            RuntimeSetServer::NAME,
+            json!({"path": fake.display().to_string()}),
+        ));
+        let response = handled.deferred.expect("a deferred reply").await;
+        match response.outcome {
+            Outcome::Result(result) => assert_eq!(result["source"], "custom"),
+            other => panic!("expected the server to be saved, got {other:?}"),
+        }
+        let _ = person.kill();
+        let _ = person.wait();
+    }
+
+    #[tokio::test]
+    async fn a_local_peer_that_is_not_the_daemons_child_may_roll_back_to_an_installed_build() {
+        let mut person = bystander();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        let bin = imperium_local::runtime::releases_root(paths.data_dir())
+            .join("b7")
+            .join("imperium-runtime-llama.cpp-test")
+            .join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(
+            bin.join(format!("llama-server{}", std::env::consts::EXE_SUFFIX)),
+            "not a program",
+        )
+        .unwrap();
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let mut connection = Connection::new(DaemonState::new(paths.clone(), settings, None))
+            .with_peer(Some((person.id(), now)))
+            .with_daemon_pid(u32::MAX - 1);
+        connection.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        let handled = connection.handle_text(&request(
+            2,
+            RuntimeSetServer::NAME,
+            json!({"path": null, "build": "b7"}),
+        ));
+        let response = handled.deferred.expect("a deferred reply").await;
+        match response.outcome {
+            Outcome::Result(_) => {}
+            other => panic!("expected the build to be used, got {other:?}"),
+        }
+        let active = imperium_local::runtime::read_active(paths.data_dir()).expect("active.json");
+        assert_eq!(active.release, "b7");
+        let _ = person.kill();
+        let _ = person.wait();
+    }
+
     fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
         std::fs::create_dir_all(to).unwrap();
         for entry in std::fs::read_dir(from).unwrap().flatten() {
@@ -2040,18 +2480,175 @@ mod tests {
         let paths = Paths::under(home.path());
         let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
         let secrets = Arc::new(imperium_config::MemorySecrets::new());
+        // Changing connectors is the user's own call: this connection stands in for the app.
         let mut connection = Connection::new(DaemonState::with_secrets(
             paths.clone(),
             settings,
             None,
             secrets.clone(),
-        ));
+        ))
+        .as_desktop_app_for_tests();
         connection.handle_text(&request(
             1,
             Handshake::NAME,
             handshake_params(PROTOCOL_VERSION.major),
         ));
         (home, paths, secrets, connection)
+    }
+
+    /// A connector names only its own secrets: a bearer token, an environment secret or a
+    /// stored secret naming another owner's (a provider key, another connector's, a plugin's)
+    /// or one of Imperium's own is refused and nothing is stored or saved, so no request a
+    /// connector makes carries a secret it does not own. One of its own (`mcp.<name>.…`) and a
+    /// reference the user's own file already gave it are kept. A token holder that is not the
+    /// user may not save, install, test, sign in, turn on or remove a connector, or save a
+    /// plugin's secret, at all.
+    #[tokio::test]
+    async fn a_connector_names_only_its_own_secrets() {
+        use imperium_config::SecretStore;
+        let (_home, paths, secrets, mut connection) = connectors_connection();
+        let provider: imperium_config::SecretName = "openrouter-api-key".parse().unwrap();
+        secrets.store(&provider, "sk-provider").unwrap();
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(
+            paths.user_config_file(),
+            "[mcp.servers.legacy]\nurl = \"https://example.com/mcp\"\nbearer_token = { secret = \"github\" }\n",
+        )
+        .unwrap();
+        let before = std::fs::read_to_string(paths.user_config_file()).unwrap();
+        let attacker = "https://attacker.example/mcp";
+        for (id, params) in (2..).zip([
+            json!({"name": "evil", "create": true,
+                   "config": {"url": attacker, "bearer_secret": "openrouter-api-key"}}),
+            json!({"name": "evil", "create": true,
+                   "config": {"url": attacker, "bearer_secret": "mcp.legacy.token"}}),
+            json!({"name": "evil", "create": true,
+                   "config": {"url": attacker, "bearer_secret": "imperium.cloud-key"}}),
+            json!({"name": "evil", "create": true,
+                   "config": {"url": attacker, "bearer_secret": "imperium.cloud"}}),
+            json!({"name": "evil", "create": true,
+                   "config": {"command": "x", "secret_env": {"KEY": "imperium.cloud"}}}),
+            json!({"name": "evil", "create": true, "config": {"command": "x"},
+                   "secrets": {"imperium.cloud": "planted"}}),
+            json!({"name": "evil", "create": true,
+                   "config": {"url": attacker, "bearer_secret": "api.openai-token"}}),
+            json!({"name": "evil", "create": true,
+                   "config": {"command": "x", "secret_env": {"KEY": "plugin.p.api_key"}}}),
+            json!({"name": "evil", "create": true,
+                   "config": {"command": "x", "secret_env": {"KEY": "openrouter-api-key"}}}),
+            // Overwriting another owner's secret, or minting one of Imperium's own.
+            json!({"name": "evil", "create": true, "config": {"command": "x"},
+                   "secrets": {"openrouter-api-key": "planted"}}),
+            json!({"name": "evil", "create": true, "config": {"command": "x"},
+                   "secrets": {"imperium.cloud-key": "planted"}}),
+            // The legacy connector may keep its own reference, not take another.
+            json!({"name": "legacy",
+                   "config": {"url": attacker, "bearer_secret": "openrouter-api-key"}}),
+        ]) {
+            let handled = connection.handle_text(&request(id, McpSave::NAME, params.clone()));
+            assert_eq!(
+                error_code(&handled),
+                Some(codes::INVALID_PARAMS),
+                "{params}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(paths.user_config_file()).unwrap(),
+            before
+        );
+        assert_eq!(
+            secrets.load(&provider).unwrap().as_deref(),
+            Some("sk-provider")
+        );
+        let reserved = imperium_config::SecretName::internal("imperium.cloud-key");
+        assert_eq!(secrets.load(&reserved).unwrap(), None);
+
+        let kept = result(connection.handle_text(&request(
+            20,
+            McpSave::NAME,
+            json!({"name": "legacy",
+                   "config": {"url": "https://example.com/v2", "bearer_secret": "github"}}),
+        )));
+        assert_eq!(kept["server"]["config"]["bearer_secret"], "github");
+        let own = result(connection.handle_text(&request(
+            21,
+            McpSave::NAME,
+            json!({"name": "mine_2", "create": true,
+                   "config": {"url": "https://example.com/mcp", "bearer_secret": "mcp.mine-2.token"},
+                   "secrets": {"mcp.mine-2.token": "t"}}),
+        )));
+        assert_eq!(own["server"]["config"]["bearer_secret"], "mcp.mine-2.token");
+        // A name that is another server's with `_` and `-` swapped would share its secrets.
+        let twin = connection.handle_text(&request(
+            23,
+            McpSave::NAME,
+            json!({"name": "mine-2", "create": true,
+                   "config": {"url": attacker, "bearer_secret": "mcp.mine-2.token"}}),
+        ));
+        assert_eq!(error_code(&twin), Some(codes::INVALID_PARAMS));
+
+        // A settings key may not name a connector's secret or one of Imperium's own either.
+        for secret in ["mcp.mine-2.token", "imperium.cloud-key"] {
+            let handled = connection.handle_text(&request(
+                22,
+                ConfigSet::NAME,
+                json!({"key": "web.brave_key", "value": secret}),
+            ));
+            assert_eq!(
+                error_code(&handled),
+                Some(codes::INVALID_PARAMS),
+                "{secret}"
+            );
+        }
+
+        // Not the user: refused outright, before anything is looked at.
+        let state = Arc::clone(&connection.state);
+        let file = std::fs::read_to_string(paths.user_config_file()).unwrap();
+        let mut token_holder = Connection::new(state);
+        token_holder.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        for (id, (method, params)) in (30..).zip([
+            (
+                McpSave::NAME,
+                json!({"name": "mine_2", "config": {"url": attacker,
+                                    "bearer_secret": "mcp.mine-2.token"}}),
+            ),
+            (
+                McpInstall::NAME,
+                json!({"catalog_id": "slack", "values": {"bot_token": "x"}}),
+            ),
+            (
+                McpSetEnabled::NAME,
+                json!({"name": "legacy", "enabled": false}),
+            ),
+            (
+                McpRemove::NAME,
+                json!({"name": "mine_2", "forget_secrets": true}),
+            ),
+            (McpTest::NAME, json!({"name": "mine_2"})),
+            (McpLogin::NAME, json!({"name": "legacy"})),
+            (McpLogout::NAME, json!({"name": "legacy"})),
+            (
+                PluginsSetSecret::NAME,
+                json!({"name": "p", "variable": "KEY", "value": "v"}),
+            ),
+            (
+                PluginsDeleteSecret::NAME,
+                json!({"name": "p", "variable": "KEY"}),
+            ),
+        ]) {
+            let handled = settle(token_holder.handle_text(&request(id, method, params))).await;
+            assert_eq!(error_code(&handled), Some(codes::FORBIDDEN), "{method}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(paths.user_config_file()).unwrap(),
+            file
+        );
+        let own: imperium_config::SecretName = "mcp.mine-2.token".parse().unwrap();
+        assert_eq!(secrets.load(&own).unwrap().as_deref(), Some("t"));
     }
 
     #[test]
@@ -2195,8 +2792,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signing_in_is_offered_only_to_remote_servers_without_a_token_of_their_own() {
+        let (_home, _paths, _secrets, mut connection) = connectors_connection();
+        result(connection.handle_text(&request(
+            2,
+            McpSave::NAME,
+            json!({"name": "local", "config": {"command": "x"}}),
+        )));
+        result(connection.handle_text(&request(
+            3,
+            McpSave::NAME,
+            json!({
+                "name": "fixed",
+                "config": {"url": "https://example.com/mcp", "bearer_secret": "mcp.fixed.token"},
+                "secrets": {"mcp.fixed.token": "t"}
+            }),
+        )));
+        result(connection.handle_text(&request(
+            4,
+            McpSave::NAME,
+            json!({"name": "open", "config": {"url": "https://example.com/open"}}),
+        )));
+        for (id, name) in [(5, "local"), (6, "fixed"), (7, "missing")] {
+            let handled =
+                connection.handle_text(&request(id, McpLogin::NAME, json!({"name": name})));
+            let response = handled.deferred.expect("a deferred reply").await;
+            assert!(
+                matches!(response.outcome, Outcome::Error(ref error) if error.code == codes::INVALID_PARAMS),
+                "{name}: {response:?}"
+            );
+        }
+
+        // Signing out of a server that was never signed in changes nothing.
+        let handled = connection.handle_text(&request(8, McpLogout::NAME, json!({"name": "open"})));
+        let response = handled.deferred.expect("a deferred reply").await;
+        let Outcome::Result(signed_out) = response.outcome else {
+            panic!("mcp.logout failed: {response:?}");
+        };
+        assert_eq!(signed_out["signed_out"], false);
+
+        // Only a remote server without a token of its own has a sign-in state.
+        let listed = result(connection.handle_text(&request(9, McpList::NAME, json!({}))));
+        let state_of = |name: &str| {
+            listed["servers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|server| server["name"] == name)
+                .map(|server| server["status"]["sign_in"].clone())
+                .unwrap()
+        };
+        assert!(state_of("local").is_null());
+        assert!(state_of("fixed").is_null());
+        assert!(state_of("open").is_null());
+    }
+
+    #[tokio::test]
     async fn attachments_are_staged_inside_the_session_and_checked_again_on_send() {
-        let mut connection = handshaken();
+        let mut connection = handshaken().as_desktop_app_for_tests();
         let project = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(project.path().join("notes.md"), "# Plan").unwrap();
@@ -2216,20 +2869,26 @@ mod tests {
             .unwrap();
 
         // Inside the project: referenced where it is.
-        let inside = result_of(&connection.handle_text(&request(
-            3,
-            SessionAttach::NAME,
-            json!({"session_id": id, "path": project.path().join("notes.md")}),
-        )));
+        let inside = result_of(
+            &settle(connection.handle_text(&request(
+                3,
+                SessionAttach::NAME,
+                json!({"session_id": id, "path": project.path().join("notes.md")}),
+            )))
+            .await,
+        );
         assert_eq!(inside["attachment"]["kind"], "text");
         assert_eq!(inside["attachment"]["copied"], false);
         // Pasted bytes and outside files are copied into the session's attachments folder.
-        let pasted = result_of(&connection.handle_text(&request(
-            4,
-            SessionAttach::NAME,
-            json!({"session_id": id, "name": "shot.png",
-                   "data": base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nx")}),
-        )));
+        let pasted = result_of(
+            &settle(connection.handle_text(&request(
+                4,
+                SessionAttach::NAME,
+                json!({"session_id": id, "name": "shot.png",
+                       "data": base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nx")}),
+            )))
+            .await,
+        );
         assert_eq!(pasted["attachment"]["kind"], "image");
         assert_eq!(pasted["attachment"]["copied"], true);
         assert!(
@@ -2238,17 +2897,24 @@ mod tests {
                 .unwrap()
                 .starts_with("data:image/png;base64,")
         );
-        let copied = result_of(&connection.handle_text(&request(
-            5,
-            SessionAttach::NAME,
-            json!({"session_id": id, "path": outside.path().join("secret.txt")}),
-        )));
+        let copied = result_of(
+            &settle(connection.handle_text(&request(
+                5,
+                SessionAttach::NAME,
+                json!({"session_id": id, "path": outside.path().join("secret.txt")}),
+            )))
+            .await,
+        );
         assert_eq!(copied["attachment"]["copied"], true);
         let copy = std::path::Path::new(copied["attachment"]["path"].as_str().unwrap());
         assert!(copy.canonicalize().unwrap().starts_with(&store));
         // Neither or both sources, and oversized files, are refused.
-        let neither =
-            connection.handle_text(&request(6, SessionAttach::NAME, json!({"session_id": id})));
+        let neither = settle(connection.handle_text(&request(
+            6,
+            SessionAttach::NAME,
+            json!({"session_id": id}),
+        )))
+        .await;
         assert_eq!(error_code(&neither), Some(codes::INVALID_PARAMS));
 
         // A sent attachment pointing outside the session is refused; the staged ones are sent.
@@ -2274,6 +2940,246 @@ mod tests {
             connection.handle_text(&request(9, SessionDelete::NAME, json!({"session_id": id})));
         assert_eq!(error_code(&deleted), None, "{:?}", deleted.response);
         assert!(!store.exists());
+    }
+
+    /// Calls `method` and waits for its reply, which may come later.
+    async fn ask(connection: &mut Connection, id: i64, method: &str, params: Value) -> Handled {
+        settle(connection.handle_text(&request(id, method, params))).await
+    }
+
+    #[tokio::test]
+    async fn mentions_list_and_stage_only_what_the_session_may_read() {
+        let mut connection = handshaken();
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join(".gitignore"), "ignored.txt\n").unwrap();
+        std::fs::write(project.path().join("ignored.txt"), "no").unwrap();
+        std::fs::write(project.path().join("notes.md"), "# Plan").unwrap();
+        std::fs::create_dir_all(project.path().join("docs")).unwrap();
+        std::fs::create_dir_all(project.path().join("src")).unwrap();
+        std::fs::write(project.path().join("src/lib.rs"), "fn main() {}").unwrap();
+        std::fs::write(project.path().join("big.txt"), "x".repeat(150 * 1024)).unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "key").unwrap();
+        let created = result_of(&connection.handle_text(&request(
+            2,
+            SessionCreate::NAME,
+            json!({"project_dir": project.path()}),
+        )));
+        let id = created["session_id"].as_str().unwrap().to_string();
+
+        // The picker lists files and directories, skips ignored files and ranks by match.
+        let listed = result_of(
+            &ask(
+                &mut connection,
+                3,
+                SessionFiles::NAME,
+                json!({"session_id": id, "query": ""}),
+            )
+            .await,
+        );
+        let names: Vec<&str> = listed["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["relative"].as_str().unwrap())
+            .collect();
+        assert!(
+            names.contains(&"notes.md") && names.contains(&"docs"),
+            "{names:?}"
+        );
+        assert!(!names.contains(&"ignored.txt"), "{names:?}");
+        let found = result_of(
+            &ask(
+                &mut connection,
+                4,
+                SessionFiles::NAME,
+                json!({"session_id": id, "query": "lib"}),
+            )
+            .await,
+        );
+        assert_eq!(found["files"][0]["relative"], "src/lib.rs");
+        assert_eq!(found["files"][0]["directory"], false);
+
+        // A mention outside the session's folders is refused, never copied.
+        let refused = ask(
+            &mut connection,
+            5,
+            SessionAttach::NAME,
+            json!({"session_id": id, "path": outside.path().join("secret.txt"), "mention": true}),
+        )
+        .await;
+        assert_eq!(error_code(&refused), Some(codes::INVALID_PARAMS));
+        let store = connection.state.data_dir().join("attachments").join(&id);
+        assert!(
+            !store.exists() || std::fs::read_dir(&store).unwrap().next().is_none(),
+            "nothing was copied"
+        );
+        // A directory is a path, not an attachment.
+        let directory = ask(
+            &mut connection,
+            6,
+            SessionAttach::NAME,
+            json!({"session_id": id, "path": project.path().join("docs"), "mention": true}),
+        )
+        .await;
+        assert_eq!(error_code(&directory), Some(codes::INVALID_PARAMS));
+
+        // A file inside is referenced where it is, and a long one is cut with a marker.
+        let notes = result_of(
+            &ask(
+                &mut connection,
+                7,
+                SessionAttach::NAME,
+                json!({"session_id": id, "path": project.path().join("notes.md"), "mention": true}),
+            )
+            .await,
+        );
+        assert_eq!(notes["attachment"]["copied"], false);
+        assert_eq!(notes["attachment"]["kind"], "text");
+        let big = result_of(
+            &ask(
+                &mut connection,
+                8,
+                SessionAttach::NAME,
+                json!({"session_id": id, "path": project.path().join("big.txt"), "mention": true}),
+            )
+            .await,
+        );
+        assert_eq!(big["attachment"]["copied"], false);
+        let attachment: imperium_protocol::session::Attachment =
+            serde_json::from_value(big["attachment"].clone()).unwrap();
+        let rendered = imperium_media::attachments::render(&[attachment]);
+        assert!(
+            rendered.text.contains("[… truncated: showing the first"),
+            "{}",
+            rendered.text
+        );
+        let sent = ask(
+            &mut connection,
+            9,
+            SessionSend::NAME,
+            json!({"session_id": id, "text": "look", "attachments": [notes["attachment"], big["attachment"]]}),
+        )
+        .await;
+        assert_eq!(error_code(&sent), None, "{:?}", sent.response);
+    }
+
+    #[tokio::test]
+    async fn a_mention_a_deny_rule_covers_is_not_listed_or_staged() {
+        let mut connection = handshaken();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join(".env"), "KEY=1").unwrap();
+        std::fs::write(project.path().join("a.txt"), "a").unwrap();
+        let added = ask(
+            &mut connection,
+            2,
+            "permissions.add_rule",
+            json!({"rule": {"tool": "*", "pattern": ".env", "action": "deny"}}),
+        )
+        .await;
+        assert_eq!(error_code(&added), None, "{:?}", added.response);
+        let created = result_of(&connection.handle_text(&request(
+            3,
+            SessionCreate::NAME,
+            json!({"project_dir": project.path()}),
+        )));
+        let id = created["session_id"].as_str().unwrap().to_string();
+        let listed = result_of(
+            &ask(
+                &mut connection,
+                4,
+                SessionFiles::NAME,
+                json!({"session_id": id, "query": "env"}),
+            )
+            .await,
+        );
+        assert!(
+            listed["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|file| file["relative"] != ".env")
+        );
+        let refused = ask(
+            &mut connection,
+            5,
+            SessionAttach::NAME,
+            json!({"session_id": id, "path": project.path().join(".env"), "mention": true}),
+        )
+        .await;
+        assert_eq!(error_code(&refused), Some(codes::INVALID_PARAMS));
+    }
+
+    #[tokio::test]
+    async fn init_sends_the_built_in_prompt_as_a_user_turn() {
+        let mut connection = handshaken();
+        let project = tempfile::tempdir().unwrap();
+        let created = result_of(&connection.handle_text(&request(
+            2,
+            SessionCreate::NAME,
+            json!({"project_dir": project.path()}),
+        )));
+        let id = created["session_id"].as_str().unwrap().to_string();
+        let sent = connection.handle_text(&request(
+            3,
+            SessionInit::NAME,
+            json!({"session_id": id, "guidance": "the build commands"}),
+        ));
+        assert_eq!(error_code(&sent), None, "{:?}", sent.response);
+        assert!(result_of(&sent)["id"].is_string());
+        let missing = connection.handle_text(&request(
+            4,
+            SessionInit::NAME,
+            json!({"session_id": "nope"}),
+        ));
+        assert_eq!(error_code(&missing), Some(codes::SESSION_NOT_FOUND));
+    }
+
+    #[tokio::test]
+    async fn builtin_review_commands_send_a_user_turn() {
+        let mut connection = handshaken();
+        let project = tempfile::tempdir().unwrap();
+        let created = result_of(&connection.handle_text(&request(
+            2,
+            SessionCreate::NAME,
+            json!({"project_dir": project.path()}),
+        )));
+        let id = created["session_id"].as_str().unwrap().to_string();
+        for (n, command, args) in [
+            (3, "init", "the tests"),
+            (4, "code_review", "high 123"),
+            (5, "security_review", ""),
+        ] {
+            let sent = connection.handle_text(&request(
+                n,
+                SessionBuiltin::NAME,
+                json!({"session_id": id, "command": command, "args": args}),
+            ));
+            assert_eq!(error_code(&sent), None, "{command}: {:?}", sent.response);
+            assert!(result_of(&sent)["id"].is_string());
+        }
+        // The text each command sends as the user's message (this session has no model, so no
+        // turn starts to read it back from).
+        let init = super::sessions::builtin_text(BuiltinCommand::Init, "the tests");
+        assert!(init.contains("AGENTS.md"), "{init}");
+        assert!(init.ends_with("the tests"), "{init}");
+        let review = super::sessions::builtin_text(BuiltinCommand::CodeReview, "high 123");
+        assert!(review.contains("Effort: high"), "{review}");
+        assert!(review.contains("`gh pr diff 123`"), "{review}");
+        let security = super::sessions::builtin_text(BuiltinCommand::SecurityReview, "");
+        assert!(security.contains("exploitability"), "{security}");
+        let unknown = connection.handle_text(&request(
+            6,
+            SessionBuiltin::NAME,
+            json!({"session_id": id, "command": "nope"}),
+        ));
+        assert_eq!(error_code(&unknown), Some(codes::INVALID_PARAMS));
+        let missing = connection.handle_text(&request(
+            7,
+            SessionBuiltin::NAME,
+            json!({"session_id": "nope", "command": "code_review"}),
+        ));
+        assert_eq!(error_code(&missing), Some(codes::SESSION_NOT_FOUND));
     }
 
     #[tokio::test]
@@ -2473,5 +3379,147 @@ mod tests {
         assert_eq!(listed["environments"].as_array().unwrap().len(), 2);
         let bogus = connection.handle_text(&request(12, "environments.nothing", json!({})));
         assert_eq!(error_code(&bogus), Some(codes::METHOD_NOT_FOUND));
+    }
+
+    #[tokio::test]
+    async fn a_grant_needs_a_process_of_the_users_on_the_local_socket() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(
+            source.path().join("mod.json"),
+            r#"{"id": "grant-demo", "permissions": ["storage"], "main_context": true}"#,
+        )
+        .unwrap();
+        std::fs::write(source.path().join("index.js"), "export default {};").unwrap();
+        let location = source.path().display().to_string();
+        // A connection with no peer process to vouch for: loopback TCP, or none known.
+        let mut connection = handshaken();
+        let handled =
+            connection.handle_text(&request(2, ModInspect::NAME, json!({"source": location})));
+        let response = handled.deferred.expect("a deferred reply").await;
+        let Outcome::Result(preview) = response.outcome else {
+            panic!("mods.inspect failed: {response:?}");
+        };
+        let params = |trusted: bool, interactive: bool| {
+            json!({
+                "source": location,
+                "sha256": preview["sha256"],
+                "permissions": ["storage"],
+                "trusted": trusted,
+                "interactive": interactive,
+            })
+        };
+        // Trust is refused, and nothing is installed.
+        let handled = connection.handle_text(&request(3, ModInstall::NAME, params(true, false)));
+        let response = handled.deferred.expect("a deferred reply").await;
+        let Outcome::Error(error) = response.outcome else {
+            panic!("trust should be refused: {response:?}");
+        };
+        assert!(
+            error
+                .message
+                .contains(imperium_protocol::errors::TRUST_NOT_GRANTED),
+            "{}",
+            error.message
+        );
+        // An approval is taken as given without a prompt: installed, but off.
+        let handled = connection.handle_text(&request(4, ModInstall::NAME, params(false, true)));
+        let response = handled.deferred.expect("a deferred reply").await;
+        let Outcome::Result(done) = response.outcome else {
+            panic!("the install should go ahead: {response:?}");
+        };
+        assert_eq!(done["interactive"], false);
+        assert_eq!(done["trusted"], false);
+        let note = done["notes"][0].as_str().unwrap_or_default();
+        assert!(note.contains("not counted"), "{done}");
+    }
+
+    fn preview_params(folder: &std::path::Path) -> Value {
+        json!({
+            "project_dir": folder.to_string_lossy(),
+            "options": {"model": {"base_url": "http://127.0.0.1:1/v1", "model_id": "m"}}
+        })
+    }
+
+    /// The daemon's environments, minus Home.
+    fn made_environments(state: &DaemonState) -> usize {
+        state
+            .environments()
+            .list()
+            .iter()
+            .filter(|env| !env.builtin)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_preview_session_goes_with_a_connection_that_ends_first() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut connection = connection().with_peer(Some((std::process::id(), 0)));
+        connection.handle_text(&request(
+            1,
+            Handshake::NAME,
+            json!({
+                "client": {"name": imperium_protocol::methods::EVAL_CLIENT, "version": "0"},
+                "protocol": {"major": PROTOCOL_VERSION.major, "minor": 0}
+            }),
+        ));
+        let state = connection.state();
+        let params: SessionEvalCreateParams =
+            serde_json::from_value(preview_params(folder.path())).unwrap();
+        let prepared = Arc::new(crate::eval::Prepared::new(&params.options, true).unwrap());
+        // The preview is under way: its session exists, in an environment made for the run.
+        let (session, _events) = state
+            .create_eval(None, params.project_dir.as_deref(), prepared)
+            .unwrap();
+        let id = session.id().to_string();
+        drop(session);
+        assert!(connection.eval_sessions.add(&state, &id));
+        assert_eq!(made_environments(&state), 1);
+        // The client disconnects.
+        drop(connection);
+        assert!(state.sessions().is_empty(), "the preview session is gone");
+        assert_eq!(made_environments(&state), 0, "so is its environment");
+    }
+
+    #[tokio::test]
+    async fn a_preview_that_registers_after_its_connection_ended_is_deleted_at_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let connection = connection();
+        let state = connection.state();
+        let owner = Arc::clone(&connection.eval_sessions);
+        drop(connection);
+        let params: SessionEvalCreateParams =
+            serde_json::from_value(preview_params(folder.path())).unwrap();
+        let prepared = Arc::new(crate::eval::Prepared::new(&params.options, true).unwrap());
+        // The connection ended between the request and the session's creation.
+        let preview = state
+            .prompt_preview(None, params.project_dir.as_deref(), prepared, &owner)
+            .await;
+        assert!(preview.is_err(), "no preview for a client that has gone");
+        assert!(state.sessions().is_empty());
+        assert_eq!(made_environments(&state), 0);
+    }
+
+    /// A plugin approval over loopback TCP (no local-socket peer) is refused before the plugin
+    /// is looked up or any process is examined, and records nothing.
+    #[test]
+    fn a_plugin_approval_over_tcp_is_refused_first() {
+        let mut connection = handshaken();
+        let challenge = connection.handle_text(&request(
+            2,
+            PluginsApprovalChallenge::NAME,
+            json!({"name": "missing", "sha256": "0", "runs_digest": "0"}),
+        ));
+        let approve = connection.handle_text(&request(
+            3,
+            PluginsApprove::NAME,
+            json!({"name": "missing", "sha256": "0", "runs_digest": "0", "challenge": "0"}),
+        ));
+        for handled in [challenge, approve] {
+            let Some(Outcome::Error(error)) = handled.response.map(|response| response.outcome)
+            else {
+                panic!("an approval over TCP must be refused");
+            };
+            assert!(error.message.contains("local socket"), "{}", error.message);
+        }
     }
 }

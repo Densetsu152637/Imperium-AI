@@ -21,7 +21,11 @@ async fn run(
     remote.runner.run(&spec, stdin, timeout).await
 }
 
+/// The workspace's runtime, for an operation run through its client (`docker exec`, `wsl.exe`,
+/// `ssh`), a process on this machine: refused in a workspace without host processes, before the
+/// runner is asked to start anything. Every operation here starts with it.
 fn remote(workspace: &Workspace) -> Result<&RemoteFolders, ToolError> {
+    workspace.check_host_processes()?;
     workspace
         .remote_folders()
         .ok_or_else(|| ToolError::Io("not a remote workspace".into()))
@@ -48,6 +52,11 @@ pub(crate) async fn read_bytes(workspace: &Workspace, path: &str) -> Result<Vec<
     )
     .await?;
     if !output.success() {
+        if output.message().contains("Is a directory") {
+            return Err(ToolError::Invalid(format!(
+                "{path} is a directory; use list_dir to see what is in it"
+            )));
+        }
         return Err(failed(path, &output));
     }
     Ok(output.stdout)
@@ -80,7 +89,11 @@ pub(crate) async fn write(
     Ok(workspace.display_remote(&full))
 }
 
-pub(crate) async fn list(workspace: &Workspace, path: &str) -> Result<String, ToolError> {
+pub(crate) async fn list(
+    workspace: &Workspace,
+    path: &str,
+    offset: usize,
+) -> Result<String, ToolError> {
     let remote = remote(workspace)?;
     let full = workspace.resolve_remote(path, false)?;
     let output = run(
@@ -99,10 +112,11 @@ pub(crate) async fn list(workspace: &Workspace, path: &str) -> Result<String, To
         .filter(|line| !line.is_empty())
         .collect();
     entries.sort();
-    if entries.is_empty() {
-        return Ok(format!("{} is empty", workspace.display_remote(&full)));
-    }
-    Ok(entries.join("\n"))
+    Ok(crate::files::page_listing(
+        &workspace.display_remote(&full),
+        &entries,
+        offset,
+    ))
 }
 
 /// Runs a command line in the root folder inside the runtime.

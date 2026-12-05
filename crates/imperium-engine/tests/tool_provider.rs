@@ -151,8 +151,13 @@ async fn a_custom_provider_is_offered_and_its_calls_need_approval() {
         budget_gate: None,
         auto_compact: false,
         auto_compact_at: None,
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: Default::default(),
         keep_agent_state: true,
         effort: Default::default(),
+        knowledge: Default::default(),
         journal_path: dir.path().join("journal.jsonl"),
     })
     .unwrap();
@@ -209,7 +214,7 @@ async fn a_custom_provider_is_offered_and_its_calls_need_approval() {
         .map(|tool| tool["function"]["name"].as_str().unwrap())
         .collect();
     assert_eq!(
-        names[names.len() - 10..],
+        names[names.len() - 13..],
         [
             "update_plan",
             "note_add",
@@ -219,13 +224,16 @@ async fn a_custom_provider_is_offered_and_its_calls_need_approval() {
             "queue_agent",
             "list_agents",
             "resume_agent",
+            "keep_as_knowledge",
             "delegate_chunks",
-            "ask_user"
+            "ask_user",
+            "list_knowledge_agents",
+            "ask_agent"
         ]
     );
     let system = first["messages"][0]["content"].as_str().unwrap();
     assert!(system.ends_with("Keep notes with note_add."), "{system}");
-    // The assembled root prompt keeps the response style (roadmap item 19) in its base part.
+    // The assembled root prompt keeps the response style in its base part.
     let base = system.split("\n\nKeep notes").next().unwrap();
     for rule in [
         "Replies: lead with the result.",
@@ -370,8 +378,13 @@ async fn a_root_only_provider_is_not_offered_to_subagents() {
         budget_gate: None,
         auto_compact: false,
         auto_compact_at: None,
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: Default::default(),
         keep_agent_state: true,
         effort: Default::default(),
+        knowledge: Default::default(),
         journal_path: dir.path().join("journal.jsonl"),
     })
     .unwrap();

@@ -11,23 +11,25 @@ import { useEffect, useMemo, useState } from "react";
 
 import type { Attachment, PermissionDecision, PermissionRule, RuntimeInstallJob, SendMode } from "@imperium/protocol";
 
-import { RESUME_TEXT, agentComposerHint, formatElapsed, taskElapsed } from "../agentView";
+import { RESUME_TEXT, agentComposerHint, formatElapsed, taskElapsed } from "../sessions/agentView";
 import { JumpToLatest } from "../components/JumpToLatest";
 import { ModelName } from "../components/ModelName";
-import { RowMenu } from "../components/RowMenu";
+import { Menu } from "../components/Menu";
+import { Notice } from "../components/Notice";
 import { ToolGroup } from "../components/ToolGroup";
 import { WaitLine } from "../components/WaitLine";
 import type { DaemonClient } from "../daemon/client";
-import type { QueueChange } from "../queue";
-import { agentName, formatCost, sessionTitle, type SessionState, type TaskState } from "../sessions";
-import { useSettings } from "../settings";
-import { isStopped, shownTaskStatus } from "../stop";
-import { groupToolRuns } from "../toolCalls";
-import { useFollowScroll } from "../useFollowScroll";
-import { describeWait, type Residency } from "../waits";
-import { modelName, useModelNames } from "../modelNames";
+import type { QueueChange } from "../sessions/queue";
+import { agentName, formatCost, sessionTitle, type SessionState, type TaskState } from "../sessions/sessions";
+import { useSettings } from "../settings/settings";
+import { isStopped, shownTaskStatus } from "../sessions/stop";
+import { groupToolRuns } from "../sessions/toolCalls";
+import { useFollowScroll } from "../sessions/useFollowScroll";
+import { describeWait, type Residency } from "../sessions/waits";
+import { modelName, useModelNames } from "../models/modelNames";
 import { useNow } from "./AgentsPanel";
 import { Composer } from "./Composer";
+import { KnowledgeSection } from "./KnowledgeSection";
 import { EntryView, PlanView, QueueView } from "./SessionPanel";
 
 type Props = {
@@ -46,6 +48,10 @@ type Props = {
   onResume?: (taskId: string, text: string) => Promise<unknown>;
   /** Ends a paused subagent (`session.agent_cancel`). */
   onCancel?: (taskId: string) => Promise<unknown>;
+  /** Keeps the finished subagent as a knowledge agent, retires it, or asks it (knowledge.ts). */
+  onKeep?: (taskId: string, topic: string) => Promise<unknown>;
+  onRetire?: (taskId: string) => Promise<unknown>;
+  onAsk?: (taskId: string, question: string) => Promise<unknown>;
   /** Stops the session's work, from the subagent's status line. */
   onStop?: () => void;
   client?: DaemonClient | null;
@@ -65,6 +71,9 @@ export function AgentView({
   onAnswer,
   onResume,
   onCancel,
+  onKeep,
+  onRetire,
+  onAsk,
   onStop,
   client = null,
   runtimeInstall = null,
@@ -96,7 +105,7 @@ export function AgentView({
       : null;
   const name = (id: string) => agentName(session, id);
 
-  // Follows the subagent's newest output until the reader scrolls up (roadmap item 20).
+  // Follows the subagent's newest output until the reader scrolls up.
   const last = task.entries.at(-1);
   const follow = useFollowScroll({
     count: items.length + requests.length,
@@ -168,7 +177,7 @@ export function AgentView({
             </button>
           )}
           {paused && onCancel && !archived && (
-            <RowMenu
+            <Menu
               label={`More for ${task.title}`}
               items={[
                 {
@@ -186,6 +195,8 @@ export function AgentView({
       </header>
 
       {task.plan && <PlanView plan={task.plan} />}
+
+      <KnowledgeSection session={session} task={task} onKeep={onKeep} onRetire={onRetire} onAsk={onAsk} />
 
       <div className="conversation" aria-live="polite" ref={follow.ref}>
         {items.map((item) =>
@@ -219,11 +230,15 @@ export function AgentView({
         ) : (
           running && !stopped && <p className="working">Working…</p>
         )}
-        {task.status === "failed" && task.report && <p className="error">{task.report}</p>}
+        {task.status === "failed" && task.report && (
+          <Notice tone="danger" className="entry-notice">
+            {task.report}
+          </Notice>
+        )}
         {paused && (
-          <p className="notice">
+          <Notice tone="info" className="entry-notice">
             Paused for a steering message to the root agent. Resume it, message it to re-brief it, or cancel it.
-          </p>
+          </Notice>
         )}
       </div>
       <JumpToLatest follow={follow} />

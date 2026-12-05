@@ -48,9 +48,12 @@ pub enum Invocation {
         path: String,
         old_string: String,
         new_string: String,
+        /// Replace every occurrence of `old_string`, not only a unique one.
+        replace_all: bool,
     },
     ListDir {
         path: String,
+        offset: Option<usize>,
     },
     Glob {
         pattern: String,
@@ -125,11 +128,68 @@ struct ProcessArgs {
 
 #[derive(Deserialize)]
 struct PathArgs {
+    /// Models name the path argument in several ways whatever the schema says.
+    #[serde(
+        alias = "file_path",
+        alias = "filepath",
+        alias = "file_name",
+        alias = "filename",
+        alias = "file"
+    )]
     path: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_count")]
     offset: Option<usize>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_count")]
     limit: Option<usize>,
+}
+
+/// A line count or position as models write it: an integer, a whole number written as a float
+/// (`10.0`), or a number in quotes (`"10"`); `null`, an empty string, or a negative number
+/// means it was not given.
+fn lenient_count<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<usize>, D::Error> {
+    use serde::de::Error;
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let number = match &value {
+        serde_json::Value::Null => return Ok(None),
+        serde_json::Value::Number(number) => number.clone(),
+        serde_json::Value::String(text) if text.trim().is_empty() => return Ok(None),
+        serde_json::Value::String(text) => text
+            .trim()
+            .parse::<serde_json::Number>()
+            .map_err(|_| D::Error::custom(format!("expected a number, got {text:?}")))?,
+        other => return Err(D::Error::custom(format!("expected a number, got {other}"))),
+    };
+    let count = match number.as_u64() {
+        Some(count) => usize::try_from(count).unwrap_or(usize::MAX),
+        None => match number.as_f64() {
+            Some(float) if float >= 0.0 && float.is_finite() => float as usize,
+            _ => return Ok(None),
+        },
+    };
+    // Zero is how a model says "no limit" (and "from the start" for an offset).
+    Ok((count > 0).then_some(count))
+}
+
+/// A flag as models write it: a boolean, or the word in quotes (`"true"`, `"false"`); `null`
+/// and an empty string are false.
+fn lenient_flag<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    use serde::de::Error;
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Null => Ok(false),
+        serde_json::Value::Bool(flag) => Ok(flag),
+        serde_json::Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "" | "false" => Ok(false),
+            "true" => Ok(true),
+            _ => Err(D::Error::custom(format!(
+                "expected true or false, got {text:?}"
+            ))),
+        },
+        other => Err(D::Error::custom(format!(
+            "expected true or false, got {other}"
+        ))),
+    }
 }
 
 #[derive(Deserialize)]
@@ -143,6 +203,8 @@ struct EditArgs {
     path: String,
     old_string: String,
     new_string: String,
+    #[serde(default, deserialize_with = "lenient_flag")]
+    replace_all: bool,
 }
 
 #[derive(Deserialize)]
@@ -172,7 +234,16 @@ fn parse<T: for<'de> Deserialize<'de>>(arguments: &str) -> Result<T, ToolError> 
 /// came from unescaped backslashes that happen to form JSON escapes (`D:\new\tools` holds a
 /// newline and a tab); read every backslash in it as itself instead.
 fn parse_path_args(arguments: &str) -> Result<PathArgs, ToolError> {
-    let args: PathArgs = parse(arguments)?;
+    let args: PathArgs = parse(arguments).map_err(|error| match error {
+        ToolError::Invalid(message) if message.starts_with("duplicate field `path`") => {
+            ToolError::Invalid(
+                "the path is given twice (`path` and one of its other spellings such as \
+                 `file_path`); give it once, as `path`"
+                    .into(),
+            )
+        }
+        other => other,
+    })?;
     if !args.path.chars().any(char::is_control) {
         return Ok(args);
     }
@@ -241,11 +312,15 @@ impl Invocation {
                     path: args.path,
                     old_string: args.old_string,
                     new_string: args.new_string,
+                    replace_all: args.replace_all,
                 }
             }
             "list_dir" => {
                 let args = parse_path_args(arguments)?;
-                Invocation::ListDir { path: args.path }
+                Invocation::ListDir {
+                    path: args.path,
+                    offset: args.offset,
+                }
             }
             "glob" => {
                 let args: SearchArgs = parse(arguments)?;
@@ -304,13 +379,43 @@ impl Invocation {
         }
     }
 
+    /// Whether the call only reads files or searches them, so it may run beside other such
+    /// calls in one step. [`Invocation::access`] also counts `command_output` and
+    /// `command_stop` as reads, but they depend on, or change, a running process, so they stay
+    /// in call order.
+    pub fn is_file_read(&self) -> bool {
+        matches!(
+            self,
+            Invocation::ReadFile { .. }
+                | Invocation::ListDir { .. }
+                | Invocation::Glob { .. }
+                | Invocation::Grep { .. }
+        )
+    }
+
+    /// The call's arguments as JSON with the names the schema gives (`path`, not `file_path`),
+    /// for hooks; `None` for a tool whose arguments need no normalising.
+    pub fn hook_arguments(&self) -> Option<String> {
+        match self {
+            Invocation::ReadFile {
+                path,
+                offset,
+                limit,
+            } => Some(json!({"path": path, "offset": offset, "limit": limit}).to_string()),
+            Invocation::ListDir { path, offset } => {
+                Some(json!({"path": path, "offset": offset}).to_string())
+            }
+            _ => None,
+        }
+    }
+
     /// The path a file tool names, for rule patterns; `None` for commands and processes.
     pub fn path(&self) -> Option<&str> {
         match self {
             Invocation::ReadFile { path, .. }
             | Invocation::WriteFile { path, .. }
             | Invocation::EditFile { path, .. }
-            | Invocation::ListDir { path } => Some(path),
+            | Invocation::ListDir { path, .. } => Some(path),
             Invocation::Glob { scope, .. } | Invocation::Grep { scope, .. } => Some(&scope.path),
             Invocation::RunCommand { .. }
             | Invocation::CommandOutput { .. }
@@ -340,7 +445,7 @@ impl Invocation {
                 format!("write {path} ({} bytes)", content.len())
             }
             Invocation::EditFile { path, .. } => format!("edit {path}"),
-            Invocation::ListDir { path } => format!("list {path}"),
+            Invocation::ListDir { path, .. } => format!("list {path}"),
             Invocation::Glob { pattern, scope } => format!("find {pattern} in {}", scope.path),
             Invocation::Grep { query, scope } => {
                 format!("search {} for {}", scope.path, query.pattern)
@@ -357,8 +462,18 @@ impl Invocation {
     }
 
     pub async fn execute(&self, workspace: &Workspace) -> Result<String, ToolError> {
+        self.execute_in(workspace, None).await
+    }
+
+    /// Runs the call for an agent whose model has a context window of `window_tokens`, when
+    /// known; a `read_file` with no `limit` sizes its character budget from it.
+    pub async fn execute_in(
+        &self,
+        workspace: &Workspace,
+        window_tokens: Option<u64>,
+    ) -> Result<String, ToolError> {
         // An agent limited to local files runs no commands, whatever offered or approved the call.
-        if crate::profile::SHELL_TOOLS.contains(&self.tool_name())
+        if imperium_policy::SHELL_TOOLS.contains(&self.tool_name())
             && !workspace.profile().allows_shell()
         {
             return Err(ToolError::Invalid(
@@ -370,7 +485,7 @@ impl Invocation {
                 path,
                 offset,
                 limit,
-            } => files::read_file(workspace, path, *offset, *limit).await,
+            } => files::read_file_in(workspace, path, *offset, *limit, window_tokens).await,
             Invocation::WriteFile { path, content } => {
                 files::write_file(workspace, path, content).await
             }
@@ -378,8 +493,9 @@ impl Invocation {
                 path,
                 old_string,
                 new_string,
-            } => files::edit_file(workspace, path, old_string, new_string).await,
-            Invocation::ListDir { path } => files::list_dir(workspace, path).await,
+                replace_all,
+            } => files::edit_file(workspace, path, old_string, new_string, *replace_all).await,
+            Invocation::ListDir { path, offset } => files::list_dir(workspace, path, *offset).await,
             Invocation::Glob { pattern, scope } => {
                 let (workspace, pattern, scope) =
                     (workspace.clone(), pattern.clone(), scope.clone());
@@ -425,7 +541,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "read_file".into(),
-            description: "Read a UTF-8 text file. Lines are numbered; use offset (1-based line) and limit to page through large files.".into(),
+            description: "Read a text file (UTF-8, or UTF-16 with a byte order mark). Lines are numbered; returns up to 2000 lines unless limit is set; use offset (1-based line) and limit to read more.".into(),
             parameters: json!({"type": "object", "properties": {
                 "path": path, "offset": {"type": "integer"}, "limit": {"type": "integer"}
             }, "required": ["path"]}),
@@ -439,15 +555,16 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "edit_file".into(),
-            description: "Replace exactly one occurrence of old_string with new_string in a file. old_string must match exactly and be unique.".into(),
+            description: "Replace exactly one occurrence of old_string with new_string in a file. old_string must match exactly and be unique unless replace_all is true, which replaces every occurrence.".into(),
             parameters: json!({"type": "object", "properties": {
-                "path": path, "old_string": {"type": "string"}, "new_string": {"type": "string"}
+                "path": path, "old_string": {"type": "string"}, "new_string": {"type": "string"},
+                "replace_all": {"type": "boolean", "description": "Replace every occurrence of old_string instead of one; default false"}
             }, "required": ["path", "old_string", "new_string"]}),
         },
         ToolSpec {
             name: "list_dir".into(),
-            description: "List a directory's entries; directories end with /.".into(),
-            parameters: json!({"type": "object", "properties": {"path": path}, "required": ["path"]}),
+            description: "List a directory's entries (500 per call, page with offset); directories end with /.".into(),
+            parameters: json!({"type": "object", "properties": {"path": path, "offset": {"type": "integer"}}, "required": ["path"]}),
         },
         ToolSpec {
             name: "glob".into(),
@@ -504,6 +621,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn edit_file_takes_replace_all_as_a_flag_or_the_word_in_quotes() {
+        let flag = |value: &str| {
+            let arguments = format!(
+                r#"{{"path": "a", "old_string": "x", "new_string": "y", "replace_all": {value}}}"#
+            );
+            match Invocation::parse("edit_file", &arguments) {
+                Ok(Invocation::EditFile { replace_all, .. }) => Ok(replace_all),
+                Ok(_) => unreachable!(),
+                Err(error) => Err(error.to_string()),
+            }
+        };
+        assert_eq!(flag("true"), Ok(true));
+        assert_eq!(flag(r#""true""#), Ok(true));
+        assert_eq!(flag(r#""False""#), Ok(false));
+        assert_eq!(flag("null"), Ok(false));
+        assert!(flag(r#""yes""#).is_err());
+        assert!(flag("1").is_err());
+    }
+
+    #[test]
     fn every_spec_parses_into_an_invocation() {
         let samples = [
             ("read_file", r#"{"path":"a"}"#),
@@ -556,9 +693,100 @@ mod tests {
 
     fn path_of(name: &str, arguments: &str) -> String {
         match Invocation::parse(name, arguments).unwrap() {
-            Invocation::ReadFile { path, .. } | Invocation::ListDir { path } => path,
+            Invocation::ReadFile { path, .. } | Invocation::ListDir { path, .. } => path,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn read_file_accepts_the_argument_spellings_models_use() {
+        let read = |arguments: &str| match Invocation::parse("read_file", arguments).unwrap() {
+            Invocation::ReadFile {
+                path,
+                offset,
+                limit,
+            } => (path, offset, limit),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            read(r#"{"path":"a.rs","offset":"3","limit":10.0}"#),
+            ("a.rs".into(), Some(3), Some(10))
+        );
+        assert_eq!(
+            read(r#"{"file_path":"a.rs","offset":null,"limit":""}"#),
+            ("a.rs".into(), None, None)
+        );
+        assert_eq!(
+            read(r#"{"filename":"a.rs","offset":-1}"#),
+            ("a.rs".into(), None, None)
+        );
+        assert!(matches!(
+            Invocation::parse("read_file", r#"{"path":"a.rs","limit":"many"}"#),
+            Err(ToolError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn zero_means_not_given_and_a_doubled_path_is_a_clear_error() {
+        assert!(matches!(
+            Invocation::parse("read_file", r#"{"path":"a","offset":0,"limit":0}"#).unwrap(),
+            Invocation::ReadFile {
+                offset: None,
+                limit: None,
+                ..
+            }
+        ));
+        let Err(ToolError::Invalid(message)) =
+            Invocation::parse("read_file", r#"{"path":"a","file_path":"b"}"#)
+        else {
+            panic!("expected an invalid-arguments error");
+        };
+        assert!(message.contains("given twice"), "{message}");
+        let hooked = Invocation::parse("read_file", r#"{"file_path":"a.rs","limit":"2"}"#)
+            .unwrap()
+            .hook_arguments()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&hooked).unwrap(),
+            json!({"path": "a.rs", "offset": null, "limit": 2})
+        );
+    }
+
+    #[test]
+    fn list_dir_takes_an_optional_offset_and_old_calls_still_parse() {
+        assert!(matches!(
+            Invocation::parse("list_dir", r#"{"path":"src"}"#).unwrap(),
+            Invocation::ListDir { offset: None, .. }
+        ));
+        assert!(matches!(
+            Invocation::parse("list_dir", r#"{"path":"src","offset":"500"}"#).unwrap(),
+            Invocation::ListDir {
+                offset: Some(500),
+                ..
+            }
+        ));
+        let hooked = Invocation::parse("list_dir", r#"{"file_path":"src","offset":5}"#)
+            .unwrap()
+            .hook_arguments()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&hooked).unwrap(),
+            json!({"path": "src", "offset": 5})
+        );
+    }
+
+    #[test]
+    fn the_paging_tools_describe_their_caps_in_the_schema() {
+        let specs = specs();
+        let text = |name: &str| {
+            let spec = specs.iter().find(|spec| spec.name == name).unwrap();
+            format!("{} {}", spec.description, spec.parameters)
+        };
+        assert!(text("read_file").contains("2000 lines"));
+        assert!(text("list_dir").contains("500 per call"));
+        assert!(text("list_dir").contains("offset"));
+        assert!(text("glob").contains("Default 100"));
+        assert!(text("grep").contains("default 100"));
     }
 
     #[test]
@@ -595,12 +823,15 @@ mod tests {
     #[tokio::test]
     async fn a_workspace_limited_to_local_files_runs_no_commands_but_edits_files() {
         let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(dir.path())
-            .unwrap()
-            .with_profile(crate::AgentProfile::new(crate::ProfileRules {
-                local_files_only: true,
-                ..Default::default()
-            }));
+        let workspace =
+            Workspace::new(dir.path())
+                .unwrap()
+                .with_profile(imperium_policy::AgentProfile::new(
+                    imperium_policy::ProfileRules {
+                        local_files_only: true,
+                        ..Default::default()
+                    },
+                ));
         for (name, arguments) in [
             ("run_command", r#"{"command":"echo hi"}"#),
             ("run_command", r#"{"command":"echo hi","background":true}"#),

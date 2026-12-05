@@ -11,9 +11,8 @@ use axum::Router;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::post;
-use imperium_engine::{
-    AcquireFuture, Availability, LocalLease, LocalModels, ResolvedModel, Session, SessionConfig,
-};
+use imperium_api::{AcquireFuture, Availability, LocalLease, LocalModels};
+use imperium_engine::{ResolvedModel, Session, SessionConfig};
 use imperium_models::Endpoint;
 use imperium_protocol::session::{AgentEvent, SessionEvent};
 use imperium_tools::Workspace;
@@ -176,8 +175,19 @@ fn start(index: usize, local: Arc<dyn LocalModels>, dir: &std::path::Path) -> Se
         budget_gate: None,
         auto_compact: false,
         auto_compact_at: None,
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: imperium_config::HarnessSettings {
+            dereference: imperium_config::HarnessMode::Off,
+            state: imperium_config::HarnessMode::Off,
+            hints: imperium_config::HarnessMode::Off,
+            clarify: imperium_config::HarnessMode::Off,
+            ..Default::default()
+        },
         keep_agent_state: true,
         effort: Default::default(),
+        knowledge: Default::default(),
         journal_path: dir.join(".journal.jsonl"),
     })
     .unwrap()

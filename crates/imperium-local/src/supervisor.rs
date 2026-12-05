@@ -56,7 +56,9 @@ use imperium_api::{
     SuspendFuture, holder_session,
 };
 pub use imperium_config::{CPU_LANE_MAX_WAIT_S, CPU_LANE_SLOTS};
-use imperium_config::{LaneRow, LlamaCppSettings, LocalModelSettings, ModelLaunch, VllmSettings};
+use imperium_config::{
+    LaneRow, LlamaCppSettings, LocalModelSettings, ModelLaunch, NcmSettings, VllmSettings,
+};
 use tokio::sync::{Notify, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, broadcast};
 
 use crate::arbiter::{self, Decision, Outlook, Policy, Resident, Swaps, Use};
@@ -317,6 +319,11 @@ pub struct Runtimes {
     /// vLLM is supported on Linux (including WSL2); elsewhere Hugging Face models are listed
     /// but cannot be loaded.
     pub vllm_available: bool,
+    /// `runtime.ncm.*`, for NCM weight files.
+    pub ncm: NcmSettings,
+    /// Whether the approved `ncm-server` has CUDA; without it `device = "auto"` runs NCM models
+    /// on the CPU.
+    pub ncm_cuda: bool,
 }
 
 /// A loaded model as the status view shows it.
@@ -424,7 +431,7 @@ impl SlotTable {
     /// The free slot `holder` used last, if nobody has used it since; otherwise the one that
     /// has been free the longest, so the prompts most recently used survive the longest, and
     /// one kept for another holder's saved prompt only when no other is free.
-    fn take(&mut self, holder: &str) -> Option<u32> {
+    fn take(&mut self, holder: &str) -> Option<(u32, bool)> {
         let own = self
             .free
             .iter()
@@ -435,8 +442,12 @@ impl SlotTable {
                 .position(|&slot| !self.reserved[slot as usize])
         };
         let slot = self.free.remove(own.or_else(unreserved).unwrap_or(0))?;
+        // Its cells are the holder's own when it used the slot last and nothing replaced them
+        // since (a reserved slot waits for a restore, an erased one holds nobody's prompt).
+        let intact = self.last_holder[slot as usize].as_deref() == Some(holder)
+            && !self.reserved[slot as usize];
         self.reserved[slot as usize] = false;
-        Some(slot)
+        Some((slot, intact))
     }
 
     /// Takes the free slot holding `holder`'s prompt, if one does, to suspend it.
@@ -515,6 +526,9 @@ struct SlotPool {
     last_interactive: Mutex<Option<Instant>>,
     /// Whether leases carry a slot index the runtime accepts in requests.
     pins_slots: bool,
+    /// Whether every lease carries a `max_tokens`, because the server would otherwise generate
+    /// to the end of its context ([`RuntimeBackend::requires_max_tokens`]).
+    always_caps: bool,
     last_used: Mutex<Instant>,
     /// The supervisor's change signal, raised when a slot is released.
     changed: Arc<Notify>,
@@ -525,6 +539,7 @@ impl SlotPool {
         base_url: String,
         launch: &ModelLaunch,
         pins_slots: bool,
+        always_caps: bool,
         changed: Arc<Notify>,
     ) -> Arc<Self> {
         let slots = launch.slots;
@@ -542,6 +557,7 @@ impl SlotPool {
             held_interactive: AtomicU32::new(0),
             last_interactive: Mutex::new(None),
             pins_slots,
+            always_caps,
             last_used: Mutex::new(Instant::now()),
             changed,
         })
@@ -563,6 +579,33 @@ impl SlotPool {
     fn reservation(&self, request: &LocalRequest) -> Reservation {
         let whole = self.context.min(self.pool_tokens).max(1);
         let max_output_tokens = self.max_output_tokens.load(Ordering::SeqCst);
+        let reservation = self.pool_reservation(request, whole, max_output_tokens);
+        if !self.always_caps || reservation.max_tokens.is_some() {
+            return reservation;
+        }
+        // The server would generate to the end of its context: the cap is the output budget, or
+        // what is left of the context after the prompt when the reply is uncapped.
+        let room = whole
+            .saturating_sub(request.prompt_tokens.unwrap_or(0))
+            .max(1);
+        let cap = if !request.uncapped && max_output_tokens > 0 {
+            max_output_tokens.min(room)
+        } else {
+            room
+        };
+        Reservation {
+            max_tokens: Some(cap),
+            ..reservation
+        }
+    }
+
+    /// [`SlotPool::reservation`] as the token pool sizes it.
+    fn pool_reservation(
+        &self,
+        request: &LocalRequest,
+        whole: u32,
+        max_output_tokens: u32,
+    ) -> Reservation {
         match request.prompt_tokens {
             Some(prompt) if !request.uncapped && max_output_tokens > 0 => {
                 let reserve = prompt.saturating_add(max_output_tokens).min(whole);
@@ -587,13 +630,13 @@ impl SlotPool {
         granted: Granted,
         holder: &str,
         priority: Priority,
-    ) -> Result<LocalLease, String> {
+    ) -> Result<(LocalLease, bool), String> {
         let Granted {
             slot: permit,
             tokens,
             max_tokens,
         } = granted;
-        let index = lock(&self.table)
+        let (index, intact) = lock(&self.table)
             .take(holder)
             .ok_or("a slot permit was granted with no free slot")?;
         let interactive = priority == Priority::Interactive;
@@ -601,10 +644,10 @@ impl SlotPool {
             self.held_interactive.fetch_add(1, Ordering::SeqCst);
             *lock(&self.last_interactive) = Some(Instant::now());
         }
-        Ok(LocalLease::new(
+        let lease = LocalLease::new(
             self.base_url.clone(),
             self.pins_slots.then_some(index),
-            max_tokens.filter(|_| tokens.is_some()),
+            max_tokens.filter(|_| tokens.is_some() || self.always_caps),
             Slot {
                 pool: Arc::clone(self),
                 index,
@@ -613,7 +656,8 @@ impl SlotPool {
                 _permit: permit,
                 _tokens: tokens,
             },
-        ))
+        );
+        Ok((lease, intact))
     }
 
     /// Whether one of the user's own calls held a slot within `within`, or holds one now.
@@ -765,6 +809,7 @@ impl Loaded {
         Restore {
             server: Arc::clone(&self.server),
             key: self.key,
+            intact: false,
         }
     }
 }
@@ -773,6 +818,8 @@ impl Loaded {
 struct Restore {
     server: Arc<dyn Server>,
     key: Option<u64>,
+    /// The leased slot still held the holder's own cells.
+    intact: bool,
 }
 
 /// A call for a model, in arrival order.
@@ -942,12 +989,18 @@ struct User {
     working: u32,
     /// `await_tasks` calls in progress.
     waiting: u32,
+    /// Kept as a knowledge agent (docs/21-knowledge-agents.md): its slot is saved when the model
+    /// is swapped out or unloaded, and its saved file is trimmed after those of agents that
+    /// cannot come back. It counts nowhere else: it is not mid-turn and not asleep, so it pins
+    /// nothing and no yield or critic decision looks at it.
+    kept: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
 enum Mark {
     Working,
     Waiting,
+    Kept,
 }
 
 impl Presence {
@@ -965,6 +1018,7 @@ impl Presence {
             match mark {
                 Mark::Working => user.working += 1,
                 Mark::Waiting => user.waiting += 1,
+                Mark::Kept => user.kept += 1,
             }
         }
         changed.notify_waiters();
@@ -1029,8 +1083,9 @@ impl Drop for Present {
                 match self.mark {
                     Mark::Working => user.working = user.working.saturating_sub(1),
                     Mark::Waiting => user.waiting = user.waiting.saturating_sub(1),
+                    Mark::Kept => user.kept = user.kept.saturating_sub(1),
                 }
-                if user.working == 0 && user.waiting == 0 {
+                if user.working == 0 && user.waiting == 0 && user.kept == 0 {
                     users.remove(&self.holder);
                 }
             }
@@ -1098,6 +1153,23 @@ struct Load {
     why: Reason,
 }
 
+/// Something that holds memory beside the models and can give it back when a model needs the
+/// room (the supervised local whisper, [`crate::speech::SpeechServer`]).
+pub trait SideLoad: Send + Sync + fmt::Debug {
+    /// A model cannot load because of the memory this holds: release it as soon as it is not
+    /// in use, then lower the reservation ([`Supervisor::set_side_load`]) so waiting calls
+    /// plan again. Called on every look while the model waits, so it must be cheap to repeat.
+    fn yield_now(&self);
+}
+
+/// What is held beside the models ([`Supervisor::set_side_load`]).
+#[derive(Debug, Default)]
+struct Side {
+    vram_bytes: u64,
+    ram_bytes: u64,
+    yielder: Option<Weak<dyn SideLoad>>,
+}
+
 /// Supervises local model servers. Cheap to share: hand out `Arc<Supervisor>`.
 pub struct Supervisor {
     /// Replaced when the folders are scanned again, such as after a download.
@@ -1112,6 +1184,9 @@ pub struct Supervisor {
     start_budget: Budget,
     /// The budget loads are planned against now; the residency controller refreshes it.
     budget_now: Mutex<Budget>,
+    /// Memory held by something that is not a model (the local whisper) and who to ask to give
+    /// it back ([`Supervisor::set_side_load`]).
+    side: Mutex<Side>,
     /// Decides how to make room for a call ([`Supervisor::set_policy`]).
     policy: Mutex<Arc<dyn ResidencyPolicy>>,
     state: Mutex<State>,
@@ -1249,6 +1324,7 @@ impl Supervisor {
             launcher,
             start_budget: budget,
             budget_now: Mutex::new(budget),
+            side: Mutex::new(Side::default()),
             policy: Mutex::new(Arc::new(Standard)),
             state: Mutex::new(State::default()),
             presence: Arc::default(),
@@ -1284,7 +1360,90 @@ impl Supervisor {
     /// The memory loads are planned against now: measured when the supervisor started, and
     /// replaced by the residency controller's live readings ([`Action::SetBudget`]).
     pub fn budget(&self) -> Budget {
+        let raw = *lock(&self.budget_now);
+        let side = lock(&self.side);
+        Budget {
+            vram_bytes: raw.vram_bytes.saturating_sub(side.vram_bytes),
+            ram_bytes: raw.ram_bytes.saturating_sub(side.ram_bytes),
+            unified: raw.unified,
+        }
+    }
+
+    /// The budget before what [`Supervisor::set_side_load`] holds is taken from it: what the
+    /// residency controller's readings replace.
+    pub fn raw_budget(&self) -> Budget {
         *lock(&self.budget_now)
+    }
+
+    /// Memory held beside the models by something that is not one: `(vram, ram)` bytes. The
+    /// budget loads are planned against is smaller by that much, and a load that does not fit
+    /// only because of it asks the holder to give it back ([`SideLoad`]).
+    pub fn set_side_load(&self, vram_bytes: u64, ram_bytes: u64) {
+        {
+            let mut side = lock(&self.side);
+            if side.vram_bytes == vram_bytes && side.ram_bytes == ram_bytes {
+                return;
+            }
+            tracing::info!(
+                vram_mib = vram_bytes / MIB,
+                ram_mib = ram_bytes / MIB,
+                "memory held beside the local models changed"
+            );
+            side.vram_bytes = vram_bytes;
+            side.ram_bytes = ram_bytes;
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// Completes once no model is being loaded or swapped out.
+    pub async fn settled(&self) {
+        drop(self.swapping.lock().await);
+    }
+
+    /// What [`Supervisor::set_side_load`] holds now: `(vram, ram)` bytes.
+    pub fn side_load(&self) -> (u64, u64) {
+        let side = lock(&self.side);
+        (side.vram_bytes, side.ram_bytes)
+    }
+
+    /// Who is asked to give the side load back when a model needs the room.
+    pub fn set_side_yielder(&self, yielder: Weak<dyn SideLoad>) {
+        lock(&self.side).yielder = Some(yielder);
+    }
+
+    /// The holder of the side load, when a model that cannot load now would fit without it.
+    fn side_yielder_for(
+        &self,
+        decider: &dyn ResidencyPolicy,
+        ask: &LoadAsk<'_>,
+    ) -> Option<Arc<dyn SideLoad>> {
+        let (yielder, vram, ram) = {
+            let side = lock(&self.side);
+            if side.vram_bytes == 0 && side.ram_bytes == 0 {
+                return None;
+            }
+            (
+                side.yielder.as_ref()?.upgrade()?,
+                side.vram_bytes,
+                side.ram_bytes,
+            )
+        };
+        let wider = Budget {
+            vram_bytes: ask.budget.vram_bytes.saturating_add(vram),
+            ram_bytes: ask.budget.ram_bytes.saturating_add(ram),
+            unified: ask.budget.unified,
+        };
+        let retry = decider.decide(&LoadAsk {
+            model: ask.model,
+            holder: ask.holder,
+            priority: ask.priority,
+            place: ask.place,
+            budget: wider,
+            residents: ask.residents,
+            waited: ask.waited,
+            limits: ask.limits,
+        });
+        matches!(retry, Decision::Load { .. }).then_some(yielder)
     }
 
     /// The memory measured when the supervisor started. Context ceilings are sized against it,
@@ -1545,7 +1704,13 @@ impl Supervisor {
             .settings
             .launch_with(lock(&self.model_settings).get(id), lane);
         match self.model(id) {
-            Some(model) => self.sized(&model, &configured),
+            Some(model) => {
+                let configured = match self.backend(model.format) {
+                    Some(backend) => backend.adjust_launch(configured),
+                    None => configured,
+                };
+                self.sized(&model, &configured)
+            }
             None => configured,
         }
     }
@@ -1706,9 +1871,7 @@ impl Supervisor {
         let static_plan = Footprint::of(&model, &launch);
         let fixed = static_plan.weights_bytes + static_plan.overhead_bytes;
         let measured_fixed = measured.checked_sub(static_plan.kv_bytes)?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_secs());
+        let now = imperium_api::time::unix_secs();
         calibration.record(id, lane, fixed, measured_fixed, now)
     }
 
@@ -1965,6 +2128,37 @@ impl Supervisor {
         model: &LocalModel,
         launch: &ModelLaunch,
     ) -> (Footprint, Option<Placement>) {
+        self.plan_against(model, launch, self.budget())
+    }
+
+    /// What the configuration dialog shows for `model` configured with `configured`: the launch
+    /// sized for the model ([`Supervisor::sized`]), and the footprint and placement of that
+    /// launch with its KV pool at the ceiling it may grow to ([`ModelLaunch::pool_max`]), the
+    /// most the model may reserve, not the pool it starts with. A pool no setting fixes starts
+    /// small and grows as calls need more, so the figures do not creep up with use. Planned
+    /// against the memory measured at start ([`Supervisor::start_budget`]), the budget the
+    /// ceiling was sized against, so a pool that fits does not show as split between the GPU
+    /// and RAM because the live readings drifted.
+    pub fn config_estimate(
+        &self,
+        model: &LocalModel,
+        configured: &ModelLaunch,
+    ) -> (ModelLaunch, Footprint, Option<Placement>) {
+        let sized = self.sized(model, configured);
+        let at_max = ModelLaunch {
+            pool_tokens: sized.pool_max.max(sized.pool_tokens),
+            ..sized.clone()
+        };
+        let (footprint, placement) = self.plan_against(model, &at_max, self.start_budget);
+        (sized, footprint, placement)
+    }
+
+    fn plan_against(
+        &self,
+        model: &LocalModel,
+        launch: &ModelLaunch,
+        budget: Budget,
+    ) -> (Footprint, Option<Placement>) {
         let cpu = self.cpu_slots(&model.id).is_some();
         let drafting = self.drafting(model, launch, launch.pool_tokens);
         let footprint = drafted_footprint(
@@ -1976,9 +2170,9 @@ impl Supervisor {
         );
         let placement = self.backend(model.format).and_then(|backend| {
             if cpu {
-                backend.place_on_cpu(footprint, self.budget())
+                backend.place_on_cpu(footprint, budget)
             } else {
-                backend.place(footprint, self.budget())
+                backend.place(footprint, budget)
             }
         });
         (footprint, placement)
@@ -2267,6 +2461,9 @@ impl Supervisor {
         let model = self
             .model(id)
             .ok_or_else(|| format!("no local model {id:?} in models.folders"))?;
+        if let Some(problem) = &model.info.load_problem {
+            return Err(format!("local model {id} cannot load: {problem}").into());
+        }
         let ticket = self.ticket(id, priority);
         let lane = self.cpu_lane(id);
         let max_wait = Duration::from_secs(self.launch(id).max_wait_s);
@@ -2599,7 +2796,8 @@ impl Supervisor {
                             tokens,
                             max_tokens: reservation.max_tokens,
                         };
-                        Step::Leased(pool.lease(granted, holder, priority)?, restore)
+                        let (lease, intact) = pool.lease(granted, holder, priority)?;
+                        Step::Leased(lease, Restore { intact, ..restore })
                     }
                     Err(_) if priority == Priority::Interactive => {
                         Step::Queued(Queued::new(pool, tokens, &reservation))
@@ -2635,7 +2833,8 @@ impl Supervisor {
             state.set_admitted(seq, false);
             return Ok(None);
         };
-        Ok(Some((pool.lease(granted, holder, priority)?, restore)))
+        let (lease, intact) = pool.lease(granted, holder, priority)?;
+        Ok(Some((lease, Restore { intact, ..restore })))
     }
 
     /// Decides, with loads held for this call, whether to load `model` now and what to swap
@@ -2720,6 +2919,25 @@ impl Supervisor {
             })
         };
         let decision = ask(&residents);
+        // A model that does not fit only because of what is held beside the models (the local
+        // whisper) neither waits for room nor swaps another model out: the holder is asked to
+        // give the memory back, and the call plans again once it has.
+        if !matches!(decision, Decision::Load { .. }) {
+            let again = LoadAsk {
+                model: &model.id,
+                holder,
+                priority,
+                place: &place,
+                budget,
+                residents: &residents,
+                waited: ticket.since.elapsed(),
+                limits: policy,
+            };
+            if let Some(yielder) = self.side_yielder_for(&*decider, &again) {
+                yielder.yield_now();
+                return Ok(Plan::Wait { yielded: false });
+            }
+        }
         let (evict, placement, why) = match decision {
             Decision::TooBig => return Err(no_room()),
             Decision::SwapsOff => {
@@ -2979,6 +3197,7 @@ impl Supervisor {
             server.base_url().to_string(),
             &served,
             backend.slot_aware(),
+            backend.requires_max_tokens(),
             Arc::clone(&self.changed),
         );
         let restorable = key.map_or(0, |key| self.reserve_saved_slots(&pool, key));
@@ -2999,7 +3218,7 @@ impl Supervisor {
             tokens,
             max_tokens: reservation.max_tokens,
         };
-        let lease = pool.lease(granted, holder, priority)?;
+        let (lease, _) = pool.lease(granted, holder, priority)?;
         // Settings changed while it loaded: it serves this call, then restarts once free.
         let now = self.launch(&model.id);
         let stale = launch.restarts_for(&now);
@@ -3045,7 +3264,11 @@ impl Supervisor {
                 reason: if replaced { "swap" } else { "restore" },
             });
         }
-        let restore = Restore { server, key };
+        let restore = Restore {
+            server,
+            key,
+            intact: false,
+        };
         Ok(self.restore(&model.id, holder, lease, restore, cause).await)
     }
 
@@ -3323,6 +3546,152 @@ impl Supervisor {
         kept
     }
 
+    /// Saves `holder`'s slot on the loaded model `model` to disk and leaves its cells where
+    /// they are, for a knowledge agent whose fork just ended without a lease to save under (a
+    /// fork that was cancelled or failed): its prompt is then restorable if another agent takes
+    /// the slot. Best effort: a slot that is gone, or a model that is not loaded, is reported as a
+    /// failed move rather than skipped silently.
+    pub async fn save_kept_slot(&self, model: &str, holder: &str) -> bool {
+        let Some(files) = &self.slot_files else {
+            return false;
+        };
+        let action = Action::SaveSlot {
+            model: model.to_string(),
+            holder: holder.to_string(),
+        };
+        let found = {
+            let mut state = lock(&self.state);
+            let Some(entry) = state.loaded.get(model) else {
+                drop(state);
+                self.record(Move::failed(
+                    action,
+                    Reason::Kept,
+                    "the model is not loaded",
+                ));
+                return false;
+            };
+            let Some(key) = entry.key else {
+                drop(state);
+                self.record(Move::failed(
+                    action,
+                    Reason::Kept,
+                    "the model's slots cannot be saved",
+                ));
+                return false;
+            };
+            let taken = Arc::clone(&entry.pool.permits)
+                .try_acquire_owned()
+                .ok()
+                .and_then(|permit| {
+                    let slot = lock(&entry.pool.table).take_own(holder)?;
+                    Some((permit, slot))
+                });
+            let found = taken.map(|(permit, slot)| {
+                (
+                    Arc::clone(&entry.server),
+                    Arc::clone(&entry.pool),
+                    key,
+                    slot,
+                    permit,
+                )
+            });
+            if found.is_some() {
+                state.saving.insert((model.to_string(), holder.to_string()));
+            }
+            found
+        };
+        let Some((server, pool, key, slot, _permit)) = found else {
+            self.record(Move::failed(
+                action,
+                Reason::Kept,
+                "its slot was taken by another agent, or every slot is busy",
+            ));
+            return false;
+        };
+        let _saving = SavingMark {
+            supervisor: self,
+            model,
+            holder,
+        };
+        let saved = self
+            .write_kept(files, server.as_ref(), key, model, holder, slot)
+            .await;
+        // Its cells are untouched, so the slot is still the holder's prompt.
+        lock(&pool.table).give_back_suspended(slot, holder, false);
+        self.changed.notify_waiters();
+        saved
+    }
+
+    /// Saves `holder`'s slot `slot` on `model` while its lease on it is still held, so a call
+    /// queued for a slot cannot take it before the save; the cells stay.
+    pub async fn save_leased_slot(&self, model: &str, holder: &str, slot: u32) -> bool {
+        let Some(files) = &self.slot_files else {
+            return false;
+        };
+        let found = lock(&self.state)
+            .loaded
+            .get(model)
+            .and_then(|entry| Some((Arc::clone(&entry.server), entry.key?)));
+        let Some((server, key)) = found else {
+            self.record(Move::failed(
+                Action::SaveSlot {
+                    model: model.to_string(),
+                    holder: holder.to_string(),
+                },
+                Reason::Kept,
+                "the model is not loaded",
+            ));
+            return false;
+        };
+        self.write_kept(files, server.as_ref(), key, model, holder, slot)
+            .await
+    }
+
+    /// Writes a slot to its file and records it for `holder`; reports the move either way.
+    async fn write_kept(
+        &self,
+        files: &Mutex<SlotFiles>,
+        server: &dyn Server,
+        key: u64,
+        model: &str,
+        holder: &str,
+        slot: u32,
+    ) -> bool {
+        let action = Action::SaveSlot {
+            model: model.to_string(),
+            holder: holder.to_string(),
+        };
+        let started = Instant::now();
+        let present: HashSet<String> = lock(&self.presence.users).keys().cloned().collect();
+        let file = SlotFiles::file_name(key, holder);
+        let unrecorded = Forget { files, holder, key };
+        match server.save_slot(slot, &file).await {
+            Ok(saved) => {
+                lock(files).record(
+                    Saved {
+                        holder: holder.to_string(),
+                        key,
+                        slot,
+                        file,
+                        bytes: saved.bytes,
+                    },
+                    |other| present.contains(other),
+                );
+                unrecorded.keep();
+                self.record(
+                    Move::done(action, Reason::Kept)
+                        .took(started.elapsed().as_secs_f64(), saved.bytes),
+                );
+                true
+            }
+            Err(error) => {
+                tracing::warn!(%holder, slot, %error, "could not save a knowledge agent's slot");
+                self.record(Move::failed(action, Reason::Kept, error));
+                false
+            }
+        }
+    }
+
     /// Restores `holder`'s saved slot, if it has one for this server's model, into the slot it
     /// was just leased, before the lease is used.
     async fn restore(
@@ -3340,11 +3709,20 @@ impl Supervisor {
         let Some(saved) = lock(files).find(holder, key) else {
             return lease;
         };
+        // A knowledge agent's slot is restored only when its cells are gone: the slot it got
+        // still holds its prompt (a hot hit), so nothing is read and the file stays.
+        let kept = lock(&self.presence.users)
+            .get(holder)
+            .is_some_and(|user| user.kept > 0);
+        if kept && restore.intact {
+            return lease;
+        }
         // Cleared when the call's wait ends (see `Waiting`).
         lock(&self.waits).insert(holder.to_string(), LocalWait::RestoringContext);
         // It stays recorded while it is read, and is forgotten with its file once read, failed,
-        // or cancelled, so no file is left on disk outside the index.
-        let _forget = Forget { files, holder, key };
+        // or cancelled, so no file is left on disk outside the index. A kept holder's file
+        // outlives the restore: the next interference restores it again.
+        let forget = Forget { files, holder, key };
         let action = Action::RestoreSlot {
             model: model.to_string(),
             holder: holder.to_string(),
@@ -3356,6 +3734,9 @@ impl Supervisor {
                 self.record(
                     Move::done(action, cause).took(started.elapsed().as_secs_f64(), restored.bytes),
                 );
+                if kept {
+                    forget.keep();
+                }
             }
             Err(error) => {
                 tracing::warn!(%holder, slot, %error, "could not restore a saved slot; its prompt will be read again");
@@ -3750,6 +4131,58 @@ impl LocalModels for Supervisor {
             .enter(&self.changed, model, holder, Mark::Waiting)
     }
 
+    fn keep(&self, model: &str, holder: &str) -> LocalPresence {
+        self.presence
+            .enter(&self.changed, model, holder, Mark::Kept)
+    }
+
+    fn save_kept<'a>(&'a self, model: &'a str, holder: &'a str) -> SuspendFuture<'a> {
+        Box::pin(async move {
+            self.save_kept_slot(model, holder).await;
+        })
+    }
+
+    fn save_leased<'a>(&'a self, model: &'a str, holder: &'a str, slot: u32) -> ResumeFuture<'a> {
+        Box::pin(async move {
+            if self.save_leased_slot(model, holder, slot).await {
+                Ok(())
+            } else {
+                Err("the slot could not be saved".to_string())
+            }
+        })
+    }
+
+    fn drop_saved(&self, holder: &str) {
+        if let Some(files) = &self.slot_files {
+            lock(files).forget_holder(holder);
+        }
+    }
+
+    fn fork_fits(&self, _asker_model: &str, fork_model: &str) -> bool {
+        let state = lock(&self.state);
+        let Some(entry) = state.loaded.get(fork_model) else {
+            return false;
+        };
+        // The asker holds no slot while it waits: one free permit is enough, even on its own
+        // model.
+        entry.pool.permits.available_permits() >= 1
+    }
+
+    fn swap_cache_bytes(&self) -> Option<u64> {
+        self.slot_files
+            .as_ref()
+            .map(|files| lock(files).capacity_bytes())
+    }
+
+    fn kv_bytes_per_token(&self, id: &str) -> Option<u64> {
+        let model = self.model(id)?;
+        let launch = self.launch(id);
+        model.info.kv_bytes_per_token_kv(
+            crate::planner::cache_element_bytes(&launch.cache_type_k),
+            crate::planner::cache_element_bytes(&launch.cache_type_v),
+        )
+    }
+
     fn suspended(&self, holder: &str) -> bool {
         self.slot_files
             .as_ref()
@@ -3803,6 +4236,63 @@ impl LocalModels for Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A knowledge agent's `kept` mark is neither working nor waiting: the critic's placement
+    /// and the other session's "mid-turn" test look at those two only.
+    #[test]
+    fn a_kept_agent_counts_for_neither_the_critic_nor_the_working_sessions() {
+        let mut users: HashMap<String, User> = HashMap::new();
+        users.insert(
+            "mine/t1".into(),
+            User {
+                model: "m".into(),
+                kept: 1,
+                ..User::default()
+            },
+        );
+        assert!(!critic_may_have_gpu(&users, "mine"));
+        assert!(!other_session_working(&users, "theirs"));
+        // The same agent waiting is what the critic looks for, and working is what blocks it.
+        users.get_mut("mine/t1").unwrap().waiting = 1;
+        assert!(critic_may_have_gpu(&users, "mine"));
+        users.insert(
+            "theirs/t1".into(),
+            User {
+                model: "m".into(),
+                working: 1,
+                ..User::default()
+            },
+        );
+        assert!(!critic_may_have_gpu(&users, "mine"));
+        assert!(other_session_working(&users, "mine"));
+    }
+
+    #[test]
+    fn a_slot_is_intact_only_for_the_holder_that_used_it_last() {
+        let mut table = SlotTable::new(2);
+        let (slot, intact) = table.take("a").unwrap();
+        assert!(!intact, "nobody's prompt was there");
+        table.give_back(slot, "a");
+        let (again, intact) = table.take("a").unwrap();
+        assert_eq!((again, intact), (slot, true));
+        table.give_back(again, "a");
+        // Another holder takes the slot and the cells change hands.
+        let (other, _) = table.take("b").unwrap();
+        let (third, _) = table.take("c").unwrap();
+        table.give_back(other, "b");
+        table.give_back(third, "c");
+        let (_, intact) = table.take("a").unwrap();
+        assert!(!intact);
+        // Reserved for a restore, or erased: not intact either.
+        let mut table = SlotTable::new(1);
+        assert!(table.reserve(0, "a"));
+        assert!(!table.take("a").unwrap().1);
+        table.give_back(0, "a");
+        let slot = table.take_own("a").unwrap();
+        table.give_back_suspended(slot, "a", true);
+        assert!(!table.take("a").unwrap().1);
+    }
+
     use crate::backend::{LlamaCpp, Vllm};
     use crate::gguf::GgufInfo;
     use crate::hardware::Gpu;
@@ -3915,6 +4405,7 @@ mod tests {
             find_existing: true,
             auto_install: false,
             update_external: "off".into(),
+            check_updates: false,
             idle_unload_s: 900,
             context: 4096.into(),
             parallel: 2,
@@ -4398,6 +4889,96 @@ mod tests {
             )
         );
         assert_eq!(launched[1].0, "llamacpp");
+    }
+
+    fn ncm_model(id: &str) -> LocalModel {
+        LocalModel {
+            id: id.into(),
+            path: PathBuf::from(format!("{id}.safetensors")),
+            parts: 1,
+            size_bytes: GIB / 2,
+            info: GgufInfo {
+                architecture: Some("ncm".into()),
+                context_length: Some(crate::ncm::NCM_MAX_CONTEXT),
+                ncm: Some(crate::ncm::NcmShape {
+                    arch: crate::ncm::NcmArch::Ncm,
+                    vocab_size: 32000,
+                    layers: 16,
+                    width: 1024,
+                    k: 4,
+                    quant: None,
+                }),
+                ..GgufInfo::default()
+            },
+            mmproj: None,
+            repo: None,
+            format: Format::NcmSafetensors,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ncm_model_is_served_by_one_ncm_server_with_one_slot_and_capped_replies() {
+        let launcher = Arc::new(FakeLauncher::default());
+        let supervisor = Supervisor::start(
+            vec![ncm_model("princeps"), model("gguf", 2)],
+            settings(),
+            Runtimes {
+                ncm_cuda: true,
+                ..Runtimes::default()
+            },
+            &hardware(),
+            launcher.clone(),
+        );
+        assert_eq!(supervisor.availability("princeps"), Availability::Fits);
+        let first = supervisor.acquire("princeps", "emperor").await.unwrap();
+        // ncm-server generates to the end of its context without a cap, and has no slots to pin.
+        assert!(first.max_tokens.is_some());
+        assert_eq!(first.slot, None);
+        // One request at a time: a second caller (another profile) queues in Imperium.
+        let waiting = tokio::time::timeout(
+            Duration::from_millis(200),
+            supervisor.acquire("princeps", "consul"),
+        )
+        .await;
+        assert!(waiting.is_err(), "a second call got the only slot");
+        drop(first);
+        let second = supervisor.acquire("princeps", "consul").await.unwrap();
+        assert!(second.max_tokens.is_some());
+        drop(second);
+        let launched = lock(&launcher.launched);
+        assert_eq!(launched.len(), 1, "{launched:?}");
+        let (runtime, args) = &launched[0];
+        assert_eq!(runtime, backend::NCM);
+        for pair in [
+            ["--host", "127.0.0.1"],
+            ["--parallel", "1"],
+            ["--alias", "princeps"],
+            ["--device", "cuda"],
+            ["--ctx-size", "4096"],
+        ] {
+            assert!(args.windows(2).any(|w| w == pair), "{pair:?} in {args:?}");
+        }
+        // llama.cpp's global extra arguments are not passed to ncm-server.
+        assert!(!args.iter().any(|arg| arg == "--kv-unified"), "{args:?}");
+    }
+
+    #[tokio::test]
+    async fn an_ncm_file_with_a_problem_is_listed_but_never_launched() {
+        let launcher = Arc::new(FakeLauncher::default());
+        let mut broken = ncm_model("broken");
+        broken.info.ncm = None;
+        broken.info.load_problem = Some("its header is too large to read".into());
+        let supervisor = Supervisor::start(
+            vec![broken],
+            settings(),
+            Runtimes::default(),
+            &hardware(),
+            launcher.clone(),
+        );
+        assert_eq!(supervisor.models().len(), 1);
+        let error = supervisor.acquire("broken", "a").await.unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
+        assert!(lock(&launcher.launched).is_empty());
     }
 
     #[tokio::test]
@@ -5051,6 +5632,35 @@ mod tests {
             .into_iter()
             .find(|m| m.id == "main")
             .unwrap()
+    }
+
+    #[test]
+    fn the_dialog_estimate_is_for_the_pool_at_its_ceiling() {
+        let mut llama = settings();
+        llama.context = 32_768.into();
+        let supervisor = Supervisor::start(
+            vec![model("main", 2)],
+            llama.clone(),
+            Runtimes::default(),
+            &big_machine(),
+            Arc::new(FakeLauncher::default()),
+        );
+        let main = the_main(&supervisor);
+        let (sized, footprint, _) = supervisor.config_estimate(&main, &llama.launch("main", None));
+        assert!(
+            sized.pool_max > sized.pool_tokens,
+            "the pool starts below its ceiling ({} < {})",
+            sized.pool_tokens,
+            sized.pool_max
+        );
+        let per_token = main
+            .info
+            .kv_bytes_per_token_kv(
+                crate::planner::cache_element_bytes("f16"),
+                crate::planner::cache_element_bytes("f16"),
+            )
+            .unwrap();
+        assert_eq!(footprint.kv_bytes, per_token * u64::from(sized.pool_max));
     }
 
     #[tokio::test]

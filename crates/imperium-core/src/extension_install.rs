@@ -1,23 +1,25 @@
 //! Installing and removing skills, plugins, and UI mods in the user's config folder, as agents
-//! do with `install_extension` and `uninstall_extension` (roadmap item 22).
+//! do with `install_extension` and `uninstall_extension`.
 //!
 //! An install fetches the source (a `git clone` of a URL, or a copy of a local folder) into a
 //! staging folder beside the target, checks that it is the kind it claims to be, writes where it
 //! came from to `.imperium-source.json` inside it, and moves it into place. Nothing in it runs:
 //! no install script, no build, no hook. Git clones no submodules, skips Git LFS downloads, and
 //! refuses the `ext::` transport; copies skip symbolic links and `.git`. Skills and plugins are
-//! then listed for agents and load on first use; a plugin with hooks or MCP servers is added to
-//! `extensions.disabled_plugins` so neither its hooks nor its servers (which `activate_plugin`
-//! would start unasked) run until the user turns it on in Connectors, and a mod installed by an
-//! agent shows only after the user turns it on in the desktop app. Whatever the user turns on,
-//! `${VAR}` in an agent-installed plugin's `.mcp.json` never reads the daemon's environment
-//! (see `imperium_extensions::plugins`).
+//! then withheld, not listed or loaded, until the user approves them in the desktop app (an
+//! install is itself asked about every time, in every permission mode, so it never happens
+//! unasked). A plugin with hooks or MCP servers is also added to `extensions.disabled_plugins`,
+//! so neither its hooks nor its servers (which `activate_plugin` would start unasked) run until
+//! then. A mod installed by an agent shows only after the user turns it on in the desktop app.
+//! Whatever the user turns on, `${VAR}` in an agent-installed plugin's `.mcp.json` never reads
+//! the daemon's environment (see `imperium_extensions::plugins`).
 //!
 //! An uninstall moves the folder aside to `<data>/config-trash/`, so undoing it puts it back.
 
+use imperium_api::time::unix_ms;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use imperium_protocol::methods::InstallSource;
 
@@ -119,6 +121,20 @@ impl Source {
     }
 }
 
+/// `source` as a marketplace plugin id (`name@marketplace`), when it is one: not a URL, not
+/// scp-like (no `:`) and no path separator, so `./x@y` is a path. Whether such a marketplace is
+/// added, and so whether it wins over a folder of that spelling, is the caller's to decide.
+pub(crate) fn marketplace_id(source: &str) -> Option<String> {
+    let source = source.trim();
+    let (name, market) = source.rsplit_once('@')?;
+    let plain = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && !part.contains(|c: char| c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '~'))
+    };
+    (plain(name) && plain(market) && !name.contains('@')).then(|| source.to_string())
+}
+
 /// `user@host:path` (git's scp-like syntax), but not a Windows drive (`C:\...`).
 fn is_scp_like(source: &str) -> bool {
     let Some((host, path)) = source.split_once(':') else {
@@ -127,6 +143,8 @@ fn is_scp_like(source: &str) -> bool {
     host.contains('@') && !host.contains(['/', '\\']) && !path.is_empty()
 }
 
+/// The home folder for `~` in an install source: one variable chosen by the OS (`USERPROFILE` on
+/// Windows, `HOME` elsewhere), with no fallback and no check for an empty value.
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
 }
@@ -152,15 +170,10 @@ pub(crate) struct Installed {
     pub source: InstallSource,
     /// A plugin with hooks or MCP servers, added to `extensions.disabled_plugins`.
     pub disabled: bool,
+    /// For a plugin: the content hash of its installed folder, which its record holds.
+    pub sha256: Option<String>,
     /// What the agent and the user are told about it.
     pub notes: Vec<String>,
-}
-
-pub(crate) fn unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
 }
 
 /// Installs `request` into the config folder.
@@ -178,6 +191,13 @@ pub(crate) async fn install(
         .transpose()?;
     if request.revision.is_some() && matches!(request.source, Source::Path(_)) {
         return Err("revision applies to a git source only".into());
+    }
+    if request.kind == ExtensionKind::Plugin {
+        // The install is recorded (origin `agent`), and a record can be written only after the
+        // first-start migration: run it now if the daemon start could not, and refuse here
+        // rather than leave an installed folder with no record.
+        state.migrate_plugins();
+        crate::plugin_records::writable(state.paths())?;
     }
     let staging_root = config_dir.join(".staging");
     let staging = staging_root.join(format!("install-{}-{}", std::process::id(), unix_ms()));
@@ -231,6 +251,7 @@ async fn install_in(
             .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
     }
     let mut disabled = false;
+    let mut newly_disabled = false;
     if request.kind == ExtensionKind::Plugin && (hooks > 0 || servers > 0) {
         let has = match (hooks, servers) {
             (0, servers) => format!("{servers} MCP server(s), which would run its code"),
@@ -259,19 +280,51 @@ async fn install_in(
             return Err(error);
         }
         disabled = true;
+        newly_disabled = !was_listed;
         notes.push(format!(
             "It has {has}, so it is installed turned off and activate_plugin cannot start it; \
-             only the user can turn it on, in Connectors."
+             it is withheld, with its skills, commands and agents, until the user approves \
+             it in the Imperium desktop app (Plugins, Installed)."
         ));
     } else {
         move_tree(&out, &dest)?;
     }
+    let mut sha256 = None;
+    if request.kind == ExtensionKind::Plugin {
+        match record_plugin(state, &dest, &source) {
+            Ok(hash) => sha256 = Some(hash),
+            Err(error) => {
+                remove_tree(&dest);
+                if newly_disabled && let Err(undo) = set_plugin_disabled(state, &name, false) {
+                    tracing::warn!(%undo, "could not take a plugin that failed to install off extensions.disabled_plugins");
+                }
+                return Err(error);
+            }
+        }
+    }
+    if request.kind == ExtensionKind::Skill {
+        // Recorded with no approval: an agent cannot approve, so the load-time gate withholds it.
+        if let Err(error) = crate::skill_records::record_install(
+            state.paths(),
+            &dest,
+            &name,
+            Some(source.location.clone()),
+            source.revision.clone(),
+        ) {
+            remove_tree(&dest);
+            return Err(error);
+        }
+    }
     match request.kind {
         ExtensionKind::Skill => notes.push(format!(
-            "Agents see it in the skill index of new sessions and load it with load_skill {name}."
+            "The skill {name} is withheld: no session lists or loads it until the user approves it \
+             in the Imperium desktop app (Plugins, Installed). Tell the user it is waiting there."
         )),
-        ExtensionKind::Plugin if !disabled => notes
-            .push("New sessions list its skills and commands; it has no hooks or servers.".into()),
+        ExtensionKind::Plugin if !disabled => notes.push(
+            "It is withheld, with its skills, commands and agents, until the user approves it in \
+             the Imperium desktop app (Plugins, Installed); tell the user it is waiting there."
+                .into(),
+        ),
         ExtensionKind::Mod => {
             notes.push("Its panels show only after the user turns it on in Settings → Mods.".into())
         }
@@ -283,8 +336,42 @@ async fn install_in(
         path: dest,
         source,
         disabled,
+        sha256,
         notes,
     })
+}
+
+/// Records an agent-installed plugin (`origin = agent`, no approval: an agent cannot approve) with
+/// the hash and run summary the load-time gate will compute. Returns the hash.
+fn record_plugin(
+    state: &DaemonState,
+    dest: &Path,
+    source: &InstallSource,
+) -> Result<String, String> {
+    use crate::plugin_records::{self, Origin, Record};
+    let seen = plugin_records::measure(dest)?;
+    if let Some(link) = seen.link {
+        return Err(format!(
+            "the plugin holds a link at {link}, which is not installed"
+        ));
+    }
+    let plugin = plugin_records::parse(dest)
+        .ok_or("the installed folder holds no plugin that can be read")?;
+    plugin_records::add_record(
+        state.paths(),
+        dest,
+        Record {
+            name: plugin.name.clone(),
+            origin: Origin::Agent,
+            id: None,
+            source: Some(source.location.clone()),
+            commit: source.revision.clone(),
+            hash: seen.hash.clone(),
+            runs: imperium_extensions::plugins::runs(&plugin).digest(),
+            approval: None,
+        },
+    )?;
+    Ok(seen.hash)
 }
 
 /// What [`fetch`] left in the staging folder.
@@ -440,6 +527,7 @@ fn inspect(
             let (plugins, problems) = imperium_extensions::plugins::discover(
                 &[dir.to_path_buf()],
                 Duration::from_secs(60),
+                &[],
             );
             let plugin = plugins
                 .into_iter()
@@ -494,6 +582,8 @@ pub(crate) fn check_name(name: &str) -> Result<String, String> {
     let ok = !name.is_empty()
         && name.len() <= 64
         && !name.starts_with('.')
+        // Windows drops a trailing dot: `foo.` would be the folder `foo`.
+        && !name.ends_with('.')
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
@@ -501,12 +591,12 @@ pub(crate) fn check_name(name: &str) -> Result<String, String> {
         Ok(name.to_string())
     } else {
         Err(format!(
-            "the name {name:?} cannot be installed: use 1-64 letters, digits, '.', '_' or '-'"
+            "the name {name:?} cannot be installed: use 1-64 letters, digits, '.', '_' or '-', not starting or ending with a dot"
         ))
     }
 }
 
-fn display_path(path: &Path) -> String {
+pub(crate) fn display_path(path: &Path) -> String {
     let text = path.display().to_string();
     // `canonicalize` gives `\\?\C:\...` on Windows.
     text.strip_prefix(r"\\?\")
@@ -515,7 +605,11 @@ fn display_path(path: &Path) -> String {
 
 /// Clones `url` into `dest` and returns the commit checked out. A shallow clone of the default
 /// branch, or of `revision` when it names a branch or tag; a full clone for a commit.
-async fn git_fetch(url: &str, revision: Option<&str>, dest: &Path) -> Result<String, String> {
+pub(crate) async fn git_fetch(
+    url: &str,
+    revision: Option<&str>,
+    dest: &Path,
+) -> Result<String, String> {
     if let Some(revision) = revision
         && (revision.starts_with('-') || revision.trim().is_empty())
     {
@@ -547,6 +641,8 @@ async fn git(dir: Option<&Path>, args: &[&str]) -> Result<String, String> {
             "protocol.ext.allow=never",
             "-c",
             "core.symlinks=false",
+            "-c",
+            "submodule.recurse=false",
         ])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -721,10 +817,25 @@ pub(crate) fn find_installed(
 ) -> Result<PathBuf, String> {
     let name = name.trim();
     let dir = kind.dir(config_dir);
+    // Plugin names compare ignoring letter case, as they do on Windows and macOS folders.
+    let same = |a: &str, b: &str| {
+        if kind == ExtensionKind::Plugin {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
     if check_name(name).is_ok() {
         let direct = dir.join(name);
         if marker(kind, &direct) {
             return Ok(direct);
+        }
+        if kind == ExtensionKind::Plugin {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                if same(&entry.file_name().to_string_lossy(), name) && marker(kind, &entry.path()) {
+                    return Ok(entry.path());
+                }
+            }
         }
     }
     for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -744,6 +855,7 @@ pub(crate) fn find_installed(
             ExtensionKind::Plugin => imperium_extensions::plugins::discover(
                 std::slice::from_ref(&path),
                 Duration::from_secs(60),
+                &[],
             )
             .0
             .into_iter()
@@ -751,7 +863,7 @@ pub(crate) fn find_installed(
             .map(|plugin| plugin.name),
             ExtensionKind::Mod => crate::mods::load(&path, false).ok().map(|info| info.id),
         };
-        if found.as_deref() == Some(name) {
+        if found.as_deref().is_some_and(|found| same(found, name)) {
             return Ok(path);
         }
     }
@@ -804,9 +916,34 @@ mod tests {
     }
 
     #[test]
+    fn a_marketplace_plugin_id_is_told_from_a_url_a_path_and_a_folder() {
+        let id = |source: &str| marketplace_id(source);
+        assert_eq!(id("y@fixture").as_deref(), Some("y@fixture"));
+        assert_eq!(id("  y@fixture ").as_deref(), Some("y@fixture"));
+        // Written as a path, it is a folder.
+        assert_eq!(id("./x@fixture"), None);
+        assert_eq!(id("/x@fixture"), None);
+        for other in [
+            "git@github.com:a/b.git",
+            "https://user@host/a",
+            "a/b@c",
+            "~/b@c",
+            "C:\\x@y",
+            "-x@y",
+            "@fixture",
+            "x@",
+            "a@b@c",
+            "x @y",
+            "plain",
+        ] {
+            assert_eq!(id(other), None, "{other}");
+        }
+    }
+
+    #[test]
     fn names_and_subfolders_are_checked() {
         assert!(check_name("pdf-tools_1.0").is_ok());
-        for bad in ["", ".hidden", "a/b", "a\\b", "..", "x y"] {
+        for bad in ["", ".hidden", "a/b", "a\\b", "..", "x y", "foo.", "foo.."] {
             assert!(check_name(bad).is_err(), "{bad}");
         }
         assert_eq!(check_subdir("skills/pdf/").unwrap(), "skills/pdf");

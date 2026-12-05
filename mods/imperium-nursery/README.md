@@ -30,9 +30,10 @@ transcript text.
   playing `jumping` or `failed`. Each pet hears only its own agent's events.
 - **Nursery** (panel `nursery`, left column): one room with three kinds of pets.
   - **Your pet** is always there and cannot be taken out. Choose it with the *Your pet* select
-    (any installed pet; the first one is the default, stored as `resident`). It reacts to every
-    unarchived session's activity combined (working while any session works, waiting while any
-    asks for permission), as the old single pet panel did.
+    (any installed pet; the first one is the default, stored as `resident`). It follows only the
+    session selected in the app (working while it works, waiting while it asks for permission),
+    and is idle when none is selected. Other sessions never move it, and no session's activity
+    moves another session's pet; the pets only share the room, where they may still play together.
   - **One pet per unarchived session** (not for persistent agent sessions), labelled with the session title, with a badge for its
     working subagents. It hears all of its session's events, so a subagent that needs you makes
     it show `alert`. A new session's pet pops in; archiving the session makes its pet walk out
@@ -43,7 +44,7 @@ transcript text.
     and fidget, fall asleep after a minute, and play `petted` when clicked. Who is there is
     kept across restarts (the `residents` storage key, as in the former My nursery).
 
-Clicking a pet pats it; every pet is also a focusable button, so the keyboard works too.
+Clicking a pet pats it. Press and drag to pick a pet up and carry it anywhere in the room (it stays inside the walls; releasing drops it there and it roams on from that spot); mouse, touch and pen all work. Every pet is also a focusable button, so the keyboard works too: the arrow keys nudge it (shift for a bigger step).
 
 ## One shared room
 
@@ -86,6 +87,23 @@ does not draw an animation falls back along its chain (a pet without walk strips
 instead, one without `celebrating` jumps). With `prefers-reduced-motion` nothing moves and
 nothing plays. The **Play** checkbox next to the Pets select (stored as `play`, on by
 default) turns it off.
+
+## Roaming and WebAssembly behaviours
+
+The **Roaming** select (stored as `behaviour`) chooses how free pets move: **Built-in** (walk to a
+spot, pause, repeat) or **Wander (WebAssembly)**, a bundled example behaviour that picks a
+heading, walks it for a few seconds, sometimes rests, sometimes waves or jumps, and turns back at
+the room's edges. Each pet gets its own instance, seeded from its key, ticked four times a second.
+Pets at work, in a play, or leaving are not steered. If the host refuses the module or stops it
+(a trap, a slow tick, an invalid answer) that pet goes back to the built-in roaming, and
+Settings → Mods says so.
+
+The behaviour is source, not a stored binary: `src/behaviour/wander.ts` assembles the module with
+the tiny assembler in `src/behaviour/asm.ts`, the same bytes every time. The rules a module must
+follow (no loops or recursion, 32-bit integers only, one import, capped memory), the memory
+layout and the limits are in
+[docs/06](../../docs/06-extensibility.md#webassembly-pet-behaviours-implemented). `ctx.behaviours`
+needs no permission.
 
 ## Which pet an agent gets
 

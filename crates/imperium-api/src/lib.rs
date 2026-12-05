@@ -2,16 +2,23 @@
 //! vocabulary without depending on its implementation. This crate depends on no other
 //! Imperium crate; everything else may depend on it.
 
+#![warn(unreachable_pub)]
+
 mod chat;
+pub mod cloud_host;
 mod effort;
+pub mod encoding;
+pub mod framing;
+pub mod fs;
 mod load;
 mod local;
 pub mod markdown;
 mod permissions;
 mod pricing;
+pub mod time;
 mod tools;
 
-pub use chat::{ChatMessage, FunctionCall, ToolCall, ToolSpec, Usage};
+pub use chat::{BillingCurrency, Charged, ChatMessage, FunctionCall, ToolCall, ToolSpec, Usage};
 pub use effort::{Effort, UnknownEffort, reasoning_by_name, reasoning_from_tags, template_reasons};
 pub use load::{Load, LoadView};
 pub use local::{
@@ -24,6 +31,7 @@ pub use permissions::{
 };
 pub use pricing::Pricing;
 pub use tools::{
-    StartFuture, ToolCheck, ToolContext, ToolEvent, ToolFuture, ToolGroup, ToolProvider,
-    parse_arguments, truncate_chars,
+    BrowserTabView, Sampler, SamplingFuture, SamplingMessage, SamplingReply, SamplingRequest,
+    StartFuture, ToolCheck, ToolContext, ToolEvent, ToolFuture, ToolGroup, ToolProvider, mask_keys,
+    mask_keys_in_window, parse_arguments, truncate_chars,
 };

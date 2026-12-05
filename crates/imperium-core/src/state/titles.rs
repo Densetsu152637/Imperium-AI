@@ -11,15 +11,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use imperium_api::ChatMessage;
-use imperium_engine::{
-    AcquireError, Availability, ChatClients, ChatRequest, Endpoint, LocalModels, LocalRequest,
-    Priority, ResolvedModel, Session,
-};
+use imperium_api::{AcquireError, Availability, LocalModels, LocalRequest, Priority};
+use imperium_engine::{ChatClients, ChatRequest, Endpoint, ResolvedModel, Session};
 use imperium_protocol::methods::SESSION_UPDATED;
 use imperium_protocol::session::{AgentEvent, ROOT_AGENT, SessionEvent};
 use tokio::sync::broadcast;
 
-use super::DaemonState;
+use super::{DaemonState, write_meta};
 
 /// Words a title has at most; a model's longer answer is cut.
 const MAX_WORDS: usize = 6;
@@ -90,7 +88,7 @@ impl DaemonState {
             serde_json::from_str(&text).map_err(std::io::Error::other)?;
         meta["title"] = title.into();
         meta["title_by_user"] = (by_user && title.is_some()).into();
-        std::fs::write(&path, meta.to_string())
+        write_meta(&path, &meta.to_string())
     }
 
     /// The local runtime, as models are asked through it.
@@ -117,7 +115,9 @@ impl DaemonState {
         }
         let own = session
             .model()
-            .and_then(|spec| self.resolve_model(Some(&spec)).ok());
+            // A model the user switched off (a resumed or running session may still be on one)
+            // is not asked for a title.
+            .and_then(|spec| self.resolve_usable_model(Some(&spec)).ok());
         let local = self.local_models_handle();
         let loaded = |model: &ResolvedModel| {
             model.local
@@ -165,9 +165,7 @@ pub(super) fn watch(
                         message = Some(text);
                     }
                 }
-                SessionEvent::TextDelta { text } if reply.len() < EXCHANGE_CHARS => {
-                    reply.push_str(&text);
-                }
+                SessionEvent::TextDelta { .. } => collect_reply(&mut reply, event.event),
                 SessionEvent::TurnCompleted { .. } | SessionEvent::TurnFailed { .. } => break,
                 _ => {}
             }
@@ -187,6 +185,16 @@ pub(super) fn watch(
             tracing::warn!(session = %session_id, %error, "could not record the session's title");
         }
     });
+}
+
+/// Adds the reply text of `event` to what a title is written from: the reply only, never a
+/// model's reasoning (`thinking_delta`), which is display-only.
+fn collect_reply(reply: &mut String, event: SessionEvent) {
+    if let SessionEvent::TextDelta { text } = event
+        && reply.len() < EXCHANGE_CHARS
+    {
+        reply.push_str(&text);
+    }
 }
 
 /// A title written by a model, when one costs nothing to ask and answers sensibly.
@@ -213,6 +221,12 @@ async fn generate(
             images: Vec::new(),
         },
     ];
+    // A used-up budget stops a paid title call before it is made.
+    if model.kind == imperium_config::IMPERIUM_KIND
+        && !crate::budgets::stops_for(state, None, Some(&model.spec)).is_empty()
+    {
+        return None;
+    }
     let holder = format!("{session_id}:title");
     let call = async {
         let (endpoint, lease) = if model.local {
@@ -267,6 +281,34 @@ async fn generate(
         };
         let completion = client.stream(request, &mut |_| {}).await;
         drop(lease);
+        // A title on an Imperium Cloud model is a charged call: it is booked like the
+        // session's own calls, and a used-up budget stops it before it is made (above).
+        if model.kind == imperium_config::IMPERIUM_KIND {
+            let (usage, unknown) = match &completion {
+                Ok(done) => (done.usage.unwrap_or_default(), false),
+                Err(error) => (
+                    imperium_api::Usage {
+                        charged: error.charged(),
+                        ..imperium_api::Usage::default()
+                    },
+                    error.cost_unknown(),
+                ),
+            };
+            if usage.charged.is_some() || unknown || usage.prompt_tokens > 0 {
+                crate::budgets::record(
+                    state,
+                    &crate::budgets::CallUsage {
+                        environment_id: None,
+                        source: state.budgets().source_of(session_id),
+                        spec: model.spec.clone(),
+                        tokens: usage.prompt_tokens.saturating_add(usage.completion_tokens),
+                        cost_usd: usage.cost(None),
+                        currency: usage.charged.map(|c| c.currency.code().to_string()),
+                    },
+                    Some(session_id),
+                );
+            }
+        }
         match completion {
             Ok(completion) => Some(completion.text),
             Err(error) => {
@@ -359,6 +401,24 @@ mod tests {
         );
         assert_eq!(from_first_message("hello?"), "Hello");
         assert_eq!(from_first_message("   "), "");
+    }
+
+    #[test]
+    fn the_reply_a_title_is_written_from_leaves_reasoning_out() {
+        let mut reply = String::new();
+        for event in [
+            SessionEvent::ThinkingDelta {
+                text: "zanzibar deliberation".into(),
+                at_ms: None,
+            },
+            SessionEvent::ThinkingFinished { duration_ms: 5 },
+            SessionEvent::TextDelta {
+                text: "Fixed it.".into(),
+            },
+        ] {
+            collect_reply(&mut reply, event);
+        }
+        assert_eq!(reply, "Fixed it.");
     }
 
     #[test]

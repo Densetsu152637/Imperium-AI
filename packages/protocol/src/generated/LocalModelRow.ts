@@ -19,9 +19,9 @@ alias: string | null,
  */
 reasoning: boolean, 
 /**
- * `llamacpp` for GGUF files, `vllm` for Hugging Face folders.
+ * `llamacpp` for GGUF files, `vllm` for Hugging Face folders, `ncm` for NCM safetensors.
  */
-runtime: "llamacpp" | "vllm", path: string, 
+runtime: "llamacpp" | "vllm" | "ncm", path: string, 
 /**
  * The repository it came from, such as `unsloth/Qwen3-8B-GGUF`, from the Hugging Face
  * cache or the `<publisher>/<repo>` folders above the file.
@@ -96,4 +96,16 @@ pool_tokens: number,
 /**
  * Of those, tokens reserved by calls running now.
  */
-pool_reserved_tokens: number, };
+pool_reserved_tokens: number, 
+/**
+ * False when the model may not be used: the user switched it off ("Use this model" in the
+ * model configuration dialog, `models.disabled`), or local models are off
+ * (`models.local.enabled`, see [`LocalModelListResult::local_enabled`]). It is not routed
+ * to, offered to agents, or selectable.
+ */
+enabled: boolean, 
+/**
+ * The model's own switch alone, whatever the global one says: false when the user switched
+ * this model off. A model runs when `own_enabled` and the global switch are both on.
+ */
+own_enabled: boolean, };

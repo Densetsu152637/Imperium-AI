@@ -142,11 +142,15 @@ fn start(
         config_dir: config.to_path_buf(),
         project_dir: project.to_path_buf(),
         plugin_dirs: Vec::new(),
+        user_plugin_dirs: Vec::new(),
         disabled_plugins: Vec::new(),
         hooks: Vec::new(),
         server_timeout: Duration::from_secs(5),
         lazy,
         eager: eager.iter().map(|name| name.to_string()).collect(),
+        downloaded: Vec::new(),
+        allowed: None,
+        skill_gate: imperium_extensions::SkillGate::default(),
     });
     assert!(extensions.notices.is_empty(), "{:?}", extensions.notices);
     Session::spawn(SessionConfig {
@@ -187,8 +191,13 @@ fn start(
         budget_gate: None,
         auto_compact: false,
         auto_compact_at: None,
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: Default::default(),
         keep_agent_state: true,
         effort: Default::default(),
+        knowledge: Default::default(),
         journal_path: project.join(".journal.jsonl"),
     })
     .unwrap()
@@ -291,8 +300,10 @@ async fn skills_and_plugins_load_on_first_use_and_after_a_restart() {
     assert_eq!((requests[1].starts, requests[2].starts), (0, 0));
     assert_eq!(requests[3].starts, 1);
     assert!(requests[3].tools.iter().any(|tool| tool == LOOKUP));
+    // The entry stays after the last plugin is active, so the list only gained the tools
+    // (appended): it answers "already active" instead of leaving.
     assert!(
-        !requests[3]
+        requests[3]
             .tools
             .iter()
             .any(|tool| tool == "activate_plugin")

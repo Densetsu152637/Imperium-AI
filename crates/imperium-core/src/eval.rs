@@ -1,0 +1,862 @@
+//! Evaluation sessions: one task through the real agent loop with a harness variant, recorded
+//! subagents, a root model of its own and unattended permission handling, made by
+//! `session.eval_create` for `imperium run` (docs/03-agent-engine.md#running-evals-through-the-harness-implemented).
+//!
+//! The session is an ordinary one in everything the user's configuration decides: its working
+//! folders, the permission rules and path grants of its environment, the isolation tier, and the
+//! folders the safety floor guards. What it leaves out is what makes a run differ between
+//! machines: the user's models, memory, skills, hooks, MCP servers, personality and project
+//! instructions.
+
+mod record;
+mod replay;
+mod variant;
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use imperium_api::{Effort, PermissionMode, Pricing, ToolProvider};
+use imperium_config::HarnessMode;
+use imperium_engine::ratio::lang::frame::{Card, Prices};
+use imperium_engine::ratio::{
+    Harness, HarnessTape, HarnessTurn, HarnessWatch, Keys, MemoryJournal, StoreJournal,
+};
+use imperium_engine::{
+    ChatClient, ChatClients, Endpoint, ResolvedModel, Session, SubagentReplay, ToolWatch,
+};
+use imperium_models::OpenAiCompatible;
+use imperium_protocol::jsonrpc::{ErrorObject, codes};
+use imperium_protocol::methods::{
+    EvalEnd, EvalHarness, EvalMetric, EvalOptions, EvalPermission, EvalQuestion, EvalResult,
+    EvalSandbox, EvalSandboxMode, EvalTapeMode, EvalToolLoading, EvalVariant, PromptPreview,
+    SANDBOX_UNAVAILABLE, ToolEdits,
+};
+use imperium_protocol::session::{AgentEvent, PermissionDecision, ROOT_AGENT, SessionEvent};
+use imperium_web::{SearchFuture, SearchProvider, Web, WebError, WebTools};
+use tokio::sync::broadcast::error::RecvError;
+
+use record::{Ceilings, Recorder, Shared, Watch};
+use replay::Replay;
+use variant::{LoopFlags, Placeholders};
+
+/// What `{workspace}` stands for in a prompt that is hashed or printed without a real folder.
+pub(crate) const WORKSPACE_PLACEHOLDER: &str = "{workspace}";
+
+/// What the stand-in model of a preview is sent.
+pub(crate) const PREVIEW_MESSAGE: &str = "print-prompt";
+
+/// Everything an evaluation session keeps beside the engine's own state.
+#[derive(Debug)]
+pub(crate) struct EvalRun {
+    record: Shared,
+    replay: Option<Arc<Replay>>,
+    variant: Arc<EvalVariant>,
+    asks: Mutex<Asks>,
+    /// How the root's turn ended and its last plan, from the session's events: the daemon is
+    /// the authority on it, whatever a client saw of the notifications.
+    progress: Mutex<Progress>,
+    /// The environment this run made for its folder, deleted with the session.
+    ephemeral_env: Mutex<Option<String>>,
+    /// What the run asked of the throwaway sandbox (`--sandbox`).
+    sandbox: EvalSandboxMode,
+    /// The run's Ratio harness, once resolved, and how its last turn ended.
+    harness: Mutex<Option<HarnessRecord>>,
+}
+
+/// A run's Ratio harness and its last turn.
+#[derive(Debug, Clone)]
+struct HarnessRecord {
+    name: String,
+    version: Option<String>,
+    hash: String,
+    closure_hash: String,
+    source: String,
+    turn: Option<HarnessTurn>,
+}
+
+/// Where a run's commands can run. No throwaway sandbox exists yet, so none is available and
+/// every command is refused: the session's workspace starts no process on this machine.
+pub(crate) fn sandbox_status(mode: EvalSandboxMode) -> EvalSandbox {
+    EvalSandbox {
+        mode,
+        available: false,
+        backend: None,
+        reason: Some(match mode {
+            EvalSandboxMode::None => "the run asked for no sandbox (--sandbox none)".into(),
+            EvalSandboxMode::Auto | EvalSandboxMode::Require => {
+                imperium_tools::NO_HOST_PROCESSES_REASON.into()
+            }
+        }),
+    }
+}
+
+/// The refusal of a run that requires a throwaway sandbox (`--sandbox require`) where there is
+/// none, before the session is made, so no model is called. Its data carries the exit reason
+/// and the `sandbox` block for the command's JSON.
+pub(crate) fn sandbox_refusal(options: &EvalOptions) -> Option<ErrorObject> {
+    let status = sandbox_status(options.sandbox);
+    if options.sandbox != EvalSandboxMode::Require || status.available {
+        return None;
+    }
+    let reason = status.reason.clone().unwrap_or_default();
+    Some(ErrorObject {
+        code: codes::INVALID_PARAMS,
+        message: format!(
+            "the run requires a throwaway sandbox (--sandbox require), and none is available \
+             here: {reason}"
+        ),
+        data: Some(serde_json::json!({
+            "exit_reason": SANDBOX_UNAVAILABLE,
+            "sandbox": status,
+        })),
+    })
+}
+
+#[derive(Debug, Default)]
+struct Progress {
+    ended: Option<EvalEnd>,
+    plan: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Default)]
+struct Asks {
+    permissions: Vec<EvalPermission>,
+    questions: Vec<EvalQuestion>,
+}
+
+/// An evaluation request checked and turned into what the session is built from.
+#[derive(Debug)]
+pub(crate) struct Prepared {
+    pub run: Arc<EvalRun>,
+    pub model: ResolvedModel,
+    extra_body: Option<serde_json::Value>,
+    placeholders: Placeholders,
+    pricing: Option<Pricing>,
+    pub gate: Arc<Ceilings>,
+    pub tools: Vec<Arc<dyn ToolProvider>>,
+    pub flags: LoopFlags,
+    pub permission_mode: PermissionMode,
+    pub effort: Option<Effort>,
+    pub agent: Option<String>,
+    pub timeout_s: Option<u64>,
+    pub subagent_replay: Option<Arc<dyn SubagentReplay>>,
+    /// Answer every model call with a fixed reply (a prompt preview).
+    pub preview: bool,
+    /// The Ratio harness the root agent runs (`--harness`), resolved when the session is made.
+    pub harness: Option<String>,
+    /// `--model-alias`: each name to the run's own model (`None`) or another model id at its
+    /// endpoint.
+    pub aliases: BTreeMap<String, Option<String>>,
+    cost_cap: Option<u64>,
+    token_cap: Option<u64>,
+    card: Card,
+    /// `--ratio-tape`: record the harness's turn, or replay it.
+    tape: Option<HarnessTape>,
+}
+
+impl Prepared {
+    /// The model clients for the session: the endpoint's own, wrapped to record and to apply
+    /// the variant.
+    pub(crate) fn clients(&self) -> ChatClients {
+        let mut clients = ChatClients::default();
+        let record = Arc::clone(&self.run.record);
+        let variant = Arc::clone(&self.run.variant);
+        let extra_body = self.extra_body.clone();
+        let (placeholders, pricing, preview) = (self.placeholders, self.pricing, self.preview);
+        // A session of the run that reaches an Imperium Cloud model (a subagent routed to one) is
+        // recorded and held to the ceilings like any other call, never made around them.
+        let (cloud_record, cloud_variant) = (Arc::clone(&record), Arc::clone(&variant));
+        clients.register("imperium", move |_http, endpoint| {
+            Arc::new(Recorder {
+                inner: (!preview).then(|| -> Arc<dyn ChatClient> {
+                    Arc::new(imperium_models::ImperiumClient::new(endpoint))
+                }),
+                record: Arc::clone(&cloud_record),
+                variant: Arc::clone(&cloud_variant),
+                placeholders,
+                pricing,
+            })
+        });
+        clients.register("openai", move |http, endpoint| {
+            let mut real = OpenAiCompatible::new(http.clone(), endpoint);
+            if let Some(extra) = &extra_body {
+                real = real.with_extra_body(extra.clone());
+            }
+            Arc::new(Recorder {
+                inner: (!preview).then(|| -> Arc<dyn ChatClient> { Arc::new(real) }),
+                record: Arc::clone(&record),
+                variant: Arc::clone(&variant),
+                placeholders,
+                pricing,
+            })
+        });
+        clients
+    }
+
+    /// Checks `options` and builds what a session needs. Every error is the client's to fix.
+    pub(crate) fn new(options: &EvalOptions, preview: bool) -> Result<Prepared, String> {
+        let flags = variant::validate(&options.variant)?;
+        let permission_mode = match options.permission_mode.as_deref() {
+            None => PermissionMode::Default,
+            Some(text) => text
+                .parse::<PermissionMode>()
+                .map_err(|error| error.to_string())?,
+        };
+        if permission_mode == PermissionMode::Auto {
+            return Err(
+                "permission mode auto asks a classifier model about each call, which a \
+                 deterministic eval does not do: use default, plan, ask, accept_edits or full"
+                    .into(),
+            );
+        }
+        let pricing = match (options.model.price_in, options.model.price_out) {
+            (None, None) => None,
+            (input, output) => Some(Pricing {
+                input_usd_per_mtok: input.unwrap_or(0.0),
+                output_usd_per_mtok: output.unwrap_or(0.0),
+                cached_input_usd_per_mtok: None,
+            }),
+        };
+        if options.cost_ceiling_usd.is_some() && pricing.is_none() {
+            return Err("a cost ceiling needs prices (price_in and price_out)".into());
+        }
+        let effort = match options.model.effort.as_deref() {
+            Some(text) => Some(text.parse::<Effort>().map_err(|error| error.to_string())?),
+            None => flags.effort,
+        };
+        let replay = match &options.replay {
+            Some(replies) => {
+                replay::validate(replies)?;
+                Some(Arc::new(Replay::new(replies.clone())))
+            }
+            None => None,
+        };
+        let extra_body = match &options.model.chat_template_kwargs {
+            Some(serde_json::Value::Object(map)) if !map.is_empty() => Some(
+                serde_json::json!({ "chat_template_kwargs": serde_json::Value::Object(map.clone()) }),
+            ),
+            Some(serde_json::Value::Object(_)) | None => None,
+            Some(_) => return Err("chat_template_kwargs must be a JSON object".into()),
+        };
+        let url = options.model.base_url.as_str();
+        if !preview && !url.starts_with("http://") && !url.starts_with("https://") {
+            return Err("the model's base_url must be an http or https URL".into());
+        }
+        let record: Shared = Shared::default();
+        let variant = Arc::new(options.variant.clone());
+        let placeholders = Placeholders {
+            context_tokens: options.model.context_tokens,
+        };
+        let model = ResolvedModel {
+            spec: format!("eval:{}", options.model.model_id),
+            endpoint: Endpoint {
+                base_url: options.model.base_url.clone(),
+                api_key: options.model.api_key.clone(),
+            },
+            model: options.model.model_id.clone(),
+            pricing,
+            local: false,
+            context_window: options.model.context_tokens,
+            kind: "openai".into(),
+            reasoning: effort.map(|_| true),
+        };
+        let web: Arc<dyn ToolProvider> = Arc::new(WebTools {
+            web: Web::new(Some(Arc::new(OfflineSearch))),
+            allow_domains: Vec::new(),
+            browser: None,
+            downloads: None,
+        });
+        let gate = Arc::new(Ceilings {
+            record: Arc::clone(&record),
+            cost_usd: options.cost_ceiling_usd,
+            tokens: options.token_ceiling,
+        });
+        let aliases = aliases(options)?;
+        let tape = match &options.ratio_tape {
+            None => None,
+            Some(_) if options.harness.is_none() => {
+                return Err(
+                    "--ratio-tape records or replays a Ratio harness: give --harness".into(),
+                );
+            }
+            Some(tape) => Some(match (tape.mode, &tape.tape) {
+                (EvalTapeMode::Record, _) => HarnessTape::Record,
+                (EvalTapeMode::Replay, Some(text)) => HarnessTape::Replay(text.clone()),
+                (EvalTapeMode::Replay, None) => {
+                    return Err("--ratio-tape replay needs the tape".into());
+                }
+            }),
+        };
+        if options.harness.is_some() && preview {
+            return Err(
+                "--print-prompt --harness arrives with harness profiles (RatioHost stage 4)".into(),
+            );
+        }
+        // Micro-units of money per million tokens, as Ratio's model cards price.
+        let micros = |usd: f64| (usd * 1_000_000.0).round().max(0.0) as u64;
+        let card = Card {
+            max_output: None,
+            window: options.model.context_tokens,
+            prices: pricing.as_ref().map(|p| Prices {
+                input: micros(p.input_usd_per_mtok),
+                output: micros(p.output_usd_per_mtok),
+            }),
+            local: false,
+        };
+        let subagent_replay = replay
+            .clone()
+            .map(|replay| -> Arc<dyn SubagentReplay> { replay });
+        let flags = LoopFlags {
+            // `auto` means on for a model that runs on this machine, which the engine cannot
+            // tell here (it has no local runtime), so the request says it.
+            harness: match flags.harness {
+                HarnessMode::Auto if options.model.local => HarnessMode::On,
+                other => other,
+            },
+            // The same for the reactive tool list; unlike `harness` its default is `off`.
+            tool_loading: match flags.tool_loading {
+                HarnessMode::Auto if options.model.local => HarnessMode::On,
+                HarnessMode::Auto => HarnessMode::Off,
+                other => other,
+            },
+            ..flags
+        };
+        Ok(Prepared {
+            run: Arc::new(EvalRun {
+                record,
+                replay,
+                variant,
+                asks: Mutex::new(Asks::default()),
+                progress: Mutex::new(Progress::default()),
+                ephemeral_env: Mutex::new(None),
+                sandbox: options.sandbox,
+                harness: Mutex::new(None),
+            }),
+            model,
+            extra_body,
+            placeholders,
+            pricing,
+            gate,
+            tools: vec![web],
+            flags,
+            permission_mode,
+            effort,
+            agent: options.agent.clone(),
+            timeout_s: options.timeout_s,
+            subagent_replay,
+            preview,
+            harness: options.harness.clone(),
+            aliases,
+            cost_cap: options.cost_ceiling_usd.map(micros),
+            token_cap: options.token_ceiling,
+            card,
+            tape,
+        })
+    }
+
+    /// The engine's harness for a resolved package: the run's aliases, caps and model card,
+    /// `[harness.settings]` of the user's configuration, and this run as its watch.
+    pub(crate) fn harness_for(
+        &self,
+        resolved: crate::harnesses::Resolved,
+        settings: &imperium_config::Settings,
+    ) -> Result<Harness, String> {
+        let program = resolved.program;
+        *self
+            .run
+            .harness
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(HarnessRecord {
+            name: program.name.clone(),
+            version: program.version.clone(),
+            hash: program.hash.clone(),
+            closure_hash: program.closure_hash.clone(),
+            source: resolved.source.clone(),
+            turn: None,
+        });
+        // A run never resumes: its key and its store's journal live as long as it does
+        // (a resumable session keeps them in the secret store, `crate::ratio_state`).
+        let (_, keys): ([u8; 32], Keys) = Keys::fresh()?;
+        Ok(Harness {
+            program,
+            source: resolved.source,
+            aliases: self.aliases.clone(),
+            settings: settings.harness.settings.clone(),
+            headless: true,
+            cost_cap: self.cost_cap,
+            token_cap: self.token_cap,
+            card: self.card,
+            watch: Some(Arc::clone(&self.run) as Arc<dyn HarnessWatch>),
+            keys,
+            journal: Arc::new(MemoryJournal::default()) as Arc<dyn StoreJournal>,
+            tape: self.tape.clone(),
+            store: Arc::default(),
+        })
+    }
+}
+
+/// `--model-alias`: every target is the run's own endpoint, `root` or `<base url>#<model id>`
+/// with the run's own base URL, never the user's catalogue or another endpoint.
+fn aliases(options: &EvalOptions) -> Result<BTreeMap<String, Option<String>>, String> {
+    let mut out = BTreeMap::new();
+    for alias in &options.model_aliases {
+        let name = alias.name.trim();
+        if name.is_empty() {
+            return Err("--model-alias needs a name: <name>=<target>".into());
+        }
+        let target = alias.target.trim();
+        let resolved = if target == imperium_engine::ratio::ROOT_MODEL {
+            None
+        } else {
+            match target.split_once('#') {
+                Some((url, id))
+                    if url.trim_end_matches('/')
+                        == options.model.base_url.trim_end_matches('/')
+                        && !id.trim().is_empty() =>
+                {
+                    Some(id.trim().to_owned())
+                }
+                _ => {
+                    return Err(format!(
+                        "--model-alias {name}={target} was refused: an alias resolves only to the \
+                         run's own endpoint, `root` or `{}#<model id>`, never to a model of your \
+                         catalogue or another endpoint",
+                        options.model.base_url
+                    ));
+                }
+            }
+        };
+        if out.insert(name.to_owned(), resolved).is_some() {
+            return Err(format!("--model-alias {name} is given twice"));
+        }
+    }
+    Ok(out)
+}
+
+/// Web search with no results: the tool is offered (its schema is part of the prompt under test)
+/// but nothing leaves the machine.
+#[derive(Debug)]
+struct OfflineSearch;
+
+impl SearchProvider for OfflineSearch {
+    fn search<'a>(
+        &'a self,
+        _http: &'a reqwest::Client,
+        _query: &'a str,
+        _count: usize,
+    ) -> SearchFuture<'a> {
+        Box::pin(async {
+            Err(WebError::Http(
+                "web search is turned off in headless evals".into(),
+            ))
+        })
+    }
+}
+
+impl EvalRun {
+    /// The variant's edits of the root agent's tools, which the engine applies at its model
+    /// boundary.
+    pub(crate) fn tool_edits(&self) -> ToolEdits {
+        self.variant.tools.clone()
+    }
+
+    /// What the engine reports about the root agent's tools.
+    pub(crate) fn tool_watch(&self) -> Arc<dyn ToolWatch> {
+        Arc::new(Watch {
+            record: Arc::clone(&self.record),
+        })
+    }
+
+    /// The run's harness and its last turn, for its result.
+    fn harness_result(&self) -> Option<EvalHarness> {
+        let record = self
+            .harness
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let tape = record.turn.as_ref().and_then(|turn| turn.tape.clone());
+        let (reply, status, error, metrics, labels) = match record.turn {
+            Some(turn) => {
+                let (reply, status, error) = match turn.reply {
+                    Ok(reply) => (Some(reply.text), Some(reply.status), None),
+                    Err((kind, message)) => (None, None, Some(format!("{kind}: {message}"))),
+                };
+                let metrics = turn
+                    .record
+                    .metrics
+                    .into_iter()
+                    .map(|(name, value, tags)| EvalMetric { name, value, tags })
+                    .collect();
+                (reply, status, error, metrics, turn.record.labels)
+            }
+            None => (None, None, None, Vec::new(), BTreeMap::new()),
+        };
+        Some(EvalHarness {
+            name: record.name,
+            version: record.version,
+            hash: record.hash,
+            closure_hash: record.closure_hash,
+            source: record.source,
+            reply,
+            status,
+            error,
+            metrics,
+            labels,
+            tape,
+            ratio_version: Some(imperium_engine::ratio::lang::VERSION.to_owned()),
+            ir_version: Some(imperium_engine::ratio::lang::IR_VERSION),
+            tape_version: Some(imperium_engine::ratio::lang::TAPE_VERSION),
+        })
+    }
+
+    /// What the session recorded, with the prompt's identity from its first request.
+    pub(crate) fn result(&self, workspace_root: &str) -> EvalResult {
+        let record = record::lock(&self.record);
+        let (prompt_hash, template) = match &record.first_root {
+            Some(first) => {
+                let template = first
+                    .system_prompt
+                    .replace(workspace_root, WORKSPACE_PLACEHOLDER);
+                (
+                    Some(variant::prompt_hash(&template, &first.tools)),
+                    Some(template),
+                )
+            }
+            None => (None, None),
+        };
+        let asks = self.asks.lock().unwrap_or_else(PoisonError::into_inner);
+        let progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        EvalResult {
+            variant_config_hash: variant::config_hash(&self.variant),
+            prompt_hash,
+            system_prompt_template: template,
+            first_request: record.first_root.clone(),
+            last_request: record.last_root.clone(),
+            last_reply: record.last_reply.clone(),
+            root: record.root,
+            subagents: record.subagents,
+            estimated_calls: record.estimated_calls,
+            warnings: record.warnings.clone(),
+            errors: record.errors.clone(),
+            ceiling: record.ceiling.map(str::to_string),
+            answered: self
+                .replay
+                .as_ref()
+                .map(|replay| replay.answered())
+                .unwrap_or_default(),
+            replay: self.replay.as_ref().map(|replay| replay.summary()),
+            permissions: asks.permissions.clone(),
+            questions: asks.questions.clone(),
+            workspace_root: workspace_root.to_string(),
+            ended: progress.ended.clone(),
+            plan: progress.plan.clone(),
+            tool_loading: tool_loading(&record),
+            sandbox: Some(sandbox_status(self.sandbox)),
+            harness: self.harness_result(),
+        }
+    }
+
+    /// Takes in one of the session's events: how the root's turn ended, and its plan.
+    pub(crate) fn observe(&self, event: &AgentEvent) {
+        if event.agent_id != ROOT_AGENT && !matches!(event.event, SessionEvent::Paused { .. }) {
+            return;
+        }
+        let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        let end = |reason: &str, message: Option<String>| EvalEnd {
+            reason: reason.to_string(),
+            message,
+        };
+        match &event.event {
+            SessionEvent::PlanUpdated { plan } => {
+                progress.plan = serde_json::to_value(plan).ok();
+            }
+            SessionEvent::TurnCompleted { .. } => {
+                progress.ended.get_or_insert_with(|| end("completed", None));
+            }
+            SessionEvent::TurnFailed { message } => {
+                progress
+                    .ended
+                    .get_or_insert_with(|| end("failed", Some(message.clone())));
+            }
+            SessionEvent::Paused { reason, .. } => {
+                progress
+                    .ended
+                    .get_or_insert_with(|| end("paused", Some(reason.clone())));
+            }
+            _ => {}
+        }
+    }
+
+    /// The daemon stopped the session at its deadline.
+    pub(crate) fn mark_timeout(&self) {
+        let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        progress.ended.get_or_insert(EvalEnd {
+            reason: "timeout".into(),
+            message: None,
+        });
+    }
+
+    /// Remembers the environment this run claimed for its folder (released when it ends).
+    pub(crate) fn set_ephemeral_env(&self, id: Option<String>) {
+        *self
+            .ephemeral_env
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = id;
+    }
+
+    /// The environment this run made, once.
+    pub(crate) fn take_ephemeral_env(&self) -> Option<String> {
+        self.ephemeral_env
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// The first request's prompt and tools, for a preview.
+    pub(crate) fn preview(&self, workspace_root: &str) -> Option<PromptPreview> {
+        let result = self.result(workspace_root);
+        let first = result.first_request?;
+        let template = result.system_prompt_template?;
+        Some(PromptPreview {
+            variant_config_hash: result.variant_config_hash,
+            prompt_hash: result.prompt_hash?,
+            system_prompt: template,
+            tools: first.tools,
+            warnings: result.warnings,
+            deferred_tools: record::lock(&self.record)
+                .tools
+                .deferred
+                .iter()
+                .map(variant::tool_entry)
+                .collect(),
+            tool_loading: result.tool_loading,
+        })
+    }
+}
+
+/// The two tools a reactive list ends with.
+const LOADER_TOOLS: [&str; 2] = ["tool_search", "call_tool"];
+
+/// How the root was offered its tools in this run, from its first request and what the engine
+/// reported; `None` before the first request.
+fn tool_loading(record: &record::Record) -> Option<EvalToolLoading> {
+    let first = record.first_root.as_ref()?;
+    let offered: Vec<String> = first
+        .tools
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
+        .collect();
+    let on = LOADER_TOOLS
+        .iter()
+        .all(|loader| offered.iter().any(|name| name == loader));
+    let deferred: Vec<String> = if on {
+        record
+            .tools
+            .deferred
+            .iter()
+            .map(|spec| spec.name.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let core = offered
+        .into_iter()
+        .filter(|name| !(on && LOADER_TOOLS.contains(&name.as_str())))
+        .collect();
+    let catalog_hash = on.then(|| {
+        let entries: Vec<serde_json::Value> = record
+            .tools
+            .deferred
+            .iter()
+            .map(variant::tool_entry)
+            .collect();
+        variant::catalog_hash(&entries)
+    });
+    Some(EvalToolLoading {
+        mode: if on { "on" } else { "off" }.into(),
+        core,
+        deferred,
+        searched: record.tools.searched.clone(),
+        called: record.tools.called.clone(),
+        tool_bytes_by_call: record.tools.bytes_by_call.clone(),
+        tool_list_changes: record.tools.changes,
+        catalog_hash,
+    })
+}
+
+/// Answers what an evaluation session asks, because nobody is there: a permission request is
+/// denied and a batch of questions gets its recommended answers. It looks at the session's
+/// history again after a lag, so a request whose event was dropped is still answered. It holds
+/// the session only while it answers, so deleting the session ends it.
+pub(crate) fn watch(session: &Arc<Session>, run: Arc<EvalRun>) {
+    let (history, mut events) = session.subscribe_with_history();
+    let mut seen = history.len();
+    let weak = Arc::downgrade(session);
+    tokio::spawn(async move {
+        let mut batch = history;
+        loop {
+            let Some(session) = weak.upgrade() else {
+                break;
+            };
+            for event in batch.drain(..) {
+                answer(&session, &run, event);
+            }
+            drop(session);
+            match events.recv().await {
+                Ok(event) => {
+                    seen += 1;
+                    batch.push(event);
+                }
+                Err(RecvError::Lagged(_)) => {
+                    let Some(session) = weak.upgrade() else {
+                        break;
+                    };
+                    let (history, fresh) = session.subscribe_with_history();
+                    events = fresh;
+                    let missed = history.len().saturating_sub(seen);
+                    let from = history.len() - missed;
+                    seen = history.len();
+                    batch = history.into_iter().skip(from).collect();
+                }
+                Err(RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+fn answer(session: &Session, run: &EvalRun, event: AgentEvent) {
+    run.observe(&event);
+    let mut asks = run.asks.lock().unwrap_or_else(PoisonError::into_inner);
+    match event.event {
+        SessionEvent::PermissionRequested {
+            request_id,
+            tool,
+            summary,
+            ..
+        } => {
+            let _ = session.respond(request_id, PermissionDecision::Deny);
+            asks.permissions.push(EvalPermission {
+                agent: event.agent_id,
+                tool,
+                summary,
+                decision: "denied".into(),
+            });
+        }
+        SessionEvent::QuestionsAsked {
+            request_id,
+            questions,
+        } => {
+            let _ = session.answer(request_id, vec![String::new(); questions.len()]);
+            asks.questions.push(EvalQuestion {
+                agent: event.agent_id,
+                questions: questions.iter().map(|q| q.question.clone()).collect(),
+                answered_with: "the recommended answers".into(),
+            });
+        }
+        _ => {}
+    }
+}
+
+impl HarnessWatch for EvalRun {
+    fn turn(&self, turn: &HarnessTurn) {
+        if let Some(record) = self
+            .harness
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            record.turn = Some(turn.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use imperium_protocol::session::TokenUsage;
+
+    use super::*;
+
+    fn run() -> EvalRun {
+        EvalRun {
+            record: Shared::default(),
+            replay: None,
+            variant: Arc::new(EvalVariant::default()),
+            asks: Mutex::default(),
+            progress: Mutex::default(),
+            ephemeral_env: Mutex::default(),
+            sandbox: EvalSandboxMode::Auto,
+            harness: Mutex::default(),
+        }
+    }
+
+    fn event(agent: &str, event: SessionEvent) -> AgentEvent {
+        AgentEvent {
+            agent_id: agent.into(),
+            event,
+        }
+    }
+
+    /// The daemon keeps how the root's turn ended itself, so a client that missed the
+    /// notification can still ask.
+    #[test]
+    fn the_end_of_the_root_turn_is_recorded_from_the_sessions_events() {
+        let run = run();
+        run.observe(&event(
+            "t1",
+            SessionEvent::TurnFailed {
+                message: "a subagent".into(),
+            },
+        ));
+        assert!(run.result("/w").ended.is_none());
+        run.observe(&event(
+            "root",
+            SessionEvent::TurnCompleted {
+                usage: TokenUsage::default(),
+                cost_usd: None,
+                steps: 2,
+            },
+        ));
+        run.observe(&event(
+            "root",
+            SessionEvent::TurnFailed {
+                message: "later".into(),
+            },
+        ));
+        let ended = run.result("/w").ended.unwrap();
+        assert_eq!((ended.reason.as_str(), ended.message), ("completed", None));
+    }
+
+    #[test]
+    fn no_sandbox_is_available_and_require_is_refused_with_its_exit_reason() {
+        let status = run().result("/w").sandbox.unwrap();
+        assert!(!status.available);
+        assert_eq!(status.reason.as_deref(), Some("no throwaway sandbox yet"));
+        let options = |mode: &str| -> EvalOptions {
+            serde_json::from_value(serde_json::json!({
+                "model": {"base_url": "http://127.0.0.1:1/v1", "model_id": "m"},
+                "sandbox": mode,
+            }))
+            .unwrap()
+        };
+        assert!(sandbox_refusal(&options("auto")).is_none());
+        assert!(sandbox_refusal(&options("none")).is_none());
+        let refused = sandbox_refusal(&options("require")).unwrap();
+        let data = refused.data.unwrap();
+        assert_eq!(data["exit_reason"], "sandbox_unavailable");
+        assert_eq!(data["sandbox"]["available"], false);
+        assert_eq!(data["sandbox"]["mode"], "require");
+    }
+
+    #[test]
+    fn a_deadline_ends_the_run_once() {
+        let run = run();
+        run.mark_timeout();
+        run.observe(&event(
+            "root",
+            SessionEvent::TurnFailed {
+                message: "stopped".into(),
+            },
+        ));
+        assert_eq!(run.result("/w").ended.unwrap().reason, "timeout");
+    }
+}

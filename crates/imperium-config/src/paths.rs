@@ -24,6 +24,16 @@ impl Paths {
         }
     }
 
+    /// Config, data and cache in the one folder `dir`, as on macOS, where the platform gives all
+    /// three the same folder. For tests of what a shared folder must not guard.
+    pub fn in_one_folder(dir: &Path) -> Self {
+        Paths {
+            config_dir: dir.to_path_buf(),
+            data_dir: dir.to_path_buf(),
+            cache_dir: dir.to_path_buf(),
+        }
+    }
+
     /// All locations as subdirectories of one root.
     pub fn under(home: &Path) -> Self {
         Paths {
@@ -74,6 +84,38 @@ impl Paths {
     pub fn daemon_lock_file(&self) -> PathBuf {
         self.data_dir.join("daemon.lock")
     }
+
+    /// The local socket's folder (`imperium-ipc` binds `daemon.sock` inside it).
+    pub fn daemon_socket_dir(&self) -> PathBuf {
+        self.data_dir.join("ipc")
+    }
+
+    /// The profile of the browser agents drive (`<data>/browser`): it holds whatever the user
+    /// signed in to there, cookies included, so it is a secret path (see
+    /// [`Self::daemon_credential_paths`]).
+    pub fn browser_profile_dir(&self) -> PathBuf {
+        self.data_dir.join("browser")
+    }
+
+    /// What a command an agent runs must not be able to read or open, because it would hand it
+    /// the daemon or the user's sign-ins: the endpoint file (it holds the access token), the
+    /// local socket's folder, the paired phones' file, the remote daemons' endpoint files (their
+    /// tokens), the encrypted secret store with its key, and the signed-in browser profile. The
+    /// OS isolation tier hides them (`imperium_tools::hide_from_os_sandbox`).
+    pub fn daemon_credential_paths(&self) -> Vec<PathBuf> {
+        vec![
+            self.daemon_endpoint_file(),
+            self.daemon_socket_dir(),
+            self.data_dir.join("devices.json"),
+            // Forwarded remote daemons: their tokens and loopback ports (`imperium remote`).
+            self.data_dir.join("remotes"),
+            self.data_dir.join("secrets.key"),
+            self.data_dir.join("secrets.enc"),
+            self.data_dir.join("secrets.lock"),
+            // The browser's cookies and saved sign-ins.
+            self.browser_profile_dir(),
+        ]
+    }
 }
 
 #[cfg(test)]
@@ -93,5 +135,25 @@ mod tests {
             Path::new("/opt/imperium/data/daemon.json")
         );
         assert_eq!(paths.cache_dir(), Path::new("/opt/imperium/cache"));
+    }
+
+    #[test]
+    fn the_credential_paths_name_the_token_the_socket_and_the_secret_store() {
+        let paths = Paths::under(Path::new("/opt/imperium"));
+        let credentials = paths.daemon_credential_paths();
+        for expected in [
+            "/opt/imperium/data/daemon.json",
+            "/opt/imperium/data/ipc",
+            "/opt/imperium/data/devices.json",
+            "/opt/imperium/data/remotes",
+            "/opt/imperium/data/secrets.key",
+            "/opt/imperium/data/secrets.enc",
+            "/opt/imperium/data/browser",
+        ] {
+            assert!(
+                credentials.contains(&PathBuf::from(expected)),
+                "{expected} missing from {credentials:?}"
+            );
+        }
     }
 }

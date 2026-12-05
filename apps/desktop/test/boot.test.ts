@@ -1,4 +1,4 @@
-// The loading screen's removal logic and fallback (src/boot.ts). Run with `pnpm test`.
+// The loading screen's removal logic and fallback (src/shared/boot.ts). Run with `pnpm test`.
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -16,7 +16,7 @@ import {
   THEME_KEY,
   type SplashParts,
   type SplashTimers,
-} from "../src/boot.ts";
+} from "../src/shared/boot.ts";
 
 function fixture() {
   const timers: { id: number; ms: number; run: () => void; live: boolean }[] = [];
@@ -110,17 +110,18 @@ test("dismissing after the fallback has already fired is a no-op", () => {
 
 test("the background and accent colours agree across the CSS, TypeScript, and Rust copies", () => {
   const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8").toLowerCase();
-  const styles = read("../src/styles.css");
+  const styles = read("../src/styles/tokens.css");
   const bootCss = read("../public/boot.css");
   const mainRs = read("../src-tauri/src/main.rs");
   const config = read("../src-tauri/tauri.conf.json");
   const dark = BOOT_BACKGROUND.dark;
   const light = BOOT_BACKGROUND.light;
-  // styles.css: dark tokens in :root, light tokens under data-theme="light".
+  // styles/tokens.css: dark tokens in :root, light tokens under data-theme="light".
   assert.match(styles, new RegExp(`:root \\{[^}]*--bg: ${dark}`));
   assert.match(styles, new RegExp(`:root\\[data-theme="light"\\] \\{[^}]*--bg: ${light}`));
-  const accentDark = /:root \{[^}]*--accent: (#[0-9a-f]{6})/.exec(styles)?.[1];
-  const accentLight = /:root\[data-theme="light"\] \{[^}]*--accent: (#[0-9a-f]{6})/.exec(styles)?.[1];
+  // The cyan accent definitions (the default); settings.ts selects the others with data-accent.
+  const accentDark = /:root\[data-accent="cyan"\] \{[^}]*--accent: (#[0-9a-f]{6})/.exec(styles)?.[1];
+  const accentLight = /:root\[data-theme="light"\]\[data-accent="cyan"\] \{[^}]*--accent: (#[0-9a-f]{6})/.exec(styles)?.[1];
   assert.ok(accentDark && accentLight);
   // boot.css: each pair appears in both of its theme rules.
   for (const value of [`--boot-bg: ${dark}`, `--boot-bg: ${light}`, `--boot-accent: ${accentDark}`, `--boot-accent: ${accentLight}`]) {
@@ -141,7 +142,7 @@ test("the boot theme is the remembered one, else the system's", () => {
 });
 
 // The remembered theme: public/boot.js (a plain script linked from index.html, which sets the theme
-// before the first paint) and src/boot.ts (which remembers it) must use the same storage key, or
+// before the first paint) and src/shared/boot.ts (which remembers it) must use the same storage key, or
 // the first paint would ignore what the app saved.
 
 const bootScript = readFileSync(new URL("../public/boot.js", import.meta.url), "utf8");

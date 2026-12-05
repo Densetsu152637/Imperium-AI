@@ -5,13 +5,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
 
+use imperium_api::time::unix_ms;
 use imperium_protocol::methods::{ConfigChange, ConfigUndoResult};
 use serde::{Deserialize, Serialize};
 
 use crate::extension_install::{
-    self, ExtensionKind, InstallRequest, move_tree, read_source, remove_tree, unix_ms,
+    self, ExtensionKind, InstallRequest, move_tree, read_source, remove_tree,
 };
 use crate::model_config::{self, CardKind};
+use crate::plugin_records;
 use crate::state::DaemonState;
 
 /// Most changes kept; older ones are dropped (and can no longer be undone).
@@ -68,6 +70,8 @@ fn blank(kind: &str, session_id: Option<&str>, summary: String) -> ConfigChange 
         source: None,
         disabled: false,
         kept_at: None,
+        sha256: None,
+        record: None,
         undone_at_unix_ms: None,
     }
 }
@@ -96,7 +100,7 @@ fn record(state: &DaemonState, mut change: ConfigChange) -> ConfigChange {
 }
 
 /// The recorded changes, newest first.
-pub fn list(state: &DaemonState) -> Vec<ConfigChange> {
+pub(crate) fn list(state: &DaemonState) -> Vec<ConfigChange> {
     let _journal = state
         .config_journal
         .lock()
@@ -134,6 +138,33 @@ pub(crate) async fn install(
 ) -> Result<(ConfigChange, Vec<String>), String> {
     let session_id = request.session_id.clone();
     let installed = extension_install::install(state, request).await?;
+    Ok(record_install(
+        state,
+        session_id.as_deref(),
+        installed,
+        None,
+    ))
+}
+
+/// `install_extension` of a marketplace plugin (`name@marketplace`): installs it with
+/// `origin = agent` and records the install.
+pub(crate) async fn install_from_marketplace(
+    state: &DaemonState,
+    session_id: Option<&str>,
+    id: &str,
+    revision: Option<&str>,
+) -> Result<(ConfigChange, Vec<String>), String> {
+    let installed =
+        crate::plugin_install::install_for_agent(state, id, revision, session_id).await?;
+    Ok(record_install(state, session_id, installed, Some(id)))
+}
+
+fn record_install(
+    state: &DaemonState,
+    session_id: Option<&str>,
+    installed: extension_install::Installed,
+    id: Option<&str>,
+) -> (ConfigChange, Vec<String>) {
     let source = &installed.source;
     let from = match &source.revision {
         Some(revision) => format!("{} at {}", source.location, short(revision)),
@@ -141,11 +172,11 @@ pub(crate) async fn install(
     };
     let mut change = blank(
         "install",
-        session_id.as_deref(),
+        session_id,
         format!(
             "Installed the {} {} from {from}",
             installed.kind.as_str(),
-            installed.name
+            id.unwrap_or(&installed.name)
         ),
     );
     change.extension_kind = Some(installed.kind.as_str().into());
@@ -153,7 +184,26 @@ pub(crate) async fn install(
     change.path = Some(installed.path.display().to_string());
     change.source = Some(installed.source.clone());
     change.disabled = installed.disabled;
-    Ok((record(state, change), installed.notes))
+    change.sha256 = installed.sha256.clone();
+    (record(state, change), installed.notes)
+}
+
+/// A marketplace plugin installed by `plugins.install`: records the install. The folder carries
+/// the same source, so `config.undo` removes it.
+pub(crate) fn plugin_installed(
+    state: &DaemonState,
+    id: &str,
+    path: &Path,
+    source: &imperium_protocol::methods::InstallSource,
+    sha256: &str,
+) -> ConfigChange {
+    let mut change = blank("install", None, format!("Installed the plugin {id}"));
+    change.sha256 = Some(sha256.to_string());
+    change.extension_kind = Some("plugin".into());
+    change.name = id.rsplit_once('@').map(|(name, _)| name.to_string());
+    change.path = Some(path.display().to_string());
+    change.source = Some(source.clone());
+    record(state, change)
 }
 
 fn short(revision: &str) -> &str {
@@ -168,7 +218,37 @@ pub(crate) fn uninstall(
     name: &str,
 ) -> Result<ConfigChange, String> {
     let dir = extension_install::find_installed(state.paths().config_dir(), kind, name)?;
+    uninstall_folder(state, session_id, kind, name, &dir).map(|(change, _)| change)
+}
+
+/// Moves the extension folder `dir` aside and records it. For a plugin its record is removed too
+/// (kept in the journal entry with the folder's hash, so `config.undo` restores both).
+pub(crate) fn uninstall_folder(
+    state: &DaemonState,
+    session_id: Option<&str>,
+    kind: ExtensionKind,
+    name: &str,
+    dir: &Path,
+) -> Result<(ConfigChange, Vec<String>), String> {
+    let mut notes = Vec::new();
+    let dir = dir.to_path_buf();
     let source = read_source(&dir);
+    // The record and the hash are read before the folder moves (its key is its canonical path).
+    let mut plugin = None;
+    if kind == ExtensionKind::Plugin {
+        let key = plugin_records::key_of(&dir);
+        let record = plugin_records::record_for(state.paths(), &dir);
+        let hash = dir
+            .canonicalize()
+            .ok()
+            .and_then(|canon| plugin_records::look(&canon).ok())
+            .map(|seen| seen.hash)
+            .filter(|hash| !hash.is_empty());
+        plugin = Some((key, record, hash));
+    }
+    let skill_key = (kind == ExtensionKind::Skill)
+        .then(|| plugin_records::key_of(&dir))
+        .flatten();
     let folder = dir
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -178,6 +258,11 @@ pub(crate) fn uninstall(
         .map_err(|error| format!("could not create {}: {error}", trash.display()))?;
     let kept = trash.join(format!("{}-{}-{folder}", unix_ms(), kind.as_str()));
     move_tree(&dir, &kept)?;
+    if let Some(key) = &skill_key
+        && let Err(error) = crate::skill_records::take_record(state.paths(), key)
+    {
+        tracing::warn!(%error, "could not remove the record of an uninstalled skill");
+    }
     let mut change = blank(
         "uninstall",
         session_id,
@@ -188,7 +273,21 @@ pub(crate) fn uninstall(
     change.path = Some(dir.display().to_string());
     change.source = source;
     change.kept_at = Some(kept.display().to_string());
-    Ok(record(state, change))
+    if let Some((key, found, hash)) = plugin {
+        change.sha256 = hash;
+        if let Some(found) = found {
+            change.record = serde_json::to_string(&found).ok();
+        }
+        if let Some(key) = key
+            && let Err(error) = plugin_records::take_record(state.paths(), &key)
+        {
+            tracing::warn!(%error, "could not remove the record of an uninstalled plugin");
+            notes.push(format!(
+                "the plugin's record could not be removed ({error}); the folder was moved anyway"
+            ));
+        }
+    }
+    Ok((record(state, change), notes))
 }
 
 /// Whether the `kind` called `name` was installed by an agent (its folder records a session).
@@ -200,7 +299,7 @@ pub(crate) fn installed_by_agent(state: &DaemonState, kind: ExtensionKind, name:
 }
 
 /// `config.undo`: reverses change `id` and marks it undone.
-pub fn undo(state: &DaemonState, id: u64) -> Result<ConfigUndoResult, String> {
+pub(crate) fn undo(state: &DaemonState, id: u64) -> Result<ConfigUndoResult, String> {
     let change = {
         let _journal = state
             .config_journal
@@ -218,7 +317,7 @@ pub fn undo(state: &DaemonState, id: u64) -> Result<ConfigUndoResult, String> {
     let message = match change.kind.as_str() {
         "model_card" => undo_card(state, &change)?,
         "install" => undo_install(state, &change)?,
-        "uninstall" => undo_uninstall(&change)?,
+        "uninstall" => undo_uninstall(state, &change)?,
         other => return Err(format!("change {id} is a {other}, which cannot be undone")),
     };
     let _journal = state
@@ -279,9 +378,37 @@ fn undo_install(state: &DaemonState, change: &ConfigChange) -> Result<String, St
     {
         return Err(format!("{} is outside the config folder", path.display()));
     }
+    // A plugin goes only if its content is still what was installed, and its record goes with it.
+    let key = (kind == ExtensionKind::Plugin)
+        .then(|| plugin_records::key_of(&path))
+        .flatten();
+    if kind == ExtensionKind::Plugin
+        && let (Some(expected), Some(canon)) = (&change.sha256, path.canonicalize().ok())
+    {
+        let seen = plugin_records::look(&canon)?;
+        if seen.link.is_some() || seen.hash != *expected {
+            return Err(format!(
+                "{} was changed or replaced since it was installed, so it and its record were left alone: uninstall it instead",
+                path.display()
+            ));
+        }
+    }
+    let skill_key = (kind == ExtensionKind::Skill)
+        .then(|| plugin_records::key_of(&path))
+        .flatten();
     remove_tree(&path);
     if path.exists() {
         return Err(format!("could not remove {}", path.display()));
+    }
+    if let Some(key) = skill_key
+        && let Err(error) = crate::skill_records::take_record(state.paths(), &key)
+    {
+        tracing::warn!(%error, "could not remove the record of an uninstalled skill");
+    }
+    if let Some(key) = key
+        && let Err(error) = plugin_records::take_record(state.paths(), &key)
+    {
+        tracing::warn!(%error, "could not remove the record of an uninstalled plugin");
     }
     if change.disabled
         && let Err(error) = extension_install::set_plugin_disabled(state, name, false)
@@ -291,7 +418,7 @@ fn undo_install(state: &DaemonState, change: &ConfigChange) -> Result<String, St
     Ok(format!("Removed the {} {name}.", kind.as_str()))
 }
 
-fn undo_uninstall(change: &ConfigChange) -> Result<String, String> {
+fn undo_uninstall(state: &DaemonState, change: &ConfigChange) -> Result<String, String> {
     let path = PathBuf::from(change.path.as_deref().ok_or("the change names no folder")?);
     let kept = PathBuf::from(
         change
@@ -311,11 +438,51 @@ fn undo_uninstall(change: &ConfigChange) -> Result<String, String> {
             path.display()
         ));
     }
+    // Folder names that differ only by letter case are one folder on Windows and macOS.
+    if let (Some(parent), Some(wanted)) = (path.parent(), path.file_name()) {
+        let wanted = wanted.to_string_lossy();
+        for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+            let existing = entry.file_name().to_string_lossy().into_owned();
+            if existing.eq_ignore_ascii_case(&wanted) {
+                return Err(format!(
+                    "{} exists and differs from {wanted} only by letter case; remove it first to restore the old one",
+                    entry.path().display()
+                ));
+            }
+        }
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
     }
+    // A plugin comes back only as it was removed: the kept copy must still hash as journalled.
+    let is_plugin = change.extension_kind.as_deref() == Some("plugin");
+    if is_plugin && let (Some(expected), Ok(canon)) = (&change.sha256, kept.canonicalize()) {
+        let seen = plugin_records::look(&canon)?;
+        if seen.link.is_some() || seen.hash != *expected {
+            return Err(format!(
+                "the kept copy in {} changed since it was removed, so it was not restored",
+                kept.display()
+            ));
+        }
+    }
     move_tree(&kept, &path)?;
+    if is_plugin && let Some(text) = &change.record {
+        let restored = serde_json::from_str::<plugin_records::Record>(text)
+            .map_err(|error| format!("the journalled plugin record is unreadable: {error}"))
+            .and_then(|found| {
+                let key = plugin_records::key_of(&path)
+                    .ok_or_else(|| format!("{}: not found", path.display()))?;
+                plugin_records::add_record_at(state.paths(), key, found)
+            });
+        if let Err(error) = restored {
+            // The folder goes back where it was kept, so no folder is left without its record.
+            if let Err(back) = move_tree(&path, &kept) {
+                tracing::warn!(%back, "could not put a plugin folder back in the trash");
+            }
+            return Err(format!("could not restore the plugin record: {error}"));
+        }
+    }
     Ok(format!(
         "Restored the {} {}.",
         change.extension_kind.as_deref().unwrap_or("extension"),

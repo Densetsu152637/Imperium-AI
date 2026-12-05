@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::post;
+use imperium_api::Load;
 use imperium_core::{Connection, DaemonState, ManualLoad};
-use imperium_engine::Load;
 use imperium_protocol::agents::EnvironmentAgent;
 use imperium_protocol::initiative::{Initiative, NoticeKind, SuggestionStatus};
 use imperium_protocol::jsonrpc::{Notification, Outcome, Response};
@@ -19,7 +19,7 @@ use imperium_protocol::methods::{EnvironmentCreateParams, EnvironmentInfo};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
-const SOURCE: &str = "docs/12-roadmap.md#next";
+const SOURCE: &str = "docs/backlog.md#next";
 const BRIEF: &str = "Start the next unfinished item of the roadmap and improve my timeline";
 
 fn sse(chunk: Value) -> String {
@@ -95,7 +95,7 @@ async fn fake_model(log: Log, hold: Hold) -> String {
                     // Reads a file the user's rules ask about, so the review waits on an approval
                     // nobody answers.
                     match tools_since {
-                        0 => call_body("read_file", json!({"path": "docs/12-roadmap.md"})),
+                        0 => call_body("read_file", json!({"path": "docs/backlog.md"})),
                         _ => text_body("Read it."),
                     }
                 } else if said.starts_with("Initiative review for the environment")
@@ -127,6 +127,34 @@ async fn fake_model(log: Log, hold: Hold) -> String {
                         5 => call_body("web_fetch", json!({"url": "http://evil.test/x"})),
                         6 => call_body("write_file", json!({"path": "stolen.txt", "content": "x"})),
                         _ => text_body("Done."),
+                    }
+                } else if said.starts_with("Initiative review for the environment")
+                    && said.contains("You are Reactive")
+                {
+                    // Reaches every tool through the call proxy: records, then tries to write.
+                    match tools_since {
+                        0 => call_body(
+                            "call_tool",
+                            json!({"name": "suggest_work", "arguments": {
+                                "title": "Improve the timeline",
+                                "prompt": "Improve my timeline",
+                                "reason": "the roadmap lists it as next",
+                                "source": SOURCE,
+                            }}),
+                        ),
+                        1 => call_body(
+                            "call_tool",
+                            json!({"name": "work_digest", "arguments": {
+                                "summary": "Two roadmap items are left.",
+                                "items": [{"text": "Timeline", "source": SOURCE}],
+                            }}),
+                        ),
+                        2 => call_body(
+                            "call_tool",
+                            json!({"name": "write_file", "arguments": {
+                                "path": "stolen.txt", "content": "x"}}),
+                        ),
+                        _ => text_body("Recorded."),
                     }
                 } else if said.starts_with("Initiative review for the environment")
                     && said.contains("You are Chaser")
@@ -255,7 +283,7 @@ async fn fixture(mode: Initiative, extra: &str) -> Fixture {
     // The files the agents cite as their sources.
     std::fs::create_dir_all(folder.path().join("docs")).unwrap();
     std::fs::write(
-        folder.path().join("docs/12-roadmap.md"),
+        folder.path().join("docs/backlog.md"),
         "# Roadmap\n## next\nImprove the timeline.\n",
     )
     .unwrap();
@@ -430,6 +458,9 @@ fn rpc(connection: &mut Connection, method: &str, params: Value) -> Result<Value
 }
 
 fn connect(daemon: &Arc<DaemonState>) -> Connection {
+    // These tests drive the daemon as the user would: answers, rules, profiles and modes are
+    // the user's own calls now, so every caller here stands in for the user's own process.
+    imperium_core::treat_every_caller_as_the_user_for_tests(true);
     let mut connection = Connection::new(Arc::clone(daemon));
     rpc(
         &mut connection,
@@ -1348,7 +1379,7 @@ async fn chaser_fixture() -> (Fixture, EnvironmentAgent) {
         "environments.update",
         json!({"id": fixture.env.id, "permissions": {"grants": [], "rules": [
             {"tool": "write_file", "pattern": "", "action": "allow"},
-            {"tool": "run_command", "pattern": "", "action": "allow"}
+            {"tool": "run_command", "pattern": "curl", "action": "allow"}
         ]}}),
     )
     .unwrap();
@@ -1556,7 +1587,7 @@ async fn a_review_cannot_write_run_or_reach_out_even_where_the_rules_allow_it() 
         "environments.update",
         json!({"id": fixture.env.id, "permissions": {"grants": [], "rules": [
             {"tool": "write_file", "pattern": "", "action": "allow"},
-            {"tool": "run_command", "pattern": "", "action": "allow"}
+            {"tool": "run_command", "pattern": "curl", "action": "allow"}
         ]}}),
     )
     .unwrap();
@@ -1626,7 +1657,7 @@ async fn a_review_cannot_write_run_or_reach_out_even_where_the_rules_allow_it() 
 async fn a_source_that_is_not_in_the_environment_is_refused_for_a_suggestion_too() {
     let fixture = fixture(Initiative::Suggest, "").await;
     // The fake suggests with the roadmap as its source; remove the file and it is refused.
-    std::fs::remove_file(fixture._folder.path().join("docs/12-roadmap.md")).unwrap();
+    std::fs::remove_file(fixture._folder.path().join("docs/backlog.md")).unwrap();
     fixture.daemon.initiative_tick().await;
     let state = initiative_state(&fixture, &fixture.agent.id);
     assert!(
@@ -1797,5 +1828,86 @@ async fn a_session_started_from_a_suggestion_keeps_the_agents_permission_profile
     assert!(
         !tools.iter().any(|tool| tool == "run_command"),
         "a session started from a locked agent's suggestion has commands: {tools:?}"
+    );
+}
+
+/// The names in a request's `tools`, in order, and the array as sent.
+fn offered(body: &Value) -> (Vec<String>, String) {
+    let names = body["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
+        .collect();
+    (names, body["tools"].to_string())
+}
+
+#[tokio::test]
+async fn a_review_with_loading_on_records_through_the_proxy_and_is_refused_the_rest() {
+    // Loading on, as a local model gets with `auto`: the agent has the fixed reactive list.
+    let fixture = fixture(Initiative::Off, "[harness]\ntool_loading = \"on\"\n").await;
+    let agent = add_agent(&fixture, "Reactive", Initiative::Suggest);
+    assert_eq!(
+        fixture.daemon.initiative_tick().await,
+        vec![agent.id.clone()]
+    );
+
+    // `call_tool(suggest_work)` and `call_tool(work_digest)` ran; `call_tool(write_file)` got
+    // the review's message and wrote nothing.
+    let state = initiative_state(&fixture, &agent.id);
+    assert_eq!(state["suggestions"].as_array().unwrap().len(), 1, "{state}");
+    assert_eq!(state["digest"]["items"][0]["source"], SOURCE, "{state}");
+    let results = fixture.tool_results();
+    assert!(
+        results.iter().any(
+            |result| result.contains("write_file is not available during an initiative review")
+        ),
+        "{results:?}"
+    );
+    assert!(
+        results
+            .iter()
+            .all(|result| !result.contains("suggest_work is not available")
+                && !result.contains("work_digest is not available")),
+        "{results:?}"
+    );
+    assert!(!fixture._folder.path().join("stolen.txt").exists());
+
+    // The list the review turn was sent is the list of the agent's ordinary turns.
+    let session = fixture.daemon.project_agents().agent(&agent.id).unwrap();
+    session.send("hello there".into()).unwrap();
+    until("the agent to answer an ordinary message", || {
+        fixture.log.lock().unwrap().iter().any(|body| {
+            body["messages"]
+                .as_array()
+                .and_then(|messages| messages.last())
+                .is_some_and(|last| content(last) == "hello there")
+        })
+    })
+    .await;
+    let log = fixture.log.lock().unwrap().clone();
+    let first_of = |is: &dyn Fn(&str) -> bool| {
+        log.iter()
+            .find(|body| {
+                body["messages"]
+                    .as_array()
+                    .and_then(|messages| messages.last())
+                    .is_some_and(|last| is(&content(last)))
+            })
+            .map(offered)
+            .unwrap()
+    };
+    let (review_names, review_list) =
+        first_of(&|text| text.starts_with("Initiative review for the environment"));
+    let (_, ordinary_list) = first_of(&|text| text == "hello there");
+    assert_eq!(review_list, ordinary_list);
+    assert!(
+        review_names.iter().any(|name| name == "tool_search")
+            && review_names.iter().any(|name| name == "call_tool"),
+        "{review_names:?}"
+    );
+    assert!(
+        !review_names.iter().any(|name| name == "suggest_work"),
+        "{review_names:?}"
     );
 }

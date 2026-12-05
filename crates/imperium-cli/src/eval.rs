@@ -1,0 +1,1146 @@
+//! `imperium run`: one task through the real Imperium agent loop, against any OpenAI-compatible
+//! endpoint, with the result printed as JSON. It is the harness evaluations of Imperium's own
+//! models run through (see "Running evals through the harness" in docs/03-agent-engine.md).
+//!
+//! The session runs in the shared daemon (`session.eval_create`), so the user's permission rules,
+//! path grants, isolation tier and protected folders apply exactly as they do in the app. This
+//! module reads the command line, the task, the variant and the recordings, starts the session,
+//! follows its events and prints what the daemon recorded.
+
+pub mod replay;
+pub mod variant;
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use clap::ValueEnum;
+use imperium_api::{Effort, PermissionMode};
+use imperium_client::Client;
+use imperium_config::Paths;
+use imperium_protocol::PROTOCOL_VERSION;
+use imperium_protocol::jsonrpc::ErrorObject;
+use imperium_protocol::methods::{
+    EVAL_HARNESS_PROTOCOL, EVAL_SANDBOX_PROTOCOL, EVAL_TAPE_PROTOCOL, EvalModel, EvalModelAlias,
+    EvalOptions, EvalRatioTape, EvalReply, EvalResult, EvalSandboxMode, EvalTapeMode, EvalVariant,
+    SANDBOX_UNAVAILABLE, SessionDelete, SessionDeleteParams, SessionEvalCreate,
+    SessionEvalCreateParams, SessionEvalResult, SessionEvalResultParams, SessionPromptPreview,
+    SessionSend, SessionSendParams,
+};
+use imperium_protocol::session::{
+    AgentEvent, Plan, ROOT_AGENT, SESSION_EVENT, SessionEvent, SessionEventParams,
+};
+use serde_json::{Value, json};
+
+/// The version of the JSON this command prints.
+/// Version 2 added the `sandbox` block and the `sandbox_unavailable` exit reason (exit code 4).
+/// Version 3 added `harness` (the Ratio harness that ran, or `{ "name": "native" }`) and `ratio`
+/// (what it recorded).
+pub const SCHEMA_VERSION: u32 = 3;
+
+/// What `{workspace}` stands for in a prompt that is printed without a real folder.
+const WORKSPACE_PLACEHOLDER: &str = "{workspace}";
+
+/// The loop flags `--flag key=value` (and a variant file's `[flags]`) understand.
+pub const FLAGS: &[(&str, &str)] = &[
+    (
+        "max_steps",
+        "most model calls the root agent makes in the turn (default 50)",
+    ),
+    (
+        "effort",
+        "reasoning effort: low, medium, high or max (--effort wins)",
+    ),
+    (
+        "auto_compact",
+        "true or false: compact the conversation when it nears the context window (default false)",
+    ),
+    (
+        "auto_compact_at",
+        "share of the window (0 to 1) at which a running turn compacts; 0 is off (default off)",
+    ),
+    (
+        "knowledge",
+        "true or false: knowledge agents and their tools (default true)",
+    ),
+    (
+        "attended",
+        "true or false: act as if a person reads the turns, which turns the harness aids that \
+         talk to one on when `harness` allows it (default false)",
+    ),
+    (
+        "harness",
+        "on, off or auto: the harness aids for small models while attended (default auto)",
+    ),
+    (
+        "tool_loading",
+        "on, off or auto: a small fixed tool list with tool_search and call_tool (default off)",
+    ),
+    (
+        "result_spill",
+        "true or false: save a tool result too large for the conversation to a file and show a preview and the path (default false, unlike the setting, so baselines stay comparable)",
+    ),
+    (
+        "clear_stale_results",
+        "true or false: stub old file reads, searches and fetches before a compaction summary (default true)",
+    ),
+    (
+        "parallel_reads",
+        "0 to 8: most read-only calls of one step run at once, results in call order (default 0)",
+    ),
+];
+
+/// `--sandbox`: whether the run needs the throwaway sandbox its commands run in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SandboxMode {
+    // Plain comments, not doc comments: the flag's own help describes the values.
+    // Commands run in a throwaway sandbox when there is one, and are refused otherwise.
+    Auto,
+    // Without a throwaway sandbox the run is refused before any model call (exit code 4).
+    Require,
+    // No sandbox is made, and every command is refused (a plan-only run).
+    None,
+}
+
+impl From<SandboxMode> for EvalSandboxMode {
+    fn from(mode: SandboxMode) -> Self {
+        match mode {
+            SandboxMode::Auto => EvalSandboxMode::Auto,
+            SandboxMode::Require => EvalSandboxMode::Require,
+            SandboxMode::None => EvalSandboxMode::None,
+        }
+    }
+}
+
+/// `--ratio-tape-mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TapeModeArg {
+    Record,
+    Replay,
+}
+
+/// The first line of a tape file: what it holds and the digest of the tape after it, so a file
+/// edited by even one byte is refused before the daemon reads it.
+const TAPE_FORMAT: &str = "imperium-ratio-tape";
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(text.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Reads a tape file: its header, then the tape, whose digest must match the header's.
+fn read_tape(path: &Path) -> anyhow::Result<String> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("could not read the tape {}", path.display()))?;
+    let (header, tape) = text
+        .split_once('\n')
+        .with_context(|| format!("{} is not a tape file", path.display()))?;
+    let header: Value = serde_json::from_str(header)
+        .with_context(|| format!("{} is not a tape file", path.display()))?;
+    if header["format"] != TAPE_FORMAT {
+        bail!("{} is not an Imperium Ratio tape", path.display());
+    }
+    if header["sha256"].as_str() != Some(sha256_hex(tape).as_str()) {
+        bail!(
+            "the tape {} was refused: its contents changed since it was recorded",
+            path.display()
+        );
+    }
+    Ok(tape.to_string())
+}
+
+/// Writes a recorded tape with its header.
+fn write_tape(
+    path: &Path,
+    tape: &str,
+    harness: &imperium_protocol::methods::EvalHarness,
+) -> anyhow::Result<()> {
+    let header = json!({
+        "format": TAPE_FORMAT,
+        "sha256": sha256_hex(tape),
+        "harness": harness.name,
+        "hash": harness.hash,
+        "ratio": harness.ratio_version,
+        "ir": harness.ir_version,
+        "tape": harness.tape_version,
+    });
+    std::fs::write(path, format!("{header}\n{tape}"))
+        .with_context(|| format!("could not write the tape {}", path.display()))
+}
+
+/// An on/off switch on the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Switch {
+    On,
+    Off,
+}
+
+/// `imperium run`: run one task through the agent loop and print the result as JSON.
+#[derive(Debug, Clone, clap::Args)]
+pub struct RunArgs {
+    /// Run a task and print its result. Required to run a task (`--print-prompt` needs it not).
+    #[arg(long, required_unless_present = "print_prompt")]
+    pub headless: bool,
+    /// Print the result as JSON. It is the only output format; scripts pass it to say so.
+    #[arg(long)]
+    pub json: bool,
+    /// Print the resolved system prompt and tool schemas as JSON and stop, without calling a
+    /// model. The prompt shows `{workspace}` where the working folder goes.
+    #[arg(long, conflicts_with_all = ["task", "subagent_replay"])]
+    pub print_prompt: bool,
+    /// The task: a JSON file with a `prompt` (its other fields are kept in the output), or the
+    /// prompt itself.
+    #[arg(long, required_unless_present = "print_prompt")]
+    pub task: Option<String>,
+    /// The folder the agent works in, as a project of the daemon: the user's permission rules,
+    /// grants and isolation tier for it apply. Point it at a copy: the tools can change it where
+    /// the permission mode lets them.
+    #[arg(long, required_unless_present = "print_prompt")]
+    pub workspace: Option<PathBuf>,
+    /// The root model's endpoint: an OpenAI-compatible base URL such as
+    /// `http://127.0.0.1:8080/v1`, optionally followed by `#<model id>`.
+    #[arg(long, required_unless_present = "print_prompt")]
+    pub root_model: Option<String>,
+    /// The root model's id at that endpoint (when `--root-model` has no `#<id>`).
+    #[arg(long)]
+    pub model_id: Option<String>,
+    /// The environment variable that holds the endpoint's API key. The key is never printed.
+    #[arg(long, value_name = "VAR")]
+    pub api_key_env: Option<String>,
+    /// The root model runs on this machine (a local llama-server): the harness aids that are
+    /// `auto` count as on, as in the product, where `auto` means on for a local model.
+    #[arg(long)]
+    pub local: bool,
+    /// Look up named variants under this folder's `config` folder (laid out as
+    /// `IMPERIUM_HOME`) instead of the user's own.
+    #[arg(long, value_name = "DIR")]
+    pub config_home: Option<PathBuf>,
+    /// Run the named agent file (`agents/<name>.md`) as the root agent instead of the standard
+    /// root: its instructions follow the base ones and only the tools it lists are offered; a
+    /// file that lists `tools` with nothing in the list has none (a single-turn critic).
+    #[arg(long, value_name = "NAME")]
+    pub agent: Option<String>,
+    /// The root model's context window in tokens.
+    #[arg(long, value_name = "N")]
+    pub context_tokens: Option<u64>,
+    /// How hard a model that can reason thinks: low, medium, high or max.
+    #[arg(long)]
+    pub effort: Option<Effort>,
+    /// Turn thinking on or off by sending `chat_template_kwargs.enable_thinking` (llama.cpp,
+    /// vLLM).
+    #[arg(long, value_enum)]
+    pub thinking: Option<Switch>,
+    /// A JSON object sent as `chat_template_kwargs` with every request of the root model.
+    #[arg(long, value_name = "JSON")]
+    pub chat_template_kwargs: Option<String>,
+    /// A named variant (`<config>/harness-variants/<name>.toml`) or the path of a variant file.
+    #[arg(long)]
+    pub variant: Option<String>,
+    /// A text file appended to the root agent's system prompt, after any variant's edits.
+    #[arg(long, value_name = "FILE")]
+    pub prompt_overlay: Option<PathBuf>,
+    /// A loop flag, `key=value`; repeatable. The flags are listed in docs/03-agent-engine.md:
+    /// max_steps, effort, auto_compact, auto_compact_at, knowledge, attended, harness, tool_loading,
+    /// clear_stale_results, result_spill, parallel_reads.
+    #[arg(long = "flag", value_name = "KEY=VALUE")]
+    pub flags: Vec<String>,
+    /// Answer subagents from this recordings file instead of running them (no model calls for
+    /// subagents). A task file with a `subagent_replay` object is used when this is not given.
+    #[arg(long, value_name = "FILE")]
+    pub subagent_replay: Option<PathBuf>,
+    /// Run this Ratio harness as the root agent's loop instead of the native one: a package
+    /// (`consul`, `user:consul`, `std:default`) or a `.ratio` file. Needs `ratio.enabled = true`
+    /// in your own configuration. A file under `<config>/harnesses/` has your trust, any other
+    /// file a project's.
+    #[arg(long, value_name = "PACKAGE|FILE", conflicts_with = "print_prompt")]
+    pub harness: Option<String>,
+    /// A model name the harness uses, resolved to this run's own endpoint: `<name>=root` (the
+    /// root model) or `<name>=<base url>#<model id>` (another model at the same endpoint);
+    /// repeatable. Never a model of your catalogue or another endpoint.
+    #[arg(long = "model-alias", value_name = "NAME=TARGET")]
+    pub model_aliases: Vec<String>,
+    /// Record the harness's turn to this tape file, or replay it from the file
+    /// (`--ratio-tape-mode`). A replay calls no model and answers every effect from the tape; a
+    /// tape whose contents changed since it was written is refused.
+    #[arg(long, value_name = "FILE", requires = "harness")]
+    pub ratio_tape: Option<PathBuf>,
+    /// What `--ratio-tape` does: record the turn, or replay it.
+    #[arg(long, value_enum, default_value_t = TapeModeArg::Record, requires = "ratio_tape")]
+    pub ratio_tape_mode: TapeModeArg,
+    /// Stop before the next model call once this much has been spent, in US dollars. Needs
+    /// prices (`--price-in` and `--price-out`).
+    #[arg(long, value_name = "USD")]
+    pub cost_ceiling: Option<f64>,
+    /// Stop before the next model call once this many tokens (prompt plus completion, over all
+    /// agents) have been used.
+    #[arg(long, value_name = "N")]
+    pub token_ceiling: Option<u64>,
+    /// Price of a million prompt tokens in US dollars, for the cost ledger.
+    #[arg(long, value_name = "USD")]
+    pub price_in: Option<f64>,
+    /// Price of a million completion tokens in US dollars, for the cost ledger.
+    #[arg(long, value_name = "USD")]
+    pub price_out: Option<f64>,
+    /// How the agent's tool calls are checked, on top of the user's permission rules and the
+    /// isolation tier. A call that would ask is always denied: nobody answers. `full` runs
+    /// everything the rules and the safety floor do not stop, except commands: a headless run
+    /// never starts a process on this machine (see `--sandbox`).
+    #[arg(long, default_value_t = PermissionMode::Default)]
+    pub permission_mode: PermissionMode,
+    /// Where the agent's commands run. A headless run never runs a command on this machine, in
+    /// any permission mode: `auto` runs them in a throwaway sandbox when there is one and
+    /// refuses them otherwise; `require` refuses the run before any model call when there is
+    /// none (exit code 4, `sandbox_unavailable`); `none` makes no sandbox and refuses every
+    /// command. No throwaway sandbox exists yet, so commands are refused.
+    #[arg(long, value_enum, default_value_t = SandboxMode::Auto)]
+    pub sandbox: SandboxMode,
+    /// Stop the run after this many seconds.
+    #[arg(long, default_value_t = 1800, value_name = "SECONDS")]
+    pub timeout_s: u64,
+    /// Write the session's events, one JSON object per line, to this file.
+    #[arg(long, value_name = "FILE")]
+    pub journal: Option<PathBuf>,
+}
+
+/// What a run came to: the JSON to print and the process exit code.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outcome {
+    pub json: Value,
+    /// 0 when the root agent finished its turn; 3 when the run stopped early (see the JSON's
+    /// `exit_reason`); 4 when `--sandbox require` found no throwaway sandbox.
+    pub code: i32,
+}
+
+/// Runs the command in the daemon `client` is connected to: one task, or the prompt printout.
+pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> {
+    let printing = args.print_prompt;
+    if args.permission_mode == PermissionMode::Full {
+        eprintln!(
+            "warning: --permission-mode full runs everything your permission rules and the \
+             safety floor do not stop, except commands, which a headless run never starts on \
+             this machine"
+        );
+    }
+    let setup = Setup::new(&args)?;
+    let project_dir = match &args.workspace {
+        Some(dir) => {
+            let dir = std::path::absolute(dir)
+                .with_context(|| format!("the workspace {}", dir.display()))?;
+            if !dir.is_dir() {
+                bail!("the workspace {} is not a folder", dir.display());
+            }
+            Some(dir.to_string_lossy().into_owned())
+        }
+        None => None,
+    };
+    let params = SessionEvalCreateParams {
+        environment_id: None,
+        project_dir,
+        options: setup.options.clone(),
+    };
+    if printing {
+        let preview = client.call::<SessionPromptPreview>(params).await?;
+        return Ok(Outcome {
+            json: json!({
+                "schema_version": SCHEMA_VERSION,
+                "mode": "print_prompt",
+                "engine": engine_json(),
+                "variant": variant_json(&setup.options.variant, &preview.variant_config_hash, &preview.warnings),
+                "context_tokens": args.context_tokens,
+                "prompt_hash": preview.prompt_hash,
+                "system_prompt": preview.system_prompt,
+                "workspace_placeholder": WORKSPACE_PLACEHOLDER,
+                "tools": preview.tools,
+                "deferred_tools": preview.deferred_tools,
+                "tool_loading": preview.tool_loading,
+            }),
+            code: 0,
+        });
+    }
+
+    let started = std::time::Instant::now();
+    // A daemon older than the sandbox drops `sandbox` unread and would run the commands on the
+    // host: refused before anything is asked of it.
+    let protocol = client.daemon().protocol;
+    if !imperium_protocol::methods::keeps_eval_commands_off_the_host(protocol) {
+        let reason = format!(
+            "the daemon speaks protocol {}.{}, older than {}.{}, and would run the agent's \
+             commands on this machine",
+            protocol.major,
+            protocol.minor,
+            EVAL_SANDBOX_PROTOCOL.major,
+            EVAL_SANDBOX_PROTOCOL.minor
+        );
+        let sandbox = json!({
+            "mode": setup.options.sandbox,
+            "available": false,
+            "backend": null,
+            "reason": reason,
+        });
+        let message = format!("{reason}: restart or upgrade the daemon");
+        return Ok(refused(&args, &setup, message, sandbox, started));
+    }
+    // A daemon older than Ratio harnesses drops `harness` and `model_aliases` unread and runs the
+    // native loop, which the run would report and score as the harness: refused here.
+    if setup.options.ratio_tape.is_some()
+        && !imperium_protocol::methods::records_eval_tapes(protocol)
+    {
+        bail!(
+            "the daemon speaks protocol {}.{}, older than {}.{}, and would ignore --ratio-tape: \
+             restart or upgrade the daemon",
+            protocol.major,
+            protocol.minor,
+            EVAL_TAPE_PROTOCOL.major,
+            EVAL_TAPE_PROTOCOL.minor
+        );
+    }
+    let wants_harness = setup.options.harness.is_some() || !setup.options.model_aliases.is_empty();
+    if wants_harness && !imperium_protocol::methods::runs_eval_harnesses(protocol) {
+        bail!(
+            "the daemon speaks protocol {}.{}, older than {}.{}, and would ignore --harness and \
+             --model-alias and run the native loop: restart or upgrade the daemon",
+            protocol.major,
+            protocol.minor,
+            EVAL_HARNESS_PROTOCOL.major,
+            EVAL_HARNESS_PROTOCOL.minor
+        );
+    }
+    let created = match client.call::<SessionEvalCreate>(params).await {
+        Ok(created) => created,
+        Err(imperium_client::ClientError::Rpc(error)) if sandbox_unavailable(&error) => {
+            let sandbox = error
+                .data
+                .as_ref()
+                .map_or(Value::Null, |data| data["sandbox"].clone());
+            return Ok(refused(&args, &setup, error.message, sandbox, started));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let session_id = created.session_id.clone();
+    let sent = client
+        .call::<SessionSend>(SessionSendParams {
+            session_id: session_id.clone(),
+            text: setup.task.prompt.clone(),
+            mode: None,
+            agent_id: None,
+            confirm_budget: None,
+            attachments: Vec::new(),
+        })
+        .await;
+    if let Err(error) = sent {
+        let _ = delete(client, &session_id).await;
+        return Err(error.into());
+    }
+    let mut log = EventLog::default();
+    let end = follow(client, &session_id, args.timeout_s, &mut log).await;
+    let wall_time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let result = client
+        .call::<SessionEvalResult>(SessionEvalResultParams {
+            session_id: session_id.clone(),
+        })
+        .await;
+    let _ = delete(client, &session_id).await;
+    let result = result?;
+    if let Some(path) = &args.journal {
+        write_journal(path, &log.events)?;
+    }
+    for warning in &result.warnings {
+        eprintln!("warning: variant {}: {warning}", setup.options.variant.id);
+    }
+    let mut exit_reason = exit_reason(&end, &result);
+    let mut error = end.error();
+    // A result that does not say where commands ran came from a daemon that may have run them
+    // on the host: the run failed, whatever the agent did.
+    if result.sandbox.is_none() {
+        exit_reason = "error";
+        error = json!(
+            "the daemon did not say where the run's commands ran (no `sandbox` in its result), \
+             so they may have run on this machine: restart or upgrade the daemon"
+        );
+    }
+    // A run that asked for a harness and got a result without one did not run it.
+    if setup.options.harness.is_some() && result.harness.is_none() {
+        exit_reason = "error";
+        error = json!(
+            "the daemon did not report the harness it ran (no `harness` in its result), so the \
+             run may have used the native loop: restart or upgrade the daemon"
+        );
+    }
+    // A recorded tape goes to its file, with its header.
+    if let (Some(path), TapeModeArg::Record) = (&args.ratio_tape, args.ratio_tape_mode) {
+        match result
+            .harness
+            .as_ref()
+            .and_then(|h| h.tape.as_ref().map(|t| (h, t)))
+        {
+            Some((harness, tape)) => write_tape(path, tape, harness)?,
+            None => {
+                exit_reason = "error";
+                error = json!("the harness's turn recorded no tape");
+            }
+        }
+    }
+    let priced = setup.options.model.price_in.is_some() || setup.options.model.price_out.is_some();
+    // A harness's own reply and error stand for the turn's (its model calls are its methods').
+    let (harness, ratio, final_reply) = match &result.harness {
+        Some(h) => {
+            if let Some(message) = &h.error {
+                error = json!(format!("the harness {} raised {message}", h.name));
+            }
+            (
+                json!({
+                    "name": h.name,
+                    "version": h.version,
+                    "hash": h.hash,
+                    "closure_hash": h.closure_hash,
+                    "source": h.source,
+                    "status": h.status,
+                }),
+                json!({ "metrics": h.metrics, "labels": h.labels }),
+                h.reply.as_ref().map_or(Value::Null, |reply| json!(reply)),
+            )
+        }
+        None => (
+            json!({ "name": "native" }),
+            Value::Null,
+            final_reply(&result),
+        ),
+    };
+    let json = json!({
+        "schema_version": SCHEMA_VERSION,
+        "mode": "run",
+        "engine": engine_json(),
+        "task": setup.task.json(),
+        "agent": args.agent,
+        "model": setup.model_json(),
+        "variant": variant_json(&setup.options.variant, &result.variant_config_hash, &result.warnings),
+        "prompt_hash": result.prompt_hash,
+        "system_prompt": result.last_request.as_ref().map(|request| request.system_prompt.clone()),
+        "tools": result.first_request.as_ref().map_or_else(Vec::new, |request| request.tools.clone()),
+        "tool_loading": result.tool_loading,
+        "transcript": transcript(&result),
+        "final_reply": final_reply,
+        "harness": harness,
+        "ratio": ratio,
+        "plan": result
+            .plan
+            .clone()
+            .or_else(|| log.plan.as_ref().and_then(|plan| serde_json::to_value(plan).ok())),
+        "subagents": subagents_json(&log, &result),
+        "replay": result.replay,
+        "ledger": {
+            "total": total_ledger(&result, priced),
+            "root": ledger_json(&result.root, priced),
+            "subagents": ledger_json(&result.subagents, priced),
+            "calls_without_reported_usage": result.estimated_calls,
+            "priced": priced,
+            "cost_ceiling_usd": args.cost_ceiling,
+            "token_ceiling": args.token_ceiling,
+        },
+        "wall_time_ms": wall_time_ms,
+        "exit_reason": exit_reason,
+        "error": error,
+        "root_tool_calls": log.tool_calls,
+        "failed_tool_calls": log.failed_tool_calls,
+        "permission_requests": result.permissions,
+        "questions_asked": result.questions,
+        "compactions": log.compactions,
+        "notices": log.notices,
+        "endpoint_errors": result.errors,
+        "sandbox": result.sandbox,
+    });
+    let code = if exit_reason == "completed" { 0 } else { 3 };
+    Ok(Outcome { json, code })
+}
+
+/// The daemon refused a `--sandbox require` run because there is no throwaway sandbox.
+fn sandbox_unavailable(error: &ErrorObject) -> bool {
+    error
+        .data
+        .as_ref()
+        .is_some_and(|data| data["exit_reason"] == SANDBOX_UNAVAILABLE)
+}
+
+/// The result of a run refused before it started (`--sandbox require` with no throwaway
+/// sandbox, or a daemon too old to keep commands off the host): no session was made and no
+/// model called, so it has only these keys. Exit code 4.
+fn refused(
+    args: &RunArgs,
+    setup: &Setup,
+    message: String,
+    sandbox: Value,
+    started: std::time::Instant,
+) -> Outcome {
+    Outcome {
+        json: json!({
+            "schema_version": SCHEMA_VERSION,
+            "mode": "run",
+            "engine": engine_json(),
+            "task": setup.task.json(),
+            "agent": args.agent,
+            "model": setup.model_json(),
+            "wall_time_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "exit_reason": SANDBOX_UNAVAILABLE,
+            "error": message,
+            "sandbox": sandbox,
+        }),
+        code: 4,
+    }
+}
+
+/// Deletes the evaluation session: it is not kept.
+async fn delete(client: &mut Client, session_id: &str) -> Result<(), imperium_client::ClientError> {
+    client
+        .call::<SessionDelete>(SessionDeleteParams {
+            session_id: session_id.to_string(),
+            remove_worktrees: false,
+        })
+        .await
+        .map(|_| ())
+}
+
+/// How often the daemon is asked how the run stands when no event has come: the daemon is the
+/// authority on how the turn ended, and a notification can be missed.
+const POLL: Duration = Duration::from_secs(2);
+
+/// Reads the session's events until the root agent's turn ends, the session pauses for a usage
+/// limit, the connection fails, or `timeout_s` passes. When the events are quiet it asks the
+/// daemon for the run's end.
+async fn follow(client: &mut Client, session_id: &str, timeout_s: u64, log: &mut EventLog) -> End {
+    let deadline = tokio::time::sleep(Duration::from_secs(timeout_s));
+    tokio::pin!(deadline);
+    loop {
+        let received = tokio::select! {
+            () = &mut deadline => return End::Timeout,
+            () = tokio::time::sleep(POLL) => None,
+            notification = client.next_notification() => Some(notification),
+        };
+        let Some(received) = received else {
+            let asked = client
+                .call::<SessionEvalResult>(SessionEvalResultParams {
+                    session_id: session_id.to_string(),
+                })
+                .await;
+            match asked.map(|result| result.ended) {
+                Ok(Some(ended)) => return end_of(&ended),
+                Ok(None) => continue,
+                Err(error) => return End::Failed(error.to_string()),
+            }
+        };
+        let notification = match received {
+            Ok(notification) => notification,
+            Err(error) => return End::Failed(error.to_string()),
+        };
+        if notification.method != SESSION_EVENT {
+            continue;
+        }
+        let Ok(params) = serde_json::from_value::<SessionEventParams>(notification.params) else {
+            continue;
+        };
+        if params.session_id != session_id {
+            continue;
+        }
+        if let Some(end) = log.observe(params.agent_event) {
+            return end;
+        }
+    }
+}
+
+/// The run's end as the daemon recorded it.
+fn end_of(ended: &imperium_protocol::methods::EvalEnd) -> End {
+    let message = ended.message.clone().unwrap_or_default();
+    match ended.reason.as_str() {
+        "completed" => End::Completed,
+        "timeout" => End::Timeout,
+        "paused" => End::Paused(message),
+        _ => End::Failed(message),
+    }
+}
+
+fn write_journal(path: &Path, events: &[AgentEvent]) -> anyhow::Result<()> {
+    let mut text = String::new();
+    for event in events {
+        text.push_str(&serde_json::to_string(event)?);
+        text.push('\n');
+    }
+    std::fs::write(path, text).with_context(|| format!("could not write {}", path.display()))
+}
+
+/// How the run ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum End {
+    Completed,
+    Failed(String),
+    Timeout,
+    Paused(String),
+}
+
+impl End {
+    fn error(&self) -> Value {
+        match self {
+            End::Completed | End::Timeout => Value::Null,
+            End::Failed(message) | End::Paused(message) => json!(message),
+        }
+    }
+}
+
+fn exit_reason(end: &End, result: &EvalResult) -> &'static str {
+    match end {
+        End::Completed => "completed",
+        End::Timeout => "timeout",
+        End::Paused(_) => "rate_limited",
+        End::Failed(message) => match result.ceiling.as_deref() {
+            Some("cost_ceiling") => "cost_ceiling",
+            Some("token_ceiling") => "token_ceiling",
+            _ if message.starts_with("stopped after") && message.contains("model calls") => {
+                "step_limit"
+            }
+            _ if result.errors.is_empty() => "error",
+            _ => "model_error",
+        },
+    }
+}
+
+/// What the run saw happen, from the session's events.
+#[derive(Debug, Default)]
+struct EventLog {
+    events: Vec<AgentEvent>,
+    plan: Option<Plan>,
+    subagents: Vec<SubagentRow>,
+    notices: Vec<String>,
+    compactions: u64,
+    tool_calls: u64,
+    failed_tool_calls: u64,
+}
+
+#[derive(Debug)]
+struct SubagentRow {
+    task_id: String,
+    brief: String,
+    model: String,
+    finished: Option<(bool, String)>,
+}
+
+impl EventLog {
+    /// Takes in one event and says when the root agent's turn ended.
+    fn observe(&mut self, event: AgentEvent) -> Option<End> {
+        let root = event.agent_id == ROOT_AGENT;
+        let end = match &event.event {
+            SessionEvent::PlanUpdated { plan } if root => {
+                self.plan = Some(plan.clone());
+                None
+            }
+            SessionEvent::TaskSpawned {
+                task_id,
+                brief,
+                model,
+                ..
+            } => {
+                self.subagents.push(SubagentRow {
+                    task_id: task_id.clone(),
+                    brief: brief.clone(),
+                    model: model.clone(),
+                    finished: None,
+                });
+                None
+            }
+            SessionEvent::TaskFinished {
+                task_id,
+                ok,
+                report,
+                ..
+            } => {
+                if let Some(row) = self
+                    .subagents
+                    .iter_mut()
+                    .find(|row| row.task_id == *task_id)
+                {
+                    row.finished = Some((*ok, report.clone()));
+                }
+                None
+            }
+            SessionEvent::ToolFinished { ok, .. } if root => {
+                self.tool_calls += 1;
+                if !ok {
+                    self.failed_tool_calls += 1;
+                }
+                None
+            }
+            SessionEvent::Notice { message } => {
+                self.notices.push(message.clone());
+                None
+            }
+            SessionEvent::ContextCompacted { .. } if root => {
+                self.compactions += 1;
+                None
+            }
+            SessionEvent::Paused { reason, .. } => Some(End::Paused(reason.clone())),
+            SessionEvent::TurnCompleted { .. } if root => Some(End::Completed),
+            SessionEvent::TurnFailed { message } if root => Some(End::Failed(message.clone())),
+            _ => None,
+        };
+        self.events.push(event);
+        end
+    }
+}
+
+/// The task as given: its prompt, and the file it came from.
+#[derive(Debug, Clone)]
+struct Task {
+    id: Option<String>,
+    prompt: String,
+    source: String,
+    raw: Option<Value>,
+}
+
+impl Task {
+    /// `spec` is a JSON file when it names one that exists, otherwise the prompt itself.
+    fn load(spec: &str) -> anyhow::Result<Self> {
+        let path = Path::new(spec);
+        if path.extension().is_some_and(|ext| ext == "json") && path.is_file() {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("could not read the task {}", path.display()))?;
+            let raw: Value = serde_json::from_str(&text)
+                .with_context(|| format!("{} is not valid JSON", path.display()))?;
+            let string = |key: &str| raw.get(key).and_then(Value::as_str).map(str::to_string);
+            let prompt = ["prompt", "user_prompt", "input", "message"]
+                .iter()
+                .find_map(|key| string(key))
+                .with_context(|| {
+                    format!("{} has no `prompt` (a string) to send", path.display())
+                })?;
+            let id = ["id", "task_id", "name"].iter().find_map(|key| string(key));
+            return Ok(Task {
+                id,
+                prompt,
+                source: path.display().to_string(),
+                raw: Some(raw),
+            });
+        }
+        if spec.trim().is_empty() {
+            bail!("--task is empty");
+        }
+        Ok(Task {
+            id: None,
+            prompt: spec.to_string(),
+            source: "inline".into(),
+            raw: None,
+        })
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "source": self.source,
+            "prompt": self.prompt,
+            "raw": self.raw,
+        })
+    }
+}
+
+/// Everything resolved from the command line before the session starts.
+struct Setup {
+    task: Task,
+    options: EvalOptions,
+}
+
+impl Setup {
+    fn new(args: &RunArgs) -> anyhow::Result<Self> {
+        let printing = args.print_prompt;
+        let task = if printing {
+            Task {
+                id: None,
+                prompt: String::new(),
+                source: "print-prompt".into(),
+                raw: None,
+            }
+        } else {
+            Task::load(args.task.as_deref().context("--task is required")?)?
+        };
+
+        let mut eval_variant = match &args.variant {
+            Some(spec) => {
+                let config_dir = match &args.config_home {
+                    Some(home) => Some(Paths::under(home).config_dir().to_path_buf()),
+                    None => Paths::from_env()
+                        .ok()
+                        .map(|paths| paths.config_dir().to_path_buf()),
+                };
+                variant::load(spec, config_dir.as_deref())?
+            }
+            None => variant::baseline(),
+        };
+        eval_variant = variant::with_flags(eval_variant, &args.flags)?;
+        if let Some(path) = &args.prompt_overlay {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("could not read the overlay {}", path.display()))?;
+            eval_variant = variant::with_overlay(eval_variant, text.trim_end().to_string());
+        }
+
+        let replay: Option<Vec<EvalReply>> = if printing {
+            None
+        } else {
+            let from_task = task
+                .raw
+                .as_ref()
+                .filter(|raw| raw.get("subagent_replay").is_some())
+                .cloned();
+            match (&args.subagent_replay, from_task) {
+                (Some(path), _) => Some(replay::load(path)?),
+                (None, Some(raw)) => Some(replay::from_value(raw)?),
+                (None, None) => None,
+            }
+        };
+
+        let (base_url, model_id) = if printing {
+            (
+                args.root_model
+                    .clone()
+                    .unwrap_or_else(|| "http://print-prompt.invalid/v1".into()),
+                args.model_id
+                    .clone()
+                    .unwrap_or_else(|| "print-prompt".into()),
+            )
+        } else {
+            split_model(
+                args.root_model
+                    .as_deref()
+                    .context("--root-model is required")?,
+                args.model_id.as_deref(),
+            )?
+        };
+        let api_key = match &args.api_key_env {
+            Some(name) => Some(
+                std::env::var(name)
+                    .with_context(|| format!("the environment variable {name} is not set"))?,
+            ),
+            None => None,
+        };
+
+        let mut kwargs = serde_json::Map::new();
+        if let Some(switch) = args.thinking {
+            kwargs.insert("enable_thinking".into(), json!(switch == Switch::On));
+        }
+        if let Some(text) = &args.chat_template_kwargs {
+            let value: Value =
+                serde_json::from_str(text).context("--chat-template-kwargs is not valid JSON")?;
+            let Value::Object(map) = value else {
+                bail!("--chat-template-kwargs must be a JSON object");
+            };
+            kwargs.extend(map);
+        }
+
+        Ok(Setup {
+            task,
+            options: EvalOptions {
+                model: EvalModel {
+                    base_url,
+                    model_id,
+                    api_key,
+                    chat_template_kwargs: (!kwargs.is_empty()).then_some(Value::Object(kwargs)),
+                    local: args.local,
+                    effort: args.effort.map(|effort| effort.as_str().to_string()),
+                    context_tokens: args.context_tokens,
+                    price_in: args.price_in,
+                    price_out: args.price_out,
+                },
+                variant: eval_variant,
+                replay,
+                agent: args.agent.clone(),
+                permission_mode: Some(args.permission_mode.as_str().to_string()),
+                cost_ceiling_usd: args.cost_ceiling,
+                token_ceiling: args.token_ceiling,
+                timeout_s: Some(args.timeout_s),
+                sandbox: args.sandbox.into(),
+                harness: harness_spec(args.harness.as_deref())?,
+                model_aliases: model_aliases(&args.model_aliases)?,
+                ratio_tape: match (&args.ratio_tape, args.ratio_tape_mode) {
+                    (None, _) => None,
+                    (Some(_), TapeModeArg::Record) => Some(EvalRatioTape {
+                        mode: EvalTapeMode::Record,
+                        tape: None,
+                    }),
+                    (Some(path), TapeModeArg::Replay) => Some(EvalRatioTape {
+                        mode: EvalTapeMode::Replay,
+                        tape: Some(read_tape(path)?),
+                    }),
+                },
+            },
+        })
+    }
+
+    fn model_json(&self) -> Value {
+        let model = &self.options.model;
+        json!({
+            "base_url": model.base_url,
+            "model_id": model.model_id,
+            "context_tokens": model.context_tokens,
+            "effort": model.effort,
+            "chat_template_kwargs": model.chat_template_kwargs,
+            "price_in_usd_per_mtok": model.price_in,
+            "price_out_usd_per_mtok": model.price_out,
+        })
+    }
+}
+
+fn variant_json(variant: &EvalVariant, config_hash: &str, warnings: &[String]) -> Value {
+    json!({
+        "id": variant.id,
+        "description": variant.description,
+        "source": variant.source,
+        "config_hash": config_hash,
+        "flags": variant.flags,
+        "overlay": variant.overlay.is_some(),
+        "warnings": warnings,
+    })
+}
+
+/// `--harness`: a package name as given, or a `.ratio` file as an absolute path (the daemon
+/// reads it, from its own working folder).
+fn harness_spec(spec: Option<&str>) -> anyhow::Result<Option<String>> {
+    let Some(spec) = spec.map(str::trim) else {
+        return Ok(None);
+    };
+    if spec.is_empty() {
+        bail!("--harness is empty");
+    }
+    if spec.ends_with(".ratio") {
+        let path = std::path::absolute(spec).with_context(|| format!("the harness file {spec}"))?;
+        return Ok(Some(path.to_string_lossy().into_owned()));
+    }
+    Ok(Some(spec.to_string()))
+}
+
+/// `--model-alias <name>=<target>`; the daemon checks that every target is the run's own
+/// endpoint.
+fn model_aliases(list: &[String]) -> anyhow::Result<Vec<EvalModelAlias>> {
+    list.iter()
+        .map(|item| {
+            let (name, target) = item
+                .split_once('=')
+                .with_context(|| format!("--model-alias {item}: give <name>=<target>"))?;
+            Ok(EvalModelAlias {
+                name: name.trim().to_string(),
+                target: target.trim().to_string(),
+            })
+        })
+        .collect()
+}
+
+/// The base URL and model id from `--root-model` (`<url>` or `<url>#<id>`) and `--model-id`.
+fn split_model(root_model: &str, model_id: Option<&str>) -> anyhow::Result<(String, String)> {
+    let (url, inline) = match root_model.split_once('#') {
+        Some((url, id)) => (url, Some(id)),
+        None => (root_model, None),
+    };
+    let id = model_id
+        .or(inline)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .context("give the model id: --model-id <id>, or --root-model <base-url>#<id>")?;
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        bail!("--root-model must be an http or https base URL such as http://127.0.0.1:8080/v1");
+    }
+    Ok((url.to_string(), id.to_string()))
+}
+
+/// The root agent's conversation as the model last read it, plus the reply it got.
+fn transcript(result: &EvalResult) -> Value {
+    let Some(last) = &result.last_request else {
+        return json!([]);
+    };
+    let mut messages = last.messages.clone();
+    if let Some(reply) = &result.last_reply {
+        messages.push(reply.clone());
+    }
+    Value::Array(messages)
+}
+
+fn final_reply(result: &EvalResult) -> Value {
+    result
+        .last_reply
+        .as_ref()
+        .and_then(|reply| reply.get("content"))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+fn ledger_json(ledger: &imperium_protocol::methods::EvalLedger, priced: bool) -> Value {
+    json!({
+        "model_calls": ledger.calls,
+        "prompt_tokens": ledger.prompt_tokens,
+        "completion_tokens": ledger.completion_tokens,
+        "cached_tokens": ledger.cached_tokens,
+        "cost_usd": if priced { json!(ledger.cost_usd) } else { Value::Null },
+    })
+}
+
+fn total_ledger(result: &EvalResult, priced: bool) -> Value {
+    let (root, subagents) = (&result.root, &result.subagents);
+    ledger_json(
+        &imperium_protocol::methods::EvalLedger {
+            calls: root.calls + subagents.calls,
+            prompt_tokens: root.prompt_tokens + subagents.prompt_tokens,
+            completion_tokens: root.completion_tokens + subagents.completion_tokens,
+            cached_tokens: root.cached_tokens + subagents.cached_tokens,
+            cost_usd: root.cost_usd + subagents.cost_usd,
+        },
+        priced,
+    )
+}
+
+fn subagents_json(log: &EventLog, result: &EvalResult) -> Value {
+    Value::Array(
+        log.subagents
+            .iter()
+            .map(|row| {
+                let recorded = result
+                    .answered
+                    .iter()
+                    .find(|answer| answer.task_id == row.task_id);
+                let (ok, report) = match (recorded, &row.finished) {
+                    (Some(answer), _) => (Some(answer.ok), Some(answer.report.clone())),
+                    (None, Some((ok, report))) => (Some(*ok), Some(report.clone())),
+                    (None, None) => (None, None),
+                };
+                json!({
+                    "task_id": row.task_id,
+                    "brief": row.brief,
+                    "model": row.model,
+                    "source": if recorded.is_some() { "replay" } else { "model" },
+                    "role": recorded.map(|answer| answer.role),
+                    "recording": recorded.and_then(|answer| answer.reply),
+                    "ok": ok,
+                    "report": report,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn engine_json() -> Value {
+    json!({
+        "imperium_version": env!("IMPERIUM_BUILD_VERSION_STRING"),
+        "protocol_version": PROTOCOL_VERSION.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_model_comes_from_the_url_fragment_or_the_flag() {
+        assert_eq!(
+            split_model("http://h/v1#m", None).unwrap(),
+            ("http://h/v1".to_string(), "m".to_string())
+        );
+        assert_eq!(
+            split_model("http://h/v1#a", Some("b")).unwrap().1,
+            "b".to_string()
+        );
+        assert!(split_model("http://h/v1", None).is_err());
+        assert!(split_model("ftp://h#m", None).is_err());
+    }
+}

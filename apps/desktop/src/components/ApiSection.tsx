@@ -2,7 +2,10 @@
 // scripts) use Imperium's local models. Off by default; it listens on this computer only unless
 // the network is allowed, needs a token of its own, and serves hosted models (which spend your
 // keys and money) only when each one is turned on here. Everything goes through `api.get`,
-// `api.set` and `api.token`, which save to the daemon's config file and apply at once.
+// `api.set` and `api.token`, which save to the daemon's config file and apply at once. The
+// daemon answers `api.set` and `api.token` only to a process of the user's own on its local
+// socket, so those two go through the app's own connection (the `runtime_user_call` command),
+// never the webview's.
 
 import { Copy } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
@@ -10,6 +13,9 @@ import { useCallback, useEffect, useState } from "react";
 import type { ApiSetParams, ApiStatus, ApiTokenResult } from "@imperium/protocol";
 
 import type { DaemonClient } from "../daemon/client";
+import { userCaller } from "../daemon/userCall";
+import { LoadingState } from "./LoadingState";
+import { Notice } from "./Notice";
 import { Row, RowNote } from "./SettingsRow";
 import { Switch } from "./Switch";
 
@@ -55,7 +61,7 @@ export function ApiSection({ client }: { client: DaemonClient }) {
     setBusy(true);
     setError(null);
     try {
-      adopt(await client.call<ApiStatus>("api.set", change(part)));
+      adopt(await userCaller.call<ApiStatus>("api.set", change(part)));
     } catch (failure) {
       setError(message(failure));
     } finally {
@@ -67,7 +73,7 @@ export function ApiSection({ client }: { client: DaemonClient }) {
     setBusy(true);
     setError(null);
     try {
-      const result = await client.call<ApiTokenResult>("api.token", { rotate });
+      const result = await userCaller.call<ApiTokenResult>("api.token", { rotate });
       setToken(result.token);
     } catch (failure) {
       setError(message(failure));
@@ -86,7 +92,7 @@ export function ApiSection({ client }: { client: DaemonClient }) {
     }
   };
 
-  if (!status) return error ? <p className="error">{error}</p> : <p className="muted">Loading…</p>;
+  if (!status) return error ? <Notice tone="danger">{error}</Notice> : <LoadingState />;
 
   const local = status.models.filter((model) => !model.hosted);
   const hosted = status.models.filter((model) => model.hosted);
@@ -107,9 +113,9 @@ export function ApiSection({ client }: { client: DaemonClient }) {
         />
       </Row>
       {status.error && (
-        <p className="error" role="alert">
+        <Notice tone="danger">
           The API is not running: {status.error}
-        </p>
+        </Notice>
       )}
       {status.running && status.base_url && (
         <>
@@ -201,9 +207,9 @@ export function ApiSection({ client }: { client: DaemonClient }) {
         </Row>
       )}
 
-      <section className="environment-section" aria-label="Models served">
-        <div className="environment-section-head">
-          <span className="environment-label">Models served</span>
+      <section className="settings-section" aria-label="Models served">
+        <div className="settings-section-head">
+          <h3 className="settings-subhead">Models served</h3>
         </div>
         {local.length === 0 ? (
           <p className="muted">No local models found. Add a model folder in Settings → Models.</p>
@@ -217,9 +223,9 @@ export function ApiSection({ client }: { client: DaemonClient }) {
           </ul>
         )}
       </section>
-      <section className="environment-section" aria-label="Hosted models">
-        <div className="environment-section-head">
-          <span className="environment-label">Hosted models</span>
+      <section className="settings-section" aria-label="Hosted models">
+        <div className="settings-section-head">
+          <h3 className="settings-subhead">Hosted models</h3>
         </div>
         <p className="muted permissions-hint">
           Off by default. A hosted model that is on is used with your key and billed to you by its provider, by anything that has
@@ -246,9 +252,9 @@ export function ApiSection({ client }: { client: DaemonClient }) {
         refuses API calls with an error the tool can show, even one set to ask first.
       </RowNote>
       {error && (
-        <p className="error" role="alert">
+        <Notice tone="danger">
           {error}
-        </p>
+        </Notice>
       )}
     </>
   );

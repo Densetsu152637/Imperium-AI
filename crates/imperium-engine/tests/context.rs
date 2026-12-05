@@ -7,9 +7,8 @@ use std::time::Duration;
 
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use imperium_engine::{
-    AcquireFuture, Availability, LocalLease, LocalModels, ResolvedModel, Session, SessionConfig,
-};
+use imperium_api::{AcquireFuture, Availability, LocalLease, LocalModels};
+use imperium_engine::{ResolvedModel, Session, SessionConfig};
 use imperium_models::Endpoint;
 use imperium_protocol::session::{ContextCategory, SessionEvent, TokenCountMethod};
 use imperium_tools::Workspace;
@@ -222,8 +221,13 @@ fn start(dir: &std::path::Path, base_url: String, local: bool) -> Session {
         budget_gate: None,
         auto_compact: false,
         auto_compact_at: None,
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: Default::default(),
         keep_agent_state: true,
         effort: Default::default(),
+        knowledge: Default::default(),
         journal_path: dir.join(".journal/context.jsonl"),
     })
     .unwrap()
@@ -336,9 +340,10 @@ async fn a_llamacpp_model_is_counted_exactly_with_its_tokenizer() {
     assert_eq!(second.tokens("tool_results"), words(result) as i64);
     assert_eq!(second.cached_tokens, 7);
 
-    // Unchanged parts were tokenized once: four on the first call (base, instructions, tools,
-    // user), then only the tool call's name and arguments and the result. Props once.
-    assert_eq!(server.tokenize_calls.load(Ordering::SeqCst), 7);
+    // Unchanged parts were tokenized once: five on the first call (base, instructions, the
+    // harness paragraph at the end of the system message, tools, user), then only the tool
+    // call's name and arguments and the result. Props once.
+    assert_eq!(server.tokenize_calls.load(Ordering::SeqCst), 8);
     assert_eq!(server.props_calls.load(Ordering::SeqCst), 1);
 }
 

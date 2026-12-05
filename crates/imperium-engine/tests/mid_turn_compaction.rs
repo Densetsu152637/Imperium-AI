@@ -99,6 +99,16 @@ fn start_gated(
     auto_compact_at: Option<f64>,
     budget_gate: Option<Arc<dyn BudgetGate>>,
 ) -> Session {
+    start_in(url, dir, auto_compact_at, budget_gate, 10_000)
+}
+
+fn start_in(
+    url: &str,
+    dir: &std::path::Path,
+    auto_compact_at: Option<f64>,
+    budget_gate: Option<Arc<dyn BudgetGate>>,
+    window: u64,
+) -> Session {
     Session::spawn(SessionConfig {
         id: "s".into(),
         workspace: Workspace::new(dir).unwrap(),
@@ -111,7 +121,7 @@ fn start_gated(
             model: "model".into(),
             pricing: None,
             local: false,
-            context_window: Some(10_000),
+            context_window: Some(window),
             kind: "openai".into(),
             reasoning: None,
         }),
@@ -134,11 +144,16 @@ fn start_gated(
         max_steps: 12,
         auto_compact: false,
         auto_compact_at,
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate,
         keep_agent_state: true,
         effort: Default::default(),
+        knowledge: Default::default(),
         journal_path: dir.join(".sessions/s.jsonl"),
     })
     .unwrap()
@@ -252,9 +267,11 @@ async fn a_low_threshold_is_clamped_and_compaction_cannot_loop() {
     let url = serve(Arc::clone(&fake), false).await;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "word ".repeat(1_500)).unwrap();
-    // 0.1 is clamped to 0.5 of the 10,000-token window (the built-in tools alone take about
-    // a third of that, so a smaller window would leave nothing worth compacting).
-    let session = start(&url, dir.path(), Some(0.1));
+    const WINDOW: u64 = 14_000;
+    // 0.1 is clamped to 0.5 of the 14,000-token window (the built-in tools alone take about
+    // a third of the old 10,000-token window, and the knowledge questions that are always
+    // listed add to them, so a smaller one would leave nothing worth compacting).
+    let session = start_in(&url, dir.path(), Some(0.1), None, WINDOW);
 
     let events = turn(&session, "read a.txt until you are done").await;
 
@@ -278,8 +295,8 @@ async fn a_low_threshold_is_clamped_and_compaction_cannot_loop() {
     assert!(compactions.len() <= fake.turns().len(), "{compactions:?}");
     for (before, after) in compactions {
         assert!(after < before, "{before} -> {after}");
-        // Aimed well under the 5,000-token trigger.
-        assert!(after <= 4_000 + 400, "{after}");
+        // Aimed well under the trigger (half the window).
+        assert!(after <= WINDOW / 2 * 8 / 10 + 400, "{after}");
     }
 }
 

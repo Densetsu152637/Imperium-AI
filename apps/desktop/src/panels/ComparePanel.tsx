@@ -1,4 +1,4 @@
-// Comparing models (roadmap item 7). `CompareForm` starts a comparison from a session: pick two to
+// Comparing models. `CompareForm` starts a comparison from a session: pick two to
 // four models, write the message; the daemon branches the session once per model and sends each the
 // same message. `ComparePanel` then shows the replies side by side, one column per model with its
 // tokens, cost and time, and a "Keep this one" button that keeps a branch and archives the others.
@@ -17,16 +17,18 @@ import {
   standouts,
   togglePicked,
   type BranchRun,
-} from "../branches";
+} from "../sessions/branches";
 import { ModelName } from "../components/ModelName";
-import { formatCost, formatTokens } from "../sessions";
-import { formatElapsed } from "../agentView";
+import { Notice } from "../components/Notice";
+import { formatCost, formatTokens } from "../sessions/sessions";
+import { formatElapsed } from "../sessions/agentView";
 
 /** The models a comparison can use: enabled table rows, then local models found in the model folders. */
 function choices(models: ModelRow[], local: LocalModelRow[]): { spec: string; label: string }[] {
   const rows = models.filter((row) => row.enabled && row.endpoint_configured).map((row) => ({ spec: row.id, label: row.alias ?? row.id }));
   const known = new Set(models.map((row) => row.spec));
   const found = local
+    .filter((row) => row.enabled)
     .map((row) => ({ spec: `${row.runtime}:${row.id}`, label: row.id }))
     .filter((row) => !known.has(row.spec) && !rows.some((r) => r.spec === row.spec));
   return [...rows, ...found];
@@ -95,6 +97,7 @@ export function CompareForm({
         </ul>
       )}
       <textarea
+        className="field"
         aria-label="Message for every model"
         rows={3}
         placeholder="The message to send to every model"
@@ -102,9 +105,7 @@ export function CompareForm({
         onChange={(event) => setMessage(event.target.value)}
       />
       {error && (
-        <p className="error" role="alert">
-          {error}
-        </p>
+        <Notice tone="danger">{error}</Notice>
       )}
       <div className="compare-form-actions">
         <button type="submit" className="primary" disabled={!!problem || busy} title={problem ?? undefined}>
@@ -178,7 +179,9 @@ export function ComparePanel({
             </header>
             <div className="compare-reply prose">
               {column.state === "failed" ? (
-                <p className="error">{column.error ?? "The turn failed."}</p>
+                <Notice tone="danger" title={column.error ? "The turn failed" : undefined}>
+                  {column.error ?? "The turn failed."}
+                </Notice>
               ) : column.text ? (
                 <ReactMarkdown remarkPlugins={[remarkGfm]}>{column.text}</ReactMarkdown>
               ) : (

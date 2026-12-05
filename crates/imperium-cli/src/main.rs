@@ -1,15 +1,22 @@
+mod agents;
 mod api;
 mod approvals;
 mod autostart;
 mod bench;
 mod changes;
 mod chat;
+mod cloud;
 mod env;
 mod initiative;
+mod lifetime;
 mod local;
+mod mcp_login;
 mod memory;
 mod mods;
+mod ncm;
+mod pack;
 mod phone;
+mod plugins;
 mod project;
 mod pull;
 mod remote;
@@ -17,25 +24,33 @@ mod resources;
 mod schedule;
 mod session;
 mod settings;
+mod thinking;
+mod vllm;
 mod workflow;
 mod workspaces;
 
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use imperium_cli::client::{Client, read_endpoint};
-use imperium_config::{Paths, SecretName};
+use imperium_cli::client::launch::{Launch, LeaseRequest, attach, find_daemon};
+use imperium_cli::client::{Client, ClientError, read_endpoint};
+use imperium_cli::mcp_bridge::BridgeOptions;
+use imperium_config::{Paths, SecretName, SecretStore};
 use imperium_protocol::methods::{
-    ModelDownloadParams, Peer, Ping, PingParams, Shutdown, ShutdownParams,
+    LeaseKind, ModelDownloadParams, Peer, Ping, PingParams, Shutdown, ShutdownParams,
 };
+
+/// The release tag and short commit this build came from, as `--version` prints them
+/// (`0.2.281-experimental (223a0d02)`; `0.2.0-dev (<commit or unknown>)` for a local build).
+const BUILD_VERSION: &str = env!("IMPERIUM_BUILD_VERSION_STRING");
 
 /// Command-line client for the Imperium daemon.
 #[derive(Debug, Parser)]
-#[command(name = "imperium", version)]
+#[command(name = "imperium", version = BUILD_VERSION)]
 struct Cli {
     /// Talk to a remote daemon connected with `imperium remote connect`.
     #[arg(long, global = true)]
@@ -43,6 +58,9 @@ struct Cli {
     #[command(subcommand)]
     command: Command,
 }
+
+/// Set in the environment of every stdio MCP server a session starts (`imperium-mcp`).
+const MCP_CHILD_MARK: &str = "IMPERIUM_MCP_CHILD";
 
 static REMOTE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
@@ -79,6 +97,10 @@ enum Command {
         /// commands run only under isolation.tier = os or container.
         #[arg(long, conflicts_with = "worktree")]
         read_only: bool,
+        /// Print a thinking model's reasoning as it streams. Without it a run of thinking is one
+        /// line, `thinking… (10 seconds)`.
+        #[arg(long)]
+        show_thinking: bool,
     },
     /// Manage sessions (also `sessions`).
     #[command(alias = "sessions")]
@@ -96,7 +118,13 @@ enum Command {
         #[command(subcommand)]
         command: ModsCommand,
     },
-    /// Manage secrets in the OS keychain.
+    /// Plugin marketplaces and plugins: browse, install, update, and turn them on or off.
+    /// Approving a plugin that runs code (hooks or servers) happens only in the desktop app.
+    Plugin {
+        #[command(subcommand)]
+        command: plugins::PluginCommand,
+    },
+    /// Manage secrets in the OS keychain (an encrypted file where there is none).
     Secret {
         #[command(subcommand)]
         command: SecretCommand,
@@ -120,6 +148,11 @@ enum Command {
     Phone {
         #[command(subcommand)]
         command: PhoneCommand,
+    },
+    /// Imperium Cloud: one key and one prepaid balance for hosted models (optional).
+    Cloud {
+        #[command(subcommand)]
+        command: CloudCommand,
     },
     /// Remote hosts over SSH.
     Remote {
@@ -151,6 +184,11 @@ enum Command {
         #[command(subcommand)]
         command: ApprovalsCommand,
     },
+    /// Pull requests bound to sessions: what the desktop's pull-request card shows.
+    Pr {
+        #[command(subcommand)]
+        command: PrCommand,
+    },
     /// Scheduled tasks the daemon runs.
     Schedule {
         #[command(subcommand)]
@@ -161,11 +199,66 @@ enum Command {
         #[command(subcommand)]
         command: WorkflowCommand,
     },
+    /// Policy pack updates: fetch a pack from a source you added, read what changed in plain
+    /// words, and accept or reject it. Nothing is applied until you accept.
+    Pack {
+        #[command(subcommand)]
+        command: PackCommand,
+    },
     /// Inference runtimes.
     Runtime {
         #[command(subcommand)]
         command: RuntimeCommand,
     },
+    /// Serve the Claude harness: an MCP server on standard input and output that lets an
+    /// external agent such as Claude Code start sessions, follow them and answer their
+    /// permission requests through this daemon. Register it in `.mcp.json`. With `--tools` it
+    /// serves Imperium's own tools instead (files, search, web, memory), each run in an
+    /// Imperium session under the user's permission rules.
+    McpServe {
+        /// Serve Imperium's own tools to the caller instead of driving sessions.
+        #[arg(long)]
+        tools: bool,
+        /// With --tools: the environment (name or id) the tools work in; default Home.
+        #[arg(long, requires = "tools", conflicts_with_all = ["project_dir", "session"])]
+        environment: Option<String>,
+        /// With --tools: a folder to work in instead of an environment.
+        #[arg(long, requires = "tools", conflicts_with = "session")]
+        project_dir: Option<PathBuf>,
+        /// With --tools: run the calls in this existing session instead of starting one.
+        #[arg(long, requires = "tools")]
+        session: Option<String>,
+        /// With --tools: the model of the session this starts (the tools never call it).
+        #[arg(long, requires = "tools")]
+        model: Option<String>,
+        /// With --tools: also offer the tools that write files, run commands or save memory.
+        /// Each still asks under the session's permission mode.
+        #[arg(long, requires = "tools")]
+        allow_write: bool,
+        /// With --tools: seconds a permission request waits for you before it is refused; 0
+        /// refuses at once (use it when nobody is watching).
+        #[arg(long, requires = "tools", default_value_t = 120)]
+        approval_timeout_s: u64,
+    },
+    /// Remote MCP servers that use OAuth: sign in and out.
+    Mcp {
+        #[command(subcommand)]
+        command: McpCommand,
+    },
+    /// Named agents: subagents defined by Markdown files that the root agent can delegate to.
+    Agents {
+        #[command(subcommand)]
+        command: AgentsCommand,
+    },
+    /// Run one task through the real agent loop without the daemon or the desktop, against any
+    /// OpenAI-compatible model endpoint, and print the result (transcript, plan, token and
+    /// cost ledger, exit reason) as JSON: the harness evaluations run through. With
+    /// `--print-prompt` it prints the resolved system prompt and tool schemas instead, without
+    /// calling a model. Exit code 0 when the agent finished its turn, 3 when the run stopped
+    /// early (a ceiling, the step limit, a timeout or a model error), 4 when `--sandbox
+    /// require` found no throwaway sandbox, 1 when it could not run. A headless run never starts
+    /// a command on this machine.
+    Run(Box<imperium_cli::eval::RunArgs>),
     /// CPU, GPU, RAM, and VRAM usage, the local models loaded, and the endpoints sessions use.
     Resources {
         /// Keep printing a fresh snapshot every two seconds until Ctrl+C.
@@ -257,6 +350,8 @@ enum FoldersCommand {
     Add { path: PathBuf },
     /// Stop scanning a folder; nothing in it is touched.
     Remove { path: PathBuf },
+    /// Scan the folders again and say what was found. Turns nothing on.
+    Rescan,
 }
 
 #[derive(Debug, Subcommand)]
@@ -287,6 +382,8 @@ enum DaemonCommand {
     Start,
     /// Stop the running imperium-core gracefully.
     Stop,
+    /// Show what keeps the running imperium-core up: the programs using it, and its own work.
+    Status,
     /// Print the running daemon's endpoint as JSON (used by `imperium remote connect`).
     Endpoint,
 }
@@ -320,6 +417,32 @@ enum PhoneCommand {
     Devices,
     /// Unpair a phone.
     Revoke { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum CloudCommand {
+    /// Sign this computer in to Imperium Cloud (or create an account), in your browser.
+    Login {
+        /// Sign in with a code entered in a browser on any device (for a machine without one).
+        #[arg(long)]
+        device: bool,
+    },
+    /// Sign this computer out: revoke its key and remove it.
+    Logout,
+    /// Show whether this computer is signed in, as which account, and security notices.
+    Status,
+    /// Show what Imperium Cloud charged.
+    Usage {
+        /// First day, YYYY-MM-DD (UTC).
+        #[arg(long)]
+        from: Option<String>,
+        /// Last day, YYYY-MM-DD (UTC).
+        #[arg(long)]
+        to: Option<String>,
+        /// Group by model, day or key.
+        #[arg(long)]
+        by: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -561,6 +684,35 @@ enum ApprovalsCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum PrCommand {
+    /// Show the pull request bound to a session, or to each running session when none is named.
+    Status {
+        /// The session's id (see `imperium session list`).
+        session: Option<String>,
+    },
+    /// Show or turn off GitHub's auto-merge for a session's pull request. It cannot be turned on
+    /// from the command line: only the desktop app does that.
+    Automerge {
+        #[command(subcommand)]
+        command: PrAutomergeCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PrAutomergeCommand {
+    /// Show whether auto-merge is on for a session's pull request.
+    Status {
+        /// The session's id (see `imperium session list`).
+        session: String,
+    },
+    /// Turn auto-merge off for a session's pull request.
+    Off {
+        /// The session's id (see `imperium session list`).
+        session: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum ScheduleCommand {
     /// List schedules with their next and last runs.
     List,
@@ -587,25 +739,142 @@ enum WorkflowCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum PackCommand {
+    /// Pack sources, the version pinned for each and any update waiting for a decision.
+    List,
+    /// Add an update source for a pack: a Git URL (`https://`, `ssh://`, `git@host:path` or
+    /// `file://`) with no credentials in it. Sources are kept only in your config folder.
+    AddSource {
+        /// A short name; it also prefixes the pack's references.
+        name: String,
+        url: String,
+        /// A branch or tag; defaults to the repository's default branch.
+        #[arg(long)]
+        revision: Option<String>,
+    },
+    /// Remove a source together with its pin and any pending update.
+    RemoveSource { name: String },
+    /// Fetch the source(s) and show what changed since the pinned version. Applies nothing.
+    Check {
+        /// A source name; every source when left out.
+        name: Option<String>,
+    },
+    /// Show the pending update again.
+    Diff {
+        name: String,
+        /// Also list every changed line.
+        #[arg(long)]
+        full: bool,
+    },
+    /// Pin the pending update. At a terminal you type the confirmation shown; otherwise pass
+    /// `--hash` (at least 12 digits of the new hash, as shown by `check` and `diff`).
+    Accept {
+        name: String,
+        #[arg(long)]
+        hash: Option<String>,
+        /// Also accept changes marked as possibly loosening what agents must do.
+        #[arg(long)]
+        allow_loosening: bool,
+    },
+    /// Discard the pending update; the pinned version is unchanged.
+    Reject { name: String },
+}
+
+#[derive(Debug, Subcommand)]
 enum RuntimeCommand {
-    /// Download llama.cpp's own build for this machine from its GitHub release, verified
-    /// against the release's SHA-256 digests; falls back to the next build (CUDA 13, CUDA 12,
-    /// Vulkan, CPU) when one does not run here.
+    /// Download llama.cpp's latest release for this machine from github.com/ggml-org/llama.cpp,
+    /// verified against the release's SHA-256 digests; falls back to the next build (CUDA 13,
+    /// CUDA 12, Vulkan, CPU) when one does not run here, and to Imperium's pinned release when
+    /// the latest has no build that runs. Shows the size and asks first.
     Install {
         /// Build to install, such as `windows-x64-vulkan`; defaults to the configured backend
         /// (`runtime.llamacpp.backend`), or the best that runs on this machine.
         #[arg(long)]
         pack: Option<String>,
+        /// Approve the download without asking.
+        #[arg(long)]
+        yes: bool,
     },
-    /// Show whether llama-server runs and sees the GPU, and what to do when it does not.
+    /// Update llama.cpp to its latest release: downloads it beside the build in use, verified
+    /// against the release's SHA-256 digests, checks that it starts and sees the GPU, then
+    /// switches to it and keeps the old build for rollback (`imperium runtime use --build
+    /// <old>`). For a llama-server you chose with `imperium runtime use <path>` the new build
+    /// goes in a sibling folder that is then used instead, and your folder is never touched.
+    /// Shows the size and asks first.
+    Update {
+        /// Approve the download without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Show whether llama-server runs and sees the GPU, and what to do when it does not; also
+    /// whether a newer llama.cpp is available (looked for at most once a day).
     Status,
     /// List the llama-server executables found on this machine, including unpacked downloads
     /// in the home and Downloads folders. None is run until you adopt one with
     /// `imperium runtime use <path>` or `imperium config set runtime.llamacpp.custom_path <path>`.
     Candidates,
-    /// Use an existing llama-server (runtime.llamacpp.custom_path); without a path, go back
-    /// to the installed runtime.
-    Use { path: Option<PathBuf> },
+    /// Use an existing llama-server (runtime.llamacpp.custom_path), or with `--build` an
+    /// installed llama.cpp build (a rollback to the one kept before an update); with neither,
+    /// go back to the installed runtime.
+    Use {
+        path: Option<PathBuf>,
+        /// An installed llama.cpp build such as `b12180`.
+        #[arg(long, conflicts_with = "path")]
+        build: Option<String>,
+    },
+    /// The managed vLLM environment for Hugging Face model folders (`vllm:<id>`). Nothing is
+    /// downloaded unless you run `setup` and confirm.
+    Vllm {
+        #[command(subcommand)]
+        command: VllmCommand,
+    },
+    /// The ncm-server for NCM (Princeps) models (`ncm:<id>`). There are no release builds yet:
+    /// build it (`cargo build --release -p ncm-server --features cuda` in Imperium-Models
+    /// models/ncm) and approve it with `use`. Nothing is searched for on PATH or downloaded.
+    Ncm {
+        #[command(subcommand)]
+        command: NcmCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum NcmCommand {
+    /// Approve an ncm-server you built, at a terminal (there is no --yes): shows its path,
+    /// size and SHA-256 without running it, then copies it into Imperium's data folder (the copy
+    /// is what runs, re-checked at every launch), records whether it has CUDA, and sets
+    /// runtime.ncm.custom_path.
+    Use { path: PathBuf },
+    /// Show the approved ncm-server and whether its copy is intact.
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+enum VllmCommand {
+    /// Set up vLLM: a `uv` virtual environment with a pinned vLLM (`runtime.vllm.version`), or
+    /// with `--docker` the official Docker image (`runtime.vllm.docker_image`). Shows the
+    /// disk and GPU requirements and asks before downloading. Linux and WSL2 (from Windows, with `--wsl`).
+    Setup {
+        /// Pull the Docker image instead of making a virtual environment.
+        #[arg(long)]
+        docker: bool,
+        /// Windows only: make the virtual environment inside a WSL2 distribution (`runtime.vllm.wsl_distro`, else WSL's default) and run vLLM there.
+        #[arg(long, conflicts_with = "docker")]
+        wsl: bool,
+        /// Approve the download without asking.
+        #[arg(long)]
+        yes: bool,
+        /// A vLLM version other than the setting or the pinned one.
+        #[arg(long)]
+        version: Option<String>,
+    },
+    /// Show what is set up and which vLLM the daemon starts.
+    Status,
+    /// Remove the managed environment (its folder, or the Docker image).
+    Remove {
+        /// Approve without asking.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -676,6 +945,29 @@ enum ModsCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum McpCommand {
+    /// Sign in to a remote MCP server that uses OAuth. Prints an address to open in your own
+    /// browser; the sign-in finishes when the browser returns to this machine.
+    Login {
+        /// The server's name in your connectors.
+        server: String,
+    },
+    /// Sign out of a remote MCP server: revoke its token where the server allows it, and forget
+    /// the tokens kept in the keychain.
+    Logout {
+        /// The server's name in your connectors.
+        server: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AgentsCommand {
+    /// List the named agents from your agents folder and from plugins: name, source and what
+    /// each is for. A project's own agent files load per session, for a trusted project only.
+    List,
+}
+
+#[derive(Debug, Subcommand)]
 enum SecretCommand {
     /// Store a secret. The value is read from standard input, or prompted for without echo.
     Set { name: SecretName },
@@ -705,6 +997,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             worktree,
             subfolder,
             read_only,
+            show_thinking,
         } => chat::run(
             env,
             project,
@@ -713,6 +1006,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             worktree.map(|branch| (!branch.is_empty()).then_some(branch)),
             subfolder,
             read_only,
+            show_thinking,
         ),
         Command::Session { command } => match command {
             SessionCommand::List { archived } => session::list(archived),
@@ -808,6 +1102,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             } => mods::install(source, path, revision, sha256, yes),
             ModsCommand::Update { id, sha256, yes } => mods::update(id, sha256, yes),
         },
+        Command::Plugin { command } => plugins::run(command),
         Command::Secret {
             command: SecretCommand::Set { name },
         } => set_secret(&name),
@@ -836,6 +1131,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 None | Some(FoldersCommand::List) => local::folders(),
                 Some(FoldersCommand::Add { path }) => local::add_folder(&path),
                 Some(FoldersCommand::Remove { path }) => local::remove_folder(&path),
+                Some(FoldersCommand::Rescan) => local::rescan(),
             },
             ModelsCommand::Use { model } => local::use_model(model),
             ModelsCommand::Test { model, prompt } => local::test_model(model, prompt),
@@ -852,8 +1148,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             }
         },
         Command::Runtime {
-            command: RuntimeCommand::Install { pack },
-        } => local::install_runtime(pack),
+            command: RuntimeCommand::Install { pack, yes },
+        } => local::install_runtime(pack, yes),
+        Command::Runtime {
+            command: RuntimeCommand::Update { yes },
+        } => local::update_runtime(yes),
         Command::Runtime {
             command: RuntimeCommand::Status,
         } => local::runtime_status(),
@@ -861,9 +1160,97 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             command: RuntimeCommand::Candidates,
         } => local::runtime_candidates(),
         Command::Runtime {
-            command: RuntimeCommand::Use { path },
-        } => local::use_server(path),
+            command: RuntimeCommand::Use { path, build },
+        } => local::use_server(path, build),
+        Command::Runtime {
+            command:
+                RuntimeCommand::Vllm {
+                    command:
+                        VllmCommand::Setup {
+                            docker,
+                            wsl,
+                            yes,
+                            version,
+                        },
+                },
+        } => vllm::setup(docker, wsl, yes, version),
+        Command::Runtime {
+            command:
+                RuntimeCommand::Vllm {
+                    command: VllmCommand::Status,
+                },
+        } => vllm::status(),
+        Command::Runtime {
+            command:
+                RuntimeCommand::Vllm {
+                    command: VllmCommand::Remove { yes },
+                },
+        } => vllm::remove(yes),
+        Command::Runtime {
+            command:
+                RuntimeCommand::Ncm {
+                    command: NcmCommand::Use { path },
+                },
+        } => ncm::use_server(path),
+        Command::Runtime {
+            command:
+                RuntimeCommand::Ncm {
+                    command: NcmCommand::Status,
+                },
+        } => ncm::status(),
+        Command::Run(args) => {
+            let outcome = block_on(async {
+                let (mut client, _) = connect().await?;
+                imperium_cli::eval::run(&mut client, *args).await
+            })?;
+            println!("{}", serde_json::to_string_pretty(&outcome.json)?);
+            std::io::Write::flush(&mut std::io::stdout())?;
+            if outcome.code != 0 {
+                std::process::exit(outcome.code);
+            }
+            Ok(())
+        }
         Command::Resources { watch } => resources::show(watch),
+        Command::McpServe {
+            tools,
+            environment,
+            project_dir,
+            session,
+            model,
+            allow_write,
+            approval_timeout_s,
+        } => {
+            // A server the daemon started for a session must not serve Imperium back to it. A
+            // remote daemon is another daemon, so `--remote` is not a loop.
+            if std::env::var_os(MCP_CHILD_MARK).is_some()
+                && REMOTE.get().and_then(Option::as_deref).is_none()
+            {
+                bail!(
+                    "imperium mcp-serve was started by an Imperium session as one of its MCP \
+                     servers: it is for outside agents, and serving this daemon to its own \
+                     sessions would loop"
+                );
+            }
+            if tools {
+                mcp_serve_tools(BridgeOptions {
+                    environment,
+                    project_dir: project_dir.map(|dir| dir.display().to_string()),
+                    session,
+                    model,
+                    allow_write,
+                    approval_timeout: Duration::from_secs(approval_timeout_s),
+                })
+            } else {
+                mcp_serve()
+            }
+        }
+        Command::Mcp { command } => match command {
+            McpCommand::Login { server } => mcp_login::login(server),
+            McpCommand::Logout { server } => mcp_login::logout(server),
+        },
+        Command::Agents { command } => match command {
+            AgentsCommand::List => agents::list(),
+        },
         Command::Api { command } => match command {
             ApiCommand::Status => api::status(),
             ApiCommand::Enable => api::set_enabled(true),
@@ -874,6 +1261,12 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             PhoneCommand::Pair => phone::pair(),
             PhoneCommand::Devices => phone::devices(),
             PhoneCommand::Revoke { id } => phone::revoke(id),
+        },
+        Command::Cloud { command } => match command {
+            CloudCommand::Login { device } => cloud::login(device),
+            CloudCommand::Logout => cloud::logout(),
+            CloudCommand::Status => cloud::status(),
+            CloudCommand::Usage { from, to, by } => cloud::usage(from, to, by),
         },
         Command::Remote {
             command:
@@ -890,6 +1283,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Daemon {
             command: DaemonCommand::Stop,
         } => stop_daemon(),
+        Command::Daemon {
+            command: DaemonCommand::Status,
+        } => lifetime::status(),
         Command::Daemon {
             command: DaemonCommand::Endpoint,
         } => remote::print_endpoint(),
@@ -909,6 +1305,22 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             ApprovalsCommand::Approve { id } => approvals::respond(id, true),
             ApprovalsCommand::Deny { id } => approvals::respond(id, false),
         },
+        Command::Pr { command } => block_on(async {
+            let (mut client, _) = connect().await?;
+            let text = match command {
+                PrCommand::Status { session } => {
+                    imperium_cli::pr::status(&mut client, session.as_deref()).await?
+                }
+                PrCommand::Automerge {
+                    command: PrAutomergeCommand::Status { session },
+                } => imperium_cli::pr::automerge_status(&mut client, &session).await?,
+                PrCommand::Automerge {
+                    command: PrAutomergeCommand::Off { session },
+                } => imperium_cli::pr::automerge_off(&mut client, &session).await?,
+            };
+            print!("{text}");
+            Ok(())
+        }),
         Command::Schedule {
             command: ScheduleCommand::List,
         } => schedule::list(),
@@ -924,6 +1336,23 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     packs,
                 },
         } => workflow::resolve(&role, &task, project, packs),
+        Command::Pack { command } => match command {
+            PackCommand::List => pack::list(),
+            PackCommand::AddSource {
+                name,
+                url,
+                revision,
+            } => pack::add_source(name, url, revision),
+            PackCommand::RemoveSource { name } => pack::remove_source(name),
+            PackCommand::Check { name } => pack::check(name),
+            PackCommand::Diff { name, full } => pack::diff(name, full),
+            PackCommand::Accept {
+                name,
+                hash,
+                allow_loosening,
+            } => pack::accept(name, hash, allow_loosening),
+            PackCommand::Reject { name } => pack::reject(name),
+        },
         Command::Memory { command } => match command {
             MemoryCommand::List => memory::list(),
             MemoryCommand::Search { query } => memory::search(&query),
@@ -933,9 +1362,37 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     }
 }
 
+/// Serves the Claude harness on standard input and output until the caller closes it. Only
+/// protocol messages go to standard output; errors go to standard error.
+fn mcp_serve() -> anyhow::Result<()> {
+    block_on(async {
+        let (client, _) = connect_as(LeaseKind::Tool, true).await?;
+        imperium_cli::mcp_serve::serve(
+            client,
+            tokio::io::BufReader::new(tokio::io::stdin()),
+            tokio::io::stdout(),
+        )
+        .await
+    })
+}
+
+/// Serves Imperium's own tools on standard input and output (`mcp-serve --tools`).
+fn mcp_serve_tools(options: BridgeOptions) -> anyhow::Result<()> {
+    block_on(async {
+        let (client, _) = connect_as(LeaseKind::Tool, true).await?;
+        imperium_cli::mcp_serve::serve_tools(
+            client,
+            tokio::io::BufReader::new(tokio::io::stdin()),
+            tokio::io::stdout(),
+            options,
+        )
+        .await
+    })
+}
+
 fn ping() -> anyhow::Result<()> {
     block_on(async {
-        let (mut client, url) = connect().await?;
+        let (mut client, url) = connect_existing().await?;
         let sent = Instant::now();
         let pong = client.call::<Ping>(PingParams {}).await?;
         let round_trip = sent.elapsed();
@@ -954,7 +1411,7 @@ fn ping() -> anyhow::Result<()> {
 
 fn stop_daemon() -> anyhow::Result<()> {
     block_on(async {
-        let (mut client, url) = connect().await?;
+        let (mut client, url) = connect_existing().await?;
         let stopped = client.call::<Shutdown>(ShutdownParams {}).await?;
         println!("imperium-core (pid {}) at {url} is stopping", stopped.pid);
         Ok(())
@@ -970,26 +1427,117 @@ fn block_on<T>(future: impl std::future::Future<Output = anyhow::Result<T>>) -> 
         .block_on(future)
 }
 
-/// Connects to the running daemon and returns the client and the daemon's URL.
+/// Set to anything but `0`, `false`, `no` or `off` to stop `imperium` commands from starting
+/// `imperium-core` when none runs (for CI and tests).
+const NO_SPAWN_ENV: &str = "IMPERIUM_NO_DAEMON_SPAWN";
+/// Set in the environment of every command the daemon runs for an agent
+/// (`imperium_tools::SPAWNED_MARK`).
+const SPAWNED_MARK: &str = "IMPERIUM_SPAWNED_BY_DAEMON";
+/// How many seconds a daemon an `imperium` command starts waits with no client and no work
+/// before it exits (the daemon's own default is 10).
+const IDLE_SECS_ENV: &str = "IMPERIUM_DAEMON_IDLE_SECS";
+
+fn spawn_disabled() -> bool {
+    std::env::var(NO_SPAWN_ENV).is_ok_and(|value| {
+        !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no" | "off"
+        )
+    })
+}
+
+/// How to start `imperium-core` for this command, when none runs: the one beside this
+/// executable, else on the `PATH`, as a daemon that exits when no client and no work uses it.
+fn daemon_launch(paths: &Paths) -> Option<Launch> {
+    if spawn_disabled() {
+        return None;
+    }
+    let grace = std::env::var(IDLE_SECS_ENV)
+        .ok()
+        .and_then(|seconds| seconds.trim().parse::<u64>().ok())
+        .map(Duration::from_secs);
+    let mut launch = Launch::shared(find_daemon()?, grace);
+    launch.log = Some(paths.data_dir().join("imperium-core.log"));
+    Some(launch)
+}
+
+/// What this process is doing, for the daemon's list of who holds it open: the subcommand
+/// (never its arguments, which may hold a prompt).
+fn lease_label() -> String {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--remote" {
+            args.next();
+        } else if !arg.starts_with('-') {
+            return format!("imperium {arg}");
+        }
+    }
+    "imperium".into()
+}
+
+/// Connects to the daemon, starting one if none runs, and holds a lease on it for as long as
+/// the returned client lives. Returns the client and the daemon's URL.
 async fn connect() -> anyhow::Result<(Client, String)> {
+    connect_as(LeaseKind::Cli, true).await
+}
+
+/// Like [`connect`], but never starts a daemon: for commands that ask about one.
+async fn connect_existing() -> anyhow::Result<(Client, String)> {
+    connect_as(LeaseKind::Cli, false).await
+}
+
+/// Connects as `kind`; with `start`, starts a daemon when none runs (a local one only: a
+/// `--remote` daemon is started with `imperium remote connect`).
+async fn connect_as(kind: LeaseKind, start: bool) -> anyhow::Result<(Client, String)> {
     let paths = Paths::from_env()?;
-    let file = match REMOTE.get().and_then(Option::as_deref) {
+    let remote = REMOTE.get().and_then(Option::as_deref);
+    let file = match remote {
         Some(name) => remote::endpoint_file(&paths, name),
         None => paths.daemon_endpoint_file(),
     };
-    let endpoint = read_endpoint(&file)?;
+    // A command the daemon's own agents run (`run_command`, hooks, MCP servers) is a
+    // descendant of the daemon: it takes no lease, which would keep the daemon up for as long
+    // as the agent waits on it, and starts no daemon.
+    let spawned_by_daemon = std::env::var_os(SPAWNED_MARK).is_some();
+    let launch = if remote.is_none() && start && !spawned_by_daemon {
+        daemon_launch(&paths)
+    } else {
+        None
+    };
     let me = Peer {
         name: "imperium-cli".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: BUILD_VERSION.into(),
     };
-    let client = Client::connect(&endpoint, me).await.with_context(|| {
-        format!(
-            "imperium-core at {} did not answer; it may have stopped without removing {}",
-            endpoint.url,
+    let lease = LeaseRequest {
+        kind,
+        label: lease_label(),
+        // A forwarded daemon is on another machine, where this process id means nothing.
+        pid: remote.is_none().then(std::process::id),
+    };
+    let lease = (!spawned_by_daemon).then_some(lease);
+    match attach(&file, me, lease, launch.as_ref()).await {
+        Ok((client, endpoint)) => Ok((client, endpoint.url)),
+        Err(error @ ClientError::Connect(_)) => Err(anyhow::Error::new(error).context(format!(
+            "imperium-core did not answer; it may have stopped without removing {}",
             file.display()
-        )
-    })?;
-    Ok((client, endpoint.url))
+        ))),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Whether the daemon of this machine answers (never a `--remote` one).
+async fn local_daemon_running() -> bool {
+    let Ok(paths) = Paths::from_env() else {
+        return false;
+    };
+    let Ok(endpoint) = read_endpoint(&paths.daemon_endpoint_file()) else {
+        return false;
+    };
+    let me = Peer {
+        name: "imperium-cli".into(),
+        version: BUILD_VERSION.into(),
+    };
+    Client::connect(&endpoint, me).await.is_ok()
 }
 
 fn explain(key: &str, project: Option<PathBuf>) -> anyhow::Result<()> {
@@ -1030,6 +1578,22 @@ fn explain(key: &str, project: Option<PathBuf>) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn open_secrets() -> anyhow::Result<imperium_config::AutoSecrets> {
+    Ok(imperium_config::AutoSecrets::open(&Paths::from_env()?)?)
+}
+
+/// Says so when secrets went to the encrypted file because the OS has no keychain.
+fn warn_if_weaker(secrets: &imperium_config::AutoSecrets) {
+    if let Some(notice) = secrets.notice() {
+        eprintln!("warning: {notice}");
+    }
+    if secrets.backend() == imperium_config::SecretBackend::EncryptedFile {
+        eprintln!("warning: {}", secrets.fallback_warning());
+    }
+}
+
+/// Stores a secret. `name` was parsed, which refuses Imperium's own names (`imperium.…`,
+/// `api.openai-token`), so this command cannot overwrite them.
 fn set_secret(name: &SecretName) -> anyhow::Result<()> {
     let value = if std::io::stdin().is_terminal() {
         rpassword::prompt_password(format!("Value for {name}: "))
@@ -1041,16 +1605,163 @@ fn set_secret(name: &SecretName) -> anyhow::Result<()> {
             .context("could not read the value from standard input")?;
         value.trim_end_matches(['\r', '\n']).to_string()
     };
-    imperium_config::store_secret(name, &value)?;
+    let secrets = open_secrets()?;
+    secrets.store(name, &value)?;
     println!("stored {name}");
+    warn_if_weaker(&secrets);
     Ok(())
 }
 
 fn delete_secret(name: &SecretName) -> anyhow::Result<()> {
-    if imperium_config::delete_secret(name)? {
+    if open_secrets()?.delete(name)? {
         println!("deleted {name}");
     } else {
         println!("{name} was not stored");
     }
     Ok(())
+}
+
+/// `imperium secret set|delete` writes the keychain itself, not through the daemon, so the
+/// reservation of Imperium's own names is in the name's parse, which refuses the argument.
+#[cfg(test)]
+mod reserved_secrets {
+    use clap::Parser;
+
+    use super::Cli;
+
+    #[test]
+    fn imperium_secret_set_refuses_imperiums_own_names() {
+        for name in [
+            "imperium.cloud",
+            "imperium.keychain-probe",
+            "api.openai-token",
+        ] {
+            for verb in ["set", "delete"] {
+                let error = Cli::try_parse_from(["imperium", "secret", verb, name])
+                    .expect_err(name)
+                    .to_string();
+                assert!(error.contains("Imperium's own"), "{verb} {name}: {error}");
+            }
+        }
+        assert!(Cli::try_parse_from(["imperium", "secret", "set", "openrouter"]).is_ok());
+    }
+}
+
+/// Auto-merge lands code without another look, so the command line must have no way to turn it
+/// on. These tests read the command tree and the source.
+#[cfg(test)]
+mod no_enabling_path {
+    use clap::CommandFactory;
+
+    use super::Cli;
+
+    /// Every subcommand path under `command`, as `pr automerge off`.
+    fn paths(command: &clap::Command, prefix: &str, out: &mut Vec<(String, Vec<String>)>) {
+        for sub in command.get_subcommands() {
+            let path = format!("{prefix} {}", sub.get_name());
+            let args = sub
+                .get_arguments()
+                .map(|arg| arg.get_id().to_string())
+                .collect();
+            out.push((path.clone(), args));
+            paths(sub, &path, out);
+        }
+    }
+
+    #[test]
+    fn no_subcommand_can_ask_for_auto_merge() {
+        let mut root = Cli::command();
+        root.build();
+        let mut all = Vec::new();
+        paths(&root, "", &mut all);
+        for (path, args) in &all {
+            // `pr automerge` has exactly `status` and `off`, each taking only the session.
+            if path.starts_with(" pr automerge ") && !path.contains(" help") {
+                assert!(
+                    matches!(path.as_str(), " pr automerge status" | " pr automerge off"),
+                    "{path}"
+                );
+                let named: Vec<&str> = args
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|id| !matches!(*id, "help" | "version" | "remote"))
+                    .collect();
+                assert_eq!(named, ["session"], "{path}");
+            }
+            // No command or argument anywhere is about turning it on.
+            let spelled = format!("{path} {}", args.join(" ")).to_ascii_lowercase();
+            for word in ["enable-auto", "merge-method", "merge_method", "challenge"] {
+                assert!(!spelled.contains(word), "{path} has {word}");
+            }
+        }
+        assert!(all.iter().any(|(path, _)| path == " pr automerge off"));
+    }
+
+    /// The only auto-merge call the command line makes is the one that turns it off, and it
+    /// never asks for the challenge that turning it on needs.
+    #[test]
+    fn the_source_sends_no_enabling_call() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut seen = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            // This test's own text names them.
+            let source = source.split("mod no_enabling_path").next().unwrap();
+            assert!(
+                !source.contains("AutoMergeChallenge") && !source.contains("auto_merge_challenge"),
+                "{} asks for an auto-merge challenge",
+                path.display()
+            );
+            if source.contains("PullRequestsSetAutoMerge") {
+                seen += 1;
+                assert!(
+                    path.ends_with("pr.rs"),
+                    "{} sends set_auto_merge",
+                    path.display()
+                );
+                assert!(source.contains("enabled: false"));
+                assert!(!source.contains("enabled: true"));
+                assert!(!source.contains("enabled,"));
+            }
+        }
+        assert_eq!(seen, 1);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod help_snapshot {
+    use clap::CommandFactory;
+
+    use super::Cli;
+
+    /// Appends the long help of `command` and, under it, of each of its subcommands.
+    fn collect(command: &clap::Command, out: &mut String) {
+        let name = command.get_bin_name().unwrap_or_else(|| command.get_name());
+        out.push_str(&format!("===== {name} =====\n"));
+        out.push_str(command.clone().render_long_help().to_string().trim_end());
+        out.push_str("\n\n");
+        for subcommand in command.get_subcommands() {
+            collect(subcommand, out);
+        }
+    }
+
+    /// Writes the long help of every command to `snapshots/help.txt`. `scripts/check-rust.sh`
+    /// fails when it differs from what is checked in, so a change to a flag or a help text
+    /// shows in review. It runs on Linux only, so platform-specific arguments cannot make the
+    /// file differ between machines.
+    #[test]
+    fn exports_the_command_line_help() {
+        let mut root = Cli::command();
+        root.build();
+        let mut text = String::new();
+        collect(&root, &mut text);
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("snapshots");
+        std::fs::create_dir_all(&dir).expect("create snapshots");
+        let text = format!("{}\n", text.trim_end());
+        std::fs::write(dir.join("help.txt"), text).expect("write the help snapshot");
+    }
 }

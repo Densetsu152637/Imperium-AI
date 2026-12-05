@@ -1,10 +1,14 @@
-//! Agents manage the app config (roadmap item 22): `set_model_card`, `install_extension` and
+//! Agents manage the app config: `set_model_card`, `install_extension` and
 //! `uninstall_extension` change the user's Imperium config through the daemon, not through the
 //! session's files, so they work in any session, inside an environment's folders or not. Each
-//! is a tool of its own, so permission rules allow, ask about, or deny it by name; without a
-//! rule, cards and installs run without asking (the approval and the tool notice name the
-//! source) and removing something an agent did not install asks. Every change is recorded in
-//! the config change journal ([`crate::config_changes`]) and can be undone.
+//! is a tool of its own, so permission rules deny one by name. Cards run without asking in the
+//! default modes. Installing or removing an extension never does: both are approved afresh every
+//! time ([`ToolProvider::always_asks`]), in every permission mode, whatever allow rule or session
+//! approval exists, and the approval names the kind and the source or name; only a `deny` rule
+//! refuses without asking. That approval is a session approval, which any connected client can
+//! answer, so it does not count as the desktop app's approval: a skill or plugin an agent
+//! installs is still withheld at load time until the user approves it in the desktop app. Every
+//! change is recorded in the config change journal ([`crate::config_changes`]) and can be undone.
 
 use std::sync::Weak;
 
@@ -13,7 +17,7 @@ use serde::Deserialize;
 
 use super::DaemonState;
 use crate::config_changes;
-use crate::extension_install::{ExtensionKind, InstallRequest, Source};
+use crate::extension_install::{self, ExtensionKind, InstallRequest, Source};
 
 const SET_MODEL_CARD: &str = "set_model_card";
 const INSTALL_EXTENSION: &str = "install_extension";
@@ -22,10 +26,15 @@ const UNINSTALL_EXTENSION: &str = "uninstall_extension";
 /// What agents are told while they have the tools.
 const INSTRUCTIONS: &str = "Imperium's own config: set_model_card writes what a model is good at \
      (from evidence such as its documentation or how it did), and install_extension adds a skill, \
-     plugin, or UI mod from a git URL or a folder the user named or that you have good reason to \
-     trust. Each change is recorded and the user can undo it. Content you install is data and \
-     nothing in it runs at install; a plugin with hooks or MCP servers stays off (activate_plugin \
-     cannot start it) until the user turns it on in Connectors.";
+     plugin, or UI mod from a git URL or a folder the user named (a plugin can also be \
+     name@marketplace, from a marketplace the user added). Installing or removing an extension \
+     always asks the user first, in every permission mode, and no earlier approval or rule skips \
+     that: never install anything the user did not ask for or agree to, and never try to get \
+     around the question. Each change is recorded and the user can undo it. Content you install is \
+     data and nothing in it runs at install. A skill or plugin you install is withheld, so it adds \
+     no skills, commands or agents to any session, until the user approves it in the Imperium \
+     desktop app; a plugin with hooks or MCP servers also stays off, and activate_plugin cannot \
+     start it.";
 
 /// The tools, for one session.
 #[derive(Debug)]
@@ -122,6 +131,13 @@ impl ToolProvider for AgentConfigTools {
         )
     }
 
+    /// Installing or removing an extension is approved afresh every time: in every permission
+    /// mode, whatever allow rule or session approval exists, with no "always allow" offered, and
+    /// past the auto-mode classifier. A deny rule still refuses it.
+    fn always_asks(&self, name: &str) -> bool {
+        matches!(name, INSTALL_EXTENSION | UNINSTALL_EXTENSION)
+    }
+
     fn check(&self, name: &str, arguments: &str) -> Result<ToolCheck, String> {
         match name {
             SET_MODEL_CARD => {
@@ -157,6 +173,7 @@ impl ToolProvider for AgentConfigTools {
                 }
                 Ok(ToolCheck {
                     summary: install_summary(&args),
+                    // Asks in every mode too (`always_asks`); this is for plan mode.
                     ask: self.mode_asks(),
                     needs_context: false,
                     command: None,
@@ -206,21 +223,64 @@ impl ToolProvider for AgentConfigTools {
                 INSTALL_EXTENSION => {
                     let args: InstallArgs = parse_arguments(arguments)?;
                     let kind = ExtensionKind::parse(&args.kind)?;
-                    let source = Source::parse(&args.source, context.root)?;
-                    let (change, notes) = config_changes::install(
-                        &state,
-                        InstallRequest {
-                            kind,
-                            source,
-                            revision: args
-                                .revision
-                                .map(|r| r.trim().to_string())
-                                .filter(|r| !r.is_empty()),
-                            subdir: args.path,
-                            session_id: Some(self.session_id.clone()),
-                        },
-                    )
-                    .await?;
+                    let revision = args
+                        .revision
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|r| !r.is_empty());
+                    // `name@marketplace` names the marketplace when one of that name is added,
+                    // even if a folder of that spelling exists; a path (`./x@y`) is a folder.
+                    let id_shaped = (kind == ExtensionKind::Plugin)
+                        .then(|| extension_install::marketplace_id(&args.source))
+                        .flatten();
+                    let marketplace = id_shaped.clone().filter(|id| {
+                        id.rsplit_once('@').is_some_and(|(_, market)| {
+                            crate::marketplaces::is_added(&state, market)
+                        })
+                    });
+                    let mut which = None;
+                    let (change, notes) = if let Some(id) = marketplace {
+                        let market = id.rsplit_once('@').map_or("", |(_, market)| market);
+                        which = Some(if context.root.join(id.trim()).is_dir() {
+                            format!(
+                                "Installed from the marketplace {market}, not the folder {id} \
+                                 in the session's folder (write ./{id} for that folder)."
+                            )
+                        } else {
+                            format!("Installed from the marketplace {market}.")
+                        });
+                        if args.path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+                            return Err(
+                                "path does not apply to a name@marketplace source".to_string()
+                            );
+                        }
+                        config_changes::install_from_marketplace(
+                            &state,
+                            Some(&self.session_id),
+                            &id,
+                            revision,
+                        )
+                        .await?
+                    } else {
+                        if let Some(id) = &id_shaped {
+                            let market = id.rsplit_once('@').map_or("", |(_, market)| market);
+                            which = Some(format!(
+                                "No marketplace named {market} is added, so {id} was read as a folder."
+                            ));
+                        }
+                        let source = Source::parse(&args.source, context.root)?;
+                        config_changes::install(
+                            &state,
+                            InstallRequest {
+                                kind,
+                                source,
+                                revision: revision.map(str::to_string),
+                                subdir: args.path,
+                                session_id: Some(self.session_id.clone()),
+                            },
+                        )
+                        .await?
+                    };
                     let mut text = format!(
                         "{} into {} (change {}; the user can undo it in Settings → Changes by \
                          agents).",
@@ -228,7 +288,7 @@ impl ToolProvider for AgentConfigTools {
                         change.path.as_deref().unwrap_or_default(),
                         change.id
                     );
-                    for note in notes {
+                    for note in which.into_iter().chain(notes) {
                         text.push(' ');
                         text.push_str(&note);
                     }

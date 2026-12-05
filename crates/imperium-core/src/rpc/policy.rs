@@ -1,0 +1,137 @@
+use super::*;
+
+impl Connection {
+    /// The `policy` methods: `None` for a method of another group.
+    pub(super) fn dispatch_policy(
+        &mut self,
+        c: &mut Dispatch<'_>,
+    ) -> Option<Result<Value, ErrorObject>> {
+        Some(match c.method {
+            BudgetsGet::NAME => call::<BudgetsGet>(c.params.take(), |_: BudgetsGetParams| {
+                crate::budgets::get(&self.state)
+            }),
+            // Budgets cap what agents spend: raising one is the user's own call.
+            BudgetsSet::NAME => call::<BudgetsSet>(c.params.take(), |params| {
+                self.user_only_widening(false, "change the budgets")?;
+                crate::budgets::set(&self.state, params)
+            }),
+            BudgetsUsage::NAME => call::<BudgetsUsage>(c.params.take(), |params| {
+                crate::budgets::usage(&self.state, params)
+            }),
+            PermissionsGet::NAME => {
+                call::<PermissionsGet>(c.params.take(), |_: PermissionsGetParams| {
+                    crate::permissions::get(&self.state)
+                })
+            }
+            // The permission rules say what agents may do without asking: changing them is the
+            // user's own call, never an agent's command that holds the token.
+            PermissionsSet::NAME => call::<PermissionsSet>(c.params.take(), |params| {
+                self.user_only_widening(false, "change the permission rules")?;
+                crate::permissions::set(&self.state, params)
+            }),
+            PermissionsAddRule::NAME => call::<PermissionsAddRule>(c.params.take(), |params| {
+                // Deny wins over ask and ask over allow, so a deny or ask rule only narrows and
+                // anyone may add one; an allow rule is the user's own.
+                if params.rule.action == imperium_protocol::permissions::RuleAction::Allow {
+                    self.user_only_widening(false, "add a permission rule")?;
+                }
+                crate::permissions::add_rule(&self.state, params)
+            }),
+            InitiativeGet::NAME => call::<InitiativeGet>(c.params.take(), |params| {
+                crate::initiative::get(&self.state, params)
+            }),
+            // Starting an agent's suggested work runs that persistent agent: the user's own call.
+            InitiativeStart::NAME => call::<InitiativeStart>(c.params.take(), |params| {
+                self.user_only_widening(false, "start an agent's suggested work")?;
+                crate::initiative::start_suggestion(&self.state, params)
+            }),
+            InitiativeDismiss::NAME => call::<InitiativeDismiss>(c.params.take(), |params| {
+                crate::initiative::dismiss(&self.state, params).map(|()| Accepted {})
+            }),
+            InitiativeReview::NAME => call::<InitiativeReview>(c.params.take(), |params| {
+                crate::initiative::review_now(&self.state, params).map(|()| Accepted {})
+            }),
+            ProjectList::NAME => call::<ProjectList>(c.params.take(), |_: ProjectListParams| {
+                Ok(ProjectListResult {
+                    agents: self
+                        .state
+                        .project_agents()
+                        .list()
+                        .into_iter()
+                        .map(|(project, session_id)| ProjectAgentRow {
+                            project: project.display().to_string(),
+                            session_id,
+                        })
+                        .collect(),
+                })
+            }),
+            ProjectMessage::NAME => {
+                call::<ProjectMessage>(c.params.take(), |params: ProjectMessageParams| {
+                    // A project agent runs on its own: telling it what to do is the user's call.
+                    self.user_only_widening(false, "message a project agent")?;
+                    Ok(ProjectMessageResult {
+                        delivered: self
+                            .state
+                            .tell_project_agent(std::path::Path::new(&params.project), params.text),
+                    })
+                })
+            }
+            ApprovalList::NAME => call::<ApprovalList>(c.params.take(), |_: ApprovalListParams| {
+                Ok(ApprovalListResult {
+                    approvals: self.state.approvals().list(),
+                })
+            }),
+            ApprovalRespond::NAME => {
+                call::<ApprovalRespond>(c.params.take(), |params: ApprovalRespondParams| {
+                    // Approving is the user's own call, or a paired phone's (its `approve`
+                    // scope); declining narrows, so anyone may.
+                    if params.approve {
+                        self.user_only_widening(true, "approve a request")?;
+                    }
+                    // A paired phone may approve or decline a reply, not write its text.
+                    if params.text.is_some() && self.allowed.is_some() {
+                        return Err(ErrorObject::new(
+                            codes::INVALID_PARAMS,
+                            "a paired phone cannot edit an approval's text; answer it without text",
+                        ));
+                    }
+                    let found = self
+                        .state
+                        .approvals()
+                        .respond_with(params.id, params.approve, params.text)
+                        .map_err(|_| {
+                            ErrorObject::new(
+                                codes::INVALID_PARAMS,
+                                "this request's text cannot be edited; answer it without text",
+                            )
+                        })?;
+                    Ok(ApprovalRespondResult { found })
+                })
+            }
+            ScheduleList::NAME => call::<ScheduleList>(c.params.take(), |_: ScheduleListParams| {
+                Ok(self
+                    .state
+                    .scheduler()
+                    .map(|scheduler| scheduler.list())
+                    .unwrap_or(ScheduleListResult {
+                        schedules: Vec::new(),
+                    }))
+            }),
+            ScheduleRun::NAME => {
+                call::<ScheduleRun>(c.params.take(), |params: ScheduleRunParams| {
+                    // A schedule runs unattended, with what it was set up to do: running one now
+                    // is the user's own call.
+                    self.user_only_widening(false, "run a schedule now")?;
+                    let scheduler = self.state.scheduler().ok_or_else(|| {
+                        ErrorObject::new(codes::INTERNAL_ERROR, "the scheduler is not running")
+                    })?;
+                    let started = scheduler
+                        .run_now(&self.state, &params.id)
+                        .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))?;
+                    Ok(ScheduleRunResult { started })
+                })
+            }
+            _ => return None,
+        })
+    }
+}

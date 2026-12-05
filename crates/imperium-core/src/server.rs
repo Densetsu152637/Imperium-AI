@@ -1,5 +1,6 @@
 //! The local WebSocket transport.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -50,7 +51,17 @@ pub async fn serve_ipc(
     daemon: Arc<DaemonState>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    serve_on(IpcListener(listener), token, daemon, shutdown).await
+    let state = Arc::new(ServerState { token, daemon });
+    let app = Router::new()
+        .route("/rpc", get(upgrade_local))
+        .with_state(state);
+    // Each connection carries the process id the operating system gives for its other end.
+    axum::serve(
+        IpcListener(listener),
+        app.into_make_service_with_connect_info::<PeerPid>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
 }
 
 async fn serve_on<L>(
@@ -70,17 +81,39 @@ where
         .await
 }
 
+/// The process on the other end of a local-socket connection, when the operating system says,
+/// and when (Unix seconds) the connection was accepted, so a reused id can be told from it; and
+/// its identity for plugin approvals, taken at the same moment (`app_identity`).
+#[derive(Debug, Clone)]
+struct PeerPid(Option<(u32, u64)>, Option<Arc<crate::app_identity::Peer>>);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, IpcListener>>
+    for PeerPid
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, IpcListener>) -> Self {
+        stream.remote_addr().clone()
+    }
+}
+
 /// Lets axum accept connections from the local socket.
 struct IpcListener(imperium_ipc::Listener);
 
 impl axum::serve::Listener for IpcListener {
     type Io = imperium_ipc::Stream;
-    type Addr = ();
+    type Addr = PeerPid;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
             match self.0.accept().await {
-                Ok(stream) => return (stream, ()),
+                Ok(stream) => {
+                    let accepted_at = imperium_api::time::unix_secs();
+                    let identity = crate::app_identity::at_accept(&stream);
+                    let peer = PeerPid(
+                        imperium_ipc::peer_pid(&stream).map(|pid| (pid, accepted_at)),
+                        identity,
+                    );
+                    return (stream, peer);
+                }
                 Err(error) => {
                     // A client that vanished mid-accept is routine; anything else may repeat,
                     // so pause rather than spin.
@@ -92,14 +125,34 @@ impl axum::serve::Listener for IpcListener {
     }
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        Ok(())
+        Ok(PeerPid(None, None))
     }
 }
 
+/// The upgrade on loopback TCP: no peer process to ask about.
 async fn upgrade(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
+) -> HttpResponse {
+    authorise(state, headers, ws, PeerPid(None, None))
+}
+
+/// The upgrade on the local socket, with the calling process's id.
+async fn upgrade_local(
+    State(state): State<Arc<ServerState>>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<PeerPid>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> HttpResponse {
+    authorise(state, headers, ws, peer)
+}
+
+fn authorise(
+    state: Arc<ServerState>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+    peer: PeerPid,
 ) -> HttpResponse {
     let by_header = headers
         .get(header::AUTHORIZATION)
@@ -120,12 +173,22 @@ async fn upgrade(
     let daemon = Arc::clone(&state.daemon);
     ws.protocols([SUBPROTOCOL]).on_upgrade(move |socket| {
         let announcements = daemon.announcements();
-        run_connection(socket, Connection::new(daemon), announcements)
+        run_connection(
+            socket,
+            Connection::new(daemon)
+                .with_peer(peer.0)
+                .with_identity(peer.1),
+            announcements,
+        )
     })
 }
 
 /// Reads requests and writes responses, interleaving notifications from subscribed sessions
 /// and replies that took a while (such as Hugging Face listings).
+///
+/// A session is followed once per connection: subscribing to it again (to reread its history)
+/// returns the history but starts no second forwarder, so later events are not sent twice, and
+/// a client that rereads often cannot multiply every event it receives.
 pub(crate) async fn run_connection(
     mut socket: WebSocket,
     mut connection: Connection,
@@ -133,6 +196,10 @@ pub(crate) async fn run_connection(
 ) {
     let (notify, mut notifications) = mpsc::unbounded_channel::<Notification>();
     let (reply, mut replies) = mpsc::unbounded_channel::<Response>();
+    let mut followed: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    // Output of the terminals this connection is attached to: written to it alone, past the
+    // topic filter (it chose those terminals by attaching).
+    let mut terminal_frames = connection.terminal_frames();
     loop {
         let outgoing = tokio::select! {
             incoming = socket.recv() => {
@@ -152,7 +219,7 @@ pub(crate) async fn run_connection(
                     Message::Ping(_) | Message::Pong(_) => continue,
                 };
                 if let Some(subscription) = handled.subscription {
-                    tokio::spawn(forward(subscription, notify.clone(), connection.state()));
+                    follow(&mut followed, subscription, &notify, connection.state());
                 }
                 if let Some(deferred) = handled.deferred {
                     let reply = reply.clone();
@@ -167,6 +234,9 @@ pub(crate) async fn run_connection(
                 }
             }
             Some(response) = replies.recv() => serde_json::to_string(&response),
+            Some(notification) = next_terminal_frame(&mut terminal_frames) => {
+                serde_json::to_string(&notification)
+            }
             Some(notification) = notifications.recv() => {
                 // The connection's topic choice covers session events too.
                 if !connection.receives(&notification) {
@@ -183,9 +253,45 @@ pub(crate) async fn run_connection(
             },
         };
         let text = outgoing.expect("protocol messages serialise to JSON");
+        // No Imperium key leaves the daemon in a frame, whatever put it in.
+        let text = match imperium_cloud_api::key::redact(&text) {
+            std::borrow::Cow::Borrowed(_) => text,
+            std::borrow::Cow::Owned(masked) => masked,
+        };
         if socket.send(Message::Text(text.into())).await.is_err() {
             break;
         }
+    }
+    // Nobody is listening any more.
+    for task in followed.values() {
+        task.abort();
+    }
+}
+
+/// Starts forwarding `subscription`'s events, unless this connection already follows that
+/// session (a forwarder that ended, with its session, is replaced).
+fn follow(
+    followed: &mut HashMap<String, tokio::task::JoinHandle<()>>,
+    subscription: Subscription,
+    notify: &mpsc::UnboundedSender<Notification>,
+    state: Arc<crate::DaemonState>,
+) {
+    if followed
+        .get(&subscription.session_id)
+        .is_some_and(|task| !task.is_finished())
+    {
+        return;
+    }
+    let session_id = subscription.session_id.clone();
+    let task = tokio::spawn(forward(subscription, notify.clone(), state));
+    followed.insert(session_id, task);
+}
+
+/// The next terminal notification for the connection; never, when it has no channel.
+async fn next_terminal_frame(frames: &mut Option<crate::TerminalFrames>) -> Option<Notification> {
+    match frames {
+        Some(frames) => frames.recv().await,
+        None => std::future::pending().await,
     }
 }
 

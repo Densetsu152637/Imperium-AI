@@ -13,8 +13,14 @@ pub(crate) const DEFAULTS: &str = r#"
 # Port for the local WebSocket listener; 0 picks a free port at each start.
 port = 0
 # Also serve the daemon on a local socket (a Unix domain socket, or a Windows named pipe) that
-# only your user can open, for forwarding over SSH. Off by default; the token is still required.
-socket = false
+# only your user can open. On by default: the `imperium` command needs it for evaluation runs
+# (`imperium run --headless`) and the desktop app for plugin approvals; it also lets an SSH
+# forward reach the daemon. The token is still required.
+socket = true
+# Run as a server (the container image sets it with IMPERIUM_DAEMON__SERVER=true, which no
+# config.toml overrides): the desktop-only features (plugin approvals, turning auto-merge on,
+# trust and prompt grants of mods) and the container tier are refused, and clients are told.
+server = false
 
 [api.openai_compatible]
 # Serve the local models (and the hosted ones listed in `expose`) to other tools as an
@@ -53,13 +59,18 @@ backend = "auto"
 # With no runtime installed and no custom_path, use a llama-server already on this machine (on
 # PATH or in a llama.cpp build in the home folder) that starts and takes the flags Imperium passes.
 find_existing = true
-# With no usable llama-server (or only a CPU build on a machine with a GPU), download and verify
-# llama.cpp's official build for this machine the first time a local model is needed.
+# With no usable llama-server (or only a CPU build on a machine with a GPU), offer llama.cpp's
+# official build for this machine the first time a local model is needed. It is only offered:
+# nothing is downloaded until you approve it (Local models, or `imperium runtime install`).
 auto_install = true
 # Updates of a llama-server installed by a package manager (winget, scoop, Chocolatey, Homebrew)
 # when it is older than the llama.cpp release Imperium pins: off, ask (offer an Update button),
 # or auto (run the package manager's upgrade while no model is loaded from it).
 update_external = "ask"
+# Look for a newer llama.cpp release once a day (a small request to GitHub, only while local
+# models are on) and show "update available" in `imperium runtime status` and Local models.
+# Nothing is downloaded by a check; `imperium runtime update` and the Update button ask first.
+check_updates = true
 # Seconds a loaded model may sit unused before it is unloaded.
 idle_unload_s = 900
 # Most tokens one agent may use on a local model: "auto" (what the model was trained for, capped
@@ -104,6 +115,12 @@ max_swaps_per_min = 6
 swap_gain = 2.0
 # Longest a call waits for room or a slot on a local model before it fails.
 max_wait_s = 600
+
+[plugins.marketplaces.claude-plugins-official]
+# Anthropic's official plugin marketplace (see docs/06-extensibility.md#plugin-marketplaces).
+# Listed without any download; its clone is made on the first browse or refresh. The name is
+# reserved for this source in every layer: turn it off with `enabled = false`, never repoint it.
+source = "anthropics/claude-plugins-official"
 "#;
 
 /// Typed view of the merged configuration. Keys this build does not know are ignored, so a
@@ -126,6 +143,9 @@ pub struct Settings {
     pub mcp: McpSettings,
     #[serde(default)]
     pub extensions: ExtensionSettings,
+    /// `[plugins]`: plugin marketplaces (see docs/06-extensibility.md#plugin-marketplaces).
+    #[serde(default)]
+    pub plugins: PluginSettings,
     #[serde(default)]
     pub memory: MemorySettings,
     #[serde(default)]
@@ -143,6 +163,9 @@ pub struct Settings {
     pub pets: PetSettings,
     #[serde(default)]
     pub media: MediaSettings,
+    /// `[voice]`: where push-to-talk speech is transcribed (see docs/07).
+    #[serde(default)]
+    pub voice: VoiceSettings,
     #[serde(default)]
     pub phone: PhoneSettings,
     /// `[api.openai_compatible]`: the local API server for other tools (see docs/04).
@@ -165,6 +188,20 @@ pub struct Settings {
     /// `[context]`: when agents compact their conversations (see docs/03).
     #[serde(default)]
     pub context: ContextSettings,
+    /// `[harness]`: aids for small models (see docs/03-agent-engine.md#harness-aids-for-small-models).
+    #[serde(default)]
+    pub harness: HarnessSettings,
+    /// `[ratio]`: harnesses written in Ratio. Off unless the user's
+    /// own config turns it on; an environment's config can only turn it off.
+    #[serde(default)]
+    pub ratio: RatioSettings,
+    /// `[knowledge]`: knowledge agents, subagents kept so others can ask them questions (see
+    /// docs/21-knowledge-agents.md).
+    #[serde(default)]
+    pub knowledge: KnowledgeSettings,
+    /// `[attachments]`: describing images for models that cannot see them (see docs/07).
+    #[serde(default)]
+    pub attachments: AttachmentSettings,
     /// `[permissions]`: path grants and rules for every environment (see docs/05).
     #[serde(default)]
     pub permissions: crate::PermissionSettings,
@@ -180,6 +217,52 @@ pub struct Settings {
     /// `[[hooks]]`: commands run at points in a session (see docs/06-extensibility.md#hooks).
     #[serde(default)]
     pub hooks: Vec<HookSettings>,
+    /// `[terminal]`: the desktop app's terminal panes (see docs/10-configuration.md#implemented-settings).
+    /// Read from the user's own layers only: an environment's `.imperium/config.toml` cannot
+    /// set it.
+    #[serde(default)]
+    pub terminal: TerminalSettings,
+}
+
+impl Settings {
+    /// Whether the settings show local models set up on purpose: a model folder or download
+    /// folder, a local model of the model table, per-model llama.cpp settings, a custom
+    /// `llama-server`, or a local default model. The migration writes `models.local.enabled`
+    /// as true for a user with any of these (or a non-empty download folder); until it has run
+    /// (`models.local.migrated`), a config with none of the switch set is read the same way.
+    pub fn has_local_setup(&self) -> bool {
+        let models = &self.models;
+        !models.folders.is_empty()
+            || models.download_dir.is_some()
+            || !self.runtime.llamacpp.models.is_empty()
+            || self.runtime.llamacpp.custom_path.is_some()
+            || models
+                .catalog
+                .iter()
+                .any(|entry| entry.location == Location::Local || is_local_spec(&entry.spec))
+            || models.default.as_deref().is_some_and(is_local_spec)
+    }
+}
+
+/// The terminals the daemon runs for the desktop app's Terminal panel.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct TerminalSettings {
+    /// Off refuses every new terminal.
+    pub enabled: bool,
+    /// The program and its arguments; empty picks the account's shell (Unix) or PowerShell
+    /// (Windows). A bare program name is looked up on `PATH`, skipping relative entries and
+    /// entries inside the session's folders.
+    pub shell: Vec<String>,
+}
+
+impl Default for TerminalSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            shell: Vec::new(),
+        }
+    }
 }
 
 /// The endpoint id that names models served by the supervised llama.cpp runtime, as in
@@ -190,12 +273,67 @@ pub const LLAMACPP_ENDPOINT: &str = "llamacpp";
 /// `vllm:<folder name>`.
 pub const VLLM_ENDPOINT: &str = "vllm";
 
+/// The endpoint id that names NCM models (Princeps) served by a supervised `ncm-server`, as in
+/// `ncm:<weight file stem>`.
+pub const NCM_ENDPOINT: &str = "ncm";
+
+/// The endpoint ids of the runtimes the daemon supervises: a spec on one of them names a local
+/// model in `models.folders`.
+pub const LOCAL_ENDPOINTS: [&str; 3] = [LLAMACPP_ENDPOINT, VLLM_ENDPOINT, NCM_ENDPOINT];
+
+/// Whether `endpoint` is one of [`LOCAL_ENDPOINTS`].
+pub fn is_local_endpoint(endpoint: &str) -> bool {
+    LOCAL_ENDPOINTS.contains(&endpoint)
+}
+
+/// Why `isolation.tier = "container"` is refused in server mode (`daemon.server`).
+pub const CONTAINER_TIER_ON_SERVER: &str = "isolation.tier = \"container\" is unavailable on a \
+     server (daemon.server): it needs the Docker socket, which is root on the host; use \"os\" or \
+     \"policy\"";
+
 impl Settings {
     /// Checks rules that span keys: model table ids are unique, and routing rules name models
     /// that exist in the table.
     pub fn validate(&self) -> Result<(), String> {
         self.budgets.validate()?;
-        for reserved in [LLAMACPP_ENDPOINT, VLLM_ENDPOINT] {
+        if let Some((id, _)) = self
+            .endpoints
+            .iter()
+            .find(|(_, endpoint)| endpoint.base_url.trim().is_empty())
+        {
+            return Err(format!("endpoints.{id}: base_url is required"));
+        }
+        let mut lowered = std::collections::BTreeSet::new();
+        for name in self.plugins.marketplaces.keys() {
+            if !crate::valid_marketplace_name(name) {
+                return Err(format!(
+                    "plugins.marketplaces.{name}: a marketplace name is 1-64 letters, digits, \
+                     '.', '_' or '-', not starting or ending with a dot"
+                ));
+            }
+            if name != OFFICIAL_MARKETPLACE && name.eq_ignore_ascii_case(OFFICIAL_MARKETPLACE) {
+                return Err(format!(
+                    "plugins.marketplaces.{name}: the name is reserved for the official \
+                     marketplace, in any letter case"
+                ));
+            }
+            if !lowered.insert(name.to_ascii_lowercase()) {
+                return Err(format!(
+                    "plugins.marketplaces.{name}: another marketplace has this name apart from \
+                     letter case"
+                ));
+            }
+        }
+        if let Some(official) = self.plugins.marketplaces.get(OFFICIAL_MARKETPLACE)
+            && !same_marketplace_source(&official.source, OFFICIAL_MARKETPLACE_SOURCE)
+        {
+            return Err(format!(
+                "plugins.marketplaces.{OFFICIAL_MARKETPLACE}: the name is reserved for \
+                 {OFFICIAL_MARKETPLACE_SOURCE}; it can be turned off with enabled = false, not \
+                 pointed at another source"
+            ));
+        }
+        for reserved in LOCAL_ENDPOINTS {
             if self.endpoints.contains_key(reserved) {
                 return Err(format!(
                     "endpoints.{reserved} is reserved for local models in models.folders"
@@ -207,9 +345,10 @@ impl Settings {
             if !seen.insert(entry.id.as_str()) {
                 return Err(format!("models.catalog: id {:?} is used twice", entry.id));
             }
-            let served_locally = entry.spec.split_once(':').is_some_and(|(endpoint, _)| {
-                endpoint == LLAMACPP_ENDPOINT || endpoint == VLLM_ENDPOINT
-            });
+            let served_locally = entry
+                .spec
+                .split_once(':')
+                .is_some_and(|(endpoint, _)| is_local_endpoint(endpoint));
             if served_locally && entry.location != Location::Local {
                 return Err(format!(
                     "models.catalog: {:?} runs on this machine, so its location must be local",
@@ -352,8 +491,48 @@ impl Settings {
         ) {
             return Err("web.search must be none, searxng, brave, tavily, kagi, or exa".into());
         }
+        if let Some(name) = self.web.search_fallback.iter().find(|name| {
+            !matches!(
+                name.as_str(),
+                "searxng" | "brave" | "tavily" | "kagi" | "exa"
+            )
+        }) {
+            return Err(format!(
+                "web.search_fallback has {name:?}; each entry must be searxng, brave, tavily, kagi, or exa"
+            ));
+        }
         if self.web.cache_ttl_s > 30 * 24 * 3600 {
             return Err("web.cache_ttl_s must be at most 2592000 (30 days)".into());
+        }
+        if self.web.download_max_mb > 4096 {
+            return Err("web.download_max_mb must be at most 4096 (4 GB)".into());
+        }
+        if let Some(dir) = &self.web.download_dir
+            && !dir.as_os_str().is_empty()
+            && !dir.is_absolute()
+        {
+            return Err("web.download_dir must be an absolute folder (or empty)".into());
+        }
+        if !matches!(self.voice.local.gpu.as_str(), "auto" | "off") {
+            return Err("voice.local.gpu must be auto or off".into());
+        }
+        if self.voice.local.language.trim().is_empty() {
+            return Err("voice.local.language must be a language code or auto".into());
+        }
+        for arg in &self.voice.local.extra_args {
+            let name = arg.split('=').next().unwrap_or_default();
+            if matches!(
+                name,
+                "--inference-path" | "--host" | "--port" | "-m" | "--model"
+            ) {
+                return Err(format!(
+                    "voice.local.extra_args may not set {name}: the daemon chooses the model, \
+                     address and route itself (use voice.local.model)"
+                ));
+            }
+        }
+        if self.voice.local.start_timeout_s == 0 {
+            return Err("voice.local.start_timeout_s must be at least 1".into());
         }
         if !matches!(self.web.robots.as_str(), "respect" | "off") {
             return Err("web.robots must be respect or off".into());
@@ -364,8 +543,17 @@ impl Settings {
         if !matches!(self.isolation.tier.as_str(), "policy" | "os" | "container") {
             return Err("isolation.tier must be policy, os, or container".into());
         }
+        if self.daemon.server && self.isolation.tier == "container" {
+            return Err(CONTAINER_TIER_ON_SERVER.into());
+        }
         if !matches!(self.github.autofix.push.as_str(), "ask" | "auto") {
             return Err("github.autofix.push must be ask or auto".into());
+        }
+        if !matches!(
+            self.github.automerge.default_method.as_str(),
+            "squash" | "merge" | "rebase"
+        ) {
+            return Err("github.automerge.default_method must be squash, merge or rebase".into());
         }
         if let Some(dir) = &self.models.download_dir
             && !dir.is_absolute()
@@ -375,6 +563,7 @@ impl Settings {
                 dir.display().to_string()
             ));
         }
+        self.runtime.ncm.validate()?;
         let swap_gain = self.runtime.llamacpp.swap_gain;
         if !swap_gain.is_finite() || swap_gain < 1.0 {
             return Err(format!(
@@ -393,12 +582,41 @@ impl Settings {
 }
 
 /// GitHub watching and auto-fix (see docs/14-projects-and-automation.md#github-auto-fix).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct GithubSettings {
     #[serde(default)]
     pub watch: Vec<GithubWatch>,
     #[serde(default)]
     pub autofix: AutofixSettings,
+    /// Ids of environments whose sessions keep `gh`'s login: their commands keep `GH_TOKEN`,
+    /// `GITHUB_TOKEN` and `GH_CONFIG_DIR`, and the OS sandbox does not hide `gh`'s config folder.
+    /// Empty (the default) for every other environment (docs/14, "GitHub auto-fix").
+    #[serde(default)]
+    pub session_gh: Vec<String>,
+    #[serde(default)]
+    pub automerge: AutomergeSettings,
+}
+
+/// `[github.automerge]`: whether the desktop app may ask GitHub to auto-merge a pull request, and
+/// which merge method it offers first. Neither key turns auto-merge on for anything: only the
+/// user's switch in the desktop app does. Read from the user's own config only (a project's
+/// `.imperium` files are never merged as settings).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AutomergeSettings {
+    /// `false` refuses every request to turn auto-merge on.
+    pub allowed: bool,
+    /// `squash`, `merge` or `rebase`: preselected when the repository allows it.
+    pub default_method: String,
+}
+
+impl Default for AutomergeSettings {
+    fn default() -> Self {
+        AutomergeSettings {
+            allowed: true,
+            default_method: "squash".into(),
+        }
+    }
 }
 
 /// One `[[github.watch]]` entry: a repository and the local clone fixes are made from.
@@ -410,7 +628,7 @@ pub struct GithubWatch {
     pub project: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AutofixSettings {
     pub enabled: bool,
@@ -420,6 +638,18 @@ pub struct AutofixSettings {
     pub poll_s: u64,
     /// Model for fix sessions; defaults to `models.default`.
     pub model: Option<String>,
+    /// Which kinds of wake exist at all: `fix_ci`, `address_review`, `resolve_conflicts`. A pull
+    /// request's own auto-fix switch then turns them on for that pull request; a wake needs
+    /// both.
+    pub responders: Vec<String>,
+    /// `ask` (default): a reply to a review thread waits until the user approved its exact
+    /// text; `auto` posts it without asking.
+    pub comment: String,
+    /// Replies the daemon posts per pull request per hour; more are held.
+    pub comment_replies_per_hour: u32,
+    /// What auto-fix wakes may spend per local day, in US dollars, counted over the model calls
+    /// of their turns (models with prices only); `0` is no limit.
+    pub budget_usd_per_day: f64,
 }
 
 impl Default for AutofixSettings {
@@ -430,6 +660,14 @@ impl Default for AutofixSettings {
             max_attempts_per_pr: 3,
             poll_s: 120,
             model: None,
+            responders: vec![
+                "fix_ci".into(),
+                "address_review".into(),
+                "resolve_conflicts".into(),
+            ],
+            comment: "ask".into(),
+            comment_replies_per_hour: 6,
+            budget_usd_per_day: 0.0,
         }
     }
 }
@@ -449,6 +687,199 @@ impl Default for ContextSettings {
             auto_compact_at: 0.85,
         }
     }
+}
+
+/// `[knowledge]`: knowledge agents (see docs/21-knowledge-agents.md#settings).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct KnowledgeSettings {
+    /// Whether agents may keep subagents as knowledge agents and ask them questions.
+    pub enabled: bool,
+    /// Most knowledge agents one session keeps.
+    pub max_per_session: u32,
+    /// Forks answering one knowledge agent's questions at once; a local model always uses 1.
+    pub parallel_answers: u32,
+    /// Most model calls one answer may make.
+    pub answer_max_steps: u32,
+    /// Most questions one agent may ask in one turn.
+    pub max_questions_per_turn: u32,
+    /// Share of the model's window kept free for answers when an agent is promoted (0.25 is
+    /// 25%).
+    pub answer_reserve: f64,
+    /// Share of a local model's saved-slot cache the knowledge agents' slots may take (stage 2).
+    pub slot_cache_share: f64,
+    /// Share of a card's file sources that changed since they were read above which answers are
+    /// marked degraded.
+    pub stale_threshold: f64,
+    /// Seconds a question waits for its answer unless the call asks for another time; a call
+    /// may ask for at most 600.
+    pub default_timeout_s: u32,
+}
+
+impl Default for KnowledgeSettings {
+    fn default() -> Self {
+        KnowledgeSettings {
+            enabled: true,
+            max_per_session: 4,
+            parallel_answers: 2,
+            answer_max_steps: 6,
+            max_questions_per_turn: 20,
+            answer_reserve: 0.25,
+            slot_cache_share: 0.5,
+            stale_threshold: 0.3,
+            default_timeout_s: 300,
+        }
+    }
+}
+
+/// Whether a harness aid is on: `auto` turns it on for a root agent whose model runs on this
+/// machine, which is the small model the aids are for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessMode {
+    /// On when the root agent's model runs on this machine; off for hosted models.
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+/// `[harness]`: aids that let a small model handle references and ambiguity (see
+/// docs/03-agent-engine.md#harness-aids-for-small-models).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct HarnessSettings {
+    /// Whether a small preprocessing call rewrites each message into a standalone prompt.
+    pub dereference: HarnessMode,
+    /// Most tokens the rewriting call may write.
+    pub dereference_max_tokens: u32,
+    /// Seconds the rewriting call may take before the original message is used.
+    pub dereference_timeout_s: u64,
+    /// Characters of earlier conversation the rewriting call reads.
+    pub dereference_history_chars: u32,
+    /// Keep the structured state (entities, goals, constraints) outside the free-text history
+    /// and put it at the top of each turn; offers the root `update_state`.
+    pub state: HarnessMode,
+    /// Most characters the state may take when rendered; the oldest entries go first.
+    pub state_max_chars: u32,
+    /// Repeat the state at the top of a turn when its newest copy is this many user turns back,
+    /// so a small model reads it near the end of its context; 0 repeats it only when it changes.
+    pub state_reemit_turns: u32,
+    /// Put the guidance of the ambiguity patterns that match a message at the top of its turn
+    /// (see `imperium_protocol::patterns`).
+    pub hints: HarnessMode,
+    /// Offer the root `request_clarification` and tell it when to ask instead of guessing.
+    pub clarify: HarnessMode,
+    /// Confidence (0 to 1) below which the root agent is told to ask with
+    /// `request_clarification` rather than guess.
+    pub clarify_below: f64,
+    /// Offer a small fixed tool list (the core file and command tools, `tool_search` and
+    /// `call_tool`) and reach every other tool on demand, instead of sending every tool's
+    /// schema on every call. `auto` is on for an agent whose
+    /// own model runs on this machine. It stays `off` by default.
+    pub tool_loading: HarnessMode,
+    /// Save a tool result too large for the conversation to a file in the session's results
+    /// folder and show the agent a preview and the path (docs/03-agent-engine.md#large-tool-results).
+    pub result_spill: bool,
+    /// The fewest characters of a tool result the conversation keeps whole before it is saved:
+    /// the threshold is a sixteenth of the agent's context window in tokens (four characters
+    /// each), never below this.
+    pub result_spill_min_chars: u32,
+    /// Think at `low` effort on a call that follows a tool result that worked, and at the
+    /// session's effort on a turn's first call and after a failure (docs/04-models-and-routing.md#per-call-effort).
+    /// Off by default: every call then carries the session's effort.
+    pub adaptive_effort: bool,
+    /// When a conversation reaches `context.auto_compact_at`, first replace the results of
+    /// repeatable read-only tool calls (file reads, searches, fetches) from older turns with a
+    /// short stub, and skip the summary when that frees enough room. Nothing changes below the
+    /// compaction threshold.
+    pub clear_stale_results: bool,
+    /// How many of the latest user turns keep their tool results when stale ones are cleared
+    /// (at least 1).
+    pub clear_after_turns: u32,
+    /// Most read-only file calls (`read_file`, `list_dir`, `glob`, `grep`) of one model step that
+    /// run at the same time; 0 or 1 runs every call one after another. Results always go back
+    /// in call order. Capped at 8.
+    pub parallel_reads: u32,
+    /// `[harness.settings."<package>"]`: short text values a Ratio package reads with
+    /// `meta.setting(key)`, by its qualified name (`user:consul`); from the user's own
+    /// configuration only. The rest of `[harness]` is the
+    /// aids above; `select` and `offered` join them when harness selection lands.
+    pub settings: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl Default for HarnessSettings {
+    fn default() -> Self {
+        HarnessSettings {
+            dereference: HarnessMode::Auto,
+            dereference_max_tokens: 400,
+            dereference_timeout_s: 20,
+            dereference_history_chars: 6000,
+            state: HarnessMode::Auto,
+            state_max_chars: 1200,
+            state_reemit_turns: 8,
+            hints: HarnessMode::Auto,
+            clarify: HarnessMode::Auto,
+            clarify_below: 0.7,
+            tool_loading: HarnessMode::Off,
+            result_spill: true,
+            result_spill_min_chars: 4000,
+            adaptive_effort: false,
+            clear_stale_results: true,
+            clear_after_turns: 2,
+            parallel_reads: 4,
+            settings: BTreeMap::new(),
+        }
+    }
+}
+
+/// `[attachments]`: what happens to an attached image (or a scanned PDF's pages) when the
+/// session's model cannot see images (see docs/07-desktop-ui.md#attachments-and-voice-input-implemented).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AttachmentSettings {
+    /// Describe images for a model without vision, with a vision-capable model, and give the
+    /// description to the model in place of the image.
+    pub describe: bool,
+    /// The model that describes them: a model table `id` or `<endpoint>:<model>` spec of a row
+    /// in the table, used as given: naming a hosted row sends the image to that provider even
+    /// when the session's model runs on this machine. Unset, a row tagged `vision` is picked by
+    /// the routing rules: on this machine when the session's model is local (an image never
+    /// leaves it unasked), and in a hosted session possibly another provider's.
+    pub describe_with: Option<String>,
+    /// Most tokens one description may take.
+    pub describe_max_tokens: u32,
+    /// Seconds one description may take, a local model's loading included. A message's
+    /// descriptions take twice this at most, and a model that timed out or failed is not asked
+    /// again for the message's other images.
+    pub describe_timeout_s: u64,
+    /// Most images described for one message; the rest are noted as not described.
+    pub describe_max_images: u32,
+    /// Most characters of descriptions one message may carry in all.
+    pub describe_max_chars: u32,
+}
+
+impl Default for AttachmentSettings {
+    fn default() -> Self {
+        AttachmentSettings {
+            describe: true,
+            describe_with: None,
+            describe_max_tokens: 400,
+            describe_timeout_s: 60,
+            describe_max_images: 8,
+            describe_max_chars: 6000,
+        }
+    }
+}
+
+/// `[ratio]`: Ratio harnesses. Every key is the user's to set:
+/// an environment's `.imperium/config.toml` can only narrow it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RatioSettings {
+    /// Whether a non-native harness may run at all, headless runs included. Off by default
+    /// until RatioHost's security review.
+    pub enabled: bool,
 }
 
 /// `[sessions]`: how sessions are started, and when they are archived on their own (see
@@ -544,10 +975,16 @@ impl Default for ResumeSettings {
 /// The phone listener (see docs/15-mobile-and-remote.md). Off unless `bind` is set.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PhoneSettings {
-    /// Address to serve phones on, such as a Tailscale address `100.101.102.103:7681`. It adds
-    /// no encryption of its own, so use a private overlay network or a trusted LAN.
+    /// Address to serve phones on, such as `127.0.0.1:7681`. The listener speaks plain HTTP and
+    /// WebSocket, so only a loopback address is accepted unless
+    /// `allow_lan` is set; reach it from a phone through an encrypting proxy such as
+    /// `tailscale serve`.
     #[serde(default)]
     pub bind: Option<String>,
+    /// Allows a `bind` that other computers can reach. Risky: pairing codes, device tokens and
+    /// everything the phone is shown cross that network unencrypted.
+    #[serde(default)]
+    pub allow_lan: bool,
 }
 
 /// Servers the daemon offers to other programs, beside its JSON-RPC socket.
@@ -626,6 +1063,76 @@ pub struct MediaServiceSettings {
     pub voice: Option<String>,
 }
 
+/// Where push-to-talk speech is transcribed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceTranscription {
+    /// The `[media.transcription]` endpoint, which may be hosted.
+    #[default]
+    Hosted,
+    /// A whisper.cpp `whisper-server` the daemon runs on this machine ([`LocalWhisperSettings`]).
+    Local,
+}
+
+/// `[voice]`: push-to-talk transcription (see docs/07-desktop-ui.md#attachments-and-voice-input-implemented).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct VoiceSettings {
+    pub transcription: VoiceTranscription,
+    pub local: LocalWhisperSettings,
+}
+
+/// `[voice.local]`: the supervised whisper.cpp server used when `voice.transcription = "local"`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct LocalWhisperSettings {
+    /// The `whisper-server` executable; found on `PATH` when unset.
+    pub binary: Option<PathBuf>,
+    /// The ggml model file (`ggml-base.en.bin`, ...). Unset, `download` decides.
+    pub model: Option<PathBuf>,
+    /// With no `model`, fetch `model_file` from `model_repo` through the Hugging Face download
+    /// path the first time speech is transcribed. Off by default: nothing downloads unasked.
+    pub download: bool,
+    pub model_repo: String,
+    pub model_file: String,
+    /// `auto` offloads to the GPU when it has room beside the loaded models and falls back to
+    /// the CPU when it has not; `off` always runs on the CPU.
+    pub gpu: String,
+    /// CPU threads; 0 lets whisper.cpp choose.
+    pub threads: u32,
+    /// A language code such as `en`, or `auto`.
+    pub language: String,
+    /// Seconds without a transcription before the server stops and gives its memory back; 0
+    /// keeps it running.
+    pub idle_stop_s: u64,
+    /// Seconds the server may take to load its model before the start is abandoned.
+    pub start_timeout_s: u64,
+    /// Decode recordings with ffmpeg first (`--convert`): the app records WebM/Opus, which
+    /// whisper.cpp reads only through ffmpeg.
+    pub convert: bool,
+    /// Extra arguments for `whisper-server`.
+    pub extra_args: Vec<String>,
+}
+
+impl Default for LocalWhisperSettings {
+    fn default() -> Self {
+        LocalWhisperSettings {
+            binary: None,
+            model: None,
+            download: false,
+            model_repo: "ggerganov/whisper.cpp".into(),
+            model_file: "ggml-base.en.bin".into(),
+            gpu: "auto".into(),
+            threads: 0,
+            language: "auto".into(),
+            idle_stop_s: 300,
+            start_timeout_s: 120,
+            convert: true,
+            extra_args: Vec::new(),
+        }
+    }
+}
+
 /// Pets (see docs/16-pets.md).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
@@ -655,14 +1162,29 @@ impl Default for PetSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct WebSettings {
-    /// Offer `web_fetch` (and `web_search` with a provider) to agents.
+    /// Offer `web_fetch` and `web_search` to agents.
     pub enabled: bool,
     /// `none`, `searxng`, `brave`, `tavily`, `kagi`, or `exa`.
     pub search: String,
     /// A SearXNG instance with the JSON format enabled.
     pub searxng_url: String,
-    /// The key for Brave, Tavily, Kagi, or Exa, from the keychain.
+    /// The key for Brave, Tavily, Kagi, or Exa, from the keychain; a provider's own key
+    /// below wins over it.
     pub api_key: Option<SecretRef>,
+    /// Providers tried in this order after `search` when it is blocked, fails or finds
+    /// nothing: names from `searxng`, `brave`, `tavily`, `kagi`, `exa`. Empty: no fallback.
+    pub search_fallback: Vec<String>,
+    /// Brave Search API key, from the keychain.
+    pub brave_key: Option<SecretRef>,
+    /// Tavily key, from the keychain.
+    pub tavily_key: Option<SecretRef>,
+    /// Kagi Search API token, from the keychain.
+    pub kagi_key: Option<SecretRef>,
+    /// Exa key, from the keychain.
+    pub exa_key: Option<SecretRef>,
+    /// When `web_fetch` meets a CAPTCHA or bot-protection challenge, ask the Wayback Machine
+    /// for an archived copy of a public page (and say it is archived). Off by default.
+    pub archive_fallback: bool,
     /// Domains `web_fetch` may read without asking (subdomains included).
     pub allow_domains: Vec<String>,
     /// How long `web_fetch` reuses a page it has read, in seconds; 0 turns the cache off.
@@ -680,6 +1202,11 @@ pub struct WebSettings {
     pub browser_path: Option<PathBuf>,
     /// Run the browser without a window (the desktop app mirrors it either way).
     pub headless: bool,
+    /// The folder `browser_download` saves into; empty means a `downloads` folder inside the
+    /// session's scratch folder (or its working folder when it has none).
+    pub download_dir: Option<PathBuf>,
+    /// The largest file `browser_download` saves, in MB; 0 turns downloads off.
+    pub download_max_mb: u64,
 }
 
 impl Default for WebSettings {
@@ -689,6 +1216,12 @@ impl Default for WebSettings {
             search: "none".into(),
             searxng_url: String::new(),
             api_key: None,
+            search_fallback: Vec::new(),
+            brave_key: None,
+            tavily_key: None,
+            kagi_key: None,
+            exa_key: None,
+            archive_fallback: false,
             allow_domains: Vec::new(),
             cache_ttl_s: 900,
             cache_max_mb: 50,
@@ -697,6 +1230,8 @@ impl Default for WebSettings {
             browser: true,
             browser_path: None,
             headless: true,
+            download_dir: None,
+            download_max_mb: 25,
         }
     }
 }
@@ -1157,6 +1692,11 @@ pub struct McpServerSettings {
     pub enabled: bool,
     #[serde(default)]
     pub timeout_s: Option<u64>,
+    /// Lets the server ask the session's model to write replies (MCP sampling); each request
+    /// still waits for the user's approval. Set in the user's own config only: a repository's
+    /// servers never get it, and the connector forms leave it as it is.
+    #[serde(default)]
+    pub sampling: bool,
     /// The connector catalogue entry it was added from, if any.
     #[serde(default)]
     pub catalog: Option<String>,
@@ -1175,6 +1715,7 @@ impl Default for McpServerSettings {
             allow: Vec::new(),
             enabled: true,
             timeout_s: None,
+            sampling: false,
             catalog: None,
         }
     }
@@ -1184,12 +1725,101 @@ fn enabled() -> bool {
     true
 }
 
+/// The official marketplace's name: reserved for [`OFFICIAL_MARKETPLACE_SOURCE`] in every layer.
+pub const OFFICIAL_MARKETPLACE: &str = "claude-plugins-official";
+
+/// The official marketplace's source, pinned in the build: Anthropic's Claude Code documentation
+/// (https://code.claude.com/docs/en/discover-plugins) adds it with
+/// `/plugin marketplace add anthropics/claude-plugins-official`, a GitHub repository with
+/// `.claude-plugin/marketplace.json` whose `name` is `claude-plugins-official`.
+pub const OFFICIAL_MARKETPLACE_SOURCE: &str = "anthropics/claude-plugins-official";
+
+/// Plugin marketplaces by name.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PluginSettings {
+    /// `[plugins.marketplaces.<name>]`. The official marketplace is built in (and may be turned
+    /// off); an entry the user adds is read from its source.
+    #[serde(default)]
+    pub marketplaces: BTreeMap<String, MarketplaceSettings>,
+}
+
+impl Default for PluginSettings {
+    fn default() -> Self {
+        PluginSettings {
+            marketplaces: BTreeMap::from([(
+                OFFICIAL_MARKETPLACE.to_string(),
+                MarketplaceSettings {
+                    source: OFFICIAL_MARKETPLACE_SOURCE.to_string(),
+                    revision: None,
+                    enabled: true,
+                },
+            )]),
+        }
+    }
+}
+
+/// One `[plugins.marketplaces.<name>]` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct MarketplaceSettings {
+    /// A git URL, a folder on this machine, or `owner/repo` on GitHub.
+    pub source: String,
+    /// A branch, tag, or commit (git only).
+    #[serde(default)]
+    pub revision: Option<String>,
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+}
+
+/// Whether two marketplace sources name the same repository: `owner/repo` is
+/// `https://github.com/owner/repo.git`, GitHub names are case-insensitive, and a trailing `/` or
+/// `.git` does not matter. Any other source compares as written.
+pub fn same_marketplace_source(a: &str, b: &str) -> bool {
+    fn canonical(source: &str) -> String {
+        let source = source.trim();
+        let shorthand = source.split_once('/').is_some_and(|(owner, repo)| {
+            let part = |text: &str| {
+                !text.is_empty()
+                    && !text.starts_with(['.', '-'])
+                    && text
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            };
+            part(owner) && part(repo)
+        });
+        let github = if shorthand {
+            Some(source.to_string())
+        } else {
+            source
+                .strip_prefix("https://github.com/")
+                .map(|rest| rest.trim_end_matches('/').to_string())
+        };
+        match github {
+            Some(path) => {
+                let path = path.strip_suffix(".git").unwrap_or(&path);
+                format!("github:{}", path.to_ascii_lowercase())
+            }
+            None => source.to_string(),
+        }
+    }
+    canonical(a) == canonical(b)
+}
+
+fn socket_on() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct DaemonSettings {
     pub port: u16,
-    /// Whether the daemon also listens on a same-user local socket; see `imperium-ipc`.
-    #[serde(default)]
+    /// Whether the daemon also listens on a same-user local socket; see `imperium-ipc`. On by
+    /// default (the built-in defaults layer and a missing key alike).
+    #[serde(default = "socket_on")]
     pub socket: bool,
+    /// Server mode (docs/02-architecture.md#server-mode-implemented): refuses the desktop-only
+    /// features and the container tier, and says so in the handshake. It only ever removes
+    /// capabilities.
+    #[serde(default)]
+    pub server: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -1233,10 +1863,104 @@ pub struct ModelSettings {
     /// a hidden local model outside the model table is not offered for delegation by name.
     #[serde(default)]
     pub hidden: Vec<String>,
+    /// Specs of models the user switched off in the model configuration dialog ("Use this
+    /// model"): `llamacpp:<id>` or `vllm:<id>` for a local model, the row's spec for a hosted
+    /// one. A disabled model is never routed or escalated to, never offered to agents by
+    /// `list_models`, the API or a model picker, and cannot be the default model or picked for
+    /// a session. Unlike [`ModelSettings::hidden`], which only tidies lists, it stops the model
+    /// being used. A row's own `enabled = false` (see [`ModelSettings::is_disabled`]) counts too.
+    #[serde(default)]
+    pub disabled: Vec<String>,
     /// Which agents get the `list_models` tool: `root` (the default), `all` (subagents too), or
     /// `off`.
     #[serde(default)]
     pub list_models: ListModelsScope,
+    /// `[models.local]`: the global switch for local models.
+    #[serde(default)]
+    pub local: LocalModelsSettings,
+}
+
+/// `[models.local]`: whether local models (llama.cpp, vLLM) may be used at all. They are off
+/// until the user turns them on; the one-time migration at the first start of the version
+/// that introduced the switch keeps them on for a user who had set them up before (see
+/// [`Settings::has_local_setup`]). A local model runs only when this and its
+/// own switch (`models.disabled`, or a row's `enabled`) are both on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct LocalModelsSettings {
+    /// Whether local models may be routed to, selected or started. Models and runtimes stay
+    /// listed (as "off") and can be configured while this is false. Nothing local downloads,
+    /// installs or starts while it is false.
+    pub enabled: bool,
+    /// Set by the daemon's one-time migration ([`crate::migrate_local_switch`]), which writes
+    /// `enabled` explicitly (on for a setup that had local models, else off). Once set, an
+    /// unset `enabled` means off and is never inferred from other settings. Not a setting a
+    /// client can change.
+    pub migrated: bool,
+}
+
+/// Whether `spec` names a local model (`llamacpp:<id>` or `vllm:<id>`).
+pub fn is_local_spec(spec: &str) -> bool {
+    spec.split_once(':')
+        .is_some_and(|(endpoint, _)| endpoint == LLAMACPP_ENDPOINT || endpoint == VLLM_ENDPOINT)
+}
+
+impl ModelSettings {
+    /// Whether the global local-models switch holds `spec` (or a row of that spec located
+    /// locally) back: it names a local model and `models.local.enabled` is off.
+    pub fn local_off_for(&self, spec: &str) -> bool {
+        !self.local.enabled
+            && (is_local_spec(spec)
+                || self
+                    .catalog
+                    .iter()
+                    .any(|entry| entry.spec == spec && entry.location == Location::Local))
+    }
+
+    /// Whether the model's own switch is off: it is in `disabled`, or the model table names it
+    /// and every row that does has `enabled = false`. Ignores the global local switch.
+    pub fn is_switched_off(&self, spec: &str) -> bool {
+        if self.disabled.iter().any(|disabled| disabled == spec) {
+            return true;
+        }
+        let mut rows = self
+            .catalog
+            .iter()
+            .filter(|entry| entry.spec == spec)
+            .peekable();
+        rows.peek().is_some() && rows.all(|entry| !entry.enabled)
+    }
+
+    /// Whether the model `spec` may not be used: its own switch is off, or it is a local model
+    /// and local models are off (`models.local.enabled`).
+    pub fn is_disabled(&self, spec: &str) -> bool {
+        self.local_off_for(spec) || self.is_switched_off(spec)
+    }
+
+    /// The spec a model table id or a spec names: the row's spec when `name` is a row id, else
+    /// `name` itself (`models.default` and `--model` take either).
+    pub fn spec_of<'a>(&'a self, name: &'a str) -> &'a str {
+        self.catalog
+            .iter()
+            .find(|entry| entry.id == name)
+            .map_or(name, |entry| entry.spec.as_str())
+    }
+
+    /// Whether `models.default` names a model that is switched off (by spec or table id).
+    pub fn default_is_disabled(&self) -> bool {
+        self.default
+            .as_deref()
+            .is_some_and(|name| self.is_disabled(self.spec_of(name)))
+    }
+
+    /// Whether routing may use `entry`: the row is enabled, its model is not disabled, and it is
+    /// not a local model while local models are off.
+    pub fn row_enabled(&self, entry: &CatalogEntry) -> bool {
+        entry.enabled
+            && !self.disabled.iter().any(|disabled| disabled == &entry.spec)
+            && !(!self.local.enabled
+                && (entry.location == Location::Local || is_local_spec(&entry.spec)))
+    }
 }
 
 /// Which agents of a session get the `list_models` tool.
@@ -1264,7 +1988,9 @@ impl Default for ModelSettings {
             suggest_downloads: true,
             suggestions: default_suggestions(),
             hidden: Vec::new(),
+            disabled: Vec::new(),
             list_models: ListModelsScope::Root,
+            local: LocalModelsSettings::default(),
         }
     }
 }
@@ -1367,25 +2093,112 @@ pub struct RuntimeSettings {
     pub llamacpp: LlamaCppSettings,
     #[serde(default)]
     pub vllm: VllmSettings,
+    #[serde(default)]
+    pub ncm: NcmSettings,
 }
 
-/// vLLM serves Hugging Face model folders (Linux, WSL2, or a remote host).
+/// `ncm-server` serves NCM weight files (Princeps). There are no release builds yet: it runs
+/// only from a binary the user built and approved (`imperium runtime ncm use <path>`), which is
+/// copied into the data folder and re-hashed at every launch.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct NcmSettings {
+    /// The `ncm-server` the user built and approved, as they named it; what runs is the approved
+    /// copy in `<data>/runtimes/ncm-server/user/<sha256>/`. Unset, NCM models cannot load. Never
+    /// searched for on `PATH`.
+    pub custom_path: Option<PathBuf>,
+    /// `auto` (CUDA when the model fits on the GPU, else the CPU), `cuda`, or `cpu`.
+    pub device: String,
+    // TODO: `quant` (`--quant`) and `speculate` (`--speculate`) return when the published
+    // ncm-server (Imperium-Models main) takes those flags.
+    /// Most tokens one call may use: `auto` (the model's ceiling, capped to what fits) or a
+    /// number. Prefill, not memory, is the cost of a long context.
+    pub context: ContextLimit,
+    /// Extra arguments passed to every `ncm-server`; `--host` and `--port` are refused.
+    pub extra_args: Vec<String>,
+}
+
+/// `runtime.ncm.context` by default: 32k tokens per call.
+pub const NCM_DEFAULT_CONTEXT: u32 = 32_768;
+
+impl Default for NcmSettings {
+    fn default() -> Self {
+        NcmSettings {
+            custom_path: None,
+            device: "auto".into(),
+            context: ContextLimit::Tokens(NCM_DEFAULT_CONTEXT),
+            extra_args: Vec::new(),
+        }
+    }
+}
+
+/// Whether `arg` moves where a server listens: `--host`, `--port`, their `=` forms, and any
+/// abbreviation a flag parser could take for them (`--ho`, `--po`, ...).
+pub fn moves_listener(arg: &str) -> bool {
+    let flag = arg.split('=').next().unwrap_or(arg).to_ascii_lowercase();
+    let Some(name) = flag.strip_prefix("--") else {
+        return false;
+    };
+    name.len() >= 2 && ("host".starts_with(name) || "port".starts_with(name))
+}
+
+impl NcmSettings {
+    /// Checks the choices and that `extra_args` cannot move the server off `127.0.0.1`.
+    pub fn validate(&self) -> Result<(), String> {
+        if !matches!(self.device.as_str(), "auto" | "cuda" | "cpu") {
+            return Err(format!(
+                "runtime.ncm.device must be auto, cuda or cpu, not {:?}",
+                self.device
+            ));
+        }
+        if let Some(path) = &self.custom_path
+            && !path.is_absolute()
+        {
+            return Err(format!(
+                "runtime.ncm.custom_path must be an absolute path, not {:?}",
+                path.display().to_string()
+            ));
+        }
+        if let Some(arg) = self.extra_args.iter().find(|arg| moves_listener(arg)) {
+            return Err(format!(
+                "runtime.ncm.extra_args cannot set {arg:?}: ncm-server always listens on 127.0.0.1 \
+                 at a port Imperium picks"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// vLLM serves Hugging Face model folders (Linux, WSL2 including from Windows, or a remote host).
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct VllmSettings {
-    /// The `vllm` executable (from a managed environment, or on `PATH`).
+    /// The `vllm` executable. Empty (the default) is the managed environment when one is set up
+    /// (`imperium runtime vllm setup`), else `vllm` on `PATH`; any value, `vllm` included, is
+    /// used as it is.
     pub command: String,
     /// Upper bound for vLLM's `--gpu-memory-utilization`.
     pub max_gpu_memory_utilization: f64,
     pub extra_args: Vec<String>,
+    /// The vLLM release `imperium runtime vllm setup` installs; empty is the pinned one
+    /// (`runtimes/vllm.env`).
+    pub version: String,
+    /// The Docker image `imperium runtime vllm setup --docker` pulls; empty is the pinned one.
+    pub docker_image: String,
+    /// The WSL2 distribution vLLM runs in on Windows (`imperium runtime vllm setup --wsl`);
+    /// empty is WSL's default distribution.
+    pub wsl_distro: String,
 }
 
 impl Default for VllmSettings {
     fn default() -> Self {
         VllmSettings {
-            command: "vllm".into(),
+            command: String::new(),
             max_gpu_memory_utilization: 0.9,
             extra_args: Vec::new(),
+            version: String::new(),
+            docker_image: String::new(),
+            wsl_distro: String::new(),
         }
     }
 }
@@ -1400,14 +2213,19 @@ pub struct LlamaCppSettings {
     /// machine.
     #[serde(default = "default_true")]
     pub find_existing: bool,
-    /// With no usable `llama-server` (or only a CPU build on a machine with a GPU), install
-    /// llama.cpp's build for this machine the first time a local model is needed.
+    /// With no usable `llama-server` (or only a CPU build on a machine with a GPU), offer
+    /// llama.cpp's build for this machine the first time a local model is needed; nothing is
+    /// downloaded until the user approves it.
     #[serde(default = "default_true")]
     pub auto_install: bool,
     /// `off`, `ask`, or `auto`: updating a `llama-server` a package manager installed when it
     /// is older than the pinned llama.cpp release.
     #[serde(default = "default_update_external")]
     pub update_external: String,
+    /// Look for a newer llama.cpp release at most once a day (while local models are on) and
+    /// show it; a check downloads nothing.
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
     pub idle_unload_s: u64,
     /// Most tokens one agent may use on a local model: `auto` or a number.
     pub context: ContextLimit,
@@ -1522,6 +2340,10 @@ pub struct CatalogEntry {
     /// tasks that take minutes. Only valid with `placement = "cpu"`.
     #[serde(default)]
     pub max_wait_s: Option<u64>,
+    /// How long (seconds) a hosted provider keeps a prompt cached for this model, which a
+    /// knowledge agent's cost estimate uses (docs/21); unset, 5 minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_lifetime_s: Option<u32>,
     /// False leaves the row out of routing.
     #[serde(default = "default_enabled")]
     pub enabled: bool,
@@ -1641,6 +2463,11 @@ pub struct RoutingSettings {
     /// off. Default 0 (off): a retry costs another model run.
     #[serde(default = "default_escalation_attempts")]
     pub escalation_attempts: u32,
+    /// The model knowledge agents prefer (a model table id or `<endpoint>:<model>`); empty
+    /// prefers Emperor when it is installed. A model that is turned off, missing or not in the
+    /// catalog falls back like a missing Emperor.
+    #[serde(default)]
+    pub knowledge_model: String,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1673,18 +2500,19 @@ impl Default for RoutingSettings {
             max_queue_wait_s: default_max_queue_wait_s(),
             long_context_tokens: default_long_context_tokens(),
             escalation_attempts: default_escalation_attempts(),
+            knowledge_model: String::new(),
         }
     }
 }
 
 /// Task tags the built-in rules send to small local models.
-pub const MENIAL_TAGS: [&str; 5] = ["refactor", "tests", "ui", "format", "docs"];
+pub(crate) const MENIAL_TAGS: [&str; 5] = ["refactor", "tests", "ui", "format", "docs"];
 
 /// Task tags the built-in rules send to the CPU lane when it can take them.
-pub const CPU_LANE_TAGS: [&str; 4] = ["critique", "review", "verify", "proof-check"];
+pub(crate) const CPU_LANE_TAGS: [&str; 4] = ["critique", "review", "verify", "proof-check"];
 
 /// Task tags the built-in rules send to cloud frontier models.
-pub const HARD_TAGS: [&str; 5] = ["architecture", "math", "proof", "algorithm", "design"];
+pub(crate) const HARD_TAGS: [&str; 5] = ["architecture", "math", "proof", "algorithm", "design"];
 
 impl RoutingSettings {
     /// The built-in task-class rules, hard classes first so a task tagged with both a hard
@@ -1837,9 +2665,84 @@ impl std::str::FromStr for Tier {
     }
 }
 
+impl Settings {
+    /// Drops every entry whose secret reference names a secret its holder may not use
+    /// ([`crate::foreign_reference`]: an MCP server another owner's secret, a setting or an
+    /// endpoint a server's or plugin's, anything one of Imperium's own), so the URL or command
+    /// beside it never carries that secret away: the web key or the endpoint is left out, and the
+    /// MCP server stays, turned off and without its secret references, so a project's or an
+    /// environment's server of the same name cannot take its place (and its `mcp.<name>.oauth.…`
+    /// tokens). The rest loads. Returns one warning per entry, for [`crate::Config::warnings`].
+    pub(crate) fn drop_foreign_secret_references(&mut self) -> Vec<String> {
+        use crate::{SecretUser, foreign_reference};
+        let mut warnings = Vec::new();
+        for (server, settings) in &mut self.mcp.servers {
+            let user = SecretUser::Connector(server);
+            let refused = settings
+                .bearer_token
+                .iter()
+                .map(|reference| ("bearer_token".to_string(), reference))
+                .chain(
+                    settings
+                        .secret_env
+                        .iter()
+                        .map(|(key, reference)| (format!("secret_env.{key}"), reference)),
+                )
+                .find_map(|(field, reference)| {
+                    foreign_reference(user, &reference.secret).map(|why| (field, why))
+                });
+            if let Some((field, why)) = refused {
+                warnings.push(format!(
+                    "mcp.servers.{server} is turned off and its secrets left out: its {field}: {why}"
+                ));
+                settings.enabled = false;
+                settings.bearer_token = None;
+                settings.secret_env.clear();
+            }
+        }
+        for (key, reference) in [
+            ("web.api_key", &mut self.web.api_key),
+            ("web.brave_key", &mut self.web.brave_key),
+            ("web.tavily_key", &mut self.web.tavily_key),
+            ("web.kagi_key", &mut self.web.kagi_key),
+            ("web.exa_key", &mut self.web.exa_key),
+        ] {
+            if let Some(why) = reference
+                .as_ref()
+                .and_then(|reference| foreign_reference(SecretUser::Setting, &reference.secret))
+            {
+                warnings.push(format!("{key} is left out: {why}"));
+                *reference = None;
+            }
+        }
+        warnings.extend(crate::cloud_endpoint::apply(&mut self.endpoints));
+        self.endpoints.retain(|id, endpoint| {
+            // The `imperium` endpoint's key reference was settled by `cloud_endpoint::apply`.
+            if crate::cloud_endpoint::is_imperium_kind(endpoint) {
+                return true;
+            }
+            match endpoint
+                .api_key
+                .as_ref()
+                .and_then(|reference| foreign_reference(SecretUser::Setting, &reference.secret))
+            {
+                Some(why) => {
+                    warnings.push(format!("endpoints.{id} is left out: its api_key: {why}"));
+                    false
+                }
+                None => true,
+            }
+        });
+        warnings
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct EndpointSettings {
     /// Base URL ending before `/chat/completions`, for example `https://openrouter.ai/api/v1`.
+    /// Required, except on the `imperium` endpoint, which defaults to the built-in Imperium Cloud
+    /// host (and sends its key to no other).
+    #[serde(default)]
     pub base_url: String,
     /// Keychain secret holding the API key, written as `api_key = { secret = "name" }`.
     #[serde(default)]
@@ -1848,7 +2751,8 @@ pub struct EndpointSettings {
     #[serde(default)]
     pub pricing: BTreeMap<String, Pricing>,
     /// The API the endpoint speaks, naming its model client: `openai` (OpenAI-compatible Chat
-    /// Completions, the default) or `llamacpp` (the same, with llama.cpp's tokenizer).
+    /// Completions, the default), `llamacpp` (the same, with llama.cpp's tokenizer) or
+    /// `imperium` (the Imperium Cloud gateway, only as the endpoint `imperium`).
     #[serde(default = "default_endpoint_kind")]
     pub kind: String,
 }
@@ -1857,8 +2761,11 @@ fn default_endpoint_kind() -> String {
     "openai".into()
 }
 
-/// A reference to a keychain secret by name.
+/// A reference to a keychain secret by name. A configuration file's reference is read by the
+/// name's form alone, so one naming one of Imperium's own secrets still loads, to be left out with
+/// a warning ([`Settings::drop_foreign_secret_references`]) rather than stop the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SecretRef {
+    #[serde(deserialize_with = "crate::secrets::deserialize_stored")]
     pub secret: SecretName,
 }

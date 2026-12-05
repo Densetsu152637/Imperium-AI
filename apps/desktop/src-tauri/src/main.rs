@@ -6,15 +6,21 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod auto_merge;
+mod browser;
+mod browser_takeover;
 mod daemon;
 mod mod_frames;
+mod plugin_approval;
+mod runtime_call;
+mod session_erase;
 mod store;
 mod update;
 
 use tauri::Manager;
 
 /// Colours the window's native background to the saved theme (the system's under "system"),
-/// matching `--bg` in styles.css. The configuration's dark colour covers the gap before this runs.
+/// matching `--bg` in styles/tokens.css. The configuration's dark colour covers the gap before this runs.
 fn paint_background(window: &tauri::WebviewWindow) {
     let light = match store::saved_theme() {
         Some("light") => true,
@@ -32,6 +38,12 @@ fn paint_background(window: &tauri::WebviewWindow) {
 }
 
 fn main() {
+    // First, before anything loads a DLL by name: search only the app directory and System32.
+    // A failure is logged, not fatal: the app still runs, only without the narrower search.
+    #[cfg(windows)]
+    if let Err(error) = imperium_ipc::harden_dll_search() {
+        eprintln!("could not narrow the DLL search path: {error}");
+    }
     let background = update::background();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -44,6 +56,10 @@ fn main() {
                 .build(),
         )
         .manage(daemon::DaemonControl::default())
+        // The app's own environment, read at start (see `plugin_approval`).
+        .manage(plugin_approval::Guard::capture())
+        // The connection the Browser panel's takeover goes through (see `browser_takeover`).
+        .manage(browser_takeover::Takeover::default())
         .register_uri_scheme_protocol(mod_frames::SCHEME, |_context, request| {
             mod_frames::serve(request)
         })
@@ -66,6 +82,9 @@ fn main() {
                     let built = builder.build()?;
                     paint_background(&built);
                     built.show()?;
+                    // Once, after the first show: the OS then gives the window keyboard focus, so
+                    // shortcuts (Ctrl+,) work without a click first. Best effort.
+                    let _ = built.set_focus();
                 }
             }
             update::setup(app.handle());
@@ -85,6 +104,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            browser::open_external,
             daemon::daemon_endpoint,
             daemon::daemon_status,
             daemon::daemon_start,
@@ -102,14 +122,22 @@ fn main() {
             update::update_set_schedule,
             update::update_restart,
             update::update_install_now,
+            update::update_switch_install,
+            plugin_approval::plugin_approve,
+            auto_merge::auto_merge_enable,
+            runtime_call::runtime_user_call,
+            session_erase::session_erase,
+            browser_takeover::browser_control,
+            browser_takeover::browser_act,
         ])
         .build(tauri::generate_context!())
         .expect("the Imperium window could not start")
         .run(move |app, event| {
             if let tauri::RunEvent::Exit = event {
-                // The login run never started the daemon, so leaves it alone.
+                // The daemon is not stopped here: the app's lease on it ends with the process,
+                // and a daemon the app started exits once nothing else uses it. The login run
+                // never started the daemon, so leaves it alone.
                 if !background {
-                    daemon::on_exit(app);
                     update::install_on_exit(app);
                 }
             }

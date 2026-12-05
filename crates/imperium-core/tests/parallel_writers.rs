@@ -1,4 +1,4 @@
-//! Worktrees for parallel writing subagents (roadmap item 26): writers started with
+//! Worktrees for parallel writing subagents: writers started with
 //! `access: "write"` work in git worktrees of their own, read-only subagents keep sharing the
 //! delegator's folders, each writer's work comes back as a commit on its branch with a merge
 //! report (conflicts reported, never resolved), and the worktrees go with the session on the
@@ -12,14 +12,13 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::post;
+use imperium_api::{PermissionMode, PermissionRule, RuleAction};
 use imperium_core::{Connection, DaemonState, GitWriterTrees};
 use imperium_engine::{ResolvedModel, Session, SessionConfig};
 use imperium_models::Endpoint;
+use imperium_policy::permissions::{Permissions, SharedRules, Target};
 use imperium_protocol::jsonrpc::{Outcome, Response};
 use imperium_protocol::session::SessionEvent;
-use imperium_tools::permissions::{
-    PermissionMode, PermissionRule, Permissions, RuleAction, SharedRules, Target,
-};
 use imperium_tools::{Invocation, Workspace, WriterTrees};
 use serde_json::{Value, json};
 
@@ -245,8 +244,13 @@ fn start_with(
         budget_gate: None,
         auto_compact: false,
         auto_compact_at: None,
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: Default::default(),
         keep_agent_state: true,
         effort: Default::default(),
+        knowledge: Default::default(),
         journal_path: journal.to_path_buf(),
     })
     .unwrap()
@@ -498,7 +502,7 @@ async fn deleting_the_session_removes_its_writers_worktrees_and_keeps_their_bran
     .unwrap();
     let paths = imperium_config::Paths::under(home.path());
     let state = DaemonState::new(paths.clone(), settings, None);
-    let mut connection = Connection::new(Arc::clone(&state));
+    let mut connection = Connection::new(Arc::clone(&state)).as_desktop_app_for_tests();
     call(
         &mut connection,
         "system.handshake",
@@ -1175,6 +1179,7 @@ async fn session_bound_tools_and_hooks_follow_the_writers_own_worktree() {
         config_dir: config.path().to_path_buf(),
         project_dir: repo.path().to_path_buf(),
         plugin_dirs: Vec::new(),
+        user_plugin_dirs: Vec::new(),
         disabled_plugins: Vec::new(),
         hooks: vec![imperium_extensions::ConfiguredHook {
             event: "PostToolUse".into(),
@@ -1187,6 +1192,9 @@ async fn session_bound_tools_and_hooks_follow_the_writers_own_worktree() {
         server_timeout: Duration::from_secs(5),
         lazy: true,
         eager: Vec::new(),
+        downloaded: Vec::new(),
+        allowed: None,
+        skill_gate: imperium_extensions::SkillGate::default(),
     });
     assert!(extensions.notices.is_empty(), "{:?}", extensions.notices);
     let requests: Requests = Arc::default();

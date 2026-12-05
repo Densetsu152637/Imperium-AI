@@ -10,7 +10,11 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::chat::{ChatRequest, Completion, Endpoint, ModelError, stream_chat};
+use crate::chat::{
+    ChatRequest, Completion, Endpoint, ModelError, StreamDelta, stream_chat_deltas,
+    stream_chat_with,
+};
+use crate::imperium::ImperiumClient;
 use crate::llamacpp;
 
 /// A streamed completion: its text, tool calls, and the usage the provider reported.
@@ -26,6 +30,20 @@ pub trait ChatClient: Send + Sync + fmt::Debug {
         request: ChatRequest<'a>,
         on_text: &'a mut (dyn FnMut(&str) + Send),
     ) -> ChatFuture<'a>;
+
+    /// [`ChatClient::stream`] that also hands over the model's reasoning as
+    /// [`StreamDelta::Thinking`] fragments, for display. A client that does not stream
+    /// reasoning keeps this default, which delivers only the reply text.
+    fn stream_deltas<'a>(
+        &'a self,
+        request: ChatRequest<'a>,
+        on_delta: &'a mut (dyn FnMut(StreamDelta<'_>) + Send),
+    ) -> ChatFuture<'a> {
+        Box::pin(async move {
+            let mut on_text = |text: &str| on_delta(StreamDelta::Text(text));
+            self.stream(request, &mut on_text).await
+        })
+    }
 
     /// The model's own tokenizer, when its server offers one; context breakdowns then count
     /// exactly instead of estimating.
@@ -59,11 +77,28 @@ pub trait Tokenizer: Send + Sync {
 pub struct OpenAiCompatible {
     http: reqwest::Client,
     endpoint: Endpoint,
+    /// Fields merged into every request body (such as `chat_template_kwargs`), over what the
+    /// client writes itself.
+    extra_body: Option<Value>,
 }
 
 impl OpenAiCompatible {
     pub fn new(http: reqwest::Client, endpoint: Endpoint) -> Self {
-        OpenAiCompatible { http, endpoint }
+        OpenAiCompatible {
+            http,
+            endpoint,
+            extra_body: None,
+        }
+    }
+
+    /// The same client with the fields of the JSON object `extra` added to every request body
+    /// (a field the client writes itself is replaced), for server options this client does not
+    /// know, such as llama.cpp's `chat_template_kwargs`. Anything that is not an object is
+    /// ignored.
+    #[must_use]
+    pub fn with_extra_body(mut self, extra: Value) -> Self {
+        self.extra_body = extra.is_object().then_some(extra);
+        self
     }
 }
 
@@ -73,7 +108,27 @@ impl ChatClient for OpenAiCompatible {
         request: ChatRequest<'a>,
         on_text: &'a mut (dyn FnMut(&str) + Send),
     ) -> ChatFuture<'a> {
-        Box::pin(stream_chat(&self.http, &self.endpoint, request, on_text))
+        Box::pin(stream_chat_with(
+            &self.http,
+            &self.endpoint,
+            request,
+            self.extra_body.as_ref(),
+            on_text,
+        ))
+    }
+
+    fn stream_deltas<'a>(
+        &'a self,
+        request: ChatRequest<'a>,
+        on_delta: &'a mut (dyn FnMut(StreamDelta<'_>) + Send),
+    ) -> ChatFuture<'a> {
+        Box::pin(stream_chat_deltas(
+            &self.http,
+            &self.endpoint,
+            request,
+            self.extra_body.as_ref(),
+            on_delta,
+        ))
     }
 }
 
@@ -102,6 +157,14 @@ impl ChatClient for LlamaCpp {
         on_text: &'a mut (dyn FnMut(&str) + Send),
     ) -> ChatFuture<'a> {
         self.chat.stream(request, on_text)
+    }
+
+    fn stream_deltas<'a>(
+        &'a self,
+        request: ChatRequest<'a>,
+        on_delta: &'a mut (dyn FnMut(StreamDelta<'_>) + Send),
+    ) -> ChatFuture<'a> {
+        self.chat.stream_deltas(request, on_delta)
     }
 
     fn tokenizer(&self) -> Option<&dyn Tokenizer> {
@@ -152,6 +215,7 @@ pub type ChatClientBuilder =
 /// - `openai`: an OpenAI-compatible endpoint. One on this machine may be llama.cpp, so it is
 ///   built as [`LlamaCpp`]; a server that refuses the tokenizer is not asked again.
 /// - `llamacpp`: a llama.cpp server, always asked for its tokenizer.
+/// - `imperium`: the Imperium Cloud gateway ([`ImperiumClient`]).
 pub struct ChatClients {
     builders: Vec<(String, ChatClientBuilder)>,
 }
@@ -173,6 +237,10 @@ impl Default for ChatClients {
         });
         clients.register("llamacpp", |http, endpoint| {
             Arc::new(LlamaCpp::new(http.clone(), endpoint))
+        });
+        // The gateway client makes its own HTTP client, which never follows a redirect.
+        clients.register("imperium", |_http, endpoint| {
+            Arc::new(ImperiumClient::new(endpoint))
         });
         clients
     }
@@ -269,6 +337,9 @@ mod tests {
                 .build("anthropic", &http, endpoint("https://x"))
                 .is_none()
         );
-        assert_eq!(format!("{clients:?}"), r#"["openai", "llamacpp"]"#);
+        assert_eq!(
+            format!("{clients:?}"),
+            r#"["openai", "llamacpp", "imperium"]"#
+        );
     }
 }

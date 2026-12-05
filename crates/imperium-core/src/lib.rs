@@ -1,37 +1,56 @@
 //! The Imperium daemon: the single process that owns all state. Clients (the CLI, the desktop
 //! app, remote hosts) talk to it over JSON-RPC on a local, token-protected WebSocket.
 
+#![warn(unreachable_pub)]
+
+mod app_identity;
 mod approvals;
 mod attachments;
 mod autofix;
+mod automerge;
 mod bench;
 mod browser_control;
 mod budgets;
 pub use budgets::{CallGate, CallUsage};
 mod checkpoints;
+mod cloud;
+pub use cloud::{Cloud, OpenUrl, Redacting, SystemBrowser};
+pub mod code_mode;
 mod config;
 mod config_changes;
 mod connectors;
 mod downloads;
 mod endpoint;
 mod environments;
+mod eval;
 mod events;
 mod export;
 mod extension_install;
+mod github_token;
+pub mod harnesses;
 mod initiative;
+mod knowledge;
+mod lifetime;
 mod llama_runtime;
 mod load;
 mod local;
+mod marketplaces;
 mod mcp;
 mod mod_install;
 mod model_config;
 mod mods;
 mod onboarding;
 mod openai;
+mod peer;
 mod permissions;
 mod pets;
 mod phone;
+mod plugin_install;
+mod plugin_records;
+mod plugin_suggestions;
+mod pr_monitor;
 mod project_agent;
+pub mod ratio_state;
 pub mod residency;
 mod resources;
 mod review;
@@ -40,30 +59,73 @@ mod runtimes;
 mod safe_git;
 mod scheduler;
 mod server;
+mod skill_records;
 mod state;
 mod suggestions;
+pub mod terminal;
 mod token;
+mod voice;
 mod workspaces;
 mod worktrees;
 mod writers;
 
 pub use approvals::Approvals;
-pub use autofix::{fix_ci, watch_pull_requests};
+
+/// Guards a llama.cpp build `runtime.update` installed beside the user's own folders, as the
+/// daemon does (for the integration test that runs a real OS-tier command against it).
+#[cfg(feature = "testing")]
+pub fn guard_beside_build(server: &std::path::Path) {
+    llama_runtime::guard_beside_build(server);
+}
+#[cfg(feature = "testing")]
+pub use autofix::review::testing as review_testing;
+pub use autofix::{FIX_TOOLS, ci_config_paths, ci_prompt, fix_ci, push_approval};
 pub use bench::Bench;
 pub use downloads::Downloads;
 pub use endpoint::EndpointFile;
 pub use environments::{EnvironmentError, Environments};
+pub use github_token::{EnvToken, GhThenEnv, daemon_github};
 pub use initiative::{InitiativeBook, Outcome as InitiativeOutcome};
 pub use load::{LoadMonitor, ManualLoad, Sample, classify};
 pub use local::LocalRuntime;
 pub use openai::OpenAiApi;
 pub use pets::PetEngine;
-pub use phone::Devices;
+pub use phone::{Devices, MAX_PAIR_FAILURES};
+pub use pr_monitor::{PrMonitor, disable_before_push as disable_auto_merge_before_push};
 pub use project_agent::ProjectAgents;
 pub use resources::{ResourceMonitor, Watch as ResourceWatch};
-pub use rpc::{Connection, Deferred, Handled, Subscription, next_event};
+#[cfg(feature = "testing")]
+pub use rpc::terminal_gate_testing;
+#[cfg(any(test, feature = "testing"))]
+pub use rpc::treat_every_caller_as_the_user_for_tests;
+pub use rpc::{
+    Connection, Deferred, Handled, Subscription, TerminalCaller, TerminalFrames, TerminalGate,
+    next_event,
+};
 pub use scheduler::Scheduler;
 pub use server::{serve, serve_ipc};
 pub use state::{CreateError, DaemonState, SessionOptions};
 pub use token::AccessToken;
 pub use writers::GitWriterTrees;
+
+/// The release tag and short commit this build came from (`0.2.281-experimental (223a0d02)`;
+/// `0.2.0-dev (<commit or unknown>)` for a local build). `--version` prints it and the handshake
+/// reports it as the daemon's version.
+pub const BUILD_VERSION: &str = env!("IMPERIUM_BUILD_VERSION_STRING");
+
+/// The hidden `pty-supervisor` subcommand: on Linux each terminal's PTY child is the daemon's
+/// own executable re-run through `/proc/self/exe`. Call it first thing in `main`, before a runtime,
+/// logging or configuration exist; it never returns when asked to supervise, and does nothing
+/// otherwise (or off Linux).
+pub fn run_pty_supervisor_if_asked() {
+    #[cfg(target_os = "linux")]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args
+            .next()
+            .is_some_and(|argument| argument == imperium_pty::supervisor::SUBCOMMAND)
+        {
+            std::process::exit(imperium_pty::supervisor::run(args));
+        }
+    }
+}

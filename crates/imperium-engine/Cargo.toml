@@ -10,21 +10,32 @@ description = "Imperium sessions and the agent loop"
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 getrandom = "0.4.3"
-imperium-api = { version = "0.1.0", path = "../imperium-api" }
-imperium-config = { version = "0.1.0", path = "../imperium-config" }
-imperium-extensions = { version = "0.1.0", path = "../imperium-extensions" }
-imperium-media = { version = "0.1.0", path = "../imperium-media" }
-imperium-memory = { version = "0.1.0", path = "../imperium-memory" }
-imperium-models = { version = "0.1.0", path = "../imperium-models" }
-imperium-protocol = { version = "0.1.0", path = "../imperium-protocol" }
-imperium-tools = { version = "0.1.0", path = "../imperium-tools" }
-imperium-workflow = { version = "0.1.0", path = "../imperium-workflow" }
+imperium-api = { version = "0.2.0", path = "../imperium-api" }
+# The Imperium key format, to mask a key wherever it would enter a transcript.
+imperium-cloud-api = { path = "../imperium-cloud-api" }
+imperium-config = { version = "0.2.0", path = "../imperium-config" }
+imperium-extensions = { version = "0.2.0", path = "../imperium-extensions" }
+imperium-media = { version = "0.2.0", path = "../imperium-media" }
+imperium-memory = { version = "0.2.0", path = "../imperium-memory" }
+imperium-models = { version = "0.2.0", path = "../imperium-models" }
+imperium-protocol = { version = "0.2.0", path = "../imperium-protocol" }
+imperium-policy = { version = "0.2.0", path = "../imperium-policy" }
+imperium-tools = { version = "0.2.0", path = "../imperium-tools" }
+imperium-workflow = { version = "0.2.0", path = "../imperium-workflow" }
+# Ratio, the language the harnesses are written in, at the shared pin: the release tag whose
+# commit `harnesses/RATIO_REV` names
+# (scripts/ci/check-ratio-pin.sh checks they agree). Not on crates.io.
+ratio-lang = { git = "https://github.com/Densetsu152637/Ratio", tag = "v0.5.2" }
 reqwest = "0.13.5"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "sync", "macros", "time"] }
 tracing = "0.1.44"
+
+[features]
+# Test seams (a gate the parallel reads wait for); never enabled in a release build.
+testing = []
 
 [lints]
 workspace = true
@@ -33,12 +44,17 @@ workspace = true
 axum = "0.8.9"
 base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+imperium-api = { path = "../imperium-api", features = ["cloud-test-origins"] }
+imperium-cloud-fake = { path = "../imperium-cloud-fake" }
 imperium-config = { path = "../imperium-config" }
+imperium-engine = { path = ".", features = ["testing"] }
 imperium-extensions = { path = "../imperium-extensions" }
 imperium-mcp = { path = "../imperium-mcp" }
 imperium-media = { path = "../imperium-media" }
 imperium-memory = { path = "../imperium-memory" }
 imperium-web = { path = "../imperium-web" }
 imperium-workflow = { path = "../imperium-workflow" }
+# Ratio's host contract suite (`ratio::host_tests`), run against `RatioHost`.
+ratio-lang = { git = "https://github.com/Densetsu152637/Ratio", tag = "v0.5.2", features = ["host-tests"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "test-util"] }

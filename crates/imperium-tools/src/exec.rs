@@ -1,14 +1,19 @@
-use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::process::Command;
 
-use crate::{ToolError, Workspace};
+use crate::{Sandbox, ToolError, Workspace};
 
 /// Longest stdout or stderr returned to the model, in characters; the tail is kept.
 const MAX_STREAM_CHARS: usize = 30_000;
 pub(crate) const DEFAULT_TIMEOUT_S: u64 = 120;
+
+/// Set (to `1`) in the environment of every shell the daemon starts for a tool call or a hook,
+/// and inherited by what that shell starts. The daemon reads it from a connecting process to
+/// tell a command an agent ran from a person's own terminal (`imperium-core`'s peer check); it is
+/// a mark, not a secret.
+pub const SPAWNED_MARK: &str = "IMPERIUM_SPAWNED_BY_DAEMON";
 
 /// A command line run through the platform shell: `sh -c`, or `cmd /C` on Windows, where the
 /// line is passed verbatim because cmd does not understand the quoting other programs expect.
@@ -16,13 +21,17 @@ pub fn shell(command: &str) -> Command {
     #[cfg(windows)]
     {
         let mut process = Command::new("cmd");
-        process.arg("/C").raw_arg(command);
+        process.arg("/C").raw_arg(command).env(SPAWNED_MARK, "1");
+        imperium_ipc::close_inherited_on_exec(process.as_std_mut());
         process
     }
     #[cfg(not(windows))]
     {
         let mut process = Command::new("sh");
-        process.arg("-c").arg(command);
+        process.arg("-c").arg(command).env(SPAWNED_MARK, "1");
+        // Only 0, 1 and 2 reach the command: not a descriptor another thread has not yet
+        // marked close-on-exec, such as a terminal pane's pseudo terminal while it opens.
+        imperium_ipc::close_inherited_on_exec(process.as_std_mut());
         process
     }
 }
@@ -32,11 +41,14 @@ pub fn shell(command: &str) -> Command {
 ///
 /// On timeout the shell is killed; processes it started may keep running until they exit
 /// (in the container tier the container is removed with them).
-pub async fn run_command(
+pub(crate) async fn run_command(
     workspace: &Workspace,
     command: &str,
     timeout: Duration,
 ) -> Result<String, ToolError> {
+    // A workspace without host processes runs no command at all, in a remote runtime neither
+    // (its client is a process on this machine).
+    workspace.check_host_processes()?;
     if workspace.runtime().is_some() {
         if workspace.is_read_only() {
             return Err(ToolError::Io(
@@ -56,17 +68,7 @@ pub async fn run_command(
             tail(&String::from_utf8_lossy(&output.stderr)),
         ));
     }
-    let roots = workspace.command_roots();
-    let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
-    let child = workspace
-        .sandbox()
-        .named_command(
-            &roots,
-            workspace.grants(),
-            command,
-            None,
-            workspace.is_read_only(),
-        )?
+    let child = Sandbox::workspace_command(workspace, command, None)?
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -90,9 +92,12 @@ pub async fn run_command(
 }
 
 fn tail(text: &str) -> String {
+    // Any Imperium key is masked before the cut, so the cut cannot leave part of one in the
+    // clear.
+    let text = imperium_api::mask_keys(text);
     let count = text.chars().count();
     if count <= MAX_STREAM_CHARS {
-        return text.to_string();
+        return text.into_owned();
     }
     let kept: String = text.chars().skip(count - MAX_STREAM_CHARS).collect();
     format!(

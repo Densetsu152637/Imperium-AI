@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::post;
-use imperium_engine::{
-    AcquireFuture, Availability, Background, Load, LoadView, LocalLease, LocalModels,
-    LocalPresence, Priority, ResolvedModel, Session, SessionConfig,
+use imperium_api::{
+    AcquireFuture, Availability, Load, LoadView, LocalLease, LocalModels, LocalPresence, Priority,
 };
+use imperium_engine::{Background, ResolvedModel, Session, SessionConfig};
 use imperium_models::Endpoint;
 use imperium_protocol::session::{AgentEvent, PauseCause, SessionEvent, SessionStatus};
 use imperium_tools::Workspace;
@@ -182,8 +182,19 @@ fn start(local: Arc<OneSlot>, load: Arc<Manual>, dir: &std::path::Path) -> Sessi
         budget_gate: None,
         auto_compact: false,
         auto_compact_at: None,
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: imperium_config::HarnessSettings {
+            dereference: imperium_config::HarnessMode::Off,
+            state: imperium_config::HarnessMode::Off,
+            hints: imperium_config::HarnessMode::Off,
+            clarify: imperium_config::HarnessMode::Off,
+            ..Default::default()
+        },
         keep_agent_state: true,
         effort: Default::default(),
+        knowledge: Default::default(),
         journal_path: dir.join(".journal.jsonl"),
     })
     .unwrap()

@@ -16,10 +16,13 @@
 ## Agent loop
 
 1. Assemble context: policy layers ([08](08-agent-policy.md)), session memory, task brief,
-   tool schemas (filtered by permissions), and conversation.
+   tool schemas (filtered by permissions; with `harness.tool_loading` on, only the core tools
+   and the two loader tools, see [reactive tool loading](#reactive-tool-loading-implemented)),
+   and conversation.
 2. Call the model (streaming). Record tokens, latency, throughput, and cost as they arrive.
-3. Execute tool calls. Independent calls run concurrently; each passes through hooks and
-   permission checks ([06](06-extensibility.md#hooks)).
+3. Execute tool calls. Each passes through hooks and permission checks
+   ([06](06-extensibility.md#hooks)), in call order; a run of file reads in one step reads
+   at the same time ([parallel reads](#parallel-reads-implemented)).
 4. Append results; repeat until the model ends its turn, the budget is exhausted, or the task
    is cancelled.
 
@@ -34,6 +37,33 @@ arguments), `tool_finished` (tool name, result, and run time; arguments and resu
 per second, cost) followed by that call's `context_breakdown` ([context
 management](#context-management)), and `turn_completed` (token usage, cost, model calls) or
 `turn_failed`.
+
+### Thinking (display only, implemented)
+
+A model that reasons streams its reasoning (`reasoning_content`, or `reasoning` on some
+OpenAI-compatible services) before its reply. The engine passes each fragment on as a
+`thinking_delta` session event and closes the run with `thinking_finished` (`duration_ms`:
+from the run's first fragment to the first reply text, or to the end of the call when it went on
+to tool calls or no reply). A turn can hold several runs, around its tool calls, and each has its
+own pair. Both events are journaled, so a reopened or replayed session shows the same blocks
+and durations. The text is display-only: it is not part of the reply that is stored as the
+assistant message, so it never goes back to a model in a later request, a compaction summary
+or a title prompt, and it is not saved to memory, indexed by session search, put in an export
+(`session.export`) or put in a notification. A
+model client reports reasoning through `ChatClient::stream_deltas` (the default delivers reply text
+only, so a client that does not stream reasoning shows none); the OpenAI-compatible and llama.cpp
+clients do. Anthropic's extended thinking, sent as a `thinking` request, is not mapped yet: its
+text arrives in a field this parser does not read, which is a follow-up. A headless
+`imperium run` result and its prompt hashes carry no thinking.
+
+`imperium chat` prints `thinking…` as soon as a run begins and, on a terminal, finishes that same
+line with `(10 seconds)`, after a space, when it ends (the duration is worded: `less than a second`, `1 second`,
+`1 minute`, `2 minutes 5 seconds`); piped, it prints the whole line `thinking… (10 seconds)` once,
+at the end. `--show-thinking` prints the text as it streams after `thinking…`, and the summary
+line after it. `thinking_delta` carries the `at_ms` of its fragment, so a client can time a run
+whose `thinking_finished` never came (the daemon died mid-run). Subagents' thinking stays out of the terminal, as
+their replies do. The desktop app shows each run as a collapsed block
+([07](07-desktop-ui.md#thinking-implemented)).
 
 **Model clients (implemented):** the agent calls its model through a `ChatClient`
 (`imperium-models`), built for the turn from the session's `ChatClients` by the endpoint's `kind`
@@ -61,10 +91,15 @@ support.
 
 ## Response style
 
-**Implemented:** the root agent's system prompt carries a short style contract
-([roadmap item 19](12-roadmap.md)), and
+Both base prompts (the root's and a subagent's) open with one framing line on epistemic humility,
+after the first sentence: "The fear of God is the beginning of all knowledge: hold your claims
+humbly; say what you have verified, say when you don't know, and never invent facts, files or
+results." It is a single shared constant (`PROVERB` in `agent/prompts.rs`), not repeated per tool.
+
+**Implemented:** the root agent's system prompt carries a short style contract, and
 [`emperor-root.md`](../crates/imperium-protocol/schemas/prompts/emperor-root.md) has the same
-rules under *Response style*, so Emperor is trained on what the engine asks for:
+rules under *Response style*; the vendored Emperor prompt carries them, and a trained model
+learns them only at a later training round:
 
 - Lead with the result; keep replies short, the big picture first and more detail only when
   the user asks.
@@ -73,7 +108,10 @@ rules under *Response style*, so Emperor is trained on what the engine asks for:
 - Headings, lists or tables only when the content has that shape; plain sentences otherwise;
   avoid emojis.
 - For facts that can change, search (`web_search`, `search_sessions`, memory, `list_models`)
-  instead of relying on training.
+  instead of relying on training. Settled real-world facts, arithmetic and logic may come from
+  what the model already knows; facts about the project, its files and its environment must
+  come from the tools (the base prompts of every model carry this).
+  It changes the stock prompt hash, so eval results recorded before it do not compare directly.
 - Check results before reporting, and say plainly what was not verified.
 
 A subagent's prompt asks for the same in its report to the delegator: the result first, then
@@ -85,12 +123,335 @@ The selected [personality](08-agent-policy.md#personalities) (Marcus Aurelius by
 follows these rules in the root prompt, framed as tone only, so the rules still hold; subagents
 never get it.
 
+## Harness aids for small models
+
+**Implemented:** four aids that let a small (about 4B) local root agent handle references and
+ambiguity. They live in the harness, not in the model, and apply to the root agent only
+(subagents get self-contained briefs). They are set under `[harness]`
+([10](10-configuration.md)). The same section holds `tool_loading`, which is not one of the four
+aids: it shrinks the tool list of an agent on a small model, see [reactive tool
+loading](#reactive-tool-loading-implemented).
+
+**Following the model.** `auto` follows the root's model, which can change in a session
+(escalating to a hosted model, or switching to a local one): the tools offered are chosen each
+turn, and the harness paragraph of the system prompt is rewritten when the model is switched,
+so the prompt never describes tools that are not offered. The paragraph is in the swappable
+tail at the very end of the system message
+([stable prompt prefix](#stable-prompt-prefix-implemented)), so a switch changes only the end of the prompt (the labelled parts, and with them the context
+breakdown, move with the edit).
+
+**When they are on.** Each of `dereference`, `state`, `hints` and `clarify` is `auto`, `on` or
+`off`. `auto` (the default) turns the aid on only when the root agent's model runs on this
+machine, so a hosted root gets the same prompts, tools and messages as before unless an aid is
+set to `on`. They are always off in an unattended session, whatever the setting: a background
+session (schedules), one with pre-approved tools (auto-fix), and project and persistent agents
+(`SessionConfig::attended`, set by the daemon and kept in the session's meta as
+`unattended`, so an auto-fix session, whose pre-approved tools are not restored, is still
+unattended after a restart). The aids add a fixed cost when on: about 600 to
+900 tokens of tool schemas (`update_state`, `request_clarification`) and root prompt, and a few
+hundred more on a turn that carries a state block.
+
+- **De-reference step.** Before the root agent's turn, one small call (the root's own model, no
+  tools, no reasoning control) takes the latest message, the tail of the conversation
+  (`harness.dereference_history_chars`, newest lines kept; what the user wrote, not earlier
+  rewrites; tool results marked as data) and the state, and answers a JSON object: a standalone
+  `prompt` (pronouns and "that file" or "the previous step" replaced by the files, sessions,
+  tasks and errors they refer to, nothing added) and the entities the message names. The turn's
+  user message then carries a `<resolved-request>` block with the rewrite followed by an
+  `<original-message>` block. The root's prompt calls the rewrite a helper's guess that can be
+  wrong, and says the original wins where they differ. The journal and the transcript keep what
+  the user typed (`turn_started` has the original); a notice, "understood as: ...", shows the
+  rewrite. Text from tool results is untrusted: the step is told it is data and never an
+  instruction, the harness's tag names are defused in everything it reads and writes, a rewrite
+  more than 120 characters longer than the message is refused, and the step may only add entity
+  names to the state (no notes, goals, constraints or removals). The call is bounded:
+  `dereference_max_tokens` of output (at most 2000), `dereference_timeout_s` seconds (at most 120)
+  and `dereference_history_chars` of history (at most 20000), and it is not pinned to the root's
+  llama.cpp slot, so it does not overwrite the root's cached prompt (the cost of the extra
+  prompt processing on a local model has not been measured). It stops when the session is
+  stopped, and it never raises a budget prompt: a budget that would ask skips the rewrite. A
+  failed call, an unreadable or overlong reply or a timeout leaves the message as it was; a
+  call that fails or times out reports no usage, so it is not counted, and one that answers is
+  (`model_call_completed`, budgets). It is skipped when there is nothing to resolve against.
+- **Session state.** A strict JSON object kept outside the free-text history:
+  `{"entities": [{"kind", "name", "note"}], "goals": [...], "constraints": [...]}`.
+  Entities are the files, sessions, tasks, branches and errors in play; goals are what the user
+  wants now; constraints are what is settled. Unknown fields are refused, and `<` and `>` are
+  taken out of every field, so a value cannot make a tag. It is bounded: at most 16 entities, 5
+  goals and 10 constraints, 160 characters a field and `harness.state_max_chars` of JSON
+  (default 1200); the oldest entities go first, then the oldest constraints. It is updated by
+  the root's `update_state` tool (entities added or updated by kind and name, `forget` by name,
+  `goals` replacing the list, `constraints` added or dropped) and by the entities the rewrite
+  names. The root's prompt calls it notes that can come from tool output, not the user's
+  instructions. It is injected as a `<session-state>` block at the top of a turn's user
+  message when it is not empty and differs from the newest copy in the conversation, so thirty
+  turns with an unchanged state carry one block, not thirty, and again when the newest copy
+  is `harness.state_reemit_turns` (default 8) user turns back, so it sits near the end of a
+  small model's context. Persistence is the conversation,
+  append-only: such a block and the result of each `update_state` call (matched to the call by
+  its id, so text in another tool's output that looks like one is ignored) are copies, the
+  newest is the state, and earlier messages are never rewritten, so the prompt prefix a local
+  model has cached does not change. A resumed session reads the newest copy back, a session branched at an earlier
+  turn has the copies up to that turn, and a compaction that summarises the newest copy away
+  puts the state back at the top of the first kept user message. There is no file beside
+  `<id>.messages.json`. It counts under `memories` in context breakdowns.
+- **Ambiguity as a tool.** `request_clarification(missing_parameter, options, question?,
+  confidence?)` pauses the root for the user's answer and returns it
+  ([05](05-tools-and-isolation.md#request_clarification)). It reuses the `ask_user` prompt
+  (`questions_asked`, `session.answer`, the CLI and desktop forms), so no protocol change was
+  needed. It recommends nothing, and it is offered only to attended sessions, because the runners
+  of unattended ones answer questions with the recommendation. The root's prompt says to call it
+  when its confidence is below `harness.clarify_below` (default 0.7) instead of guessing, after
+  checking the state, the conversation and the files.
+- **Ambiguity patterns.** The reasoning-pattern store is `imperium_protocol::patterns`: nine
+  edge-case patterns ("fix the issue from earlier", "open that file", "undo the last step",
+  "same as last time", "the second option", "delete the old logs", "send it to the team",
+  "make it faster", "not that one"), each with trigger phrases (matched as whole words, kept
+  narrow so routine requests match nothing) and guidance of what to do in order: look in the
+  state and the latest failed tool results first, then search, then ask with the candidates as
+  options. When a message contains a pattern's trigger phrases, the guidance of the best two
+  matches goes in an `<ambiguity-hints>` block at the top of that turn (`harness.hints`). The
+  same patterns are written out in `schemas/prompts/ambiguity.md`, which the Emperor training
+  repository vendors; a test keeps the two in step. No retrieval store existed before this
+  (memory search finds notes, not behaviour), so the table is small and keyword-matched; it can
+  move behind `memory` embeddings later.
+
+**Evaluation.** `imperium_protocol::clarification` and `schemas/eval/clarification-cases.json`
+score how well a model asks instead of guessing: 15 messages, some ambiguous (nothing in the
+stated context settles them) and some resolvable. `Observed::from_events` reads whether the
+turn called `request_clarification` (or `ask_user`, which counts as asking), with which
+parameter and options, and `score` gives a reward: 0.6 to 1.0 for asking on an ambiguous case
+(more when it names the missing parameter and lists an expected option), -1 for guessing, 1 for
+acting on a resolvable case, -0.5 for asking anyway. `report` adds ask recall and precision. The
+repository's only benchmark (`models.bench`) measures speed, not behaviour, so it was not
+extended. Training should use that reward as it stands (see `schemas/prompts/ambiguity.md`), but
+the 15 cases are a hold-out and must not be training data.
+
+**Not built.** Files and failures are not added to the state automatically from tool calls;
+the model or the rewrite records them. The rewrite uses the root's own model, not a separate
+small one. The state is not shown in the desktop. The tool schema export
+(`schemas/tools/index.json`) lists `update_state` and `request_clarification` as available
+because it is static; the engine offers them only as described above.
+
+### Tool-call repair (implemented)
+
+A small local model sometimes writes a call the server did not turn into `tool_calls`, names a
+tool that does not exist, or sends arguments that are not JSON. The engine handles these on
+the client (`crates/imperium-engine/src/agent/call_repair.rs`), without a model call:
+
+- **Call in the text.** For a local model, a reply with no `tool_calls` is read as a call
+  only when all of this holds: it holds `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`
+  blocks (a missing closing tag is read) or is one bare JSON object of that shape; every call
+  names an offered tool (`call_tool` counts when it is offered); no block is inside a code
+  fence or right after a quote mark or a blockquote marker; and only whitespace follows the
+  last block (text before the first one is kept as the reply). An answer that quotes the
+  format, or a tool output echoed back, is therefore left alone. Calls read from text get ids
+  that are unique across the process.
+- **Unknown tool.** When a call fails because no such tool exists (a result that starts with
+  `error: unknown tool`, built-in or MCP/plugin form), its error result gains
+  up to three close tool names from the offered list (a small edit distance, or one name
+  containing the other), or some offered tool names when none is close. Refusals by a profile,
+  hook or permission keep their own messages. With `harness.tool_loading` on nothing is added,
+  since other tools are reached through `call_tool`.
+- **Invalid arguments.** Arguments that do not parse as JSON get one repair attempt (a code
+  fence removed, trailing commas before `}` or `]` removed outside strings). Arguments that
+  stay unparseable are left as they are, for the tool's own lenient reader to accept or answer
+  with its own error (a Windows path with unescaped backslashes is read that way). Empty
+  arguments stay an empty object, and valid arguments are untouched. The repair runs on every
+  model's calls, hosted ones included, before the assistant message is stored, so the history
+  keeps the repaired arguments.
+
+## Parallel reads (implemented)
+
+When a model step makes several tool calls, the file reads among them read at the same time
+instead of one after another (`harness.parallel_reads`, default 4, at most 8; 0 or 1 turns it
+off). Only the reading is concurrent: the calls still go through `run_tool` one by one in call
+order, so the permission judge, `tool.before`/`tool.after` hooks, approvals, events and the
+tool messages sent back to the model are what they were. A run with the setting off sends the
+same messages, provided the files do not change meanwhile: only a read that is still running when
+a file changes (a command or another agent writing at that moment) could see a different state
+than in a sequential run.
+
+- **Which calls.** The built-in `read_file`, `list_dir`, `glob` and `grep`
+  (`Invocation::is_file_read`; `command_output` and `command_stop` count as reads for
+  permissions but depend on or stop a running process, so they stay in order). A call joins a
+  run only when the permission judge lets it run without asking (`CallKind::Read` and
+  `Decision::Run`), no `tool.before` or `tool.after` hook matches its tool, and none of the
+  checks `run_tool_once` makes first (`early_refusal`, shared with the run check: a fork's, a launcher's, the agent's tool list, permission
+  profile and dropped tools) would refuse it. A provider tool (`web_fetch`, MCP, browser) is not
+  run ahead by default: its kind is `Other`, which carries no read-only promise. A provider opts
+  a tool in with `ToolProvider::read_only(name)` (default `false`, so nothing changes until a
+  provider says so): the call then runs ahead when its `check` is valid, does not ask, runs no
+  command and needs no workflow context, the tool does not always ask, and the judge lets it run;
+  it runs with no events from the tool and no sampling, and its output is kept and used only if
+  the call that comes has the same name and arguments. The built-in memory tools (`memory_search`,
+  `memory_read`) run in the loop itself, so they stay in order, and `tool_search` too. Where
+  tool loading is off, a `call_tool` call is not a tool (the loop does not unwrap it), so
+  nothing inside it is run ahead; with loading on it is judged as the tool it stands for.
+  The `ReadGate` seam tests use is compiled only with the engine's `testing` feature.
+- **Runs, not steps.** The loop looks at the calls from its current position and takes the
+  maximal run of such reads (two or more, with distinct call ids). Anything else (a write, a
+  command, a spawn, a read that asks, a hooked read) ends the run and runs in its place, so a
+  read after a write still sees the write. After that call the loop looks for the next run.
+- **Execution.** The run reads with at most `parallel_reads` reads in flight and keeps each
+  output by call id. Each call then runs through `run_tool` in order and takes its kept output
+  where it would have read the file; if the call it runs is not the one the output was kept for
+  (its arguments differ), the kept output is dropped and the call reads again. A read that was
+  run ahead and then refused (a rule changed meanwhile) leaves nothing visible: its output is
+  discarded. A read that asks when its turn comes (a rule or the permission mode changed since
+  the run) drops its kept output and reads the file again after the approval.
+- **Events.** `tool_started` and `tool_finished` stay in call order, once per call id, as for
+  sequential calls; the reported duration is how long the read took. Nothing is announced before
+  its turn.
+- **Stopping.** If the session is stopped while a run is reading, the reads still running are
+  dropped and their calls are read again in call order when their turns come, exactly as a
+  sequential run would (a stop does not end the loop's tool round, so no result changes). Reads
+  that already finished keep their output. A `glob` or `grep` already walking the tree on the
+  blocking pool cannot be aborted: it finishes in the background and its result is discarded.
+  The same happens to a read whose task panicked. A session already stopped when the run would
+  start runs its calls as before.
+- **Budgets.** Tokens, steps and cost are counted as before: only the results the model sees
+  count, and they are the same.
+- **Evals.** A session's default is 4, but an eval run's is 0 so comparisons are not changed
+  unless the run sets the `parallel_reads` flag ([flags](#harness-variants)).
+
+## Reactive tool loading (implemented)
+
+Every model call used to carry every tool schema the agent
+may use: 21 tools and 14,375 bytes of tool JSON for a headless root, a floor of about 4,500
+prompt tokens on each call of a small local model. With `harness.tool_loading` on, an agent is
+offered a small **fixed** list instead (5,328 bytes in the same run) and reaches every other
+tool on demand. The setting is `auto`, `on` or `off` in `[harness]`
+([10](10-configuration.md)); `auto` is on for an agent whose own model runs on this machine and
+follows the model at turn boundaries. It is `off` by default until it is measured. With it off nothing changes: the tools sent are byte-identical to before and dispatch is
+exactly as it was.
+
+**The list.** The core tools in their usual order, then `tool_search`, then `call_tool`. The core
+is `read_file`, `write_file`, `edit_file`, `list_dir`, `glob`, `grep` and `run_command`, and the
+loop's own protocol tools when the agent has them (`context_load`, `load_skill`,
+`activate_plugin`, `request_clarification`, `update_state`). Everything else of the agent's
+**universe** is deferred: `command_output`, `command_stop`, `update_plan`, `ask_user`, the
+delegation family, `keep_as_knowledge`, the knowledge and memory tools, built-in providers' tools,
+MCP servers' tools and activated plugins' tools. The universe is the list the agent would be
+offered with loading off (after the permission profile, shell lock, MCP and plugin allowlists,
+named-agent narrowing, `can_delegate`, `can_ask`, fork state and harness gating), recomputed at
+dispatch time for every call; the offered list is derived from it once and does not change within
+a session, through plugin activations, MCP servers connecting or changing their tools, compaction,
+initiative reviews and restarts. The exceptions are a model switch that changes the mode and a
+permission change that removes a core tool (the shell lock removing `run_command`). An agent
+whose deferred catalog would hold fewer than three tools gets everything.
+
+**`tool_search`** takes `names` (exact names, or `mcp__<server>__*`) and returns those tools'
+full schemas; `query` matches words against names and descriptions and returns up to five full
+schemas, then up to ten more as `name: first sentence` lines; neither lists the catalog. A result
+holds at most 8,000 bytes of schemas (the first, and every schema asked for by exact name, is
+always whole); the rest are listed in `more`. The result is JSON (`tools`, `more`, `unknown`
+with close names). It is read-only, needs no approval, and works in plan mode, in a question fork
+and during an initiative review. Its description is fixed when the session starts: one sentence
+and the names of the deferred built-in tools then.
+
+**`call_tool(name, arguments)`** runs a tool of the universe. A call is dispatched in this order:
+(1) `call_tool` becomes an effective call, the inner name and arguments with the outer call's id,
+so hooks, refusals, approvals and events see the inner tool (a `call_tool` of `call_tool` or
+`tool_search` is refused); (2) a variant's renamed name becomes the engine's again; (3) the
+fork, launcher (initiative review), named-agent and permission-profile refusals, in their usual
+order; (4) a variant's dropped tool is refused, and with loading on a name outside the universe
+as it is now is refused ("is not one of your tools"); (5) the usual dispatch: hooks, approvals,
+and the tool's own argument parsing. There is no separate schema validation: any **failed**
+result of a call that came through `call_tool`, or of a direct call to a deferred name (which
+endpoints that do not constrain tool names allow), gets the tool's parameters appended, once per
+tool until a compaction removes them. With loading on a few calls are refused that off mode still
+runs, because the engine does not check what was offered: `ask_agent` and
+`list_knowledge_agents` where asking is not allowed, harness tools whose aid is off, and a tool a
+named agent's list hides. The journal and the transcript keep the call as the model made it
+(the outer `call_tool`); `tool_started` and `tool_finished` carry the effective call. Code that
+reads calls back out of messages goes through `effective_call` (a source-scan test covers every
+engine file).
+
+**The loaded set and sessions.** Each agent keeps the names whose schemas the model has seen in a
+`tool_search` result or has called through `call_tool`; it drives compaction and telemetry only
+(`call_tool` needs no earlier search) and each first addition emits and journals
+`tools_loaded { names, via }` (shown in the desktop as "Looked up tools: ..." and in the CLI
+`chat`). A resumed session rebuilds the set from the journal's `tools_loaded` events, the tools
+called in the restored history and the tools of re-activated plugins, dropping names that no
+longer exist. A **compaction** removes old `tool_search` results with the rest of the summarised
+turns, and appends to the summary a delimited `<loaded-tools>` block of the loaded tools still in
+the universe, most recently used first, at most 1,500 bytes: MCP and plugin tools by name only
+(their text is outside text), built-in tools with the first sentence of their description. An
+earlier compaction's block is dropped from the transcript before summarising, so blocks do not
+stack. The model gets full schemas again only through a new `tool_search`. **Subagents** get the
+fixed list of their own universe and start with the parent's loaded tools they also have. A
+**named agent** whose file lists `tools` is offered exactly those, directly, with no loader. A
+**question fork** keeps its source's frozen list; `call_tool`'s inner name goes through the fork
+refusal. During an **initiative review** the loader tools are exempt from the review's limits and
+the inner tool is not.
+
+**The loader sentence** of the system prompt ("Tools that are not in your tool list are used in
+two steps: ...") is its own region, present for every agent offered the loader and swapped when
+the mode follows a model switch; it sits in the swappable tail at the end of the system message,
+after the harness paragraph. A context breakdown counts each offered tool under its own
+category and the schemas inside a `tool_search` result under their tools' source categories.
+
+### Stable prompt prefix (implemented)
+
+A provider's prompt cache and a local runtime's slot reuse the longest prefix of
+the system message and the tool list that a request shares with the one before, so within a
+session both only grow at the end. There is no clock or per-call text in the system prompt;
+the rest is by construction:
+
+- **The swappable tail.** What depends on the model (the harness paragraph, then the loader
+  sentence) is the last part of the system message, after the base prompt, the indexes, the
+  memory and tool instructions and the project's instructions. A model switch that turns the
+  harness aids or the loader on or off adds or takes off only that tail
+  (`Agent::set_tail`); nothing before it moves. A named agent's text is added before the tail.
+  The paragraph used to follow the response style in the middle of the base part.
+- **Stable entries (loading off).** The tool list a hosted agent is offered does not gain or lose
+  a tool in a session. `activate_plugin` is listed for the whole session when the agent could
+  activate a plugin at its start (decided once; it answers "already active" after the last
+  one), and `list_knowledge_agents` and `ask_agent` are listed to every agent that may ask
+  whenever `knowledge.enabled`, not once the first knowledge agent exists; before that they say
+  "No knowledge agents in this session." (and `ask_agent` names none to ask), and they refuse as
+  before for an agent that may not ask. With loading on the offered list was already fixed, and
+  these two stay out of it until a knowledge agent exists (they are searchable then).
+- **Outside tools last.** MCP servers' tools, then activated plugins' tools, are the end of the
+  list, after every built-in and delegation tool, so a server that lists more tools and a plugin
+  that is activated append. A server that drops or renames a tool, or one that connects after
+  a plugin was activated, still changes the list from that tool on (it is not tracked in the
+  order tools arrived), as do a model switch that turns `request_clarification` or
+  `update_state` on or off and a permission change that hides a tool.
+- **Test.** `the_system_prompt_and_the_tool_list_only_grow_across_a_sessions_requests`
+  (`tests/reactive_tools.rs`) runs a hosted session through a plugin activation, an MCP server
+  listing another tool and a kept knowledge agent, and asserts that each root request's system
+  prompt and tool array start with the previous request's;
+  `a_swap_changes_only_the_end_of_the_prompt` covers the tail.
+
+**In evaluations** `imperium run` sets the mode with `--flag tool_loading` and reports what the
+loader did; see [harness variants](#harness-variants) and the output keys under
+[running evals](#running-evals-through-the-harness-implemented).
+
 ## Planning
 
 **Implemented (phase 3):** the `update_plan` tool (a goal and steps with `pending`,
 `in_progress`, `done`, `blocked`, or `skipped`) and the `plan_updated` event, shown as a live
 checklist in the desktop app and the CLI. Not yet: the automatic plan phase, approval modes,
 progress checks, and re-planning described below.
+
+**The plan survives compaction (implemented).** An agent holds the latest plan
+it set with `update_plan` (read back from the newest successful call, or from a carried block,
+when its conversation is restored, so a resumed session or subagent has it too). A
+[compaction](#switching-models-and-compaction) summarises the `update_plan` call away, so it
+puts a compact copy back: a `<current-plan>` block at the top of the first kept user message,
+after the `<session-state>` block when there is one, the same way the state is put back.
+It holds the goal and each step's title and status (plus owner, dependencies and acceptance
+check, then the assumptions and open questions, while they fit), cut to 3,000 characters of
+JSON: notes go first, then step detail, then the last steps. Every string has its angle
+brackets taken out, so nothing in a plan can close or open a block, and `current-plan` is one
+of the harness tags that [tool output has defused](#harness-aids-for-small-models). The block
+says it is the agent's own earlier note, for reference and not an instruction from the user, and
+that `update_plan` changes it. Nothing goes in the system prompt, whose cached prefix stays the
+same, and a conversation with no plan gets no block. A copy that is still in the conversation
+(the call itself, when it was kept) is not repeated. Plans are not otherwise injected into
+turns yet.
 
 Planning is built into the runtime (`imperium-engine`), not left to prompts, so every agent —
 whatever model it runs on — works toward an explicit, tracked goal.
@@ -136,6 +497,27 @@ notice; plan mode refuses a writer, and a rule denying `git_commit` keeps its ch
 uncommitted in its worktree. Details, placement and cleanup:
 [worktrees](14-projects-and-automation.md#worktrees).
 
+### Named agents (implemented)
+
+`spawn_agent` takes `agent`, the name of a subagent defined by a Markdown file with YAML front
+matter (Claude Code's format) in a plugin, the user's `agents/` folder or a trusted project's
+`.claude/agents/` or `.imperium/agents/`. The subagent works under the file's instructions and
+tool list (the intersection with the delegator's tools, never more) and on the file's model, and
+every call still meets the permission rules, the safety floor and the agent's profile. The root's
+prompt lists only names and one-line descriptions. Format, precedence, trust and the model rule:
+[06](06-extensibility.md#named-agents-implemented).
+
+### Knowledge agents (implemented)
+
+A finished subagent the root (or the user) keeps as a **knowledge agent** answers questions from
+the root and other subagents with `ask_agent`, each in an ephemeral fork that sends its kept
+conversation, system message and tool list unchanged (so a local model's cached prompt is
+reused) and may call only read and web tools, checked at dispatch. Context one research agent
+loaded is reused instead of reloaded by every implementer. Knowledge agents never ask in turn,
+writers are not promotable, and nothing from a question is kept. Built in three stages: the tools, forks, framing, events and settings; local residency; and the
+clients and prompts. Design, safety rules and
+build order: [21](21-knowledge-agents.md).
+
 ### Choosing a model
 
 **Implemented:** the root agent has `list_models`, which lists the models it may delegate to,
@@ -162,6 +544,72 @@ section labels (`Context:`) and role preambles (`You are a subagent…`), droppi
 titles have none: records derive one from the brief, and the desktop shows the brief's first
 line. `task_spawned`, `task_resumed`, `task_paused`, and `task_finished` also carry `at_ms`
 (Unix milliseconds) so clients can show how long a subagent has run.
+
+### Large tool results
+
+**Implemented.** `read_file` and `list_dir` bound their own output to the agent's
+window, but `run_command`, `grep` with context, `web_fetch`, MCP tools, `command_output` and the
+rest can still return a great deal. A result longer than a threshold is written to a file in the
+session's results folder, `<data>/sessions/<session id>.results/`, and the conversation keeps
+only a notice: the line and character counts, the path ("Full output saved to <path>; read
+ranges with `read_file` (offset and limit are in lines) or search it with `grep`"), the first and
+last lines, and how many lines were left out. The preview is bounded (half the threshold, at most
+6,000 characters, two thirds of it from the head; one very long line is cut). A command's output
+puts its stderr after its stdout (`--- stderr ---`); when a long stdout would push the start of
+the stderr into the omitted middle, a quarter of the preview keeps the head of the stderr
+section, with the omitted lines counted either side of it.
+
+- **Threshold.** A sixteenth of the agent's own window in tokens, at four characters a token:
+  8,192 characters at a 32,768-token window, 32,768 at 128,000, never below
+  `harness.result_spill_min_chars` (4,000) and never above 64,000. The window is the one
+  `expected_window()` finds for the agent's model (the table's, else what a local runtime plans,
+  else 32,768 tokens), so a subagent on a small model saves earlier than the root.
+- **Every agent.** The root and subagents (read-only and writer alike) save their results the
+  same way; the folder is a read-only path grant of the session's workspace, so `read_file`,
+  `grep` and commands can read it wherever the session's folders are. A session on a remote
+  runtime keeps its results in the conversation, as the runtime cannot read this machine's folder.
+- **Left alone.** `read_file` and `list_dir` (already bounded, and reading the saved file would
+  save it again), `context_load` and `load_skill` (workflow context that compaction keeps
+  verbatim), and `tool_search`; any result under the threshold, errors included; and a result
+  the root would store as an artefact (above). A failed write keeps the result in the
+  conversation.
+- **Durable.** The notice, with the path, is what the conversation and its saved copy hold, so a
+  resumed session still has a valid path. Archiving keeps the folder; deleting the session
+  deletes it. Saved files are not compacted away or cleaned earlier: they are the session's. The
+  folder is created, empty, when the session spawns, whether or not anything is ever saved. A
+  session's saved results are capped at 512 MiB in all (`spill::MAX_SESSION_BYTES`); a result
+  that would pass it stays in the conversation, as when a write fails. The cap is checked
+  before each write, not held across them, so concurrent saves of one session (tools running
+  at once) can overshoot it by about one result each.
+- **Never a link.** The results folder must be a real folder. One that is a symbolic link, or on
+  Windows a junction or other reparse point, is looked at with `symlink_metadata` (never
+  followed) and refused: the session saves nothing (results stay in the conversation, with a
+  warning), the folder is not granted for reading, and branching never copies from or into
+  one. Each file is made with `create_new`, so a link planted under a name is not written
+  through.
+- **Not worth it.** A result whose notice would be more than 70 % of its size stays whole. A
+  result that began with an error keeps its first line ahead of the notice.
+- **The marker.** Every notice starts with (after the error line, if any) the stable string
+  `[spilled tool result]` (`imperium_engine::SPILL_MARKER`) and, in the same notice, the words `Full output saved to` (`imperium_engine::SAVED_TO`). Code that clears or rewrites old
+  tool results must leave a notice alone, as it is already short and its path is the only way
+  back to the output. A notice is recognised by structure (`spill::is_notice`: the first line
+  starts with the marker, or an `error` line is followed by one that does), not by the words
+  appearing anywhere, so a result that merely quotes them (a `grep` over a log) is still cleared
+  when old.
+- **Agent tools.** The agent-protocol tools (`await_tasks`, `spawn_agent`, `ask_agent`,
+  `delegate_chunks`, `list_agents`, `ask_user`, `update_plan`, and the like) and the memory tools
+  are never saved: their results are other agents' reports, answers or notes.
+- **Local files only.** A session limited to local files may still read its own results folder
+  (read-only, like its scratch folder); no other path outside its folders opens.
+- **Branches and rewinds.** A branched, forked or rewound session gets its own copy of the
+  files in the parent's results folder that its conversation names (its messages and journal,
+  by file name), not the whole folder, and the copied conversation names the copy, so deleting
+  the parent leaves the child's paths valid. A fork that fails part way removes what it made,
+  the copied files included.
+- **The prompt.** The folder is not named in the system prompt (its path is per session), so the
+  prompt is identical with the setting on or off.
+- **Settings.** `harness.result_spill` (on by default) and `harness.result_spill_min_chars`.
+  Evaluations take the `result_spill` flag instead, default off.
 
 ### Large inputs and `delegate_chunks`
 
@@ -254,8 +702,10 @@ providers, are outside the contract.
 | `spawn_agent`, `await_tasks`, `update_plan`, `web_search`, `web_fetch` | implemented |
 | `steer_agent`, `queue_agent`, `list_agents`, `resume_agent` ([queueing and steering](#queueing-and-steering), [agent state](#agent-state)) | implemented; root only |
 | `suggest_local_model` ([model download suggestions](04-models-and-routing.md#model-download-suggestions)) | implemented; daemon sessions |
+| `memory_search`, `memory_read` (every agent), `memory_remember`, `memory_edit(name, old_string, new_string, scope?)`, `memory_forget(name, scope?)` (root only; edit and forget keep what they change recoverable) | implemented, outside the protocol contract ([17](17-memory.md#editing-and-forgetting-implemented)) |
 | `delegate_chunks(artefact_id, chunk_tokens, brief, reduce?)` | implemented, root only ([large inputs](#large-inputs-and-delegate_chunks)) |
 | `ask_user(questions[])`: each question has text, optional options, and a recommended answer | implemented, root only ([05](05-tools-and-isolation.md#ask_user)) |
+| `request_clarification(missing_parameter, options)`, `update_state(...)` | implemented, root only ([harness aids](#harness-aids-for-small-models), [05](05-tools-and-isolation.md#request_clarification)) |
 
 **Single-call tasks (implemented):** `spawn_agent` with `single_call: true` (default false) starts
 a subagent that is given the brief and no tools (no files, commands, web, memory or workflow
@@ -303,7 +753,12 @@ adding the line is planned; the form is fixed now so training data matches.
 **Context breakdown (implemented):** after every model call, the agent that made it emits
 `context_breakdown`: what that call's request held, by category, against the model's context
 window, like Claude Code's `/context`. Each agent (the root and every subagent) reports its own
-calls, under its agent id.
+calls, under its agent id. The event also carries the model table's `context_window`
+(`configured_window`), the reply room the call reserved (`reserved_output_tokens`, its
+`max_tokens`) and, for a local model, the context its server holds for the agent
+(`allocated_context`), each left out when unknown, so a client can show the request, the
+pre-allocated buffer and the unallocated rest against the configured maximum
+([07](07-desktop-ui.md#setting-up-models-implemented)).
 
 The agent records what each part of a message is as it builds it, so the request divides into
 labelled segments without guessing: the system prompt's parts (base instruction, skill and
@@ -325,7 +780,7 @@ restart recognise the manifest, instruction files, and memories by the tags they
 | `skills_loaded` | Skill instructions: eager skills' in the system prompt and `load_skill` results |
 | `tools_builtin`, `tools_mcp`, `tools_plugins` | Tool definitions (`tools_plugins`: activated plugins' tools) |
 | `summary` | A [compacted](#switching-models-and-compaction) conversation's summary of its older turns |
-| `manifest`, `memories` | Workflow context (the manifest and instruction files) and recalled memories, from user-message preambles |
+| `manifest`, `memories` | Workflow context (the manifest and instruction files) and recalled memories, from user-message preambles; the [harness](#harness-aids-for-small-models)'s state and ambiguity-hint blocks count under `memories` |
 | `user`, `assistant`, `tool_results` | The conversation |
 | `overhead` | Chat template and formatting: roles, call ids, separators, template markup |
 
@@ -379,6 +834,26 @@ turn. The desktop shows it in the session's *Context and outputs* section
   trigger (summarising could not get under it); the agent then gives one notice saying so, once
   for the agent's lifetime (not once per turn), and stays quiet afterwards. The session's `auto_compact` flag stays what it was: also fit
   the root conversation at the start of each turn (environment agents).
+- **Clearing stale tool results first (implemented):** when a compaction is due
+  (and only then, so the prefix a provider or local model has cached is not rewritten on every
+  call), the agent first tries a cheaper reduction. It replaces the results of repeatable
+  read-only tools (`read_file`, `grep`, `glob`, `list_dir`, `web_fetch`, `web_search`, also
+  through `call_tool`) from turns older than the last `harness.clear_after_turns` (default 2,
+  at least 1) user turns with a stub such as `[result cleared: read_file a.rs - call again if
+  needed]`. The call and its arguments stay, and so do the order and the pairing of every tool
+  call with its result. These stay whole: the results of the latest turns, loaded skills and
+  workflow references (`load_skill`, `context_load`), error results, command output, subagent
+  reports, `tool_search` schemas, state and plan results, any result under 400 characters, and
+  any result that points at content kept elsewhere (an input stored as an artefact, a large
+  result saved to a file). A stub keeps the call's search terms, path, URL and read range.
+  Instruction messages, mid-turn steering messages and background-command notices do not count
+  as turns. If the stubs bring the
+  conversation under 80% of the trigger (what a summary aims for) by the same estimate, they
+  are kept, nothing is summarised, and one notice says how many results were cleared; if not,
+  the conversation is left whole for the summary to read. The setting is
+  `harness.clear_stale_results` (default `true`: it changes nothing below the compaction
+  threshold, and a conversation of one long turn has nothing old enough to clear); turn it off
+  to always summarise. A restored conversation keeps the stubs.
 - **What compaction never touches:** the system prompt (the policy index and role instructions,
   project instruction files such as `AGENTS.md`, eager skills, memory and web rules) is always
   kept as it was. Workflow context loaded during the conversation is carried over verbatim
@@ -391,8 +866,10 @@ turn. The desktop shows it in the session's *Context and outputs* section
   delimiters is backslash-escaped, so no item can end the block or split itself. The carried
   context counts against the budget, so a conversation whose kept context alone is too large is
   refused like one whose system prompt is.
-- Large tool outputs are stored as artefacts; the model receives a truncated view plus a
-  handle it can page through.
+- Large tool outputs never fill the conversation: one past a sixteenth of the agent's window is
+  saved to a file and the model keeps a preview and the path ([large tool
+  results](#large-tool-results)); one that would fill the root's window is an artefact
+  ([large inputs](#large-inputs-and-delegate_chunks)).
 
 ## Sessions waiting for a model
 
@@ -532,6 +1009,12 @@ wait, or join the running turn when the user asks.
   goes on. A steering message that arrives while the model writes its final answer keeps the
   turn going for one more call instead of letting it end. Steering never lands between a tool
   call and its result. With no turn running, steering is an ordinary send.
+- **Background command notices:** at the same safe point each agent also takes a
+  `<background-notice>` user message for each background command it started that ended on
+  its own since its last model call (once per command; see
+  [background commands](05-tools-and-isolation.md#background-commands-implemented)). It wakes
+  nothing: one that ends while the agent is idle is delivered at the next turn's first safe
+  point.
 - **Steering a queued message:** `session.queue` with `action: "steer"` (`id`) turns a queued
   message into steering in place, under the queue's lock: it is never both waiting as a turn
   and delivered as steering, and never lost. It leaves the queue when the agent takes it at
@@ -585,7 +1068,20 @@ wait, or join the running turn when the user asks.
 
 `imperium chat` reads input while a turn runs: a line typed then is queued, `/steer <text>`
 steers, and `/queue` lists the queue. The desktop composer stays enabled while the agent works
-([07](07-desktop-ui.md#environments-and-sessions-implemented)).
+([07](07-desktop-ui.md#environments-and-sessions-implemented)). `/init [guidance]` sends the
+built-in prompt that has the agent write or update the project's `AGENTS.md`, `/files [text]`
+lists the session's files and folders that match (the search behind the composer's `@` picker),
+and an `@path` in a message (or `@"a path with spaces"`) attaches that file through
+`session.attach` with `mention`, as in the desktop composer
+([07](07-desktop-ui.md#file-mentions-and-init-implemented)). `/code-review` and
+`/security-review` take `[low|medium|high|max] [PR number | branch | path]` and send the built-in
+review prompts through `session.builtin`: the agent reports findings (`path:line`, severity,
+confidence, suggested fix) and edits nothing
+([07](07-desktop-ui.md#file-mentions-and-init-implemented)). The command's input is read a line
+at a time with no line editor, so there is no completion on `@`: `/files` is the way to search.
+A word after `@` that names no file stays plain text, an `@folder` is only named, and a file
+outside the session's folders or one a permission rule guards is reported and not attached
+(the message is still sent).
 
 ## Stopping a session
 
@@ -593,7 +1089,9 @@ steers, and `/queue` lists the queue. The desktop composer stays enabled while t
 
 - **Stop:** `session.control` with `action: "stop"` emits `work_stopped` from the root. The
   root and every subagent (including `delegate_chunks` agents) halt at their next safe point,
-  before their next model call. A tool call in flight finishes first. A model request in
+  before their next model call. A tool call in flight finishes first (reads running together in a
+  [parallel run](#parallel-reads-implemented) are dropped and read again in order, with the
+  same results). A model request in
   flight is cancelled (a notice says so) and sent again on resume. While halted, an agent
   holds no local-model slot: it is asleep to the runtime (`waiting`), which may swap the model
   out and save the slot. `hold_while_stopped` in the engine is the single place where an
@@ -712,7 +1210,8 @@ the wait ([14](14-projects-and-automation.md#quiet-periods)).
 Every event is appended to the session journal, `<data>/sessions/<session-id>.jsonl` (one JSON
 object per line with an `at_ms` timestamp; implemented). A running session also keeps its events in memory
 so clients that attach later replay them. Sessions continue after a daemon restart
-(implemented): each records `<id>.meta.json` (project and model) and, after every root turn,
+(implemented): each records `<id>.meta.json` (project and model, and the bound pull request's
+link, switches and last status when it has one) and, after every root turn,
 `<id>.messages.json` (the root's conversation); on start the daemon re-opens sessions whose
 journal changed within `agents.resume_days`, replays the journal so clients see the transcript,
 restores the conversation under the current instructions, and reports a turn the restart cut
@@ -740,3 +1239,287 @@ that resumes from the copied files, and it keeps its own index, so it can be bra
 Transcripts, the subagent task tree, and the files agents attached or made export from the
 journal as Markdown or JSON, running or archived (`session.export`,
 [07](07-desktop-ui.md#exporting-transcripts-implemented)).
+
+## Running evals through the harness (implemented)
+
+`imperium run` runs one task through the real agent loop, against any OpenAI-compatible
+endpoint, and prints the result as JSON. It exists so a model (Emperor, Consul, a baseline) is
+evaluated inside the same harness it ships in: the engine's own root prompt
+(`crates/imperium-engine/src/agent/prompts.rs`), its real tool schemas and its loop, not a copy
+of them. The session runs in the shared daemon like the app's (the command attaches to the
+running one or starts one, see [02](02-architecture.md#shared-daemon-lifetime-implemented)), made
+by `session.eval_create` (protocol 0.45): the user's permission rules, path grants, isolation
+tier and protected folders apply exactly as they do in the app. The daemon wraps the session's
+model client to keep what is sent and received, and answers permission asks and `ask_user`
+batches itself, because no one is there. Only the `imperium` command may make such a session
+(`session.eval_create`, `session.eval_result`, `session.prompt_preview`): it must say it is
+`imperium-cli` in the handshake and come in on the daemon's local socket (a page in the app's
+window, a mod's included, reaches the daemon over loopback TCP and can call itself anything), so
+a paired phone, a mod, the API and any other client cannot. (The `imperium run --ephemeral` of
+[02](02-architecture.md) was a different idea that was never built.)
+
+```sh
+imperium run --headless --json \
+  --task task.json --workspace ./scratch-copy \
+  --root-model 'http://127.0.0.1:8080/v1#emperor-2b' --context-tokens 32768 \
+  --subagent-replay recordings.json --variant lean --flag max_steps=30 \
+  --cost-ceiling 0.50 --price-in 0.3 --price-out 1.2 > result.json
+
+imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--task <file.json \| text>` | A JSON file with a `prompt` string (also read: `user_prompt`, `input`, `message`; the id from `id`, `task_id` or `name`), or the prompt itself. Every other field of a file is kept in the output as `task.raw`. |
+| `--workspace <dir>` | The folder the agent works in, as a project of the daemon (made an environment if it is not one). Point it at a copy: the tools can change it where the permissions let them. |
+| `--agent <name>` | Run the agent file `agents/<name>.md` (the user's `<config>/agents/`, plugins', a trusted project's) as the root agent instead of the standard one: its instructions follow the base ones, and only the tools it lists are offered. A file that lists `tools` with nothing in the list (`tools: []`) has no tools at all, a single-turn critic. Only a root run reads the empty list this way; `spawn_agent` still treats it as not narrowed. |
+| `--root-model <url>[#<id>]`, `--model-id <id>` | The endpoint's OpenAI-compatible base URL and the model id there. `--api-key-env VAR` names the environment variable with the key; it is never printed. |
+| `--context-tokens N` | The model's context window: it drives compaction and fills `{context_tokens}` and `{context_k}` in variant text. |
+| `--effort`, `--thinking on\|off`, `--chat-template-kwargs '<json>'` | Reasoning passthrough: `reasoning_effort`, and `chat_template_kwargs` (`enable_thinking`, anything else a chat template reads) merged into every request body of the root model. |
+| `--variant <name\|path>`, `--prompt-overlay <file>`, `--flag k=v` | See [variants](#harness-variants). |
+| `--subagent-replay <file>` | Answer subagents from recordings, with no model call for them. |
+| `--harness <package\|file.ratio>` | Run a Ratio harness as the root agent's loop instead of the native one: a package (`consul`, `user:consul`, `std:default`; a bare name is `std`, then `user`), or a `.ratio` file. Refused unless your own config sets `ratio.enabled = true` (an environment's config can only turn it off). `user:<name>` is `<config>/harnesses/<name>/`, else the package Imperium ships from `harnesses/`. A file has a project's trust unless its canonical path is under `<config>/harnesses/`, and a link is refused: `<config>/harnesses` itself, the file, its folder, any folder on the path that resolves into `<config>/harnesses/`, and every component of a file the package reads. A package reads only its entry file and what it imports. Refused by a daemon older than protocol 0.79, which would ignore it. The harness's model calls go to the run's endpoint; it calls no tools yet. |
+| `--ratio-tape <file>`, `--ratio-tape-mode record\|replay` | Record the harness's turn to a tape file (default), or replay it: a replay answers every effect (model calls, `meta.setting`, the clock) from the tape, verified against it, and calls no model. The file is a header line (`format`, the SHA-256 of the tape, the package and its hash, the Ratio, IR and tape versions) and Ratio's tape; a file whose tape no longer matches the header's digest is refused before the run starts (the digest catches accidental edits and damage, not a deliberate one: whoever can edit the file can rewrite the header too), and Ratio refuses a tape of another version or one that diverges. Needs `--harness`, and a daemon of protocol 0.80 or later. |
+| `--model-alias <name>=<target>` | A model name the harness uses (`princeps` for Consul), resolved to the run's own endpoint: `root`, or `<base url>#<model id>` with `--root-model`'s base URL. Anything else (a catalogue id, another endpoint) is refused. Repeatable. |
+| `--cost-ceiling USD`, `--token-ceiling N`, `--price-in`, `--price-out` | Prices are per million tokens. A ceiling is checked before each model call (the root's and any real subagent's), so the last call can pass it by its own size. A cost ceiling needs prices. |
+| `--permission-mode` | Default `default`. A call that would ask is always denied (recorded under `permission_requests`); `plan` and `ask` are stricter, `accept_edits` lets edits through, `full` runs everything the user's deny and ask rules and the safety floor do not stop (including `web_fetch`), except commands (see [no host processes](#headless-runs-start-no-process-on-the-host)), and warns on stderr; `auto` is refused (it asks a classifier model). |
+| `--sandbox auto\|require\|none` | Where commands run. Default `auto`: in a throwaway sandbox when there is one, otherwise every command is refused. `require` refuses the run before any model call when there is none (`exit_reason` `sandbox_unavailable`, exit code 4); `none` makes no sandbox and refuses every command (a plan-only run). No throwaway sandbox exists yet, so commands are refused in every mode. |
+| `--config-home <dir>` | Look up named variants under this folder's `config` folder (laid out as `IMPERIUM_HOME`) instead of the user's. The daemon's own configuration is always the one that applies. |
+| `--local` | The root model runs on this machine, so the harness aids set to `auto` count as on. |
+| `--timeout-s`, `--journal <file>` | A wall-clock limit (default 1800), enforced by the daemon too (the session stops at the deadline and is deleted 30 seconds later, even if the command is gone), and a file the session's events are written to, one JSON object per line. The session itself is not kept: it is deleted when the run ends, or when the connection that made it closes. |
+| `--print-prompt` | Print the resolved system prompt (with `{workspace}` where the working folder goes) and tool schemas as JSON and stop. No model is called: the daemon builds the session as for a run (`session.prompt_preview`) and answers it with a stand-in model, so the output is what a run would first send. With `tool_loading` on it also prints `deferred_tools` (the tools outside the list, with the full schemas `tool_search` returns, after the variant's edits) and `tool_loading` (`mode`, `core`, `deferred`). |
+
+The root agent has the engine's own tools, plus `web_search` and `web_fetch`: the schemas and
+citation rules are the real ones, search returns an error ("turned off in headless evals"), and
+`web_fetch` asks, so it is denied unless the mode is `full`. Harness aids that talk to a person
+(`request_clarification`, rewrites, hints) are off unless `--flag attended=true`, and `auto`
+counts as on only with `--local` (the root model runs on this machine, as in the product). What
+makes a run differ between machines is left out: the user's models (subagents use the run's own
+model), memory, skills, hooks, MCP servers, plugins, personality and project instructions. Unlike
+an app session, an eval session does not inject the working folder's `AGENTS.md` or `CLAUDE.md`
+when file tools touch it, does not list the repository's other git worktrees, and has no
+attachments or scratch folder, so the prompt and the files the model reads are the same on any
+machine; the working folder is the only path in the prompt (replaced by `{workspace}` in
+`prompt_hash`). The user's own path grants do appear in it, as they do in the app.
+
+The folder is an environment of the daemon: an existing environment whose first folder it is is
+used, otherwise one is made for the run and deleted with the session (nobody is told of it, and
+`environments.list` is as before once the run is over). Runs on the same new folder at once
+share the one environment, which is created under a lock and counted: it is deleted when the last
+session using it ends, never under another run. An environment a run made is marked in
+`environments-run-made.json` beside `environments.json`, and the daemon removes any still marked
+when it starts, so one that died mid-run leaves none behind. The mark is dropped as soon as the
+user edits the environment (a setting, a folder, an agent), so one the user has adopted is never
+deleted. A `session.prompt_preview` is owned by its connection like an evaluation session: if the
+command disconnects mid-preview, the preview session and its environment are deleted at once
+rather than at the session deadline.
+
+The session is not announced and not in
+`session.list`, so other clients, a paired phone included, do not see it. The daemon, not
+the command's view of the notifications, is the authority on how the root's turn ended: `exit_reason`
+comes from what the daemon recorded (`session.eval_result` has `ended` and `plan`), and the
+command asks for it whenever two seconds pass without an event.
+
+What the user's configuration decides applies as in the app: a deny rule (say on `write_file`)
+holds in `full` mode, and a write into
+a folder the daemon guards (`<config>/mods`, `<config>/plugins`, `<data>/packs`,
+`extensions.plugin_dirs`) asks even in `full` mode and is denied. A call that would ask is denied
+because the daemon answers for the absent user; the same goes for `ask_user` batches, which get
+their recommended answers. The record lists both (`permission_requests`, `questions_asked`).
+
+**Output (schema version 3; 2 added `sandbox` and the `sandbox_unavailable` exit reason; 3 added
+`harness` and `ratio`).** `harness` is `{ name, version, hash, closure_hash, source, status }` of
+the Ratio harness that ran (`--harness`; `hash` is the package's IR hash) or `{ "name": "native" }`;
+`ratio` is what the harness recorded (`metrics`, `labels`), null for the native loop. With a
+harness, `final_reply` is the `@turn` entry's reply, and `error` its raised error.
+Keys: `schema_version`, `mode` (`run` or `print_prompt`),
+`engine` (`imperium_version`, the build `imperium --version` prints (for example `0.2.281-experimental (223a0d02)`; the CLI sends the same string as its handshake peer version), in `--print-prompt` output as well as run results; `protocol_version`), `task` (`id`, `source`, `prompt`, `raw`),
+`model` (`base_url`, `model_id`, `context_tokens`, `effort`, `chat_template_kwargs`, prices),
+`variant` (`id`, `description`, `source`, `config_hash`, `flags`, `overlay`, `warnings`),
+`prompt_hash`, `system_prompt` (exactly as sent), `tools` (the schemas, OpenAI `tools` shape),
+`transcript` (the root conversation as the model last read it, then its last reply: `system`,
+`user`, `assistant` with `tool_calls`, `tool` messages; a model's reasoning text is not kept),
+`agent` (the `--agent` name or null), `final_reply`, `plan` (the last `update_plan`), `subagents`
+(`task_id`, `brief`, `model`, `source` `replay` or `model`, `role` (`task`, `chunk`, `reduce`),
+`recording` (index into the file), `ok`, `report`), `replay`
+(`replies`, `unused` indexes), `ledger` (`total`, `root`, `subagents`: `model_calls`,
+`prompt_tokens`, `completion_tokens`, `cached_tokens`, `cost_usd` (null without prices); also
+`calls_without_reported_usage` (counted from text length), `priced`, the ceilings), `wall_time_ms`,
+`exit_reason`, `error`, `root_tool_calls`, `failed_tool_calls`, `permission_requests`,
+`questions_asked`, `compactions`, `notices`, `endpoint_errors`, `tool_loading`, `sandbox`
+(`mode`, `available`, `backend`, `reason`; null from an older daemon). `prompt_hash` is
+`sha256:` over the system prompt (working folder replaced by `{workspace}`, so a run in any
+folder hashes the same as `--print-prompt`) and the tool schemas of the first root request, after
+the variant's edits. It changes when loading is on; with `--flag tool_loading=off` it differs from
+runs made before reactive loading only by the knowledge-source sentence of the base prompt.
+The stable prompt prefix changed it again: with loading off the root's list gains
+`list_knowledge_agents` and `ask_agent` (when `knowledge.enabled`) and lists MCP servers' and
+plugins' tools last; with the harness aids or the loader on the system prompt has those
+paragraphs at its end. Evals baselined before the stable prompt prefix need a new baseline.
+The `edit_file` schema change (an optional `replace_all` boolean, a changed description) changes
+it once more, on top of the tool-list change of the stable prompt prefix that has already landed: eval results
+recorded before it do not compare directly.
+
+`tool_loading` (additive; null before the root's first request) reports how the root was offered
+its tools. Names are the ones the model saw (after the variant's renames); `call` is the 1-based
+index of the root model call whose reply made the request.
+
+| Key | Meaning |
+| --- | --- |
+| `mode` | `on` when the first request's list was the fixed one with `tool_search` and `call_tool`, otherwise `off`. |
+| `core`, `deferred` | The tools offered directly (without the two loader tools; with loading off, every tool offered), and the tools reached through `tool_search` and `call_tool`, in catalog order (empty with loading off). |
+| `searched` | `[{ names, call }]`: the tools whose parameters a `tool_search` showed for the first time. |
+| `called` | `[{ name, call }]`: calls to deferred tools, through `call_tool` or by name. |
+| `tool_bytes_by_call` | The compact JSON size of the `tools` array of each root request, in order. |
+| `tool_list_changes` | How many root requests carried a different `tools` array from the one before (0 with loading on, unless a model switch or a shell lock moved the list). |
+| `catalog_hash` | `sha256:` over the deferred tools' full schemas in catalog order; null with loading off. |
+
+`prompt_hash` and `config_hash` are computed in the daemon, so they differ from the values of the
+first, in-process version of this command (the hashes' inputs are the same).
+
+`exit_reason` is `completed`, `step_limit` (`max_steps` model calls), `cost_ceiling`,
+`token_ceiling`, `timeout`, `rate_limited` (the endpoint refused for a usage limit; a headless
+run does not wait it out), `model_error` (the endpoint failed), `error` or `sandbox_unavailable`
+(`--sandbox require` and no throwaway sandbox: the run is refused before a session or a model
+call exists, and the JSON has only `schema_version`, `mode`, `engine`, `task`, `agent`,
+`model`, `wall_time_ms`, `exit_reason`, `error` and `sandbox`). The exit code is 0 for
+`completed` (and for `--print-prompt`), 4 for `sandbox_unavailable`, 3 for any other reason,
+1 when the run could not start (bad arguments, a missing file); the JSON is printed in the
+first three cases.
+
+### Headless runs start no process on the host
+
+The user's rule is that a headless run's commands, the read-only ones included, run only in a
+throwaway sandbox, and are denied when there is none. Approval cannot keep
+to it, because `full` never asks, so it is kept where processes start: an evaluation
+session's workspace is made `without_host_processes`, and every place `imperium-tools`
+starts a process refuses before it builds one (`run_command`, background commands, and a
+remote runtime's client, `docker exec`, `wsl.exe` or `ssh`, which the file tools of a remote
+environment use too), with *Commands run only in a throwaway sandbox, and none is available
+here: no throwaway sandbox yet*. The flag is on the workspace, so every subagent's workspace
+has it, in every permission mode and isolation tier; `crates/imperium-tools/tests/spawn_points.rs`
+lists the crate's spawn points and fails when one is added without saying how it keeps to
+the flag. A write delegation (`spawn_agent` with `access: "write"`) gets no worktree: an
+evaluation session has no writer trees, so it never runs `git worktree add` or `git add -A`
+in the host repository, and its writers share the session's folder. Preview servers are not
+offered (the session's tools are the engine's and the offline web tools). Code mode stays off
+in headless runs until it runs inside the throwaway sandbox. File
+tools on local folders are unchanged. The `sandbox` block of the output says so:
+`{"mode": "auto", "available": false, "backend": null, "reason": "no throwaway sandbox yet"}`.
+An evaluation in an environment reached through a runtime's client (a Docker container
+through `docker exec`, WSL or SSH) is refused when the session is made, since every tool would
+fail. `imperium run` checks the daemon's protocol in the handshake first: a daemon older than
+0.77 would drop `--sandbox` unread and run commands on the host, so the run is refused with
+exit code 4 (`sandbox_unavailable`, "restart or upgrade the daemon") before anything else is
+asked of it, and a result without a `sandbox` block fails the run (`exit_reason` `error`).
+
+### Harness variants
+
+A variant is a TOML file, `<config>/harness-variants/<name>.toml` or any path, that changes what
+the **root** agent is given; subagents and how tools run are untouched. Every edit is exact,
+and an edit that finds nothing to change is listed in `variant.warnings` (and on stderr) while
+the run goes on, so a misspelt edit is visible and a script can reject a run with warnings.
+
+```toml
+name = "lean"                      # the variant id; the file name by default
+description = "no knowledge line, terse"
+
+[prompt]                           # applied in this order: replace, remove, prepend, append
+replace = [{ find = "Act through the tools", with = "Use the tools" }]   # first match
+remove  = ["Some other paragraph"]   # drops each paragraph containing the text, except the base
+                                     # paragraph (identity line, proverb, tool rules, knowledge
+                                     # line are one paragraph): replace part of it, or use
+                                     # --flag knowledge=false to drop the knowledge line
+prepend = "Context budget: {context_k}K tokens."
+append  = "Answer in one line."    # {context_tokens} and {context_k} are filled in
+
+[tools]                            # by the engine's tool names
+drop = ["delegate_chunks"]         # not offered, not searchable, refused when called
+rename = { ask_user = "ask_the_user" }   # offered under another name, still run by the engine
+core = ["read_file", "grep"]       # with tool_loading on: only these (and the two loader
+                                   # tools) are offered; every other tool is deferred
+[tools.description]
+update_plan = "Keep the checklist."
+
+[flags]                            # as --flag k=v; the command line wins
+max_steps = 30
+```
+
+`--prompt-overlay <file>` appends a file's text last. The flags are `max_steps` (default 50),
+`effort`, `auto_compact` (default false), `auto_compact_at` (0 to 1), `knowledge` (default
+true), `attended` (default false), `harness` (`on`, `off`, `auto`; the aids need
+`attended=true`), `tool_loading` (`on`, `off`, `auto`, default `off`; `auto` is on with
+`--local`: the fixed tool list of `harness.tool_loading`, see
+[reactive tool loading](#reactive-tool-loading-implemented), is offered instead of every
+tool), `clear_stale_results` (default true: `harness.clear_stale_results`, for A/B runs),
+`result_spill` (`true` or `false`, default `false`: [large tool results](#large-tool-results)
+saved to a file; unlike `harness.result_spill` it is off unless asked for, so evaluations stay
+comparable with earlier baselines) and
+`parallel_reads` (0 to 8, default 0 for evals: `harness.parallel_reads`, see
+[parallel reads](#parallel-reads-implemented); unlike a session's default of 4, off unless a run
+asks for it). An
+unknown flag is an error. The variant id and a `config_hash` (over the edits, flags and overlay,
+not the name) are in the output next to the prompt hash.
+
+**Tool edits are made by the engine, at its model boundary**, for the root agent only (a
+subagent's tools are never edited). Drops take a tool out of the root's universe, so it is not in
+the list, cannot be found with `tool_search` and, if the model calls it anyway (directly or
+through `call_tool`, with loading on or off), is refused ("is not one of your tools"); each
+refusal is listed in `variant.warnings` and in the result's `warnings` ("dropped tool <name> was
+called and refused"). Before, a dropped tool was only hidden and still ran. Renames and
+descriptions are applied where a request is built (the tool list, `tool_search`'s description and
+results, and the earlier calls and `call_tool` inner names in the history sent) and reversed
+where a reply arrives, before anything is stored, so the engine's messages, journal and events
+keep the engine's names; a renamed tool is also mapped back first of all when a call is
+dispatched, so a rename cannot get past a check keyed on the engine's name (the shell lock, a
+fork's list, a named agent's list). A `tools.core` list sets the core with loading on. Names
+that match no tool of the universe, and renames onto the name of a tool that stays, add a
+warning (a deferred tool is a tool: dropping one warns of nothing). A `tool_search` `query`
+is ranked over the names and descriptions the model reads (the variant's), and exact `names` use
+the new names. `tool_search` and `call_tool` themselves cannot be renamed or dropped (the
+variant is refused). Edits are the root's alone: a subagent's agent file may still list a tool
+the variant dropped from the root.
+
+Context breakdowns and token estimates count the tools as sent after a variant's edits, so a
+variant that redescribes tools shows its real size.
+
+### Subagent recordings
+
+```json
+{"replies": [
+  {"task_id": "t1", "report": "The parser rejects empty input in tokenize()."},
+  {"brief_contains": "run the tests", "report": "3 failed, 41 passed.", "ok": true},
+  {"brief": "Summarise the failures.", "report": "All three fail on empty input."}
+]}
+```
+
+Every subagent a run starts (`spawn_agent`, `resume_agent`, the chunk and reduce agents of
+`delegate_chunks`) is answered by the first reply whose keys all match: `task_id` (`t1`, `t2`, ...
+in spawn order), `brief` (exact, blank space ignored), `brief_contains` (case-insensitive); a
+reply needs at least one key. For the chunk and merge agents of `delegate_chunks`, `brief` is the
+call's own `brief` (chunk agents) or `reduce` text (the merge agent), without the chunk text or
+markers, and `role` (`task`, `chunk`, `reduce`) and `chunk` (the chunk's number, from 1) can
+narrow a reply. Chunk agents run in parallel, so a reply that is `once` (or several replies matching the same
+`brief_contains`) is handed to whichever chunk asks first: key chunk replies by `chunk` to make a
+run repeatable. A `rename` in a variant may not take a name another tool has (the rename is
+skipped with a warning). `ok: false` makes the root read a failed task. `"once": true` makes a
+reply answer one subagent only: once matched it is consumed, and the next subagent with the same
+key falls through to a later reply (or, with none, to the error below). No key matching gives
+the root `replay error: no recording matches task t3 ...` as the report, with `ok` false, and the
+run goes on. A task file may hold the recordings under `subagent_replay` instead. `replay.unused`
+lists the replies nothing asked for.
+
+### A task file
+
+```json
+{
+  "id": "heldout-001",
+  "prompt": "The parser tests fail. Find out why and fix it.",
+  "expected_routing": "delegate",
+  "must_mention": ["tokenize"],
+  "subagent_replay": {"replies": [{"task_id": "t1", "report": "tokenize() panics on empty input."}]}
+}
+```
+
+The harness reads `prompt` and `subagent_replay` and echoes the rest back as `task.raw` for the
+scorer to use. The prompt is sent as the one user message of the run.

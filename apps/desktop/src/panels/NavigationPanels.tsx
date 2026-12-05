@@ -12,22 +12,25 @@ import { useState, type KeyboardEvent } from "react";
 
 import type { EnvironmentInfo, SessionStatus } from "@imperium/protocol";
 
-import { RowMenu } from "../components/RowMenu";
+import { EmptyState } from "../components/EmptyState";
+import { Menu } from "../components/Menu";
+import { environmentById } from "../environments/byId";
 import { Select } from "../components/Select";
-import { ProjectIcon, environmentIcon, projectName, sameFolder } from "../projectIcons";
-import type { SearchClient } from "../sessionSearch";
-import { agentOfSession, agentTitle, startedByNote } from "../agents";
-import { formatAgo } from "../ago";
-import { branchNote, nestBranches } from "../branches";
-import { formatCost, sessionTitle, totals, type SessionState } from "../sessions";
+import { ProjectIcon, environmentIcon, projectName, sameFolder } from "../environments/projectIcons";
+import type { SearchClient } from "../sessions/sessionSearch";
+import { agentOfSession, agentTitle, startedByNote } from "../sessions/agents";
+import { formatAgo } from "../shared/ago";
+import { branchNote, nestBranches } from "../sessions/branches";
+import { deleteItem } from "../sessions/deleteSession";
+import { formatCost, sessionTitle, totals, type SessionState } from "../sessions/sessions";
 import { SessionSearch } from "./SessionSearch";
 import { statusText } from "./StatusBadge";
-import { modelAliases, modelName } from "../modelNames";
+import { modelAliases, modelName } from "../models/modelNames";
 
 /** The environment a session works in: the one it names, else the one whose first folder it uses. */
 export function environmentOf(session: SessionState, environments: EnvironmentInfo[]): EnvironmentInfo | null {
   const id = session.summary.environment_id;
-  if (id) return environments.find((env) => env.id === id) ?? null;
+  if (id) return environmentById(environments, id);
   return environments.find((env) => env.folders[0] && sameFolder(env.folders[0], session.summary.project_dir)) ?? null;
 }
 
@@ -66,9 +69,11 @@ export function EnvironmentsPanel({
   if (environments.length === 0) {
     return (
       <div className="environments">
-        <p className="empty">
-          {connected ? "No environments yet. Use + (New environment) above to make one." : "No environments known yet."}
-        </p>
+        <EmptyState
+          icon={FolderOpen}
+          title={connected ? "No environments yet" : "No environments known yet"}
+          body={connected ? "Use + (New environment) above to make one." : undefined}
+        />
       </div>
     );
   }
@@ -97,7 +102,7 @@ export function EnvironmentsPanel({
                   <span className="name">{env.name}</span>
                   {env.pinned && <Pin className="pin-mark" aria-label="Pinned" />}
                 </button>
-                <RowMenu
+                <Menu
                   label={`More for ${env.name}`}
                   items={[
                     { label: "Edit", icon: Pencil, onSelect: () => actions.onEdit(env.id), disabled: !connected },
@@ -197,6 +202,7 @@ export function SessionsPanel({
   onSelect,
   onSetPinned,
   onSetArchived,
+  onDelete,
   onRename,
   onExport,
   onShowEnvironment,
@@ -215,6 +221,8 @@ export function SessionsPanel({
   onSetPinned: (sessionId: string, pinned: boolean) => void;
   /** Archives a session (`true`) or resumes an archived one. */
   onSetArchived: (sessionId: string, archived: boolean) => void;
+  /** Asks to delete a session for good (the app confirms first); no Delete item without it. */
+  onDelete?: (sessionId: string) => void;
   /** Renames a session; an empty title lets it be titled automatically again. */
   onRename: (sessionId: string, title: string) => void;
   /** Exports a session's transcript (running or archived) as Markdown or JSON; no export items without it. */
@@ -295,7 +303,7 @@ export function SessionsPanel({
             />
           ) : (
             <button
-              className={`row-main session-row-main${id === selected ? " selected" : ""}`}
+              className={`row-main nav-row-main session-row-main${id === selected ? " selected" : ""}`}
               aria-current={id === selected ? "true" : undefined}
               title={hover}
               onClick={() => onSelect(id)}
@@ -307,7 +315,7 @@ export function SessionsPanel({
               <span className="session-ago">{formatAgo(at)}</span>
             </button>
           )}
-          <RowMenu
+          <Menu
             label={`More for ${title}`}
             items={[
               { label: "Rename", icon: Pencil, onSelect: () => setRenaming(id), disabled: persistent },
@@ -337,6 +345,9 @@ export function SessionsPanel({
                 onSelect: () => env && onShowEnvironment(env.id),
                 disabled: !env || scope?.id === env.id,
               },
+              ...(onDelete
+                ? [{ ...deleteItem(session.summary), icon: Trash, separatorBefore: true, onSelect: () => onDelete(id) }]
+                : []),
             ]}
           />
         </div>
@@ -368,7 +379,7 @@ export function SessionsPanel({
         />
       )}
       {searching ? null : active.length === 0 ? (
-        <p className="empty">{scope ? "No sessions in this environment." : "No sessions yet."}</p>
+        <EmptyState title={scope ? "No sessions in this environment" : "No sessions yet"} body="Start one with + (New session) above." />
       ) : (
         groups.map((group) => (
           <section key={group.key} className="session-group" aria-label={group.label ?? undefined}>

@@ -1,19 +1,26 @@
 //! Phase 11 exit criterion: a paired phone approves a queued action. The phone app is served,
 //! pairing exchanges a one-time code for a token, and the phone's connection is limited to its
-//! scopes.
+//! scopes. Also the interim transport rules: the listener binds
+//! loopback only unless the network is allowed, guessing pairing codes is cut short, the
+//! daemon never sends a device token back, and a session followed twice sends each event once.
 
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use imperium_protocol::PROTOCOL_VERSION;
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-type Socket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-async fn send(socket: &mut Socket, id: u64, method: &str, params: Value) {
+async fn send<S>(socket: &mut WebSocketStream<S>, id: u64, method: &str, params: Value)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
     socket
         .send(Message::Text(message.to_string().into()))
@@ -22,7 +29,10 @@ async fn send(socket: &mut Socket, id: u64, method: &str, params: Value) {
 }
 
 /// The next message that is either the response to `id` or a notification named `method`.
-async fn next(socket: &mut Socket, id: Option<u64>, method: Option<&str>) -> Value {
+async fn next<S>(socket: &mut WebSocketStream<S>, id: Option<u64>, method: Option<&str>) -> Value
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     loop {
         let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
             .await
@@ -109,6 +119,36 @@ async fn a_paired_phone_approves_a_queued_action() {
     let refused = next(&mut phone, Some(2), None).await;
     assert_eq!(refused["error"]["code"], -32005, "{refused}");
 
+    // Phones read a pull request's status (here: none is bound) but cannot bind or unbind.
+    send(
+        &mut phone,
+        20,
+        "pull_requests.status",
+        json!({"session_id": "s"}),
+    )
+    .await;
+    let status = next(&mut phone, Some(20), None).await;
+    assert_ne!(status["error"]["code"], -32005, "{status}");
+    // A phone cannot bind, unbind, ask for an auto-merge challenge, turn auto-merge on or off, or change what a pull request wakes.
+    for (id, method) in [
+        (21, "pull_requests.bind"),
+        (22, "pull_requests.unbind"),
+        (23, "pull_requests.auto_merge_challenge"),
+        (24, "pull_requests.set_auto_merge"),
+        (25, "pull_requests.set_monitor"),
+    ] {
+        send(
+            &mut phone,
+            id,
+            method,
+            json!({"session_id": "s", "url": "u", "head_sha": "h", "merge_method": "squash",
+                   "enabled": false}),
+        )
+        .await;
+        let refused = next(&mut phone, Some(id), None).await;
+        assert_eq!(refused["error"]["code"], -32005, "{method}: {refused}");
+    }
+
     // Unattended work queues an approval; the phone hears about it and approves it.
     let answer =
         daemon
@@ -142,4 +182,407 @@ async fn a_paired_phone_approves_a_queued_action() {
         .headers_mut()
         .insert("Authorization", format!("Bearer {token}").parse().unwrap());
     assert!(tokio_tungstenite::connect_async(again).await.is_err());
+}
+
+/// Terminal panes: a paired phone gets no terminal. Every `terminal.*` call is refused with
+/// `-32005`, including on a session that has a terminal open, and nothing is opened.
+#[tokio::test]
+async fn a_paired_phone_cannot_open_or_type_into_a_terminal() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let settings = imperium_config::Config::from_layers([
+        imperium_config::Layer::defaults(),
+        imperium_config::Layer::new(
+            imperium_config::Source::User("test".into()),
+            "[phone]\nbind = \"127.0.0.1:0\"\n[models]\ndefault = \"fake:m\"\n\
+             [endpoints.fake]\nbase_url = \"http://127.0.0.1:9/v1\"\n[workflow]\nenabled = false"
+                .parse()
+                .unwrap(),
+        ),
+    ])
+    .settings()
+    .unwrap();
+    let daemon =
+        imperium_core::DaemonState::new(imperium_config::Paths::under(home.path()), settings, None);
+    let (session, _) = daemon
+        .create_session(&project.path().display().to_string(), None)
+        .unwrap();
+    let session = session.id().to_string();
+    let address = daemon.start_phone().await.unwrap().unwrap();
+    let code = daemon.devices().new_code().code;
+    let paired: Value = reqwest::Client::new()
+        .post(format!("http://{address}/pair"))
+        .json(&json!({"code": code, "name": "Phone"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = paired["token"].as_str().unwrap().to_string();
+    let mut request = format!("ws://{address}/rpc").into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+    let (mut phone, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    send(
+        &mut phone,
+        1,
+        "system.handshake",
+        json!({"client": {"name": "phone", "version": "0"}, "protocol": PROTOCOL_VERSION}),
+    )
+    .await;
+    assert!(next(&mut phone, Some(1), None).await["result"].is_object());
+    // Every terminal method the protocol defines (the table the router is checked against), and
+    // a name it does not.
+    let mut calls: Vec<&str> = include_str!("../../imperium-protocol/snapshots/methods.txt")
+        .lines()
+        .filter_map(|line| line.strip_prefix("method "))
+        .filter(|name| name.contains("terminal"))
+        .collect();
+    assert!(calls.len() >= 7, "{calls:?}");
+    calls.push("terminal.create");
+    for (id, method) in (2..).zip(calls) {
+        send(
+            &mut phone,
+            id,
+            method,
+            json!({"session_id": session, "terminal_id": "t", "cols": 80, "rows": 24,
+                   "data": "ZWNobyBoaQo="}),
+        )
+        .await;
+        let refused = next(&mut phone, Some(id), None).await;
+        assert_eq!(refused["error"]["code"], -32005, "{method}: {refused}");
+    }
+    assert!(daemon.terminals().ids().is_empty());
+}
+
+/// Settings with the phone listener on `bind`, plus `extra` TOML.
+fn settings(bind: &str, extra: &str) -> imperium_config::Settings {
+    imperium_config::Config::from_layers([
+        imperium_config::Layer::defaults(),
+        imperium_config::Layer::new(
+            imperium_config::Source::User("test".into()),
+            format!("[phone]\nbind = \"{bind}\"\n{extra}")
+                .parse()
+                .unwrap(),
+        ),
+    ])
+    .settings()
+    .unwrap()
+}
+
+/// The listener is unencrypted, so an address other computers can reach is refused unless
+/// `phone.allow_lan` says otherwise, and nothing listens.
+#[tokio::test]
+async fn the_phone_listener_stays_on_loopback_unless_the_network_is_allowed() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = imperium_core::DaemonState::new(
+        imperium_config::Paths::under(home.path()),
+        settings("0.0.0.0:0", ""),
+        None,
+    );
+    let refused = daemon.start_phone().await.unwrap_err().to_string();
+    assert!(refused.contains("phone.allow_lan"), "{refused}");
+    assert!(daemon.phone_url().is_none());
+}
+
+/// Guessing a pairing code over HTTP: a few wrong codes withdraw it, so the right one no longer
+/// pairs either.
+#[tokio::test]
+async fn guessing_pairing_codes_withdraws_them() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = imperium_core::DaemonState::new(
+        imperium_config::Paths::under(home.path()),
+        settings("127.0.0.1:0", ""),
+        None,
+    );
+    let address = daemon.start_phone().await.unwrap().unwrap();
+    let code = daemon.devices().new_code().code;
+    let guess = if code == "00000000" {
+        "00000001"
+    } else {
+        "00000000"
+    };
+    let http = reqwest::Client::new();
+    let mut last = String::new();
+    for _ in 0..imperium_core::MAX_PAIR_FAILURES {
+        let wrong = http
+            .post(format!("http://{address}/pair"))
+            .json(&json!({"code": guess, "name": "Guesser"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), 403);
+        last = wrong.text().await.unwrap();
+    }
+    assert!(last.contains("too many wrong codes"), "{last}");
+    let late = http
+        .post(format!("http://{address}/pair"))
+        .json(&json!({"code": code, "name": "Phone"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(late.status(), 403, "the guessed-at code was withdrawn");
+    assert!(daemon.devices().list().is_empty());
+}
+
+/// A stream that keeps a copy of everything read from the other end.
+struct Recording {
+    inner: tokio::net::TcpStream,
+    read: Arc<Mutex<Vec<u8>>>,
+}
+
+impl AsyncRead for Recording {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if polled.is_ready() {
+            let fresh = buf.filled()[before..].to_vec();
+            self.read.lock().unwrap().extend_from_slice(&fresh);
+        }
+        polled
+    }
+}
+
+impl AsyncWrite for Recording {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Pairs a phone over HTTP; its device token.
+async fn pair(daemon: &imperium_core::DaemonState, address: std::net::SocketAddr) -> String {
+    let code = daemon.devices().new_code().code;
+    let paired: Value = reqwest::Client::new()
+        .post(format!("http://{address}/pair"))
+        .json(&json!({"code": code, "name": "Phone"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    paired["token"].as_str().unwrap().to_string()
+}
+
+/// Connects the way the phone app does (the token offered as a WebSocket subprotocol), keeping
+/// every byte the daemon sends.
+async fn connect_recorded(
+    address: std::net::SocketAddr,
+    token: &str,
+) -> (WebSocketStream<Recording>, Arc<Mutex<Vec<u8>>>) {
+    let read = Arc::new(Mutex::new(Vec::new()));
+    let stream = Recording {
+        inner: tokio::net::TcpStream::connect(address).await.unwrap(),
+        read: Arc::clone(&read),
+    };
+    let mut request = format!("ws://{address}/rpc").into_client_request().unwrap();
+    request.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        format!("imperium.v0, imperium.token.{token}")
+            .parse()
+            .unwrap(),
+    );
+    let (socket, _) = tokio_tungstenite::client_async(request, stream)
+        .await
+        .unwrap();
+    (socket, read)
+}
+
+/// The daemon never sends a device token back: not in the upgrade response (it picks the
+/// `imperium.v0` subprotocol, not the token one), nor in the first frames of a session.
+#[tokio::test]
+async fn the_daemon_never_sends_a_device_token_back() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = imperium_core::DaemonState::new(
+        imperium_config::Paths::under(home.path()),
+        settings("127.0.0.1:0", ""),
+        None,
+    );
+    let address = daemon.start_phone().await.unwrap().unwrap();
+    let token = pair(&daemon, address).await;
+    let (mut phone, read) = connect_recorded(address, &token).await;
+    send(
+        &mut phone,
+        1,
+        "system.handshake",
+        json!({"client": {"name": "phone", "version": "0"}, "protocol": PROTOCOL_VERSION}),
+    )
+    .await;
+    assert!(next(&mut phone, Some(1), None).await["result"].is_object());
+    for (id, method) in [
+        (2, "approvals.list"),
+        (3, "session.list"),
+        (4, "projects.list"),
+    ] {
+        send(&mut phone, id, method, json!({})).await;
+        next(&mut phone, Some(id), None).await;
+    }
+    let read = read.lock().unwrap().clone();
+    let text = String::from_utf8_lossy(&read);
+    assert!(
+        text.starts_with("HTTP/1.1 101"),
+        "an upgrade response first"
+    );
+    assert!(
+        text.to_ascii_lowercase()
+            .contains("sec-websocket-protocol: imperium.v0"),
+        "the daemon picks the protocol, not the token"
+    );
+    assert!(
+        !text.contains(token.as_str()),
+        "the device token came back from the daemon"
+    );
+}
+
+/// Subscribing to a session again (to reread its history) returns the history but does not
+/// start a second stream of its events: each event arrives once.
+#[tokio::test]
+async fn a_session_followed_twice_sends_each_event_once() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let daemon = imperium_core::DaemonState::new(
+        imperium_config::Paths::under(home.path()),
+        settings(
+            "127.0.0.1:0",
+            "[models]\ndefault = \"fake:m\"\n[endpoints.fake]\n\
+             base_url = \"http://127.0.0.1:9/v1\"\n[workflow]\nenabled = false",
+        ),
+        None,
+    );
+    let (session, _) = daemon
+        .create_session(&project.path().display().to_string(), None)
+        .unwrap();
+    let id = session.id().to_string();
+    let address = daemon.start_phone().await.unwrap().unwrap();
+    let token = pair(&daemon, address).await;
+    let (mut phone, _) = connect_recorded(address, &token).await;
+    send(
+        &mut phone,
+        1,
+        "system.handshake",
+        json!({"client": {"name": "phone", "version": "0"}, "protocol": PROTOCOL_VERSION}),
+    )
+    .await;
+    assert!(next(&mut phone, Some(1), None).await["result"].is_object());
+    for request in 2..5 {
+        send(
+            &mut phone,
+            request,
+            "session.subscribe",
+            json!({"session_id": id}),
+        )
+        .await;
+        let subscribed = next(&mut phone, Some(request), None).await;
+        assert!(subscribed["result"]["history"].is_array(), "{subscribed}");
+    }
+    session.notify(imperium_protocol::session::SessionEvent::BrowserControl { user: true });
+    let mut seen = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while let Ok(Some(Ok(message))) = tokio::time::timeout_at(deadline, phone.next()).await {
+        let Ok(text) = message.to_text() else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(text) else {
+            continue;
+        };
+        if value["method"] == "session.event"
+            && value["params"]["session_id"] == id.as_str()
+            && value["params"]["event"]["type"] == "browser_control"
+        {
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 1, "each event is sent once per connection");
+}
+
+/// Sends `POST /pair` with the given `Host` over a raw connection; the status line's code.
+async fn pair_with_host(address: std::net::SocketAddr, host: &str, code: &str) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let body = json!({"code": code, "name": "Phone"}).to_string();
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let request = format!(
+        "POST /pair HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    let response = String::from_utf8_lossy(&response);
+    response
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("no status line in {response:?}"))
+}
+
+/// DNS rebinding: a page that points its own domain at the listener sends that domain as the
+/// `Host`. Pairing and device connections answer only to IP addresses, localhost and Tailscale
+/// names, and a refused request does not count as a wrong code.
+#[tokio::test]
+async fn a_rebound_host_is_not_answered() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = imperium_core::DaemonState::new(
+        imperium_config::Paths::under(home.path()),
+        settings("127.0.0.1:0", ""),
+        None,
+    );
+    let address = daemon.start_phone().await.unwrap().unwrap();
+    let code = daemon.devices().new_code().code;
+    for _ in 0..imperium_core::MAX_PAIR_FAILURES {
+        assert_eq!(
+            pair_with_host(address, "attacker.example", "00000000").await,
+            421
+        );
+    }
+    assert_eq!(
+        pair_with_host(address, "attacker.example", &code).await,
+        421,
+        "the right code from a rebound page is refused too"
+    );
+    // The refusals withdrew nothing: the code still pairs from a phone's Host.
+    assert_eq!(
+        pair_with_host(address, "laptop.tail1234.ts.net", &code).await,
+        200
+    );
+    assert_eq!(daemon.devices().list().len(), 1);
+
+    // A device connection from a rebound Host is refused before the token is even looked at.
+    let code = daemon.devices().new_code().code;
+    let paired: Value = reqwest::Client::new()
+        .post(format!("http://{address}/pair"))
+        .json(&json!({"code": code, "name": "Phone"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = paired["token"].as_str().unwrap();
+    let mut request = format!("ws://{address}/rpc").into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("Host", "attacker.example".parse().unwrap());
+    request
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+    assert!(tokio_tungstenite::connect_async(request).await.is_err());
 }

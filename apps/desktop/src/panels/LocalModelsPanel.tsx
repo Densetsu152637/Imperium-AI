@@ -1,8 +1,11 @@
 // Local models: the models found with one-click Use / Test / Settings, downloads from Hugging
 // Face, and at the bottom the llama.cpp runtime and whether it sees the GPU. Model folders are
 // set in Settings → Models (the Resources panel shows free memory). With nothing set up it shows
-// the first-run choices instead.
+// the first-run choices instead. Local models are off by default (`models.local.enabled`): a
+// switch at the top turns them on, and until then everything stays listed, shown as off, and
+// nothing downloads, installs or starts (models/localModels.ts).
 
+import { userCaller } from "../daemon/userCall";
 import { Check, Download, FlaskConical, RefreshCw, Search, SlidersHorizontal, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent, type RefObject } from "react";
 import type {
@@ -15,14 +18,38 @@ import type {
   ModelUseResult,
   RuntimeInstallJob,
   RuntimeStatusResult,
+  RuntimeUpdateCheck,
   RuntimeUpdateJob,
 } from "@imperium/protocol";
+import { Badge } from "../components/Badge";
+import { Switch } from "../components/Switch";
+import { EmptyState } from "../components/EmptyState";
+import { IconButton } from "../components/IconButton";
+import { Notice } from "../components/Notice";
 import { Select } from "../components/Select";
+import { Spinner } from "../components/LoadingState";
+import { Tooltip } from "../components/Tooltip";
 import type { DaemonClient } from "../daemon/client";
 import { pickFile } from "../daemon/connection";
 import { ModelSetup } from "./ModelSetup";
-import { arrangeModels, markOf, type ModelMark } from "../modelPrefs";
-import { useModelMarks } from "../settings";
+import { HOUSE_MODELS, approxSize } from "../models/houseModels";
+import {
+  LOCAL_OFF_NOTE,
+  downloadSummary,
+  localEnabled,
+  offersOf,
+  offReason,
+  rowIsOff,
+  runRescan,
+  setLocalEnabled,
+  setModelEnabled,
+  sizeText,
+  updateAvailable,
+  type Call,
+  type RescanState,
+} from "../models/localModels";
+import { arrangeModels, markOf, type ModelMark } from "../models/modelPrefs";
+import { prefersReducedMotion, useModelMarks } from "../settings/settings";
 import { HiddenGroupRow, ModelMarkButtons } from "./ModelMarks";
 import { localDescription, localSpec, memoryPlan } from "./ModelSelect";
 
@@ -30,6 +57,16 @@ const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
 
 const gib = (bytes: number): string => `${(bytes / GIB).toFixed(1)} GiB`;
+
+/**
+ * Downloads, a package manager's upgrade of your own llama-server, and the choice of llama-server
+ * (a path, a build, or back to the installed runtime) go
+ * through the app's own connection to the daemon (the `runtime_user_call` command, daemon/userCall.ts): the
+ * daemon answers them only to a process of the user's own on its local socket, never to an
+ * agent's, a mod's, a phone's, or one over TCP.
+ */
+const userCall = <T,>(method: "runtime.install" | "runtime.update" | "runtime.update_external" | "runtime.set_server", params: unknown): Promise<T> =>
+  userCaller.call<T>(method, params);
 
 /**
  * How the model runs, from the daemon's plan under its settings (live values while loaded):
@@ -72,28 +109,40 @@ function context(tokens: number | null): string {
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
+/** The client's `call`, as the pure helpers take it. */
+const callOf =
+  (client: DaemonClient): Call =>
+  (method, params) =>
+    client.call(method, params);
+
 export function LocalModelsPanel({
   listing,
   onRefresh,
+  onListing,
   client,
   onConfigure,
 }: {
   listing: LocalModelListResult | null;
   onRefresh: () => void;
+  /** Takes the listing a rescan returned, so the app's other views follow it. */
+  onListing?: (listing: LocalModelListResult) => void;
   client: DaemonClient | null;
   /** Opens the model settings dialog, on one model when `id` is given. */
   onConfigure: (id?: string) => void;
 }) {
   const hfInput = useRef<HTMLInputElement>(null);
   const showDownload = () => {
-    hfInput.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    hfInput.current?.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
     hfInput.current?.focus();
   };
-  const download = <HfDownload client={client} onDone={onRefresh} inputRef={hfInput} />;
+  const [rescan, setRescan] = useState<RescanState>({ kind: "idle" });
+  const download = <HfDownload client={client} onDone={onRefresh} inputRef={hfInput} off={listing !== null && !localEnabled(listing)} />;
+  const switchCard = listing && <LocalSwitchCard listing={listing} client={client} onChanged={onRefresh} />;
   if (!listing || !listing.enabled) {
     return (
       <div className="models local-models">
-        <ModelSetup client={client} onChanged={onRefresh} onDownload={showDownload} />
+        {switchCard}
+        <ModelSetup client={client} onChanged={onRefresh} onDownload={showDownload} localOff={listing !== null && !localEnabled(listing)} />
         {download}
         {client && <RuntimeCard client={client} onChanged={onRefresh} />}
       </div>
@@ -101,14 +150,32 @@ export function LocalModelsPanel({
   }
   return (
     <div className="models local-models">
+      {switchCard}
       <div className="models-toolbar local-models-toolbar">
-        <button className="ghost" onClick={onRefresh} title="Scan the model folders again (set them in Settings → Models)">
-          <RefreshCw aria-hidden="true" /> Rescan
-        </button>
-        <button className="ghost" onClick={() => onConfigure()}>
+        {rescan.kind === "scanning" && (
+          <span className="muted rescan-status" role="status">
+            <Spinner /> Scanning…
+          </span>
+        )}
+        {rescan.kind === "done" && (
+          <span className="muted rescan-status" role="status">
+            {rescan.message}
+          </span>
+        )}
+        <Tooltip text="Scan the model folders and the download folder again (set them in Settings → Models). Turns nothing on.">
+          <button
+            className="ghost small"
+            disabled={!client || rescan.kind === "scanning"}
+            onClick={() => client && void runRescan(callOf(client), setRescan, (next) => (onListing ? onListing(next) : onRefresh()))}
+          >
+            <RefreshCw aria-hidden="true" /> Rescan
+          </button>
+        </Tooltip>
+        <button className="ghost small" onClick={() => onConfigure()}>
           <SlidersHorizontal aria-hidden="true" /> Configure
         </button>
       </div>
+      {rescan.kind === "failed" && <Notice tone="danger">{rescan.message}</Notice>}
       <ModelTable listing={listing} client={client} onChanged={onRefresh} onConfigure={onConfigure} />
       {listing.skipped.length > 0 && (
         <details className="skipped">
@@ -127,6 +194,65 @@ export function LocalModelsPanel({
       {download}
       {client && <RuntimeCard client={client} onChanged={onRefresh} />}
     </div>
+  );
+}
+
+/**
+ * The global switch (`models.local.enabled`) and, while it is off, the note saying so and the
+ * house-model choices (Emperor and Consul), which stay listed but off.
+ */
+function LocalSwitchCard({
+  listing,
+  client,
+  onChanged,
+}: {
+  listing: LocalModelListResult;
+  client: DaemonClient | null;
+  onChanged: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const on = localEnabled(listing);
+  const toggle = async (next: boolean) => {
+    if (!client) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await setLocalEnabled(callOf(client), next);
+      onChanged();
+    } catch (failure) {
+      setError(message(failure));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <section className="card local-switch" aria-labelledby="local-switch-title">
+      <div className="local-switch-row">
+        <strong id="local-switch-title">Local models</strong>
+        <Switch checked={on} onChange={(next) => void toggle(next)} label="Enabled: local models" disabled={!client || busy} />
+      </div>
+      {on ? (
+        <p className="muted">On. Each model below has its own switch too; a model runs only when both are on.</p>
+      ) : (
+        <>
+          <Notice tone="info">{LOCAL_OFF_NOTE}</Notice>
+          <ul className="house-off" aria-label="House models">
+            {HOUSE_MODELS.map((model) => (
+              <li key={model.id}>
+                <span>
+                  <strong>{model.name}</strong> <span className="muted">· {approxSize(model.approxBytes)}</span>
+                </span>
+                <Badge className="off" title="Local models are off, so it is neither downloaded nor chosen">
+                  off
+                </Badge>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {error && <Notice tone="danger">{error}</Notice>}
+    </section>
   );
 }
 
@@ -169,9 +295,10 @@ function shortPath(path: string): string {
 /**
  * The llama.cpp runtime: which `llama-server` is used (yours, one found on this computer, or
  * Imperium's build), its backend and whether it sees the GPU, updates, and how to change it.
- * Opening it is a first need of a runtime: with none usable the daemon installs the official
- * build (unless `runtime.llamacpp.auto_install` is off) and its progress shows here.
- * `onChanged` runs once the server in use may have changed, so the model listing follows.
+ * Nothing is downloaded without a yes: a download or an update first shows its source and size
+ * (the confirmation below), and only its button starts it; progress shows here. The daily check
+ * for a newer release downloads nothing. `onChanged` runs once the server in use may have
+ * changed, so the model listing follows.
  */
 function RuntimeCard({ client, onChanged }: { client: DaemonClient; onChanged?: () => void }) {
   const [status, setStatus] = useState<RuntimeStatusResult | null>(null);
@@ -180,6 +307,9 @@ function RuntimeCard({ client, onChanged }: { client: DaemonClient; onChanged?: 
   const [install, setInstall] = useState<RuntimeInstallJob | null>(null);
   const [update, setUpdate] = useState<RuntimeUpdateJob | null>(null);
   const [candidate, setCandidate] = useState("");
+  // A download waiting for the user's yes: what it is, shown with its source and size first.
+  const [pending, setPending] = useState<"install" | "update" | null>(null);
+  const [asking, setAsking] = useState(false);
   // The server last reported, so the model listing is refreshed when it changes.
   const usedRef = useRef<string | null>(null);
 
@@ -202,7 +332,11 @@ function RuntimeCard({ client, onChanged }: { client: DaemonClient; onChanged?: 
   };
 
   useEffect(() => {
-    void check();
+    // The daily check for a newer release (cached by the daemon; it downloads nothing), then the status.
+    void client
+      .call<RuntimeUpdateCheck>("runtime.check_update", { force: false })
+      .catch(() => undefined)
+      .then(() => check());
     const off = client.onNotification((notification) => {
       if (notification.method === "runtime.install_progress") {
         const job = notification.params as RuntimeInstallJob;
@@ -221,13 +355,20 @@ function RuntimeCard({ client, onChanged }: { client: DaemonClient; onChanged?: 
   }, [client]);
 
   const useServer = (path: string | null) =>
-    check(() => client.call<RuntimeStatusResult>("runtime.set_server", { path }));
+    check(() => userCall<RuntimeStatusResult>("runtime.set_server", { path }));
   const choose = async () => {
     const path = await pickFile("Choose llama-server");
     if (path) await useServer(path);
   };
+  // The release the user was shown and approved: the daemon installs exactly it, and refuses when
+  // the latest has changed since.
   const startInstall = () => {
-    client.call<RuntimeInstallJob>("runtime.install").then(setInstall, (failure) => setError(message(failure)));
+    const release = status?.update_check?.latest;
+    if (!release) {
+      setError("Read the latest llama.cpp release first (Check), so you can see what it downloads.");
+      return;
+    }
+    userCall<RuntimeInstallJob>("runtime.install", { release }).then(setInstall, (failure) => setError(message(failure)));
   };
   // Imperium's build is preferred over a found one once installed; over your own only when
   // the custom path is cleared.
@@ -236,7 +377,34 @@ function RuntimeCard({ client, onChanged }: { client: DaemonClient; onChanged?: 
     startInstall();
   };
   const startUpdate = () => {
-    client.call<RuntimeUpdateJob>("runtime.update_external").then(setUpdate, (failure) => setError(message(failure)));
+    userCall<RuntimeUpdateJob>("runtime.update_external", {}).then(setUpdate, (failure) => setError(message(failure)));
+  };
+  // Shows what would be downloaded (reading the release first when its size is not known) and
+  // waits for the yes.
+  const ask = async (what: "install" | "update") => {
+    setPending(what);
+    if (status?.update_check?.bytes != null && status.update_check.latest != null) return;
+    setAsking(true);
+    try {
+      await client.call<RuntimeUpdateCheck>("runtime.check_update", { force: true });
+      await check();
+    } catch (failure) {
+      setError(message(failure));
+      setPending(null);
+    } finally {
+      setAsking(false);
+    }
+  };
+  const approve = async () => {
+    const what = pending;
+    setPending(null);
+    if (what === "update") {
+      const release = status?.update_check?.latest;
+      if (!release) return;
+      userCall<RuntimeInstallJob>("runtime.update", { release }).then(setInstall, (failure) => setError(message(failure)));
+    } else if (what === "install") {
+      await useOfficial();
+    }
   };
 
   const ready = status?.runs && !status.problem;
@@ -246,19 +414,21 @@ function RuntimeCard({ client, onChanged }: { client: DaemonClient; onChanged?: 
   const candidates = status?.candidates ?? [];
   const picked = candidates.includes(candidate) ? candidate : (candidates[0] ?? "");
   return (
-    <section className={`runtime-card${ready ? " ready" : status ? " attention" : ""}`} aria-labelledby="runtime-title">
+    <section className={`card runtime-card${ready ? " ready" : status ? " attention" : ""}`} aria-labelledby="runtime-title">
       <div className="section-head">
         <h3 id="runtime-title">llama.cpp runtime</h3>
         {status && (
-          <span className={`badge ${ready ? "finished" : "failed"}`}>{ready ? "ready" : status.runs ? "check" : "not ready"}</span>
+          <Badge tone={ready ? "ok" : "danger"}>{ready ? "ready" : status.runs ? "check" : "not ready"}</Badge>
         )}
-        <button className="ghost" onClick={() => void check()} disabled={checking} title="Run llama-server again to check">
-          <RefreshCw aria-hidden="true" /> Check
-        </button>
+        <Tooltip text="Run llama-server again to check">
+          <button className="ghost small" onClick={() => void check()} disabled={checking}>
+            <RefreshCw aria-hidden="true" /> Check
+          </button>
+        </Tooltip>
       </div>
       {!status && checking && (
-        <p className="muted" role="status">
-          Checking llama-server…
+        <p className="muted setup-status" role="status">
+          <Spinner /> Checking llama-server…
         </p>
       )}
       {status && (
@@ -284,26 +454,54 @@ function RuntimeCard({ client, onChanged }: { client: DaemonClient; onChanged?: 
           {status.installed && <p>{status.summary}</p>}
           {!status.installed && status.source === "pack" && (
             <p>
-              {status.auto_install
-                ? `No llama.cpp runtime yet. Imperium downloads llama.cpp ${status.llama_cpp_ref} for this computer (${status.suggested_pack}) from ggml-org/llama.cpp on GitHub, verified against its checksums, the first time a local model is needed.`
-                : "No llama.cpp runtime yet, and automatic installation is off: install the official build, or choose a llama-server you already have."}
+              No llama.cpp runtime yet. Imperium never downloads one without your approval: install the official build for this computer (
+              {status.suggested_pack}), which shows its source and size first, or choose a llama-server you already have.
             </p>
           )}
-          {status.problem && status.installed && (
-            <p className="warning" role="alert">
-              {status.problem}
-            </p>
+          {offersOf(status).map((offer) => (
+            <div className="runtime-update" key={offer.runtime}>
+              <p>{offer.message}</p>
+              {offer.runtime === "llamacpp" ? (
+                <button className="primary small" onClick={() => void ask("install")} disabled={installing || asking || checking}>
+                  <Download aria-hidden="true" /> Download llama.cpp{sizeText(offer.bytes) ? ` (${sizeText(offer.bytes)})` : ""}
+                </button>
+              ) : (
+                <p className="muted">
+                  Approve it from a terminal with <code>{offer.command}</code>; it shows what it needs and asks before downloading.
+                </p>
+              )}
+            </div>
+          ))}
+          {updateAvailable(status.update_check) && (
+            <div className="runtime-update">
+              <p className="update-warning">{updateAvailable(status.update_check)}</p>
+              <button className="small" onClick={() => void ask("update")} disabled={installing || asking || checking}>
+                <Download aria-hidden="true" /> Update to {status.update_check?.latest}
+              </button>
+            </div>
           )}
+          {pending && (
+            <div className="runtime-update" role="group" aria-label="Confirm download">
+              <p>{downloadSummary(status.update_check)}</p>
+              <button className="primary small" onClick={() => void approve()} disabled={asking || installing}>
+                <Download aria-hidden="true" /> Download and install
+              </button>
+              <button className="small" onClick={() => setPending(null)}>
+                Cancel
+              </button>
+            </div>
+          )}
+          {status.problem && status.installed && <Notice tone="warn">{status.problem}</Notice>}
           {status.update && (
             <div className="runtime-update">
-              <p className={status.update.action === "managed" ? "muted" : "warning"}>{status.update.message}</p>
+              <p className={status.update.action === "managed" ? "muted" : "update-warning"}>{status.update.message}</p>
               {status.update.action === "package_manager" && (
-                <button onClick={startUpdate} disabled={updating || checking} title={status.update.command ?? undefined}>
+                <button className="small" onClick={startUpdate} disabled={updating || checking} title={status.update.command ?? undefined}>
                   <Download aria-hidden="true" /> Update
                 </button>
               )}
               {status.update.action === "use_managed" && (
-                <button onClick={() => void useOfficial()} disabled={installing || checking}>
+                <button className="small" onClick={() => void ask("install")} disabled={installing || asking || checking}>
                   <Download aria-hidden="true" /> Use Imperium's build instead
                 </button>
               )}
@@ -320,26 +518,26 @@ function RuntimeCard({ client, onChanged }: { client: DaemonClient; onChanged?: 
                 onChange={setCandidate}
                 options={candidates.map((path) => ({ value: path, label: shortPath(path), description: path }))}
               />
-              <button onClick={() => void useServer(picked)} disabled={checking || !picked}>
+              <button className="small" onClick={() => void useServer(picked)} disabled={checking || !picked}>
                 Use this
               </button>
             </div>
           )}
           <div className="models-toolbar">
             <button
-              className={status.source === "pack" && !status.installed ? "primary" : undefined}
-              onClick={() => void useOfficial()}
-              disabled={installing}
-              title={`Downloads llama.cpp ${status.llama_cpp_ref} for this computer from ggml-org/llama.cpp on GitHub, verified against its checksums`}
+              className={status.source === "pack" && !status.installed ? "primary small" : "small"}
+              onClick={() => void ask("install")}
+              disabled={installing || asking}
+              title="Shows what it downloads from ggml-org/llama.cpp on GitHub (source and size) and asks before downloading"
             >
               <Download aria-hidden="true" /> {status.installed && status.source === "pack" ? "Reinstall" : "Install"} official build (
               {status.suggested_pack})
             </button>
-            <button onClick={() => void choose()} disabled={checking}>
+            <button className="small" onClick={() => void choose()} disabled={checking}>
               Choose file…
             </button>
             {status.source === "custom" && (
-              <button onClick={() => void useServer(null)} disabled={checking}>
+              <button className="small" onClick={() => void useServer(null)} disabled={checking}>
                 Stop using my llama-server
               </button>
             )}
@@ -349,30 +547,28 @@ function RuntimeCard({ client, onChanged }: { client: DaemonClient; onChanged?: 
       {install && (install.state === "running" || install.state === "failed") && (
         <div className="runtime-install">
           <progress max={100} value={percent} aria-label={`Installing ${install.pack}`} />
-          <p className={install.state === "failed" ? "error" : "muted"} role={install.state === "failed" ? "alert" : "status"}>
-            {install.state === "failed"
-              ? `Installing ${install.pack} failed — ${install.message ?? "no reason given"}`
-              : `Installing ${install.pack} — ${percent}%${install.total_bytes > 0 ? ` of ${(install.total_bytes / MIB).toFixed(0)} MiB` : ""}`}
-          </p>
+          {install.state === "failed" ? (
+            <Notice tone="danger">{`Installing ${install.pack} failed — ${install.message ?? "no reason given"}`}</Notice>
+          ) : (
+            <p className="muted" role="status">
+              {`Installing ${install.pack} — ${percent}%${install.total_bytes > 0 ? ` of ${(install.total_bytes / MIB).toFixed(0)} MiB` : ""}`}
+            </p>
+          )}
         </div>
       )}
       {update && (
         <div className="runtime-install">
-          <p className={update.state === "failed" ? "error" : "muted"} role={update.state === "failed" ? "alert" : "status"}>
-            {update.state === "running"
-              ? `Updating llama.cpp: ${update.command}`
-              : update.state === "done"
-                ? `Updated llama.cpp with ${update.command}`
-                : `Updating llama.cpp failed (${update.command})`}
-          </p>
+          {update.state === "failed" ? (
+            <Notice tone="danger">{`Updating llama.cpp failed (${update.command})`}</Notice>
+          ) : (
+            <p className="muted" role="status">
+              {update.state === "running" ? `Updating llama.cpp: ${update.command}` : `Updated llama.cpp with ${update.command}`}
+            </p>
+          )}
           {update.output && <pre className="runtime-output">{update.output}</pre>}
         </div>
       )}
-      {error && (
-        <p className="error" role="alert">
-          {error}
-        </p>
-      )}
+      {error && <Notice tone="danger">{error}</Notice>}
     </section>
   );
 }
@@ -399,7 +595,12 @@ function ModelTable({
   const { marks, toggle } = useModelMarks();
 
   if (listing.models.length === 0) {
-    return <p className="empty">No models in {listing.folders.join(", ")} yet. GGUF files and Hugging Face folders are recognised.</p>;
+    return (
+      <EmptyState
+        title={`No models in ${listing.folders.join(", ")} yet`}
+        body="GGUF files and Hugging Face folders are recognised."
+      />
+    );
   }
   const use = (row: LocalModelRow) => {
     setError(null);
@@ -432,7 +633,13 @@ function ModelTable({
         key={row.id}
         row={row}
         isDefault={listing.default_model === spec}
-        unusable={row.problem != null || (row.placement === "none" && !row.loaded)}
+        unusable={row.problem != null || rowIsOff(listing, row) || (row.placement === "none" && !row.loaded)}
+        offReason={offReason(listing, row)}
+        globalOff={!localEnabled(listing)}
+        onSwitch={(on) => {
+          setError(null);
+          if (client) setModelEnabled(callOf(client), localSpec(row), on).then(onChanged, (failure) => setError(message(failure)));
+        }}
         hidden={hidden}
         mark={markOf(marks, spec)}
         testing={testing === row.id}
@@ -447,20 +654,20 @@ function ModelTable({
   };
   return (
     <>
-      <table className="local-model-table">
-        <thead>
-          <tr>
-            <th>Model</th>
-            <th>Quant</th>
-            <th>Size</th>
-            <th>Context</th>
-            <th>On this machine</th>
-            <th>
+      <table className="table compact local-model-table" role="table">
+        <thead role="rowgroup">
+          <tr role="row">
+            <th role="columnheader">Model</th>
+            <th role="columnheader">Quant</th>
+            <th role="columnheader">Size</th>
+            <th role="columnheader">Context</th>
+            <th role="columnheader">On this machine</th>
+            <th role="columnheader">
               <span className="visually-hidden">Actions</span>
             </th>
           </tr>
         </thead>
-        <tbody>
+        <tbody role="rowgroup">
           {[...arranged.favourites, ...arranged.normal].map((row) => modelRows(row, false))}
           {arranged.hidden.length > 0 && (
             <HiddenGroupRow count={arranged.hidden.length} open={showHidden} colSpan={6} onToggle={() => setShowHidden((open) => !open)} />
@@ -468,11 +675,7 @@ function ModelTable({
           {showHidden && arranged.hidden.map((row) => modelRows(row, true))}
         </tbody>
       </table>
-      {error && (
-        <p className="error" role="alert">
-          {error}
-        </p>
-      )}
+      {error && <Notice tone="danger">{error}</Notice>}
     </>
   );
 }
@@ -481,6 +684,9 @@ function ModelRows({
   row,
   isDefault,
   unusable,
+  offReason,
+  globalOff,
+  onSwitch,
   hidden,
   mark,
   testing,
@@ -494,6 +700,12 @@ function ModelRows({
   row: LocalModelRow;
   isDefault: boolean;
   unusable: boolean;
+  /** Why the model is off, or null when it is on. */
+  offReason: string | null;
+  /** Local models are off as a whole. */
+  globalOff: boolean;
+  /** The model's own "Enabled" switch. */
+  onSwitch: (on: boolean) => void;
   /** In the collapsed "Hidden" group, drawn dimmed. */
   hidden: boolean;
   mark: ModelMark | null;
@@ -508,27 +720,33 @@ function ModelRows({
   const fit = `${placement(row)}${row.tokens_per_s != null ? ` · ${row.tokens_per_s.toFixed(1)} tok/s` : ""}`;
   return (
     <>
-      <tr className={[unusable ? "unusable" : null, hidden ? "model-hidden" : null].filter(Boolean).join(" ") || undefined} title={row.path}>
-        <td className="model-name">
+      <tr role="row" className={[unusable ? "unusable" : null, hidden ? "model-hidden" : null].filter(Boolean).join(" ") || undefined} title={row.path}>
+        <td role="cell" className="model-name">
           <span className="model-id" title={row.alias ? row.id : undefined}>
             {row.alias ?? row.id}
           </span>
           <span className="model-meta">
             {row.alias && <span className="muted">{row.id}</span>}
             {row.repo && <span className="muted">{row.repo}</span>}
-            {row.runtime === "vllm" && <span className="badge">vLLM</span>}
-            {row.mmproj && (
-              <span className="badge" title={row.mmproj}>
-                vision
-              </span>
+            {row.runtime === "vllm" && <Badge>vLLM</Badge>}
+            {row.runtime === "ncm" && <Badge>NCM</Badge>}
+            {row.mmproj && <Badge title={row.mmproj}>vision</Badge>}
+            {isDefault && <Badge tone="ok">default</Badge>}
+            {offReason !== null && (
+              <Badge className="off" title={offReason}>
+                off
+              </Badge>
             )}
-            {isDefault && <span className="badge local">default</span>}
+            <span className="muted spec-inline">
+              {row.quantization ?? (row.runtime !== "llamacpp" ? "safetensors" : "?")} · {gib(row.size_bytes)} · {context(row.context_length)} context{row.context > 0 && row.context !== row.context_length ? ` · ${context(row.context)}/agent` : ""}
+            </span>
             <span className="muted fit-inline">{fit}</span>
           </span>
         </td>
-        <td>{row.quantization ?? (row.runtime === "vllm" ? "safetensors" : "?")}</td>
-        <td>{gib(row.size_bytes)}</td>
+        <td role="cell">{row.quantization ?? (row.runtime !== "llamacpp" ? "safetensors" : "?")}</td>
+        <td role="cell">{gib(row.size_bytes)}</td>
         <td
+          role="cell"
           title={
             row.context > 0
               ? `Trained for ${context(row.context_length)} tokens; one agent may use up to ${context(row.context)}${row.context_auto ? " (auto: what fits in memory)" : ""}. The KV cache reserves ${context(row.pool_tokens)} now and grows on demand.`
@@ -538,51 +756,56 @@ function ModelRows({
           {context(row.context_length)}
           {row.context > 0 && row.context !== row.context_length && <span className="muted"> · {context(row.context)}/agent</span>}
         </td>
-        <td>
-          <span className={`badge ${row.loaded ? "local" : ""}`} title={row.problem ?? `needs ${gib(row.required_bytes)}`}>
+        <td role="cell" className="model-fit">
+          <Badge tone={row.loaded ? "ok" : "neutral"} title={row.problem ?? `needs ${gib(row.required_bytes)}`}>
             {fit}
-          </span>
+          </Badge>
         </td>
-        <td className="model-actions">
+        <td role="cell" className="model-actions">
+          <div className="model-actions-row">
           {isDefault ? (
             <span className="muted default-mark">
               <Check aria-hidden="true" /> Default
             </span>
           ) : (
-            <button onClick={onUse} disabled={row.problem != null} title={`Use for new sessions: ${localDescription(row)}`}>
+            <button className="small" onClick={onUse} disabled={row.problem != null || offReason !== null} title={offReason === null ? `Use for new sessions: ${localDescription(row)}` : `Off: ${offReason}`}>
               Use
             </button>
           )}
-          <button onClick={onTest} disabled={busy || unusable} title="Load it and send one short prompt">
+          <Switch checked={row.own_enabled} onChange={onSwitch} label={`Enabled: ${row.alias ?? row.id}`} />
+          <button className="small" onClick={onTest} disabled={busy || unusable} title={globalOff ? "Turn on local models first" : "Load it and send one short prompt"}>
             <FlaskConical aria-hidden="true" /> {testing ? "Testing…" : "Test"}
           </button>
-          <button className="ghost icon" onClick={onSettings} aria-label={`Settings for ${row.alias ?? row.id}`} title="Context, slots, GPU layers…">
-            <SlidersHorizontal aria-hidden="true" />
-          </button>
+          <IconButton
+            size="sm"
+            icon={SlidersHorizontal}
+            onClick={onSettings}
+            label={`Settings for ${row.alias ?? row.id}`}
+            tooltip="Context, slots, GPU layers…"
+          />
           <ModelMarkButtons name={row.id} mark={mark} onToggle={onMark} />
+          </div>
         </td>
       </tr>
       {row.problem && (
-        <tr className="model-note">
-          <td colSpan={6} className="muted">
+        <tr role="row" className="model-note">
+          <td role="cell" colSpan={6} className="muted">
             {row.problem}
           </td>
         </tr>
       )}
       {testing && (
-        <tr className="model-note">
+        <tr role="row" className="model-note">
           <td colSpan={6} className="muted" role="status">
             Loading {row.alias ?? row.id} and sending a short prompt…
           </td>
         </tr>
       )}
       {result && (
-        <tr className="model-note">
-          <td colSpan={6}>
+        <tr role="row" className="model-note">
+          <td role="cell" colSpan={6}>
             {"error" in result ? (
-              <span className="error" role="alert">
-                Test failed — {result.error}
-              </span>
+              <Notice tone="danger">Test failed — {result.error}</Notice>
             ) : result.ok ? (
               <span role="status">
                 <strong>“{result.reply}”</strong>{" "}
@@ -593,9 +816,7 @@ function ModelRows({
                 </span>
               </span>
             ) : (
-              <span className="error" role="alert">
-                Test failed — {result.message ?? "no reason given"}
-              </span>
+              <Notice tone="danger">Test failed — {result.message ?? "no reason given"}</Notice>
             )}
           </td>
         </tr>
@@ -609,10 +830,13 @@ function HfDownload({
   client,
   onDone,
   inputRef,
+  off,
 }: {
   client: DaemonClient | null;
   onDone: () => void;
   inputRef: RefObject<HTMLInputElement | null>;
+  /** Local models are off: nothing downloads until they are turned on. */
+  off: boolean;
 }) {
   const [repo, setRepo] = useState("");
   const [files, setFiles] = useState<HfFilesResult | null>(null);
@@ -685,10 +909,14 @@ function HfDownload({
   return (
     <section className="hf-download" aria-labelledby="hf-download-title">
       <h3 id="hf-download-title">Download from Hugging Face</h3>
+      {off && <p className="muted">Local models are off, so nothing downloads. Turn them on above first.</p>}
       <form className="models-toolbar" onSubmit={list}>
-        <label htmlFor="hf-repo">Repository</label>
+        <label htmlFor="hf-repo" className="field-label">
+          Repository
+        </label>
         <input
           id="hf-repo"
+          className="field"
           ref={inputRef}
           value={repo}
           placeholder="owner/name, e.g. Qwen/Qwen3-8B-GGUF"
@@ -696,26 +924,22 @@ function HfDownload({
           autoComplete="off"
           onChange={(event) => setRepo(event.target.value)}
         />
-        <button type="submit" disabled={!client || busy || !repo.trim()}>
+        <button type="submit" className="small" disabled={!client || off || busy || !repo.trim()}>
           <Search aria-hidden="true" /> List files
         </button>
       </form>
       {busy && (
-        <p className="muted" role="status">
-          Working…
+        <p className="muted setup-status" role="status">
+          <Spinner /> Working…
         </p>
       )}
-      {error && (
-        <p className="error" role="alert">
-          {error}
-        </p>
-      )}
-      {files && files.variants.length === 0 && (
-        <p className="empty">{files.repo} has no GGUF or safetensors weights to download.</p>
-      )}
+      {error && <Notice tone="danger">{error}</Notice>}
+      {files && files.variants.length === 0 && <Notice tone="info">{files.repo} has no GGUF or safetensors weights to download.</Notice>}
       {files && files.variants.length > 0 && (
         <div className="models-toolbar">
-          <label htmlFor="hf-variant">Quantisation</label>
+          <label htmlFor="hf-variant" className="field-label">
+            Quantisation
+          </label>
           <Select
             id="hf-variant"
             value={variant}
@@ -727,12 +951,12 @@ function HfDownload({
             }))}
           />
           {files.projectors.length > 0 && (
-            <label>
+            <label className="check-label">
               <input type="checkbox" checked={mmproj} onChange={(event) => setMmproj(event.target.checked)} /> Include
               vision projector
             </label>
           )}
-          <button className="primary" onClick={start} disabled={busy || !variant}>
+          <button className="primary small" onClick={start} disabled={off || busy || !variant}>
             <Download aria-hidden="true" /> Download
           </button>
         </div>
@@ -771,17 +995,17 @@ function DownloadRow({ job, onCancel }: { job: DownloadJob; onCancel: () => void
     <li className={`download ${job.state}`}>
       <div className="download-head">
         <span>{label}</span>
-        <span className={`badge ${job.state === "done" ? "finished" : job.state}`}>{job.state}</span>
+        <Badge tone={job.state === "done" ? "ok" : job.state === "running" ? "accent" : job.state === "failed" ? "danger" : "neutral"}>
+          {job.state}
+        </Badge>
         {job.state === "running" && (
-          <button onClick={onCancel} aria-label={`Cancel download of ${label}`}>
+          <button className="small" onClick={onCancel} aria-label={`Cancel download of ${label}`}>
             <X aria-hidden="true" /> Cancel
           </button>
         )}
       </div>
       <progress max={100} value={job.state === "done" ? 100 : percent} aria-label={`${label} progress`} />
-      <p className={job.state === "failed" ? "error" : "muted"} role={job.state === "failed" ? "alert" : undefined}>
-        {status}
-      </p>
+      {job.state === "failed" ? <Notice tone="danger">{status}</Notice> : <p className="muted">{status}</p>}
     </li>
   );
 }

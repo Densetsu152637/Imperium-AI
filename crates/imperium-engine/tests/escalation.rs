@@ -9,9 +9,10 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::post;
+use imperium_api::{AcquireFuture, Availability, LocalLease, LocalModels};
 use imperium_engine::{
-    AcquireFuture, Availability, BudgetGate, BudgetVerdict, CatalogModel, LaunchFuture, LocalLease,
-    LocalModels, ResolvedModel, Session, SessionConfig, SessionLauncher,
+    BudgetGate, BudgetVerdict, CatalogModel, LaunchFuture, ResolvedModel, Session, SessionConfig,
+    SessionLauncher,
 };
 use imperium_models::Endpoint;
 use imperium_protocol::session::SessionEvent;
@@ -254,8 +255,19 @@ async fn run(scenario: Scenario) -> (usize, usize, Vec<String>) {
         budget_gate: Some(gate),
         auto_compact: false,
         auto_compact_at: None,
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: imperium_config::HarnessSettings {
+            dereference: imperium_config::HarnessMode::Off,
+            state: imperium_config::HarnessMode::Off,
+            hints: imperium_config::HarnessMode::Off,
+            clarify: imperium_config::HarnessMode::Off,
+            ..Default::default()
+        },
         keep_agent_state: true,
         effort: Default::default(),
+        knowledge: Default::default(),
         journal_path: dir.path().join(".journal/test.jsonl"),
     })
     .unwrap();

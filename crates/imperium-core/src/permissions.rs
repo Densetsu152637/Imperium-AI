@@ -7,16 +7,17 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError, RwLock};
 
+use imperium_api::{PathGrant, PathMode, PermissionRule, RuleAction};
 use imperium_config::PermissionSettings;
+use imperium_policy::permissions::{
+    Permissions, RULES_NOT_APPLIED, SharedRules, home_dir, over_broad_rule, validate_grant,
+    validate_rule, validate_rule_shape,
+};
+use imperium_policy::{AgentProfile, Allowlist, ProfileRules};
 use imperium_protocol::agents::{AgentPermissions, ToolAccess};
 use imperium_protocol::jsonrpc::{ErrorObject, codes};
 use imperium_protocol::methods::EnvironmentUpdateParams;
 use imperium_protocol::permissions as wire;
-use imperium_tools::permissions::{
-    PathGrant, PathMode, PermissionRule, Permissions, RuleAction, SharedRules, home_dir,
-    validate_grant, validate_rule,
-};
-use imperium_tools::{AgentProfile, Allowlist, ProfileRules};
 
 use crate::state::DaemonState;
 
@@ -114,7 +115,7 @@ impl PermissionStore {
 
 // ---- conversions between the wire and the tools' shapes ----
 
-pub fn grant_from_wire(grant: &wire::PathGrant) -> PathGrant {
+pub(crate) fn grant_from_wire(grant: &wire::PathGrant) -> PathGrant {
     PathGrant {
         path: grant.path.trim().to_string(),
         mode: match grant.mode {
@@ -134,7 +135,7 @@ fn grant_to_wire(grant: &PathGrant) -> wire::PathGrant {
     }
 }
 
-pub fn rule_from_wire(rule: &wire::PermissionRule) -> PermissionRule {
+pub(crate) fn rule_from_wire(rule: &wire::PermissionRule) -> PermissionRule {
     PermissionRule {
         tool: rule.tool.trim().to_string(),
         pattern: rule.pattern.trim().to_string(),
@@ -158,8 +159,13 @@ fn rule_to_wire(rule: &PermissionRule) -> wire::PermissionRule {
     }
 }
 
-/// A set as sent, trimmed and checked; an invalid grant or rule is refused with the reason.
-pub fn checked(set: &wire::PermissionSet) -> Result<wire::PermissionSet, String> {
+/// A set as sent, trimmed and checked; an invalid grant or rule is refused with the reason. A
+/// new allow rule that would let a command run any code is refused ([`validate_rule`]); one
+/// already in `saved` (the set it replaces) is kept, so the rest of the set can still change.
+pub(crate) fn checked(
+    set: &wire::PermissionSet,
+    saved: &[wire::PermissionRule],
+) -> Result<wire::PermissionSet, String> {
     let mut grants: Vec<wire::PathGrant> = Vec::new();
     for grant in &set.grants {
         validate_grant(&grant_from_wire(grant))?;
@@ -169,9 +175,17 @@ pub fn checked(set: &wire::PermissionSet) -> Result<wire::PermissionSet, String>
         }
     }
     let mut rules: Vec<wire::PermissionRule> = Vec::new();
+    let saved: Vec<wire::PermissionRule> = saved
+        .iter()
+        .map(|rule| rule_to_wire(&rule_from_wire(rule)))
+        .collect();
     for rule in &set.rules {
-        validate_rule(&rule_from_wire(rule))?;
         let rule = rule_to_wire(&rule_from_wire(rule));
+        if saved.contains(&rule) {
+            validate_rule_shape(&rule_from_wire(&rule))?;
+        } else {
+            validate_rule(&rule_from_wire(&rule))?;
+        }
         // A later rule for the same tool and pattern replaces an earlier one.
         rules.retain(|known| !(known.tool == rule.tool && known.pattern == rule.pattern));
         rules.push(rule);
@@ -182,7 +196,7 @@ pub fn checked(set: &wire::PermissionSet) -> Result<wire::PermissionSet, String>
 // ---- agent permission profiles ----
 
 /// The rules the tools enforce for a profile as the protocol carries it.
-pub fn profile_rules(permissions: &AgentPermissions) -> ProfileRules {
+pub(crate) fn profile_rules(permissions: &AgentPermissions) -> ProfileRules {
     let list = |access: ToolAccess, names: &[String]| match access {
         ToolAccess::All => Allowlist::All,
         ToolAccess::None => Allowlist::none(),
@@ -196,7 +210,7 @@ pub fn profile_rules(permissions: &AgentPermissions) -> ProfileRules {
 }
 
 /// The strictest profile there is: local files only, no servers, no plugins.
-pub fn strictest_agent_permissions() -> AgentPermissions {
+pub(crate) fn strictest_agent_permissions() -> AgentPermissions {
     AgentPermissions {
         mcp: ToolAccess::None,
         plugins: ToolAccess::None,
@@ -245,7 +259,7 @@ fn checked_list(
 }
 
 /// An agent's profile as sent, checked and normalised; an invalid one is refused with the reason.
-pub fn checked_agent_permissions(
+pub(crate) fn checked_agent_permissions(
     permissions: &AgentPermissions,
 ) -> Result<AgentPermissions, String> {
     let (mcp, mcp_servers) =
@@ -286,16 +300,17 @@ fn result(settings: &PermissionSettings) -> wire::PermissionsResult {
 }
 
 /// `permissions.get`.
-pub fn get(state: &DaemonState) -> Result<wire::PermissionsResult, ErrorObject> {
+pub(crate) fn get(state: &DaemonState) -> Result<wire::PermissionsResult, ErrorObject> {
     Ok(result(&saved(state)?))
 }
 
 /// `permissions.set`: saves the global grants and rules and applies the rules at once.
-pub fn set(
+pub(crate) fn set(
     state: &DaemonState,
     params: wire::PermissionSet,
 ) -> Result<wire::PermissionsResult, ErrorObject> {
-    let set = checked(&params).map_err(invalid)?;
+    let current: Vec<wire::PermissionRule> = saved(state)?.rules.iter().map(rule_to_wire).collect();
+    let set = checked(&params, &current).map_err(invalid)?;
     let settings = PermissionSettings {
         grants: set.grants.iter().map(grant_from_wire).collect(),
         rules: set.rules.iter().map(rule_from_wire).collect(),
@@ -315,7 +330,7 @@ pub fn set(
 
 /// `permissions.add_rule`: one rule into an environment (given, or the session's) or the global
 /// rules, replacing a rule for the same tool and pattern.
-pub fn add_rule(
+pub(crate) fn add_rule(
     state: &DaemonState,
     params: wire::PermissionAddRuleParams,
 ) -> Result<wire::PermissionAddRuleResult, ErrorObject> {
@@ -377,7 +392,7 @@ fn update_environment(
 
 /// Common caches and toolchains, resolved for this machine: writable for caches, read-only for
 /// toolchains. Paths in the home folder are written with `~` so the configuration travels.
-pub fn presets() -> Vec<wire::PathPreset> {
+pub(crate) fn presets() -> Vec<wire::PathPreset> {
     let home = home_dir().map(PathBuf::from);
     let env = |name: &str| {
         std::env::var(name)
@@ -526,8 +541,169 @@ fn shown(path: &Path, home: Option<&Path>) -> String {
     path.display().to_string()
 }
 
+/// The mode a woken turn runs in: the stricter of `mode` and `ask`. `ask` ignores allow rules and
+/// the session's own approvals ("always allow"), asks before every edit, command and tool that
+/// would ask, and still applies deny rules and the safety floor; `plan` is stricter still and
+/// stays. So `default`, `auto`, `accept_edits` and `full` all become `ask`.
+pub(crate) fn capped_mode(mode: imperium_api::PermissionMode) -> imperium_api::PermissionMode {
+    match mode {
+        imperium_api::PermissionMode::Plan => imperium_api::PermissionMode::Plan,
+        _ => imperium_api::PermissionMode::Ask,
+    }
+}
+
+/// Holds a session capped for one turn that the daemon started from text written by others (a
+/// review comment): the session's mode is the stricter of its own and `ask` ([`capped_mode`]),
+/// and every call that is not a read asks, whatever the tool's own policy says
+/// (`Permissions::cap`). The mode the session had comes back when this is dropped, also on an
+/// error, a timeout or a cancelled task, unless the user changed the mode meanwhile (their
+/// choice stands). Nothing is pre-approved and no rule is added, so the user's rules and the
+/// session's approvals are intact for the turns after. Two caps on one session are refused
+/// ([`TurnCap::apply`] returns `None`), so one cannot save the other's capped mode as the mode
+/// to give back.
+pub(crate) struct TurnCap {
+    session: std::sync::Arc<imperium_engine::Session>,
+    original: imperium_api::PermissionMode,
+    capped: imperium_api::PermissionMode,
+    /// False for a session capped for its whole life: its cap is already on and stays on.
+    held: bool,
+}
+
+impl TurnCap {
+    pub(crate) fn apply(session: &std::sync::Arc<imperium_engine::Session>) -> Option<Self> {
+        let permissions = session.workspace().permissions();
+        if permissions.is_standing() {
+            // Capped for good (a replacement session the user took over): the wake runs on
+            // that cap, and nothing is taken or given back.
+            let mode = session.permission_mode();
+            return Some(Self {
+                session: std::sync::Arc::clone(session),
+                original: mode,
+                capped: mode,
+                held: false,
+            });
+        }
+        // One step, so two wakes cannot both pass and one save the other's capped mode.
+        if !permissions.try_cap() {
+            return None;
+        }
+        let original = session.permission_mode();
+        let capped = capped_mode(original);
+        session.set_permission_mode(capped);
+        Some(Self {
+            session: std::sync::Arc::clone(session),
+            original,
+            capped,
+            held: true,
+        })
+    }
+}
+
+impl Drop for TurnCap {
+    fn drop(&mut self) {
+        if !self.held {
+            return;
+        }
+        let permissions = self.session.workspace().permissions();
+        permissions.uncap();
+        if !permissions.is_capped() && self.session.permission_mode() == self.capped {
+            self.session.set_permission_mode(self.original);
+        }
+    }
+}
+
+/// The one-time notice naming saved allow rules that would let a command run any code (an
+/// interpreter, a shell, a runner or a wrapper: [`over_broad_rule`]), each with the file it is
+/// saved in, or none when there are none. Such rules are not applied (the calls they would
+/// allow ask instead) and not removed or changed: `global` comes from the user configuration
+/// (`global_file`), `environments` from `environments_file`. Each is also logged as a warning.
+pub(crate) fn over_broad_rules_notice(
+    global: &[PermissionRule],
+    global_file: &Path,
+    environments: &[imperium_protocol::methods::EnvironmentInfo],
+    environments_file: &Path,
+) -> Option<String> {
+    let mut found = Vec::new();
+    let mut check = |rule: &PermissionRule, place: String| {
+        if let Some(why) = over_broad_rule(rule) {
+            tracing::warn!(
+                rule = %format!("{} {}", rule.tool, rule.pattern),
+                file = %place,
+                "a saved allow rule lets a command run any code ({why}); it is not applied"
+            );
+            found.push(format!("`{} {}` in {place}", rule.tool, rule.pattern));
+        }
+    };
+    for rule in global {
+        check(rule, global_file.display().to_string());
+    }
+    for env in environments {
+        for rule in &env.permissions.rules {
+            check(
+                &rule_from_wire(rule),
+                format!("{} (environment {})", environments_file.display(), env.name),
+            );
+        }
+    }
+    if found.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{RULES_NOT_APPLIED}, so the calls they would allow ask instead. Nothing was removed \
+         from your settings; review them in Settings → Permissions: {}",
+        found.join("; ")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
+    use imperium_api::PermissionMode;
+    use imperium_policy::permissions::{CallKind, Decision, Refusal, decide_call};
+
+    /// A woken turn asks for every edit and command, whatever the session's mode and allow
+    /// rules say, and `plan` stays `plan`.
+    #[test]
+    fn a_capped_turn_asks_for_edits_and_commands_and_plan_stays_plan() {
+        for original in [
+            PermissionMode::Ask,
+            PermissionMode::Default,
+            PermissionMode::Auto,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Full,
+        ] {
+            let mode = capped_mode(original);
+            assert_eq!(mode, PermissionMode::Ask, "{original:?}");
+            for kind in [
+                CallKind::Edit,
+                CallKind::Execute,
+                CallKind::Other { asks: true },
+            ] {
+                for rule in [None, Some(RuleAction::Allow)] {
+                    assert_eq!(
+                        decide_call(mode, kind, rule, false),
+                        Decision::Ask { sticky: false },
+                        "{original:?} {kind:?} {rule:?}"
+                    );
+                }
+                // A deny rule still refuses, and the floor still asks.
+                assert_eq!(
+                    decide_call(mode, kind, Some(RuleAction::Deny), false),
+                    Decision::Refuse(Refusal::Rule)
+                );
+            }
+            assert_eq!(
+                decide_call(mode, CallKind::Read, None, false),
+                Decision::Run
+            );
+        }
+        let plan = capped_mode(PermissionMode::Plan);
+        assert_eq!(plan, PermissionMode::Plan);
+        assert_eq!(
+            decide_call(plan, CallKind::Edit, Some(RuleAction::Allow), false),
+            Decision::Refuse(Refusal::Plan)
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -571,7 +747,7 @@ mod tests {
                 rule(" cargo test ", wire::RuleAction::Deny),
             ],
         };
-        let clean = checked(&set).unwrap();
+        let clean = checked(&set, &[]).unwrap();
         assert_eq!(clean.grants.len(), 1);
         assert_eq!(clean.grants[0].path, "~/.cargo");
         assert_eq!(
@@ -585,7 +761,28 @@ mod tests {
             }],
             rules: Vec::new(),
         };
-        assert!(checked(&bad).is_err());
+        assert!(checked(&bad, &[]).is_err());
+
+        // A new allow rule that would run any code is refused with the reason; one already
+        // saved is kept, so the rest of the set can still change.
+        let broad = wire::PermissionSet {
+            grants: Vec::new(),
+            rules: vec![
+                rule("python", wire::RuleAction::Allow),
+                rule("git status", wire::RuleAction::Allow),
+            ],
+        };
+        let error = checked(&broad, &[]).unwrap_err();
+        assert!(error.contains("run_command python"), "{error}");
+        let every = wire::PermissionSet {
+            grants: Vec::new(),
+            rules: vec![rule("", wire::RuleAction::Allow)],
+        };
+        assert!(checked(&every, &[]).is_err());
+        let kept = checked(&broad, &[rule(" python ", wire::RuleAction::Allow)]).unwrap();
+        assert_eq!(kept.rules.len(), 2);
+        // Saved as a deny, it is new as an allow.
+        assert!(checked(&broad, &[rule("python", wire::RuleAction::Deny)]).is_err());
     }
 
     #[test]
@@ -677,7 +874,7 @@ mod tests {
             action: wire::RuleAction::Deny,
         }];
         let session = store.for_session(Some(("env1", &saved)));
-        let target = imperium_tools::permissions::Target::Command("make all".into());
+        let target = imperium_policy::permissions::Target::Command("make all".into());
         assert_eq!(
             session.evaluate("run_command", &target),
             Some(RuleAction::Deny)
@@ -706,6 +903,56 @@ mod tests {
         assert_eq!(
             session.evaluate("run_command", &target),
             Some(RuleAction::Deny)
+        );
+    }
+
+    #[test]
+    fn saved_rules_that_run_any_code_are_named_with_their_file() {
+        let rule = |tool: &str, pattern: &str, action: RuleAction| PermissionRule {
+            tool: tool.into(),
+            pattern: pattern.into(),
+            action,
+        };
+        let global = [
+            rule("run_command", "python", RuleAction::Allow),
+            rule("run_command", "cargo test", RuleAction::Allow),
+            rule("run_command", "bash", RuleAction::Deny),
+        ];
+        let env: imperium_protocol::methods::EnvironmentInfo =
+            serde_json::from_value(serde_json::json!({
+                "id": "e1",
+                "name": "Work",
+                "folders": [],
+                "permissions": {"rules": [
+                    {"tool": "run_command", "pattern": "sudo bash", "action": "allow"},
+                    {"tool": "run_command", "pattern": "git status", "action": "allow"},
+                ]},
+            }))
+            .unwrap();
+        let notice = super::over_broad_rules_notice(
+            &global,
+            Path::new("/cfg/config.toml"),
+            &[env],
+            Path::new("/data/environments.json"),
+        )
+        .expect("a notice");
+        assert!(notice.starts_with(RULES_NOT_APPLIED), "{notice}");
+        assert!(notice.contains("ask instead"), "{notice}");
+        assert!(notice.contains("`run_command python` in "), "{notice}");
+        assert!(notice.contains("config.toml"), "{notice}");
+        assert!(notice.contains("`run_command sudo bash` in "), "{notice}");
+        assert!(
+            notice.contains("environments.json (environment Work)"),
+            "{notice}"
+        );
+        assert!(
+            !notice.contains("cargo test") && !notice.contains("git status"),
+            "{notice}"
+        );
+        // Nothing to say: no notice.
+        assert!(
+            super::over_broad_rules_notice(&global[1..], Path::new("c"), &[], Path::new("e"))
+                .is_none()
         );
     }
 }

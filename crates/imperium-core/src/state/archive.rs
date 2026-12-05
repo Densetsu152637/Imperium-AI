@@ -19,7 +19,7 @@ use imperium_protocol::methods::{SESSION_UPDATED, SessionSummary};
 use imperium_protocol::session::{AgentEvent, ROOT_AGENT, SessionEvent, SessionStatus};
 use serde_json::Value;
 
-use super::{CreateError, DaemonState};
+use super::{CreateError, DaemonState, write_meta};
 
 /// How often the daemon looks for sessions idle long enough to archive.
 const IDLE_CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
@@ -116,6 +116,17 @@ impl DaemonState {
             comparison_id: meta["comparison_id"].as_str().map(str::to_string),
             read_only: meta["read_only"] == true,
             started_by: serde_json::from_value(meta["started_by"].clone()).ok(),
+            pull_request_url: meta["pull_request_url"].as_str().map(str::to_string),
+            capped: meta["capped"].as_bool().filter(|capped| *capped),
+            // Its placement may be gone while it is archived: its recorded environment and
+            // starter count too, so the client unarchives it on the user's own connection
+            // whenever the daemon might ask for that.
+            reaches_further: self.session_reaches_further(id)
+                || meta["started_by"].is_object()
+                || meta["environment_id"]
+                    .as_str()
+                    .and_then(|env| self.environments().get(env))
+                    .is_some_and(|env| crate::rpc::widening_permissions(&env.permissions)),
         };
         self.archived_map().insert(id.to_string(), summary);
     }
@@ -171,6 +182,11 @@ impl DaemonState {
         Some((title, self.archived_history(id)?))
     }
 
+    /// Whether the session is archived.
+    pub(crate) fn is_archived(&self, id: &str) -> bool {
+        self.archived_map().contains_key(id)
+    }
+
     /// Archives a running session: records it, stops it, and tells every client. Archiving an
     /// archived session changes nothing.
     pub fn archive(&self, id: &str) -> Result<SessionSummary, ArchiveError> {
@@ -192,11 +208,17 @@ impl DaemonState {
         let path = self.meta_path(id);
         if let Some(mut meta) = read_meta(&path) {
             if let Some(fields) = meta.as_object_mut() {
-                for key in ["archived", "archived_at", "status", "status_detail"] {
+                for key in [
+                    "archived",
+                    "archived_at",
+                    "status",
+                    "status_detail",
+                    "pull_request_url",
+                ] {
                     fields.remove(key);
                 }
             }
-            if let Err(error) = std::fs::write(&path, meta.to_string()) {
+            if let Err(error) = write_meta(&path, &meta.to_string()) {
                 tracing::warn!(session = %id, %error, "could not unarchive the session's metadata");
             }
         }
@@ -247,15 +269,24 @@ impl DaemonState {
         meta["isolation"] = summary.isolation.clone().into();
         meta["status"] = serde_json::to_value(summary.status).unwrap_or(Value::Null);
         meta["status_detail"] = summary.status_detail.clone().into();
-        std::fs::write(&path, meta.to_string())?;
+        // The archived row keeps the link; the binding itself ends, so unarchiving does not
+        // poll a pull request that is over.
+        if let Some(fields) = meta.as_object_mut() {
+            fields.remove("pull_request");
+        }
+        meta["pull_request_url"] = summary.pull_request_url.clone().into();
+        write_meta(&path, &meta.to_string())?;
         session.stop_processes();
         // Dropping the daemon's handle stops the session once its current step ends.
         self.sessions
             .lock()
             .expect("session map lock is never poisoned by a panic while held")
             .remove(id);
+        // After the session left the map: a terminal still starting then sees it gone (see
+        // `open_terminal`).
+        self.end_session_terminals(id);
         self.forget_browser(id);
-        super::lock_watches(&self.watches).remove(id);
+        self.pr_monitor().forget(self, id);
         self.placements
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -291,11 +322,17 @@ impl DaemonState {
             return Err(ArchiveError::NotFound(id.to_string()));
         };
         if let Some(fields) = meta.as_object_mut() {
-            for key in ["archived", "archived_at", "status", "status_detail"] {
+            for key in [
+                "archived",
+                "archived_at",
+                "status",
+                "status_detail",
+                "pull_request_url",
+            ] {
                 fields.remove(key);
             }
         }
-        if let Err(error) = std::fs::write(&path, meta.to_string()) {
+        if let Err(error) = write_meta(&path, &meta.to_string()) {
             restore(self);
             return Err(error.into());
         }
@@ -308,7 +345,7 @@ impl DaemonState {
             Err(error) => {
                 meta["archived"] = Value::Bool(true);
                 meta["archived_at"] = archived.archived_at.into();
-                let _ = std::fs::write(&path, meta.to_string());
+                let _ = write_meta(&path, &meta.to_string());
                 restore(self);
                 Err(error.into())
             }
@@ -384,6 +421,23 @@ impl DaemonState {
                 tokio::time::sleep(IDLE_CHECK_EVERY).await;
             }
         });
+    }
+
+    /// Whether a turn in session `id` runs with more than a plain session's rights: a
+    /// persistent agent's or a project agent's session (it runs on its own, under the agent's
+    /// profile), one bound to an agent, or one in an environment whose own permissions allow
+    /// more (a path grant or an allow rule). Starting or steering a turn in it is the user's own
+    /// call ([`crate::rpc`]'s widening gate).
+    pub(crate) fn session_reaches_further(&self, id: &str) -> bool {
+        let placement = self.placement(id);
+        placement.persistent
+            || placement.project_agent
+            || placement.agent_id.is_some()
+            || placement
+                .environment_id
+                .as_deref()
+                .and_then(|env| self.environments().get(env))
+                .is_some_and(|env| crate::rpc::widening_permissions(&env.permissions))
     }
 
     pub(super) fn placement(&self, id: &str) -> super::Placement {

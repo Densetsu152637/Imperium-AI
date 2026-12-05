@@ -1,11 +1,11 @@
 // The floating *Jump to latest* button over a transcript the reader has scrolled up in
-// (roadmap item 20; see `useFollowScroll`). It marks new output with a count of new items, or a
+// (see `useFollowScroll`). It marks new output with a count of new items, or a
 // dot when only streamed text arrived.
 
 import { ArrowDown } from "lucide-react";
 
-import { jumpLabel } from "../follow";
-import type { FollowScroll } from "../useFollowScroll";
+import { jumpLabel } from "../sessions/follow";
+import type { FollowScroll } from "../sessions/useFollowScroll";
 
 export function JumpToLatest({ follow }: { follow: FollowScroll }) {
   if (!follow.showJump) return null;

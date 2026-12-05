@@ -14,6 +14,16 @@ pub type Stream = UnixStream;
 const DIRECTORY: &str = "ipc";
 const SOCKET: &str = "daemon.sock";
 
+/// The process id of the other end of an accepted connection, as the operating system reports
+/// it (`SO_PEERCRED`); `None` when it cannot say.
+pub fn peer_pid(stream: &Stream) -> Option<u32> {
+    stream
+        .peer_cred()
+        .ok()
+        .and_then(|credentials| credentials.pid())
+        .and_then(|pid| u32::try_from(pid).ok())
+}
+
 /// A listening socket at `<data>/ipc/daemon.sock`. The file is removed when this is dropped.
 #[derive(Debug)]
 pub struct Listener {
@@ -117,6 +127,13 @@ mod tests {
 
         drop(server.await.unwrap());
         assert!(!Path::new(&address).exists());
+    }
+
+    #[test]
+    fn a_plain_file_where_the_folder_belongs_is_an_error_not_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(DIRECTORY), b"not a folder").unwrap();
+        assert!(Listener::bind(dir.path()).is_err());
     }
 
     #[tokio::test]

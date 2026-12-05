@@ -118,6 +118,7 @@ async fn agents_call_mcp_tools_with_approval_rules() {
                 },
                 allow: vec!["lookup".into()],
                 timeout: Duration::from_secs(5),
+                sampling: false,
             },
             ServerSpec {
                 name: "missing".into(),
@@ -129,6 +130,7 @@ async fn agents_call_mcp_tools_with_approval_rules() {
                 },
                 allow: Vec::new(),
                 timeout: Duration::from_secs(5),
+                sampling: false,
             },
         ]))],
         notices: vec!["hello from the daemon".into()],
@@ -148,8 +150,13 @@ async fn agents_call_mcp_tools_with_approval_rules() {
         budget_gate: None,
         auto_compact: false,
         auto_compact_at: None,
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: Default::default(),
         keep_agent_state: true,
         effort: Default::default(),
+        knowledge: Default::default(),
         journal_path: dir.path().join("journal.jsonl"),
     })
     .unwrap();

@@ -39,6 +39,27 @@ pub enum SessionEvent {
     },
     /// A fragment of the agent's reply.
     TextDelta { text: String },
+    /// A fragment of the model's reasoning, streamed as it thinks. It is for display only: a
+    /// client shows it behind a collapsed "Thinking" block, and nothing else reads it (it
+    /// never goes back to a model, into a summary, a title, memory, the search index or a
+    /// notification).
+    ThinkingDelta {
+        text: String,
+        /// When the fragment was produced, in milliseconds since the Unix epoch; a client
+        /// takes a run's start and, if the daemon died before `thinking_finished`, its end
+        /// from these. Absent from a client that does not send it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(as = "Option<f64>", optional)]
+        at_ms: Option<u64>,
+    },
+    /// The model stopped thinking: its reply began, or the call ended (with tool calls or
+    /// without a reply). One follows each run of `thinking_delta`s, so a turn can hold several
+    /// thinking blocks.
+    ThinkingFinished {
+        /// Time from the run's first fragment to its end.
+        #[ts(type = "number")]
+        duration_ms: u64,
+    },
     /// A tool call is about to run (after any approval).
     ToolStarted {
         call_id: String,
@@ -61,6 +82,12 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         suggested_rule: Option<crate::permissions::PermissionRule>,
+        /// The daemon says only the user may answer this request (an extension install or
+        /// removal, or a write to a project's extension files, judged on the path the call
+        /// resolves to): a harness or other agent-driven client must not. Absent for any other.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        user_only: Option<bool>,
     },
     /// A tool call finished, failed, or was denied. `output` is truncated for display.
     ToolFinished {
@@ -93,6 +120,11 @@ pub enum SessionEvent {
         /// Completion tokens per second after the first token (or over the whole call).
         tokens_per_sec: Option<f64>,
         cost_usd: Option<f64>,
+        /// The currency of `cost_usd` when the Imperium Cloud gateway charged it (`AUD` or
+        /// `USD`, the account's billing currency); absent for a cost priced locally, which is in
+        /// US dollars. The amount is the gateway's charge, not a conversion.
+        #[serde(default)]
+        cost_currency: Option<String>,
     },
     /// What the model read on the call just completed, by category, from the request exactly as
     /// sent; follows that call's `model_call_completed`. When the provider reported
@@ -113,6 +145,23 @@ pub enum SessionEvent {
         /// Prompt tokens served from the provider's cache.
         #[ts(type = "number")]
         cached_tokens: u64,
+        /// The context window the model table's row sets for the model (its `context_window`),
+        /// the most the view shows the context filling to. Absent when the row sets none; a
+        /// client then falls back to `context_window`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(as = "Option<f64>", optional)]
+        configured_window: Option<u64>,
+        /// Tokens held back for the reply: the `max_tokens` the call was sent with. Absent when
+        /// the call set no cap (hosted models usually set none).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(as = "Option<f64>", optional)]
+        reserved_output_tokens: Option<u64>,
+        /// Tokens of context a local server holds for this agent (its slot's `n_ctx`, within
+        /// the `--ctx-size` pool), used or not. Absent for hosted models and when the server
+        /// reported none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(as = "Option<f64>", optional)]
+        allocated_context: Option<u64>,
     },
     /// The agent replaced its plan.
     PlanUpdated { plan: Plan },
@@ -206,12 +255,28 @@ pub enum SessionEvent {
         #[ts(as = "Option<Vec<String>>", optional)]
         tools: Vec<String>,
     },
+    /// With reactive tool loading on, the agent looked up tools it is not offered directly
+    /// (`via: search`: a `tool_search` result showed their parameters) or ran one through
+    /// `call_tool` (`via: call`). Reported once per tool and agent; only names, never the
+    /// schemas, which are outside text.
+    ToolsLoaded {
+        names: Vec<String>,
+        via: ToolLoadVia,
+    },
     /// The agent's browser after an action: page, title, and a JPEG screenshot (base64), so
-    /// clients can mirror it.
+    /// clients can mirror it. `tab` is the tab the page belongs to and `tabs` lists every open
+    /// tab, so a client keeps one mirror per tab; both are absent from a daemon older than
+    /// protocol 0.35.
     BrowserView {
         url: String,
         title: String,
         screenshot: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        tab: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<crate::methods::BrowserTab>>", optional)]
+        tabs: Vec<crate::methods::BrowserTab>,
     },
     /// Who drives the session's browser changed: the user took it over (`user` true; the
     /// agent's browser tools are refused meanwhile) or gave it back.
@@ -382,6 +447,41 @@ pub enum SessionEvent {
     /// For the root this can come before the turn's `turn_started`, since a message is fitted
     /// before it is added.
     CompactionStarted { model: String },
+    /// An agent became a knowledge agent (with its card), the card changed (a question was
+    /// asked or answered, its sources went stale), or it was retired (`retired`, no card).
+    /// Emitted under the knowledge agent's id; a replayed journal rebuilds the cards from these.
+    KnowledgeChanged {
+        agent_id: String,
+        card: Option<Box<KnowledgeCard>>,
+        retired: bool,
+    },
+    /// An agent asked a knowledge agent a question (`ask_agent`). `text` is clipped to 2,000
+    /// characters. Emitted under the asker's id.
+    QuestionAsked {
+        question_id: String,
+        from: String,
+        to: String,
+        text: String,
+        #[ts(type = "number")]
+        at_ms: u64,
+    },
+    /// A question ended. `answer` is clipped to 2,000 characters (the asker got the whole
+    /// reply, up to 8,000); `usage` and `cost_usd` are what answering cost the knowledge agent,
+    /// and `cached_ratio` the share of the prompt the provider or runtime reported as cached.
+    /// Emitted under the asker's id.
+    QuestionAnswered {
+        question_id: String,
+        outcome: QuestionOutcome,
+        answer: String,
+        degraded: bool,
+        untrusted_web: bool,
+        untrusted_tools: bool,
+        usage: TokenUsage,
+        cost_usd: Option<f64>,
+        cached_ratio: Option<f64>,
+        #[ts(type = "number")]
+        at_ms: u64,
+    },
 }
 
 /// A message waiting for an agent.
@@ -528,6 +628,17 @@ pub enum ExtensionKind {
     Plugin,
 }
 
+/// How a `tools_loaded` event came about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ToolLoadVia {
+    /// A `tool_search` result showed the tools' parameters.
+    Search,
+    /// The tools were run through `call_tool`.
+    Call,
+}
+
 /// How a context breakdown was counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -598,6 +709,110 @@ pub struct AgentSummary {
     /// When its state last changed, in milliseconds since the Unix epoch.
     #[ts(type = "number")]
     pub updated_at_ms: u64,
+    // Set while the agent is kept as a knowledge agent (protocol 0.38).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub knowledge: Option<KnowledgeCard>,
+}
+
+// A knowledge agent's card (docs/21-knowledge-agents.md): an idle subagent kept so other agents
+// can ask it questions instead of reading what it read again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct KnowledgeCard {
+    pub agent_id: String,
+    pub title: String,
+    pub model: String,
+    pub local: bool,
+    // What the promoter said it knows about.
+    pub topic: String,
+    // What the agent read, newest first, at most 50; `more_sources` counts the rest.
+    pub sources: Vec<KnowledgeSource>,
+    pub more_sources: u32,
+    pub untrusted: KnowledgeUntrusted,
+    // The kept conversation's size and the model's window, in tokens.
+    #[ts(type = "number")]
+    pub context_tokens: u64,
+    #[ts(type = "number | null")]
+    pub context_window: Option<u64>,
+    // What one question is expected to cost; absent when it cannot be told.
+    pub est_question_cost: Option<QuestionCost>,
+    // The share of the latest fork's prompt that was reported as cached.
+    pub last_cached_ratio: Option<f64>,
+    // Answers given so far, and what they cost.
+    pub questions: u32,
+    pub usage: TokenUsage,
+    pub cost_usd: Option<f64>,
+    pub status: KnowledgeStatus,
+    // Questions waiting for a free answer slot.
+    pub queued: u32,
+    // The share of the file sources that changed since they were read.
+    pub stale_fraction: f64,
+}
+
+// One thing a knowledge agent read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct KnowledgeSource {
+    pub kind: KnowledgeSourceKind,
+    // A path, a search pattern, or a URL.
+    pub target: String,
+    // For a file: its size and modified time when it was read.
+    #[ts(type = "number | null")]
+    pub size: Option<u64>,
+    #[ts(type = "number | null")]
+    pub modified_ms: Option<u64>,
+    // The file changed since it was read (checked at each question).
+    pub stale: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum KnowledgeSourceKind {
+    File,
+    Dir,
+    Search,
+    Url,
+}
+
+// Where outside material may be in a knowledge agent's context: `web` for web search and fetch
+// results (or a browser tool's), `tools` for MCP and plugin tool results.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct KnowledgeUntrusted {
+    pub web: bool,
+    pub tools: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct QuestionCost {
+    #[ts(type = "number")]
+    pub tokens: u64,
+    pub cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum KnowledgeStatus {
+    Ready,
+    // Forks are answering questions.
+    Answering,
+    // Resumed for more work: questions wait until its turn finishes.
+    Busy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum QuestionOutcome {
+    Answered,
+    Timeout,
+    Cancelled,
+    Refused,
+    Failed,
 }
 
 /// A goal and the steps toward it, kept by an agent with the `update_plan` tool.
@@ -736,6 +951,7 @@ mod tests {
             tool: "write_file".into(),
             summary: "write a.txt".into(),
             suggested_rule: None,
+            user_only: None,
         };
         assert_eq!(
             serde_json::to_value(&event).unwrap(),
@@ -750,7 +966,12 @@ mod tests {
                 pattern: "cargo test".into(),
                 action: crate::permissions::RuleAction::Allow,
             }),
+            user_only: Some(true),
         };
+        assert_eq!(
+            serde_json::to_value(&suggested).unwrap()["user_only"],
+            json!(true)
+        );
         assert_eq!(
             serde_json::to_value(&suggested).unwrap()["suggested_rule"],
             json!({"tool":"run_command","pattern":"cargo test","action":"allow"})
@@ -814,12 +1035,71 @@ mod tests {
             }],
             prompt_tokens: None,
             cached_tokens: 0,
+            configured_window: None,
+            reserved_output_tokens: None,
+            allocated_context: None,
         };
         let value = serde_json::to_value(&event).unwrap();
         assert_eq!(value["type"], "context_breakdown");
         assert_eq!(value["method"], "exact");
         assert_eq!(value["categories"][0]["tokens"], -3);
         assert_eq!(value["prompt_tokens"], serde_json::Value::Null);
+        // The allocation fields are left out when unknown, so an older client sees the old event.
+        for key in [
+            "configured_window",
+            "reserved_output_tokens",
+            "allocated_context",
+        ] {
+            assert!(value.get(key).is_none(), "{key} is omitted when absent");
+        }
+    }
+
+    #[test]
+    fn context_breakdowns_carry_the_allocation_and_read_without_it() {
+        let event = SessionEvent::ContextBreakdown {
+            model: "llamacpp:q".into(),
+            context_window: Some(8192),
+            method: TokenCountMethod::Exact,
+            categories: Vec::new(),
+            prompt_tokens: Some(1200),
+            cached_tokens: 0,
+            configured_window: Some(32768),
+            reserved_output_tokens: Some(2048),
+            allocated_context: Some(8192),
+        };
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["configured_window"], 32768);
+        assert_eq!(value["reserved_output_tokens"], 2048);
+        assert_eq!(value["allocated_context"], 8192);
+        assert_eq!(
+            serde_json::from_value::<SessionEvent>(value).unwrap(),
+            event
+        );
+
+        // An event journaled by a daemon before 0.69 has none of the three.
+        let old = serde_json::json!({
+            "type": "context_breakdown",
+            "model": "m",
+            "context_window": null,
+            "method": "estimated",
+            "categories": [],
+            "prompt_tokens": null,
+            "cached_tokens": 0,
+        });
+        let read: SessionEvent = serde_json::from_value(old).unwrap();
+        let SessionEvent::ContextBreakdown {
+            configured_window,
+            reserved_output_tokens,
+            allocated_context,
+            ..
+        } = read
+        else {
+            panic!("a context breakdown");
+        };
+        assert_eq!(
+            (configured_window, reserved_output_tokens, allocated_context),
+            (None, None, None)
+        );
     }
 }
 

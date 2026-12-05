@@ -1,0 +1,1064 @@
+use imperium_protocol::jsonrpc::server_features;
+
+use super::pull_requests::forbidden;
+
+use super::*;
+
+impl Connection {
+    /// The `sessions` methods: `None` for a method of another group.
+    pub(super) fn dispatch_sessions(
+        &mut self,
+        c: &mut Dispatch<'_>,
+    ) -> Option<Result<Value, ErrorObject>> {
+        Some(match c.method {
+            SessionCreate::NAME => call::<SessionCreate>(c.params.take(), |params| {
+                let (result, events) = self.create_session(params)?;
+                *c.subscription = Some(Subscription {
+                    session_id: result.session_id.clone(),
+                    events,
+                });
+                Ok(result)
+            }),
+            SessionEvalCreate::NAME => call::<SessionEvalCreate>(c.params.take(), |params| {
+                let (result, events) = self.create_eval_session(params)?;
+                self.eval_sessions.add(&self.state, &result.session_id);
+                *c.subscription = Some(Subscription {
+                    session_id: result.session_id.clone(),
+                    events,
+                });
+                Ok(result)
+            }),
+            SessionEvalResult::NAME => {
+                call::<SessionEvalResult>(c.params.take(), |params: SessionEvalResultParams| {
+                    self.eval_forbidden()?;
+                    let run = self.state.eval_run(&params.session_id).ok_or_else(|| {
+                        ErrorObject::new(
+                            codes::INVALID_PARAMS,
+                            format!("{} is not an evaluation session", params.session_id),
+                        )
+                    })?;
+                    let session = self.session(&params.session_id)?;
+                    Ok(run.result(session.project_dir()))
+                })
+            }
+            SessionPromptPreview::NAME => call_later::<SessionPromptPreview, _>(
+                c.params.take(),
+                c.later,
+                |params: SessionEvalCreateParams| {
+                    let state = Arc::clone(&self.state);
+                    let owner = Arc::clone(&self.eval_sessions);
+                    let forbidden = self.eval_forbidden().err();
+                    async move {
+                        if let Some(error) = forbidden {
+                            return Err(error);
+                        }
+                        let prepared = crate::eval::Prepared::new(&params.options, true)
+                            .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))?;
+                        state
+                            .prompt_preview(
+                                params.environment_id.as_deref(),
+                                params.project_dir.as_deref(),
+                                Arc::new(prepared),
+                                &owner,
+                            )
+                            .await
+                            .map_err(|message| ErrorObject::new(codes::INTERNAL_ERROR, message))
+                    }
+                },
+            ),
+            SessionControl::NAME => {
+                call_later::<SessionControl, _>(c.params.take(), c.later, |params| {
+                    // A session's permission mode says what it may do without asking: changing
+                    // it (to `full`, say) is the user's own call. The other actions stay open.
+                    let admitted = match params.action.as_str() {
+                        "set_permission_mode" => {
+                            self.user_only_widening(false, "change a session's permission mode")
+                        }
+                        // Resuming starts the session's turns again, as a message would.
+                        "resume" | "resume_now" | "unarchive" => {
+                            self.steering_gate(&params.session_id, "resume this session")
+                        }
+                        _ => Ok(()),
+                    };
+                    let work = self.control(params);
+                    async move {
+                        admitted?;
+                        work.await
+                    }
+                })
+            }
+            SessionList::NAME => call::<SessionList>(c.params.take(), |_: SessionListParams| {
+                // Running sessions, then archived ones (marked `archived`).
+                let mut sessions: Vec<_> = self
+                    .state
+                    .sessions()
+                    .iter()
+                    // An evaluation session belongs to the connection that made it.
+                    .filter(|session| self.state.eval_run(session.id()).is_none())
+                    .map(|session| self.state.summary(session))
+                    .collect();
+                sessions.extend(self.state.archived_sessions());
+                Ok(SessionListResult { sessions })
+            }),
+            SessionExport::NAME => call_later::<SessionExport, _>(
+                c.params.take(),
+                c.later,
+                |params: SessionExportParams| {
+                    let state = Arc::clone(&self.state);
+                    async move { blocking(move || crate::export::export(&state, &params)).await }
+                },
+            ),
+            SessionSearch::NAME => call_later::<SessionSearch, _>(
+                c.params.take(),
+                c.later,
+                |params: SessionSearchParams| {
+                    let state = Arc::clone(&self.state);
+                    async move {
+                        state
+                            .search_sessions(params)
+                            .await
+                            .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
+                    }
+                },
+            ),
+            SessionSubscribe::NAME => {
+                call::<SessionSubscribe>(c.params.take(), |params: SessionSubscribeParams| {
+                    // An archived session's history comes from its journal; nothing follows.
+                    if let Some(history) = self.state.archived_history(&params.session_id) {
+                        return Ok(SessionSubscribeResult { history });
+                    }
+                    let (history, events) =
+                        self.session(&params.session_id)?.subscribe_with_history();
+                    *c.subscription = Some(Subscription {
+                        session_id: params.session_id,
+                        events,
+                    });
+                    Ok(SessionSubscribeResult { history })
+                })
+            }
+            SessionSend::NAME => {
+                call::<SessionSend>(c.params.take(), |params| self.send_message(params))
+            }
+            SessionAttach::NAME => {
+                call_later::<SessionAttach, _>(c.params.take(), c.later, |params| {
+                    let state = Arc::clone(&self.state);
+                    let session = self.session(&params.session_id);
+                    async move {
+                        let session = session?;
+                        crate::attachments::attach(&state, &session, params).await
+                    }
+                })
+            }
+            SessionFiles::NAME => {
+                call_later::<SessionFiles, _>(c.params.take(), c.later, |params| {
+                    let session = self.session(&params.session_id);
+                    async move {
+                        let session = session?;
+                        crate::attachments::files(&session, params).await
+                    }
+                })
+            }
+            // `session.init` is what `session.builtin` does for `init`, kept for older clients.
+            SessionInit::NAME => call::<SessionInit>(c.params.take(), |params| {
+                self.send_builtin(
+                    params.session_id,
+                    BuiltinCommand::Init,
+                    params.guidance.as_deref().unwrap_or_default(),
+                    params.confirm_budget,
+                )
+            }),
+            SessionBuiltin::NAME => call::<SessionBuiltin>(c.params.take(), |params| {
+                self.send_builtin(
+                    params.session_id,
+                    params.command,
+                    params.args.as_deref().unwrap_or_default(),
+                    params.confirm_budget,
+                )
+            }),
+            VoiceTranscribe::NAME => {
+                call_later::<VoiceTranscribe, _>(c.params.take(), c.later, |params| {
+                    crate::attachments::transcribe(Arc::clone(&self.state), params)
+                })
+            }
+            SessionQueue::NAME => {
+                call::<SessionQueue>(c.params.take(), |params: SessionQueueParams| {
+                    self.queue(params)
+                })
+            }
+            SessionAgents::NAME => {
+                call::<SessionAgents>(c.params.take(), |params: SessionAgentsParams| {
+                    Ok(SessionAgentsResult {
+                        agents: self.session(&params.session_id)?.agents(),
+                    })
+                })
+            }
+            SessionAgentResume::NAME => {
+                call::<SessionAgentResume>(c.params.take(), |params: SessionAgentResumeParams| {
+                    self.steering_gate(&params.session_id, "give a subagent a follow-up")?;
+                    let model = self
+                        .session(&params.session_id)?
+                        .resume_agent(&params.agent_id, params.text)
+                        .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))?;
+                    Ok(SessionAgentResumeResult {
+                        agent_id: params.agent_id,
+                        model,
+                    })
+                })
+            }
+            SessionCheckpoints::NAME => call_later::<SessionCheckpoints, _>(
+                c.params.take(),
+                c.later,
+                |params: SessionCheckpointsParams| {
+                    let state = Arc::clone(&self.state);
+                    async move {
+                        blocking(move || crate::checkpoints::list(&state, &params.session_id)).await
+                    }
+                },
+            ),
+            SessionRewind::NAME => call_later::<SessionRewind, _>(
+                c.params.take(),
+                c.later,
+                |params: SessionRewindParams| {
+                    let state = Arc::clone(&self.state);
+                    async move { blocking(move || crate::checkpoints::rewind(&state, &params)).await }
+                },
+            ),
+            SessionBranch::NAME => call_later::<SessionBranch, _>(
+                c.params.take(),
+                c.later,
+                |params: SessionBranchParams| {
+                    let state = Arc::clone(&self.state);
+                    async move { blocking(move || state.branch(&params)).await }
+                },
+            ),
+            SessionCompare::NAME => call_later::<SessionCompare, _>(
+                c.params.take(),
+                c.later,
+                |params: SessionCompareParams| {
+                    // Each branch copies the session's environment, agent and starter, and gets
+                    // the message: a turn there is the user's own as in the session itself.
+                    let admitted =
+                        self.steering_gate(&params.session_id, "compare in this session");
+                    let state = Arc::clone(&self.state);
+                    async move {
+                        admitted?;
+                        state
+                            .compare(params)
+                            .await
+                            .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
+                    }
+                },
+            ),
+            SessionComparePick::NAME => {
+                call::<SessionComparePick>(c.params.take(), |params: SessionComparePickParams| {
+                    self.state
+                        .compare_pick(&params)
+                        .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
+                })
+            }
+            SessionReview::NAME => call_later::<SessionReview, _>(
+                c.params.take(),
+                c.later,
+                |params: SessionReviewParams| {
+                    let state = Arc::clone(&self.state);
+                    async move { blocking(move || crate::review::review(&state, &params)).await }
+                },
+            ),
+            SessionReviewHunk::NAME => call_later::<SessionReviewHunk, _>(
+                c.params.take(),
+                c.later,
+                |params: SessionReviewHunkParams| {
+                    let state = Arc::clone(&self.state);
+                    async move { blocking(move || crate::review::act_on_hunk(&state, &params)).await }
+                },
+            ),
+            SessionReviewCommit::NAME => call_later::<SessionReviewCommit, _>(
+                c.params.take(),
+                c.later,
+                |params: SessionReviewCommitParams| {
+                    let admitted = self.review_confirmation_gate(
+                        params.confirmed,
+                        &params.session_id,
+                        crate::review::COMMIT_TOOL,
+                        "confirm a commit",
+                    );
+                    let state = Arc::clone(&self.state);
+                    async move {
+                        admitted?;
+                        blocking(move || crate::review::commit(&state, &params)).await
+                    }
+                },
+            ),
+            SessionReviewPullRequest::NAME => call_later::<SessionReviewPullRequest, _>(
+                c.params.take(),
+                c.later,
+                |params: SessionReviewPullRequestParams| {
+                    let admitted = self.review_confirmation_gate(
+                        params.confirmed,
+                        &params.session_id,
+                        crate::review::PULL_REQUEST_TOOL,
+                        "confirm a pull request",
+                    );
+                    let state = Arc::clone(&self.state);
+                    let runtime = tokio::runtime::Handle::current();
+                    async move {
+                        admitted?;
+                        blocking(move || {
+                            // A push to a branch with a pull request bound turns its auto-merge
+                            // off first; if that cannot be done, nothing is pushed.
+                            let before_push = |branch: &str| {
+                                runtime.block_on(state.pr_monitor().disable_before_branch_push(
+                                    &state,
+                                    &params.session_id,
+                                    branch,
+                                ))
+                            };
+                            crate::review::pull_request(&state, &params, &before_push)
+                        })
+                        .await
+                    }
+                },
+            ),
+            SessionAgentAsk::NAME => call_later::<SessionAgentAsk, _>(
+                c.params.take(),
+                c.later,
+                |params: SessionAgentAskParams| {
+                    let admitted = self.steering_gate(&params.session_id, "ask an agent");
+                    let session = admitted.and_then(|()| self.session(&params.session_id));
+                    async move {
+                        let answer = session?
+                            .ask_knowledge(&params.agent_id, &params.question, params.timeout_s)
+                            .await
+                            .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))?;
+                        Ok(SessionAgentAskResult {
+                            question_id: answer.question_id,
+                            outcome: answer.outcome,
+                            answer: answer.answer,
+                            degraded: answer.degraded,
+                            untrusted_web: answer.untrusted_web,
+                            untrusted_tools: answer.untrusted_tools,
+                        })
+                    }
+                },
+            ),
+            SessionAgentKnowledge::NAME => call::<SessionAgentKnowledge>(
+                c.params.take(),
+                |params: SessionAgentKnowledgeParams| {
+                    let card = self
+                        .session(&params.session_id)?
+                        .agent_knowledge(&params.agent_id, params.topic.as_deref(), params.retire)
+                        .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))?;
+                    Ok(SessionAgentKnowledgeResult {
+                        agent_id: params.agent_id,
+                        card,
+                    })
+                },
+            ),
+            SessionAgentCancel::NAME => {
+                call::<SessionAgentCancel>(c.params.take(), |params: SessionAgentCancelParams| {
+                    self.session(&params.session_id)?
+                        .cancel_agent(&params.agent_id)
+                        .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))?;
+                    Ok(SessionAgentCancelResult {})
+                })
+            }
+            // The user's takeover of the signed-in browser: the desktop app's alone (see
+            // `Connection::browser_takeover_gate`). The agents' own browser tools run in the
+            // daemon and never come through here.
+            // The gate is checked once the params are known to be well formed, so a malformed
+            // call is told so whoever sends it; nothing runs before the gate passes.
+            SessionBrowserControl::NAME => {
+                call_later::<SessionBrowserControl, _>(c.params.take(), c.later, |params| {
+                    let gate = self.browser_takeover_gate();
+                    let state = Arc::clone(&self.state);
+                    async move {
+                        gate?;
+                        crate::browser_control::control(state, params).await
+                    }
+                })
+            }
+            SessionBrowserAct::NAME => {
+                call_later::<SessionBrowserAct, _>(c.params.take(), c.later, |params| {
+                    let gate = self.browser_takeover_gate();
+                    let state = Arc::clone(&self.state);
+                    async move {
+                        gate?;
+                        crate::browser_control::act(state, params).await
+                    }
+                })
+            }
+            SessionSuggestionRespond::NAME => {
+                call_later::<SessionSuggestionRespond, _>(c.params.take(), c.later, |params| {
+                    crate::suggestions::respond(Arc::clone(&self.state), params)
+                })
+            }
+            // The user's own process only (see `Connection::delete_gate`): an agent's command, a
+            // mod, a phone or a plain token holder cannot delete sessions.
+            SessionDelete::NAME => {
+                call::<SessionDelete>(c.params.take(), |params: SessionDeleteParams| {
+                    if let Some((pid, accepted_at)) = self.delete_gate(&params.session_id)?
+                        && crate::peer::may_grant(&self.state, pid, accepted_at).is_err()
+                    {
+                        return Err(forbidden(NOT_A_USER));
+                    }
+                    self.state
+                        .delete_session(&params.session_id, params.remove_worktrees)
+                        .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
+                })
+            }
+            // The desktop app's alone (see `SessionErase`): refused on a server before any
+            // caller is looked at, then for every caller that is not the installed app.
+            SessionErase::NAME => call_later::<SessionErase, _>(
+                c.params.take(),
+                c.later,
+                |params: SessionEraseParams| {
+                    let state = Arc::clone(&self.state);
+                    let gate = self
+                        .refuse_on_server(server_features::SESSION_ERASE)
+                        .and_then(|()| {
+                            self.require_desktop_app_for("erase a session", "erase a session")
+                        });
+                    async move {
+                        gate?;
+                        state
+                            .erase_session(&params.session_id)
+                            .await
+                            .map(|()| Accepted {})
+                            .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
+                    }
+                },
+            ),
+            SessionAnswer::NAME => {
+                call::<SessionAnswer>(c.params.take(), |params: SessionAnswerParams| {
+                    // An agent's questions are answered by the user: a token holder answering
+                    // them (an agent's own command polling for them) could tell an agent "yes" to
+                    // anything it asked, a floor question included.
+                    self.user_only_widening(false, "answer an agent's questions")?;
+                    self.session(&params.session_id)?
+                        .answer(params.request_id, params.answers)
+                        .map_err(stopped)?;
+                    Ok(Accepted {})
+                })
+            }
+            SessionTools::NAME => call::<SessionTools>(c.params.take(), |_: SessionToolsParams| {
+                Ok(SessionToolsResult {
+                    tools: imperium_engine::bridge::tools()
+                        .into_iter()
+                        .map(|tool| BridgedToolInfo {
+                            name: tool.name,
+                            description: tool.description,
+                            parameters: tool.parameters,
+                            writes: tool.writes,
+                        })
+                        .collect(),
+                })
+            }),
+            SessionRunTool::NAME => {
+                call::<SessionRunTool>(c.params.take(), |params: SessionRunToolParams| {
+                    // Runs one of Imperium's tools in any session named, with writes when asked:
+                    // from a token holder that is not the user (an agent's command) it would run a
+                    // tool in another session's folders, past the caller's own profile and rules,
+                    // so only the user's own process (the `imperium mcp-serve --tools` bridge the
+                    // user runs) may.
+                    self.user_only_widening(false, "run a tool in a session")?;
+                    let arguments = match params.arguments {
+                        Value::Null => "{}".to_string(),
+                        arguments @ Value::Object(_) => arguments.to_string(),
+                        _ => {
+                            return Err(ErrorObject::new(
+                                codes::INVALID_PARAMS,
+                                "arguments must be an object",
+                            ));
+                        }
+                    };
+                    let call_id = self
+                        .session(&params.session_id)?
+                        .start_tool(&params.tool, arguments, params.allow_write)
+                        .map_err(|error| {
+                            ErrorObject::new(codes::INVALID_PARAMS, error.to_string())
+                        })?;
+                    Ok(SessionRunToolResult { call_id })
+                })
+            }
+            SessionToolResult::NAME => call_later::<SessionToolResult, _>(
+                c.params.take(),
+                c.later,
+                |params: SessionToolResultParams| {
+                    let session = self.session(&params.session_id);
+                    async move {
+                        let wait = std::time::Duration::from_millis(
+                            params.wait_ms.unwrap_or(0).min(TOOL_RESULT_WAIT_MS),
+                        );
+                        match session?.tool_result(&params.call_id, wait).await {
+                            imperium_engine::bridge::BridgeWait::Done(outcome) => {
+                                Ok(SessionToolResultResult {
+                                    done: true,
+                                    ok: outcome.ok,
+                                    output: outcome.output,
+                                })
+                            }
+                            imperium_engine::bridge::BridgeWait::Pending => {
+                                Ok(SessionToolResultResult {
+                                    done: false,
+                                    ok: false,
+                                    output: String::new(),
+                                })
+                            }
+                            imperium_engine::bridge::BridgeWait::Unknown => Err(ErrorObject::new(
+                                codes::INVALID_PARAMS,
+                                format!(
+                                    "no tool call {:?} in this session (or its result was                                          already collected)",
+                                    params.call_id
+                                ),
+                            )),
+                        }
+                    }
+                },
+            ),
+            SessionRespond::NAME => {
+                call::<SessionRespond>(c.params.take(), |params: SessionRespondParams| {
+                    // Allowing a permission request is the user's own call, so an agent's command
+                    // cannot approve its own; denying narrows, so anyone may (the MCP bridge
+                    // denies what nobody answered in time).
+                    if params.decision != imperium_protocol::session::PermissionDecision::Deny {
+                        self.user_only_widening(false, "allow a permission request")?;
+                    }
+                    self.session(&params.session_id)?
+                        .respond(params.request_id, params.decision)
+                        .map_err(stopped)?;
+                    Ok(Accepted {})
+                })
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// Why `session.delete` refused a caller.
+const NOT_A_USER: &str = "deleting a session needs a process of your own on the local socket (not one an agent ran, not a mod's page, not over TCP or SSH): run `imperium session delete` from your own terminal, or delete it in the desktop app";
+
+impl Connection {
+    /// Whether this connection may delete sessions with `session.delete`: it is not a paired
+    /// device's and the daemon is not a server (`-32010`). `Ok(None)`: yes already (a test that
+    /// stands in for the user, or the `imperium` command deleting its own evaluation session).
+    /// `Ok(Some(peer))`: if the process on the local socket is the user's own
+    /// ([`crate::peer::may_grant`], which the caller checks). A connection with no such process (loopback TCP, which any
+    /// mod's page can open with the token) is refused.
+    pub(super) fn delete_gate(&self, session_id: &str) -> Result<Option<(u32, u64)>, ErrorObject> {
+        if self.allowed.is_some() {
+            return Err(forbidden("a paired device cannot delete a session"));
+        }
+        self.refuse_on_server(server_features::SESSION_DELETE)?;
+        #[cfg(feature = "testing")]
+        if self.desktop_app_for_tests {
+            return Ok(None);
+        }
+        if self.may_eval() && self.eval_sessions.owns(session_id) {
+            return Ok(None);
+        }
+        self.peer.map(Some).ok_or_else(|| forbidden(NOT_A_USER))
+    }
+
+    /// Whether this connection may take over or drive a session's browser
+    /// (`session.browser_control`, `session.browser_act`). The browser is signed in to whatever
+    /// the user signed in to, and a driven browser skips every approval its tools ask for, so
+    /// only the desktop app installed beside `imperium-core`, on the local socket, may: refused
+    /// on a server (`-32010`) before any caller is looked at, then for a paired device, a mod's
+    /// page (loopback TCP), a plain token holder and any other local process, an agent's
+    /// commands included.
+    pub(super) fn browser_takeover_gate(&self) -> Result<(), ErrorObject> {
+        self.refuse_on_server(server_features::BROWSER_CONTROL)?;
+        self.require_desktop_app_for(
+            "drive a session's browser",
+            "take over or drive a session's browser",
+        )
+    }
+
+    /// An error unless this connection may start evaluation sessions.
+    pub(super) fn eval_forbidden(&self) -> Result<(), ErrorObject> {
+        if self.may_eval() {
+            Ok(())
+        } else {
+            Err(ErrorObject::new(
+                codes::FORBIDDEN,
+                "evaluation sessions are for the imperium command on this machine, not for \
+                 phones, mods or the API; the command needs the daemon's local socket \
+                 (`daemon.socket`) and is refused over TCP",
+            ))
+        }
+    }
+
+    /// `session.eval_create`: a session with the options of an evaluation run.
+    pub(super) fn create_eval_session(
+        &self,
+        params: SessionEvalCreateParams,
+    ) -> Result<(SessionCreateResult, broadcast::Receiver<AgentEvent>), ErrorObject> {
+        self.eval_forbidden()?;
+        // `--sandbox require` with no throwaway sandbox: refused before a session (and so a
+        // model call) exists.
+        if let Some(refusal) = crate::eval::sandbox_refusal(&params.options) {
+            return Err(refusal);
+        }
+        let prepared = crate::eval::Prepared::new(&params.options, false)
+            .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))?;
+        let (session, events) = self
+            .state
+            .create_eval(
+                params.environment_id.as_deref(),
+                params.project_dir.as_deref(),
+                Arc::new(prepared),
+            )
+            .map_err(|error| {
+                let code = match &error {
+                    CreateError::UnavailableOnServer(feature) => {
+                        return errors::unavailable_on_server(feature);
+                    }
+                    CreateError::Project(..)
+                    | CreateError::Environment(_)
+                    | CreateError::Runtime(_)
+                    | CreateError::Worktree(_)
+                    | CreateError::Harness(_) => codes::INVALID_PARAMS,
+                    CreateError::Model(_) => codes::MODEL_UNAVAILABLE,
+                    CreateError::Start(_) => codes::INTERNAL_ERROR,
+                };
+                ErrorObject::new(code, error.to_string())
+            })?;
+        let summary = self.state.summary(&session);
+        Ok((
+            SessionCreateResult {
+                session_id: session.id().to_string(),
+                model: session.model(),
+                isolation: session.isolation().to_string(),
+                environment_id: summary.environment_id,
+                folders: summary.folders,
+                worktrees: summary.worktrees,
+            },
+            events,
+        ))
+    }
+
+    pub(super) fn create_session(
+        &self,
+        params: SessionCreateParams,
+    ) -> Result<(SessionCreateResult, broadcast::Receiver<AgentEvent>), ErrorObject> {
+        // A plain session starts in the configured mode, under the user's rules, and every
+        // answer in it is the user's own, so anyone may start one. A session in an environment
+        // whose own permissions allow more (path grants, allow rules) is the user's own call: an
+        // agent's command starting one would run under rules wider than its own. The request
+        // itself names no mode or profile (unknown fields are ignored).
+        let target = match (&params.environment_id, &params.project_dir) {
+            (Some(env), _) => self.state.environments().get(env),
+            (None, Some(dir)) => self
+                .state
+                .environments()
+                .existing_for_folder(dir)
+                .ok()
+                .flatten(),
+            (None, None) => self.state.environments().get(crate::environments::HOME_ID),
+        };
+        if target.is_some_and(|env| widening_permissions(&env.permissions)) {
+            self.user_only_widening(
+                false,
+                "start a session in an environment whose own permissions allow more",
+            )?;
+        }
+        let model = params.model.as_deref();
+        // A model picked for the session is checked without loading it; its first turn loads it.
+        if model.is_some()
+            && let Ok(resolved) = self.state.resolve_model(model)
+        {
+            self.state
+                .check_selectable(&resolved)
+                .map_err(|error| ErrorObject::new(codes::MODEL_UNAVAILABLE, error))?;
+        }
+        // Without a model (and no models.default) the session still starts; it waits for one.
+        let options = || SessionOptions {
+            may_wait_for_model: true,
+            worktree: params.worktree.unwrap_or(false),
+            worktree_branch: params.worktree_branch.clone(),
+            subfolder: params.subfolder.clone(),
+            read_only: params.read_only.unwrap_or(false),
+            ..SessionOptions::default()
+        };
+        let created = match (&params.environment_id, &params.project_dir) {
+            (Some(env), _) => self.state.create_in_environment(env, model, options()),
+            // A bare folder: the environment it is the working directory of, made if needed.
+            (None, Some(dir)) => match self.state.environments().for_folder(dir) {
+                Ok(env) => {
+                    let created = self.state.create_in_environment(&env.id, model, options());
+                    self.state.announce_environments();
+                    created
+                }
+                Err(error) => Err(error.into()),
+            },
+            // No environment or project chosen: the built-in Home environment.
+            (None, None) => {
+                self.state
+                    .create_in_environment(crate::environments::HOME_ID, model, options())
+            }
+        };
+        let (session, events) = created.map_err(|error| {
+            let code = match &error {
+                CreateError::UnavailableOnServer(feature) => {
+                    return errors::unavailable_on_server(feature);
+                }
+                CreateError::Project(..)
+                | CreateError::Environment(_)
+                | CreateError::Runtime(_)
+                | CreateError::Worktree(_)
+                | CreateError::Harness(_) => codes::INVALID_PARAMS,
+                CreateError::Model(ModelError::NoDefault) => {
+                    return ErrorObject::new(
+                        codes::MODEL_UNAVAILABLE,
+                        "No model chosen and no default model is configured. Pick a model for \
+                         the session, or set models.default in Settings → Models.",
+                    );
+                }
+                CreateError::Model(_) => codes::MODEL_UNAVAILABLE,
+                CreateError::Start(_) => codes::INTERNAL_ERROR,
+            };
+            ErrorObject::new(code, error.to_string())
+        })?;
+        let summary = self.state.summary(&session);
+        Ok((
+            SessionCreateResult {
+                session_id: session.id().to_string(),
+                model: session.model(),
+                isolation: session.isolation().to_string(),
+                environment_id: summary.environment_id,
+                folders: summary.folders,
+                worktrees: summary.worktrees,
+            },
+            events,
+        ))
+    }
+
+    pub(super) fn agent_of(
+        &self,
+        environment_id: &str,
+        agent_id: &str,
+    ) -> Option<imperium_protocol::agents::EnvironmentAgent> {
+        self.state
+            .environments()
+            .get(environment_id)?
+            .agents
+            .into_iter()
+            .find(|agent| agent.id == agent_id)
+    }
+
+    /// `session.control`. Most actions apply at once; switching models and compacting wait for
+    /// the session (compaction asks a model for a summary).
+    pub(super) fn control(
+        &self,
+        params: SessionControlParams,
+    ) -> impl Future<Output = Result<SessionControlResult, ErrorObject>> + Send + 'static {
+        let state = Arc::clone(&self.state);
+        async move {
+            // Archiving works on archived sessions too (which are not running).
+            match params.action.as_str() {
+                "archive" => {
+                    state.archive(&params.session_id).map_err(archive_error)?;
+                    return Ok(SessionControlResult::default());
+                }
+                "unarchive" => {
+                    state.unarchive(&params.session_id).map_err(archive_error)?;
+                    return Ok(SessionControlResult::default());
+                }
+                // Archived sessions can be renamed too.
+                "rename" => {
+                    let title = params.title.as_deref().ok_or_else(|| {
+                        ErrorObject::new(codes::INVALID_PARAMS, "rename needs title")
+                    })?;
+                    let renamed =
+                        state
+                            .set_title(&params.session_id, title, true)
+                            .map_err(|error| {
+                                ErrorObject::new(
+                                    codes::INTERNAL_ERROR,
+                                    format!("could not record the title: {error}"),
+                                )
+                            })?;
+                    if !renamed {
+                        return Err(ErrorObject::new(
+                            codes::SESSION_NOT_FOUND,
+                            "no such session",
+                        ));
+                    }
+                    return Ok(SessionControlResult::default());
+                }
+                _ => {}
+            }
+            let session = state
+                .session(&params.session_id)
+                .ok_or_else(|| ErrorObject::new(codes::SESSION_NOT_FOUND, "no such session"))?;
+            let fitted = match params.action.as_str() {
+                "set_resume_policy" => {
+                    session.set_resume_policy(params.resume_policy);
+                    None
+                }
+                "stop" => {
+                    session.stop();
+                    None
+                }
+                "resume" => {
+                    session.resume_work();
+                    None
+                }
+                "resume_now" => {
+                    session.resume_now();
+                    if session.run_now().released() {
+                        state.release_run_now(&session);
+                    }
+                    None
+                }
+                "watch" => {
+                    let (Some(repo), Some(number)) = (params.repo, params.pull_request) else {
+                        return Err(ErrorObject::new(
+                            codes::INVALID_PARAMS,
+                            "watch needs repo and pull_request",
+                        ));
+                    };
+                    // The same check as `pull_requests.bind`: an alias for it, not a way round it.
+                    crate::pr_monitor::check_repo(&session, &repo).map_err(refused)?;
+                    state.watch(&session, Some((repo, number)));
+                    None
+                }
+                "unwatch" => {
+                    state.watch(&session, None);
+                    None
+                }
+                "set_model" => {
+                    let model = state
+                        .resolve_model(params.model.as_deref())
+                        .map_err(|error| {
+                            ErrorObject::new(codes::MODEL_UNAVAILABLE, error.to_string())
+                        })?;
+                    // Checked, not loaded: the session's next turn loads it.
+                    state
+                        .check_selectable(&model)
+                        .map_err(|error| ErrorObject::new(codes::MODEL_UNAVAILABLE, error))?;
+                    Some(session.set_model(model).await.map_err(switch_error)?)
+                }
+                "compact" => Some(session.compact().await.map_err(switch_error)?),
+                "set_effort" => {
+                    let effort = params
+                        .effort
+                        .as_deref()
+                        .ok_or_else(|| {
+                            ErrorObject::new(codes::INVALID_PARAMS, "set_effort needs effort")
+                        })?
+                        .parse::<imperium_api::Effort>()
+                        .map_err(|error| {
+                            ErrorObject::new(codes::INVALID_PARAMS, error.to_string())
+                        })?;
+                    state.set_effort(&session, effort);
+                    return Ok(SessionControlResult {
+                        effort: Some(session.effort().as_str().to_string()),
+                        reasoning: Some(
+                            session
+                                .model()
+                                .is_some_and(|model| state.model_reasons(&model)),
+                        ),
+                        ..SessionControlResult::default()
+                    });
+                }
+                "set_permission_mode" => {
+                    let mode = params
+                        .permission_mode
+                        .as_deref()
+                        .ok_or_else(|| {
+                            ErrorObject::new(
+                                codes::INVALID_PARAMS,
+                                "set_permission_mode needs permission_mode",
+                            )
+                        })?
+                        .parse::<imperium_api::PermissionMode>()
+                        .map_err(|error| {
+                            ErrorObject::new(codes::INVALID_PARAMS, error.to_string())
+                        })?;
+                    state.set_permission_mode(&session, mode);
+                    return Ok(SessionControlResult {
+                        permission_mode: Some(session.permission_mode().as_str().to_string()),
+                        ..SessionControlResult::default()
+                    });
+                }
+                "set_pinned" => {
+                    let pinned = params.pinned.ok_or_else(|| {
+                        ErrorObject::new(codes::INVALID_PARAMS, "set_pinned needs pinned")
+                    })?;
+                    state.set_pinned(&session, pinned).map_err(|error| {
+                        ErrorObject::new(
+                            codes::INTERNAL_ERROR,
+                            format!("could not record the pin: {error}"),
+                        )
+                    })?;
+                    None
+                }
+                other => {
+                    return Err(ErrorObject::new(
+                        codes::INVALID_PARAMS,
+                        format!("unknown action {other:?}"),
+                    ));
+                }
+            };
+            Ok(match fitted {
+                Some(context) => SessionControlResult {
+                    reasoning: session.model().map(|model| state.model_reasons(&model)),
+                    model: session.model(),
+                    context: Some(context),
+                    ..SessionControlResult::default()
+                },
+                None => SessionControlResult::default(),
+            })
+        }
+    }
+
+    /// The gate of `confirmed: true` on `session.review_commit` and `session.review_pull_request`:
+    /// the user's confirmation of a commit, or of a push and a pull request opened with the
+    /// user's `gh` login, which the permission rules do not already allow. Only the user gives
+    /// it ([`Self::user_only_widening`]); anyone may still ask (`confirmed: false` answers
+    /// `needs_confirmation`), and a call the rules allow needs no confirmation. A rule that
+    /// denies the tool, or a session that is not running, is the call's own error, after this.
+    fn review_confirmation_gate(
+        &self,
+        confirmed: bool,
+        session_id: &str,
+        tool: &str,
+        what: &str,
+    ) -> Result<(), ErrorObject> {
+        if confirmed && !crate::review::permitted(&self.state, session_id, tool).unwrap_or(false) {
+            self.user_only_widening(false, what)?;
+        }
+        Ok(())
+    }
+
+    /// `session.queue`: lists, edits, removes, or steers an agent's queued messages.
+    pub(super) fn queue(
+        &self,
+        params: SessionQueueParams,
+    ) -> Result<SessionQueueResult, ErrorObject> {
+        let session = self.session(&params.session_id)?;
+        let agent = params.agent_id.as_deref();
+        let id = || {
+            params
+                .id
+                .as_deref()
+                .ok_or_else(|| ErrorObject::new(codes::INVALID_PARAMS, "this action needs id"))
+        };
+        match params.action.as_str() {
+            "list" => {}
+            "remove" => session.remove_queued(agent, id()?).map_err(queue_error)?,
+            // Steering a queued message into the running turn, or rewriting one, is a turn's
+            // text like `session.send`'s: the same gate.
+            "steer" => {
+                self.steering_gate(&params.session_id, "steer a queued message in this session")?;
+                session.steer_queued(agent, id()?).map_err(queue_error)?;
+            }
+            "edit" => {
+                self.steering_gate(&params.session_id, "edit a queued message in this session")?;
+                let text = params
+                    .text
+                    .clone()
+                    .ok_or_else(|| ErrorObject::new(codes::INVALID_PARAMS, "edit needs text"))?;
+                session
+                    .edit_queued(agent, id()?, text)
+                    .map_err(queue_error)?;
+            }
+            other => {
+                return Err(ErrorObject::new(
+                    codes::INVALID_PARAMS,
+                    format!("unknown queue action {other:?}; use list, edit, remove, or steer"),
+                ));
+            }
+        }
+        Ok(SessionQueueResult {
+            messages: session.queue(agent).map_err(queue_error)?,
+        })
+    }
+
+    /// `session.builtin` (and `session.init`): sends the command's built-in prompt as an
+    /// ordinary user message.
+    fn send_builtin(
+        &self,
+        session_id: String,
+        command: BuiltinCommand,
+        args: &str,
+        confirm_budget: Option<bool>,
+    ) -> Result<SessionSendResult, ErrorObject> {
+        self.steering_gate(&session_id, "start a turn in this session")?;
+        let text = builtin_text(command, args);
+        self.send_message(SessionSendParams {
+            session_id,
+            text,
+            mode: None,
+            agent_id: None,
+            confirm_budget,
+            attachments: Vec::new(),
+        })
+    }
+
+    /// `session.send`, also what `session.init` sends.
+    fn send_message(&self, params: SessionSendParams) -> Result<SessionSendResult, ErrorObject> {
+        // A turn in a persistent agent's session, an agent-bound one or one in an environment
+        // whose own permissions allow more is the user's own to start or steer.
+        self.steering_gate(&params.session_id, "send a message to this session")?;
+        let session = self.session(&params.session_id)?;
+        // A message that starts a turn waits on the session's budgets; steering
+        // joins a running turn, which always finishes.
+        let steering = params.mode == Some(imperium_protocol::session::SendMode::Steer)
+            && session.status().0 == imperium_protocol::session::SessionStatus::Working;
+        if !steering {
+            crate::budgets::check(
+                &self.state,
+                &params.session_id,
+                params.confirm_budget == Some(true),
+            )?;
+        }
+        // A person writing to background work wants an answer now: it stops giving
+        // way to the load.
+        if session.is_background() {
+            self.state.release_run_now(&session);
+        }
+        let attachments = crate::attachments::verify(&self.state, &session, &params.attachments)?;
+        let id = session
+            .send_with_attachments(
+                params.text,
+                attachments,
+                params.mode.unwrap_or_default(),
+                params.agent_id.as_deref(),
+            )
+            .map_err(queue_error)?;
+        Ok(SessionSendResult { id })
+    }
+
+    pub(super) fn session(&self, id: &str) -> Result<Arc<Session>, ErrorObject> {
+        self.state
+            .session(id)
+            .ok_or_else(|| ErrorObject::new(codes::SESSION_NOT_FOUND, format!("no session {id:?}")))
+    }
+}
+
+/// The built-in prompt a command sends as the user's message.
+pub(super) fn builtin_text(command: BuiltinCommand, args: &str) -> String {
+    match command {
+        BuiltinCommand::Init => imperium_engine::init_prompt(Some(args)),
+        BuiltinCommand::CodeReview => {
+            imperium_engine::review_prompt(imperium_engine::ReviewKind::Code, args)
+        }
+        BuiltinCommand::SecurityReview => {
+            imperium_engine::review_prompt(imperium_engine::ReviewKind::Security, args)
+        }
+    }
+}
+
+/// Whether an environment's own permissions allow more than the user's rules alone: a path grant
+/// or an allow rule (deny and ask rules only narrow).
+pub(crate) fn widening_permissions(
+    permissions: &imperium_protocol::permissions::PermissionSet,
+) -> bool {
+    !permissions.grants.is_empty()
+        || permissions
+            .rules
+            .iter()
+            .any(|rule| rule.action == imperium_protocol::permissions::RuleAction::Allow)
+}

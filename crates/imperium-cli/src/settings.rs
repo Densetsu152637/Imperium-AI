@@ -46,6 +46,16 @@ fn apply(key: &str, value: Json) -> anyhow::Result<()> {
             let paths = Paths::from_env()?;
             let state = imperium_config::set_user_setting(&paths, key, &value, std::env::vars())
                 .with_context(|| format!("could not set {key}"))?;
+            // The offline path cannot refuse (only the daemon knows what is switched off), so it
+            // says so after saving.
+            if key == "models.default"
+                && let Some(settings) = imperium_config::load(&paths, None, std::env::vars())
+                    .ok()
+                    .and_then(|config| config.settings().ok())
+                && let Some(warning) = default_disabled_warning(&settings.models)
+            {
+                eprintln!("{warning}");
+            }
             (state.value, state.def.restart)
         }
     };
@@ -54,6 +64,30 @@ fn apply(key: &str, value: Json) -> anyhow::Result<()> {
         println!("Restart imperium-core for the change to apply.");
     }
     Ok(())
+}
+
+/// What the offline `settings set models.default` says after saving when the model it was set to
+/// is switched off: the daemon would have refused, but offline only the saved settings know.
+fn default_disabled_warning(models: &imperium_config::ModelSettings) -> Option<String> {
+    let default = models.default.as_deref()?;
+    if models.local_off_for(models.spec_of(default)) {
+        return Some(
+            concat!(
+                "warning: that is a local model and local models are off (the default), ",
+                "so new sessions cannot start on it until you turn them on with ",
+                "`imperium config set models.local.enabled true`"
+            )
+            .to_string(),
+        );
+    }
+    models.default_is_disabled().then(|| {
+        concat!(
+            "warning: that model is switched off (\"Use this model\" in Settings -> Models), ",
+            "so new sessions cannot start on it until it is switched on or another default is ",
+            "chosen"
+        )
+        .to_string()
+    })
 }
 
 /// The JSON value `config.set` takes for `values` given the setting's kind.
@@ -114,5 +148,27 @@ mod tests {
         );
         assert!(of("pets.enabled", &["maybe"]).is_err());
         assert!(of("policy.personality", &["a", "b"]).is_err());
+    }
+
+    #[test]
+    fn a_default_that_is_switched_off_is_warned_about_after_saving() {
+        let mut models = imperium_config::ModelSettings::default();
+        models.local.enabled = true;
+        assert!(default_disabled_warning(&models).is_none());
+        models.default = Some("llamacpp:gemma".into());
+        assert!(default_disabled_warning(&models).is_none());
+        models.disabled = vec!["llamacpp:gemma".into()];
+        let warning = default_disabled_warning(&models).unwrap();
+        assert!(warning.starts_with("warning: that model is switched off"));
+        assert!(warning.contains("another default"));
+        // Naming a different default that is on gives no warning.
+        models.default = Some("llamacpp:other".into());
+        assert!(default_disabled_warning(&models).is_none());
+        // With local models off, a local default is warned about too, whatever else is set.
+        models.local.enabled = false;
+        let warning = default_disabled_warning(&models).unwrap();
+        assert!(warning.contains("local models are off"), "{warning}");
+        models.default = Some("cloud:model".into());
+        assert!(default_disabled_warning(&models).is_none());
     }
 }

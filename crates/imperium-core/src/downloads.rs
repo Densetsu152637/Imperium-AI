@@ -85,14 +85,14 @@ fn rpc_error(error: HfError) -> ErrorObject {
 }
 
 /// `<download_dir>/<owner>/<name>` for a repository id already checked by the Hub.
-fn destination(state: &DaemonState, repo: &str) -> std::path::PathBuf {
+pub(crate) fn destination(state: &DaemonState, repo: &str) -> std::path::PathBuf {
     let mut dir = state.settings().models.download_dir(state.data_dir());
     dir.extend(repo.split('/'));
     dir
 }
 
 /// `models.hf_files`.
-pub async fn files(
+pub(crate) async fn files(
     state: Arc<DaemonState>,
     params: HfFilesParams,
 ) -> Result<HfFilesResult, ErrorObject> {
@@ -143,10 +143,11 @@ pub async fn files(
 /// `models.download`: lists the repository, chooses the files, and starts a job downloading
 /// them. Problems with the request (a token needed, no such quantisation) are reported here
 /// rather than by the job.
-pub async fn start(
+pub(crate) async fn start(
     state: Arc<DaemonState>,
     params: ModelDownloadParams,
 ) -> Result<DownloadJob, ErrorObject> {
+    crate::onboarding::require_local_on(&state, "downloading a model")?;
     let revision = params
         .revision
         .unwrap_or_else(|| DEFAULT_REVISION.to_string());

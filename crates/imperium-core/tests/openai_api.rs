@@ -141,11 +141,35 @@ struct Fixture {
     received: Received,
     secrets: Arc<MemorySecrets>,
     next_id: i64,
+    /// A place in [`PORT_RANGE`], held until the test ends.
+    _shared: Option<tokio::sync::RwLockReadGuard<'static, ()>>,
+    _exclusive: Option<tokio::sync::RwLockWriteGuard<'static, ()>>,
 }
+
+/// The tests run at once, and each first enable takes the first free port from 11 500 up. A
+/// test that frees its port and then looks at it holds this exclusively, so no other test's
+/// server takes the port in between; the others share it.
+static PORT_RANGE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 /// A daemon with one local model, "tiny", served by the fake server, and one hosted row,
 /// "fake:big", served by it too. `extra` is more user config.
 async fn fixture(home: &Path, extra: &str) -> Fixture {
+    let shared = PORT_RANGE.read().await;
+    let mut fixture = daemon(home, extra).await;
+    fixture._shared = Some(shared);
+    fixture
+}
+
+/// [`fixture`] for a test that frees its port and checks what is left there: no other test
+/// enables the API while it runs.
+async fn exclusive_fixture(home: &Path, extra: &str) -> Fixture {
+    let exclusive = PORT_RANGE.write().await;
+    let mut fixture = daemon(home, extra).await;
+    fixture._exclusive = Some(exclusive);
+    fixture
+}
+
+async fn daemon(home: &Path, extra: &str) -> Fixture {
     let (url, received) = fake_model_server().await;
     let config = format!(
         "[models]\ndefault = \"llamacpp:tiny\"\n\
@@ -190,13 +214,17 @@ async fn fixture(home: &Path, extra: &str) -> Fixture {
     imperium_config::SecretStore::store(&*secrets, &"fake-key".parse().unwrap(), "sk-hosted-key")
         .unwrap();
     let state = DaemonState::with_secrets(paths, settings, Some(local), secrets.clone());
-    let connection = Connection::new(Arc::clone(&state));
+    // `api.set` and `api.token` are answered only to the user's own process; this connection
+    // stands in for the desktop app, which makes them on its own connection.
+    let connection = Connection::new(Arc::clone(&state)).as_desktop_app_for_tests();
     let mut fixture = Fixture {
         state,
         connection,
         received,
         secrets,
         next_id: 1,
+        _shared: None,
+        _exclusive: None,
     };
     fixture
         .call(
@@ -611,8 +639,8 @@ async fn a_non_loopback_bind_is_refused_unless_the_lan_is_allowed() {
 #[tokio::test]
 async fn the_port_is_chosen_once_kept_and_disabling_stops_the_server() {
     let home = tempfile::tempdir().unwrap();
-    let mut fixture = fixture(home.path(), "").await;
-    let (base, token) = fixture.enable().await;
+    let mut fixture = exclusive_fixture(home.path(), "").await;
+    let (base, _token) = fixture.enable().await;
     let status = fixture.call("api.get", json!({})).await;
     let port = status["port"].as_u64().unwrap();
     assert!(port > 0);
@@ -629,12 +657,19 @@ async fn the_port_is_chosen_once_kept_and_disabling_stops_the_server() {
     let off = fixture.call("api.set", json!({"enabled": false})).await;
     assert_eq!(off["running"], false);
     assert_eq!(off["enabled"], false);
-    let gone = reqwest::Client::new()
-        .get(format!("{base}/models"))
-        .bearer_auth(&token)
-        .send()
-        .await;
-    assert!(gone.is_err(), "nothing listens after disabling");
+    // When `api.set` returns the listener has been dropped, so the port refuses at once. Windows
+    // takes about two seconds to report a refused loopback connection (it sends the SYN again
+    // before giving up), so the probe waits well past that; only a refusal passes.
+    let authority = base.trim_start_matches("http://").trim_end_matches("/v1");
+    let probe = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::net::TcpStream::connect(authority),
+    )
+    .await;
+    assert!(
+        matches!(&probe, Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused),
+        "nothing listens after disabling: {probe:?}"
+    );
 
     // Enabling again takes the same port.
     let on = fixture.call("api.set", json!({"enabled": true})).await;
@@ -805,9 +840,11 @@ async fn the_token_is_never_written_to_the_config_the_data_folder_or_the_logs() 
     let described = fixture.call("config.describe", json!({})).await;
 
     // The token is in the secret store, and only there.
-    let stored =
-        imperium_config::SecretStore::load(&*fixture.secrets, &"api.openai-token".parse().unwrap())
-            .unwrap();
+    let stored = imperium_config::SecretStore::load(
+        &*fixture.secrets,
+        &imperium_config::SecretName::internal("api.openai-token"),
+    )
+    .unwrap();
     assert_eq!(stored.as_deref(), Some(rotated.as_str()));
     let mut files = Vec::new();
     files_under(home.path(), &mut files);
@@ -1076,4 +1113,83 @@ async fn turning_the_network_off_puts_the_address_back_on_this_computer() {
             .unwrap();
     assert!(saved.contains("bind = \"127.0.0.1\""), "{saved}");
     assert!(saved.contains("allow_lan = false"), "{saved}");
+}
+
+#[tokio::test]
+async fn a_model_that_is_off_is_neither_listed_nor_served() {
+    let home = tempfile::tempdir().unwrap();
+    let mut fixture = fixture(home.path(), "").await;
+    // The default cannot be switched off, so the hosted row becomes the default first.
+    fixture.call("models.use", json!({"model": "big"})).await;
+    fixture
+        .call("models.set_config", json!({"disabled": ["llamacpp:tiny"]}))
+        .await;
+    let (base, token) = fixture.enable().await;
+    let http = reqwest::Client::new();
+
+    let listed: Value = http
+        .get(format!("{base}/models"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(listed["data"].as_array().unwrap().is_empty(), "{listed}");
+    let refused = post_chat(&base, &token, &chat_body("llamacpp:tiny", json!({}))).await;
+    assert!(!refused.status().is_success(), "{}", refused.status());
+    assert!(
+        fixture.received.lock().unwrap().is_empty(),
+        "nothing reached the model"
+    );
+
+    // Switched back on, it is served again.
+    fixture
+        .call("models.set_config", json!({"disabled": []}))
+        .await;
+    let served = post_chat(&base, &token, &chat_body("llamacpp:tiny", json!({}))).await;
+    assert!(served.status().is_success(), "{}", served.status());
+}
+
+/// The local API relays with a model's own key and has no gateway client, so an Imperium Cloud
+/// row is refused even when the user exposed it: nothing reaches the gateway.
+#[tokio::test]
+async fn an_imperium_cloud_model_is_refused_by_the_local_api() {
+    let cloud = imperium_cloud_fake::FakeCloud::start().await;
+    imperium_api::cloud_host::allow_test_origin(&cloud.url());
+    let home = tempfile::tempdir().unwrap();
+    let extra = format!(
+        "[endpoints.imperium]\nkind = \"imperium\"\nbase_url = \"{}/v1\"\n\
+         [[models.catalog]]\nid = \"cloud\"\nspec = \"imperium:anthropic/claude-test\"\n\
+         location = \"cloud\"\ntier = \"strong\"\n",
+        cloud.url()
+    );
+    let mut fixture = fixture(home.path(), &extra).await;
+    imperium_config::CloudSecrets::new(fixture.secrets.clone())
+        .store(
+            imperium_config::CloudSecret::Key,
+            cloud.test_key().expose_secret(),
+        )
+        .unwrap();
+    let (base, token) = fixture.enable().await;
+    fixture
+        .call(
+            "api.set",
+            json!({"expose": ["imperium:anthropic/claude-test"]}),
+        )
+        .await;
+    let reply = post_chat(
+        &base,
+        &token,
+        &chat_body("imperium:anthropic/claude-test", json!({})),
+    )
+    .await;
+    assert!(!reply.status().is_success(), "{}", reply.status());
+    let message = reply.json::<Value>().await.unwrap()["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(message.contains("local API"), "{message}");
+    assert!(cloud.requests().is_empty(), "nothing reached the gateway");
 }

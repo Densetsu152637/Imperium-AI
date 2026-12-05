@@ -7,14 +7,18 @@
 // policy would block a `srcdoc` frame's scripts; in a plain browser it uses `srcdoc`.
 
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { prefersReducedMotion } from "../settings/settings";
 
 import type { PetPackage, SessionSnapshot } from "@imperium/mod-sdk";
 import type { ModInfo, PetListResult, PetStripResult, SessionEventParams } from "@imperium/protocol";
 
 import type { DaemonClient } from "../daemon/client";
 import { insideTauri } from "../daemon/connection";
-import { getDoc, setDoc } from "../store";
+import { getDoc, setDoc } from "../shared/store";
+import behaviourSource from "./behaviour.js?raw";
+import { Gate } from "./clientGate";
+import { recordFault } from "./faults";
 
 type Listener = (params: SessionEventParams) => void;
 
@@ -36,6 +40,12 @@ export class ModBus {
 // packages/mod-sdk, so bundled and unbundled mods behave the same.
 const SDK = "export function defineMod(definition) { globalThis.__imperiumDefine?.(definition); return definition; }";
 
+// What `import ... from "@imperium/behaviour"` resolves to inside a frame: the WebAssembly behaviour
+// host (behaviour.js), which runs where the module runs, in the frame. The frame page's policy allows
+// `wasm-unsafe-eval` for it (src-tauri/src/mod_frames.rs); the frame stays sandboxed.
+const BEHAVIOUR_START = `import { createHost } from "@imperium/behaviour";
+globalThis.__imperiumBehaviours = createHost({ report: (info) => { globalThis.__imperiumRequest("behaviours.report", info).catch(() => {}); } });`;
+
 // Receives events from the app, asks it for data, and builds the context `activate` gets.
 // Requests are `{ kind: "request", id, method, params }`; the app answers with
 // `{ kind: "response", id, result }` or `{ kind: "response", id, error }`.
@@ -50,6 +60,7 @@ const request = (method, params) => new Promise((resolve, reject) => {
   waiting.set(id, { resolve, reject });
   window.parent.postMessage({ kind: "request", id, method, params }, "*");
 });
+globalThis.__imperiumRequest = request;
 window.addEventListener("message", (message) => {
   if (message.source !== window.parent || !message.data) return;
   if (message.data.kind === "response") {
@@ -79,6 +90,10 @@ globalThis.__imperiumDefine = (definition) => {
       list: () => request("pets.list"),
       strip: (petId, animation) => request("pets.strip", { petId, animation }),
     },
+    behaviours: globalThis.__imperiumBehaviours ?? {
+      load: () => ({ ok: false, error: "behaviours are unavailable here" }),
+      limits: {}, animations: [], shots: [],
+    },
     storage: {
       get: (key) => request("storage.get", { key }),
       set: (key, value) => request("storage.set", { key, value }),
@@ -98,13 +113,27 @@ globalThis.__imperiumDefine = (definition) => {
 /** CSS custom properties the frame inherits from the app's theme. */
 const THEME_TOKENS = ["--bg", "--panel", "--fg", "--muted", "--border", "--accent", "--ok", "--danger", "--space", "--radius"];
 
+/**
+ * The app's theme as `dark` or `light`, for the frame's `color-scheme`: native controls (selects,
+ * checkboxes, scrollbars) then match the app, not the operating system. Read from the root's
+ * resolved `color-scheme` (tokens.css sets it with the theme), else from `data-theme`. Fixed when
+ * the frame is built, like the tokens.
+ */
+function frameScheme(): "dark" | "light" {
+  const root = document.documentElement;
+  const declared = getComputedStyle(root).colorScheme;
+  const light = declared.includes("light");
+  if (light !== declared.includes("dark")) return light ? "light" : "dark";
+  return root.dataset.theme === "light" ? "light" : "dark";
+}
+
 function themeCss(): string {
   const style = getComputedStyle(document.documentElement);
   const tokens = THEME_TOKENS.map((token) => `${token}: ${style.getPropertyValue(token)};`).join(" ");
   // The app sets its typeface on the body, not the root.
   const text = getComputedStyle(document.body);
-  return `:root { ${tokens} color-scheme: light dark; }
-body { margin: 0; padding: 8px; background: transparent; color: var(--fg); font: ${text.fontSize} ${text.fontFamily}; }
+  return `:root { ${tokens} color-scheme: ${frameScheme()}; }
+body { margin: 0; padding: var(--space, 8px); background: transparent; color: var(--fg); font: ${text.fontSize} ${text.fontFamily}; }
 button, input, select, textarea { font: inherit; }`;
 }
 
@@ -112,10 +141,12 @@ const escapeScript = (text: string) => text.replace(/<\/script/gi, "<\\/script")
 
 function frameDocument(mod: ModInfo, panelId: string): string {
   const sdk = `data:text/javascript;base64,${btoa(SDK)}`;
+  const behaviour = `data:text/javascript;base64,${btoa(behaviourSource)}`;
   const config = JSON.stringify({ panelId, permissions: mod.permissions }).replace(/</g, "\\u003c");
-  return `<!doctype html><html><head><meta charset="utf-8"><style>${themeCss()}</style>
-<script type="importmap">${JSON.stringify({ imports: { "@imperium/mod-sdk": sdk } })}</script>
+  return `<!doctype html><html${prefersReducedMotion() ? ' class="reduce-motion"' : ""}><head><meta charset="utf-8"><style>${themeCss()}</style>
+<script type="importmap">${JSON.stringify({ imports: { "@imperium/mod-sdk": sdk, "@imperium/behaviour": behaviour } })}</script>
 <script>${escapeScript(BRIDGE.replace("__CONFIG__", config))}</script>
+<script type="module">${BEHAVIOUR_START}</script>
 </head><body></body><script type="module">${escapeScript(mod.source)}</script></html>`;
 }
 
@@ -154,6 +185,8 @@ const REQUEST_PERMISSION: Record<string, string> = {
   "storage.set": "storage",
 };
 
+/** How long a request waits for the app to connect to imperiumd before it fails. */
+const CONNECT_WAIT_MS = 30_000;
 const MAX_KEY_LENGTH = 128;
 const MAX_STORAGE_BYTES = 256 * 1024;
 /** Sessions are pushed to a frame at most this often. */
@@ -223,6 +256,9 @@ export function ModFrame({ mod, panelId, bus, host }: { mod: ModInfo; panelId: s
   const document = useMemo(() => frameDocument(mod, panelId), [mod, panelId]);
   const latest = useRef(host);
   latest.current = host;
+  // A frame can start before the app has connected; its daemon requests wait for the client.
+  const [gate] = useState(() => new Gate<DaemonClient>());
+  useEffect(() => gate.set(host.client), [gate, host.client]);
   const page = useMemo(framePage, []);
 
   // Hands the frame page its document when it says it is ready (desktop app only).
@@ -249,14 +285,17 @@ export function ModFrame({ mod, panelId, bus, host }: { mod: ModInfo; panelId: s
       const { id, method } = data;
       const params = (typeof data.params === "object" && data.params !== null ? data.params : {}) as Record<string, unknown>;
       const reply = (body: { result: unknown } | { error: string }) => target.postMessage({ kind: "response", id, ...body }, "*");
+      // A behaviour that was refused or stopped is reported by its frame; that needs no permission.
+      if (method === "behaviours.report") {
+        const fault = recordFault(mod.id, params);
+        if (fault) console.warn(`[mod ${mod.id}] behaviour ${fault.name} (${fault.phase}): ${fault.reason}`);
+        return reply({ result: null });
+      }
       const needs = Object.hasOwn(REQUEST_PERMISSION, method) ? REQUEST_PERMISSION[method] : undefined;
       if (!needs) return reply({ error: `unknown method ${method}` });
       if (!mod.permissions.includes(needs)) return reply({ error: `${method} needs the ${needs} permission` });
-      const { sessions, selected, client } = latest.current;
-      const daemon = () => {
-        if (!client) throw new Error("not connected to imperiumd");
-        return client;
-      };
+      const { sessions, selected } = latest.current;
+      const daemon = () => gate.get(CONNECT_WAIT_MS, "not connected to imperiumd");
       const run = async (): Promise<unknown> => {
         switch (method) {
           case "sessions.list":
@@ -264,9 +303,9 @@ export function ModFrame({ mod, panelId, bus, host }: { mod: ModInfo; panelId: s
           case "sessions.selected":
             return selected;
           case "pets.list":
-            return petList(daemon());
+            return petList(await daemon());
           case "pets.strip":
-            return petStrip(daemon(), params);
+            return petStrip(await daemon(), params);
           case "storage.get":
             return typeof params.key === "string" && Object.hasOwn(storedFor(mod.id), params.key)
               ? storedFor(mod.id)[params.key]

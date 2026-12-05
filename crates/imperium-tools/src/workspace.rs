@@ -2,13 +2,16 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use crate::permissions::{PathGrant, PathMode, Permissions, Target, expand_home};
 use crate::processes::Processes;
-use crate::profile::AgentProfile;
 use crate::project_worktrees::ProjectWorktrees;
 use crate::runtime::{Remote, Runner, normalize_posix, wsl_path};
 use crate::writer_trees::{WriterHandle, WriterStart};
 use crate::{Sandbox, ToolError, WriterTrees};
+use imperium_api::{PathGrant, PathMode};
+use imperium_policy::AgentProfile;
+use imperium_policy::permissions::{
+    Permissions, Target, expand_home, refused_access, refused_write,
+};
 
 /// The folders an agent works in: an environment's folders, the first of which is the working
 /// directory (the root). Relative paths given to tools resolve against the root; absolute paths
@@ -41,6 +44,9 @@ pub struct Workspace {
     worktrees: Option<Arc<ProjectWorktrees>>,
     /// The session's own scratch folder (canonical), which is also one of the writable grants.
     scratch: Option<PathBuf>,
+    /// The folder of the session's saved tool results (canonical): readable even under local
+    /// files only, and never protected, but read-only.
+    results: Option<PathBuf>,
     /// Commands started in the background; clones share them.
     processes: Processes,
     /// Makes writer subagents' worktrees, when the daemon offers them.
@@ -58,6 +64,25 @@ pub struct Workspace {
     /// and commands run only where the isolation tier can keep them from writing there.
     /// Writable grants (the scratch folder, attachments) stay writable.
     read_only: bool,
+    /// The environment keeps `gh`'s login in its commands (`github.session_gh`): the GitHub
+    /// variables are not dropped and the OS sandbox does not hide `gh`'s config folder.
+    session_gh: bool,
+    /// The agent whose tool calls this workspace handle runs, so a background command it starts
+    /// is reported to it (unset for the session's own workspace).
+    owner: Option<String>,
+    /// No tool may start a process on this machine ([`Workspace::without_host_processes`]).
+    no_host_processes: bool,
+}
+
+/// Why a workspace without host processes refuses a command: no throwaway sandbox exists yet.
+pub const NO_HOST_PROCESSES_REASON: &str = "no throwaway sandbox yet";
+
+/// What a tool that would start a process is told in a workspace without host processes.
+pub fn no_host_processes_message() -> String {
+    format!(
+        "Commands run only in a throwaway sandbox, and none is available here: \
+         {NO_HOST_PROCESSES_REASON}"
+    )
 }
 
 /// A path outside the workspace's folders that the tools may use: canonical on this machine,
@@ -113,12 +138,16 @@ impl Workspace {
             permissions: Permissions::default(),
             worktrees: None,
             scratch: None,
+            results: None,
             processes: Processes::default(),
             writers: None,
             path_map: Vec::new(),
             profile: AgentProfile::default(),
             protected: Vec::new(),
             read_only: false,
+            session_gh: false,
+            owner: None,
+            no_host_processes: false,
         })
     }
 
@@ -161,12 +190,16 @@ impl Workspace {
             permissions: Permissions::default(),
             worktrees: None,
             scratch: None,
+            results: None,
             writers: None,
             path_map: Vec::new(),
             processes: Processes::default(),
             profile: AgentProfile::default(),
             protected: Vec::new(),
             read_only: false,
+            session_gh: false,
+            owner: None,
+            no_host_processes: false,
         })
     }
 
@@ -338,6 +371,27 @@ impl Workspace {
         self
     }
 
+    /// The same workspace with `dir`, the folder its large tool results are saved in, open for
+    /// reading as a grant. Unlike other grants it stays readable under local files only (the
+    /// agent's own output, as the scratch folder is), and is never writable.
+    pub fn with_results_dir(mut self, dir: &Path) -> Self {
+        // A link is never granted: it would open whatever it points at.
+        if self.remote.is_some() || is_link(dir) {
+            return self;
+        }
+        self = self.with_grants(&[PathGrant {
+            path: dir.display().to_string(),
+            mode: PathMode::Read,
+        }]);
+        self.results = dir.canonicalize().ok();
+        self
+    }
+
+    /// The folder of the session's saved tool results, when it has one.
+    pub fn results_dir(&self) -> Option<&Path> {
+        self.results.as_deref()
+    }
+
     /// The session's scratch folder, when it has one.
     pub fn scratch(&self) -> Option<&Path> {
         self.scratch.as_deref()
@@ -463,6 +517,62 @@ impl Workspace {
             read_only: true,
             ..self
         }
+    }
+
+    /// The same workspace whose commands keep `gh`'s login (`github.session_gh` is set for the
+    /// session's environment); by default `GH_TOKEN`, `GITHUB_TOKEN` and `GH_CONFIG_DIR` are
+    /// dropped from a command's environment and the OS sandbox hides `gh`'s config folder.
+    pub fn with_session_gh(self, on: bool) -> Self {
+        Workspace {
+            session_gh: on,
+            ..self
+        }
+    }
+
+    /// The same workspace for the agent `owner`: a background command started through it is
+    /// reported to that agent (clones share the process table).
+    pub fn with_owner(&self, owner: &str) -> Self {
+        Workspace {
+            owner: Some(owner.to_string()),
+            ..self.clone()
+        }
+    }
+
+    /// The agent a background command started through this workspace belongs to, if any.
+    pub fn owner(&self) -> Option<&str> {
+        self.owner.as_deref()
+    }
+
+    /// The same workspace with no process started on this machine: every tool that would start
+    /// one (a command, a background command, a remote runtime's client) refuses before any
+    /// process is built. An evaluation session's workspace has it (a headless run's commands
+    /// run only in a throwaway sandbox, and none exists yet); it lives on the workspace, so
+    /// every copy made from it (a subagent's, a writer's) has it too.
+    pub fn without_host_processes(self) -> Self {
+        Workspace {
+            no_host_processes: true,
+            ..self
+        }
+    }
+
+    /// Whether tools may start processes on this machine ([`Workspace::without_host_processes`]).
+    pub fn host_processes_allowed(&self) -> bool {
+        !self.no_host_processes
+    }
+
+    /// Refuses when tools may not start processes on this machine. Every spawn point in this
+    /// crate calls it before it builds a process (`tests/spawn_points.rs` lists them).
+    pub(crate) fn check_host_processes(&self) -> Result<(), ToolError> {
+        if self.no_host_processes {
+            Err(ToolError::Io(no_host_processes_message()))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Whether commands keep `gh`'s login ([`Workspace::with_session_gh`]).
+    pub fn session_gh(&self) -> bool {
+        self.session_gh
     }
 
     /// Whether the folders are a read-only mount ([`Workspace::with_read_only`]).
@@ -622,6 +732,23 @@ impl Workspace {
             resolved = self.locate_checked(path)?;
         }
         let resolved = resolved.ok_or_else(|| ToolError::OutsideWorkspace(path.to_string()))?;
+        // The signed-in browser profile is neither read nor written by a file tool, in any mode
+        // and whatever a rule or an answer says (see `refuse_access_under`).
+        if self.refuses_access(&resolved) {
+            return Err(ToolError::Invalid(format!(
+                "{path}: {}",
+                imperium_policy::permissions::REFUSED_ACCESS_ADVICE
+            )));
+        }
+        // What the daemon loads as the user's own configuration is never written by a file tool,
+        // in any mode and whatever a rule or an answer says: it would plant an extension no one
+        // approved (see `refuse_writes_under`).
+        if write && refused_write(&plain(&resolved).replace('\\', "/")) {
+            return Err(ToolError::Invalid(format!(
+                "{path}: {}",
+                imperium_policy::permissions::REFUSED_WRITE_ADVICE
+            )));
+        }
         // Local files only keeps to the folders and the scratch folder, however the path is
         // spelled and whatever grants or project worktrees would also open it.
         if self.profile.local_files_only()
@@ -692,11 +819,22 @@ impl Workspace {
             .scratch
             .as_deref()
             .is_some_and(|scratch| resolved.starts_with(scratch));
+        let in_results = self
+            .results
+            .as_deref()
+            .is_some_and(|results| resolved.starts_with(results));
         !in_scratch
+            && !in_results
             && self
                 .protected
                 .iter()
                 .any(|folder| resolved.starts_with(folder))
+    }
+
+    /// Whether `resolved` is under a folder no file tool may touch (the browser profile), so a
+    /// file tool refuses it and a search leaves it out.
+    pub(crate) fn refuses_access(&self, resolved: &Path) -> bool {
+        refused_access(&plain(resolved).replace('\\', "/"))
     }
 
     /// Whether a canonical path is inside one of the folders or the scratch folder, the only
@@ -709,6 +847,10 @@ impl Workspace {
                 .scratch
                 .as_deref()
                 .is_some_and(|scratch| resolved.starts_with(scratch))
+            || self
+                .results
+                .as_deref()
+                .is_some_and(|results| resolved.starts_with(results))
     }
 
     /// Whether a canonical path may be written: `None` outside every folder and grant. The
@@ -879,12 +1021,31 @@ fn spellings(path: &str) -> Vec<String> {
         written = rest;
     }
     let mut found = vec![written.to_string()];
-    if cfg!(windows)
-        && let Some(drive) = drive_path(written)
-    {
-        found.push(drive);
+    if cfg!(windows) {
+        found.extend(drive_path(written));
+        if let Some(tidy) = tidy_drive_path(written)
+            && !found.contains(&tidy)
+        {
+            found.push(tidy);
+        }
     }
     found
+}
+
+/// A Windows drive path written with stray separators or colons after the drive
+/// (`D:\://Git-Worktrees\x`, `D://x`, `D:\\x`) as the plain `D:/…` path it was meant to be;
+/// `None` when it is not a drive path or already plain. Small models write these often.
+fn tidy_drive_path(written: &str) -> Option<String> {
+    let mut chars = written.chars();
+    let letter = chars.next().filter(char::is_ascii_alphabetic)?;
+    let rest = chars.as_str().strip_prefix(':')?;
+    // `D:file` is relative to the drive's current folder, not a spelling of `D:/file`.
+    if !rest.starts_with(['\\', '/']) {
+        return None;
+    }
+    let tail = rest.trim_start_matches(['\\', '/', ':']);
+    let tidy = format!("{}:/{tail}", letter.to_ascii_uppercase());
+    (tidy != written).then_some(tidy)
 }
 
 /// A POSIX-style spelling of a Windows drive path (`/d/x`, `/mnt/d/x`, `/D:/x`) as `D:/x`.
@@ -905,6 +1066,28 @@ fn drive_path(written: &str) -> Option<String> {
     ))
 }
 
+/// Whether `path` is itself a link: a symbolic link, or on Windows a junction or any other
+/// reparse point. Looked at without following it, so a link to a folder is a link, never the
+/// folder. A path that does not exist is not one.
+pub fn is_link(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT: junctions, symbolic links, mount points.
+        const REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// A path as people write it: without Windows' `\\?\` verbatim prefix on drive paths.
 pub fn plain(path: &Path) -> String {
     let shown = path.display().to_string();
@@ -917,6 +1100,33 @@ pub fn plain(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_paths_with_stray_separators_are_tidied() {
+        for (written, tidy) in [
+            (r"D:\://Git-Worktrees\x", r"D:/Git-Worktrees\x"),
+            ("D://Git Repositories/a.txt", "D:/Git Repositories/a.txt"),
+            (r"d:\\Git\a.txt", r"D:/Git\a.txt"),
+        ] {
+            assert_eq!(tidy_drive_path(written).as_deref(), Some(tidy), "{written}");
+        }
+        for plain in ["D:/Git/a.txt", "D:file", "src/a.txt", "/d/x", "D:"] {
+            assert_eq!(tidy_drive_path(plain), None, "{plain}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_mangled_drive_path_still_resolves_inside_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let real = plain(&dir.path().canonicalize().unwrap());
+        let (drive, rest) = real.split_at(2);
+        let mangled = format!(r"{drive}\://{}/a.txt", rest.trim_start_matches('\\'));
+        let full = workspace.resolve(&mangled).unwrap();
+        assert_eq!(workspace.display(&full), "a.txt");
+    }
 
     #[test]
     fn paths_resolve_inside_and_are_refused_outside() {
@@ -999,6 +1209,56 @@ mod tests {
     }
 
     #[test]
+    fn a_file_tool_refuses_the_configuration_folders_in_any_mode() {
+        let base = tempfile::tempdir().unwrap();
+        let project = base.path().join("project");
+        std::fs::create_dir_all(project.join("skills")).unwrap();
+        imperium_policy::permissions::refuse_writes_under(&project.join("skills"));
+        imperium_policy::permissions::refuse_writes_under(&project.join("config.toml"));
+        let workspace = Workspace::new(&project).unwrap();
+        for path in ["skills/evil/SKILL.md", "config.toml"] {
+            let error = workspace.resolve_writable(path).unwrap_err().to_string();
+            assert!(error.contains("install_extension"), "{path}: {error}");
+        }
+        // Reading them, and writing anything else, is not affected.
+        assert!(workspace.resolve("skills/evil/SKILL.md").is_ok());
+        assert!(workspace.resolve_writable("src/main.rs").is_ok());
+        assert!(workspace.resolve_writable("skills-notes.md").is_ok());
+    }
+
+    #[test]
+    fn a_file_tool_neither_reads_nor_writes_the_browser_profile() {
+        let base = tempfile::tempdir().unwrap();
+        let project = base.path().join("home");
+        let profile = project.join("data").join("browser");
+        std::fs::create_dir_all(profile.join("Default")).unwrap();
+        std::fs::write(profile.join("Default").join("Cookies"), "secret").unwrap();
+        std::fs::write(project.join("notes.md"), "notes").unwrap();
+        imperium_policy::permissions::refuse_access_under(&profile);
+        // A workspace that contains the data folder (a folder of `~`) still cannot reach it.
+        let workspace = Workspace::new(&project).unwrap();
+        for path in [
+            "data/browser",
+            "data/browser/Default/Cookies",
+            "data/browser/../browser/Default/Cookies",
+            "./data/browser/Local State",
+        ] {
+            for error in [
+                workspace.resolve(path).unwrap_err().to_string(),
+                workspace.resolve_writable(path).unwrap_err().to_string(),
+            ] {
+                assert!(error.contains("sign-ins and cookies"), "{path}: {error}");
+            }
+        }
+        let absolute = profile.join("Default").join("Cookies");
+        assert!(workspace.resolve(&absolute.to_string_lossy()).is_err());
+        // Everything beside it is untouched.
+        assert!(workspace.resolve("notes.md").is_ok());
+        assert!(workspace.resolve_writable("data/browser-notes.md").is_ok());
+        assert!(workspace.resolve("data").is_ok());
+    }
+
+    #[test]
     fn a_folder_with_spaces_resolves_however_the_model_spells_it() {
         let base = tempfile::tempdir().unwrap();
         let project = base.path().join("Git Repositories").join("Imperium AI");
@@ -1056,7 +1316,7 @@ mod tests {
 
     #[test]
     fn remote_grants_are_paths_inside_the_runtime() {
-        use crate::permissions::{PathGrant, PathMode};
+        use imperium_api::{PathGrant, PathMode};
         let workspace = Workspace::remote(
             Remote::Ssh { host: "box".into() },
             &["/home/me/project".to_string()],
@@ -1294,7 +1554,7 @@ mod tests {
     fn local_files_only_keeps_files_to_the_folders_and_the_scratch_folder() {
         let layout = layout();
         let locked = layout.workspace.clone().with_profile(AgentProfile::new(
-            crate::profile::ProfileRules {
+            imperium_policy::profile::ProfileRules {
                 local_files_only: true,
                 ..Default::default()
             },
@@ -1347,6 +1607,71 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_results_folder_is_not_granted() {
+        let folder = tempfile::tempdir().unwrap();
+        let area = tempfile::tempdir().unwrap();
+        let real = area.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("secret.txt"), "s").unwrap();
+        let linked = area.path().join("s.results");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&linked)
+                .arg(&real)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(is_link(&linked) && !is_link(&real));
+        let workspace = Workspace::new(folder.path())
+            .unwrap()
+            .with_results_dir(&linked);
+        assert_eq!(workspace.results_dir(), None);
+        let through = linked.join("secret.txt").to_string_lossy().into_owned();
+        assert!(workspace.resolve(&through).is_err());
+        // The real folder itself is granted as before.
+        let granted = Workspace::new(folder.path())
+            .unwrap()
+            .with_results_dir(&real);
+        assert!(granted.results_dir().is_some());
+    }
+
+    #[test]
+    fn local_files_only_reads_the_sessions_saved_results_but_never_writes_them() {
+        let folder = tempfile::tempdir().unwrap();
+        let results = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let locked = Workspace::new(folder.path())
+            .unwrap()
+            .with_results_dir(results.path())
+            .with_profile(AgentProfile::new(imperium_policy::profile::ProfileRules {
+                local_files_only: true,
+                ..Default::default()
+            }));
+        let saved = results.path().join("1-grep.txt");
+        std::fs::write(&saved, "output").unwrap();
+        let saved = saved.to_string_lossy().into_owned();
+        assert!(locked.resolve(&saved).is_ok());
+        assert!(locked.resolve_writable(&saved).is_err());
+        // Only that folder: another path outside the folders stays closed.
+        let elsewhere = other.path().join("x.txt");
+        std::fs::write(&elsewhere, "x").unwrap();
+        assert!(matches!(
+            locked.resolve(&elsewhere.to_string_lossy()),
+            Err(ToolError::OutsideWorkspace(_))
+        ));
+        assert_eq!(
+            locked.results_dir(),
+            results.path().canonicalize().ok().as_deref()
+        );
+    }
+
+    #[test]
     fn a_profile_never_opens_a_path_the_workspace_refuses() {
         let layout = layout();
         let read_only = Workspace::new(layout.first.path())
@@ -1356,14 +1681,14 @@ mod tests {
                 mode: PathMode::Read,
             }]);
         for rules in [
-            crate::profile::ProfileRules::default(),
-            crate::profile::ProfileRules {
+            imperium_policy::profile::ProfileRules::default(),
+            imperium_policy::profile::ProfileRules {
                 local_files_only: true,
                 ..Default::default()
             },
-            crate::profile::ProfileRules {
-                mcp: crate::profile::Allowlist::All,
-                plugins: crate::profile::Allowlist::All,
+            imperium_policy::profile::ProfileRules {
+                mcp: imperium_policy::profile::Allowlist::All,
+                plugins: imperium_policy::profile::Allowlist::All,
                 local_files_only: false,
             },
         ] {
@@ -1386,7 +1711,7 @@ mod tests {
         let workspace = layout.workspace.clone().with_profile(profile.clone());
         let granted = at(&layout.grant, "g.txt");
         assert!(workspace.resolve(&granted).is_ok());
-        profile.set(crate::profile::ProfileRules {
+        profile.set(imperium_policy::profile::ProfileRules {
             local_files_only: true,
             ..Default::default()
         });
@@ -1413,10 +1738,11 @@ mod tests {
                 .resolve_remote("/opt/toolchains/bin/go", false)
                 .is_ok()
         );
-        let locked = workspace.with_profile(AgentProfile::new(crate::profile::ProfileRules {
-            local_files_only: true,
-            ..Default::default()
-        }));
+        let locked =
+            workspace.with_profile(AgentProfile::new(imperium_policy::profile::ProfileRules {
+                local_files_only: true,
+                ..Default::default()
+            }));
         assert!(locked.resolve_remote("src/main.rs", true).is_ok());
         assert!(matches!(
             locked.resolve_remote("/opt/toolchains/bin/go", false),
@@ -1443,10 +1769,11 @@ mod tests {
         let settings = config.join("config.toml").to_string_lossy().to_string();
         // Without the lock the folder is the agent's like any other.
         assert!(workspace.resolve(&settings).is_ok());
-        let locked = workspace.with_profile(AgentProfile::new(crate::profile::ProfileRules {
-            local_files_only: true,
-            ..Default::default()
-        }));
+        let locked =
+            workspace.with_profile(AgentProfile::new(imperium_policy::profile::ProfileRules {
+                local_files_only: true,
+                ..Default::default()
+            }));
         for path in [
             settings,
             "fake-config/config.toml".to_string(),
@@ -1471,12 +1798,12 @@ mod tests {
         std::fs::create_dir_all(project.path().join(".imperium")).unwrap();
         std::fs::write(project.path().join(".imperium/config.toml"), "x = 1").unwrap();
         let open = Workspace::new(project.path()).unwrap();
-        let locked = open
-            .clone()
-            .with_profile(AgentProfile::new(crate::profile::ProfileRules {
-                local_files_only: true,
-                ..Default::default()
-            }));
+        let locked =
+            open.clone()
+                .with_profile(AgentProfile::new(imperium_policy::profile::ProfileRules {
+                    local_files_only: true,
+                    ..Default::default()
+                }));
         for file in [
             ".imperium/config.toml",
             ".imperium/config.local.toml",
@@ -1508,7 +1835,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let locked = Workspace::new(project.path())
             .unwrap()
-            .with_profile(AgentProfile::new(crate::profile::ProfileRules {
+            .with_profile(AgentProfile::new(imperium_policy::profile::ProfileRules {
                 local_files_only: true,
                 ..Default::default()
             }));
@@ -1565,7 +1892,7 @@ mod tests {
         let tree = tempfile::tempdir().unwrap();
         let moved = workspace.with_roots(&[tree.path()]).unwrap();
         assert_eq!(moved.profile(), &profile);
-        profile.set(crate::profile::ProfileRules {
+        profile.set(imperium_policy::profile::ProfileRules {
             local_files_only: true,
             ..Default::default()
         });

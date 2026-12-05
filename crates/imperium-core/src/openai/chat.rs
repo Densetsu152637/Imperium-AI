@@ -109,6 +109,15 @@ async fn handle(api: &ApiState, body: &[u8]) -> Result<Response, ApiError> {
     daemon
         .check_selectable(&resolved)
         .map_err(ApiError::unavailable)?;
+    // The local API relays with the model's key and no gateway client, so a call to Imperium
+    // Cloud would spend the user's wallet unnumbered and unbooked, for any program holding an
+    // API token. It is refused until the Cloud opt-in exists.
+    if resolved.kind == imperium_config::IMPERIUM_KIND {
+        return Err(ApiError::unavailable(
+            "Imperium Cloud models are not available through the local API: a program holding an API token must not spend the Imperium Cloud wallet. Use a session instead."
+                .to_string(),
+        ));
+    }
     let wants_tools = request
         .get("tools")
         .and_then(Value::as_array)
@@ -153,6 +162,8 @@ async fn handle(api: &ApiState, body: &[u8]) -> Result<Response, ApiError> {
         prompt_tokens: u64::from(prompt_estimate),
         completion_tokens: client_cap.unwrap_or(DEFAULT_REPLY_RESERVE),
         cached_tokens: 0,
+        charged: None,
+        cost_unknown: false,
     };
     let reservation = budgets::reserve_api_call(
         &daemon,
@@ -174,6 +185,13 @@ async fn handle(api: &ApiState, body: &[u8]) -> Result<Response, ApiError> {
         )
     };
     let mut upstream = relayed_body(request, &resolved.model, streaming);
+    if resolved
+        .spec
+        .split_once(':')
+        .is_some_and(|(endpoint, _)| endpoint == imperium_config::NCM_ENDPOINT)
+    {
+        ncm_compatible(&mut upstream);
+    }
     if let Some(lease) = &lease {
         // The reservation the runtime made for this call caps its reply; the slot pins the
         // request to the cache of the prompt the holder used last.
@@ -357,6 +375,22 @@ fn relayed_body(request: &Map<String, Value>, model: &str, streaming: bool) -> V
     Value::Object(body)
 }
 
+/// Fits a request to what `ncm-server` takes: `tool_choice` only `none` or `auto` (a forced or
+/// named tool falls back to `auto`), and no `stop` strings or `response_format`, which it does
+/// not implement; it stops at its own end markers.
+fn ncm_compatible(body: &mut Value) {
+    let Some(body) = body.as_object_mut() else {
+        return;
+    };
+    if let Some(choice) = body.get("tool_choice")
+        && !matches!(choice.as_str(), Some("none" | "auto"))
+    {
+        body.insert("tool_choice".into(), json!("auto"));
+    }
+    body.remove("stop");
+    body.remove("response_format");
+}
+
 /// One call to the model, with what it takes to account for it when it ends.
 struct Call {
     daemon: Arc<DaemonState>,
@@ -403,6 +437,8 @@ impl Call {
             prompt_tokens: u64::from(self.prompt_estimate),
             completion_tokens: (reply_chars as u64).div_ceil(3),
             cached_tokens: 0,
+            charged: None,
+            cost_unknown: false,
         });
         budgets::record(
             &self.daemon,
@@ -412,6 +448,7 @@ impl Call {
                 spec: self.id.clone(),
                 tokens: usage.prompt_tokens.saturating_add(usage.completion_tokens),
                 cost_usd: self.pricing.map(|pricing| pricing.cost_usd(&usage)),
+                currency: None,
             },
             None,
         );
@@ -583,6 +620,8 @@ fn read_usage(value: &Value) -> Option<Usage> {
                 .get("prompt_tokens_details")
                 .and_then(|details| details.get("cached_tokens")),
         ),
+        charged: None,
+        cost_unknown: false,
     })
 }
 
@@ -656,6 +695,27 @@ mod tests {
     }
 
     #[test]
+    fn ncm_requests_drop_what_ncm_server_does_not_take() {
+        let mut body = json!({
+            "model": "princeps-ncm-250m",
+            "messages": [],
+            "tools": [{"type": "function", "function": {"name": "f"}}],
+            "tool_choice": {"type": "function", "function": {"name": "f"}},
+            "stop": ["END"],
+            "response_format": {"type": "json_object"},
+        });
+        ncm_compatible(&mut body);
+        assert_eq!(body["tool_choice"], "auto");
+        assert!(body.get("stop").is_none() && body.get("response_format").is_none());
+        let mut required = json!({"tool_choice": "required"});
+        ncm_compatible(&mut required);
+        assert_eq!(required["tool_choice"], "auto");
+        let mut none = json!({"tool_choice": "none"});
+        ncm_compatible(&mut none);
+        assert_eq!(none["tool_choice"], "none");
+    }
+
+    #[test]
     fn usage_is_read_from_a_response_or_a_final_chunk() {
         let chunk = json!({"choices": [], "usage": {
             "prompt_tokens": 30, "completion_tokens": 5,
@@ -665,7 +725,9 @@ mod tests {
             Some(Usage {
                 prompt_tokens: 30,
                 completion_tokens: 5,
-                cached_tokens: 10
+                cached_tokens: 10,
+                charged: None,
+                cost_unknown: false,
             })
         );
         assert_eq!(read_usage(&json!({"choices": [], "usage": null})), None);

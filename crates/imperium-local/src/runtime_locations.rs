@@ -441,10 +441,9 @@ mod tests {
             "newest first, and listed once"
         );
         assert!(found.iter().all(|path| !path.starts_with(&deep)));
-        assert!(
-            found
-                .iter()
-                .all(|path| !path.to_string_lossy().contains("mlx"))
-        );
+        // Test the folder, not the whole path: the random temp dir name can
+        // itself contain "mlx".
+        let mlx = backends.join("mlx-engine");
+        assert!(found.iter().all(|path| !path.starts_with(&mlx)));
     }
 }

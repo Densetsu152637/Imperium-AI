@@ -33,7 +33,7 @@ effort?: "low" | "medium" | "high" | "max",
  * How the session's calls are approved beside the permission rules (`session.control`
  * `set_permission_mode`), kept across restarts; absent from daemons that predate it.
  */
-permission_mode?: "ask" | "default" | "accept_edits" | "plan" | "full", 
+permission_mode?: "ask" | "default" | "auto" | "accept_edits" | "plan" | "full", 
 /**
  * Whether the session's model can reason, so its effort applies (clients show the effort
  * control only then).
@@ -104,4 +104,28 @@ read_only: boolean,
  * Set when a persistent agent started the session (or the user started one of its
  * suggestions): shown as "started by <agent>" with the reason.
  */
-started_by?: StartedBy, };
+started_by?: StartedBy, 
+/**
+ * The pull request the session is bound to (`pull_requests.bind`, or opened by
+ * `session.review_pull_request`), as `https://github.com/<owner>/<repo>/pull/<n>`. Kept
+ * across restarts; absent from daemons that predate it and while nothing is bound. The
+ * `status_detail` `repo#n` watch string keeps its format.
+ */
+pull_request_url?: string, 
+/**
+ * `true` while every call that is not a read asks, whatever the mode or the rules say: a
+ * session the daemon started from review comments written by other people (capped for its
+ * whole life, and the user cannot lift it: start a new session or branch to work
+ * uncapped), or a session during a turn woken by such comments.
+ */
+capped?: boolean, 
+/**
+ * Whether a turn in the session runs with more than a plain session's rights: a persistent
+ * or project agent's session, one bound to an agent, or one in an environment whose own
+ * permissions allow more (a path grant or an allow rule). Starting or steering a turn in it
+ * (`session.send`, `session.builtin`, `session.agent_resume`, `session.agent_ask`,
+ * `session.compare`, `session.queue` `edit`/`steer`, `session.control`
+ * `resume`/`resume_now`/`unarchive`) is the user's own call (`-32005` to anyone else), so a
+ * client makes it on the user's own connection. Absent from daemons that predate it.
+ */
+reaches_further: boolean, };

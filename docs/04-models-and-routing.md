@@ -7,7 +7,7 @@
 | Hosted endpoint      | OpenAI-compatible Chat Completions / Responses | OpenRouter, Together, Groq, DeepInfra, self-hosted, vendor APIs |
 | Anthropic-compatible | Messages API                               | Optional adapter                            |
 | llama.cpp            | Supervised `llama-server` (OpenAI-compatible) | Native on all platforms                  |
-| vLLM                 | Supervised `vllm serve` (OpenAI-compatible) | Linux, WSL2, Docker, or remote host        |
+| vLLM                 | Supervised `vllm serve` (OpenAI-compatible) | Linux, Windows through WSL2, Docker, or remote host |
 | External local       | Ollama, LM Studio, TabbyAPI, etc.          | Registered as endpoints; not supervised     |
 
 Everything speaks OpenAI-compatible HTTP internally, so routing and telemetry are uniform.
@@ -57,8 +57,11 @@ paths are later work.
   and GGUF files that are not language models (architectures such as `flux` or `qwen_image`,
   or a header with neither layers nor context length). These are listed as skipped, not as
   models that do not fit.
-- A vLLM model on a machine that cannot run vLLM (anything but Linux and WSL2) says so
-  (`problem` in `models.local`) instead of reading *does not fit*.
+- A vLLM model on a machine that cannot run vLLM (anything but Linux, WSL2, or Windows with vLLM
+  set up in WSL2) says so (`problem` in `models.local`) instead of reading *does not fit*.
+- **NCM weight files** (Princeps): a lone `.safetensors` file whose header marks it as one is an
+  `ncm:<stem>` model, served by [`ncm-server`](#ncm-models-ncm-server-implemented-stage-1); any
+  other lone safetensors file stays unlisted.
 
 ## Setting up models from the app
 
@@ -72,14 +75,19 @@ read again, so such a save never brings an old value back.
 | --- | --- | --- |
 | `models.add_folder` `{path}` | `imperium models folders add <path>` | Adds an absolute folder to `models.folders` (once), scans at once (starting the local runtime if it was not running), returns `models.local` |
 | `models.remove_folder` `{path}` | `imperium models folders remove <path>` | Removes it and scans again; nothing in the folder is touched |
+| `models.rescan` | `imperium models folders rescan` | Scans the model folders and the download folder again and returns the listing with `found`, `added` and `removed` ([local models off by default](#local-models-are-off-by-default-implemented): it lists models as off and starts nothing) |
 | `models.local` | `imperium models folders`, `imperium models local` | Also reports `configured_folders` (removable), `default_model`, and per model `repo`, `mmproj`, and `problem` |
 | `models.use` `{model}` | `imperium models use <id>` | Sets `models.default` from a local model id (`llamacpp:<id>`), a model-table id (its spec), or a spec |
 | `models.test` `{model, prompt?}` | `imperium models test <id>` | Loads the model if needed (as any session would, through the supervisor) and sends one short prompt; returns the reply, completion tokens, seconds, tokens per second (llama.cpp's own measurement when it reports one), and the load wait, or why it failed. Works for hosted models too |
 | `models.bench` `{model?, cold?}`, `models.bench_results` `{model?}`, `models.bench_cancel` `{run_id}` | `imperium models bench [<id>] [--results] [--warm]` | The [local model benchmark](#local-model-benchmark-implemented): starts a run (one run at a time), lists saved results and this session's runs, stops a run |
 | `models.add_endpoint` `{id, base_url, api_key?, model?, make_default}` | — | Writes `[endpoints.<id>]` with the key as a keychain reference (`<id>-api-key`), optionally making `<id>:<model>` the default |
-| `runtime.status` | `imperium runtime status` | See [runtime readiness](#runtime-readiness) |
-| `runtime.set_server` `{path}` | `imperium runtime use [<path>]` | Sets (or with null clears) `runtime.llamacpp.custom_path`; models loaded from then on use it |
-| `runtime.install` | `imperium runtime install` | Installs llama.cpp's own build for this machine from its GitHub release in the background with `runtime.install_progress` notifications, falling back to the next build when one does not run ([runtimes](#runtimes)); new loads use it unless a custom server is set |
+| `runtime.status` | `imperium runtime status` | See [runtime readiness](#runtime-readiness); also `update_check` (the last daily check, [updates](#llamacpp-updates)) and `offers` (the downloads on offer, none started) |
+| `runtime.set_server` `{path}` | `imperium runtime use [<path>]` | Sets (or with null clears) `runtime.llamacpp.custom_path`; models loaded from then on use it. Answered only to a process of the user's own on the local socket ([who may call it](#llamacpp-updates)) |
+| (CLI only) | `imperium runtime use --build <bNNNNN>` | Rolls back (or forward) to an installed llama.cpp build, such as the one kept before an update; nothing is downloaded |
+| (CLI only) | `imperium runtime vllm setup\|status\|remove` | The managed vLLM environment ([backends](#runtimes)); runs on this machine, not through the daemon |
+| `runtime.install` `{release}` | `imperium runtime install [--yes]` | Installs the llama.cpp release the user approved (`release`, such as `b12900`: the latest as `runtime.check_update` showed it, or the pinned one) for this machine in the background with `runtime.install_progress` notifications, falling back to the next build when one does not run ([runtimes](#runtimes)). It is refused when the latest has changed since the approval. The CLI shows the source, size and SHA-256 digests and asks first, installs exactly the release it showed, and when that has no build that runs here shows the pinned release and asks again. Answered only to a process of the user's own on the local socket; new loads use it unless a custom server is set |
+| `runtime.check_update` `{force?}` | (`imperium runtime status` and `update`) | Looks for a newer llama.cpp release (`ggml-org/llama.cpp`'s latest, not the pinned one), at most once a day unless `force`, and says what updating would download, how much, and where it would go ([updates](#llamacpp-updates)); downloads nothing |
+| `runtime.update` `{release}` | `imperium runtime update [--yes]` | Installs the release the user approved (`release`: the latest as `runtime.check_update` showed it) beside the build in use, smoke-tests it, and switches to it with `runtime.install_progress` notifications; for a `custom_path` outside Imperium's folders it goes in a sibling folder instead ([updates](#llamacpp-updates)). Refused when the latest has changed since the approval. The call is the user's yes, and is answered only to a process of the user's own on the local socket |
 | `runtime.update_external` | — | Runs the package manager's upgrade of the `llama-server` in use (winget, scoop, Chocolatey, Homebrew; the llama.cpp package only) in the background with `runtime.update_progress` notifications; refused while a model is loaded from it ([updates](#llamacpp-updates)) |
 
 `models.default`, `models.folders`, and `runtime.llamacpp.custom_path` set with `config.set`
@@ -126,7 +134,7 @@ imperium models cancel dl-1
 - **Fit.** `models.hf_files` estimates whether each choice fits this machine from its size
   alone (the header is not read yet): the KV cache is taken as a fifth of the weights, and the
   answer is `gpu`, `partial`, `cpu`, or `none`, as in `models.local`. vLLM folders need Linux
-  and the GPU.
+  (or WSL2 on Windows) and the GPU.
 - **Downloading.** Each file streams to `<file>.part`; an interrupted download resumes from it
   with a `Range` request (from scratch if the server ignores the range). The SHA256 is checked
   when the listing gave one, and a mismatching file is deleted. Only then is the file renamed
@@ -208,33 +216,79 @@ desktop shows a card ([07](07-desktop-ui.md)); `imperium chat` prints the sugges
 
 ## Runtimes
 
-**Implemented:** `imperium runtime install [--pack <id>]` (and `runtime.install`, *Install
-llama.cpp* in the app) installs llama.cpp's own release build from
-[ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp/releases) at the ref pinned in
-`runtimes/llama-cpp.env`:
+**Agents cannot install, update or switch a runtime on their own.** Run by an agent, `imperium
+runtime install|update|remove|use` (also `runtime vllm setup|remove`) and `imperium config
+set|unset` of the `runtime.*` keys that name a binary, a path, extra arguments, a version, an
+image or the update policy are on the [safety floor](05-tools-and-isolation.md): they ask the
+user every time in every permission mode, and an allow rule does not lift it. File tools asking
+to write under `<data>/runtimes` (the installed builds and the managed vLLM environment), or
+under a build `runtime.update` installed beside a `llama-server` the user keeps outside
+Imperium's folders, are refused outright, and a command that names either folder asks every
+time (written as an absolute path: a relative path, `~`, `%APPDATA%` or a variable is not seen);
+the OS and container tiers mount that build read-only. `imperium runtime install|update|use`
+write nothing themselves: the daemon downloads, installs and switches (`--build` included), and
+only for the user's own process, so a script, an alias or a copied `imperium` run by an agent
+gets the same refusal. `imperium runtime vllm setup|remove` run in the command's own process and
+refuse when it, or a process it descends from, carries the daemon's spawned mark. Under the `policy` tier the floor's reading of command text is a best-effort speed bump that a command obfuscated far enough can get past. The daemon's user-only checks above read no command text, so spelling tricks do not pass them, but they are guards that decide from process ancestry and the spawned mark, not boundaries: a process an agent detaches outside its own tree with the mark cleared is not caught. The only boundary is the OS or container isolation tier, which becomes the default (see [what holds](05-tools-and-isolation.md#what-holds-and-what-is-a-speed-bump)). Limits: interpreters and scripts (`python -c "import subprocess; …"`) are unseen by the
+floor; the daemon RPC through a `run_command` that reads the endpoint file under the policy tier
+is a residual; and a launch-time hash check of the binary against its install record is a
+residual too (a manifest of the executable plus the libraries it loads). `status`,
+`candidates`, `vllm status` and `ncm status` stay unfloored (`status` also runs the daily,
+cached `runtime.check_update`, which downloads nothing). The daemon's `config.set` of those keys,
+and `runtime.install`, `runtime.update` and `runtime.set_server`, are refused unless the caller
+is a process of the user's own on the local socket.
+
+**Implemented:** `imperium runtime install [--pack <id>] [--yes]` (and `runtime.install`,
+*Install llama.cpp* in the app) installs llama.cpp's own release build from
+[ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp/releases): the latest release, or,
+when that cannot be read or has no build that runs here, the ref pinned in
+`runtimes/llama-cpp.env` (the release Imperium was tested with). It shows the source, the build
+and its size, and asks first (`--yes` approves it for a script); the app's button shows the same
+before it downloads:
 
 - **Which build.** For `runtime.llamacpp.backend = "auto"` the builds are tried best first: on
   an NVIDIA GPU CUDA 13 (driver 580 or newer), then CUDA 12 (driver 525 or newer, x64), then
   Vulkan, then the CPU build; Metal on Apple Silicon; the CPU build elsewhere. A configured
-  backend (or `--pack windows-x64-vulkan`) installs only that build. Builds are named
+  backend (or `--pack windows-x64-vulkan`) installs only that build. On a machine with a GPU the app, `runtime.install` and `runtime.update` try only GPU builds
+  (what the approval showed, so no CPU build downloads unshown); `backend = "cpu"` installs
+  the CPU build there. Builds are named
   `<os>-<arch>-<backend>` and matched to the release's assets, such as
   `llama-<ref>-bin-win-cuda-13.5-x64.zip`; a CUDA build also gets its CUDA runtime libraries
   (`cudart-llama-bin-win-cuda-13.5-x64.zip`), unpacked beside `llama-server`.
 - **Download and verification.** The release is read from the GitHub API, and each asset is
   downloaded through its API URL with `Accept: application/octet-stream` (the
-  `github.com/.../releases/download` links have returned 504 for hours at a time). Every asset
-  is checked against the SHA-256 `digest` GitHub publishes for it; an asset without one, or
-  with a different hash, is refused and nothing is replaced.
+  `github.com/.../releases/download` links have returned 504 for hours at a time). Only
+  `https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/<id>` addresses are used
+  (checked again for each asset just before it is fetched, whatever planned the install), and
+  a release tag must be a plain `b<digits>` build (it names a folder). Every asset is checked
+  against the SHA-256 `digest` GitHub publishes for it; an asset without one, or with a
+  different hash, is refused and nothing is replaced.
+- **Unpacking.** Each archive (`.zip` or `.tar.gz`) is unpacked into a staging folder, writing
+  only regular files, folders and links beneath it. A zip entry with an absolute path, a `..`
+  component, a drive prefix or a NUL is refused, as is a zip symlink or any non-regular zip
+  entry (a FIFO or device). In a tar, a `..` component is refused and an absolute or
+  drive-prefixed name is made relative (the tar crate strips it); sparse files, devices, FIFOs
+  and unknown types are refused, and a symlink or hard link is allowed only inside the tree
+  (its target is neither absolute nor contains `..`). Pax global headers are accepted.
+  Files keep their executable bit. Unpacking is bounded by what is actually written,
+  not by sizes the archive declares: at most 8 GiB in total, 20 000 entries, and no zip entry
+  over 100 MB that expands more than 200:1. An archive past any limit fails the install with
+  invalid data and the staging folder is removed, so no partial build is left. A zip entry's
+  compressed size, as declared, bounds its ratio check. A tar's long-name and pax headers are
+  read whole but only within the total cap, and because tar entries are unpacked one at a time
+  the crate's deferred handling of read-only folders is lost (llama.cpp's folders are 0755).
+  The unpacked build is searched for `llama-server` without following symlinks.
 - **Fallback.** After unpacking, the build is checked as in [runtime readiness](#runtime-readiness).
   A build that does not start is removed and the next one tried; one that starts but does not
   see the GPU is kept only if no later build does better. A failed download stops the install.
 - **Where.** `<data>/runtimes/llama.cpp/<ref>/imperium-runtime-llama.cpp-<build>/bin/`, with an
-  `imperium-runtime.json` recording the assets and digests. The first installed build of the
-  list above is used.
+  `imperium-runtime.json` recording the assets and digests. `<data>/runtimes/llama.cpp/active.json`
+  names the release new loads use and the one kept before it; the first installed build of the
+  list above, in that release, is used.
 
 **Which `llama-server` is used**, in order: `runtime.llamacpp.custom_path`; an installed build
-(of the pinned release, else of the newest earlier release still installed, until the pinned
-one is); otherwise, while `runtime.llamacpp.find_existing` is on (the default), a
+(of the release `active.json` names, else of the pinned release, else of the newest earlier
+release still installed); otherwise, while `runtime.llamacpp.find_existing` is on (the default), a
 `llama-server` already on this machine that starts and whose `--help` lists every flag Imperium
 passes (`--kv-unified-per-slot`, `--no-cache-idle-slots`, ...). The daemon looks for one in the
 background when it starts and whenever the server is changed; `runtime.status` reports it as
@@ -261,31 +315,68 @@ source `detected` and the app says so on the runtime card. Installing a build re
   sees another GPU, then one that could not say, then a CPU-only one; among equals the newest
   build (the number in `--version`), then the first found.
 
-**Installed when first needed.** With `runtime.llamacpp.auto_install` on (the default) and no
-custom path, the daemon installs llama.cpp's build for this machine by itself (as
-`runtime.install` would, with the same progress notifications, verification, and fallback)
-the first time a runtime is needed: when a llama.cpp model is about to load, or when the Local
-models panel opens (`runtime.status`); never when the app starts. It does so when no usable
-`llama-server` is installed or found (the load waits for the install and then goes ahead), and
-in the background when the one found runs on the CPU only although this machine has a GPU a
-build supports (the GPU build is used from the next load; with `backend = "cpu"` it is not).
-An automatic install is tried once per daemon run; after a failure the load fails with *No
-llama.cpp runtime yet — open Local models → Runtime to install one or choose an existing
-llama-server (or run `imperium runtime install`)* and the reason, and *Install official build*
-tries again. With `auto_install` off, a missing runtime fails the load with that message, and
-the session model selector warns before a llama.cpp model is chosen.
+**Offered when first needed, never downloaded unasked.** With local models on
+(`models.local.enabled`) and no custom path, when no usable `llama-server` is installed or
+found (or only a CPU one on a machine with a GPU a build supports, or Imperium's build is for
+an earlier release than the pinned one), `runtime.status` lists an offer (`offers`, runtime
+`llamacpp`) saying what it would download, from where (`github.com/ggml-org/llama.cpp`) and,
+once a release has been read, how many MiB, and the app shows a *Download llama.cpp* button; in
+a terminal `imperium runtime status` prints the same with the command that approves it
+(`imperium runtime install`, which shows the size and asks). When a Hugging Face model folder
+(`vllm:<id>`) is listed and no vLLM is set up, a second offer (runtime `vllm`) names
+`imperium runtime vllm setup`, which prints what it needs and asks before it downloads
+anything. `runtime.llamacpp.auto_install` (on by default) decides whether the llama.cpp offer is
+made; it never installs by itself. A load that finds no runtime fails with *No llama.cpp
+runtime yet — open Local models → Runtime to install one or choose an existing llama-server
+(or run `imperium runtime install`)*, adds that Imperium does not download llama.cpp without
+the user's approval, and waits only for an installation the user already started. Nothing is
+offered, checked or downloaded while local models are off.
 
 ### llama.cpp updates
 
-llama.cpp has no updater of its own, so llama.cpp updates with Imperium:
+llama.cpp has no updater of its own, so Imperium updates it, only when the user says so:
 
-- **Imperium's build.** Builds live under the release ref Imperium pins, so when an update
-  pins a newer release, the earlier build stays in use and the pinned one is installed (as
-  above) the next time a local model is needed. Models already loaded keep the earlier build;
-  new loads use the new one. The new build must start and list every flag Imperium passes, or
-  it is removed and the earlier build stays (a rollback). One earlier release is kept until a
-  model has loaded with the new build; then it is deleted (left for later while a model still
-  holds its files).
+- **The check.** `runtime.check_update` reads the latest release of `ggml-org/llama.cpp` (not
+  the pinned one) from GitHub's API: at most once a day (the answer is kept in
+  `<data>/runtimes/llama.cpp/update-check.json`), only while local models are on, and not at
+  all with `runtime.llamacpp.check_updates` off (a user's own `force` still asks). A failed
+  check is not repeated for an hour. `imperium runtime status` and the Local models panel then
+  show *update available: bNNNNN* with the download's size and where it would go. A check
+  downloads nothing, and an update is never started by a check, by opening the app, or by a
+  model load.
+- **Imperium's build.** `imperium runtime update` (and the panel's *Update to bNNNNN* button,
+  `runtime.update`) shows the source, the build for this machine (CUDA 13, CUDA 12, Vulkan,
+  then CPU: the same order as an install, but never trading a GPU build for the CPU's), its
+  size and where it goes, and asks (`--yes` approves it). It installs the latest release side
+  by side under `<data>/runtimes/llama.cpp/<bNNNNN>/` through the same download, SHA-256
+  verification and guarded unpacking as an install (a mismatch or a missing digest refuses it
+  and changes nothing), runs `llama-server --version`, `--help` (every flag Imperium passes)
+  and `--list-devices`, and only then switches `active.json` to it. A build that does not start,
+  lacks a flag, or does not see a GPU the machine has is removed and the next is tried; if none
+  passes, the update fails and the build in use is still the one in use. Models already loaded
+  keep the old build; new loads use the new one. The old build stays for rollback
+  (`imperium runtime use --build <old>`, which switches back without downloading) and at most
+  two builds are kept: the one in use and the one before it.
+- **Who may start it.** `runtime.install`, `runtime.update`, `runtime.update_external` and
+  `runtime.set_server` are answered only to a process of the user's own on the local socket (the same check as an
+  extension grant, `peer::may_grant`): not an agent's shell, a mod, a paired phone, a connection
+  over TCP, or a server. The desktop app makes these calls itself (`runtime_user_call`), and the
+  CLI from the user's own terminal. An agent's `imperium runtime install|update|use` (a path or
+  `--build`) and `runtime vllm setup` ask the person through the safety floor. What the user
+  approves is a release: the daemon installs exactly that release (`release` in the call) and
+  refuses when the latest has changed since the approval, and the prompt shows each file's
+  SHA-256 as the release lists it.
+- **A `llama-server` of the user's own** (`runtime.llamacpp.custom_path`, outside Imperium's
+  folders, in a folder named like `b12823` or `llama-...`): `runtime.update` downloads the
+  latest verified release into a *sibling* folder in the same parent (for
+  `D:/AI-Models/llama.cpp/b12823/bin/llama-server.exe` that is
+  `D:/AI-Models/llama.cpp/b12900/bin/llama-server.exe`), smoke-tests it as above, and only then
+  points `custom_path` at it. The folder the user named is never written to, replaced or
+  deleted, and a sibling that already exists is never replaced (the update stops). The new
+  build is Imperium's own from then on: file tools never write into it and a command that names
+  it asks, as for `<data>/runtimes`. A
+  `llama-server` in a folder not named like a llama.cpp build has no sibling to use; the
+  refusal says to run `imperium runtime use` (no path) to go back to Imperium's own build.
 - **Package-manager installs** (winget `ggml.llamacpp`, scoop, Chocolatey, Homebrew): when the
   build number in `llama-server --version` is older than the pinned release's (or the server
   lacks a flag Imperium passes), `runtime.status` offers an update (`update`, action
@@ -677,7 +768,7 @@ again).
 
 ### Residency controller (implemented)
 
-**Implemented (roadmap item 16):** `imperium-core` owns every decision about which local models
+**Implemented:** `imperium-core` owns every decision about which local models
 and KV caches are in memory; the `imperium-local` supervisor carries them out and decides
 nothing on its own. The controller (`crates/imperium-core/src/residency.rs`) is a plan → actions
 loop over one vocabulary (`imperium-local::residency`): actions `load`, `unload`, `save_slot`,
@@ -913,10 +1004,11 @@ offload to system memory) and served by a supervised `vllm serve <folder>
 --served-model-name <id>` on a free loopback port, with `--max-model-len` (the per-session
 context), `--max-num-seqs` (the slots; no token pool), and a `--gpu-memory-utilization` sized to the model's
 share of free VRAM plus 5%, capped by `runtime.vllm.max_gpu_memory_utilization`. vLLM is
-available on Linux (including WSL2) through `runtime.vllm.command` (default `vllm` on `PATH`);
-elsewhere such models are listed but unavailable, so routing falls back. Managed `uv`
-environments and the Docker image are later work; on another platform, run Imperium on a
-Linux host and use it through [SSH](05-tools-and-isolation.md#ssh-hosts).
+available on Linux (including inside WSL2) through `runtime.vllm.command` (default `vllm` on
+`PATH`), and on native Windows through a WSL2 distribution ([WSL mode](#vllm-in-wsl2-windows-implemented));
+elsewhere such models are listed but unavailable, so routing falls back. The managed `uv`
+environment and the Docker image are described below; on macOS, run Imperium on a Linux host
+and use it through [SSH](05-tools-and-isolation.md#ssh-hosts).
 
 The supervisor does not know either runtime by name: it holds an ordered list of runtime
 backends (`RuntimeBackend` in `imperium-local`), llama.cpp then vLLM by default, and serves a
@@ -929,12 +1021,250 @@ and passing it to `Supervisor::with_backends`.
   Metal) are downloaded on demand and verified by SHA-256 ([runtimes](#runtimes)). Users can
   point at their own `llama-server` build instead, and one already on the machine is used
   while none is installed.
-- **vLLM:** installed into a managed `uv` environment on Linux/WSL2, or run from the official
-  Docker image, or used on a remote host. Imperium never bundles vLLM.
+- **vLLM** (managed environment, implemented): installed into a managed `uv` environment on
+  Linux/WSL2 (or, from native Windows, inside a WSL2 distribution: [WSL mode](#vllm-in-wsl2-windows-implemented)),
+  or run from the official Docker image, or used on a remote host. Imperium never
+  bundles vLLM and never sets it up by itself: only `imperium runtime vllm setup` does, after
+  showing what it needs and asking.
+  - `imperium runtime vllm setup [--docker | --wsl] [--yes] [--version <v>]` prints the requirements,
+    the GPUs found and the folder, then asks (without a terminal `--yes` is the only way to
+    approve). A virtual environment mode needs `uv` on PATH and about 10 to 15 GiB of disk
+    (PyTorch, CUDA libraries, vLLM), Linux or WSL2, and an NVIDIA GPU with a CUDA 12 driver
+    (the PyPI build targets CUDA); it runs `uv venv --python 3.12` and `uv pip install
+    vllm==<version>` under `<data dir>/runtimes/vllm/<version>/venv`, then `vllm --version`. Docker
+    mode (`--docker`) needs Docker and, for NVIDIA GPUs, the NVIDIA Container Toolkit, runs `docker
+    pull <image>` (about 10 to 20 GiB), and starts each model in a container of its own:
+    `docker run --rm --pull=never --security-opt no-new-privileges --gpus all --ipc=host`, the
+    model folder mounted read-only, the port published on the loopback only, `--entrypoint vllm`.
+    `--pull=never` means only the image setup pulled is used; a start that finds it missing says
+    to run `imperium runtime vllm setup --docker`. `--gpus all` and `--ipc=host` are what
+    vLLM's own instructions use: the container sees every GPU (not only the one the planner
+    chose) and the host's shared memory, and runs as the image's user (usually root) inside its
+    container; `--cap-drop=ALL` is not used because it is not known to work with the NVIDIA
+    runtime and vLLM. For AMD or Intel GPUs set `runtime.vllm.docker_image` to a build for them.
+    The container's name holds the daemon's pid, a counter and the port. It is removed when the
+    model stops, when a start fails or is cancelled, and when the daemon drops the server. Each
+    container carries two labels, `imperium.scope=<host name>:<hash of the data folder>` and
+    `imperium.pid=<daemon pid>`. A container a killed daemon left behind is removed by a sweep that
+    runs once when the first daemon of the process starts, in the background: it lists only
+    containers with this host's and data folder's scope label and name prefix, and removes those
+    whose pid no longer runs (never this daemon's own). It assumes Docker and the daemon share a
+    host and a pid namespace, so with `DOCKER_HOST` set (a remote or differently namespaced
+    Docker) it does nothing, and each of its Docker calls is killed after 10 s. The server's pid in the resource monitor is the `docker run` client's,
+    so its CPU, RAM and GPU figures are the client's, not the container's.
+  - The version and image are pinned in `runtimes/vllm.env` and overridden by
+    `runtime.vllm.version` and `runtime.vllm.docker_image` (or `--version`); both are checked
+    against the characters a version or image reference uses before they reach a command.
+    Everything runs without a shell; output is shown line by line with URL credentials and
+    Hugging Face tokens masked, and no secret is put on a command line or in the record
+    (`managed.json`, written last, so an interrupted setup records nothing; a record naming a
+    version or image setup could not have written is ignored and refused by `remove`). `uv`
+    and `docker` inherit the caller's environment, so `UV_*`, `PIP_*` and proxy variables apply
+    (setup lists the names of those set, never their values), and `uv` may download a Python of
+    its own. vLLM is started with `VLLM_NO_USAGE_STATS=1` and `DO_NOT_TRACK=1`. A command
+    that runs over an hour is killed. A failure removes the unfinished environment and shows the
+    end of the failing command's output; setting up what is already recorded changes nothing,
+    and another version, mode or image needs `remove` first. `--version` applies to the virtual
+    environment only; with `--docker` the image names the release.
+  - `imperium runtime vllm status` shows the mode (and distro), version, folder and size and which `vllm` the
+    daemon starts; `imperium runtime vllm remove` deletes the version's folder (and nothing else)
+    or runs `docker rmi`, after asking, and warns when the daemon is running (models loaded
+    from the environment fail once it is gone). An agent's shell command `imperium runtime vllm
+    setup|remove` is left to a person to approve, as the other commands that install or remove
+    software are.
+  - The daemon uses it when it starts: a `runtime.vllm.command` that is set wins, `vllm`
+    included (which forces the one on PATH); else the managed environment's `vllm` (venv or
+    WSL) or its container (Docker); else `vllm` on PATH. On Windows only a WSL environment (or
+    a command pointing into WSL) is usable. Restart the daemon after setup or removal.
+  - Tested with a fake command runner (no `uv`, `pip`, Docker or vLLM runs in tests); not yet
+    verified on hardware, so the first real setup, the container arguments and the free-space
+    check (none: the requirements are shown, the disk is not measured) are the things to watch.
+    No desktop action yet: the CLI is the only way to set it up.
 - Each loaded model is a supervised process with a port, health check, idle timeout, and
   memory reservation. Multiple slots (`--parallel`) over one KV pool (`--kv-unified`) let one
   loaded model serve several agents concurrently; an agent holds a slot and a token reservation
   only while a model call runs.
+
+#### vLLM in WSL2 (Windows, implemented)
+
+On native Windows the daemon runs vLLM inside a WSL2 distribution; Imperium itself stays a
+Windows program. `imperium runtime vllm setup --wsl` makes the same managed `uv` environment
+inside the distro, and the daemon then serves `vllm:<folder>` models by starting `vllm serve`
+there, so routing, memory planning and the resource monitor treat them like any other local
+model. Without that setup (or a `runtime.vllm.command` pointing into WSL) vLLM models stay
+listed but unavailable, as before; the `problem` text says to run the command.
+
+- **Which distro.** `runtime.vllm.wsl_distro`, else WSL's default distro, read from
+  `wsl.exe -l -v` (its UTF-16 output is decoded, with or without a byte order mark, and a
+  localised listing parses the same). It must run under WSL2 (WSL 1 has no GPU), and Docker
+  Desktop's internal `docker-desktop` distros are refused.
+- **Setup** runs, each as `wsl.exe -d <distro> --exec <program> ...` (no shell inside WSL, and
+  no `~`, so the home folder comes from `printenv HOME`), in this order: the distro answers;
+  `uv --version` (also tried at `~/.local/bin/uv` and `~/.cargo/bin/uv`, because `--exec`
+  does not read a login shell's PATH; if none runs, setup says how to install `uv` inside the
+  distro and stops: Imperium never installs it); `nvidia-smi -L` (also at
+  `/usr/lib/wsl/lib/nvidia-smi`), which confirms a CUDA driver is visible in WSL and otherwise
+  stops with an explanation (the NVIDIA driver for Windows provides it; no Linux driver goes
+  into WSL); `rm -rf` of any leftover environment of an earlier failed run; `uv venv --python 3.12`;
+  `uv pip install --python <venv>/bin/python vllm==<version>`; `<venv>/bin/vllm --version`; and
+  last, the record. A failure removes the unfinished environment inside the distro and records
+  nothing. Setting up what is already recorded checks that its `vllm` is there and changes
+  nothing; another distro or version needs `remove` first. The same rules as the other modes
+  apply: it asks first, output is masked, a command that runs over an hour is killed, and the
+  commands run through the same fake-able runner in tests.
+- **Where it lives.** `~/.local/share/imperium/runtimes/vllm/<version>/venv` in the distro's own
+  Linux filesystem (fast, and a Windows-side environment could not run there). `managed.json`
+  on the Windows side records `mode: "wsl"`, the distro and that Linux path; a record whose
+  distro or path setup could not have written is ignored and refused by `remove`, which then
+  runs nothing. `status` asks the distro whether the `vllm` is there (which starts the distro if
+  it is stopped); `remove` runs `rm -rf` on the version's folder inside the distro (a distro that
+  is gone is a warning, and the record is dropped), after asking.
+- **Launch.** `wsl.exe -d <distro> --exec env VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1
+  VLLM_HOST_IP=127.0.0.1 <venv>/bin/vllm serve <model folder> <extras> --host 127.0.0.1
+  --port <port>`: an argument list, no shell, the folder passed as an argument and not
+  mounted. `env` only sets the no-telemetry variables and `VLLM_HOST_IP`, which a Windows
+  environment variable would not reach inside WSL; a program path containing `=` is refused,
+  since `env` would read it as an assignment. The daemon supervises `wsl.exe`.
+- **Model folders** are translated by a pure function: `C:\Models\x` becomes `/mnt/c/Models/x`
+  (WSL's default automount root; spaces are fine, being one argument), and
+  `\\wsl$\<distro>\...` or `\\wsl.localhost\<distro>\...` becomes the path inside the distro
+  (refused when it names another distro). Other UNC paths, paths relative to a drive or to the
+  current drive, and `..` are refused with a message, and the start fails before anything runs.
+  Only drives the distro auto-mounts under `/mnt/<letter>` are reachable: `subst` drives,
+  mapped network drives and a custom `automount.root` in `wsl.conf` are not. Reading a model
+  from `/mnt/c` is slow (a 9P file system); a copy inside the distro loads faster (add its
+  `\\wsl$\<distro>\...` folder to `models.folders`).
+- **Networking.** vLLM binds `127.0.0.1` inside WSL2, whatever `runtime.vllm.extra_args` say
+  (every `--host` argument, abbreviations such as `--hos` included, is dropped and
+  `--host 127.0.0.1` is appended last), and the daemon connects to the same port on Windows
+  through WSL2's localhost forwarding. The HTTP server is never bound to `0.0.0.0`; `env` also
+  sets `VLLM_HOST_IP=127.0.0.1`, so vLLM's internal distributed endpoints do not pick the
+  distro's network address either. Before a start, `%USERPROFILE%\.wslconfig`
+  is read: `localhostForwarding=false` (or a `networkingMode` of `bridged`, `virtioproxy` or
+  `none`) without mirrored networking makes the start fail at once, naming the setting. If the
+  model does not become ready in time, the message points at forwarding too.
+- **Lifetime.** `wsl.exe` is only a relay, and killing it does not reliably end the `vllm`
+  behind it, so stopping a model (and a failed or cancelled start, and dropping the server)
+  signals the process inside the distro: `pkill -TERM -f` of its own command line (the `vllm`
+  path, `serve`, the translated model folder and the port, so another model is never matched
+  even on the same port), then `pgrep -f`
+  for up to 10 s, then `pkill -KILL -f` if it is still there. A daemon that is killed outright
+  leaves the `vllm` running in the distro; `wsl.exe --exec pkill -f vllm` (or `wsl --shutdown`)
+  ends it. The server's pid in the resource monitor is `wsl.exe`'s, so its CPU, RAM and GPU
+  figures are the relay's, not vLLM's.
+- **Command pointing into WSL.** `runtime.vllm.command` set to `/path/to/vllm` or
+  `\\wsl$\<distro>\path\to\vllm` is used the same way (a plain `/path` takes the distro from
+  `runtime.vllm.wsl_distro`, else the default); any other command is a Windows executable, which
+  cannot run vLLM, and the models stay unavailable.
+- Docker mode, the native Linux path, and `--version` are unchanged. Tested with a fake command
+  runner and a fake `wsl.exe` script (unix-only tests; no WSL, `uv`, vLLM or GPU runs in
+  tests); **not yet verified on hardware**: the first real setup, localhost forwarding, GPU
+  visibility in the distro, and how `pkill` sees vLLM's engine processes are the things to
+  watch.
+
+#### NCM models: ncm-server (implemented, stage 1)
+
+Princeps, Imperium's own local model (`princeps-ncm-250m`, a Next Concept Model, and the token
+baseline `princeps-tok-250m`), is one safetensors file served by `ncm-server` from
+Imperium-Models (`models/ncm/runtime`). Emperor and Consul are harness
+profiles over it, not models.
+
+- **Detection.** A `.safetensors` file outside a Hugging Face folder is read for its header:
+  the 8-byte length, then at most 1 MiB of JSON. It is an NCM model only when
+  `__metadata__.ncm_format` is `ncm-safetensors-v1`, never by its name; it is listed as
+  `ncm:<file stem>` with format `NcmSafetensors`. `ncm_config` (TOML, at most 64 KiB) gives the
+  architecture (`ncm` or `tok`) and shape, every number checked against a range, and
+  `ncm_quant` (at most 64 characters) a quantised file's layout. A marked file whose header is
+  too large, runs past the file, is not JSON, names another `ncm_format`, or has an
+  out-of-range number is listed with a `problem` and never loaded; so is one without
+  `tokenizer.json` beside it. Hugging Face folders stay vLLM's and GGUF files llama.cpp's.
+- **The server.** There are no release builds yet. The user builds `ncm-server`
+  (`cargo build --release -p ncm-server --features cuda` in Imperium-Models `models/ncm` for an
+  NVIDIA GPU, or without `--features cuda` for a CPU-only build) and approves it with
+  `imperium runtime ncm use <path>`, at a terminal only: there is no `--yes`, and the command
+  refuses to run without an interactive terminal, so a script, a pipe or an agent cannot approve
+  a binary. It shows the file's path, size and SHA-256 without running it, and refuses a
+  relative path, a symbolic link, a non-file, or a file inside the session workspaces, the
+  worktree folder or a temporary folder (`%TEMP%`, `%LOCALAPPDATA%\Temp`, `/tmp`, `/var/tmp`,
+  `/dev/shm`). Once the user
+  confirms, the file is copied to `<data>/runtimes/ncm-server/user/<sha256>/` (kept when a copy
+  with that hash is already there, as when the build a running server uses is approved again),
+  and only then is the copy asked for its `--version`, from its own folder and with the server's
+  environment allowlist. Whether the build has CUDA comes from that output when it says, else
+  the user is asked (before anything is recorded); it is recorded with the hash in `<data>/runtimes/ncm-server/user.json` (and
+  `runtime.ncm.custom_path` is set). Nothing is searched for on `PATH` and nothing is
+  downloaded. Without an approval an `ncm:` model's `problem` and a failed load say how to build
+  and approve one. Approving a different build removes the copy folders of earlier approvals that nothing holds
+  (best effort: on Windows a folder a running server holds cannot be deleted and stays; on Linux
+  a process running from it or with it as its working directory keeps it; on macOS none is
+  removed). `imperium runtime ncm status` shows the approved build.
+- **Trust anchor.** The design rests on the data folder, and its protection is in place
+  (#304, #330): `<data>/runtimes/` (`ncm-server/user.json` and the copies included) is refused to
+  agent file tools in every mode, and a command line naming it asks every time;
+  `imperium runtime ncm use` is floored (it asks in every permission mode, every time, and no
+  allow rule or "always" answer lifts it) and refuses in a process an agent's command started
+  (`refuse_for_agents`, the same as `runtime vllm setup|remove`); and the daemon answers
+  `config.set` of `runtime.ncm.custom_path` and the other runtime changes only to a process of
+  the user's own. These are **guards, not boundaries**
+  ([05](05-tools-and-isolation.md)). The recorded residuals: another process of the same user
+  running outside Imperium's tools can write the data folder, and with it `user.json` and a
+  matching copy; the command-line floor reads text, so an interpreter or script that builds the
+  path, or a `$VAR` path, is not seen; the caller checks decide from process ancestry, which a
+  process detached from the agent's tree can escape; and on macOS the check-to-exec gap below
+  remains. The hash and folder checks defend against accidents, stale copies and a swapped
+  file, not against a same-user process that can also rewrite the record. The only boundary is
+  the OS or container isolation tier.
+- **Launch.** Every launch runs the approved copy, never the original. Its folder must hold the
+  executable and nothing else (a file dropped there, such as a DLL Windows would load from the
+  executable's folder first, refuses the launch until the build is approved again, which clears
+  the folder); the copy is re-hashed, off the async threads, through a handle held for the
+  server's life (on Windows opened without write or delete sharing, so it cannot be replaced
+  while the server runs; on Linux the server is executed from that same open descriptor,
+  `/proc/self/fd/N`, so the file that was hashed is the file that runs and a swap of the path
+  between the check and the exec changes nothing; macOS keeps that short gap); and the server's
+  working directory is that folder. A DLL left beside
+  the original binary is never loaded. The line is `--model <file> --tokenizer
+  <dir>/tokenizer.json --host 127.0.0.1 --ctx-size <context> --parallel 1 --n-gpu-layers <0|999>
+  --device <cpu|cuda> --alias <id>`, then `runtime.ncm.extra_args`, then the port. The
+  published `ncm-server` has no `--quant` or `--speculate`, so there are no `runtime.ncm.quant`
+  or `runtime.ncm.speculate` settings until it does (a quantised file loads by its own layout). `--host` and `--port` (with abbreviations and `=`
+  forms) are refused in `runtime.ncm.extra_args` when the settings load and dropped from any
+  extra arguments at launch. The child starts with an environment allowlist only: `PATH`,
+  `TEMP`, `TMP`, `HOME`, `LANG`, `CUDA_PATH` (CubeCL reads NVRTC's headers from it) and
+  `CUDA_VISIBLE_DEVICES`, plus `SYSTEMROOT`, `WINDIR` and `USERPROFILE` on Windows and `TMPDIR`,
+  `LD_LIBRARY_PATH`, `CUDA_HOME` and `CUDA_ROOT` on Unix; every other variable, `CUBECL_*` and
+  secrets included, is dropped. Readiness is `/health` answering 200 (503 while loading); the
+  log is `<data>/logs/ncm-<id>.log`.
+- **A server that stops serving.** After an internal engine error `ncm-server` keeps running but
+  answers 503 to every request, `/health` included. A loaded server's `/health` is asked every
+  2 s, each answer allowed 2 s; a 503, or three timeouts in a row (a hung server), counts as a
+  crash: the supervisor stops the process, records the unload with reason `crashed`, and the
+  next call loads the model again. Any answer resets the count, and a refused connection is left
+  to the process check.
+- **Memory and slots.** A model goes wholly on the GPU or wholly on the CPU, never split by
+  layer. `runtime.ncm.device = "auto"` uses the GPU only when the approved build has CUDA (read
+  when the daemon starts) and the model fits there, else the CPU; `cuda` and `cpu` force one, and
+  a launch on the GPU with a build approved without CUDA is refused with what to change. The CPU
+  lane takes `ncm:` rows. The footprint is the file size twice for a dense file (its weights are
+  cast to f32 on the CPU) or once for a quantised one (`ncm_quant`), plus the cache at f32, from
+  the NCM session's published sizes (about 1 GiB at 1M tokens for the NCM, 5 GiB for the token
+  baseline, in bf16), plus the usual overhead. `ncm-server` runs one request at a time, so it
+  gets one slot and the whole context (`runtime.ncm.context`, 32768 by default); further calls,
+  the Emperor and Consul profiles' included, queue in Imperium. Every lease carries
+  `max_tokens`, because the server would otherwise generate to the end of its context.
+- **Requests.** The agent loop never sends `tool_choice`, `stop` or `response_format`. Through
+  the OpenAI-compatible API, a `tool_choice` other than `none` or `auto` falls back to `auto`,
+  and `stop` and `response_format`, which `ncm-server` does not implement, are not sent. Its
+  `reasoning_content` is read as reasoning.
+- **Not yet:** the release download and verification (stage 2b, once Imperium-Models
+  publishes releases), the `ncm-live` workflow, a held-descriptor exec on Linux (the copy is
+  run by path there, defended by the data folder), refusing a binary inside any project folder
+  (only the session workspaces, the worktree folder and the temporary folders are known to the
+  CLI), confirming CUDA from `/props` (today's `ncm-server --version` prints only `0.0.0`, so the
+  user is asked), and the catalogue rows and `princeps` tag. Tests cover
+  detection, the launch line, the allowlist, approval, the copy folder and tamper refusal, the
+  503 watch and the queueing with a fake launcher; nothing here has run against a real
+  `ncm-server`.
 
 ## Hardware awareness
 
@@ -949,8 +1279,30 @@ that is not installed is remembered for the life of the daemon; one that fails i
 after three failures in a row, so a broken driver cannot slow every refresh. Every figure is
 range-checked, and a GPU whose memory in use is not reported counts as half free for planning
 (neither all of it nor none). The AMD and Intel formats were written from the vendors'
-documentation and are tested on sample output, not yet on hardware; Windows AMD and Intel GPUs
-are not read. A runtime build drives one vendor's GPUs, so the budget counts NVIDIA's when there
+documentation and are tested on synthetic samples laid out as the vendors document them
+(`tests/fixtures/gpu`: `rocm-smi`, `xpu-smi`, DRM `fdinfo`, the Windows adapter and counter
+output), not yet verified on hardware.
+On Windows, AMD and Intel GPUs come from PowerShell (run from the system folder, without
+`unsafe`, which reading DXGI would need): `Get-CimInstance Win32_VideoController` and the display
+class registry key's `HardwareInformation.qwMemorySize` for the real size (`AdapterRAM`
+saturates below 4 GiB), once per daemon, and the language-independent
+`Win32_PerfFormattedData_GPUPerformanceCounters_*` WMI classes for memory in use. Cost: a machine
+with no AMD or Intel PCI display adapter (NVIDIA-only, say) spawns PowerShell once and never
+again for the GPU list; on such a machine the counters run (at most every 5 s) only while the
+resource monitor or a benchmark is active and wants a process's GPU memory. With an AMD or Intel
+adapter they also run when the GPU list is read (the 30 s budget refresh). The WMI class and
+property names the counters come from are not yet verified on hardware; when both come back empty
+the script falls back to `Get-Counter` (English counter names), and an empty result on a real
+machine with a GPU means the names need correcting. A run that
+fails or prints something unreadable is retried after 30 s, doubling up to 15 min. Accuracy
+limits: the counters are named by adapter LUID, so the memory in use is filled in only when the
+machine has a single PCI display adapter and it is not above the adapter's size, and otherwise
+stays unknown (half free for planning); utilisation and temperature are not read; only discrete
+Intel GPUs (Arc A/B/C/S series, Flex, Data Center) are listed, not the integrated "Arc Graphics" or
+Arc `140V` of Core Ultra processors, as on Linux; the output is decoded lossily, so a non-ASCII
+adapter name may be garbled. Because the budget follows the machine's free memory and counts
+what the loaded models hold, a total above the planned GPUs' size (possible when the memory in
+use is unknown) is cut to that size. A runtime build drives one vendor's GPUs, so the budget counts NVIDIA's when there
 are any, else the first AMD or Intel GPU's vendor, and only a GPU with at least 4 GiB (an
 integrated GPU's carve-out is not worth offloading to); the others are shown in the monitor, not
 planned on, and with no usable GPU models run on the CPU. Because the GPU names are part of the
@@ -983,7 +1335,9 @@ higher ratio counts in full: a quiet run does not lower what a busy one showed.
 A reading is used only when a benchmark run answered all its prompts, from the server process
 that loaded the model (a restart resets the peak), for a llama.cpp model without a draft that is
 wholly on the GPU, wholly in RAM, or in unified memory. Split placements and vLLM models are not
-calibrated, and a lane whose figure is unknown (per-process VRAM under WDDM) is skipped. A ratio
+calibrated, and a lane whose figure is unknown (no per-process VRAM from `nvidia-smi`, `fdinfo` or the Windows counters) is skipped; Windows
+counters now give such a figure under WDDM, so NVIDIA models there are calibrated too, from the
+counters' dedicated memory (the ratio check guards a wrong process). A ratio
 outside 0.7 to 2.0 is a bad measurement (the wrong process, a failed load) and is discarded, not
 clamped.
 
@@ -1003,12 +1357,17 @@ unsubscribes it), so an idle daemon reads nothing. A snapshot holds:
 - **Machine:** CPU total and per core, RAM and swap used and total (`sysinfo`), and per NVIDIA
   GPU its utilisation, VRAM used and total, and temperature, read through `nvidia-smi` (NVML's
   counters); AMD, Intel and Apple Silicon GPUs are listed after the NVIDIA ones with the
-  figures their tools give (`rocm-smi`, `xpu-smi` or `sysfs`; Apple's GPU shows the machine's
-  memory in use and no utilisation) and `vendor` `amd`, `intel` or `apple`. Without any
+  figures their tools give (`rocm-smi`, `xpu-smi` or `sysfs` on Linux, the PowerShell counters on
+  Windows; Apple's GPU shows the machine's memory in use and no utilisation) and `vendor` `amd`, `intel` or `apple`. Without any
   supported GPU the list is empty.
 - **Processes:** `imperium-core` itself and each model server (`llama-server`, `vllm`) with
-  its pid, CPU share of the whole machine, RAM, and VRAM when the driver reports it per
-  process (it does not on Windows under WDDM).
+  its pid, CPU share of the whole machine, RAM, and VRAM when it can be read per process:
+  `nvidia-smi`'s figure for NVIDIA; on Linux also the video memory of the process's DRM clients
+  in `/proc/<pid>/fdinfo` (`amdgpu`'s `drm-memory-vram`, `xe`'s and `i915`'s `drm-resident-vram*`
+  / `drm-total-local*`; each client once, readable for the daemon's own user's processes only),
+  added to NVIDIA's; on Windows, where `nvidia-smi` gives none under WDDM, the `GPU Process
+  Memory` counters' dedicated memory (on every adapter together, not one vendor's), asked for
+  only those processes. A process no source reports shows none, never zero.
 - **Local models:** every model the supervisor holds, in use or idle (cached until it
   unloads): runtime, placement (`gpu`, `partial` with its GPU layers, or `cpu`), whether it is
   pinned to the CPU lane, the context one session may use, its KV pool and the tokens running
@@ -1194,12 +1553,31 @@ its host (every endpoint speaks Chat Completions):
 | Backend | What is sent |
 |---|---|
 | OpenAI and other OpenAI-compatible services | `reasoning_effort`: `low`, `medium`, `high` (`max` is sent as `high`, the highest level every server accepts) |
-| llama.cpp, vLLM, Ollama (local servers) | the same `reasoning_effort`; llama.cpp hands it to the chat template, so templates without levels only see that reasoning is on. llama.cpp has no per-request thinking budget (only the server's `--reasoning-budget`), so none is sent |
+| llama.cpp, vLLM, Ollama (local servers) | the same `reasoning_effort`; llama.cpp hands it to the chat template, so templates without levels only see that reasoning is on. llama.cpp has no per-request thinking budget (only the server's `--reasoning-budget`), so none is sent. A call on a llama.cpp slot at `low` effort also sends `chat_template_kwargs: {"enable_thinking": false}`, which switches thinking off in templates that have the switch (others ignore it); every other effort sends no such field, so those requests are unchanged and the template's own default applies. An evaluation's explicit `--chat-template-kwargs` is merged over it (its keys win), and `--thinking` sets `enable_thinking` itself |
 | OpenRouter (`openrouter.ai`) | `reasoning: {"effort": ...}`, `max` included |
 | Anthropic (`api.anthropic.com`, its OpenAI-compatible endpoint, which ignores `reasoning_effort`) | `thinking: {"type": "enabled", "budget_tokens": N}` with 1024, 4096, 12288 or 24000 tokens; `max_tokens` is set to the budget plus 8000 when the call sets none, and a smaller cap shrinks the budget (no thinking below 1024). Claude 5 models think adaptively whatever the budget |
 | DeepSeek (`deepseek.com`), Mistral (`mistral.ai`) | nothing: no effort control is known |
 
 Summaries for compaction and session titles are sent no effort.
+
+#### Per-call effort
+
+**Implemented, off by default.** `harness.adaptive_effort = true` lets the effort vary by call
+inside a turn, on top of the session's: a call that follows a tool result that worked (the last
+tool call of the round succeeded) is sent `low`, since the model is carrying out a plan it
+already made, and the first call of a turn and any call after a tool call that failed or was
+refused are sent the session's effort. The policy never raises the effort above the session's
+and applies to models that can reason only. With the setting off, every call carries the
+session's effort. The rule is one pure function (`call_effort` in
+`crates/imperium-engine/src/agent/effort_policy.rs`). On llama.cpp the `low` call also turns
+thinking off (see the table above); the call that returns to a higher effort sends no switch,
+so the template's default decides.
+
+Changing the effort between calls changes the request's reasoning fields, which can break a
+provider's cached prompt prefix. Anthropic's budgeted thinking is the clear case: a change of the thinking
+budget invalidates the cached conversation prefix (the system prompt and tools stay cached), so
+with adaptive effort each change of effort pays for the conversation again. Turn it on for local and OpenAI-style models, or accept that cost on
+Anthropic.
 
 ### Task classes
 
@@ -1212,6 +1590,11 @@ same tag (or a catch-all) replaces them:
 | --- | --- | --- |
 | `architecture`, `math`, `proof`, `algorithm`, `design` | `cloud` | at least `frontier` |
 | `refactor`, `tests`, `ui`, `format`, `docs` | `local` | the task's own (not raised) |
+
+A subagent spawned with `knowledge` (or tagged `knowledge`), meant to be kept as a [knowledge
+agent](21-knowledge-agents.md), prefers the Emperor row (or `routing.knowledge_model`) ahead of both
+rows above, as a preference that gives way to a tier above the row's, an explicit `model` or
+`location`, a rule of yours, and a row that cannot take the task now.
 
 A task with tags from both rows counts as hard. A built-in rule's location and tier floor are
 preferences, not restrictions: the router first looks for a row in that location at the floor,
@@ -1328,12 +1711,109 @@ permissions as before.
 Notices appear where the task starts, in the same place as other session notices (the desktop
 app's session view, `imperium chat`); there is no protocol change.
 
+## Local models are off by default (implemented)
+
+Local models (llama.cpp, vLLM) are **off until the user turns them on**. Nothing local is
+downloaded, installed, started or chosen by routing before that; hosted models work as before. The
+local models, the runtimes and the house-model choices stay visible in every configuration surface
+(the desktop's Local models and Models panels and Settings, `imperium config`, `imperium models`),
+shown as *off*, so they can be set up first.
+
+Two levels, and a local model runs only when both are on:
+
+- **Global switch** `models.local.enabled` (Settings → Local models; `imperium config set
+  models.local.enabled true`; applied at once, no restart). Unset means off. So that existing
+  setups keep working, the daemon runs a **one-time migration** at its first start of the
+  version that introduced the switch: with `models.local.enabled` unset in every layer, it
+  writes it into the user's `config.toml` explicitly, `true` when local models were set up on
+  purpose before (a model folder, a download folder with models in it, such as `<data>/models`, a
+  local model in `[[models.catalog]]`, a `[runtime.llamacpp.models.<id>]` table, a custom
+  `llama-server`, or a local `models.default`), else `false`, and records
+  `models.local.migrated = true` so it never runs again (it logs what it wrote). A value the
+  user set explicitly is kept. From then on nothing is inferred: `config unset`, `models folders
+  add`, a `download_dir` and the like cannot turn local models on, only setting the switch
+  does. (Until the migration has run, a config read without the marker, as in a test, is
+  interpreted the way the migration would write it.)
+- **Each model's own switch**: *Use this model*, that is `models.disabled` and a row's `enabled`
+  ([disabled models](#disabled-models-implemented)). `models.local` rows carry both: `enabled` is
+  what may run (own switch and global switch together) and `own_enabled` the model's own switch
+  alone; the listing's `local_enabled` is the global one.
+
+The rule is `ModelSettings::is_disabled`, the one the disabled-models list already uses, so with
+the switch off no local model is routed to or escalated to, offered by `list_models`, the
+OpenAI-compatible API or a picker, selected for a session, made `models.default`
+(`models.use`, `config.set` refuse with a message saying local models are off) or loaded by
+`models.test`; a model-table row with `location = "local"` (or a `llamacpp:` / `vllm:` spec) is
+left out of routing the same way. Routing and the house-model first run skip local models
+without errors: first run suggests no house model while the switch is off, and download
+suggestions (`models.suggest_downloads`) offer nothing. Scanning is not starting: `models.rescan`
+and the folder methods still read the folders and list what they find (as off), and start no
+server. Downloads the user starts by hand (`models.download`, the panel's form) and runtime
+installs the user asks for are the user's own calls, and the desktop disables them while the
+switch is off so the order is: turn local models on, then set them up.
+
+While the switch is off, `models.download`, `runtime.install`, `runtime.update`,
+`runtime.check_update` and `runtime.update_external` (and `imperium models pull`,
+`imperium runtime install`, `imperium runtime update`, `imperium runtime vllm setup`) are refused
+with a message saying how to turn local models on, and the daemon never installs or updates a
+runtime by itself, so opening the Local models panel downloads nothing. A resumed session whose
+model is local does not start it while the switch is off: it is restored without a model (its
+messages wait, as for a session that never had one), keeps the recorded model for when local
+models are on again, and its subagents route over hosted models only.
+
+Turning it **on** is the user's call: an agent's `imperium config set models.local.enabled <not
+false>` is a dangerous command (the [safety floor](05-tools-and-isolation.md) asks the person
+each time, like the other runtime settings), as are `imperium config undo` (which may undo the
+change that turned it off), `imperium models pull`, `imperium runtime install` and
+`imperium runtime update` (setup that only makes sense once local models are on, and downloads
+the user decides; an agent's `imperium runtime install|update|use` and `imperium runtime vllm
+setup` always ask the person); turning it off, `unset` and reading stay open to
+agents.
+
+`models.rescan` (protocol 0.70; `imperium models folders rescan`; the Local models panel's
+Rescan button) scans `models.folders` and the download folder again and returns the listing with
+`found` (how many models), `added` and `removed` (ids that appeared or went since the last scan).
+A plain `models.local` only reads the last scan, so a file dropped into a folder is not found by
+it; the Rescan button used to call that read and so appeared to do nothing.
+
+## Disabled models (implemented)
+
+A model the user switched off (*Use this model* in the
+[model configuration dialog](07-desktop-ui.md#model-configuration-dialog-implemented)) is never
+used, though its settings are kept. It is off when its spec (`llamacpp:<id>`, `vllm:<id>`, or a
+hosted row's `<endpoint>:<model>`) is in `models.disabled`, or when the model table names the spec
+and every row that does has `enabled = false`; a row of a disabled model is off whatever its own
+`enabled` says. That one rule (`ModelSettings::is_disabled` in `imperium-config`) decides
+everywhere:
+
+- **Routing and escalation.** The catalog a session routes subagents over leaves out disabled rows
+  and disabled local models, so a task is never sent to one by tier, rule, location, name or CPU
+  lane, and a failed task is never retried on one (escalation routes over the same catalog).
+- **Offering.** `list_models`, the OpenAI-compatible API's model list and the desktop's model
+  selector, new-session chooser and command palette leave them out; `models.list` and
+  `models.local` still list them, with `enabled: false`, so the Models panels can show them greyed.
+- **Choosing.** A new session cannot be created on one, a session cannot be switched to one or
+  compared on one, whether the model is named or comes from `models.default`, and `models.use`,
+  `config.set` of `models.default` and `models.bench` refuse one. The refusal says the model is
+  turned off. The embedding model (`memory.embedding_model`) and session titles do not call one
+  either.
+- **The default.** `models.set_config` refuses to switch off the model that is `models.default`
+  (through `disabled` or a row's `enabled`): choose another default with `models.use` first. A
+  default that was already off before the save (edited by hand) does not block other changes.
+
+A session already running keeps routing over the models it started with, and a session that is
+resumed after a restart (also a persistent or project agent restarted) keeps the model it was
+journalled with even if that model is off now: the change applies to sessions started afterwards
+and to new routing decisions, as for a row's `enabled`. A running session's subagents may still
+fall back to its own model when nothing else fits (the router's fallback), which can be a model
+that is off now.
+
 ## Model awareness and model cards (implemented)
 
 The root agent picks a model for delegated work with the `list_models` tool. It lists the
 models the session may delegate to: the model table's enabled rows, and every local model the
 table does not name (by spec, `llamacpp:<id>` or `vllm:<id>`, which `spawn_agent` accepts by
-name). Models the user hid are left out: the desktop app keeps `models.hidden` in step with
+name). Models the user switched off ([disabled models](#disabled-models-implemented)) are left out as well. Models the user hid are left out: the desktop app keeps `models.hidden` in step with
 its hidden marks ([07](07-desktop-ui.md)), and a hidden local model outside the table is not
 offered by name either. For each model it gives:
 
@@ -1505,7 +1985,7 @@ small fixed prompt set against one installed local model, or against each model 
 here, and reports and saves the numbers. **It never runs unasked**: no schedule, startup, or
 agent starts it, and there is no setting that does (so there is nothing to add to
 [10](10-configuration.md); the results file is below). Speculative decoding with a draft model
-is a separate, later item ([12](12-roadmap.md)); the benchmark is how its gain will be judged.
+is a separate, later item; the benchmark is how its gain will be judged.
 
 - **Through the normal path.** The benchmark is a caller of the supervisor like a session: it
   takes a slot with `acquire_with` as a **background** call
@@ -1581,3 +2061,16 @@ is a separate, later item ([12](12-roadmap.md)); the benchmark is how its gain w
 Every call records prompt, cached, and completion tokens, latency, time-to-first-token,
 tokens/sec, and cost. The ledger aggregates per call, agent, task, session, model, and day,
 and is exposed through `telemetry.*` ([06](06-extensibility.md#telemetry-api)).
+
+For `imperium:` models (the Imperium Cloud endpoint, `kind = "imperium"`) the cost is the amount the
+gateway charged, not a local price lookup: `cost_micro` and `currency` of the final usage chunk. The
+`model_call_completed` event carries it in `cost_usd` with the currency beside it in `cost_currency`
+(`AUD` or `USD`), and the usage ledger keeps the currency per row, so stored history says what each
+figure is. Until the local caps of stage C5 convert, a budget aimed at the `imperium` endpoint
+(`scope = "endpoint", target = "imperium"`, or a model of it) counts in the account's billing
+currency, and its `cost_usd` limit is read in that currency; mixing it with other endpoints in one
+budget adds figures of different currencies, which stays unconverted until C5. A charge that comes
+with a failure (a stream that failed after it began, a charged conflict) is booked as a call with no
+tokens, and one of unknown amount as a call of unknown cost. A `402` is a budget stop: it is never
+retried and never escalated to another paid model. The local OpenAI-compatible API refuses
+`imperium:` models until the opt-in of stage C5 exists.

@@ -41,6 +41,11 @@ pub struct GgufInfo {
     pub vocab_size: Option<u64>,
     /// What the model card fields of the header say (`general.*`), for the model's card.
     pub about: About,
+    /// The shape of an NCM weight file ([`crate::ncm`]), read from its `ncm_config`.
+    pub ncm: Option<crate::ncm::NcmShape>,
+    /// Why the model is listed but cannot load (an NCM header too large to read, a number out
+    /// of range, no `tokenizer.json`), shown with it; `None` when nothing stops it.
+    pub load_problem: Option<String>,
 }
 
 /// The descriptive `general.*` fields of a GGUF header.
@@ -353,7 +358,7 @@ fn read_u64(reader: &mut impl Read) -> io::Result<u64> {
 /// Writes GGUF headers for tests.
 #[cfg(test)]
 pub(crate) mod fixture {
-    pub enum V<'a> {
+    pub(crate) enum V<'a> {
         Str(&'a str),
         U32(u32),
         U64(u64),
@@ -362,7 +367,7 @@ pub(crate) mod fixture {
         I32Array(&'a [i32]),
     }
 
-    pub fn header(pairs: &[(&str, V<'_>)]) -> Vec<u8> {
+    pub(crate) fn header(pairs: &[(&str, V<'_>)]) -> Vec<u8> {
         let mut out = b"GGUF".to_vec();
         out.extend(3u32.to_le_bytes());
         out.extend(0u64.to_le_bytes());
@@ -412,7 +417,7 @@ pub(crate) mod fixture {
     }
 
     /// A small Llama-shaped model header: 32 layers, 32 heads, 8 KV heads, 4096 wide.
-    pub fn llama(name: &str) -> Vec<u8> {
+    pub(crate) fn llama(name: &str) -> Vec<u8> {
         header(&[
             ("general.architecture", V::Str("llama")),
             ("general.name", V::Str(name)),

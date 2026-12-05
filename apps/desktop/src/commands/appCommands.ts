@@ -21,6 +21,8 @@ import {
   Pin,
   PinOff,
   Plug,
+  Puzzle,
+  Route,
   Settings,
   SunMoon,
   X,
@@ -29,7 +31,7 @@ import {
 
 import type { EnvironmentInfo, LocalModelRow, ModelRow } from "@imperium/protocol";
 
-import { chooserModels, type ModelMarks } from "../modelPrefs";
+import { chooserModels, type ModelMarks } from "../models/modelPrefs";
 import type { Command } from "./registry";
 
 /** What the palette needs from the app: its state, and the handlers it already has. */
@@ -61,6 +63,7 @@ export type AppCommandContext = {
   setModel: (spec: string) => void;
   openSettings: (section?: string) => void;
   openConnectors: () => void;
+  openPlugins: () => void;
   configureModels: () => void;
   openPanel: (id: string) => void;
   closePanel: (id: string) => void;
@@ -68,6 +71,7 @@ export type AppCommandContext = {
   dockPanel: (id: string) => void;
   toggleTheme: () => void;
   checkUpdates: () => void;
+  startTour: () => void;
 };
 
 /** Icons for the panels that have an obvious one; the rest use a generic panel icon. */
@@ -98,7 +102,7 @@ function modelChoices(models: ModelRow[], local: LocalModelRow[], marks: ModelMa
     });
   for (const row of local) {
     const spec = `${row.runtime}:${row.id}`;
-    if (row.problem || choices.some((choice) => choice.spec === spec)) continue;
+    if (row.problem || !row.enabled || choices.some((choice) => choice.spec === spec)) continue;
     choices.push({ spec, id: row.id, label: row.alias ?? row.id, detail: [row.alias ? row.id : null, row.quantization, "local"].filter(Boolean).join(" · ") });
   }
   return chooserModels(choices, (choice) => choice.spec, marks).map(({ item, group }) =>
@@ -157,8 +161,9 @@ export function appCommands(app: AppCommandContext): Command[] {
       run: () => app.setPinned(id, !current.pinned),
     });
   }
-  add({ id: "settings.open", group: "actions", title: "Open Settings", keywords: ["preferences", "options"], icon: Settings, shortcut: "Mod+,", run: () => app.openSettings() });
+  add({ id: "settings.open", group: "actions", title: "Open Settings", keywords: ["preferences", "options"], icon: Settings, shortcutAction: "settings.toggle", run: () => app.openSettings() });
   add({ id: "connectors.open", group: "actions", title: "Open Connectors", keywords: ["mcp", "plugins", "skills", "servers"], icon: Plug, run: app.openConnectors });
+  add({ id: "plugins.open", group: "actions", title: "Open Plugins", keywords: ["marketplace", "plugin", "extensions", "suggestions"], icon: Puzzle, run: app.openPlugins });
   add({ id: "models.configure", group: "actions", title: "Configure models", keywords: ["local models", "model table", "endpoints"], icon: Boxes, run: app.configureModels });
   add({
     id: "theme.toggle",
@@ -169,6 +174,7 @@ export function appCommands(app: AppCommandContext): Command[] {
     stayInWindow: true,
     run: app.toggleTheme,
   });
+  add({ id: "tour.start", group: "actions", title: "Take the tour", keywords: ["tutorial", "help", "guide", "welcome", "onboarding", "walkthrough"], icon: Route, run: app.startTour });
   if (app.canCheckUpdates) {
     add({ id: "updates.check", group: "actions", title: "Check for updates", keywords: ["upgrade", "version"], icon: Download, run: app.checkUpdates });
   }

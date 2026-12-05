@@ -10,24 +10,37 @@
 //! A session's settings add one more step: an environment's own `.imperium/config.toml` is
 //! checked against the user's settings and can only narrow them ([`EnvironmentConfig`]).
 
+#![warn(unreachable_pub)]
+
 mod budgets;
+mod cloud_endpoint;
 mod endpoints;
 mod environment;
 mod layers;
 mod local_models;
+mod marketplaces;
 mod mcp_servers;
 mod paths;
 mod permissions;
 mod registry;
+mod secret_owners;
 mod secrets;
+mod secrets_file;
 mod settings;
 
 pub use budgets::{
     Budget, BudgetAction, BudgetScope, BudgetSettings, BudgetWindow, DEFAULT_THRESHOLDS, SOURCES,
     WeekStart, save_budgets,
 };
+pub use cloud_endpoint::{
+    IMPERIUM_ENDPOINT, IMPERIUM_KIND, endpoint_key_secret, is_imperium_kind,
+    remove_imperium_endpoint, save_imperium_endpoint,
+};
 pub use endpoints::{save_endpoint, valid_endpoint_id};
-pub use environment::{ENVIRONMENT_CONFIG_FILES, EnvironmentConfig, EnvironmentSettings};
+pub use environment::{
+    ENVIRONMENT_CONFIG_FILES, EnvironmentConfig, EnvironmentSettings, RepoSuggestions,
+    SuggestedMarketplace, SuggestedPlugin,
+};
 pub use layers::{
     Config, ConfigError, Explained, Layer, Source, load, load_layers, replace_app_layer,
 };
@@ -37,29 +50,45 @@ pub use local_models::{
     ModelLaunch, NO_CONTEXT_LIMIT, TableOverride, check_alias, check_card, check_launch,
     check_local_model,
 };
+pub use marketplaces::{
+    remove_marketplace, save_marketplace, set_marketplace_enabled, valid_marketplace_name,
+};
 pub use mcp_servers::{
     MAX_SERVER_NAME, remove_mcp_server, save_mcp_server, set_mcp_server_enabled, valid_server_name,
 };
 pub use paths::{Paths, PathsError};
-pub use permissions::{PermissionSettings, save_permissions};
+pub use permissions::{AutoPermissionSettings, PermissionSettings, save_permissions};
 pub use registry::{
     SETTINGS, SetError, SettingDef, SettingKind, SettingState, describe, describe_key,
-    set_user_setting, setting,
+    migrate_local_switch, set_user_setting, setting,
+};
+pub use secret_owners::{
+    CLOUD_KEY_SECRET, RESERVED_SECRET_PREFIX, SecretUser, cloud_secret, connector_owns,
+    foreign_reference, reserved_secret,
 };
 pub use secrets::{
-    KeychainSecrets, MemorySecrets, SecretError, SecretName, SecretStore, delete_secret,
-    load_secret, store_secret,
+    CloudSecret, CloudSecrets, KeychainSecrets, MemorySecrets, SecretError, SecretName,
+    SecretStore, Unguarded, delete_secret, load_secret, store_secret,
 };
+pub use secrets_file::{
+    AutoSecrets, FileSecrets, KeySource, MigrationReport, PASSPHRASE_FILE_ENV, SecretBackend,
+};
+pub use settings::CONTAINER_TIER_ON_SERVER;
 pub use settings::{
-    ActionSettings, AgentSettings, ApiSettings, AutofixSettings, Capability, CatalogEntry,
-    ConditionSettings, ContextSettings, DaemonSettings, EndpointSettings, Enforce,
-    ExtensionSettings, GithubSettings, GithubWatch, HardwareSettings, HookSettings, ImageSettings,
-    InitiativeSettings, IsolationSettings, LLAMACPP_ENDPOINT, ListModelsScope, LlamaCppSettings,
-    LoadSettings, Location, McpServerSettings, McpSettings, MediaServiceSettings, MediaSettings,
-    MemorySettings, MemoryWrite, ModelPlacement, ModelSettings, OpenAiApiSettings, PetSettings,
-    PhoneSettings, PolicySettings, Preference, ProjectSettings, ResumeSettings, RoutingRule,
+    ActionSettings, AgentSettings, ApiSettings, AttachmentSettings, AutofixSettings, Capability,
+    CatalogEntry, ConditionSettings, ContextSettings, DaemonSettings, EndpointSettings, Enforce,
+    ExtensionSettings, GithubSettings, GithubWatch, HardwareSettings, HarnessMode, HarnessSettings,
+    HookSettings, ImageSettings, InitiativeSettings, IsolationSettings, KnowledgeSettings,
+    LLAMACPP_ENDPOINT, LOCAL_ENDPOINTS, ListModelsScope, LlamaCppSettings, LoadSettings,
+    LocalModelsSettings, LocalWhisperSettings, Location, MarketplaceSettings, McpServerSettings,
+    McpSettings, MediaServiceSettings, MediaSettings, MemorySettings, MemoryWrite, ModelPlacement,
+    ModelSettings, NCM_DEFAULT_CONTEXT, NCM_ENDPOINT, NcmSettings, OFFICIAL_MARKETPLACE,
+    OFFICIAL_MARKETPLACE_SOURCE, OpenAiApiSettings, PetSettings, PhoneSettings, PluginSettings,
+    PolicySettings, Preference, ProjectSettings, RatioSettings, ResumeSettings, RoutingRule,
     RoutingSettings, RuntimeSettings, ScheduleSettings, SecretRef, SessionSearchScope,
-    SessionSettings, Settings, Tier, TriggerSettings, VLLM_ENDPOINT, VllmSettings, WebSettings,
-    WorkflowSettings, WorkspacesSettings, WritePolicy, default_workspaces_root,
+    SessionSettings, Settings, TerminalSettings, Tier, TriggerSettings, VLLM_ENDPOINT,
+    VllmSettings, VoiceSettings, VoiceTranscription, WebSettings, WorkflowSettings,
+    WorkspacesSettings, WritePolicy, default_workspaces_root, is_local_endpoint, moves_listener,
+    same_marketplace_source,
 };
-pub use settings::{SuggestionCandidate, default_suggestions};
+pub use settings::{SuggestionCandidate, default_suggestions, is_local_spec};

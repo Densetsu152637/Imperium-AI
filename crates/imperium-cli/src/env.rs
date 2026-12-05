@@ -588,6 +588,8 @@ mod tests {
             pinned: false,
             permissions: Default::default(),
             project_worktrees: true,
+            worktree_dir: None,
+            plugins: Default::default(),
             builtin: false,
         }
     }

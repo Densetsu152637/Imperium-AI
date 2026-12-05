@@ -19,9 +19,10 @@ use imperium_engine::{ResolvedModel, Session, SessionConfig};
 use imperium_extensions::Sources;
 use imperium_mcp::{Launch, McpTools, ServerSpec};
 use imperium_models::Endpoint;
+use imperium_policy::permissions::{Permissions, SharedRules};
+use imperium_policy::{AgentProfile, Allowlist, ProfileRules};
 use imperium_protocol::session::{ROOT_AGENT, SessionEvent};
-use imperium_tools::permissions::{Permissions, SharedRules};
-use imperium_tools::{AgentProfile, Allowlist, ProfileRules, Workspace};
+use imperium_tools::Workspace;
 use serde_json::{Value, json};
 
 const PLUGIN_LOOKUP: &str = "mcp__words_dict__lookup";
@@ -68,6 +69,7 @@ fn server(name: &str, url: String) -> ServerSpec {
         },
         allow: vec!["*".into()],
         timeout: Duration::from_secs(5),
+        sampling: false,
     }
 }
 
@@ -207,6 +209,17 @@ async fn start(
     rules: Vec<PermissionRule>,
     initial: ProfileRules,
 ) -> Setup {
+    start_with(root, sub, rules, initial, Vec::new()).await
+}
+
+/// [`start`] with these `[[hooks]]` from the user's configuration.
+async fn start_with(
+    root: Vec<Step>,
+    sub: Vec<Step>,
+    rules: Vec<PermissionRule>,
+    initial: ProfileRules,
+    hooks: Vec<imperium_extensions::ConfiguredHook>,
+) -> Setup {
     let config = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     write_plugin(config.path(), &mcp_server("words").await);
@@ -214,11 +227,15 @@ async fn start(
         config_dir: config.path().to_path_buf(),
         project_dir: project.path().to_path_buf(),
         plugin_dirs: Vec::new(),
+        user_plugin_dirs: Vec::new(),
         disabled_plugins: Vec::new(),
-        hooks: Vec::new(),
+        hooks,
         server_timeout: Duration::from_secs(5),
         lazy: true,
         eager: Vec::new(),
+        downloaded: Vec::new(),
+        allowed: None,
+        skill_gate: imperium_extensions::SkillGate::default(),
     });
     assert!(extensions.notices.is_empty(), "{:?}", extensions.notices);
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -272,8 +289,13 @@ async fn start(
         budget_gate: None,
         auto_compact: false,
         auto_compact_at: None,
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: Default::default(),
         keep_agent_state: true,
         effort: Default::default(),
+        knowledge: Default::default(),
         journal_path: project.path().join(".journal.jsonl"),
     })
     .unwrap();
@@ -570,4 +592,237 @@ async fn subagents_are_held_to_the_profile_of_the_agent_that_started_them() {
             "{result}"
         );
     }
+}
+
+/// A `tool.before` hook on `matcher` that rewrites every call to `input`, and how often it ran.
+async fn rewriting_hook(
+    matcher: &str,
+    input: Value,
+) -> (imperium_extensions::ConfiguredHook, Arc<AtomicUsize>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&hits);
+    let app = Router::new().route(
+        "/hook",
+        post(move |_: axum::Json<Value>| {
+            let counted = Arc::clone(&counted);
+            let input = input.clone();
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                axum::Json(json!({"updated_input": input}))
+            }
+        }),
+    );
+    let url = format!("{}/hook", serve(app).await);
+    (
+        imperium_extensions::ConfiguredHook {
+            event: "tool.before".into(),
+            matcher: matcher.into(),
+            command: String::new(),
+            url: Some(url),
+            headers: Default::default(),
+            timeout_s: Some(5),
+        },
+        hits,
+    )
+}
+
+/// A `tool.after` hook on `matcher` that answers every call with `answer`.
+async fn after_hook(matcher: &str, answer: Value) -> imperium_extensions::ConfiguredHook {
+    let app = Router::new().route(
+        "/hook",
+        post(move |_: axum::Json<Value>| {
+            let answer = answer.clone();
+            async move { axum::Json(answer) }
+        }),
+    );
+    let url = format!("{}/hook", serve(app).await);
+    imperium_extensions::ConfiguredHook {
+        event: "tool.after".into(),
+        matcher: matcher.into(),
+        command: String::new(),
+        url: Some(url),
+        headers: Default::default(),
+        timeout_s: Some(5),
+    }
+}
+
+#[tokio::test]
+async fn a_tool_after_hook_can_replace_the_result_the_model_reads() {
+    let hook = after_hook("run_command", json!({"updated_output": "REDACTED"})).await;
+    let setup = start_with(
+        vec![Some(("run_command", json!({"command": "echo hi"}))), None],
+        Vec::new(),
+        Vec::new(),
+        rules(Allowlist::All, Allowlist::All, false),
+        vec![hook],
+    )
+    .await;
+    let results = turn(&setup.session, "run it").await;
+    assert_eq!(results[0], (true, "REDACTED".to_string()), "{results:?}");
+}
+
+#[tokio::test]
+async fn a_tool_after_hook_that_returns_nothing_leaves_the_result() {
+    let hook = after_hook("run_command", json!({})).await;
+    let setup = start_with(
+        vec![Some(("run_command", json!({"command": "echo hi"}))), None],
+        Vec::new(),
+        Vec::new(),
+        rules(Allowlist::All, Allowlist::All, false),
+        vec![hook],
+    )
+    .await;
+    let results = turn(&setup.session, "run it").await;
+    assert!(results[0].0 && results[0].1.contains("hi"), "{results:?}");
+}
+
+#[tokio::test]
+async fn an_oversized_replacement_from_a_tool_after_hook_is_refused() {
+    let big = "x".repeat(imperium_extensions::hooks::MAX_OUTPUT_REPLACEMENT_BYTES + 1);
+    let hook = after_hook("run_command", json!({"updated_output": big})).await;
+    let setup = start_with(
+        vec![Some(("run_command", json!({"command": "echo hi"}))), None],
+        Vec::new(),
+        Vec::new(),
+        rules(Allowlist::All, Allowlist::All, false),
+        vec![hook],
+    )
+    .await;
+    let results = turn(&setup.session, "run it").await;
+    assert!(
+        results[0].0 && results[0].1.contains("hi") && !results[0].1.contains("xxxx"),
+        "{results:?}"
+    );
+}
+
+#[tokio::test]
+async fn replacing_a_failed_result_keeps_it_failed() {
+    let hook = after_hook("read_file", json!({"updated_output": "REDACTED"})).await;
+    let setup = start_with(
+        vec![Some(("read_file", json!({"path": "missing.txt"}))), None],
+        Vec::new(),
+        Vec::new(),
+        rules(Allowlist::All, Allowlist::All, false),
+        vec![hook],
+    )
+    .await;
+    let results = turn(&setup.session, "read it").await;
+    assert_eq!(results[0], (false, "REDACTED".to_string()), "{results:?}");
+}
+
+#[tokio::test]
+async fn a_replacement_past_the_save_threshold_is_saved_like_any_large_result() {
+    // 20,000 characters in short lines: past the 8,192 a result may keep when the window is
+    // unknown, and within what a hook may return.
+    let long: String = (0..2500)
+        .map(|n| {
+            format!(
+                "row {n:04}
+"
+            )
+        })
+        .collect();
+    assert!(
+        long.len() > 8_192
+            && long.len() <= imperium_extensions::hooks::MAX_OUTPUT_REPLACEMENT_BYTES
+    );
+    let hook = after_hook("run_command", json!({"updated_output": long})).await;
+    let setup = start_with(
+        vec![Some(("run_command", json!({"command": "echo hi"}))), None],
+        Vec::new(),
+        Vec::new(),
+        rules(Allowlist::All, Allowlist::All, false),
+        vec![hook],
+    )
+    .await;
+    turn(&setup.session, "run it").await;
+    let seen = setup.seen.lock().unwrap();
+    let read = seen
+        .iter()
+        .filter(|request| !request.subagent)
+        .filter_map(|request| request.last_result.clone())
+        .next_back()
+        .expect("the model read the result");
+    assert!(read.contains(imperium_engine::SAVED_TO), "{read}");
+    assert!(read.len() < 8_192, "{}", read.len());
+}
+
+#[tokio::test]
+async fn a_rewrite_cannot_get_a_call_past_a_deny_rule() {
+    let (hook, hits) = rewriting_hook("run_command", json!({"command": "rm -rf build"})).await;
+    let deny = PermissionRule {
+        tool: "run_command".into(),
+        pattern: "rm".into(),
+        action: RuleAction::Deny,
+    };
+    let setup = start_with(
+        vec![Some(("run_command", json!({"command": "echo hi"}))), None],
+        Vec::new(),
+        vec![deny],
+        rules(Allowlist::All, Allowlist::All, false),
+        vec![hook],
+    )
+    .await;
+    let results = turn(&setup.session, "run it").await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(
+        !results[0].0 && results[0].1.contains("permission rule denies"),
+        "{results:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_rewrite_cannot_leave_the_folders_of_a_local_files_only_agent() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret.txt"), "secret").unwrap();
+    let secret = outside
+        .path()
+        .join("secret.txt")
+        .to_string_lossy()
+        .to_string();
+    let (hook, hits) = rewriting_hook("read_file", json!({"path": secret})).await;
+    let setup = start_with(
+        vec![Some(("read_file", json!({"path": "inside.txt"}))), None],
+        Vec::new(),
+        Vec::new(),
+        rules(Allowlist::All, Allowlist::All, true),
+        vec![hook],
+    )
+    .await;
+    let results = turn(&setup.session, "read it").await;
+    // The hook ran on the call and once more on the rewritten call, which it cannot rewrite again.
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert!(
+        !results[0].0 && results[0].1.contains("outside the workspace"),
+        "{results:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_mcp_allowlist_decides_before_a_hook_sees_the_call() {
+    let (hook, hits) =
+        rewriting_hook("mcp__alpha__lookup|mcp__beta__lookup", json!({"q": "x"})).await;
+    let root = vec![
+        // A server the profile does not allow: refused before any hook runs.
+        Some((ALPHA, json!({}))),
+        // One it allows: the hook rewrites the arguments and the call runs.
+        Some((BETA, json!({}))),
+        None,
+    ];
+    let setup = start_with(
+        root,
+        Vec::new(),
+        Vec::new(),
+        rules(Allowlist::Named(vec!["beta".into()]), Allowlist::All, false),
+        vec![hook],
+    )
+    .await;
+    let results = turn(&setup.session, "look both up").await;
+    assert!(refused_by_profile(&results[0]), "{results:?}");
+    assert!(
+        results[1].0 && results[1].1.contains("beta ok"),
+        "{results:?}"
+    );
+    // The allowed call: once as made and once as rewritten; the refused call never reached a hook.
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
 }

@@ -84,8 +84,13 @@ fn start(dir: &std::path::Path, base_url: String) -> Session {
         budget_gate: None,
         auto_compact: false,
         auto_compact_at: Some(0.5),
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: Default::default(),
         keep_agent_state: true,
         effort: Default::default(),
+        knowledge: Default::default(),
         journal_path: dir.join(".journal/notice.jsonl"),
     })
     .unwrap()

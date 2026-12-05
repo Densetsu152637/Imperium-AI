@@ -17,7 +17,10 @@
   ([session footer](#environments-and-sessions-implemented)).
 - Telemetry panel: a live table of the models in use right now across every session and
   subagent, one row per model, updated in place as calls finish (not a history). It is a
-  GitHub-flavoured Markdown table, so columns size to their content:
+  GitHub-flavoured Markdown table drawn with the shared compact table: the figures stay on one
+  line and align right, and the model column takes the rest of the width and ends in an
+  ellipsis (its full name is on hover; a keyboard user cannot reach that hover, a known limit).
+  Under 22 rem the `in` and `out` columns give way to a muted second line under the model:
 
   | Model | tok/s | in | out | cost |
   |---|---|---|---|---|
@@ -33,15 +36,15 @@
   ones two decimals with `k` or `M`. `cost` is dollars with two decimals from the calls'
   `cost_usd`, and an em dash for local models (a local runtime's spec or a table row marked
   local) or when no cost was reported. The model shows its model-table id, else the spec
-  without its endpoint (`modelLabel` in `telemetry.ts`, the one place to switch to aliases).
+  without its endpoint (`modelLabel` in `models/telemetry.ts`, the one place to switch to aliases).
   A row the window saw go idle stays for a minute with its last values, then drops off.
   Session totals and per-turn usage stay in the session panel.
 - Display settings: UI scale, prose and code text scale, density, and line length. They are
   stored per viewer in local storage for now and move into the daemon's configuration with
   the settings UI.
-- Light and dark themes follow the system: metallic black and graphite with a petrol-teal
-  accent and silver hairline trims by default, and a matching brushed-silver light theme. Side
-  columns are brushed-metal rails; the conversation is a centred column with the user's turns
+- Light and dark themes follow the system: flat graphite surfaces (dark) and light neutral surfaces
+  (light), quiet hairline borders and one accent, with the chrome finish kept to the wordmark.
+  Side columns are plain panels; the conversation is a centred column with the user's turns
   as pills on the right.
 
 - Detachable panels: every panel, built-in or from a mod, has *Open in its own window* in its
@@ -65,8 +68,22 @@ older journals show none). Hovering a line shows its task id, model, and cost. T
 [03](03-agent-engine.md#subagent-titles)); task ids such as `t1` are secondary everywhere: the
 transcript's delegation line (*→ Audit the auth flow · t1 · model*), permission requests from a
 subagent, the context breakdown's agent list, and "Continued <title> on …" notices all name the
-title. While the session is stopped, running subagents show as `paused`. A paused subagent's ⋯
-menu also has **Resume** and **Cancel** (`session.agent_cancel`); archived sessions offer neither.
+title. With no subagents the panel shows the shared empty state. While the session is stopped,
+running subagents show as `paused`. A paused subagent's ⋯ menu also has **Resume** and **Cancel**
+(`session.agent_cancel`); archived sessions offer neither.
+
+A subagent kept as a [knowledge agent](21-knowledge-agents.md) shows a **Knowledge** badge after its
+title (its topic and status on hover), and its ⋯ menu has **Retire knowledge agent**; a finished one
+that is not kept has **Keep as knowledge…**, which opens its view. In the view
+(`panels/KnowledgeSection.tsx`) a finished subagent offers **Keep as knowledge**, which asks what it
+knows about and then keeps it (the daemon refuses writers, single-call and chunk agents and
+conversations that leave no room for answers, and the reason is shown). A kept agent's view lists
+its card (topic, model, what it read with the changed files marked, the share of its files that
+changed, its context, what one question costs, how much of the last one was cached, and any web
+pages or tool results in its context), its questions newest first with who asked, how each ended,
+what it cost and the answer (marked when degraded or possibly holding outside material), an
+**Ask** box that asks it as you (`session.agent_ask`; the question and answer appear in the list),
+and **Retire**. The cards and questions come from the session's events (`sessions/knowledge.ts`).
 
 Choosing a line (or the subagent's title in the transcript) opens its log in the main session
 panel in place of the root's transcript; choosing it again, the breadcrumb's **←
@@ -93,6 +110,54 @@ The view's composer messages the subagent directly, as the root composer does th
   message re-briefs it.
 - A message sent just as the subagent finished is sent again as a follow-up.
 
+### Session column (implemented)
+
+The session panel, a subagent's log and the new-session view share one column (`styles/session.css`).
+Everything under the header sits in it: the transcript, the plan, banners, the queue, the footer
+drawer, the composer and the footer share one reading width and one side gutter
+(`--session-gutter`: 16 px, 12 px when the panel is narrower than 36 rem) and are separated by
+`--sp-2`, so no component touches the prompt box's side padding and the footer's controls sit
+under the well's own padding. The width is the *Max prose width* setting times the prose scale,
+resolved once on `.session` (`--col-max`, a registered length) so a rule's own font size never changes it.
+
+- **Transcript:** the user's turn is a soft `--surface-active` bubble at `--radius` on the right of
+  the column; the assistant's turn is unboxed prose at `--fs-base` and `--lh-prose` (times the
+  prose scale); headings, lists, block quotes, tables and code use the type scale. Tables and code
+  blocks scroll inside themselves, so a narrow column never scrolls sideways. Failures and
+  notes in the transcript are `Notice`s (*Turn failed* with the daemon's reason); the error paragraph
+  elsewhere keeps `.error`.
+- **Tool calls:** one quiet row each, 24 px tall: a chevron, the state, the tool's name in the code
+  face, the summary (which ellipsizes), and the run time. Opened, the arguments and result hang off a
+  hairline under the chevron.
+- **Composer:** one `--radius-lg` well on `--surface-sunken` with a `--border-control` edge, holding
+  the attach and microphone buttons (`IconButton`), the message field, and a `--control-h-lg` send
+  button. Typing in it draws the one 2 px `--focus` ring on the well's edge. Attachment chips and the
+  push-to-talk status sit above it; queued messages stack above them. The footer under it (model,
+  effort, approval mode, cost, options, context meter) is `--fs-sm` and muted; the effort control
+  stays, greyed out, for a model that cannot reason.
+- **Waiting:** the *Working…* line, the core's wait line (spinner, text, elapsed time and one action)
+  and steering marks use the same type scale; the spinner and dots stop under reduced motion.
+
+### Thinking (implemented)
+
+A model's reasoning (`thinking_delta` and `thinking_finished`,
+[03](03-agent-engine.md#thinking-display-only-implemented)) is one quiet row in the transcript, and
+in a subagent's log, collapsed by default and never showing its text until it is opened. While
+the model thinks the row reads *Thinking…* with a small pulsing dot and the time so far; once
+the run ends it reads *Thought for 10 seconds* (*less than a second*, *1 second*, *1 minute*,
+*2 minutes 5 seconds*; the same wording as `imperium chat`). The row is a button with
+`aria-expanded`, so Enter and Space open and close it as a click does, and a screen reader
+announces *Thinking* or *Thought for 10 seconds*, not the ticking time. Opening it shows the
+full text, still streaming while the run goes on, under a hairline like a tool call's
+arguments; opening it again hides the text. Each block opens on its own, a block starts closed
+whenever it is drawn, and nothing is remembered between sessions. The text is built into the page
+only while open, so it is in no tooltip, preview, session title or notification, and a turn's
+several runs (around tool calls) are separate rows. A run whose `thinking_finished` never came
+(the daemon died) is closed when its turn ends, fails or pauses, or the next turn starts: it reads
+*Thought for N seconds* from the fragments' own timestamps (`at_ms`, so a replayed session and the
+time shown after reopening do not use this window's clock), or plainly *Thought* when it has none
+(`apps/desktop/src/sessions/thinking.ts`, `components/ThinkingBlock.tsx`).
+
 ### Tool calls (implemented)
 
 Every tool call, the session's own in the transcript and each subagent's in its log
@@ -112,7 +177,7 @@ kind count as *used 2 other tools*, or *Used 4 tools* when none has one). While 
 runs the line shows a spinner and the latest running call's summary; once all have ended it
 shows a cross when any failed, otherwise a check. Opening it lists the calls as the rows above,
 each still opening on its own. A lone call stays its own row. A subagent's log folds its calls the same way, and a session search hit on a folded call lands on its group's
-line (`apps/desktop/src/toolCalls.ts`, `components/ToolGroup.tsx`).
+line (`apps/desktop/src/sessions/toolCalls.ts`, `components/ToolGroup.tsx`).
 
 ### Free scroll while streaming (implemented)
 
@@ -125,8 +190,8 @@ pill with a down arrow floats over the bottom of the transcript while it is not 
 shows how many items arrived since following stopped, or a dot when only streamed text did.
 Choosing it, scrolling back to within 32 px of the bottom, sending a message, or opening another
 session or subagent follows again. A session search hit stops following so the hit stays in view.
-The rules are pure functions in `apps/desktop/src/follow.ts` (tested in `test/follow.test.ts`);
-`useFollowScroll.ts` wires them to the transcript for both views, and
+The rules are pure functions in `apps/desktop/src/sessions/follow.ts` (tested in `test/follow.test.ts`);
+`sessions/useFollowScroll.ts` wires them to the transcript for both views, and
 `components/JumpToLatest.tsx` draws the pill.
 
 ### Waiting status line (implemented)
@@ -137,7 +202,7 @@ under the sent message says what, with an elapsed timer and the action that ends
 wait; it clears on the first output. A message this window sent shows at once, dimmed, until
 its `turn_started` adds it to the transcript (or `message_queued` puts it in the queue, or the
 session turns out to need a model). The line reads, from the session's events
-(`apps/desktop/src/waits.ts`):
+(`apps/desktop/src/sessions/waits.ts`):
 
 - `local_model_waiting` by reason, one sentence naming the model by its alias: *Loading
   Qwen 3…*, *Growing Qwen 3's context pool…*, *Waiting for room in Qwen 3's context cache…*,
@@ -177,11 +242,12 @@ A message sent while the agent is busy waits in the queue, which already shows i
 ### Review panel (implemented)
 
 The Review panel (beside Agents; closable and detachable like the others) shows what the open
-session changed and puts it back or commits it (roadmap item 6):
+session changed and puts it back or commits it:
 
-- **Since:** a picker of the session's checkpoints, the first (*session start*) by default, each
-  named by the message it came before; the list follows new checkpoints
-  (`session.checkpoint`) and is read again whenever a turn ends.
+- **Since:** the shared Select of the session's checkpoints, the first (*session start*) by
+  default, each named by the message it came before; the list follows new checkpoints
+  (`session.checkpoint`) and is read again whenever a turn ends. Under 22 rem the *Since* label
+  sits over the picker.
 - **Files:** one line per changed file (status letter, path, `+added −removed`), open to its
   unified diff, added and removed lines tinted. Each hunk header, and each file line, has
   *Accept* (keep it; it stops being shown) and *Reject* (revert it in the working tree) as row
@@ -189,8 +255,13 @@ session changed and puts it back or commits it (roadmap item 6):
 - **Commit:** a message box prefilled with the session's title and its files, *Commit*, and
   *Open pull request* (the message's first line is the title, the rest the body). Both ask
   first, inline, unless a permission rule allows them (`git_commit`, `open_pull_request`);
-  without `gh` the pull request's commands are shown to copy. A repository picker appears when
-  the session has several.
+  without `gh` the pull request's commands are shown to copy. A pull request that opens is
+  bound to the session at once (it shows as *watching*, and the link is the session's
+  `pull_request_url`), see [14](14-projects-and-automation.md#github-auto-fix). A repository picker appears when
+  the session has several (the same Select). Failures, successes and the missing-`gh` hint are
+  shared Notices; an empty review, a binary file and a session with nothing to review use the
+  shared compact empty state, and the first read shows the delayed loading state. Rows wrap
+  instead of scrolling sideways, diff lines included.
 - **Rewind:** the history menu beside the picker rewinds to a checkpoint: the files, the files
   and the conversation, or only the conversation; a conversation rewind opens the new session it
   makes. Everything is disabled while a turn runs.
@@ -202,7 +273,7 @@ why there is nothing to review.
 
 ### Preview and Browser panels (implemented)
 
-Two panels show pages beside the chat (roadmap item 9). Both are closable and detachable like
+Two panels show pages beside the chat. Both are closable and detachable like
 the others and follow the open session.
 
 - **Preview** shows the page the session's project serves. An agent opens it with
@@ -213,7 +284,7 @@ the others and follow the open session.
   takes an address the user types, which wins until the agent opens a different page. Only
   `localhost` and `127.0.0.1` (http or https, no user name or password; not `[::1]`, which the
   window's content security policy cannot name) are shown: the page runs scripts inside the
-  app window, so `previewUrl` (`src/preview.ts`) refuses anything else with the reason (and
+  app window, so `previewUrl` (`src/sessions/preview.ts`) refuses anything else with the reason (and
   checks every page it frames, including the one an agent opened), the daemon applies the same
   rule to agents' URLs, and the window's content security policy allows frames from those
   origins only, so a redirect cannot load a remote site either. A development build is served
@@ -231,7 +302,24 @@ the others and follow the open session.
   (no streaming; the page updates on interaction). Tab and Escape stay with the app so the
   keyboard is never trapped. The agent's `browser_*` tools are refused with a message saying the
   user is driving until *Give back to agent*; `browser_control` events keep every client's
-  panel in step. The browser stays one page: no tabs, no downloads.
+  panel in step. Open tabs show in the shared Tabs above the page (arrow keys, Home and End move
+  between them), each with its own latest screenshot (the `browser_view` event names its tab and
+  lists them all); the agent's active tab carries a dot. Anyone can look at another tab; while
+  the user drives, choosing a tab switches to it, the close button beside the strip closes the
+  tab on screen and the plus button opens a new one (`switch_tab`, `close_tab`, `new_tab` in
+  `session.browser_act`). The strip wraps onto more rows and long titles end in an ellipsis, so
+  the panel never scrolls sideways. Downloads are not shown here: the browser refuses them and the agent's
+  `browser_download` result tells the transcript what was saved. Both calls go through the app's
+  own `browser_control` and `browser_act` commands, not the webview's daemon connection: the
+  daemon answers them only to the desktop app's process on its local socket, so a mod's page
+  cannot drive the signed-in browser
+  ([05](05-tools-and-isolation.md#the-browsers-debugger-pipe-and-profile-implemented)). Outside
+  the desktop app (the web build) the takeover is refused.
+
+Both panels use the shared states: the "You are driving", preview-command and error messages
+are Notices, and an empty panel is the compact empty state. Their toolbars wrap, and under 22 rem
+the address field takes a row of its own. The preview frame keeps a white canvas in either theme
+(`Canvas` under `color-scheme: light`), so its page is not tinted by the app's theme.
 
 ### Resources panel (implemented)
 
@@ -243,15 +331,22 @@ and the KV pool's reserved and total tokens, memory, busy slots and queued calls
 turn" while an agent is mid-turn on it) or the idle-unload countdown, the sessions on each, and
 an Unload button for idle ones, and a table of the hosted
 endpoints sessions use with requests, tokens, latency, and errors over the last 15 minutes.
+Both tables use the shared compact table, a long model name ends in an ellipsis, and the
+panel's own width decides the columns: State and Sessions (or Tokens and Latency) drop below
+38 rem, Placement (or Sessions) and the sparklines below 22 rem, so the panel never scrolls
+sideways. Each dropped value moves to a muted second line under the model, so none is lost.
+Before the first reading it shows the shared loading state, a failed read the shared notice,
+and a table with no rows the shared empty state.
 The panel subscribes to `system.resources_changed` only while it is open and its window is
 visible, so the daemon samples nothing otherwise
 ([04](04-models-and-routing.md#active-models-and-resource-monitor)).
 
 **Model download suggestions (implemented):** a `model_suggestion` event shows as a card in the
-conversation, styled like a permission prompt: the repository, quantisation, size, how it fits
-this machine (on the GPU, split with system memory, or on the CPU), and why it is suggested,
-with **Download**, **Not now**, and **Don't ask again** (which turns off *Suggest model
-downloads* in Settings). Downloading shows a progress bar from `models.download_progress`;
+conversation, a `.card` with its title (*Download* and the repository) at `--fs-lg` and a one-row
+`.table` of the model, quantisation, size and how it fits this machine (on the GPU, split with
+system memory, or on the CPU), then why it is suggested, with the primary **Download**, a ghost
+**Don't ask again** (which turns off *Suggest model downloads* in Settings) and a ghost × icon
+button for **Not now**. Downloading shows a progress bar from `models.download_progress`;
 when it is done the card offers **Switch to it** (`session.control` `set_model`). Nothing is
 downloaded until Download is clicked. The answers go through `session.suggestion_respond`
 ([04](04-models-and-routing.md#model-download-suggestions)).
@@ -266,25 +361,129 @@ running `imperium-core` or starts the one installed beside the app (see
 the updater ([desktop updates](11-ci-cd.md#desktop-updates)). All application logic goes through the daemon protocol, so the web UI could also
 be served to a browser for remote use.
 
-### The bundled daemon belongs to the app (implemented)
+### Source layout (implemented)
 
-The app starts the bundled `imperium-core` as its own child process, so Windows Task Manager
-shows it under Imperium rather than as a separate background process. When the app opens and
-finds a bundled daemon it did not start (left by an earlier run, or the previous version's
-`imperiumd`), it asks it to stop (`system.shutdown`) and starts it again as its child. A daemon
-started some other way (from a terminal, or installed elsewhere) is used as it is. In a
-development build the "bundled" daemon is the `imperium-core` next to the app in `target/`, so a
-daemon started by hand from there is restarted too; turn on keep running to keep it.
+`apps/desktop/src` holds `App.tsx` (the daemon connection, the panels and the layout), `main.tsx`
+and `styles/` (the stylesheets, below), and these folders: `sessions/` (the session store hook, sessions, branching,
+the queue, waits, tool calls, attachments, the transcript's follow-scroll and voice),
+`models/` (model names, options, availability, preferences, settings table and memory, the
+model configuration dialog and its forms, telemetry and budgets), `environments/` (the
+environment window, icons, the environments hook and the lookup by id), `settings/` (the
+Settings window, one file per section, the app settings and the shortcuts), `connectors/` (the
+Connectors window and its views and forms), `plugins/` (the Plugins window and its views, with `model.ts` holding its rules and daemon calls), `tour/` (the first-run tour and its hook), `review/`,
+and `shared/` (the connection banner, the daemon cache, the windows hook, notifications, the
+store, panel windows and the icon registry), beside `panels/`, `components/`, `layout/`, `mods/`,
+`commands/` and `daemon/`. Pure rules live in `.ts` files, tested under `apps/desktop/test/` (for example
+`models/spec.ts` by `modelSpec.test.ts`); only those files are loaded by the tests.
 
-**Lifetime:** by default the daemon exits with the app (**Settings → Daemon → Keep running after
-Imperium closes** is off). Sessions are saved as they go and resume when the app starts the
-daemon again. On Windows the child is also placed in a job object with kill-on-close, so even a
-crash or an app ended from Task Manager never leaves it orphaned. With keep running on, the job
-no longer ends it: the daemon outlives the app (schedules, project agents, and auto-fix keep
-working) and then shows as its own process; when the app opens again it uses that daemon as it
-is. The choice can be changed while the daemon runs. (On macOS and Linux the app stops the daemon
-as it quits; there is no job object.) Settings → Daemon says whether the running daemon was
-started by Imperium, left from an earlier run, or started outside the app.
+**Stylesheets (implemented):** `main.tsx` imports `styles/index.css`, which imports one file per
+surface in cascade order: `tokens.css` (every custom property set on the root, dark and light),
+`base.css` (the page, element defaults, reduced motion and the keyframes), `dialog.css` (the dialog
+shell, its navigation, menus and the floating lists of `Select`), `shell.css` (title bar, columns,
+panel headers, sheets, the panel editor, the connect screen), `sidebar.css`, `palette.css`,
+`session.css` (the session column, including the model picker in its footer), `settings.css`,
+`connectors.css`, `models.css`, `environments.css`, `panels.css` (the side panels), `tour.css`,
+`house-models.css`, `mods.css`, `primitives.css` (the shared components: small and icon-only
+buttons, fields, the select trigger, switches, checkboxes, tabs, badges, chips, notices, empty and
+loading states, status dots) and `forced-colors.css`. The order matters: rules of equal specificity
+are decided by it, so `primitives.css` and `forced-colors.css` stay last, and a rule that must
+beat or lose to one in another file is placed to keep that order. Only `tokens.css` sets custom
+properties on the root; a rule may still set its own local ones (`--tile` on a project icon,
+`--ctx-color` on a context segment, `--switch-pad` on a switch). `models/modelConfig.css` belongs to
+the model configuration dialog, which imports it before `styles/index.css` loads.
+`test/styleTokens.test.ts` holds every stylesheet except `tokens.css` to zero literal colours,
+font sizes, font weights, radii, shadows, durations and z-indexes, fails on a custom property set
+on the root outside `tokens.css`, on a `var(--name)` that nothing defines, and on a native
+`<select>` in a component.
+
+### The app shares the daemon (implemented)
+
+The app attaches to whichever `imperium-core` is running, one an `imperium` command started,
+one left by an earlier run, or one started by hand, and starts the bundled one only when none
+answers. The one it starts is its own child process, so Windows Task Manager shows it under
+Imperium. Only the previous version's `imperiumd` found beside the app is stopped and replaced.
+
+**Lifetime:** the app is one client among others ([02](02-architecture.md#shared-daemon-lifetime-implemented)).
+From its native process (not the window's WebSocket, whose process is the web view) it holds a
+lease on the daemon for as long as it runs, and takes it again when the daemon restarts. The
+daemon the app starts is `imperium-core --exit-when-idle`: it exits once the app and every
+other program using it (an `imperium chat` in a terminal, an MCP bridge) are gone and it has
+no work (a running turn, an enabled schedule, an agent with initiative, auto-fix, a download or other long job; it does not stay up for the phone app or the OpenAI-compatible API, which need Keep running), so closing
+the app never ends a daemon a terminal or a schedule still needs, and nothing is left behind
+when the app was the last user. The app no longer stops the daemon as it quits, and there is no
+Windows job object: the lease ends with the app's process, a crash included. Sessions are saved
+as they go and resume when a daemon starts again. With **Settings → Daemon → Keep running after
+Imperium closes** on, the daemon is started persistent (and made so at once if it is running,
+by `system.lifetime`): it outlives everything and then shows as its own process. Turning it off
+makes this install's own daemon shared again; a daemon started outside the app keeps the
+choice its owner made. Settings → Daemon says whether the running daemon was started by
+Imperium, left from an earlier run, or started outside the app. **Stop** and **Restart** still
+act at once whatever holds the daemon.
+
+### Plugin approval (implemented)
+
+The app's Rust side, not its window, approves a plugin
+([who may approve](06-extensibility.md#plugin-marketplaces)). The Tauri command
+`plugin_approve { name, action: install | update | approve, environment? }`
+(`apps/desktop/src-tauri/src/plugin_approval.rs`) is only a trigger the interface may call; the
+challenge, the dialog and `plugins.approve` never pass through the web view, and the interface
+has no code that names `plugins.approve` or `plugins.approval_challenge` (a test scans `src/`).
+
+- **Who may call it.** Only the main window and the detached `panel-*` windows. The app lists
+  every command it registers in `build.rs` (`AppManifest::commands`), so each needs a permission
+  in a capability; `capabilities/default.json` gives all of them, `plugin_approve` included, to
+  `["main", "panel-*"]` and to nothing remote. A mod frame, which has an opaque origin and no
+  window of its own, matches no capability. The command also refuses any other window label. A test
+  keeps `build.rs`, `generate_handler!` and the capability equal, so a command added to one but not
+  the others fails in CI.
+- **The flow.** The app connects to the daemon on its **local socket only** (`daemon.socket`;
+  with it off, or an endpoint that offers no socket, the approval is refused, never sent over
+  loopback TCP), asks `plugins.inspect` for the plugin's preview (`plugins.inspect_folder`, with the folder's name,
+  for a folder that did not come from a marketplace), and shows a native dialog
+  (`tauri-plugin-dialog`, a warning, buttons *Approve* and *Cancel*) built only from that
+  preview: the plugin id, its source and commit, the content hash, every hook and server command
+  line with flagged launchers, each server's environment, header and `${VAR}` names (never values), and the daemon's notes. The plugin's own description is not shown.
+  Control and direction-changing characters in a command are written out (`\n`, `\u{202e}`), and a real backslash is doubled (`\\`) so plugin text cannot pass for an escape. Lines over
+  100 characters are broken, each continuation marked `↳` (never inside an escape the app wrote: `\\`, `\n`, `\r`, `\t` or `\u{` with one to six hex digits and `}`), and the summary is shown
+  as pages of at most 40 lines titled "page i of n", each repeating the plugin id and the hash, because
+  Windows and GTK message boxes do not scroll. Every page but the last offers *Next* and *Cancel*; the last
+  offers *Approve* and *Cancel*, and *Cancel* on any page ends the flow with nothing installed or sent. A
+  summary of more than 10 pages is refused, with a pointer to `imperium plugin inspect`, rather than shown
+  cut short. On *Approve* the app installs or updates the plugin when `action` says so (the daemon
+  refuses a hash other than the previewed one), then asks for a challenge for the previewed hash
+  and run-summary digest and answers it, on the one connection. The challenge is requested after
+  the click so a slow reader does not run out its two minutes; the daemon refuses it unless the
+  folder has the previewed content. Cancelling installs and records nothing.
+- **What each action accepts.** *install*: `name@marketplace`, not installed yet. *update*: the
+  plugin is installed and the marketplace's content differs. *approve*: the installed copy equals
+  what the marketplace offers now (otherwise update first). A plugin with no hook or server has
+  nothing to approve. A plugin that did not come from a marketplace is named by its folder's
+  name: the app lists it from the daemon's `plugins.list` and asks `plugins.inspect_folder`, and only
+  *approve* is accepted for it (the folder is the content, so there is nothing to install or update).
+- **Environment.** At start the app reads its own environment. If it sets any `WEBVIEW2_*`,
+  `DYLD_*`, `LD_PRELOAD`, `LD_LIBRARY_PATH` or `LD_AUDIT` (the daemon's own list,
+  `imperium_ipc::refused_variable`, the same function the daemon uses on a peer), `plugin_approve`
+  answers `approved: false` with the variable's name and sends nothing. The daemon reads no peer
+  environment on Windows, so this is the check there.
+- **The answer** is `{ approved, kind, reason, cancelled, installed }`: `installed` says this call
+  put the plugin's folder in place even when the approval then failed. After the dialog the
+  daemon raises the OS presence check itself (polkit, Touch ID or the password, Windows Hello),
+  so the call can wait minutes for the user; the app waits up to five. A release daemon then
+  answers `counted` (the check passed), `dialog-only` (the OS offers no check here) or a refusal
+  that records nothing (the check was refused, cancelled or timed out); a debug daemon records
+  `dev` without a presence check ([06](06-extensibility.md#plugin-marketplaces)).
+- **macOS entitlements.** `apps/desktop/src-tauri/entitlements.plist` (named by
+  `bundle.macOS.entitlements`) asks for none. The Build workflow runs
+  `scripts/ci/check-entitlements.py` on it and fails the macOS job if it carries
+  `com.apple.security.cs.allow-dyld-environment-variables`,
+  `com.apple.security.cs.disable-library-validation`, `com.apple.security.get-task-allow` (what
+  attaching WebKit's inspector needs) or `com.apple.security.cs.debugger`. It also runs the check
+  on a deliberately bad fixture (`scripts/ci/fixtures/bad-entitlements.plist`) and fails if the
+  check accepts it or does not name the first three.
+- **DLL search (Windows).** First thing in `main` the app calls `imperium_ipc::harden_dll_search()`, which
+  runs `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)` (the one `unsafe` call, in
+  `imperium-ipc`'s Windows module that already allows it), so a DLL planted in the current directory or on
+  `PATH` is not loaded by name. A failure is printed and the app carries on.
 
 ## Panels
 
@@ -407,7 +606,7 @@ presets; see [scaling and wide displays](#scaling-and-wide-displays).
 ### Moving panels and modules (implemented)
 
 The [panel editor](#panel-editor-implemented) moves panels between and into columns and locks the
-layout outside it. Roadmap item 35 adds, on the same pure rules (`layout/placement.ts`,
+layout outside it. It also adds, on the same pure rules (`layout/placement.ts`,
 `layout/moves.ts`, `layout/shapes.ts`, `layout/presets.ts`, each with node tests):
 
 - **Out into a window, and back.** In the editor, dragging a panel past the window's edge (the
@@ -476,6 +675,40 @@ Three independent controls, each per window and per monitor:
 - Layout uses CSS container queries, so panes adapt to their own width, not the window's.
 - Per-monitor DPI changes are handled live when windows move between displays.
 
+### Narrow windows and column minimums (implemented)
+
+Every column has a minimum width, in layout pixels (window pixels over the UI scale, so a column
+keeps its size on screen at every scale): the sidebar (the columns left of the session's) 220, the
+session 360, and the side columns (right of it) 280. They are `--col-min-sidebar`, `--col-min-session`
+and `--col-min-side` in `styles/shell.css` and `COLUMN_MIN` in `layout/fold.ts`; a test fails when
+the two drift apart. A column never draws narrower than its minimum, whatever proportion was saved.
+
+- **Folding.** When the window cannot fit every column at its minimum, the rightmost side
+  columns fold away until the rest fit (a width equal to the total fits). The session's column never
+  folds. A folded column keeps its share of the saved proportions, so widening the window brings it back as it was; nothing
+  about folding is written to the layout document. A folded column stays mounted, hidden, so its panels keep their state (a
+  browser tab, scroll, typed text, a mod's frame) across a resize. The title bar's *More panels* menu lists the panels of
+  the folded columns; choosing one opens it in a sheet from the right, 340 px wide over a dimmed workspace. The sheet is the
+  folded column's own cell moved to the window's edge (`layout/Sheet.tsx`, `.sheet-cell` in `styles/shell.css`), so the panel is the
+  same instance, not a copy.
+- **Dragging a divider** never takes a column below its minimum: the drag stops there, and dragging back answers at once
+  (`dragShares` in `layout/fold.ts`).
+- **Below 600 px** the window shows one column at a time. The session fills the window; the
+  sidebar's panels (the first column left of the session: Environments, Sessions, Approvals) open from a button at the left of the title bar
+  as a sheet from the left that leaves a strip of scrim to tap, and the other panels open from *More
+  panels* as a sheet that fills the window. The title bar drops the connection text and the project-layout badge, and the
+  sidebar button carries a dot while approvals are waiting. A sheet closes on Esc, a click on the scrim or its close button (and
+  the sidebar sheet when a session is chosen; choosing an environment only filters the sessions beside it). The sheet is not
+  modal: every other column is inert while it is open, so focus cannot reach the dimmed workspace, but the title bar stays in reach
+  (the button that opened the sheet closes it). Focus moves in when it opens and goes back to the button that opened it; when
+  that button is gone (the window widened past 600 px with the sheet open, which closes it) focus goes to the app root. A menu or dialog opened from inside
+  the sheet takes Esc first.
+- **The panel editor is off below 600 px** (its button is disabled with a tooltip, and a window
+  narrowed while editing leaves the editor). In the editor, wider than that, no column folds and the
+  minimums are not applied, so every column can be a drop target.
+- The rule is the pure function `foldColumns` (`layout/fold.ts`, tested in `test/fold.test.ts`);
+  `App.tsx` measures the window (`layout/useWidth.ts`; a reading of 0, a minimised window, keeps the last width) and `layout/Columns.tsx` draws what it returns.
+
 ## Theming
 
 Design tokens (colour, type, spacing, radius, motion) are CSS custom properties. Themes are
@@ -485,7 +718,7 @@ including ligatures for code.
 **Icons (implemented):** every icon is a [Lucide](https://lucide.dev) line icon from
 `lucide-react` (pinned in `apps/desktop/package.json`), the same thin, rounded style as
 ChatGPT's and Claude's apps. One stroke width is set for all of them in `main.tsx`
-(`LucideProvider`), and their size follows the text around them (`.lucide` in `styles.css`),
+(`LucideProvider`), and their size follows the text around them (`.lucide` in `styles/primitives.css`),
 so they scale with the interface. Icons beside a label are hidden from screen readers; a
 button with only an icon (`.icon-only`, such as a panel's close button) carries an
 `aria-label` and a tooltip. Project glyphs, the send button, tool-call states (spinner, check,
@@ -502,9 +735,91 @@ it. Settings, the context breakdown's agent picker, and the Hugging Face quantis
 use it.
 
 **Theme (implemented):** Settings → Appearance → Theme picks System (the default, following the
-operating system and its changes), Light, or Dark. `settings.ts` sets `data-theme` on the root
-element and `styles.css` keys the light tokens on `:root[data-theme="light"]`; the command
+operating system and its changes), Light, or Dark. `settings/settings.ts` sets `data-theme` on the root
+element and `styles/tokens.css` keys the light tokens on `:root[data-theme="light"]`; the command
 palette's *Switch to light/dark theme* flips it. Mod panels pick up the tokens when they open.
+
+**Mod frames (implemented):** a mod panel's sandboxed frame is built with the tokens and the theme
+the app has at that moment (`mods/ModFrame.tsx`): `color-scheme` is `dark` or `light`, the app's
+resolved theme (never `light dark`), so a mod's native controls (selects, checkboxes, scrollbars)
+match the app instead of the operating system, and the frame body's padding is `--space`. A frame
+opened before a theme switch keeps its old scheme and tokens until it is reopened. A frame's requests to the daemon (pets) made before the app has connected wait for the connection (up to 30 s) instead of failing. The contract is
+unchanged: the same tokens (`THEME_TOKENS`) and bridge messages. The bundled Imperium Nursery
+fills its frame with one scroll owner (its own panel; the frame document and the room do not
+scroll), wraps its controls bar into one column under 220 px, styles its selects with the
+tokens, and draws pets smaller only when their whole boxes (sprite plus label) would not fit the
+room (labels keep at least 72 px while they can, and sprites never go below 30 %); the room is
+made taller for two to eight pets so that they, and a spare box to walk into, fit at 70 % (50 %
+from five pets), so a fifth pet does not halve the others; the panel scrolls instead. When the room
+has space at that minimum size, new and wandering pets are placed where their boxes stay clear of
+the others; a very crowded room cannot guarantee it, and pets that walk past each other may
+overlap briefly.
+
+**Tokens (implemented):** every colour, size, radius, shadow, duration and layer in the app's CSS
+comes from `styles/tokens.css`; components never use a raw value. Lengths derive from one unit,
+`--px` (one CSS pixel at 100 % UI scale, because `html` is `15px * --ui-scale`), so Settings →
+Appearance → UI scale zooms everything. Spacing, row and control heights also multiply by
+`--space-scale` (density). Values below are at 100 % and comfortable density.
+
+| Group | Tokens |
+| --- | --- |
+| Type | `--font-ui` (Inter Variable, bundled with `@fontsource-variable/inter`), `--font-code`; six sizes `--fs-xs` 11, `--fs-sm` 12, `--fs-md` 13 (controls, rows, labels), `--fs-base` 15 (prose), `--fs-lg` 17, `--fs-xl` 21 px, plus `--fs-prose` and `--fs-code` (the prose and code sizes times the user's scales); `--fw-regular`, `--fw-medium`, `--fw-semibold`; `--lh-tight`, `--lh-ui`, `--lh-prose`; `--tracking-caps` |
+| Spacing | `--sp-1` to `--sp-8` on 4 px steps (4, 8, 12, 16, 24, 32, 48); `--space` is `--sp-2` |
+| Sizes | `--control-h-sm` (24 px at every density), `--control-h` (30 px, floor 24), `--control-h-lg` (40 px), `--row-h` (a row, menu or navigation item is a control tall), `--icon-sm`, `--icon`, `--icon-lg`, `--panel-header-h`, `--dialog-gutter`, the column minimums `--col-min-*` and `--sheet-w` |
+| Radii | `--radius-xs` 4 (badges, keys), `--radius-sm` 6 (buttons, inputs), `--radius` 8 (cards, rows, menus), `--radius-lg` 12 (dialogs, the composer), `--radius-full`; radii follow the UI scale, not density |
+| Elevation | `--elev-1` to `--elev-3`, used only by floating things (menus, popovers, dialogs, sheets), `--scrim`, and `--surface-overlay` (floating surfaces are one step lighter in dark mode, where a shadow barely shows) |
+| Motion | `--dur-fast` 120 ms (hover, press, colour), `--dur-base` 180 ms (menus, popovers, sheets, folding a panel), `--dur-slow` 260 ms (dialogs), `--ease-standard`, `--ease-exit`; `--dur-pulse`, `--dur-spin` and `--dur-spin-fast` for the looping dots and spinners |
+| Layers | `--z-raised`, `--z-sticky`, `--z-overlay`, `--z-popover`, `--z-tour`, and the workspace's own `--z-divider`, `--z-drop`, `--z-edge`, `--z-sheet` |
+| Colour | `--bg`, `--surface`, `--surface-raised`, `--surface-sunken`, `--surface-hover`, `--surface-active`; `--border` and `--border-strong` (decorative) and `--border-control` (3:1 or more, for the edges of inputs, selects, checkboxes and switches); `--text`, `--text-muted`, `--text-subtle`; `--accent`, `--accent-hover`, `--accent-soft`, `--accent-ink`, `--accent-text`, `--focus`; `--danger`, `--ok`, `--warn` with `-soft` washes; the context chart's `--ctx-*` set (data colours, exempt from the one-accent rule) |
+
+`--panel`, `--fg`, `--muted`, `--space` and `--radius` are the names UI mods read
+([06](06-extensibility.md#ui-mods)); they keep their meaning for good. No other alias remains.
+Surfaces are flat; only floating things have a shadow, and the title-bar wordmark is the one
+gradient (`--wordmark`). `--bg` keeps its values (`#0b0c0e`, `#f4f5f7`) because the loading screen,
+`shared/boot.ts`, `main.rs` and `tauri.conf.json` repeat them (`test/boot.test.ts`). Each of the
+twelve accents has a dark and a light value (fill, hover, wash, ink, accent text, focus) under
+`:root[data-accent="…"]` and `:root[data-theme="light"][data-accent="…"]`; `settings.ts` sets
+`data-accent` rather than writing colours inline, so the light theme's values win.
+`test/tokenContrast.test.ts` checks the contrast of text, accent text, ink, focus and control edges
+for both themes and all accents.
+
+**Shared components (implemented):** plain React and CSS, in `components/` with their rules in
+`styles/primitives.css` (the dialog, menu and popover rules in `styles/dialog.css`). A component
+takes `className` for layout only, never colour or size.
+
+- **Button:** a native `<button>` styled by element and class: `primary`, `ghost`, `danger`, the
+  default (secondary), and `small`. **IconButton** (`<IconButton icon label tooltip?>`) is the
+  only way to draw an icon-only button: `label` is required by its type and becomes the
+  `aria-label` and the **Tooltip**, which shows after 400 ms of hover and at once on keyboard focus
+  (`role="tooltip"`, `aria-describedby`).
+- **Field** wraps an input, textarea or **Select** with a label, a hint and an error; inputs and
+  textareas are styled as elements. **Select** and **Switch** follow the WAI-ARIA select-only
+  combobox and switch patterns. The checkbox is a drawn native checkbox (a `--border-control`
+  edge, an accent fill and a masked check); the chip is a pill toggle (`aria-pressed`).
+- **Tabs** follow the WAI-ARIA tabs pattern (arrows, Home and End); **Menu** is a trigger plus
+  items with an icon, a label, a shortcut, separators and danger items, and follows the menu
+  button pattern. `shared/keyNav.ts` holds the roving-focus rules both share.
+- **Dialog** (header, body, footer, an optional `DialogNav` column) traps focus, closes on Esc and
+  on a click on the scrim, returns focus to its trigger and is a full-screen sheet below 600 px.
+  Settings, the environment window, the model configuration dialog, Connectors and the command
+  palette use it; the tour keeps its own card because it is not modal.
+- **Table** (`.table`, with a compact variant) and **Card** (`.card`, `.card.interactive`) are CSS
+  classes. **Badge** has the tones neutral, accent, ok, warn and danger; **EmptyState**,
+  **LoadingState** (a spinner shown after 300 ms, so fast loads do not flash) and **Notice**
+  (`info`, `ok`, `warn`, `danger`, with an icon; failures are `role="alert"`) replace bare
+  paragraphs; **Kbd** draws a key chord.
+
+**Motion (implemented):** menus and popovers enter over `--dur-base` with a fade, and a 3 px rise
+when they open downward (one that opens above its trigger only fades); tooltips and scrims fade
+over `--dur-fast`; sheets slide in over `--dur-base` and dialogs rise in over `--dur-slow`; folding
+a panel and the chevron that turns with it use `--dur-base`; hover and press colour changes use
+`--dur-fast` with `--ease-standard`. Things appear with an animation and leave without one: an
+exit animation would need the component to stay mounted after it closes, which is a behaviour
+change. With reduced motion (the operating system's preference, or Settings → Appearance → Reduce
+motion, which sets `.reduce-motion` on the root; a mod frame gets the same class on its root,
+so the nursery stops roaming for either; the class is applied when the frame is built, like the tokens) `base.css` turns off every animation and
+transition and smooth scrolling, so nothing moves and elements settle in their final state at
+once; a switch's knob and a chevron jump to their new position.
 
 ### Loading screen and no white flash (implemented)
 
@@ -514,15 +829,15 @@ takes a moment) nothing shows white:
 - **Loading screen:** `index.html` carries a themed screen with the Imperium mark and a
   spinner, styled by the linked `public/boot.css` (never an inline `<style>`: Tauri would add a
   style nonce to the release CSP and turn off `'unsafe-inline'` for every other inline style). `aria-busy` is set on `<body>` and the
-  screen is `role="status"`. `src/boot.ts` fades it out (180 ms) once `App` has mounted and the
+  screen is `role="status"`. `src/shared/boot.ts` fades it out (180 ms) once `App` has mounted and the
   panels have rendered, not merely when the script loads; an 8 s fallback removes it regardless,
   so it can never stick. With reduced motion the spinner is static and the fade is instant.
-- **Theme before the daemon (or settings) is read:** `settings.ts` remembers the chosen theme in
+- **Theme before the daemon (or settings) is read:** `settings/settings.ts` remembers the chosen theme in
   `localStorage` (`imperium.theme`); the linked `public/boot.js` sets `data-theme` from it
   before first paint. When the webview has nothing remembered (first launch after an upgrade,
   cleared data), `main.rs` seeds that key from the saved `settings.json` with an initialization
   script. With "System", `prefers-color-scheme` decides. The loading screen uses the theme's
-  accent (`#1fb2c8` dark, `#005a72` light).
+  accent (`#1fb2c8` dark, `#0a7186` light).
 - **Native window:** the configuration gives the main window the dark `--bg` as its
   `backgroundColor`. `main.rs` creates it hidden, reads the saved theme from `settings.json`
   (the window's system theme under "System"), sets the matching native and webview background,
@@ -536,8 +851,9 @@ takes a moment) nothing shows white:
 Panels and windows show their content and at most one primary action; everything else is one
 click away, never removed.
 
-- **Panel headers:** the fold chevron, the title, the primary action, and one ⋯ menu
-  (`RowMenu`, the same menu button session rows use) that stays invisible until the header is
+- **Panel headers:** every header is one height (`--panel-header-h`, a control plus 8 px, following
+  density), with the fold chevron, the title (13 px semibold), the primary action, and one ⋯ menu
+  (`Menu`, the same menu button session rows use) that stays invisible until the header is
   hovered or holds focus (always shown on touch screens). The menu lists the panel's own
   secondary actions (`PanelSpec.menu`) first, then *Collapse all / Expand all in this column* on
   a stack's first panel, the *Move…* entries (the keyboard alternatives to dragging, see
@@ -545,18 +861,29 @@ click away, never removed.
   and *Close panel* (`layout/panelMenu.ts`).
   Header actions are small icon-only buttons with an `aria-label` and tooltip: *+* for New
   environment and New session (beside the Sessions sort), the sliders for *Configure models*.
-- **Title bar:** Connectors, the panel editor toggle, and Settings are one group of icon buttons.
+- **Title bar:** a flat strip with the wordmark (the one place the chrome gradient stays), the
+  connection state and the version; Connectors, Plugins, the panel editor toggle and Settings are one group of
+  `IconButton`s, each with a tooltip that also shows on keyboard focus. A project layout is marked
+  with an accent `Badge`.
+- **Launch focus:** once the panels have rendered, the app asks for document focus and moves it to
+  the app's root element (`useLaunchFocus` in `shared/useWindows.ts`) unless a field already has it,
+  so Ctrl+, and Ctrl+K do not need a click first. Only the web view's own focus is requested; if
+  the web view lacks operating-system focus the shell asks for it: the Tauri shell (`src-tauri/src/main.rs`)
+  calls `set_focus` once on each window it builds, right after `show`, so the OS gives the window
+  (and its web view) keyboard focus at launch. It is a single call at creation, not repeated on
+  events, and the login-time background run builds no window, so it never takes focus.
 - **Rows:** a row's secondary actions show on hover or focus: a model row's favourite and hide
   toggles (shown while set), a queued message's *Edit* and *Remove* (*Steer* stays visible), an
   environment folder's remove. Connector rows keep their on/off switch and put *Test
   connection*, *Configure*, and *Remove* in a ⋯ menu.
-- **Decisions:** a permission request shows *Allow* and *Deny*; *Always this session* and
+- **Decisions:** a permission request shows *Allow* and *Deny*; *Always this session* (for a
+  command, *Always this command, this session*: that exact command line only) and
   *Always allow <rule>* are in its ⋯ menu. A paused subagent's view shows *Resume* with *Cancel*
   in a ⋯ menu. The environment window's delete is in its Danger zone section, and
   Settings → Notifications plays its three sounds from one *Play* menu.
 - **Tokens:** control heights (`--control-h`, `--control-h-sm`), paddings, icon sizes (`--icon`,
   `--icon-sm`) and type steps (`--fs-xs`, `--fs-sm`, `--fs-md`) are shared custom properties in
-  `styles.css`; `.icon-only`, `.small`, `.panel-tool`, and `.row-tool` buttons use them instead
+  `styles/tokens.css`; `.icon-only`, `.small`, `.panel-tool`, and `.row-tool` buttons use them instead
   of one-off sizes.
 
 Every moved action keeps its accessible name: menu buttons follow the WAI-ARIA menu button
@@ -566,11 +893,11 @@ tabbed to.
 ## Command palette (implemented)
 
 **Ctrl+K** (Cmd+K on macOS) opens the command palette in the main window and in detached panel
-windows; pressing it again closes it. It is a modal dialog near the top of the window with one
-search box over:
+windows; pressing it again closes it. It is the shared `Dialog` (one column, no navigation, near the
+top of the window) with one search box over:
 
 - **Actions:** new session, new session in each environment, new environment, Open Settings,
-  Open Connectors, Configure models, switch to the light or dark theme, check for updates, and
+  Open Connectors, Open Plugins, Configure models, switch to the light or dark theme, check for updates, and
   for the open session: compact the conversation, archive or unarchive, pin or unpin.
 - **Sessions** by title (with the environment's name), and **Archived sessions** in a group of
   their own; choosing one opens it.
@@ -588,8 +915,9 @@ environment, a model's details), or a command's keywords, as a substring (best a
 or as letters in order. With nothing typed, the last few commands run lead under **Recent**;
 while typing, recently run commands are lifted above equal matches. The last 20 are kept in the
 layout document. Arrow keys and Page Up/Down move, Enter runs, Tab and Shift+Tab jump between
-groups, Escape (or a click outside) closes, and the mouse works too. Commands with a shortcut
-show it (Open Settings: Ctrl+,).
+groups, Escape (or a click outside, or the close button) closes only the palette (not a window under
+it), and the mouse works too. Key hints are `Kbd` chips. Commands with a shortcut
+show their current binding (Open Settings: Ctrl+, unless rebound).
 
 **Registry:** `src/commands/registry.ts` holds named command sources; a feature registers one
 with `useRegisterCommands(name, build)`, and the palette calls each source when it opens, so
@@ -598,37 +926,208 @@ commands always run the feature's current handlers. The app's own commands
 buttons. Ranking and grouping are pure functions in `commands/rank.ts`, tested in
 `test/rank.test.ts`. A panel window's palette lists the same commands but sends the chosen one's
 id to the main window (a `command` panel-window event), which runs it, records it as recent, and
-comes forward; theme changes leave the panel window in front. The shortcut is listed under
-Settings → Keyboard; shortcuts are not rebindable yet.
+comes forward; theme changes leave the panel window in front. The shortcuts are listed, and
+rebindable, under Settings → Keyboard ([below](#rebindable-shortcuts-implemented)).
 
-## Accessibility
+## Rebindable shortcuts (implemented)
 
-Full keyboard navigation, visible focus, screen-reader labels, reduced-motion support, and
-WCAG AA contrast for shipped themes.
+Settings → Keyboard is a table of the shortcuts: the action, its binding drawn as one `Kbd` chip per
+key, and **Change** and **Reset** after a 24 px gap, followed by the fixed shortcuts. **Change** waits for the next key
+combination; **Reset** returns one to its default. The rebindable ones are the command palette
+(Ctrl+K), Settings (Ctrl+,), and stop or resume the session (Ctrl+.); on macOS Cmd stands for
+Ctrl, and a chord is stored as "Mod+Shift+K" so a binding means the same everywhere. Sending
+(Enter, Ctrl+Enter), New line, Esc and the palette's own keys are fixed, and the push-to-talk
+key keeps its own setting under Chat.
+
+A binding must hold Ctrl (Cmd) or Alt unless it is a function key, so it cannot fire while
+typing; Escape, dead and lock keys, and the editing chords (Ctrl+C, V, X, A, Z, Y, Backspace)
+cannot be bound. Bindings follow the keyboard layout (they match the character the key types,
+not its position), so one made on a layout may sit elsewhere on another. AltGr (Ctrl+Alt on
+many Windows layouts) is never read as a shortcut, and Ctrl+Alt with a typed character is
+refused, so characters like @ and € keep typing (pressing AltGr while binding says so). Choosing a
+push-to-talk key that a shortcut already uses is refused, with a note naming the shortcut. While Change waits for keys, no other shortcut
+runs; Esc, leaving the button or switching windows cancels. A combination another action holds, or a fixed use (sending, the
+push-to-talk key), is refused with the holder named, so no two shortcuts ever share a key. Only
+the bindings the user changed are saved (`shortcuts` in the app settings document), so a later
+version's new default reaches everyone who has not rebound that action; on load, saved bindings
+for actions that no longer exist, that do not parse, or that now clash are dropped back to the
+defaults. The palette shows each command's current binding, and the Settings button's tooltip
+follows it.
+
+**Registry:** `src/settings/shortcuts.ts` declares the actions (id, label, description, default) and holds
+the pure logic (parsing, matching an event, conflict detection, sanitising what was saved);
+`useSettings().shortcuts` is read by the handlers in `App.tsx`, `commands/CommandPalette.tsx` and
+`panels/SessionPanel.tsx`. A command that has a shortcut names its action (`shortcutAction`) rather
+than a fixed key. Tested in `test/shortcuts.test.ts`. Adding a rebindable shortcut is a new entry in
+the registry and a handler that asks `triggers(event, settings.shortcuts, id)`.
+
+## New-user tour (implemented)
+
+For a new user, a guided tour walks through the main areas: environments
+and Home, the sessions list, the composer, panels and layouts, the command palette, permissions
+and approvals, memory, and Settings. Each step is a small card beside a highlighted element
+(or centred, for a step about the app as a whole) with Back, Next, and Skip tour. The card is the shared
+`.card` floating at `--elev-2`, with a row of step dots (the current step in the accent) above its
+title at `--fs-lg`; the highlight is a `--radius` ring in `--focus` and the dimming uses `--scrim`.
+
+- **For new users, once.** How the tour ended (`finished` or `skipped`, and when) is the app
+  setting `tour` in the local settings document, so it starts by itself only once. It starts in the
+  main window only, once imperium-core is connected and the composer is showing (after eight
+  seconds, any panel will do), and never while a dialog or a pending approval is on screen. An install
+  whose settings document predates the tour is marked `existing` when loaded, so people updating
+  are not shown it (they can still start it). Resetting app settings keeps the setting.
+- **Restartable.** *Take the tour* is a command in the palette (keywords: tutorial, help,
+  onboarding) and a button in Settings → About; both close the windows over the workspace and start
+  from the first step.
+- **Accessible.** The card is a modal dialog named and described by its title and text; focus moves
+  to it on each step and stays inside it (Tab and Shift+Tab wrap), Right Arrow (or Enter on the card)
+  goes on, Left Arrow goes back, Esc skips, and each step after the first is announced, with its
+  text, in a polite live region. Focus returns to where
+  it was when the tour closes. It uses no animation.
+- **No network and no library.** The tour is `src/tour/Tour.tsx` (the card and highlight, on the
+  app's theme tokens) over `src/tour/tourSteps.ts` (the steps and pure logic); it adds no dependency.
+- **Declarative steps.** `TOUR_STEPS` in `tour/tourSteps.ts` is a list of `{ id, title, body, target? }`,
+  where `target` is a CSS selector (panels have `data-panel`, and the title bar's Edit layout and
+  Settings buttons `data-tour`). A step whose target is not on screen (no session open for the
+  composer, a closed or detached panel) is skipped, in both directions, and the step counter counts
+  only the steps that can be shown. Adding a step is adding an entry. The highlight follows its element as the window or any
+  container scrolls or the layout changes, and a step whose element goes away is dropped.
+- **Never in the way.** While another dialog is open (the palette, Settings, a confirmation) the
+  tour hides and leaves keys to that dialog, then returns. If an approval arrives, the tour
+  that started by itself hides the same way until none is waiting, then carries on from the same
+  step, so the approval is never covered and a first-run user does not lose the tour. A tour the
+  user asked for (the palette, Settings → About) is not hidden by an approval.
+
+Sequencing, skipping missing targets, the persisted outcome, and card placement are pure functions
+tested in `test/tourSteps.test.ts`.
+
+## Accessibility (implemented)
+
+- **Keyboard:** every control is reachable with Tab and works with Enter, Space, arrows and Esc
+  as its pattern says (menus, selects, tabs, dialogs, sheets, the palette, the tour). A dialog or a
+  sheet moves focus in, keeps focus from reaching what is behind it, closes on Esc and returns
+  focus to what opened it; switching from one More panels sheet to another moves focus into the
+  new one. Shortcuts are rebindable ([Rebindable shortcuts](#rebindable-shortcuts-implemented)).
+- **Focus:** one rule for every focusable element, a 2 px `--focus` outline offset 2 px (0 inside
+  inputs, whose edge also takes `--focus`). The only `outline: none` rules are on containers that
+  take focus from script (the app root, a dialog, a sheet, a menu list, whose active item is the
+  indicator) and on things whose wrapper or child draws the ring (the composer, the palette and
+  sidebar search, the Browser panel's page image). Outlines, unlike shadows, survive forced colours.
+- **Names:** an icon-only button is an `IconButton` and cannot be built without a `label`; a
+  field's label, hint and error are tied to it by `Field`; status is never colour alone (badges
+  and notices carry words and icons, and a status dot is an image whose label is the status).
+- **Contrast:** text and secondary text 4.5:1 on every surface, the focus ring and control edges
+  3:1, in both themes and for all twelve accents (`test/tokenContrast.test.ts`); controls are at
+  least 24 px tall at every density.
+- **Reduced motion:** see [Theming](#theming).
+- **Forced colours:** `styles/forced-colors.css` is the one place for `@media (forced-colors:
+  active)`. A state drawn by a soft background (selected, pressed, active) gets a `Highlight`
+  border or inset outline; shapes drawn only by a background (dots, a bar's fill, a switch's knob,
+  the check in a checkbox, panel-editor handles) take system colours; data colours (context
+  categories, the accent and project colour pickers) keep their own. Text, icons and borders need
+  nothing. The rules were reviewed against the markup but not run: no tool used in this work
+  emulates forced colours, so they have not been seen in a contrast theme: after changing any of them,
+  check the switches, checkboxes, selected rows, meters, dots and the panel editor under a
+  Windows contrast theme (Settings → Accessibility → Contrast themes).
 
 ## Connectors (implemented)
 
-**Connectors** (the plug icon in the title bar, or Settings → Connectors) opens a window like Claude's and
-ChatGPT's connector directories, with a search box and two tabs:
+**Connectors** (the plug icon in the title bar, the command palette, or Settings → Connectors) opens a window like Claude's and
+ChatGPT's connector directories. It is the shared `Dialog` (one column, a header, the scrolling body; below
+600 px wide it is the full-screen sheet, with no rule of its own for narrow windows), with `Tabs` (*Installed*
+with its count, and *Browse*) and a search box between the header and the body. Escape steps back from a form,
+then closes the window. Failures show as a `Notice`; empty and loading states are the shared `EmptyState` and
+`LoadingState`.
 
-- **Installed:** MCP servers, each with its icon, command or URL, and status (*Not tested*,
+- **Installed:** rows one `--row-h` tall (the sidebar's row height) with the detail lines under the name.
+  MCP servers, each with its icon, command or URL, and status badge (*Not tested*,
   *Connected · N tools* with the tool names, *Error* with the reason, or *Off*), and buttons
   to test the connection, configure, remove (optionally deleting its saved secrets), and a
   switch to turn it off. Missing keychain secrets are flagged. Below them, plugins (skills,
   commands, hooks, and servers they bring, with an on/off switch) and skills; one an agent
   installed says where it came from (the URL and commit, or the folder).
-- **Browse:** a card grid of the connector directory, filtered by category chips and search,
-  each card with an icon, publisher, description, category, local or remote, and *Add* (or
+- **Browse:** an even grid of `.card.interactive` cards (the whole card opens *Add*), filtered by category
+  chips and search, each card with an icon, publisher, description, category, local or remote, and *Add* (or
   *Added*). *Add* opens a form for the connector's settings: a name, then its fields (folders,
   paths, URLs, tokens). Secret fields are password inputs saved to the system keychain and
   never shown again. A *Custom connector* card adds any server by command (arguments,
   environment, secret variables) or URL (bearer token, headers), with the tools that run
   without asking and a timeout; *Configure* opens the same form for an installed server, where
-  saved secrets are kept unless replaced.
+  saved secrets are kept unless replaced. Forms use `Field`: a hint under each control and a problem (a
+  bad name, a missing required value) under the field it belongs to, with focus moved to the first one.
 
 Adding or saving a connector tests it straight away. The window talks to the daemon's `mcp.*`
 methods and the directory comes from the daemon; see
 [managing MCP servers from the app](05-tools-and-isolation.md#connectors-managing-mcp-servers-from-the-app-implemented).
+The Installed view's *Plugins* heading has a *Manage plugins* button that closes Connectors and opens the
+Plugins window.
+
+## Plugins window (implemented)
+
+**Plugins** (the puzzle icon in the title bar, *Open Plugins* in the command palette, Settings → Connectors →
+Plugins, or *Manage plugins* in Connectors) is a separate window from Connectors, whose own Installed and Browse
+are for MCP servers. It is the same shared `Dialog` with `Tabs` and a search box, the Connectors cards
+(`.card.interactive`), `--row-h` rows, `Badge`, `Notice`, `EmptyState` and `LoadingState`; its few own rules are
+in `styles/plugins.css`. Escape steps back from the trust view or a plugin's detail, then closes the window.
+
+- **Browse** (the default): cards for what the enabled marketplaces list (`plugins.browse`), with name,
+  marketplace, a three-line description, category, component counts (skills, commands, agents, hooks, servers, when
+  the marketplace says), and *Installed* or *Update available*. Chips filter by marketplace (when more than one is
+  on) and by category; the search matches name, id, description, category, marketplace, author, keywords and tags. A card
+  opens the detail: the facts, the source (an external source is shown as its kind and address), the components, and
+  *Install…* (or *Review update…* for one already installed), which opens the trust view. *Installed* comes from `plugins.list` for the selected environment;
+  the daemon has no update flag, so *Update available* means the marketplace's commit differs from the one a
+  plugin from the marketplace's own repository was installed at, or the last refresh in this window listed it as changed.
+- **Suggested by this project:** above the cards, the selected environment's offers (`plugins.suggestions`): marketplaces
+  and plugins the project's `.imperium/config.toml` suggests, with the file each came from. *Review* on a marketplace
+  offer fills the Marketplaces form and moves there without adding anything; *Find* on a plugin offer searches
+  Browse. *Dismiss* (`plugins.dismiss_suggestion` with the offer's key) forgets one offer, and *No suggestions from this
+  project* mutes the folder (the muted state shows as a note; there is no un-mute yet). Offer text is the repository's:
+  it is drawn as plain text, with control and direction-changing characters removed, never as HTML or markdown, and
+  goes nowhere else.
+- **Marketplaces:** a form (source, optional revision) and the list: the built-in official marketplace marked *Built in*
+  (removing it turns it off, and a turned-off one has *Turn on*, which adds its source again), each marketplace's source, commit, plugin count and last refresh, refresh per row and
+  *Refresh all* with a one-line result each (added, removed, changed, or the error), remove with a confirmation, and
+  the problems a marketplace reported.
+- **Installed:** the plugins on this computer, each row with *Withheld*, *Off*, *Needs secrets* and *Not approved* badges, the
+  approval kind (`counted`, `dialog-only`, `carried-over` or `dev`, spelled out in its tooltip), origin, commit and
+  the reason a plugin is withheld, and: a switch that turns it on or off *For you* or *In* the selected environment (two
+  chips choose which; the list shows that scope's effective state, and says which layer turned a plugin off);
+  *Approve* for a withheld plugin that runs code; *Update*; *Secrets*; and *Uninstall* with a confirmation that opens on
+  *Cancel* and, for a plugin with secrets, the choice to delete them too. An uninstall leaves a notice with *Undo*
+  (`config.undo`). *Approve* on a folder that did not come from a marketplace opens the trust view with what the daemon read from the
+  folder itself (`plugins.inspect_folder`), and says the approval holds only while its files stay as they are, apart from the top-level `.git` and `.imperium-source.json`, which
+  the hash leaves out (a hook that runs from `.git` is flagged).
+
+### Plugin trust view (implemented)
+
+*Install…*, *Update* and *Approve* open the trust view in place of the list (Back or Esc returns, with focus
+moving to Back on the way in). It lists exactly what the daemon's preview says the plugin runs, hooks and servers
+first: every hook's event, matcher and full command line (an HTTP hook's address), every server's command and
+arguments or address with the names of its environment variables, headers and `${VAR}` references, and a
+*LAUNCHER* flag where something fetches more code; then the plugin's source and commit, the marketplace's, the
+content hash, the author, homepage and licence labelled as the plugin's own unverified claims, the text components
+(commands with shell lines flagged as not run by Imperium) and the daemon's notes. For an update it opens with what
+changed in what runs: unchanged (by the run digest) or the added and removed lines, compared as text against the
+installed version read at its own commit; if that cannot be read it says so and the whole list is new.
+
+- **Approve** (*Approve and install*, *Approve update*, *Approve*) invokes the app's `plugin_approve` command with a
+  name, an action and nothing else. The app then shows its own native dialog and the daemon raises the system check;
+  the webview never calls the daemon's approval methods (a test fails if `src/` names them), holds no challenge and
+  cannot count an approval itself. It waits for the answer, which can take minutes, and tells the user what was recorded
+  (`counted`, `dialog-only`, `dev`), that they cancelled (nothing changed), or why not, noting an install that is now
+  withheld.
+- **Install without approving** and **Update without approving** call the daemon's install and update and leave a plugin
+  with code withheld. A plugin with no hooks or servers has nothing to approve and only offers *Install* or *Update*.
+- **Where the platform cannot approve** (Windows before signed releases, or when the answer says no approval counts)
+  *Approve* is replaced by the reason, and installing without approving stays.
+- **Secrets** are write-only: one password field per variable a plugin's servers need, a *Saved* or *Missing* badge, and
+  *Save* and *Delete saved*. A saved value is never shown, echoed or returned to the page, and the field is cleared
+  once the daemon has taken it.
+- Connectors' Installed view marks a plugin the load-time gate withholds with *Needs approval*.
+
+The rules and the daemon calls live in `plugins/model.ts` and `plugins/trust.ts`, tested by `test/pluginsModel.test.ts` and
+`test/pluginsTrust.test.ts` against a mocked client and a mocked command bridge.
 
 ## Settings and persistence (implemented)
 
@@ -641,17 +1140,25 @@ every setting:
   [push-to-talk](#attachments-and-voice-input-implemented) key),
   Notifications (sounds, a title badge, and system notifications; see
   [notifications](#notifications-implemented)), Panels (show or
-  hide each panel, reset the layout), Keyboard (the shortcuts, the command palette's among them), Daemon (start, stop, restart, log, keep
+  hide each panel, reset the layout), Keyboard (the shortcuts, rebindable; see [rebindable shortcuts](#rebindable-shortcuts-implemented)), Daemon (start, stop, restart, log, keep
   running), Updates (installed version with **Check for updates** and **Check and install**,
   channel, how often to check, and checking when the computer starts; see
-  [desktop updates](11-ci-cd.md#desktop-updates)), and Connectors (opens the Connectors
+  [desktop updates](11-ci-cd.md#desktop-updates); choosing the other channel and checking
+  offers that channel's latest build even when its version number is lower: the section says
+  which build it would install, notes when the number is older, and installs only after
+  **Install** is pressed, and a channel with no release says so), and Connectors (opens the Connectors
   window, with the MCP and plugin settings).
-- **Accent colours:** twelve, shown as a grid of swatches in hue order (cyan, teal, green, lime,
+- **Accent colours:** twelve, shown as a row of swatches in hue order (cyan, teal, green, lime,
   amber, orange, rose, magenta, violet, indigo, blue, silver); the chosen one is ringed.
-- **Layout:** every section uses the same rows: the setting's title and description
-  left-justified on the left, its control aligned right. A setting that depends on the one above
-  it (such as checking at startup under the update schedule), and status lines or logs under a
-  setting, are indented one step with a rule on the left.
+- **Layout:** every section uses the same rows, and every row starts on one left edge, the
+  dialog's gutter (`--dialog-gutter`, the same inset as the title, notices and footer): the
+  setting's title and description, then its control under them, flush left (text fields, selects
+  and text areas 320 px wide, numbers 144 px, swatches and switches at their own size). Sections
+  are separated by space, not lines (a budget in Budgets is set off by a hairline above it, with no box). A setting that depends on the one above it (such as checking
+  at startup under the update schedule) sits closer to it on the same edge; status lines and logs
+  under a setting use the same edge. Tables (Keyboard, the benchmark) start their first column
+  on it. Inline loading, error, empty and warning states in a section use the shared `LoadingState`,
+  `Notice` and `EmptyState`, left-aligned on the same edge rather than centred; the benchmark's model picker is a `Select`.
 - **Agent and daemon:** every setting the daemon exposes through `config.describe`, grouped by
   section (models, local runtime, memory, workflow, web, media, isolation, GitHub, pets, phone,
   resuming, network). *Personality* is a select of the personalities `personalities.list`
@@ -733,8 +1240,8 @@ session.
 
 Notifications come from the main window only, so detached panel windows do not repeat them.
 Other parts of the app send their own through one internal entry point, `notify(notice,
-settings)` in `apps/desktop/src/notify.ts`, which applies these settings; budget alerts use it
-([budgets](#budgets-and-usage-implemented)). Which events notify is decided in `apps/desktop/src/attention.ts` and covered by
+settings)` in `apps/desktop/src/shared/notify.ts`, which applies these settings; budget alerts use it
+([budgets](#budgets-and-usage-implemented)). Which events notify is decided in `apps/desktop/src/shared/attention.ts` and covered by
 `apps/desktop/test/attention.test.ts`.
 
 ## API settings (implemented)
@@ -796,7 +1303,8 @@ dashboard: every budget's current window as a bar with its share, tokens and cos
 limits, when it resets, and its action; a bar chart of the last 30 days, by tokens or cost, for
 all usage or, after clicking a budget, that budget's scope; and the top five environments,
 endpoints, and models over the same days. It follows `budgets.changed`, which the daemon sends
-after each model call.
+after each model call. It uses the same loading, notice and empty states as the Resources
+panel; below 22 rem each budget's name sits over its bar, and the *Tokens* / *Cost* chips wrap.
 
 A **budget alert** (`budgets.alert`, once per threshold per window) becomes a *budget* notice
 through `notify`, so it follows *Notify about budgets and usage* and the other notification
@@ -820,24 +1328,33 @@ read-only session is marked `[read-only]` in `imperium session list`
 
 The Environments panel lists the daemon's
 [environments](14-projects-and-automation.md#environments-implemented), one row each: the
-environment's icon and name, a pin mark when pinned, and a *⋯* menu on the right with *Edit*,
+environment's icon and name, a pin mark when pinned, and a *⋯* menu that takes the pin mark's place on
+hover or focus, with *Edit*,
 *Pin*/*Unpin*, and *Delete*. The built-in [Home](14-projects-and-automation.md#home-implemented)
 environment (a house icon) is always listed first, then pinned environments, and has no *Delete*
 (its environment window has no delete button either). Clicking a row selects the
 environment (new sessions start there) and shows its sessions; double-clicking opens it for
-editing. The new-session composer starts on Home when no other environment is selected, and
+editing. Environment and session rows are `--row-h` tall at every density, the selected one on the
+accent wash, with the project tile or the session's status dot centred in one 20 px column so titles
+share a left edge; a session row's time gives way to its *⋯* menu the same way. The new-session composer starts on Home when no other environment is selected, and
 allows it without a folder: its sessions work in their own scratch folders.
 
 *New environment* (the *+* in the Environments header) and *Edit* open the **environment window**,
-built on the same shared modal as Settings, Connectors and the model editor (`SettingsModal`: a
+built on the same shared modal as Settings, Connectors and the model editor (`Dialog`: a
 navigation column on the left, a header with the selected section's title and a close button, the
-scrolling rows, and a footer; Escape or a click outside closes it, Ctrl+S saves). Its sections are
-laid out as the shared `Row`s (title and help text on the left, the control on the right), so
-fields, spacing and light/dark theming match the other modals, and below the narrow breakpoint the
-navigation stacks above the content like theirs:
+scrolling rows, and a footer; Escape or a click outside closes it, Ctrl+S saves). Its sections use
+the shared `Field` (label above the control, hint and error under it) and, for switches and
+buttons, the Settings `Row`, all on the dialog's one left edge (`--dialog-gutter`, the same x as the
+title) with `--sp-4` between them; text fields and selects are at most 360 px wide
+(`--environment-control-w`). An error from a save or a folder change is a `danger` `Notice` between
+the header and the rows, and *Discard changes?* a `warn` one. Folder and agent lists are rows at
+least `--row-h` tall (`.environment-list`), with a `Badge` for *working directory*, limits and
+initiative and `IconButton`s for the row tools; styles are in `styles/environments.css` with its
+style budgets at zero. Below the narrow breakpoint the dialog is the shared full-screen sheet and
+the navigation stacks above the content like the other dialogs:
 
 - **General:** the name; the icon, picked from a searchable grid of every icon the app uses
-  (`icons.ts`, the shared registry — Settings sections, Connectors, the titlebar, and project
+  (`shared/icons.ts`, the shared registry — Settings sections, Connectors, the titlebar, and project
   glyphs; older saved names still resolve); the tile colour, from a row of rounded-square swatches;
   and the default *Pet* for the nursery.
 - **Folders & runtime:** the folders, the first marked as the working directory, with *Add folder*
@@ -853,7 +1370,8 @@ navigation stacks above the content like theirs:
 - **Memory & working folder** and **Configuration file** (existing environments only): see
   below.
 - **Permissions:** the environment's path grants and rules ([permissions](#permissions-implemented)).
-- **Danger zone** (existing environments other than Home): *Delete environment*.
+- **Danger zone** (existing environments other than Home): a `danger` `Notice` with one destructive
+  button, *Delete…*, which becomes *Delete* and *Keep* after one more question.
 
 A new environment is created with all of it at once (it has no working folder, configuration file,
 agents to edit or delete yet); for an existing one, folder changes and agents apply at once and the
@@ -875,7 +1393,7 @@ or *SSH* with that runtime's fields (the image and an optional running container
 distribution, or the host), *Test*, which calls `environments.test_runtime` for the saved
 runtime and shows its answer in green or red (for example *Docker is running but image rust:1
 is not present; get it with: docker pull rust:1*), and the *Project worktrees* switch (on by default, disabled for a remote runtime), which opens the
-folders' [git worktrees](14-projects-and-automation.md#worktrees) to its sessions. They apply
+folders' [git worktrees](14-projects-and-automation.md#worktrees) to its sessions, and the *Worktrees folder* field beside it (empty uses the *Worktree folder* of Settings → Sessions; disabled for a remote runtime), where sessions of this environment started in a worktree, and its writer subagents, put theirs. They apply
 with *Create* or *Save*. For a remote runtime the folders are paths inside it
 ([runtimes](14-projects-and-automation.md#runtimes-implemented)), typed in with *Add path*
 instead of the folder picker.
@@ -949,8 +1467,14 @@ environment (or *Show* in a session's menu) opens that environment's view, which
 sessions, with *All sessions* to return; clicking the row opens the session and selects its
 environment. An environment's persistent agents are listed above everything else in its group,
 titled *<environment> · <agent name>* (not renamed) and marked persistent in their tooltip; a session on
-worktrees has a tooltip line for each worktree and branch. Deleting a session is `session.delete` (`imperium session delete`), and a session
-deleted elsewhere (`session.deleted`) leaves the list. The session's top bar shows only its
+worktrees has a tooltip line for each worktree and branch. Every session's ⋯ menu ends with *Delete…* (an environment's persistent agent shows it off: its environment turns it off), in the archived list too. It opens a dialog that names the session and says the delete is
+permanent: it removes the transcript and the session's stored data, stops the session first if it is running, and
+touches nothing in the project folders. *Delete session* confirms, *Cancel* or Esc keeps it, and a refusal is shown in the dialog.
+The app asks through its own `session_erase` command (`src-tauri/src/session_erase.rs`), which sends the daemon's
+desktop-only `session.erase` over the app's own local-socket connection (the webview cannot send it, and a server
+refuses it, so the item then fails with the daemon's reason). The session leaves every list and any view of it (its
+transcript, a subagent's log) closes when the daemon announces `session.deleted`, which a session deleted elsewhere
+(`imperium session delete`, `session.delete`) also does. The session's top bar shows only its
 icon, title, and status badge (with *Resume now* while paused); everything else about the
 session sits in the footer under the composer.
 
@@ -966,15 +1490,18 @@ close button.
 
 **Effort selector (implemented):** beside the model, a compact list of the session's
 [reasoning effort](04-models-and-routing.md#reasoning-effort) (*Low*, *Medium*, *High*, *Max
-effort*), shown only while the session's model can reason (the session summary's `reasoning`,
-updated when the model is switched). Choosing one sends `session.control` `set_effort`, which
+effort*). While the session's model cannot reason (the session summary's `reasoning`, updated when
+the model is switched) the selector stays but is greyed out and disabled, with the tooltip *This
+model doesn't reason*, and no effort is sent. Choosing one sends `session.control` `set_effort`, which
 applies from the agents' next model call, during a turn too, and is kept across restarts; a
 refusal shows its error beside the list. New sessions start at `models.effort`, which the
 Settings window lists with the other model settings.
 
 **Permission mode selector (implemented):** after the effort, a list as quiet as the effort
 (muted text) of the session's [permission mode](05-tools-and-isolation.md#permission-modes-implemented):
-*Plan only*, *Ask every time*, *Ask by rules* (the default), *Accept edits*, and *Full access*,
+*Plan only*, *Ask every time*, *Ask by rules* (the default), *Auto* (a classifier lets routine
+in-scope calls run and asks about the rest; [auto mode](05-tools-and-isolation.md#auto-mode-implemented)),
+*Accept edits*, and *Full access*,
 each with a one-line description. Choosing one sends `session.control` `set_permission_mode`,
 which applies from the agents' next call, during a turn too, and is kept across restarts; a
 refusal shows its error beside the list. New sessions start in `permissions.mode`, which the
@@ -1016,7 +1543,7 @@ it would split, or *CPU · 6.2 GB RAM* on the CPU lane. The context meter below 
 a local model's conversation against that per-agent ceiling, so compaction starts near the
 ceiling, not near the current reservation. The Local models panel shows the layers on the GPU
 (*36/36 layers on GPU*), says when the rest run on the CPU, and when a fixed KV pool was cut to
-fit the GPU. A local model that cannot run here (a vLLM folder off Linux) is
+fit the GPU. A local model that cannot run here (a vLLM folder off Linux, or on Windows before `imperium runtime vllm setup --wsl`) is
 listed but cannot be chosen. The new-session composer's model list is the same.
 
 **Favourite and hidden models (implemented):** every row of the Models panel (the model table,
@@ -1062,7 +1589,64 @@ its alias, tokens in and out, cost, and model time for the turn, and its reply a
 `session.compare_pick`, which keeps that branch and archives the others (they stay in the
 archive); *Open* shows a column's branch as an ordinary session, whose note links back to the
 side-by-side view. The column state, standouts and form rules are in
-`apps/desktop/src/branches.ts` (tested in `test/branches.test.ts`).
+`apps/desktop/src/sessions/branches.ts` (tested in `test/branches.test.ts`).
+
+### Pull-request card (implemented)
+
+A session bound to a pull request (`SessionSummary.pull_request_url`,
+[14](14-projects-and-automation.md#github-auto-fix)) shows a card between its header notes and the
+plan (`panels/PullRequestCard.tsx`, styles in `styles/pull-request.css`, rules in
+`sessions/prCard.ts`, tested in `test/prCard.test.ts`). The card reads `pull_requests.status` once
+and then follows the `pull_requests.changed` notifications of its session (an answer that arrives
+after a newer notification does not replace it; a null status only clears what is shown, and the
+empty state follows the session summary losing its `pull_request_url` through `session.updated`). It never polls and never calls GitHub. `imperium pr status` prints the same data
+in a terminal, and `imperium pr automerge status|off SESSION` shows or turns off auto-merge.
+
+- **Collapsed:** a state badge (*Open*, *Draft*, *Merged*, *Closed*, each with its own icon), the
+  title, `owner/repo#12`, an *Open* button and a *Details* disclosure; then one line of facts, each
+  with words as well as colour: the checks (a `ToolState` icon for running, passed or failed, and
+  `N failing`, `N running`, `All N passing` or `No checks`), the review decision, conflicts and
+  GitHub's merge state (*In the merge queue*, *Behind its base branch*, and so on). Failing checks
+  are listed under it (five, then *and N more*). A merged or closed pull request keeps only its
+  checks line.
+- **Details:** the branches, the *Fix CI and review comments* and *Auto-merge* switches, the merge
+  method picker and *Stop following this pull request* (`pull_requests.unbind`; while auto-merge is on the button reads *Stop following and turn auto-merge off*, because unbinding turns it off first and, if GitHub refuses, keeps the binding and says why). The auto-fix
+  switch is an ordinary `pull_requests.set_monitor` call: it can be turned on while the pull
+  request is open (the daemon refuses a pull request the signed-in account did not open and says
+  so) and off at any time, with what it does beside it and in its accessible name. After a wake
+  the card shows a warning notice, *Untrusted comment text was handled*, with a *Got it* button
+  (`ack_untrusted`) that clears it, and a line saying how many comments from people without write
+  access woke nothing (`ignored_comments`). The *Auto-merge* switch is on while GitHub holds the
+  request, and its note says plainly that GitHub then merges when its own rules pass **with nobody
+  looking at the code again** and that Imperium never merges it itself. Turning it **on** runs the
+  app's own `auto_merge_enable` command (`src-tauri/src/auto_merge.rs`): a native confirmation
+  dialog, written from the daemon's status, names the repository, the branch and base, the commit
+  and the method, and only *Turn on auto-merge* continues (the webview never holds a challenge; the
+  daemon answers only the installed desktop app). Turning it **off** is an ordinary
+  `pull_requests.set_auto_merge` call with `enabled: false`. The picker lists only
+  `allowed_methods`, preselects `github.automerge.default_method` when allowed and otherwise the
+  first allowed of squash, merge, rebase, and is inert once the request is on; it says so when the
+  repository's methods could not be read or the requested method is not allowed. The switch is
+  disabled, with the reason beside it, for a draft (*GitHub does not allow auto-merge on a
+  draft*), a merged or closed pull request, `auto_merge.reason_unavailable` (a repository that
+  does not allow it, a merge queue, merge settings the token cannot read) and
+  `github.automerge.allowed = false`. Rules in `sessions/prCard.ts` and `sessions/autoMerge.ts`
+  (`test/prCard.test.ts`, `test/autoMerge.test.ts`, and `test/autoMergeScan.test.ts`, which fails if
+  a mod's allowlist or sources name an auto-merge call).
+- **Errors:** `PrStatus.error` shows in a warning `Notice` above the last good data, which stays;
+  the card does not blank. A binding still awaiting its first read shows the neutral loading line with the daemon's
+  reason; a real failure shows the warning. Focus moves with the card: Cancel and ending the binding
+  return it to *Bind a pull request*, and a successful bind puts it on *Details*. Switching sessions
+  resets the card.
+- **No pull request:** one muted line with *Bind a pull request*, which opens an address field
+  (`https://github.com/owner/repo/pull/12`, checked in the window before it is sent) and *Bind*
+  (`pull_requests.bind`); the daemon's refusal (another repository, no token) shows under the
+  field. An archived session shows only *Pull request owner/repo#12*, with no polling.
+- **GitHub's text is data.** Titles, branch names, check names and the error are drawn as React
+  text only: no Markdown, no HTML, no `href`. They go through the Plugins window's `plain()` (control
+  and direction characters removed) and onto one line. The one link, *Open*, is shown only when the
+  daemon's address is exactly `https://github.com/<owner>/<repo>/pull/<n>` and opens in the user's
+  own browser (`openExternal`).
 
 ### Exporting transcripts (implemented)
 
@@ -1094,7 +1678,7 @@ how many more matches the session has, and *related* for a match found by meanin
 its words. Choosing a result opens the session scrolled to that point of the conversation, the
 entry outlined for a moment: each transcript entry remembers the index of the history event it
 started at, and the hit's `event_index` picks the entry holding it. The search call is exported
-as `searchSessions` (`apps/desktop/src/sessionSearch.ts`) for the command palette. How the index
+as `searchSessions` (`apps/desktop/src/sessions/sessionSearch.ts`) for the command palette. How the index
 is built and ranked is in [17](17-memory.md#session-search-implemented).
 
 ### Attachments and voice input (implemented)
@@ -1125,16 +1709,22 @@ name) and where it is:
   read again from the file.
 - **Images** (PNG, JPEG, GIF, WebP) go to the model as image parts when the session's model has
   vision: its model table row is tagged `vision`, or it is a local llama.cpp model with a
-  multimodal projector (`mmproj`) beside it. Otherwise the chip says *path only* and the agent
-  gets the image's path to use with its tools. Describing or OCR-ing an image with another
-  (vision) model for a model without vision is not done yet.
+  multimodal projector (`mmproj`) beside it. For a model without vision see
+  [images for a model that cannot see them](#images-for-a-model-that-cannot-see-them-implemented):
+  another model describes the image, or, when none can, the agent is told it could not be seen
+  and given the image's path to use with its tools (the chip still says *path only*).
 - **PDFs**: the text is extracted (the `pdf-extract` crate) and included, up to 100,000
   characters with a truncation marker; for a vision model the JPEG page images embedded in the
-  PDF (what scanned pages usually are) go along as images, up to eight. Pages that are drawn
-  rather than embedded are not rendered to images.
+  PDF (what scanned pages usually are) go along as images, up to eight. For a model without
+  vision, a PDF with no text layer has those page images described like an image. Pages that
+  are drawn rather than embedded are not rendered to images: there is no PDF renderer in the
+  build, so a scan whose pages are not embedded JPEGs is reported as unreadable.
 - **Text files** (UTF-8 without NUL bytes) are included up to 100 KiB, cut at a character
   boundary with a marker naming how much was left out and the path to read the rest from.
 - **Anything else** is a path the agent reads with its tools.
+
+Files can also be **mentioned** from the message box, see
+[file mentions and /init](#file-mentions-and-init-implemented).
 
 The model reads the files in an `<attachments>` block before the message's text, read again at
 the start of the turn, but only while the path is still the one checked when the message was
@@ -1146,6 +1736,120 @@ indistinguishable from the file. The context breakdown counts that block and the
 tokens each, calibrated by the reported prompt size) as **Attachments**. In a remote runtime
 (Docker container, WSL, SSH) the attachments folder is not reachable by the agent's tools; text,
 PDF text, and images still go in the message.
+
+### File mentions and /init (implemented)
+
+**`@` mentions.** Typing `@` at the start of a word in the session composer opens a picker over
+the session's files, best match first (a fuzzy match of what is typed against the path, at the
+start of a name or path segment scoring highest). The arrow keys move through it, Enter or Tab
+chooses and Esc closes it for that word. Choosing a file puts `@path` in the message (`@"my
+notes.md"` when the path has spaces) and adds a chip, staged with `session.attach` like any
+other file, so a text file is included up to the attachment limit with a truncation marker and
+anything else is a path (see [attaching files](#attachments-and-voice-input-implemented)); there
+is no second attachment path. A directory is named, not attached: its chip is ready at once,
+and the sent message ends with a line saying which folder `@docs` is. Deleting the `@path`
+from the message drops its chip, and removing a chip takes its `@path` out of the message.
+
+The daemon makes the list (`session.files`, with `query` and `limit`), so the app never walks
+a disk and a remote, SSH or container session works the same: the search covers every folder
+of the session and the project worktrees beside them, skips `.git`, honours `.gitignore` and
+`.ignore` files, does not follow links out of the workspace, and leaves out any file or folder
+that a permission rule asks about or denies (the way `glob` does). The walk is kept for
+five seconds per set of folders, so typing only ranks it again, and a local walk stops after four
+seconds or 200,000 entries (the result then says it is truncated). In a remote runtime the list
+covers the session's folders only (not project worktrees, path grants or `.ignore` files): it
+comes from `git ls-files` there (honouring `.gitignore`), or `find` outside a repository, read
+NUL-separated so names with non-ASCII characters or line breaks stay whole, and each path is
+checked against the rules afterwards. The attachment of a mention is `session.attach` with
+`mention: true`, which holds it to the same limits: a path outside the session's folders and
+path grants is refused instead of copied into the attachments folder, and so is a file that a
+rule asks about or denies (read it through the agent so the rule applies). A mentioned file in
+a remote runtime is read there (up to the attachment limit) and copied into the attachments
+folder.
+
+**`/init`.** Sending `/init` (optionally followed by what to emphasise) in a session does not
+send that text. The app calls `session.builtin` with `command: "init"` (`session.init` stays for older clients), and the daemon sends the built-in prompt of
+`imperium_engine::init_prompt` as an ordinary user message: the agent reads the README,
+manifests, CI files and a sample of the code with its read tools, then writes `AGENTS.md` in
+the project folder (the file Imperium loads as project instructions, together with
+`CLAUDE.md`) with its edit tools, so permission rules apply and the edit is approved as any
+edit is under the session's permission mode. An existing `AGENTS.md` is never overwritten: the prompt
+tells the agent to find what is missing or out of date and make targeted edits that keep its
+structure and wording, and to update a lone `CLAUDE.md` instead of creating a second file. The
+message waits in the queue while the agent is busy and waits on the session's budgets like any
+message. `/init` is a command of the session composer only: in a subagent's view it is sent as
+text.
+
+**`/code-review` and `/security-review`.** Two more built-in commands of the session composer,
+sent the same way: the app calls `session.builtin` (`command` `code_review` or
+`security_review`, `args` the text after the name; `session.init` is the same call for `init`
+and stays for older clients), and the daemon sends the built-in prompt of
+`imperium_engine::review_prompt` as an ordinary user message. The agent reviews with its normal
+tools (`git`, `gh` when installed, the file tools) under the session's permissions; no tool was
+added, and the prompt tells it to report and not to edit, so an edit still goes through the
+approval path. One agent does the whole review (no `spawn_agent` fan-out in this version). The
+arguments are an optional effort word, then an optional target:
+
+- **Effort**: `low` (a few findings it is highly confident of), `medium` (the default), `high`
+  (thorough, with moderately confident findings marked) or `max` (`xhigh` is the same: exhaustive,
+  uncertain findings included with their confidence). It steers the review's depth only; the
+  session's own reasoning effort is separate.
+- **Target**: none reviews the uncommitted changes (`git diff HEAD`, untracked files) and the
+  branch's commits against its base; a number or `#123` reviews that pull request of the session's repository with `gh pr diff`, and a
+  pull request URL is given to `gh pr view` and `gh pr diff` whole, so a pull request of another
+  repository is the one reviewed (when `gh` is missing the agent says so and may offer a
+  `git fetch origin pull/N/head`, which is approved like any command); anything else is a branch
+  (reviewed against its base) or a path (its current content and changes), whichever it turns
+  out to be.
+
+Every finding is reported with `path:line`, a severity, a confidence and a suggested fix.
+`/security-review` covers injection, authentication and authorisation, secrets, path traversal,
+SSRF, XSS and CSRF, unsafe deserialisation, cryptography, trust-boundary races, unsafe code and
+dependencies, and each finding carries exploitability reasoning. Examples: `/code-review`,
+`/code-review 123`, `/code-review high feat/x`, `/security-review max src/auth`. The registry
+(`sessions/slash.ts`) holds each command's description and argument hint.
+
+#### Images for a model that cannot see them (implemented)
+
+When the session's model has no vision, an attached image (and the page images of a PDF with
+no text layer) is described by a model that has, and the model reads the description in the
+`<attachments>` block where the image would have gone:
+
+- **Which model.** `attachments.describe_with` names a row of the model table (its `id` or its
+  `<endpoint>:<model>` spec), used as given. Unset, routing picks a row tagged `vision` (a task
+  tagged `vision`: `[[routing.rules]]` and `require = ["vision"]` apply, unavailable or backed-up
+  local models are skipped), and when the session's model runs on this machine only a local
+  row, so a picture is not sent to a hosted model unasked; with no local vision row it is not
+  described, and the model is told so. In a hosted session, routing may pick another provider's
+  `vision` row, so the image goes to that provider. Naming a hosted row in `describe_with`
+  from a local session sends the image off the machine on purpose: the session's notice then
+  says "sent to a hosted model". A local llama.cpp model with a projector but no `vision` tag
+  is not picked; tag its row or name it in `describe_with`.
+- **How it is framed.** The text is wrapped as a machine-generated description (naming the
+  model that wrote it), marked as untrusted data about the file and not text from the user or an
+  instruction; tags that could close the block (`</attachment>`, `</description>`) inside it
+  are defused. The describing call is told to treat text in the image as content to transcribe.
+- **Budgets.** One call per attachment (a scanned PDF's pages go in one call), at most
+  `attachments.describe_max_tokens` tokens (up to four times that for a multi-page PDF) and
+  `attachments.describe_timeout_s` seconds (a local model's loading time counts); the whole
+  message waits at most twice that, and a model that timed out or failed is not asked again for
+  the message's other images ("describing model unavailable"); at most
+  `attachments.describe_max_images` images (attempts count, failed or not) and
+  `attachments.describe_max_chars` characters of description per message, later ones noted as
+  not described. While the session is stopped, describing waits for it to go on, and a call
+  the stop cut short is asked once more after the resume instead of leaving the image unseen.
+  A notice ("describing N images…") says so before the first call. A scanned PDF is parsed
+  once for the whole message: the text read to decide whether it needs describing is the text
+  the model is given. The call counts toward budgets and the usage log as any model call, and a
+  model whose budget does not allow it is not called.
+- **Cache.** A description is kept for the session by the SHA-256 of the file and the describing
+  model, so the same file attached again, or in a later message, is not described again. A
+  resumed session keeps the descriptions in its saved conversation; the cache itself is not
+  saved.
+- **When nothing can describe it** (no vision row, `attachments.describe` off, a failed or slow
+  call, a budget, a limit above), the model is told in the block that the image could not be
+  described and why and that it has not seen it, and the user gets a notice naming the
+  attachment and the reason. An image is never left out without a word.
 
 **Push-to-talk.** Hold the push-to-talk key (Settings → Chat: Ctrl+Space by default, Alt+Space,
 Ctrl+Shift+Space, F8, or *Off*; on macOS Cmd counts as Ctrl, and where the system keeps a
@@ -1160,8 +1864,42 @@ Recording uses the browser's MediaRecorder (Opus in WebM where supported), the s
 and a browser. The audio goes to the daemon (`voice.transcribe`), which sends it to the
 OpenAI-compatible `/audio/transcriptions` endpoint configured as `[media.transcription]` (see
 [media](09-media-generation.md)); without one the status line says speech-to-text is not set up.
-A local whisper.cpp server works when it is configured as that endpoint; the local runtime has
-no whisper slot of its own yet, so starting one for you is follow-up work.
+
+**Local whisper (implemented).** With `[voice] transcription = "local"` (default `hosted`) the
+daemon transcribes on this machine instead: it runs whisper.cpp's `whisper-server` as a
+supervised child process and sends the recording to its OpenAI-compatible
+`/v1/audio/transcriptions` route on a loopback port. Nothing leaves the computer.
+
+- **Setup.** `voice.local.binary` names the `whisper-server` (found on `PATH` when empty) and
+  `voice.local.model` a ggml model file such as `ggml-base.en.bin`. With no model, turning on
+  `voice.local.download` fetches `voice.local.model_file` from `voice.local.model_repo` the first
+  time, through the same Hugging Face path model downloads use, into the models download folder;
+  it is off by default so nothing downloads unasked. The app's WebM/Opus recordings are decoded
+  by ffmpeg (`voice.local.convert`, on by default), which must be installed.
+- **Lifecycle.** The server starts on the first recording (loading the model takes a few
+  seconds, shown as *Transcribing…*), is checked until it answers (`/health`, else its start
+  page) and abandoned after `voice.local.start_timeout_s`, stays up while recordings come, and
+  stops after `voice.local.idle_stop_s` of no use (never during a transcription). One that exits
+  on its own, or whose last request failed, is replaced by the next recording. Its output is
+  `<data>/logs/whisper.log`.
+- **Memory beside the language models.** Before starting, the server's footprint (the model file
+  plus a quarter and 256 MiB) is planned against the room left beside the loaded models: on
+  the GPU when it fits there and `voice.local.gpu` is `auto`, else on the CPU (`--no-gpu`) in
+  RAM, else the recording fails saying how much memory is missing. While it runs, its memory is
+  taken from the budget the residency controller plans language-model loads against, and added
+  back into the controller's readings of free memory so it is taken off once, not twice. Loading
+  a model while the server starts is serialised: the server looks at the room only after any
+  model load in flight has finished.
+  It never makes a language model leave. When a language model cannot load only because of the
+  memory it holds, the server stops as soon as no transcription is running and the model loads;
+  the next recording starts it again, on the CPU if the GPU is taken.
+- **Failures** (no binary, no model, no room, a server that did not start or answered with an
+  error) reach the push-to-talk status line as its error, naming the setting to change or the
+  log to read.
+
+Not built: swapping an idle language model out to give whisper the GPU (it falls back to the
+CPU instead), streaming partial transcripts while still recording, and a status row for the
+server in the Local models panel (`model.residency` events do not carry it).
 
 The microphone needs the operating system's permission. macOS asks the first time (the app's
 `Info.plist` carries the usage description); on Windows, WebView2 asks; a refusal shows how to
@@ -1176,15 +1914,34 @@ to the running daemon at once ([04](04-models-and-routing.md#setting-up-models-f
 
 - **First run.** While no model is usable (no default, no table row with a configured endpoint,
   no runnable local model), the new-session composer and the Local models panel show three
-  choices: *Add a model folder* (the native folder picker; the folder is scanned at once and the
-  number of models found is reported), *Download from Hugging Face* (opens the Local models
-  panel's download form), and *Connect an API endpoint* (a name, base URL, API key, and an
-  optional model, which then becomes the default; the key goes to the system keychain,
-  `models.add_endpoint`).
+  cards, each with an icon, one line of explanation and one large action (`--control-h-lg`):
+  *Add a model folder* (*Add folder*: the native folder picker; the folder is scanned at once and the
+  number of models found is reported), *Download from Hugging Face* (*Download*: opens the Local
+  models panel's download form), and *Connect an API endpoint* (*Connect*: a form of `Field`s for a
+  name, base URL, API key, and an optional model, which then becomes the default; the key goes to
+  the system keychain, `models.add_endpoint`). The cards stack in a narrow column and sit side by
+  side in a wide one; failures show as `Notice`s.
+- **Local models off by default.** A card at the top of the panel holds the *Enabled* switch of
+  `models.local.enabled`. While it is off the card says so, with how to turn them on, and lists the
+  house models (Emperor, Consul) as *off*; the models below carry an *off* badge, their *Use* and
+  *Test* buttons are disabled, and setup (*Add folder*, *Download*, the download form) waits for
+  the switch. Each model row also has its own *Enabled* switch (*Use this model*), kept while the
+  global one is off. The Models panel says the local rows are off, and the new-session view
+  suggests no house model and offers no setup that downloads. See
+  [04](04-models-and-routing.md#local-models-are-off-by-default-implemented).
+- **Rescan.** *Rescan* calls `models.rescan` (a plain re-read of `models.local` does not scan),
+  shows a spinner while it works and then how many models it found and which are new or gone, or
+  the error. It lists models as off when the switch is off and enables and starts nothing.
 - **Layout.** The Local models panel lists the models first, with a small, quiet *Rescan* (scan
   the folders again) and *Configure* above them; then the skipped items and the Hugging Face
   download form; and the *llama.cpp runtime* card at the bottom. It shows no free-memory summary
-  (the [Resources panel](#resources-panel-implemented) does).
+  (the [Resources panel](#resources-panel-implemented) does). The model tables use the shared
+  `.table` and nothing in these panels has a fixed minimum width, so a side column of about 255 px
+  (the default layout at 1024 px wide) shows every control inside it: the Models table drops its
+  Tags column below 44 rem of panel width and its Where and Tier columns below 36 rem (they move
+  to lines under the name), and the Local models table drops the *On this machine* column below 52
+  rem (the fit moves under the name) and below 44 rem becomes one block per model, its name and
+  facts above its actions.
 - **Model folders.** Model folders are set in Settings → *Models*: *Add folder…* (the native
   folder picker; the folder is added to `models.folders` and scanned at once) and the *Model
   folders* list, one path per line, where a folder is removed (nothing in it is deleted). The
@@ -1196,16 +1953,25 @@ to the running daemon at once ([04](04-models-and-routing.md#setting-up-models-f
   its build number (with the release Imperium uses when it is older), and a verdict (*ready*,
   *check*, *not ready*) with the problem and what to do in words, such as *llama-server can't
   see your GPU — the CUDA runtime is missing or the NVIDIA driver is too old for this build*.
-  With no runtime it says Imperium downloads the official build the first time a local model is
-  needed (opening the panel counts, so the install usually starts there, with a progress bar
-  from `runtime.install_progress`), or, with `runtime.llamacpp.auto_install` off, that it must
-  be installed or chosen. *Use detected…* is a choice list of the other `llama-server`
-  executables found on this computer, with *Use this*; *Install official build* installs
-  llama.cpp's build for this machine (falling back to the next build when one does not run);
+  With no runtime it offers a *Download llama.cpp* button: Imperium never downloads one without
+  a yes, so the button (and *Install official build*, and every *Update*) first shows what it
+  would download, from where (`github.com/ggml-org/llama.cpp`), how many MiB and the SHA-256 of
+  each file, with *Download and install* and *Cancel*, and only then starts (through the app's
+  own `runtime_user_call` command, so the daemon knows it is the user's own process), with a progress bar from
+  `runtime.install_progress`; a vLLM model folder with no vLLM set up shows its offer with the
+  command that sets it up (`imperium runtime vllm setup`). *Use detected…* is a choice list of
+  the other `llama-server` executables found on this computer, with *Use this*; *Install
+  official build* installs llama.cpp's latest build for this machine (falling back to the next
+  build when one does not run); when the daily check found a newer release the card says
+  *Update available: bNNNNN (you have bNNNNN)* with *Update to bNNNNN*, which installs it
+  beside the build in use (or, for a llama-server you chose, in a sibling folder, leaving your
+  folder as it is);
   *Choose file…* opens the native file picker for your own; *Stop using my llama-server* drops
   a custom server. When an update is available
   ([llama.cpp updates](04-models-and-routing.md#llamacpp-updates)) the card says so: *Update*
-  runs the package manager's upgrade and shows its output (`runtime.update_progress`); *Use
+  runs the package manager's upgrade (`runtime.update_external`, through the app's own
+  `runtime_user_call` command, since only the user's own process may replace that binary) and shows its
+  output (`runtime.update_progress`); *Use
   Imperium's build instead* installs the official build for a folder Imperium does not modify.
   When the server in use changes, the model listing is read again.
 - **Choosing a local model without a runtime.** When no `llama-server` is there
@@ -1224,9 +1990,10 @@ to the running daemon at once ([04](04-models-and-routing.md#setting-up-models-f
 - **Benchmark.** [Settings → Models](#local-model-benchmark-implemented) can measure each local
   model's load time and speed on this machine.
 - **Settings.** `models.default`, `models.folders`, and `runtime.llamacpp.custom_path` changed in
-  Settings apply at once too; *Install llama.cpp automatically* (`runtime.llamacpp.auto_install`)
-  and *Update a package-manager llama.cpp* (`runtime.llamacpp.update_external`) are there as
-  well.
+  Settings apply at once too; *Install llama.cpp automatically* (`runtime.llamacpp.auto_install`,
+  which only offers the download), *Check for llama.cpp updates*
+  (`runtime.llamacpp.check_updates`) and *Update a package-manager llama.cpp*
+  (`runtime.llamacpp.update_external`) are there as well.
 
 **Stop and resume (implemented):** while the agent or any subagent works, the session header
 shows **Stop**. Ctrl+. (⌘. on macOS) does the same, and on a stopped session it resumes. Stop
@@ -1265,18 +2032,46 @@ agent's context was on its latest model call, as a slim bar (amber from 70%, red
 percentage). Pressing it opens the *Context window* section, which shows, for the
 selected agent (root first, then each subagent by task id, chosen from a list when there is
 more than one), what that agent's latest call read, from its `context_breakdown` event
-([03](03-agent-engine.md#context-management)): a bar segmented by category against the window
-with the free space last, and a table listing every category by name with its tokens and share
-of the window (or of the request when the window is unknown), the free space, and the total.
+([03](03-agent-engine.md#context-management)): one bar from 0 to the configured maximum in
+three regions. **Used** is the request by category, each category coloured. The **pre-allocated
+buffer** is context reserved but not yet used, drawn hatched: the room held back for the reply
+(the call's `max_tokens`, `reserved_output_tokens`) and, for a local model, whatever its server
+allocated to the agent beyond the request (`allocated_context`, within its `--ctx-size` pool),
+whichever is larger; a hosted model with no reply cap has no buffer. **Unallocated** is the rest
+up to the maximum, drawn empty. The maximum is the model table's `context_window`
+(`configured_window`); when the row sets none, the context window the model reports, and the
+notes under the table say so; when neither is known, the bar spans what is allocated and nothing
+is unallocated. Allocation never exceeds the maximum, and a request over it fills the bar and is
+reported as over. The heading reads `used / allocated / max tokens`; a table lists every
+category by name with its tokens and share of the maximum, then the used total, the buffer, the
+allocated total, the unallocated space and the maximum (the pure computation is
+`sessions/contextRegions.ts`). A daemon before protocol 0.69 sends none of the new fields, so
+the buffer is empty and the maximum falls back to the reported window.
 Colour only repeats what the table says in words: the bar has a text label, and each
-segment and swatch is named. Below it, the counting method in words (*Exact, counted with the
+segment and swatch is named; the buffer is hatched, not only tinted, and keeps a visible hatch
+in forced colours. Below it, the counting method in words (*Exact, counted with the
 model's tokenizer*; *Calibrated to the provider's count*; *Estimated; the provider reported no
 usage*) and the prompt tokens served from cache. A negative template overhead is listed but not
 drawn. Session totals and recent outputs follow.
 
+## House models on first run (implemented)
+
+While the user has no model at all (no configured hosted endpoint, no local model found in the
+model folders, no default), the new-session view shows a `.card` above the model setup, titled at `--fs-lg`, suggesting
+Emperor (the root agent and planner, on a base of about 4B) and Consul (its critic and reviewer,
+which checks Emperor's plans and delegated work and can reject them, on a base of about 9B),
+Imperium's own fine-tuned open-weight models, each with a role blurb and an approximate size
+in a `.table` like the model lists (placeholders until the models are published). The catalogue is `apps/desktop/src/models/houseModels.ts`; an entry with no download
+source (both, today) shows a *Not yet available: still in training* badge under its name and has no button. An entry
+with a Hugging Face source gets a *Download* button that runs the same `models.hf_files` and
+`models.download` calls as the Local models panel's form. The ghost × icon button dismisses the card for good (the
+`houseModelsDismissed` setting), and it never shows once any model is present. Not built, until
+the models are fully trained: a hardware-based pick of size and quantisation, progress and resume
+on the card, checksum verification, and making the model the default after the download.
+
 ## Model configuration dialog (implemented)
 
-A modal edits model settings. It uses the Settings window's shell (`SettingsModal`: the same
+A modal edits model settings. It uses the Settings window's shell (`Dialog`: the same
 sheet, sizing, header with the title and ×, navigation column, and Esc or a click on the backdrop
 to close), with a footer for its actions. It opens from *Configure models* in Settings (Models and
 Local runtime), from *Configure* in the Local models panel (on that model) and from *Configure* in
@@ -1284,38 +2079,97 @@ the Models panel (on the model table). The navigation column has a *Search model
 groups, *Local models* (the models in `models.folders`) and *Model table*, each model with its
 badges; a model with an [alias](10-configuration.md#model-aliases) is listed by it, with its id
 beside it and on hover, and the search matches either. The selected model's alias (or id) is the
-heading. Both forms start with *Display name*: the alias shown instead of the id everywhere a
-model is named, with the id as the placeholder; empty (or *reset*) shows the id again (or a
-table row's alias from config.toml). Below it, *Model card*: what the model is good at and
-notes, which agents read when they pick a model to delegate to
-([model cards](04-models-and-routing.md#model-awareness-and-model-cards-implemented)); for a local
-model, a *From the model's metadata* fold shows what its header and model card say, with *copy
-into the card* while the card is empty. Each local form field is optional, shows the effective value as its placeholder and
-has a *reset* that clears the saved value. Fields: max context per agent (a number of tokens or
-*auto*, offered in the field's list; the placeholder shows the sized ceiling, such as *auto
-(131072)*), KV pool tokens (empty: starts small and grows on demand; a number fixes it), slots, K
-and V cache types (`q8_0` about halves the KV memory), flash attention, max GPU layers, *Draft model* (speculative decoding: the field lists the other installed
-llama.cpp models; with a draft set, *Draft max tokens*, *Draft min tokens* (0 or more, at most the maximum in effect) and *Draft GPU layers* (empty is llama.cpp's `auto`)
-become editable), max wait, max output tokens (0 is uncapped) and extra arguments (one per
-line). The summary says how much
-context one agent gets, and warns when a fixed KV pool was cut to keep the layers on the GPU or
-when the weights do not fit on the GPU, says which draft model the model drafts with (its memory
-is in the figures), and shows the notice when a configured draft is missing, incompatible or does
-not fit and the model runs without it. *Apply* (or Ctrl+S) saves without closing: the dialog
-shows "Saved" for a moment and the values now in effect (such as a cut pool or the layers on the
-GPU), and closing it afterwards keeps what was applied; *Save* saves and closes. Both are
-disabled while nothing has changed. For a vLLM model the cache types, flash attention, GPU
-layers and draft fields are disabled. A debounced (500 ms) `models.set_config` dry run shows the memory the model
-would need, its KV pool and its placement, or the server's error. A model-table row's form edits
-existing rows only (display name, enabled, tier, tags, context window, prices; both prices or neither); it
-does not add or remove rows. The footer shows the file the settings are saved to, *Cancel* (or
-*Close* once nothing is pending), *Apply* and *Save*. *Save* sends only the models that differ from what is saved, each
-as a whole-settings update, then closes and refreshes the panels; a failure keeps the dialog
-open with the message. *Reset model* clears all of a model's saved settings. A loaded model's
-badge reads `loaded · <in use>/<slots> busy · pool <reserved>/<pool>`, and a disabled table row
-is dimmed with an *off* badge.
+heading.
 
-A model's alias (`modelNames.ts`, from `models.list` and `models.local`) is what the interface
+Each model's settings are tables, one row per setting, in groups (the rows, their groups and the
+wording of their explanations are one declarative table, `models/modelSettingsTable.ts`). A row has the
+setting's name with a small *(i)* button, a line saying what it affects (memory, speed, quality,
+routing, cost, names, availability, reliability), the value and a *reset* that clears the saved
+value. The *(i)* is a keyboard-focusable button with a shared `Tooltip`: hovering it (after 400 ms)
+or focusing it from the keyboard opens a tooltip that says in plain words what the setting does and
+what changing it trades off (it is the button's `aria-describedby` while it shows, so a screen
+reader reads it too), and Esc closes the tooltip without closing the dialog. A touch tap (or a click
+where hover is unavailable) toggles the same help inline under the setting's name instead, with
+`aria-expanded` on the button; Esc closes the tooltip only while the button has focus. The settings tables are the shared `.table`; the tier, cache-type, flash-attention and
+new-default pickers are `Select`s (no native select is left in the dialog); in-body warnings and
+the dry run's validation message are `Notice`s, and a failed save shows as a `Notice` between the
+header and the settings. A local model's groups:
+
+- *Identity and availability*: **Use this model** (a switch, below), *Display name* (the alias
+  shown instead of the id everywhere a model is named, with the id as the placeholder; empty shows
+  the id again, or a table row's alias from config.toml) and *Model card* (what the model is good at
+  and notes, which agents read when they pick a model to delegate to
+  ([model cards](04-models-and-routing.md#model-awareness-and-model-cards-implemented)); a *From
+  the model's metadata* fold shows what its header and model card say, with *copy into the card*
+  while the card is empty);
+- *Context and memory*: max context per agent (a number of tokens or *auto*, offered in the field's
+  list; the placeholder shows the sized ceiling, such as *auto (131072)*), KV pool tokens (empty:
+  starts small and grows on demand; a number fixes it), slots, K and V cache types (`q8_0` about
+  halves the KV memory), flash attention and max GPU layers;
+- *Speed: speculative decoding*: *Draft model* (the field lists the other installed llama.cpp
+  models; with a draft set, *Draft max tokens*, *Draft min tokens* (0 or more, at most the maximum
+  in effect) and *Draft GPU layers* (empty is llama.cpp's `auto`) become editable);
+- *Limits*: max wait and max output tokens (0 is uncapped); *Advanced*: extra arguments (one per
+  line).
+
+Each field is optional and shows the effective value as its placeholder. For a vLLM model the
+cache types, flash attention, GPU layers and draft rows are shown dimmed as not used. A
+model-table row has *Identity and availability* (the same three rows), *Routing* (tier and tags)
+and *Context and cost* (context window and the two prices, both or neither); the form edits
+existing rows only and does not add or remove them.
+
+**Estimated memory.** Above its settings a local model has an *Estimated memory* table, marked
+*≈ estimate*: VRAM, RAM, the total needed, the model weights, the KV cache and where it would run
+(all layers on the GPU, *22 of 36 layers on the GPU, the rest on the CPU*, CPU only, or too large),
+each with its own *(i)*. The figures are the daemon's planner's for the settings being edited, not a
+second formula in the app: the debounced (500 ms) `models.set_config` dry run returns
+`required_bytes`, `kv_pool_bytes`, `weights_bytes`, `vram_bytes`, `ram_bytes`, `gpu_layers` and
+`placement` for the model under the effective settings (context, pool, K/V cache types, GPU layers,
+draft model; calibrated by the measured memory of earlier loads), and the table follows them,
+greyed with *updating…* while the answer is on its way. The total is weights + KV pool + runtime
+overhead (+ a draft model); the KV pool is its tokens times the bytes per token, which the cache
+types scale, worked out for the pool at its ceiling (`effective.pool_max`: the fixed pool, or the most an
+empty pool may grow to, which is the max context times the slots, cut to what fits), because that is
+the most the model may reserve; a pool that starts small and grows with use does not make the figures
+creep up. The KV cache row says so (*KV cache at max context 32,768*, or *at the full pool of
+131,072 tokens* when the slots share more than one context; with no figure for the model's KV size
+per token it names no size). The planner then fills the GPU with as many layers as fit and puts the
+rest, with their share of the pool, in RAM (all of it in RAM on the CPU lane). The machine state it
+assumes is an empty one: the memory measured when the daemon started, the same the context ceiling
+and the pool were sized against, so nothing else loaded counts and a drift of the live readings
+cannot show a pool that fits as split between the GPU and RAM. The *Local models* row's badge is
+different: it shows what loading the model now needs, at the pool it has now (the smaller, starting
+one until calls grow it), against the live memory, while the dialog shows the most it may reserve.
+The figures are estimates, and the real ones also depend on the driver. A table row that names a local
+model (`llamacpp:` or `vllm:`) shows that model's estimate; a hosted row says it *runs remotely*.
+
+**Use this model.** The switch turns a model off without forgetting its settings. Off, the model
+is greyed in the dialog's navigation (with an *off* badge) and its tables, dimmed with an *off*
+badge in the Models and Local models panels, left out of the session model selector (except for a session already on it, whose selector keeps
+showing it by its name with *(off)* and dimmed until another model is chosen), the new-session
+chooser and the command palette, never chosen by routing or by an escalation retry, not offered to
+agents (`list_models`) or the OpenAI-compatible API, and cannot start a session or be made the default
+model; turning it on again restores all of that. A local model's switch is saved as its spec in
+`models.disabled`; a model-table row's is its own `enabled`, and a row whose model is off in the
+local list is off too, with its switch locked and a note saying so (see
+[disabled models](04-models-and-routing.md#disabled-models-implemented)). The daemon refuses to
+switch off the default model, so switching it off shows a *choose a model* list of the other models
+that are on: *Apply* or *Save* then makes that one the default (`models.use`) and switches the old
+one off; with no choice made, saving shows "choose another default model before switching it off". If that save fails after the default was changed, the message says the default was already changed. A default that is off counts as none in the new-session chooser, with a *Your default model is off; pick one* note.
+
+*Apply* (or Ctrl+S) saves without closing: the dialog shows "Saved" for a moment and the values now
+in effect (such as a cut pool or the layers on the GPU), and closing it afterwards keeps what was
+applied; *Save* saves and closes. Both are disabled while nothing has changed. The summary says how
+much context one agent gets, and warns when a fixed KV pool was cut to keep the layers on the GPU
+or when the weights do not fit on the GPU, says which draft model the model drafts with (its memory
+is in the figures), and shows the notice when a configured draft is missing, incompatible or does
+not fit and the model runs without it. The footer shows the file the settings are saved to,
+*Cancel* (or *Close* once nothing is pending), *Apply* and *Save*. *Save* sends only the models that
+differ from what is saved, each as a whole-settings update, then closes and refreshes the panels; a
+failure keeps the dialog open with the message. *Reset model* clears all of a model's saved
+settings. A loaded model's badge reads `loaded · <in use>/<slots> busy · pool <reserved>/<pool>`.
+
+A model's alias (`models/modelNames.ts`, from `models.list` and `models.local`) is what the interface
 names it by: the session model list and the command palette's *Use …* entries (the id in the
 description, and the palette's search matches either), the Models and Local models panels, the
 Resources panel's loaded models, the session list's hover, the context breakdown, the telemetry table,

@@ -25,6 +25,18 @@
       "status": "available"
     },
     {
+      "name": "list_knowledge_agents",
+      "status": "available"
+    },
+    {
+      "name": "ask_agent",
+      "status": "available"
+    },
+    {
+      "name": "keep_as_knowledge",
+      "status": "available"
+    },
+    {
       "name": "update_plan",
       "status": "available"
     },
@@ -49,6 +61,14 @@
       "status": "available"
     },
     {
+      "name": "request_clarification",
+      "status": "available"
+    },
+    {
+      "name": "update_state",
+      "status": "available"
+    },
+    {
       "name": "search_sessions",
       "status": "available"
     },
@@ -66,6 +86,14 @@
     },
     {
       "name": "uninstall_extension",
+      "status": "available"
+    },
+    {
+      "name": "tool_search",
+      "status": "available"
+    },
+    {
+      "name": "call_tool",
       "status": "available"
     }
   ]

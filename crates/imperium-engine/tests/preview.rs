@@ -1,4 +1,4 @@
-//! Roadmap item 9: an agent opens a live preview (a command that serves a port, or a loopback
+//! An agent opens a live preview (a command that serves a port, or a loopback
 //! URL), non-loopback URLs are refused, the server stops with the session, and the agent's
 //! browser tools are refused while the user has taken the browser over.
 
@@ -9,16 +9,20 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::post;
-use imperium_engine::{ResolvedModel, Session, SessionConfig, ToolProvider};
+use imperium_api::ToolProvider;
+use imperium_engine::{ResolvedModel, Session, SessionConfig};
 use imperium_models::Endpoint;
+use imperium_policy::permissions::{Permissions, SharedRules};
 use imperium_protocol::session::{PermissionDecision, SessionEvent};
 use imperium_tools::Workspace;
-use imperium_tools::permissions::{Permissions, SharedRules};
 use imperium_web::{BrowserSetup, PreviewTools, USER_DRIVING, Web, WebTools};
 use serde_json::{Value, json};
 
 async fn serve(app: Router) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // From the same issued-port set as `free_port`, so the two never hand out one number.
+    let listener = bind_issued();
+    listener.set_nonblocking(true).unwrap();
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await });
     url
@@ -130,8 +134,13 @@ async fn session_with(
         budget_gate: None,
         auto_compact: false,
         auto_compact_at: None,
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: Default::default(),
         keep_agent_state: true,
         effort: Default::default(),
+        knowledge: Default::default(),
         journal_path: dir.join("journal.jsonl"),
     })
     .unwrap()
@@ -164,6 +173,7 @@ async fn run(session: &Session, decision: PermissionDecision) -> Turn {
                 summary,
                 tool,
                 suggested_rule,
+                ..
             } => {
                 turn.asked.push(summary);
                 turn.requests
@@ -179,12 +189,30 @@ async fn run(session: &Session, decision: PermissionDecision) -> Turn {
     }
 }
 
+/// Binds a loopback port that no other test in this binary has been given, and records it. The
+/// listener is returned still bound.
+///
+/// The operating system may hand the same number to the next `bind(0)` once a socket is closed,
+/// most readily on Windows. Tests run in parallel: one test's "this port is not listening"
+/// check then finds another test's server on it. Never issuing a number twice rules that out.
+fn bind_issued() -> std::net::TcpListener {
+    static ISSUED: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    loop {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut issued = ISSUED.lock().unwrap();
+        if !issued.contains(&port) {
+            issued.push(port);
+            return listener;
+        }
+    }
+}
+
+/// A port nothing listens on now and that no other test in this binary has been given.
+///
+/// The probe socket is closed again before the stand-in server (a child process) binds the port.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    bind_issued().local_addr().unwrap().port()
 }
 
 async fn listening(port: u16) -> bool {
@@ -295,6 +323,7 @@ async fn browser_tools_are_refused_while_the_user_drives_and_return_when_given_b
         web: Web::new(None),
         allow_domains: vec!["127.0.0.1".into()],
         browser: Some(setup.clone()),
+        downloads: None,
     });
     let session = session(
         dir.path(),

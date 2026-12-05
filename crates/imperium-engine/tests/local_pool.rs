@@ -6,11 +6,9 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use imperium_api::{AcquireFuture, Availability, LocalLease, LocalModels, LocalRequest};
 use imperium_api::{FunctionCall, ToolCall, Usage};
-use imperium_engine::{
-    AcquireFuture, Availability, ChatClient, ChatClients, LocalLease, LocalModels, LocalRequest,
-    ResolvedModel, Session, SessionConfig,
-};
+use imperium_engine::{ChatClient, ChatClients, ResolvedModel, Session, SessionConfig};
 use imperium_models::{ChatFuture, ChatRequest, Completion, Endpoint, ModelError};
 use imperium_protocol::session::SessionEvent;
 use imperium_tools::Workspace;
@@ -87,6 +85,8 @@ fn usage(prompt_tokens: u64, completion_tokens: u64) -> Option<Usage> {
         prompt_tokens,
         completion_tokens,
         cached_tokens: 0,
+        charged: None,
+        cost_unknown: false,
     })
 }
 
@@ -153,8 +153,19 @@ fn start(pool: &Arc<Pool>, script: &Arc<Script>, dir: &std::path::Path) -> Sessi
         budget_gate: None,
         auto_compact: false,
         auto_compact_at: None,
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: imperium_config::HarnessSettings {
+            dereference: imperium_config::HarnessMode::Off,
+            state: imperium_config::HarnessMode::Off,
+            hints: imperium_config::HarnessMode::Off,
+            clarify: imperium_config::HarnessMode::Off,
+            ..Default::default()
+        },
         keep_agent_state: true,
         effort: Default::default(),
+        knowledge: Default::default(),
         journal_path: dir.join("journal.jsonl"),
     })
     .unwrap()

@@ -4,11 +4,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use imperium_api::{Effort, PermissionMode, ToolProvider};
+use imperium_cloud_api::key::StreamRedactor;
 use imperium_config::RoutingSettings;
 use imperium_protocol::methods::SessionHold;
 use imperium_protocol::session::{
-    AgentEvent, AgentSummary, Attachment, ExtensionKind, PauseCause, PermissionDecision,
-    QueuedMessage, ROOT_AGENT, ResumePolicy, SendMode, SessionEvent, SessionStatus,
+    AgentEvent, AgentSummary, Attachment, ExtensionKind, KnowledgeCard, PauseCause,
+    PermissionDecision, QueuedMessage, ROOT_AGENT, ResumePolicy, SendMode, SessionEvent,
+    SessionStatus,
 };
 use imperium_tools::Workspace;
 use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
@@ -28,12 +30,14 @@ use crate::agent::Agent;
 use crate::agents::{AgentStore, agents_dir};
 use crate::artefacts::Artefacts;
 use crate::breakdown::TokenCounter;
+use crate::bridge::{BridgeResults, BridgeWait};
 use crate::compact::SwitchError;
 use crate::journal::Journal;
 use crate::queue::{Inboxes, QueueError};
 use crate::quiet::{Background, RunNow};
 use crate::status::Controls;
-use crate::{CatalogModel, LocalModels, ResolvedModel, SessionLauncher};
+use crate::{CatalogModel, ResolvedModel, SessionLauncher};
+use imperium_api::LocalModels;
 
 /// Chunk subagents of `delegate_chunks` that run at once in a session; the rest wait.
 const MAX_PARALLEL_CHUNKS: usize = 4;
@@ -91,6 +95,16 @@ pub struct SessionConfig {
     /// Compact an agent's conversation mid-turn when the next model call would read this share
     /// of its model's context window (`context.auto_compact_at`); `None` or 0 turns it off.
     pub auto_compact_at: Option<f64>,
+    /// The harness aids for small models: de-referencing, state, hints, asking (`[harness]`).
+    pub harness: imperium_config::HarnessSettings,
+    /// Describing images for models that cannot see them (`[attachments]`).
+    pub attachments: imperium_config::AttachmentSettings,
+    /// The classifier behind the `auto` permission mode (`[permissions.auto]`).
+    pub auto_permissions: imperium_config::AutoPermissionSettings,
+    /// Whether a person reads the session's turns. False for background sessions, ones with
+    /// pre-approved tools, and project or persistent agents: the aids that talk to a person
+    /// (the rewrite, hints, `request_clarification`) stay off there.
+    pub attended: bool,
     /// Keep every agent's state (a subagent's conversation included) in
     /// `<journal>.agents/`, so finished subagents can be resumed after a restart
     /// (`sessions.agent_state_keep`). Off, it is kept in memory while the session runs.
@@ -105,6 +119,29 @@ pub struct SessionConfig {
     /// Asked before every model call and subagent spawn, so a used-up budget stops a turn
     /// that is already running (`None`: no budgets).
     pub budget_gate: Option<Arc<dyn crate::BudgetGate>>,
+    /// Knowledge agents: their settings, and a check of their models (`[knowledge]`).
+    pub knowledge: crate::KnowledgeConfig,
+}
+
+/// Hooks beyond [`SessionConfig`] that only an evaluation harness uses.
+#[derive(Debug, Clone, Default)]
+pub struct SessionOptions {
+    /// Answers every subagent from recordings instead of running it (no model calls for
+    /// subagents).
+    pub replay: Option<Arc<dyn crate::SubagentReplay>>,
+    /// Runs this agent file as the root agent instead of the standard one.
+    pub root_agent: Option<imperium_extensions::AgentDef>,
+    /// A harness variant's edits of the root agent's tools (drops, renames, descriptions and
+    /// the core), applied where the engine builds a request and reversed where a reply
+    /// arrives.
+    pub tool_edits: imperium_protocol::methods::ToolEdits,
+    /// Told what the root agent's tools are and which of them it reaches on demand.
+    pub tool_watch: Option<Arc<dyn crate::ToolWatch>>,
+    /// Runs the root agent's turns as this Ratio harness instead of the native loop.
+    pub ratio_harness: Option<Arc<crate::ratio::Harness>>,
+    /// Held by every read a step runs ahead together before it reads (tests only).
+    #[cfg(feature = "testing")]
+    pub read_gate: Option<Arc<dyn crate::ReadGate>>,
 }
 
 /// The answer to a model switch or a compaction.
@@ -130,11 +167,34 @@ enum Command {
         request_id: u64,
         answers: Vec<String>,
     },
+    /// A tool call an outside caller sent through the MCP bridge: it runs between turns.
+    RunTool(BridgedRun),
+}
+
+/// A bridged tool call, queued for the root agent. Its result goes to the session's
+/// [`BridgeResults`] under `id`.
+#[derive(Debug)]
+struct BridgedRun {
+    id: String,
+    name: String,
+    arguments: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("the session has stopped")]
 pub struct SessionClosed;
+
+/// Why a bridged tool call was not started.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BridgeError {
+    /// The tool is not one the bridge runs, or writes are not allowed.
+    #[error("{0}")]
+    NotBridged(String),
+    #[error("the session has stopped")]
+    Closed,
+    #[error("too many bridged calls are waiting; try again when they finish")]
+    TooMany,
+}
 
 /// Handle to a running session. Its root agent and every subagent are separate tasks on the
 /// daemon's multi-threaded runtime, so agents run in parallel across cores. Dropping every
@@ -159,6 +219,8 @@ pub struct Session {
     inboxes: Arc<Inboxes>,
     agents: Arc<AgentStore>,
     shared: SharedSlot,
+    /// Bridged tool calls: the ones running and the results waiting to be collected.
+    bridge: Arc<BridgeResults>,
     _task: JoinHandle<()>,
 }
 
@@ -184,7 +246,7 @@ impl SessionEffort {
         SessionEffort(Arc::new(Mutex::new(effort)))
     }
 
-    pub fn get(&self) -> Effort {
+    pub(crate) fn get(&self) -> Effort {
         *lock(&self.0)
     }
 
@@ -229,18 +291,41 @@ fn reset_after_restart(emitter: &Emitter, history: &History) {
 impl Session {
     /// Starts the session's root agent task. Must be called from within a Tokio runtime.
     pub fn spawn(config: SessionConfig) -> std::io::Result<Self> {
-        let previous = if config.resume {
-            crate::journal::read_events(&config.journal_path)
+        Self::spawn_with(config, SessionOptions::default())
+    }
+
+    /// [`Session::spawn`] with [`SessionOptions`]: hooks only an evaluation harness uses.
+    pub fn spawn_with(mut config: SessionConfig, options: SessionOptions) -> std::io::Result<Self> {
+        // Large tool results are saved in a folder beside the journal, which every agent of a
+        // session on this machine may read.
+        let spill_dir = (config.harness.result_spill && config.workspace.runtime().is_none())
+            .then(|| crate::spill::results_dir(&config.journal_path))
+            .filter(|dir| {
+                // Made empty here, even if nothing is ever saved. A link is never used.
+                let made = crate::spill::refuse_link(dir)
+                    .and_then(|()| std::fs::create_dir_all(dir))
+                    .and_then(|()| crate::spill::refuse_link(dir));
+                if let Err(error) = &made {
+                    tracing::warn!(%error, "large tool results stay in the conversation");
+                }
+                made.is_ok()
+            });
+        if let Some(dir) = &spill_dir {
+            config.workspace = config.workspace.with_results_dir(dir);
+        }
+        let timed = if config.resume {
+            crate::journal::read_timed_events(&config.journal_path)
         } else {
             Vec::new()
         };
-        let agents = Arc::new(AgentStore::open(
+        let agents = Arc::new(AgentStore::open_timed(
             config
                 .keep_agent_state
                 .then(|| agents_dir(&config.journal_path)),
-            &previous,
+            &timed,
             config.resume,
         ));
+        let previous: Vec<AgentEvent> = timed.into_iter().map(|(_, event)| event).collect();
         let journal = Journal::open(&config.journal_path)?;
         let (commands, receiver) = mpsc::unbounded_channel();
         let (events, _) = broadcast::channel(EVENT_BUFFER);
@@ -269,12 +354,14 @@ impl Session {
             events: events.clone(),
             controls: Arc::clone(&controls),
             agents: Arc::clone(&agents),
+            mask: Mutex::new(KeyMask::default()),
         });
         if config.resume {
             reset_after_restart(&emitter, &history);
         }
         let inboxes = Arc::new(Inboxes::new(Arc::clone(&emitter), &history.lock()));
         let shared = SharedSlot::default();
+        let bridge = Arc::new(BridgeResults::default());
         let task = tokio::spawn(run(
             config,
             receiver,
@@ -284,6 +371,14 @@ impl Session {
                 agents: Arc::clone(&agents),
                 slot: shared.clone(),
                 effort: effort.clone(),
+                bridge: Arc::clone(&bridge),
+                replay: options.replay,
+                root_agent: options.root_agent,
+                tool_edits: options.tool_edits,
+                tool_watch: options.tool_watch,
+                ratio_harness: options.ratio_harness,
+                #[cfg(feature = "testing")]
+                read_gate: options.read_gate,
             },
             Arc::clone(&model),
         ));
@@ -303,6 +398,7 @@ impl Session {
             inboxes,
             agents,
             shared,
+            bridge,
             _task: task,
         })
     }
@@ -390,6 +486,12 @@ impl Session {
         self.controls.status()
     }
 
+    /// Whether an agent of the session waits on a permission or a question, as opposed to
+    /// `NeedsAttention` after a failed turn, which nobody needs to answer.
+    pub fn is_asking(&self) -> bool {
+        self.controls.is_asking()
+    }
+
     pub fn resume_policy(&self) -> ResumePolicy {
         self.controls.policy()
     }
@@ -462,6 +564,16 @@ impl Session {
     /// turn runs.
     pub fn set_permission_mode(&self, mode: PermissionMode) {
         self.workspace.permissions().set_mode(mode);
+    }
+
+    /// Denies the permission requests waiting for an answer now (the calls fail as denied).
+    /// Requests made later are asked as usual. For a wake the daemon gave up on: nobody is
+    /// there to answer, and a late "allow" must not run a call in a session already reported
+    /// as failed.
+    pub fn deny_pending_requests(&self) {
+        if let Some(shared) = self.shared.0.get() {
+            shared.broker.deny_pending();
+        }
     }
 
     /// Resumes a stopped session: every agent goes on from where it halted.
@@ -619,7 +731,17 @@ impl Session {
     /// Every agent of the session with its kept state: the root first, then subagents in the
     /// order they started.
     pub fn agents(&self) -> Vec<AgentSummary> {
-        self.agents.list()
+        let mut agents = self.agents.list();
+        // A knowledge agent's cost estimate depends on how long ago it was last asked.
+        if let Some(shared) = self.shared.0.get() {
+            for card in agents
+                .iter_mut()
+                .filter_map(|agent| agent.knowledge.as_mut())
+            {
+                crate::knowledge::refresh_estimate(shared, card);
+            }
+        }
+        agents
     }
 
     /// Gives a finished (idle, failed, or interrupted) subagent a follow-up: it works again with
@@ -636,6 +758,57 @@ impl Session {
         // Nobody awaits a subagent the user resumed: its report is its `task_finished`.
         let (_handle, model) = crate::agent::resume_subagent(shared, agent_id, text)?;
         Ok(model)
+    }
+
+    /// Keeps a finished, read-only subagent as a knowledge agent under `topic`, or (`retire`)
+    /// makes a knowledge agent an ordinary idle subagent again, as the root agent does with
+    /// `keep_as_knowledge`. Returns the card after the change, or `None` once retired.
+    pub fn agent_knowledge(
+        &self,
+        agent_id: &str,
+        topic: Option<&str>,
+        retire: bool,
+    ) -> Result<Option<KnowledgeCard>, String> {
+        let shared = self
+            .shared
+            .0
+            .get()
+            .ok_or("the session is still starting; try again in a moment")?;
+        if retire {
+            crate::knowledge::retire(shared, agent_id)?;
+            return Ok(None);
+        }
+        let topic = topic.ok_or("a topic is required to keep an agent as knowledge")?;
+        crate::knowledge::promote(shared, agent_id, topic).map(Some)
+    }
+
+    /// The user asks knowledge agent `agent` (an id or a title) a question, as an agent does
+    /// with `ask_agent`, and waits for the answer: its id, how it ended, and the answer without
+    /// its frame (the reason when it was not answered). `timeout_s` defaults to
+    /// `knowledge.default_timeout_s` and is at most 600. The future does not borrow the session,
+    /// so a question outlives a handle that is dropped meanwhile.
+    pub fn ask_knowledge(
+        &self,
+        agent: &str,
+        question: &str,
+        timeout_s: Option<u32>,
+    ) -> impl std::future::Future<Output = Result<crate::KnowledgeAnswer, String>> + Send + 'static
+    {
+        let shared = self.shared.0.get().cloned();
+        let (agent, question) = (agent.to_string(), question.to_string());
+        async move {
+            let shared = shared.ok_or("the session is still starting; try again in a moment")?;
+            let seconds =
+                u64::from(timeout_s.unwrap_or(shared.knowledge.settings().default_timeout_s))
+                    .clamp(1, crate::knowledge::MAX_TIMEOUT_S);
+            crate::knowledge::ask_as_user(
+                &shared,
+                &agent,
+                &question,
+                std::time::Duration::from_secs(seconds),
+            )
+            .await
+        }
     }
 
     /// Ends a paused (or otherwise finished) subagent without resuming it.
@@ -663,6 +836,37 @@ impl Session {
             .map_err(|_| SessionClosed)
     }
 
+    /// Starts a tool call for an outside caller (the MCP bridge) and returns its id at once;
+    /// the call runs between turns, through the checks and approval a model's call goes
+    /// through, and [`Session::tool_result`] collects what it returned. Calls run one at a
+    /// time, in order. Refused for a tool the bridge does not run, and for a write tool unless
+    /// `allow_write`. A call made while a turn runs, or while the session is stopped or has no
+    /// model, ends at once with an error result.
+    pub fn start_tool(
+        &self,
+        name: &str,
+        arguments: String,
+        allow_write: bool,
+    ) -> Result<String, BridgeError> {
+        crate::bridge::check(name, allow_write).map_err(BridgeError::NotBridged)?;
+        let id = self.bridge.begin().ok_or(BridgeError::TooMany)?;
+        let sent = self.commands.send(Command::RunTool(BridgedRun {
+            id: id.clone(),
+            name: name.to_string(),
+            arguments,
+        }));
+        if sent.is_err() {
+            self.bridge.abandon(&id);
+            return Err(BridgeError::Closed);
+        }
+        Ok(id)
+    }
+
+    /// Waits up to `limit` for a bridged call to end and takes its result.
+    pub async fn tool_result(&self, id: &str, limit: std::time::Duration) -> BridgeWait {
+        self.bridge.wait(id, limit).await
+    }
+
     /// Answers a batch of questions from `ask_user`, one answer per question in order. Answers
     /// to unknown or already-answered requests are ignored.
     pub fn answer(&self, request_id: u64, answers: Vec<String>) -> Result<(), SessionClosed> {
@@ -684,13 +888,40 @@ pub(crate) struct Shared {
     pub http: reqwest::Client,
     pub clients: ChatClients,
     pub workspace: Workspace,
+    /// Where tool results too large for the conversation are saved (`harness.result_spill`);
+    /// `None` when they stay in it.
+    pub spill_dir: Option<PathBuf>,
     pub catalog: Vec<CatalogModel>,
     pub routing: RoutingSettings,
     pub local: Option<Arc<dyn LocalModels>>,
     pub max_steps: u32,
     pub auto_compact_at: Option<f64>,
-    /// Tools the user allowed for the rest of the session, for every agent.
+    /// The harness aids for small models (`[harness]`).
+    pub harness: imperium_config::HarnessSettings,
+    /// Describing images for models that cannot see them (`[attachments]`).
+    pub attachments: imperium_config::AttachmentSettings,
+    /// The classifier behind the `auto` permission mode (`[permissions.auto]`).
+    pub auto_permissions: imperium_config::AutoPermissionSettings,
+    /// How far the classifier has fallen back to asking, for its cooldown.
+    pub auto_guard: Mutex<crate::agent::AutoGuard>,
+    /// The user's last typed requests, as they arrived (never what a turn's message carries
+    /// besides them), for the auto-mode classifier. Empty when a session starts or resumes, and so
+    /// after a conversation rewind, which continues in a new session (`fork_session`): requests
+    /// the rewind undid are never shown to the classifier.
+    pub user_requests: Mutex<Vec<String>>,
+    /// Image descriptions by describing model and file hash, so a file attached again (or to
+    /// another message) is not described again.
+    pub descriptions: Mutex<std::collections::HashMap<String, String>>,
+    /// Whether a person reads the session's turns; see [`SessionConfig::attended`].
+    pub attended: bool,
+    /// What the user allowed for the rest of the session, for every agent, keyed by
+    /// [`session_allowance`](imperium_policy::permissions::session_allowance): a tool's name, or
+    /// for `run_command` one exact command line (never the whole tool). Read and written through
+    /// [`Shared::allowed_for_session`] and [`Shared::allow_for_session`].
     pub allowed_tools: Mutex<HashSet<String>>,
+    /// Whether a tool-wide `run_command` allowance was found (and ignored) in
+    /// `allowed_tools`, so the warning is logged once.
+    pub ignored_command_allowance: AtomicBool,
     /// Tools an unattended session's starter allowed up front: they run without asking in
     /// every mode but plan, except calls the safety floor covers, which wait for the user's
     /// approval like any other.
@@ -728,11 +959,108 @@ pub(crate) struct Shared {
     pub chunk_agents: AtomicUsize,
     /// The session's reasoning effort, as it is now.
     pub effort: SessionEffort,
+    /// Knowledge agents' questions and limits.
+    pub knowledge: crate::knowledge::Knowledge,
+    /// Answers subagents from recordings (an evaluation harness), when set.
+    pub replay: Option<Arc<dyn crate::SubagentReplay>>,
+    /// The Ratio harness the root agent's turns run, when set.
+    pub ratio_harness: Option<Arc<crate::ratio::Harness>>,
+    /// Held by every read of a parallel run before it reads (tests only).
+    #[cfg(feature = "testing")]
+    pub read_gate: Option<Arc<dyn crate::ReadGate>>,
+    /// The variant's edits of the root agent's tools, when an evaluation sets any or watches.
+    pub tool_edits: Option<crate::tool_edits::ToolEditing>,
+    /// Whether the files-before-the-turn checkpoint is taken: `false` while it is being taken
+    /// beside the turn's first model call, `true` otherwise. Tools wait for it
+    /// ([`Shared::snapshot_ready`]) so none changes a file before it is recorded.
+    snapshot_ready: tokio::sync::watch::Sender<bool>,
     next_task: AtomicU32,
 }
 
+/// Opens the checkpoint gate when dropped, so a checkpoint that panics cannot hold tools up.
+struct OpenGate(Arc<Shared>);
+
+impl Drop for OpenGate {
+    fn drop(&mut self) {
+        self.0.snapshot_ready.send_replace(true);
+    }
+}
+
 impl Shared {
-    pub fn next_task_id(&self) -> String {
+    /// Whether the user's "Always this session" answers cover a call to `tool` on `target`. A
+    /// `run_command` call is covered only by an answer given for that exact command line; a
+    /// tool-wide `run_command` entry is ignored, with a warning logged once.
+    pub(crate) fn allowed_for_session(
+        &self,
+        tool: &str,
+        target: &imperium_policy::permissions::Target,
+    ) -> bool {
+        let allowed = self
+            .allowed_tools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let check = imperium_policy::permissions::session_allows(&allowed, tool, target);
+        if check.ignored_tool_wide && !self.ignored_command_allowance.swap(true, Ordering::SeqCst) {
+            tracing::warn!(
+                session = %self.session_id,
+                "ignoring a session allowance for every run_command call: an allowance for \
+                 commands covers one exact command line only"
+            );
+        }
+        check.allowed
+    }
+
+    /// Remembers "Always this session" for a call to `tool` on `target`: the tool, or for
+    /// `run_command` that exact command line. Nothing is remembered for a `run_command` call
+    /// without a command line.
+    pub(crate) fn allow_for_session(
+        &self,
+        tool: &str,
+        target: &imperium_policy::permissions::Target,
+    ) {
+        if let Some(key) = imperium_policy::permissions::session_allowance(tool, target) {
+            self.allowed_tools
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key);
+        }
+    }
+
+    /// Waits until the checkpoint of the files before the running turn is taken. Reading every
+    /// file of a large folder takes seconds to minutes (on Windows, writing each blob is slow),
+    /// so the turn starts beside it and only a tool call, which could change a file, waits.
+    ///
+    /// False when the user stopped the session while it waited: what waited does not go on.
+    pub(crate) async fn snapshot_ready(&self) -> bool {
+        let mut ready = self.snapshot_ready.subscribe();
+        if *ready.borrow_and_update() {
+            return true;
+        }
+        let mut stop = self.controls.stop_signal();
+        tokio::select! {
+            _ = ready.wait_for(|ready| *ready) => true,
+            Ok(_) = stop.wait_for(|stopped| *stopped) => false,
+        }
+    }
+
+    /// Takes the checkpoint on the blocking pool without making the turn wait for it. The turn
+    /// awaits the returned task before it records what the turn changed, so one checkpoint is
+    /// never still being taken when the next turn starts.
+    fn snapshot_in_background(
+        self: &Arc<Self>,
+        checkpoints: Arc<dyn crate::TurnCheckpoints>,
+        prompt: String,
+    ) -> JoinHandle<()> {
+        self.snapshot_ready.send_replace(false);
+        checkpoints.begin_turn();
+        let gate = OpenGate(Arc::clone(self));
+        tokio::task::spawn_blocking(move || {
+            let _gate = gate;
+            checkpoints.before_turn(&prompt);
+        })
+    }
+
+    pub(crate) fn next_task_id(&self) -> String {
         format!("t{}", self.next_task.fetch_add(1, Ordering::Relaxed) + 1)
     }
 }
@@ -771,11 +1099,19 @@ fn replay_extensions(history: &[AgentEvent]) -> (HashSet<(String, String)>, Vec<
 
 /// What a session's task starts with besides its configuration.
 struct Started {
+    bridge: Arc<BridgeResults>,
     emitter: Arc<Emitter>,
     inboxes: Arc<Inboxes>,
     agents: Arc<AgentStore>,
     slot: SharedSlot,
     effort: SessionEffort,
+    replay: Option<Arc<dyn crate::SubagentReplay>>,
+    root_agent: Option<imperium_extensions::AgentDef>,
+    tool_edits: imperium_protocol::methods::ToolEdits,
+    tool_watch: Option<Arc<dyn crate::ToolWatch>>,
+    ratio_harness: Option<Arc<crate::ratio::Harness>>,
+    #[cfg(feature = "testing")]
+    read_gate: Option<Arc<dyn crate::ReadGate>>,
 }
 
 /// The root agent's task: one turn at a time, in message order, while
@@ -787,11 +1123,19 @@ async fn run(
     model: Arc<Mutex<Option<String>>>,
 ) {
     let Started {
+        bridge,
         emitter,
         inboxes,
         agents,
         slot,
         effort,
+        replay,
+        root_agent,
+        tool_edits,
+        tool_watch,
+        ratio_harness,
+        #[cfg(feature = "testing")]
+        read_gate,
     } = started;
     let checkpoints = config.checkpoints.clone();
     for message in config.notices {
@@ -809,6 +1153,10 @@ async fn run(
     for message in config.extensions.plugins.start(&activated).await {
         emitter.emit(ROOT_AGENT, SessionEvent::Notice { message });
     }
+    // The folder the session made at its start, when large results are saved in it.
+    let spill_dir = (config.harness.result_spill && config.workspace.runtime().is_none())
+        .then(|| crate::spill::results_dir(&config.journal_path))
+        .filter(|dir| !crate::spill::is_link(dir) && dir.is_dir());
     let shared = Arc::new(Shared {
         session_id: config.id.clone(),
         controls: Arc::clone(&emitter.controls),
@@ -817,12 +1165,30 @@ async fn run(
         http: reqwest::Client::new(),
         clients: config.clients,
         workspace: config.workspace,
+        spill_dir,
         catalog: config.catalog,
         routing: config.routing,
         local: config.local,
         max_steps: config.max_steps,
         auto_compact_at: config.auto_compact_at,
-        allowed_tools: Mutex::new(config.pre_approved.iter().cloned().collect()),
+        harness: config.harness,
+        attachments: config.attachments,
+        auto_permissions: config.auto_permissions,
+        auto_guard: Mutex::default(),
+        user_requests: Mutex::default(),
+        descriptions: Mutex::new(std::collections::HashMap::new()),
+        attended: config.attended,
+        // A pre-approved `run_command` is honoured through `pre_approved` (never for a floored
+        // call); it is not a session allowance, which covers one exact command line only.
+        allowed_tools: Mutex::new(
+            config
+                .pre_approved
+                .iter()
+                .filter(|tool| tool.as_str() != imperium_policy::permissions::COMMAND_TOOL)
+                .cloned()
+                .collect(),
+        ),
+        ignored_command_allowance: AtomicBool::new(false),
         pre_approved: config.pre_approved.into_iter().collect(),
         tools: config.tools,
         extensions: config.extensions,
@@ -841,7 +1207,16 @@ async fn run(
         questions: QuestionBroker::default(),
         chunk_gate: Arc::new(Semaphore::new(MAX_PARALLEL_CHUNKS)),
         chunk_agents: AtomicUsize::new(0),
+        snapshot_ready: tokio::sync::watch::channel(true).0,
         effort,
+        knowledge: crate::knowledge::Knowledge::new(config.knowledge),
+        replay,
+        ratio_harness,
+        #[cfg(feature = "testing")]
+        read_gate,
+        tool_edits: (tool_watch.is_some()
+            || tool_edits != imperium_protocol::methods::ToolEdits::default())
+        .then(|| crate::tool_edits::ToolEditing::new(tool_edits, tool_watch)),
         inboxes,
         // Task ids continue after those of earlier runs, whose state is kept.
         next_task: AtomicU32::new(agents.last_task_number()),
@@ -863,11 +1238,20 @@ async fn run(
             true,
             "root".into(),
         ),
-        None => match wait_for_model(&shared, &mut commands, &model).await {
+        None => match wait_for_model(&shared, &mut commands, &model, &bridge).await {
             Some(root) => root,
             None => return session_ended(&shared, &config.id, "closed"),
         },
     };
+    if let Some(def) = &root_agent {
+        let (named, notes) = root.into_named_root(def);
+        root = named;
+        for message in notes {
+            shared
+                .emitter
+                .emit(ROOT_AGENT, SessionEvent::Notice { message });
+        }
+    }
     let messages_path = crate::journal::messages_path(&config.journal_path);
     if config.resume {
         if let Some(messages) = std::fs::read_to_string(&messages_path)
@@ -876,6 +1260,9 @@ async fn run(
         {
             root.restore(messages);
         }
+        shared
+            .emitter
+            .with_history(|history| root.rebuild_loaded(history, root.messages()));
         // A switch the restart came between and no turn followed is fitted by the next turn.
         if shared.emitter.switched_since_last_turn() {
             root.mark_unfitted();
@@ -903,7 +1290,7 @@ async fn run(
                         .into(),
                     usage: Default::default(),
                     cost_usd: None,
-                    at_ms: Some(crate::agents::now_ms()),
+                    at_ms: Some(imperium_api::time::unix_ms()),
                 },
             );
         }
@@ -952,7 +1339,20 @@ async fn run(
                     continue;
                 }
                 Some(Command::Compact { reply }) => {
-                    let result = root.compact_now().await;
+                    // Commands that arrive meanwhile are answered (a switch is refused as
+                    // busy); Stop ends a summary that never comes.
+                    let mut compacting_open = true;
+                    let Ok(result) = busy_wait(
+                        root.compact_now(),
+                        &shared,
+                        &bridge,
+                        &mut commands,
+                        &mut compacting_open,
+                    )
+                    .await
+                    else {
+                        return session_ended(&shared, &config.id, "stopped");
+                    };
                     if result.is_ok() {
                         save_messages(
                             &shared,
@@ -972,13 +1372,34 @@ async fn run(
                     shared.questions.resolve(request_id, answers);
                     continue;
                 }
+                // A tool call from the MCP bridge: it runs here, between turns.
+                Some(Command::RunTool(run)) => {
+                    if !run_bridged_calls(&mut root, &shared, &bridge, &mut commands, run).await {
+                        return session_ended(&shared, &config.id, "closed");
+                    }
+                    continue;
+                }
                 None => return session_ended(&shared, &config.id, "closed"),
             },
         };
         // From here until the message's turn ends (or is given up on), the message it answers can
         // be told: a message taken off the queue is never out of sight.
         shared.controls.set_turn_message(Some(message_id));
-        let Some(text) = shared.prepare_prompt(text).await else {
+        // Until the turn itself runs, the session is just as busy: whatever the steps before it
+        // await (hooks, loading the model, compacting for it) must not leave commands unanswered.
+        let mut handles_open = true;
+        let Ok(prepared) = busy_wait(
+            shared.prepare_prompt(text),
+            &shared,
+            &bridge,
+            &mut commands,
+            &mut handles_open,
+        )
+        .await
+        else {
+            return session_ended(&shared, &config.id, "stopped");
+        };
+        let Some(text) = prepared else {
             shared.controls.set_turn_message(None);
             continue;
         };
@@ -991,7 +1412,18 @@ async fn run(
         if root.fit_pending() {
             // The first turn on a model switched to: measure the conversation with it (loading
             // a local model) and compact it if it does not fit, before the message is added.
-            match root.settle_model().await {
+            let Ok(settled) = busy_wait(
+                root.settle_model(),
+                &shared,
+                &bridge,
+                &mut commands,
+                &mut handles_open,
+            )
+            .await
+            else {
+                return session_ended(&shared, &config.id, "stopped");
+            };
+            match settled {
                 Ok(Some(fit)) if fit.compaction.is_some() => {
                     save_messages(
                         &shared,
@@ -1022,7 +1454,18 @@ async fn run(
             }
         } else if auto_compact {
             // Over the budget, older turns are summarised before the new message is added.
-            match root.fit_current().await {
+            let Ok(fitted) = busy_wait(
+                root.fit_current(),
+                &shared,
+                &bridge,
+                &mut commands,
+                &mut handles_open,
+            )
+            .await
+            else {
+                return session_ended(&shared, &config.id, "stopped");
+            };
+            match fitted {
                 Ok(fit) if fit.compaction.is_some() => {
                     save_messages(
                         &shared,
@@ -1041,48 +1484,24 @@ async fn run(
                 ),
             }
         }
-        if let Some(checkpoints) = checkpoints.clone() {
-            let prompt = text.clone();
-            let _ = tokio::task::spawn_blocking(move || checkpoints.before_turn(&prompt)).await;
-        }
+        let snapshot = checkpoints
+            .clone()
+            .map(|checkpoints| shared.snapshot_in_background(checkpoints, text.clone()));
         let recalled = shared.recall(&text);
-        let handles_open = {
+        {
             let turn = root.run_turn_with(text, attachments, recalled);
             tokio::pin!(turn);
-            let mut handles_open = true;
             loop {
                 tokio::select! {
                     _ = &mut turn => break,
-                    command = commands.recv(), if handles_open => match command {
-                        Some(Command::Respond { request_id, decision }) => {
-                            shared.broker.resolve(request_id, decision);
-                        }
-                        Some(Command::Answer { request_id, answers }) => {
-                            shared.questions.resolve(request_id, answers);
-                        }
-                        // Busy: the message waits, or (steering) joins the turn at its next
-                        // safe point.
-                        Some(Command::Message(message)) => shared.inboxes.queue_for_root(message),
-                        // Never mid-turn: the conversation is in use.
-                        Some(Command::SetModel { reply, .. } | Command::Compact { reply }) => {
-                            let _ = reply.send(Err(SwitchError::Busy));
-                        }
-                        // Every handle is gone and the session is stopped: its agents would
-                        // wait forever, so the turn is dropped (a restart reports it as cut off).
-                        None if shared.controls.is_stopped() => {
+                    command = commands.recv(), if handles_open => {
+                        if serve_busy(command, &shared, &bridge, &mut handles_open) {
                             return session_ended(&shared, &config.id, "stopped");
                         }
-                        // Every handle is gone: nobody can answer, so deny what is pending.
-                        None => {
-                            handles_open = false;
-                            shared.broker.deny_all();
-                            shared.questions.close();
-                        }
-                    },
+                    }
                 }
             }
-            handles_open
-        };
+        }
         shared.controls.set_turn_message(None);
         save_messages(
             &shared,
@@ -1092,6 +1511,11 @@ async fn run(
             false,
         );
         if let Some(checkpoints) = checkpoints.clone() {
+            // What the turn changed is found against the files as they were: after they are
+            // recorded, even for a turn that ended before the checkpoint was done.
+            if let Some(snapshot) = snapshot {
+                let _ = snapshot.await;
+            }
             let _ = tokio::task::spawn_blocking(move || checkpoints.after_turn()).await;
         }
         shared.observe_in(
@@ -1106,9 +1530,151 @@ async fn run(
     }
 }
 
+/// Answers one command that arrives while the session is busy (before a turn or during one).
+/// Returns whether the session must end (every handle is gone and it is stopped).
+fn serve_busy(
+    command: Option<Command>,
+    shared: &Shared,
+    bridge: &BridgeResults,
+    handles_open: &mut bool,
+) -> bool {
+    match command {
+        Some(Command::Respond {
+            request_id,
+            decision,
+        }) => shared.broker.resolve(request_id, decision),
+        Some(Command::Answer {
+            request_id,
+            answers,
+        }) => shared.questions.resolve(request_id, answers),
+        // Busy: the message waits, or (steering) joins the turn at its next safe point.
+        Some(Command::Message(message)) => shared.inboxes.queue_for_root(message),
+        // Never while busy: the conversation is in use. Answered at once, so a picker never
+        // waits on a turn (or the model call before it) that is stuck.
+        Some(Command::SetModel { reply, .. } | Command::Compact { reply }) => {
+            let _ = reply.send(Err(SwitchError::Busy));
+        }
+        Some(Command::RunTool(run)) => bridge.finish(
+            &run.id,
+            false,
+            "error: the session is running a turn; call the tool again when it ends".into(),
+        ),
+        // Every handle is gone and the session is stopped: its agents would wait forever, so
+        // the turn is dropped (a restart reports it as cut off).
+        None if shared.controls.is_stopped() => return true,
+        // Every handle is gone: nobody can answer, so deny what is pending.
+        None => {
+            *handles_open = false;
+            shared.broker.deny_all();
+            shared.questions.close();
+        }
+    }
+    false
+}
+
+/// Runs `work` while answering the session's commands as [`serve_busy`] does. `Err` when the
+/// session must end.
+async fn busy_wait<T>(
+    work: impl std::future::Future<Output = T>,
+    shared: &Shared,
+    bridge: &BridgeResults,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+    handles_open: &mut bool,
+) -> Result<T, ()> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            output = &mut work => return Ok(output),
+            command = commands.recv(), if *handles_open => {
+                if serve_busy(command, shared, bridge, handles_open) {
+                    return Err(());
+                }
+            }
+        }
+    }
+}
+
+/// Runs bridged tool calls one after another, starting with `first`, answering the commands
+/// that arrive meanwhile (a permission answer reaches the call that asked). Returns whether a
+/// handle to the session is still open.
+async fn run_bridged_calls(
+    root: &mut Agent,
+    shared: &Arc<Shared>,
+    bridge: &BridgeResults,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+    first: BridgedRun,
+) -> bool {
+    let mut waiting = std::collections::VecDeque::from([first]);
+    let mut open = true;
+    let mut stop = shared.controls.stop_signal();
+    while let Some(run) = waiting.pop_front() {
+        if shared.controls.is_stopped() {
+            bridge.finish(
+                &run.id,
+                false,
+                "error: the session is stopped; resume it before calling tools".into(),
+            );
+            continue;
+        }
+        let (ok, output) = {
+            let work = root.run_bridged(&run.id, &run.name, &run.arguments);
+            tokio::pin!(work);
+            loop {
+                tokio::select! {
+                    done = &mut work => break done,
+                    // The user stopped the session: a call waiting for an answer is refused and
+                    // the call ends here.
+                    _ = stop.changed() => {
+                        if *stop.borrow_and_update() {
+                            shared.broker.deny_all();
+                            break (
+                                false,
+                                "error: the session was stopped while this call ran".to_string(),
+                            );
+                        }
+                    }
+                    command = commands.recv(), if open => match command {
+                        Some(Command::Respond { request_id, decision }) => {
+                            shared.broker.resolve(request_id, decision);
+                        }
+                        Some(Command::Answer { request_id, answers }) => {
+                            shared.questions.resolve(request_id, answers);
+                        }
+                        Some(Command::Message(message)) => shared.inboxes.queue_for_root(message),
+                        Some(Command::RunTool(next)) => {
+                            if waiting.len() < crate::bridge::MAX_PENDING {
+                                waiting.push_back(next);
+                            } else {
+                                bridge.finish(
+                                    &next.id,
+                                    false,
+                                    "error: too many bridged calls are waiting".into(),
+                                );
+                            }
+                        }
+                        Some(Command::SetModel { reply, .. } | Command::Compact { reply }) => {
+                            let _ = reply.send(Err(SwitchError::Busy));
+                        }
+                        // Every handle is gone: nobody can answer, so deny what is pending.
+                        None => {
+                            open = false;
+                            shared.broker.deny_all();
+                            shared.questions.close();
+                        }
+                    },
+                }
+            }
+        };
+        root.end_bridged();
+        bridge.finish(&run.id, ok, output);
+    }
+    open
+}
+
 /// Starts the `session.end` hooks as the session's task finishes: `reason` is `closed` (every
 /// handle was dropped) or `stopped`. They run detached, so ending never waits for them.
 fn session_ended(shared: &Shared, session_id: &str, reason: &str) {
+    crate::knowledge::session_closed(shared);
     shared.observe_in(
         &shared.workspace,
         HookEvent::SessionEnd,
@@ -1127,6 +1693,7 @@ async fn wait_for_model(
     shared: &Arc<Shared>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
     model: &Mutex<Option<String>>,
+    bridge: &BridgeResults,
 ) -> Option<Agent> {
     let needs_model = |needs: bool| {
         if let Some(event) = shared.controls.set_needs_model(needs) {
@@ -1174,6 +1741,11 @@ async fn wait_for_model(
             Command::Compact { reply } => {
                 let _ = reply.send(Err(SwitchError::NoModel));
             }
+            Command::RunTool(run) => bridge.finish(
+                &run.id,
+                false,
+                "error: this session has no model yet, so it cannot run tools".into(),
+            ),
         }
     }
 }
@@ -1187,16 +1759,132 @@ pub(crate) struct Emitter {
     events: broadcast::Sender<AgentEvent>,
     controls: Arc<Controls>,
     agents: Arc<AgentStore>,
+    /// Masks Imperium keys before an event is journaled, kept or sent.
+    mask: Mutex<KeyMask>,
+}
+
+/// Masks Imperium Cloud keys (`imk_live_…`, `imk_test_…`) in every event a session records, so a
+/// key never reaches the journal (and so an export or a resumed session), the history or a
+/// client, `permission_requested` included. A streamed reply can split a
+/// key across two `text_delta`s (or `thinking_delta`s), so each agent's stream is passed through
+/// a [`StreamRedactor`], which holds back a tail that could still grow into a key until the next
+/// piece, or until another event of that agent ends the stream. A status change does not end
+/// it: it can come between two pieces of one reply.
+#[derive(Debug, Default)]
+struct KeyMask {
+    streams: HashMap<String, Streams>,
+}
+
+#[derive(Debug, Default)]
+struct Streams {
+    text: StreamRedactor,
+    thinking: StreamRedactor,
+    thinking_at: Option<u64>,
+}
+
+impl Streams {
+    fn flush_text(&mut self, agent_id: &str, out: &mut Vec<AgentEvent>) {
+        let text = self.text.finish();
+        if !text.is_empty() {
+            out.push(AgentEvent {
+                agent_id: agent_id.to_string(),
+                event: SessionEvent::TextDelta { text },
+            });
+        }
+    }
+
+    fn flush_thinking(&mut self, agent_id: &str, out: &mut Vec<AgentEvent>) {
+        let text = self.thinking.finish();
+        if !text.is_empty() {
+            out.push(AgentEvent {
+                agent_id: agent_id.to_string(),
+                event: SessionEvent::ThinkingDelta {
+                    text,
+                    at_ms: self.thinking_at,
+                },
+            });
+        }
+    }
+}
+
+impl KeyMask {
+    /// The events to record in place of `event`: none (a piece held back), one, or a held tail
+    /// followed by the event.
+    fn mask(&mut self, event: AgentEvent) -> Vec<AgentEvent> {
+        let AgentEvent { agent_id, event } = event;
+        let mut out = Vec::new();
+        let streams = self.streams.entry(agent_id.clone()).or_default();
+        match event {
+            SessionEvent::TextDelta { text } => {
+                streams.flush_thinking(&agent_id, &mut out);
+                let text = streams.text.push(&text);
+                if !text.is_empty() {
+                    out.push(AgentEvent {
+                        agent_id: agent_id.clone(),
+                        event: SessionEvent::TextDelta { text },
+                    });
+                }
+            }
+            SessionEvent::ThinkingDelta { text, at_ms } => {
+                streams.flush_text(&agent_id, &mut out);
+                streams.thinking_at = at_ms;
+                let text = streams.thinking.push(&text);
+                if !text.is_empty() {
+                    out.push(AgentEvent {
+                        agent_id: agent_id.clone(),
+                        event: SessionEvent::ThinkingDelta { text, at_ms },
+                    });
+                }
+            }
+            event @ SessionEvent::StatusChanged { .. } => out.push(AgentEvent {
+                agent_id: agent_id.clone(),
+                event: masked(event),
+            }),
+            event => {
+                streams.flush_text(&agent_id, &mut out);
+                streams.flush_thinking(&agent_id, &mut out);
+                out.push(AgentEvent {
+                    agent_id: agent_id.clone(),
+                    event: masked(event),
+                });
+            }
+        }
+        if !streams.text.is_holding() && !streams.thinking.is_holding() {
+            self.streams.remove(&agent_id);
+        }
+        out
+    }
+}
+
+/// `event` with every key in its text masked ([`imperium_cloud_api::key::redact`] over its JSON
+/// form, which keeps the JSON valid: a key is base62 inside one string).
+fn masked(event: SessionEvent) -> SessionEvent {
+    let Ok(text) = serde_json::to_string(&event) else {
+        return event;
+    };
+    match imperium_cloud_api::key::redact(&text) {
+        std::borrow::Cow::Borrowed(_) => event,
+        std::borrow::Cow::Owned(masked) => {
+            serde_json::from_str(&masked).unwrap_or_else(|_| SessionEvent::Notice {
+                message: "An event that held an Imperium key was withheld.".into(),
+            })
+        }
+    }
 }
 
 impl Emitter {
+    /// Reads the events recorded so far.
+    pub(crate) fn with_history<R>(&self, read: impl FnOnce(&[AgentEvent]) -> R) -> R {
+        read(&self.history.lock())
+    }
+
     /// How many events the session has recorded.
-    pub fn event_count(&self) -> usize {
+    pub(crate) fn event_count(&self) -> usize {
         self.history.lock().len()
     }
 
     /// Records and broadcasts an event, followed by a status change it causes.
-    pub fn emit(&self, agent_id: &str, event: SessionEvent) {
+    pub(crate) fn emit(&self, agent_id: &str, event: SessionEvent) {
         let event = AgentEvent {
             agent_id: agent_id.to_string(),
             event,
@@ -1209,7 +1897,7 @@ impl Emitter {
     }
 
     /// Records and broadcasts an event without updating the status from it.
-    pub fn emit_raw(&self, agent_id: &str, event: SessionEvent) {
+    pub(crate) fn emit_raw(&self, agent_id: &str, event: SessionEvent) {
         self.record(AgentEvent {
             agent_id: agent_id.to_string(),
             event,
@@ -1217,6 +1905,14 @@ impl Emitter {
     }
 
     fn record(&self, event: AgentEvent) {
+        // Under the mask's lock, so an agent's held piece and what follows it keep their order.
+        let mut mask = lock(&self.mask);
+        for event in mask.mask(event) {
+            self.record_masked(event);
+        }
+    }
+
+    fn record_masked(&self, event: AgentEvent) {
         if let Err(error) = lock(&self.journal).record(&event) {
             tracing::warn!(session = %self.session_id, %error, "could not write the session journal");
         }
@@ -1240,7 +1936,7 @@ pub(crate) struct PermissionBroker {
 
 impl PermissionBroker {
     /// Registers a request; the receiver resolves with the user's answer.
-    pub fn request(&self) -> (u64, oneshot::Receiver<PermissionDecision>) {
+    pub(crate) fn request(&self) -> (u64, oneshot::Receiver<PermissionDecision>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (answer, receiver) = oneshot::channel();
         let mut pending = lock(&self.pending);
@@ -1255,6 +1951,14 @@ impl PermissionBroker {
     fn resolve(&self, id: u64, decision: PermissionDecision) {
         if let Some(answer) = lock(&self.pending).remove(&id) {
             let _ = answer.send(decision);
+        }
+    }
+
+    /// Denies the requests pending now; later ones are asked as usual.
+    fn deny_pending(&self) {
+        let mut pending = lock(&self.pending);
+        for (_, answer) in pending.drain() {
+            let _ = answer.send(PermissionDecision::Deny);
         }
     }
 
@@ -1279,7 +1983,7 @@ pub(crate) struct QuestionBroker {
 impl QuestionBroker {
     /// Registers a batch; the receiver resolves with the answers, or errors when nobody can
     /// answer any more.
-    pub fn request(&self) -> (u64, oneshot::Receiver<Vec<String>>) {
+    pub(crate) fn request(&self) -> (u64, oneshot::Receiver<Vec<String>>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (answer, receiver) = oneshot::channel();
         let mut pending = lock(&self.pending);
@@ -1296,7 +2000,7 @@ impl QuestionBroker {
     }
 
     /// Forgets a batch nobody answered in time.
-    pub fn cancel(&self, id: u64) {
+    pub(crate) fn cancel(&self, id: u64) {
         lock(&self.pending).remove(&id);
     }
 
@@ -1353,6 +2057,29 @@ impl Shared {
             .await
     }
 
+    /// [`Shared::hook_in`] for `tool.before` and `prompt.submit`, which may rewrite what they
+    /// see ([`imperium_extensions::Hooks::run_rewriting`]). The caller checks a rewrite again.
+    pub(crate) async fn hook_rewriting_in(
+        &self,
+        workspace: &Workspace,
+        event: HookEvent,
+        tool: Option<&str>,
+        payload: serde_json::Value,
+    ) -> imperium_extensions::Rewriting {
+        if self.extensions.hooks.is_empty() {
+            return imperium_extensions::Rewriting {
+                verdict: Verdict::Allow,
+                updated_input: None,
+                updated_prompt: None,
+                updated_output: None,
+            };
+        }
+        self.extensions
+            .hooks
+            .run_rewriting(event, tool, &payload, &workspace.local_dir())
+            .await
+    }
+
     /// Starts the hooks of an observer-only event (`turn.start`, `turn.end`, `session.end`,
     /// `permission.requested`) without waiting for them: they run in their own task, capped at
     /// [`OBSERVER_CAP`] in all, so a slow hook or endpoint never holds up a turn, an approval
@@ -1392,11 +2119,27 @@ impl Shared {
             }
             None => text,
         };
-        match self
-            .hook(HookEvent::PromptSubmit, None, json!({"prompt": text}))
-            .await
-        {
-            Verdict::Allow => Some(text),
+        let outcome = self
+            .hook_rewriting_in(
+                &self.workspace,
+                HookEvent::PromptSubmit,
+                None,
+                json!({"prompt": text}),
+            )
+            .await;
+        match outcome.verdict {
+            Verdict::Allow => match outcome.updated_prompt {
+                Some(new) if new != text => {
+                    // The user sees both: what they wrote, and what the model will read.
+                    notice(format!(
+                        "A hook rewrote your message.\nBefore: {}\nAfter: {}",
+                        crate::agent::shown(&text),
+                        crate::agent::shown(&new)
+                    ));
+                    Some(new)
+                }
+                _ => Some(text),
+            },
             Verdict::Block(reason) => {
                 notice(format!("A hook blocked this message: {reason}"));
                 None
@@ -1471,7 +2214,7 @@ fn save_messages(
     shared: &Shared,
     journal: &std::path::Path,
     path: &std::path::Path,
-    messages: &[imperium_models::ChatMessage],
+    messages: &[imperium_api::ChatMessage],
     compacted: bool,
 ) {
     shared.agents.save_conversation(ROOT_AGENT, messages);
@@ -1529,6 +2272,115 @@ impl Emitter {
 mod tests {
     use super::*;
     use imperium_protocol::session::TokenCountMethod;
+
+    /// A valid-looking test key (the redaction matches the shape, not the checksum).
+    const KEY: &str = "imk_test_aB3dE5gH7jK9mN1pQ3sT5vW7yZ012345abcdef";
+
+    fn at(agent: &str, event: SessionEvent) -> AgentEvent {
+        AgentEvent {
+            agent_id: agent.into(),
+            event,
+        }
+    }
+
+    fn shown(events: &[AgentEvent]) -> String {
+        serde_json::to_string(events).unwrap()
+    }
+
+    /// A key split across two text pieces, with a status change between them, comes out
+    /// masked; the text around it is whole, and another agent's stream is not held up.
+    #[test]
+    fn a_key_streamed_in_pieces_never_reaches_the_record() {
+        let mut mask = KeyMask::default();
+        let mut out = Vec::new();
+        let (head, tail) = KEY.split_at(20);
+        out.extend(mask.mask(at(
+            ROOT_AGENT,
+            SessionEvent::TextDelta {
+                text: format!("your key is {head}"),
+            },
+        )));
+        out.extend(mask.mask(at(
+            ROOT_AGENT,
+            SessionEvent::StatusChanged {
+                status: SessionStatus::Working,
+                detail: None,
+            },
+        )));
+        out.extend(mask.mask(at(
+            "t1",
+            SessionEvent::TextDelta {
+                text: "other agent".into(),
+            },
+        )));
+        out.extend(mask.mask(at(
+            ROOT_AGENT,
+            SessionEvent::TextDelta {
+                text: format!("{tail}, keep it safe"),
+            },
+        )));
+        out.extend(mask.mask(at(
+            ROOT_AGENT,
+            SessionEvent::TurnCompleted {
+                usage: Default::default(),
+                cost_usd: None,
+                steps: 1,
+            },
+        )));
+        let text = shown(&out);
+        assert!(!text.contains(&KEY[9..20]), "{text}");
+        assert!(!text.contains(&KEY[20..40]), "{text}");
+        let reply: String = out
+            .iter()
+            .filter(|event| event.agent_id == ROOT_AGENT)
+            .filter_map(|event| match &event.event {
+                SessionEvent::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reply, "your key is imk_test_...cdef, keep it safe");
+        assert!(text.contains("other agent"));
+        assert!(mask.streams.is_empty());
+    }
+
+    /// A key in a tool's arguments, its output, a permission question or an error is masked in
+    /// the recorded event.
+    #[test]
+    fn a_key_in_any_event_is_masked() {
+        let mut mask = KeyMask::default();
+        let events = [
+            SessionEvent::ToolStarted {
+                call_id: "c".into(),
+                tool: "run_command".into(),
+                summary: format!("curl -H 'Authorization: Bearer {KEY}'"),
+                arguments: Some(format!("{{\"command\":\"echo {KEY}\"}}")),
+            },
+            SessionEvent::PermissionRequested {
+                request_id: 1,
+                tool: "run_command".into(),
+                summary: format!("echo {KEY}"),
+                suggested_rule: None,
+                user_only: None,
+            },
+            SessionEvent::ToolFinished {
+                call_id: "c".into(),
+                ok: true,
+                output: KEY.into(),
+                tool: None,
+                duration_ms: None,
+            },
+            SessionEvent::TurnFailed {
+                message: format!("401 for {KEY}"),
+            },
+        ];
+        for event in events {
+            let out = mask.mask(at(ROOT_AGENT, event));
+            assert_eq!(out.len(), 1);
+            let text = shown(&out);
+            assert!(!text.contains(&KEY[9..30]), "{text}");
+            assert!(text.contains("imk_test_...cdef"), "{text}");
+        }
+    }
 
     fn compacted(agent: &str, kept_context: bool) -> AgentEvent {
         AgentEvent {

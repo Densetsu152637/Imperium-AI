@@ -4,16 +4,22 @@
 //! The catalogue of servers to browse is data: `catalog/connectors.json`, built in, extended or
 //! overridden by id from `<config>/connectors.json`.
 
+use imperium_api::time::unix_ms;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use imperium_config::{McpServerSettings, Paths, SecretName, SecretRef, SetError, Settings};
-use imperium_mcp::McpServers;
+use imperium_config::{
+    McpServerSettings, Paths, SecretName, SecretRef, SecretStore, SetError, Settings,
+};
+use imperium_mcp::oauth::{CredentialStore, OAuthSource};
+use imperium_mcp::{McpServers, NEEDS_SIGN_IN};
 use imperium_protocol::jsonrpc::{ErrorObject, codes};
 use imperium_protocol::methods::{
-    CatalogServer, McpCatalogResult, McpInstallParams, McpListResult, McpRemoveParams,
+    AgentFileInfo, CatalogServer, McpCatalogResult, McpInstallParams, McpListResult,
+    McpLoginParams, McpLoginResult, McpLogoutParams, McpLogoutResult, McpRemoveParams,
     McpRemoveResult, McpSaveParams, McpSaveResult, McpServerConfig, McpServerInfo,
     McpSetEnabledParams, McpStatus, McpTestParams, PluginInfo, SkillInfo,
 };
@@ -27,9 +33,29 @@ const BUILT_IN: &str = include_str!("../catalog/connectors.json");
 /// How long a connection test may take, including a first `npx` or `uvx` download.
 const TEST_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// The last test result for each server, by name.
+/// A sign-in waiting for the user's browser.
+#[derive(Debug)]
+struct SignIn {
+    id: u64,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// The last test result for each server, by name, and the OAuth sign-ins in progress.
 #[derive(Debug, Default)]
-pub struct StatusCache(Mutex<HashMap<String, McpStatus>>);
+pub struct StatusCache {
+    statuses: Mutex<HashMap<String, McpStatus>>,
+    sign_ins: Mutex<HashMap<String, SignIn>>,
+    next_sign_in: AtomicU64,
+    /// One token source per server for the life of the daemon, so a refresh in one session
+    /// cannot race a refresh in another over a rotating refresh token.
+    sources: Mutex<HashMap<String, Arc<OAuthSource>>>,
+    /// Whether a server has a sign-in stored, kept for a few seconds: the list is polled while a
+    /// sign-in waits and each answer would otherwise read the keychain several times per server.
+    signed_in: Mutex<HashMap<String, (std::time::Instant, bool)>>,
+}
+
+/// How long a "signed in" answer for `mcp.list` is reused.
+const SIGNED_IN_TTL: Duration = Duration::from_secs(5);
 
 impl StatusCache {
     fn get(&self, name: &str) -> Option<McpStatus> {
@@ -45,15 +71,107 @@ impl StatusCache {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, McpStatus>> {
-        self.0
+        self.statuses
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn sign_ins(&self) -> std::sync::MutexGuard<'_, HashMap<String, SignIn>> {
+        self.sign_ins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The shared token source of `name`.
+    pub(crate) fn oauth_source(
+        &self,
+        name: &str,
+        secrets: &Arc<dyn SecretStore>,
+    ) -> Arc<OAuthSource> {
+        let mut sources = self
+            .sources
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(sources.entry(name.to_string()).or_insert_with(|| {
+            let store: Arc<dyn CredentialStore> =
+                Arc::new(crate::mcp::KeychainCredentials(Arc::clone(secrets)));
+            Arc::new(OAuthSource::new(name, store))
+        }))
+    }
+
+    fn drop_source(&self, name: &str) {
+        self.sources
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(name);
+    }
+
+    /// `check()`'s answer for `name`, reused for [`SIGNED_IN_TTL`].
+    fn signed_in(&self, name: &str, check: impl FnOnce() -> bool) -> bool {
+        let mut cache = self
+            .signed_in
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((at, answer)) = cache.get(name)
+            && at.elapsed() < SIGNED_IN_TTL
+        {
+            return *answer;
+        }
+        let answer = check();
+        cache.insert(name.to_string(), (std::time::Instant::now(), answer));
+        answer
+    }
+
+    fn forget_signed_in(&self, name: &str) {
+        self.signed_in
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(name);
+    }
+
+    fn signing_in(&self, name: &str) -> bool {
+        self.sign_ins().contains_key(name)
+    }
+
+    /// Runs `work` (a sign-in waiting for the browser) as the server's sign-in, replacing and
+    /// cancelling an earlier one. `work` is given the id to pass to [`StatusCache::end_sign_in`].
+    fn start_sign_in<F>(&self, name: &str, work: impl FnOnce(u64) -> F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let id = self.next_sign_in.fetch_add(1, Ordering::Relaxed);
+        // The map stays locked until the task is registered, so a task that ends at once finds
+        // its own entry to remove.
+        let mut sign_ins = self.sign_ins();
+        let task = tokio::spawn(work(id));
+        if let Some(replaced) = sign_ins.insert(name.to_string(), SignIn { id, task }) {
+            replaced.task.abort();
+        }
+    }
+
+    /// Removes the sign-in `id` of `name`, unless another has replaced it.
+    fn end_sign_in(&self, name: &str, id: u64) {
+        let mut sign_ins = self.sign_ins();
+        if sign_ins.get(name).is_some_and(|current| current.id == id) {
+            sign_ins.remove(name);
+        }
+    }
+
+    /// Cancels a sign-in waiting for the browser; whether there was one.
+    fn cancel_sign_in(&self, name: &str) -> bool {
+        match self.sign_ins().remove(name) {
+            Some(sign_in) => {
+                sign_in.task.abort();
+                true
+            }
+            None => false,
+        }
     }
 }
 
 /// The settings in the user's config file now (with the environment, no project), or `None`
 /// when there is no user file or it does not load.
-pub fn saved_settings(paths: &Paths) -> Option<Settings> {
+pub(crate) fn saved_settings(paths: &Paths) -> Option<Settings> {
     if !paths.user_config_file().exists() {
         return None;
     }
@@ -80,18 +198,10 @@ fn set_error(error: SetError) -> ErrorObject {
     ErrorObject::new(code, error.to_string())
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        })
-}
-
 // ---- mcp.list ----
 
 /// `mcp.list`.
-pub fn list(state: &DaemonState) -> McpListResult {
+pub(crate) fn list(state: &DaemonState) -> McpListResult {
     let mut problems = Vec::new();
     let settings = current(state).unwrap_or_else(|error| {
         problems.push(error.message);
@@ -107,8 +217,11 @@ pub fn list(state: &DaemonState) -> McpListResult {
     let config_dir = state.paths().config_dir();
     let mut plugin_dirs = vec![config_dir.join("plugins")];
     plugin_dirs.extend(settings.extensions.plugin_dirs.iter().cloned());
-    let (plugins, mut plugin_problems) =
-        imperium_extensions::plugins::discover(&plugin_dirs, Duration::from_secs(60));
+    let (plugins, mut plugin_problems) = imperium_extensions::plugins::discover(
+        &plugin_dirs,
+        Duration::from_secs(60),
+        &imperium_extensions::plugins::agent_installed_folders(&plugin_dirs),
+    );
     problems.append(&mut plugin_problems);
 
     let mut skill_dirs = vec![(config_dir.join("skills"), "user".to_string())];
@@ -117,26 +230,70 @@ pub fn list(state: &DaemonState) -> McpListResult {
             .iter()
             .map(|plugin| (plugin.skills_dir(), plugin.origin())),
     );
-    let (skills, mut skill_problems) = imperium_extensions::skills::discover(&skill_dirs);
+    // Skills an agent installed and the user has not approved are not loaded: they are listed
+    // after the others, with why, so the desktop app can offer to approve them.
+    let skill_gate =
+        crate::skill_records::gate(state.paths(), crate::plugin_records::production_verifier());
+    let withheld_dirs: Vec<PathBuf> = skill_gate
+        .withheld
+        .iter()
+        .map(|withheld| withheld.folder.clone())
+        .collect();
+    let (skills, mut skill_problems) =
+        imperium_extensions::skills::discover_gated(&skill_dirs, &withheld_dirs, &skill_gate.agent);
     problems.append(&mut skill_problems);
+    let held: Vec<(imperium_extensions::Skill, String)> = skill_gate
+        .withheld
+        .iter()
+        .filter_map(|withheld| {
+            let (found, _) = imperium_extensions::skills::discover_gated(
+                &[],
+                &[],
+                std::slice::from_ref(&withheld.folder),
+            );
+            found
+                .into_iter()
+                .next()
+                .map(|skill| (skill, withheld.reason.clone()))
+        })
+        .collect();
 
+    // Named agents of plugins and the user (a project's are loaded per session, for trusted
+    // projects only).
+    let agent_folders = agent_folders(&plugins, &settings.extensions.disabled_plugins, config_dir);
+    let (agents, mut agent_problems) = imperium_extensions::agents::discover(&agent_folders);
+    problems.append(&mut agent_problems);
+
+    let gate =
+        crate::plugin_records::gate(state.paths(), crate::plugin_records::production_verifier());
     let plugins = plugins
         .iter()
-        .map(|plugin| PluginInfo {
-            name: plugin.name.clone(),
-            root: plugin.root.display().to_string(),
-            enabled: !settings.extensions.disabled_plugins.contains(&plugin.name),
-            skills: count(&plugin.skills_dir(), |path| path.join("SKILL.md").is_file()),
-            commands: count(&plugin.commands_dir(), |path| {
-                path.extension().is_some_and(|extension| extension == "md")
-            }),
-            hooks: u32::try_from(plugin.hooks.len()).unwrap_or(u32::MAX),
-            servers: plugin
-                .servers
+        .map(|plugin| {
+            let record = crate::plugin_records::record_for(state.paths(), &plugin.root);
+            let withheld = gate
+                .withheld
                 .iter()
-                .map(|server| server.name.clone())
-                .collect(),
-            installed_from: crate::extension_install::read_source(&plugin.root),
+                .find(|withheld| withheld.folder == plugin.root);
+            PluginInfo {
+                id: record.as_ref().and_then(|record| record.id.clone()),
+                origin: record.as_ref().map(|record| record.origin.as_str().into()),
+                withheld: withheld.is_some(),
+                withheld_reason: withheld.map(|withheld| withheld.reason.clone()),
+                name: plugin.name.clone(),
+                root: plugin.root.display().to_string(),
+                enabled: !settings.extensions.disabled_plugins.contains(&plugin.name),
+                skills: count(&plugin.skills_dir(), |path| path.join("SKILL.md").is_file()),
+                commands: count(&plugin.commands_dir(), |path| {
+                    path.extension().is_some_and(|extension| extension == "md")
+                }),
+                hooks: u32::try_from(plugin.hooks.len()).unwrap_or(u32::MAX),
+                servers: plugin
+                    .servers
+                    .iter()
+                    .map(|server| server.name.clone())
+                    .collect(),
+                installed_from: crate::extension_install::read_source(&plugin.root),
+            }
         })
         .collect();
     McpListResult {
@@ -144,17 +301,53 @@ pub fn list(state: &DaemonState) -> McpListResult {
         plugins,
         skills: skills
             .into_iter()
-            .map(|skill| SkillInfo {
+            .map(|skill| (skill, None))
+            .chain(
+                held.into_iter()
+                    .map(|(skill, reason)| (skill, Some(reason))),
+            )
+            .map(|(skill, withheld_reason)| SkillInfo {
                 name: skill.name,
                 description: skill.description,
                 installed_from: crate::extension_install::read_source(&skill.dir),
                 origin: skill.origin,
                 dir: skill.dir.display().to_string(),
+                withheld_reason,
+            })
+            .collect(),
+        agents: agents
+            .into_iter()
+            .map(|agent| AgentFileInfo {
+                name: agent.name,
+                description: agent.description,
+                origin: agent.origin,
+                path: agent.path.display().to_string(),
+                tools: agent.tools,
+                model: agent.model,
             })
             .collect(),
         user_file: state.paths().user_config_file().display().to_string(),
         problems,
     }
+}
+
+/// Where named agents are read from, lowest precedence first: enabled plugins' `agents/`, then the
+/// user's.
+fn agent_folders(
+    plugins: &[imperium_extensions::plugins::Plugin],
+    disabled: &[String],
+    config_dir: &Path,
+) -> Vec<imperium_extensions::AgentFolder> {
+    let mut folders: Vec<imperium_extensions::AgentFolder> = plugins
+        .iter()
+        .filter(|plugin| !disabled.contains(&plugin.name))
+        .map(|plugin| imperium_extensions::AgentFolder::new(plugin.agents_dir(), plugin.origin()))
+        .collect();
+    folders.push(imperium_extensions::AgentFolder::new(
+        config_dir.join("agents"),
+        "user",
+    ));
+    folders
 }
 
 /// Entries of `dir` that `keep` accepts.
@@ -191,16 +384,54 @@ fn info(state: &DaemonState, name: &str, server: &McpServerSettings) -> McpServe
             error: None,
             checked_at: None,
             missing_secrets: Vec::new(),
+            sign_in: None,
         });
     if !server.enabled {
         status.state = "disabled".into();
     }
     status.missing_secrets = missing_secrets;
+    status.sign_in = sign_in_state(state, name, server, &status);
     McpServerInfo {
         name: name.to_string(),
         config: to_wire(server),
         status,
     }
+}
+
+/// Where a remote server's OAuth sign-in stands, or `None` for a server that takes none.
+fn sign_in_state(
+    state: &DaemonState,
+    name: &str,
+    server: &McpServerSettings,
+    status: &McpStatus,
+) -> Option<String> {
+    let url = server.url.as_deref()?;
+    if server.bearer_token.is_some()
+        || server
+            .headers
+            .keys()
+            .any(|header| header.eq_ignore_ascii_case("authorization"))
+    {
+        return None;
+    }
+    if state.connector_status().signing_in(name) {
+        return Some("signing_in".into());
+    }
+    let store = crate::mcp::KeychainCredentials(Arc::clone(state.secrets()));
+    let signed_in = state.connector_status().signed_in(name, || {
+        imperium_mcp::oauth::is_signed_in(&store, name, url)
+    });
+    if signed_in {
+        return Some("signed_in".into());
+    }
+    if status
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains(NEEDS_SIGN_IN))
+    {
+        return Some("needs_sign_in".into());
+    }
+    None
 }
 
 fn to_wire(server: &McpServerSettings) -> McpServerConfig {
@@ -256,14 +487,54 @@ fn from_wire(config: &McpServerConfig) -> Result<McpServerSettings, ErrorObject>
         allow: config.allow.clone(),
         enabled: config.enabled,
         timeout_s: config.timeout_s,
+        // Not a connector form field: `save` keeps what the config file says.
+        sampling: false,
         catalog: blank(&config.catalog),
     })
+}
+
+/// Every secret `server` names (its bearer token and `secret_env`) is its own: an
+/// `mcp.<name>.…` secret, or a reference the saved server already had (one the user wrote in
+/// their own file). Anything else is refused, so a connector saved over the protocol never names
+/// another owner's secret, which its URL or command would carry away; the configuration's own
+/// rule ([`imperium_config::foreign_reference`]) still applies to what is kept.
+fn own_references(
+    name: &str,
+    server: &McpServerSettings,
+    existing: Option<&McpServerSettings>,
+) -> Result<(), ErrorObject> {
+    let references = |server: &McpServerSettings| -> Vec<SecretName> {
+        server
+            .bearer_token
+            .iter()
+            .chain(server.secret_env.values())
+            .map(|reference| reference.secret.clone())
+            .collect()
+    };
+    let had = existing.map(references).unwrap_or_default();
+    for secret in references(server) {
+        if let Some(why) = imperium_config::foreign_reference(
+            imperium_config::SecretUser::Connector(name),
+            &secret,
+        ) {
+            return Err(invalid(why));
+        }
+        if !imperium_config::connector_owns(name, secret.as_str()) && !had.contains(&secret) {
+            return Err(invalid(format!(
+                "{secret} is not {name}'s secret: a connector names only its own secrets, mcp.{name}.…"
+            )));
+        }
+    }
+    Ok(())
 }
 
 // ---- mcp.save, mcp.install, mcp.set_enabled, mcp.remove ----
 
 /// `mcp.save`.
-pub fn save(state: &DaemonState, params: McpSaveParams) -> Result<McpSaveResult, ErrorObject> {
+pub(crate) fn save(
+    state: &DaemonState,
+    params: McpSaveParams,
+) -> Result<McpSaveResult, ErrorObject> {
     if !imperium_config::valid_server_name(&params.name) {
         return Err(invalid(format!(
             "{:?} cannot name a server: use up to {} lowercase letters, digits, '_' or '-'",
@@ -271,17 +542,45 @@ pub fn save(state: &DaemonState, params: McpSaveParams) -> Result<McpSaveResult,
             imperium_config::MAX_SERVER_NAME
         )));
     }
-    let server = from_wire(&params.config)?;
-    if params.create && current(state)?.mcp.servers.contains_key(&params.name) {
+    let mut server = from_wire(&params.config)?;
+    let saved = current(state)?;
+    // `mcp.<name>.…` secrets are matched with `_` and `-` alike, so two servers whose names
+    // differ only there would own each other's secrets.
+    let spelled = |name: &str| name.replace('_', "-");
+    if let Some(other) = saved
+        .mcp
+        .servers
+        .keys()
+        .find(|other| *other != &params.name && spelled(other) == spelled(&params.name))
+    {
+        return Err(invalid(format!(
+            "{:?} cannot name a server: it is {other:?} with '_' and '-' swapped, and the two \
+             would share their secrets",
+            params.name
+        )));
+    }
+    let existing = saved.mcp.servers.get(&params.name).cloned();
+    own_references(&params.name, &server, existing.as_ref())?;
+    if params.create && existing.is_some() {
         return Err(invalid(format!(
             "a connector named {} already exists",
             params.name
         )));
     }
+    // Sampling is set in the config file only; saving from the form keeps it.
+    server.sampling = existing.is_some_and(|existing| existing.sampling);
     // Secrets are stored first, so the saved server never refers to a secret that was refused.
     let mut secrets = Vec::new();
     for (name, value) in &params.secrets {
         let reference = secret_ref(name)?;
+        if !imperium_config::connector_owns(&params.name, name)
+            || imperium_config::reserved_secret(name)
+        {
+            return Err(invalid(format!(
+                "secret {name} is not {server}'s to store: a connector stores only its own secrets, named mcp.{server}.…",
+                server = params.name
+            )));
+        }
         if value.is_empty() {
             return Err(invalid(format!("secret {name} is empty")));
         }
@@ -304,7 +603,7 @@ pub fn save(state: &DaemonState, params: McpSaveParams) -> Result<McpSaveResult,
 }
 
 /// `mcp.install`: a catalogue entry, filled in and saved under a new name.
-pub fn install(
+pub(crate) fn install(
     state: &DaemonState,
     params: McpInstallParams,
 ) -> Result<McpSaveResult, ErrorObject> {
@@ -337,7 +636,7 @@ pub fn install(
 }
 
 /// `mcp.set_enabled`.
-pub fn set_enabled(
+pub(crate) fn set_enabled(
     state: &DaemonState,
     params: McpSetEnabledParams,
 ) -> Result<McpSaveResult, ErrorObject> {
@@ -354,7 +653,7 @@ pub fn set_enabled(
 }
 
 /// `mcp.remove`.
-pub fn remove(
+pub(crate) fn remove(
     state: &DaemonState,
     params: McpRemoveParams,
 ) -> Result<McpRemoveResult, ErrorObject> {
@@ -364,6 +663,32 @@ pub fn remove(
     let Some(secrets) = removed else {
         return Ok(McpRemoveResult { removed: false });
     };
+    // A removed server's sign-in goes with it: its tokens are not kept for a server that is gone.
+    state.connector_status().cancel_sign_in(&params.name);
+    let source = state
+        .connector_status()
+        .oauth_source(&params.name, state.secrets());
+    state.connector_status().drop_source(&params.name);
+    state.connector_status().forget_signed_in(&params.name);
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        // Under the source's refresh lock, so a refresh in flight cannot store tokens for a
+        // server that is gone; then the token is revoked where the authorization server allows.
+        let name = params.name.clone();
+        runtime.spawn(async move {
+            match source.forget_for_removal().await {
+                Ok(Some(revocation)) => revocation.send().await,
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(server = %name, %error, "could not delete a connector's sign-in");
+                }
+            }
+        });
+    } else {
+        let store = crate::mcp::KeychainCredentials(Arc::clone(state.secrets()));
+        if let Err(error) = imperium_mcp::oauth::forget_for_removal(&store, &params.name) {
+            tracing::warn!(server = %params.name, %error, "could not delete a connector's sign-in");
+        }
+    }
     if params.forget_secrets {
         for reference in secrets {
             if let Err(error) = state.secrets().delete(&reference.secret) {
@@ -378,7 +703,7 @@ pub fn remove(
 // ---- mcp.test ----
 
 /// `mcp.test`: connects to the server as a session would, lists its tools, then stops it.
-pub async fn test(
+pub(crate) async fn test(
     state: Arc<DaemonState>,
     params: McpTestParams,
 ) -> Result<McpStatus, ErrorObject> {
@@ -395,7 +720,17 @@ pub async fn test(
         let outcome = match spec {
             Err(reason) => Err(reason),
             Ok(spec) => {
-                match tokio::time::timeout(TEST_TIMEOUT, McpServers::connect(vec![spec])).await {
+                let auths = crate::mcp::oauth_sources(
+                    std::slice::from_ref(&spec),
+                    state.secrets(),
+                    state.connector_status(),
+                );
+                match tokio::time::timeout(
+                    TEST_TIMEOUT,
+                    McpServers::connect_with(vec![spec], auths),
+                )
+                .await
+                {
                     Err(_) => Err(format!(
                         "no answer within {} seconds",
                         TEST_TIMEOUT.as_secs()
@@ -412,20 +747,133 @@ pub async fn test(
                 state: "connected".into(),
                 tools,
                 error: None,
-                checked_at: Some(now_ms()),
+                checked_at: Some(unix_ms()),
                 missing_secrets: Vec::new(),
+                sign_in: None,
             },
             Err(error) => McpStatus {
                 state: "error".into(),
                 tools: Vec::new(),
                 error: Some(error),
-                checked_at: Some(now_ms()),
+                checked_at: Some(unix_ms()),
                 missing_secrets: Vec::new(),
+                sign_in: None,
             },
         };
         state.connector_status().set(&params.name, status);
         Ok(info(&state, &params.name, server).status)
     }
+}
+
+// ---- mcp.login, mcp.logout ----
+
+/// The URL of a server that can be signed in to: a remote server of the user's config without a
+/// token of its own.
+fn sign_in_url(state: &DaemonState, name: &str) -> Result<String, ErrorObject> {
+    let settings = current(state)?;
+    let server = settings
+        .mcp
+        .servers
+        .get(name)
+        .ok_or_else(|| invalid(format!("no connector named {name}")))?;
+    let Some(url) = server.url.clone() else {
+        return Err(invalid(format!(
+            "{name} is a local command; only remote servers take a sign-in"
+        )));
+    };
+    if server.bearer_token.is_some()
+        || server
+            .headers
+            .keys()
+            .any(|header| header.eq_ignore_ascii_case("authorization"))
+    {
+        return Err(invalid(format!(
+            "{name} sends a fixed token or Authorization header; remove it to sign in with OAuth"
+        )));
+    }
+    if !imperium_config::valid_server_name(name) {
+        return Err(invalid(format!("{name} cannot be signed in to")));
+    }
+    Ok(url)
+}
+
+/// `mcp.login`: discovers the server's authorization server, registers Imperium, listens on
+/// `127.0.0.1` for the redirect, and returns the URL for the user to open in their own browser.
+/// The sign-in then finishes in the background; it shows as `signing_in` until it ends.
+pub(crate) async fn login(
+    state: Arc<DaemonState>,
+    params: McpLoginParams,
+) -> Result<McpLoginResult, ErrorObject> {
+    let url = sign_in_url(&state, &params.name)?;
+    let store: Arc<dyn CredentialStore> =
+        Arc::new(crate::mcp::KeychainCredentials(Arc::clone(state.secrets())));
+    let pending = imperium_mcp::oauth::begin(&params.name, &url, store)
+        .await
+        .map_err(|error| ErrorObject::new(codes::INTERNAL_ERROR, error.to_string()))?;
+    let authorization_url = pending.authorization_url().to_string();
+    let name = params.name;
+    let task_name = name.clone();
+    let background = Arc::clone(&state);
+    state
+        .connector_status()
+        .start_sign_in(&name, move |id| async move {
+            let status = background.connector_status();
+            match pending.finish().await {
+                Ok(()) => {
+                    tracing::info!(server = %task_name, "signed in to an MCP server");
+                    // Whatever the shared source kept in memory is older than this sign-in.
+                    status
+                        .oauth_source(&task_name, background.secrets())
+                        .reset()
+                        .await;
+                    status.forget(&task_name);
+                    status.forget_signed_in(&task_name);
+                }
+                Err(error) => {
+                    tracing::info!(server = %task_name, %error, "an MCP sign-in did not finish");
+                    status.set(
+                        &task_name,
+                        McpStatus {
+                            state: "error".into(),
+                            tools: Vec::new(),
+                            error: Some(format!("sign-in failed: {error}")),
+                            checked_at: Some(unix_ms()),
+                            missing_secrets: Vec::new(),
+                            sign_in: None,
+                        },
+                    );
+                }
+            }
+            status.forget_signed_in(&task_name);
+            status.end_sign_in(&task_name, id);
+        });
+    Ok(McpLoginResult { authorization_url })
+}
+
+/// `mcp.logout`: revokes the server's token where it offers revocation, forgets the sign-in,
+/// and cancels one that is still waiting for the browser.
+pub(crate) async fn logout(
+    state: Arc<DaemonState>,
+    params: McpLogoutParams,
+) -> Result<McpLogoutResult, ErrorObject> {
+    if !imperium_config::valid_server_name(&params.name) {
+        return Err(invalid(format!("{:?} is not a server name", params.name)));
+    }
+    let cancelled = state.connector_status().cancel_sign_in(&params.name);
+    // The same source the sessions use, so a refresh in progress finishes before the tokens go.
+    let source = state
+        .connector_status()
+        .oauth_source(&params.name, state.secrets());
+    let signed_out = source
+        .logout()
+        .await
+        .map_err(|error| ErrorObject::new(codes::INTERNAL_ERROR, error.to_string()))?;
+    state.connector_status().forget(&params.name);
+    state.connector_status().forget_signed_in(&params.name);
+    tracing::info!(server = %params.name, "signed out of an MCP server");
+    Ok(McpLogoutResult {
+        signed_out: signed_out || cancelled,
+    })
 }
 
 // ---- mcp.catalog ----
@@ -436,7 +884,7 @@ struct CatalogFile {
 }
 
 /// `mcp.catalog`: the built-in entries, then the user's file (same id replaces, new ids add).
-pub fn catalog(state: &DaemonState) -> McpCatalogResult {
+pub(crate) fn catalog(state: &DaemonState) -> McpCatalogResult {
     let file = state.paths().config_dir().join("connectors.json");
     let mut problems = Vec::new();
     let mut entries = serde_json::from_str::<CatalogFile>(BUILT_IN)
@@ -607,6 +1055,32 @@ mod tests {
     }
 
     #[test]
+    fn agents_of_disabled_plugins_are_not_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["on", "off"] {
+            let root = dir.path().join(name);
+            std::fs::create_dir_all(root.join(".claude-plugin")).unwrap();
+            std::fs::write(
+                root.join(".claude-plugin/plugin.json"),
+                format!(r#"{{"name": "{name}"}}"#),
+            )
+            .unwrap();
+        }
+        let (plugins, problems) = imperium_extensions::plugins::discover(
+            &[dir.path().to_path_buf()],
+            Duration::from_secs(5),
+            &[],
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        let folders = agent_folders(&plugins, &["off".to_string()], Path::new("config"));
+        let origins: Vec<&str> = folders
+            .iter()
+            .map(|folder| folder.origin.as_str())
+            .collect();
+        assert_eq!(origins, ["plugin:on", "user"]);
+    }
+
+    #[test]
     fn the_built_in_catalogue_is_valid() {
         let entries = built_in();
         assert!(entries.len() >= 8);
@@ -701,5 +1175,43 @@ mod tests {
         assert!(config.env.is_empty());
         let error = expand(get("slack"), "slack", &BTreeMap::new()).unwrap_err();
         assert!(error.contains("required"), "{error}");
+    }
+
+    #[test]
+    fn saving_from_the_form_keeps_the_files_sampling_and_new_servers_start_without_it() {
+        use imperium_config::{Config, Layer};
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Paths::under(home.path()), settings, None);
+        let by_hand = McpServerSettings {
+            command: Some("docs".into()),
+            sampling: true,
+            ..McpServerSettings::default()
+        };
+        imperium_config::save_mcp_server(&Paths::under(home.path()), "docs", &by_hand, []).unwrap();
+        let params = |name: &str, create: bool| McpSaveParams {
+            name: name.into(),
+            config: McpServerConfig {
+                command: Some("docs-v2".into()),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                secret_env: BTreeMap::new(),
+                url: None,
+                headers: BTreeMap::new(),
+                bearer_secret: None,
+                allow: Vec::new(),
+                enabled: true,
+                timeout_s: None,
+                catalog: None,
+            },
+            secrets: BTreeMap::new(),
+            create,
+        };
+        save(&state, params("docs", false)).unwrap();
+        let servers = current(&state).unwrap().mcp.servers;
+        assert_eq!(servers["docs"].command.as_deref(), Some("docs-v2"));
+        assert!(servers["docs"].sampling, "the form does not switch it off");
+        save(&state, params("fresh", true)).unwrap();
+        assert!(!current(&state).unwrap().mcp.servers["fresh"].sampling);
     }
 }

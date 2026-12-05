@@ -2,7 +2,9 @@ use std::fmt;
 use std::time::Instant;
 
 use futures_util::StreamExt;
-use imperium_api::{ChatMessage, Effort, FunctionCall, ToolCall, ToolSpec, Usage};
+use imperium_api::{
+    BillingCurrency, Charged, ChatMessage, Effort, FunctionCall, ToolCall, ToolSpec, Usage,
+};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -143,7 +145,8 @@ pub struct Completion {
     pub usage: Option<Usage>,
     /// When the first generated text arrived, answer or reasoning. A thinking model streams
     /// its reasoning before the answer and counts it in `completion_tokens`, so generation
-    /// speed is measured from here; the reasoning itself is not kept.
+    /// speed is measured from here; the reasoning itself is not kept (it is streamed to the
+    /// caller as [`StreamDelta::Thinking`]).
     pub first_token: Option<Instant>,
     /// Why the reply ended, from the stream's last choice: `stop`, `tool_calls`, or `length`
     /// when it hit `max_tokens`. Absent when the endpoint does not say.
@@ -164,6 +167,48 @@ pub enum ModelError {
     },
     #[error("could not decode the model's stream: {0}")]
     Decode(String),
+    /// The Imperium Cloud gateway refused or failed the call in a way the client reports as it
+    /// is, rather than as an HTTP status to retry.
+    #[error("{}", .0.message)]
+    Cloud(CloudFailure),
+}
+
+/// What kind of refusal or failure the Imperium Cloud gateway gave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudFailureKind {
+    /// `401`: the key was revoked or is unknown; sign in again. Never retried.
+    KeyRevoked,
+    /// `402`: the balance or a cloud cap is used up. A budget stop: never retried, never
+    /// escalated to another paid model.
+    BudgetStop,
+    /// `403` (a weaker data policy than the account default) or `451` (no route meets the
+    /// request's data policy or region). Reported, never retried with a weaker policy.
+    PolicyRefused,
+    /// A `409` for an id still in flight did not resolve within the allowed time: the result is
+    /// lost and the charge, if any, is booked later by the usage reconciliation.
+    ResultLost,
+    /// The call was refused before anything was sent (no key, a malformed key, a changed host).
+    NotSent,
+    /// A `409` for an id the gateway had already run and charged: the first attempt's result was
+    /// lost. The caller books the charge (known, or unknown when `charged` is `None`), checks its
+    /// budgets again and may make the call once more, which gets a new id.
+    ChargedConflict,
+    /// The gateway failed after the stream began (or answered something unusable): charged.
+    Failed,
+}
+
+/// A gateway answer the client reports as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudFailure {
+    pub kind: CloudFailureKind,
+    /// A sentence for the user.
+    pub message: String,
+    /// What the gateway charged for the calls that ended in this failure (a `request_charged`
+    /// conflict, or a stream that failed after it began), to be booked.
+    pub charged: Option<Charged>,
+    /// The call was (or may have been) charged, but nothing here says by how much: it is booked
+    /// as a call of unknown cost, and the usage reconciliation settles it.
+    pub cost_unknown: bool,
 }
 
 impl ModelError {
@@ -179,6 +224,56 @@ impl ModelError {
         )
     }
 
+    /// Whether llama.cpp refused because the request does not fit its KV pool ("Context size
+    /// has been exceeded"), so sending it again without the output cap is worth trying.
+    pub fn is_context_overflow(&self) -> bool {
+        self.to_string().contains("Context size has been exceeded")
+    }
+
+    /// What the gateway charged for a call that failed anyway (a charged `409`, a stream that
+    /// failed after it began), which usage and budgets still count.
+    pub fn charged(&self) -> Option<Charged> {
+        match self {
+            ModelError::Cloud(failure) => failure.charged,
+            _ => None,
+        }
+    }
+
+    /// Whether the gateway reported that it had already run and charged this call
+    /// ([`CloudFailureKind::ChargedConflict`]).
+    pub fn is_charged_conflict(&self) -> bool {
+        matches!(
+            self,
+            ModelError::Cloud(CloudFailure {
+                kind: CloudFailureKind::ChargedConflict,
+                ..
+            })
+        )
+    }
+
+    /// Whether the call was charged by an amount that is not known.
+    pub fn cost_unknown(&self) -> bool {
+        matches!(
+            self,
+            ModelError::Cloud(CloudFailure {
+                cost_unknown: true,
+                ..
+            })
+        )
+    }
+
+    /// Whether the Imperium Cloud gateway stopped the call for a used-up balance or cap (`402`):
+    /// a budget stop, never retried and never moved to another paid model.
+    pub fn is_budget_stop(&self) -> bool {
+        matches!(
+            self,
+            ModelError::Cloud(CloudFailure {
+                kind: CloudFailureKind::BudgetStop,
+                ..
+            })
+        )
+    }
+
     /// When the provider says to retry, in seconds, if it said.
     pub fn retry_after_s(&self) -> Option<u64> {
         match self {
@@ -190,7 +285,7 @@ impl ModelError {
 
 /// Seconds to wait from `Retry-After` (seconds) or common reset headers (seconds, or an RFC
 /// 3339 time).
-fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     let names = [
         "retry-after",
         "x-ratelimit-reset-requests",
@@ -233,19 +328,61 @@ fn parse_wait(value: &str) -> Option<u64> {
     None
 }
 
+/// A fragment of a streamed completion as it arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamDelta<'a> {
+    /// A fragment of the reply.
+    Text(&'a str),
+    /// A fragment of a thinking model's reasoning (`reasoning_content` or `reasoning`). It is
+    /// for display only: it is not part of [`Completion::text`] and never goes back to a model.
+    Thinking(&'a str),
+}
+
 /// Streams a chat completion, calling `on_text` with each text fragment as it arrives, and
 /// returns the assembled text, tool calls, and usage.
 pub async fn stream_chat(
     http: &reqwest::Client,
     endpoint: &Endpoint,
     request: ChatRequest<'_>,
+    on_text: impl FnMut(&str),
+) -> Result<Completion, ModelError> {
+    stream_chat_with(http, endpoint, request, None, on_text).await
+}
+
+/// [`stream_chat`] with the fields of the JSON object `extra_body` added to the request body
+/// (replacing a field of the same name), for options a server takes that the request does not
+/// model, such as `chat_template_kwargs`.
+pub async fn stream_chat_with(
+    http: &reqwest::Client,
+    endpoint: &Endpoint,
+    request: ChatRequest<'_>,
+    extra_body: Option<&serde_json::Value>,
     mut on_text: impl FnMut(&str),
+) -> Result<Completion, ModelError> {
+    stream_chat_deltas(http, endpoint, request, extra_body, |delta| {
+        if let StreamDelta::Text(text) = delta {
+            on_text(text);
+        }
+    })
+    .await
+}
+
+/// [`stream_chat_with`] that also hands over the model's reasoning, as it arrives.
+pub async fn stream_chat_deltas(
+    http: &reqwest::Client,
+    endpoint: &Endpoint,
+    request: ChatRequest<'_>,
+    extra_body: Option<&serde_json::Value>,
+    mut on_delta: impl FnMut(StreamDelta<'_>),
 ) -> Result<Completion, ModelError> {
     let url = format!(
         "{}/chat/completions",
         endpoint.base_url.trim_end_matches('/')
     );
-    let body = request_body(request, ReasoningStyle::for_base_url(&endpoint.base_url));
+    let mut body = request_body(request, ReasoningStyle::for_base_url(&endpoint.base_url));
+    if let Some(extra) = extra_body {
+        merge_extra(&mut body, extra);
+    }
     let mut builder = http.post(url).json(&body);
     if let Some(key) = &endpoint.api_key {
         builder = builder.bearer_auth(key);
@@ -257,7 +394,7 @@ pub async fn stream_chat(
         let body = response.text().await.unwrap_or_default();
         return Err(ModelError::Status {
             status: status.as_u16(),
-            body: body.chars().take(2000).collect(),
+            body: imperium_api::mask_keys(&body).chars().take(2000).collect(),
             retry_after_s,
         });
     }
@@ -272,19 +409,73 @@ pub async fn stream_chat(
             }
             let chunk: StreamChunk = serde_json::from_str(&payload)
                 .map_err(|error| ModelError::Decode(format!("{error} in {payload}")))?;
-            if let Some(text) = assembler.apply(chunk) {
-                on_text(&text);
+            let fragments = assembler.apply(chunk);
+            if let Some(thinking) = &fragments.thinking {
+                on_delta(StreamDelta::Thinking(thinking));
+            }
+            if let Some(text) = &fragments.text {
+                on_delta(StreamDelta::Text(text));
             }
         }
     }
     Ok(assembler.finish())
 }
 
+/// Adds the fields of the object `extra` to `body`, replacing a field of the same name, except
+/// that `chat_template_kwargs` objects are merged: the engine's own keys (`enable_thinking`)
+/// stay unless `extra` names them, so an explicit `--chat-template-kwargs` with other keys does
+/// not drop the engine's switch.
+pub(crate) fn merge_extra(body: &mut serde_json::Value, extra: &serde_json::Value) {
+    let (Some(fields), Some(extra)) = (body.as_object_mut(), extra.as_object()) else {
+        return;
+    };
+    for (key, value) in extra {
+        if key == "chat_template_kwargs"
+            && let (Some(Some(mine)), Some(theirs)) = (
+                fields.get_mut(key).map(serde_json::Value::as_object_mut),
+                value.as_object(),
+            )
+        {
+            for (name, setting) in theirs {
+                mine.insert(name.clone(), setting.clone());
+            }
+            continue;
+        }
+        fields.insert(key.clone(), value.clone());
+    }
+}
+
 /// The JSON body of a streamed chat completion request.
-fn request_body(request: ChatRequest<'_>, style: ReasoningStyle) -> serde_json::Value {
+/// The messages in their wire shape, with every Imperium key in any text masked: a key in a user
+/// prompt, a hook's context, an instruction file or a tool's result never reaches a model, of
+/// any provider. Masked once here, at the request, whatever put it there.
+fn masked_messages(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+    fn mask(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::String(text) => {
+                if let std::borrow::Cow::Owned(masked) = imperium_api::mask_keys(text) {
+                    *text = masked;
+                }
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(mask),
+            serde_json::Value::Object(fields) => fields.values_mut().for_each(mask),
+            _ => {}
+        }
+    }
+    messages
+        .iter()
+        .map(|message| {
+            let mut wire = message.to_wire();
+            mask(&mut wire);
+            wire
+        })
+        .collect()
+}
+
+pub(crate) fn request_body(request: ChatRequest<'_>, style: ReasoningStyle) -> serde_json::Value {
     let mut body = json!({
         "model": request.model,
-        "messages": request.messages.iter().map(ChatMessage::to_wire).collect::<Vec<_>>(),
+        "messages": masked_messages(request.messages),
         "stream": true,
         "stream_options": { "include_usage": true },
     });
@@ -304,12 +495,20 @@ fn request_body(request: ChatRequest<'_>, style: ReasoningStyle) -> serde_json::
     }
     if let Some(effort) = request.effort {
         style.apply(&mut body, effort);
+        // llama.cpp has no per-request thinking budget, but its chat template switches
+        // thinking with `enable_thinking`. Only `low` on a slot (a local llama.cpp model)
+        // sends it, as false; every other effort sends nothing, so those request bodies are
+        // as they were and the template's own default applies (also when adaptive effort
+        // returns from `low`). An explicit `extra_body` is merged over it (`merge_extra`).
+        if request.slot.is_some() && effort == Effort::Low {
+            body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+        }
     }
     body
 }
 
 #[derive(Debug, Deserialize)]
-struct StreamChunk {
+pub(crate) struct StreamChunk {
     #[serde(default)]
     choices: Vec<StreamChoice>,
     #[serde(default)]
@@ -363,6 +562,26 @@ struct WireUsage {
     completion_tokens: u64,
     #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
+    /// The Imperium Cloud gateway's addition: what the ledger charged, in micro-units of
+    /// `currency`.
+    #[serde(default)]
+    cost_micro: Option<i64>,
+    #[serde(default)]
+    currency: Option<String>,
+}
+
+impl WireUsage {
+    fn charge(&self) -> Option<Charged> {
+        let currency = match self.currency.as_deref()? {
+            "AUD" => BillingCurrency::Aud,
+            "USD" => BillingCurrency::Usd,
+            _ => return None,
+        };
+        Some(Charged {
+            micro: self.cost_micro?,
+            currency,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -378,7 +597,10 @@ fn function_kind() -> String {
 
 /// Accumulates streamed deltas; tool calls arrive in fragments keyed by index.
 #[derive(Debug, Default)]
-struct Assembler {
+pub(crate) struct Assembler {
+    /// Whether the endpoint's `usage.cost_micro` is the gateway's charge (only the Imperium Cloud
+    /// client says so; any other endpoint's figure is ignored).
+    pub(crate) trust_charge: bool,
     text: String,
     tool_calls: Vec<ToolCall>,
     usage: Option<Usage>,
@@ -386,19 +608,39 @@ struct Assembler {
     finish_reason: Option<String>,
 }
 
+/// What one chunk carried for display: reasoning and reply text.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Fragments {
+    pub(crate) thinking: Option<String>,
+    pub(crate) text: Option<String>,
+}
+
 impl Assembler {
-    /// Applies one chunk and returns its text fragment, if any.
-    fn apply(&mut self, chunk: StreamChunk) -> Option<String> {
+    /// An assembler that takes the stream's `usage.cost_micro` as the gateway's charge.
+    pub(crate) fn trusting_the_charge() -> Self {
+        Assembler {
+            trust_charge: true,
+            ..Assembler::default()
+        }
+    }
+
+    /// Applies one chunk and returns its reasoning and text fragments, if any.
+    pub(crate) fn apply(&mut self, chunk: StreamChunk) -> Fragments {
         if let Some(usage) = chunk.usage {
+            let charged = usage.charge().filter(|_| self.trust_charge);
             self.usage = Some(Usage {
                 prompt_tokens: usage.prompt_tokens,
                 completion_tokens: usage.completion_tokens,
                 cached_tokens: usage
                     .prompt_tokens_details
                     .map_or(0, |details| details.cached_tokens),
+                charged,
+                cost_unknown: false,
             });
         }
-        let choice = chunk.choices.into_iter().next()?;
+        let Some(choice) = chunk.choices.into_iter().next() else {
+            return Fragments::default();
+        };
         if choice.finish_reason.is_some() {
             self.finish_reason = choice.finish_reason;
         }
@@ -435,12 +677,24 @@ impl Assembler {
                     .push_str(&function.arguments.unwrap_or_default());
             }
         }
-        let text = delta.content.filter(|text| !text.is_empty())?;
-        self.text.push_str(&text);
-        Some(text)
+        // A server that sends the same reasoning under both names must not show it twice:
+        // `reasoning_content` wins when it has text, else `reasoning`.
+        let thinking = delta
+            .reasoning_content
+            .filter(|text| !text.is_empty())
+            .or(delta.reasoning.filter(|text| !text.is_empty()))
+            .unwrap_or_default();
+        let text = delta.content.filter(|text| !text.is_empty());
+        if let Some(text) = &text {
+            self.text.push_str(text);
+        }
+        Fragments {
+            thinking: (!thinking.is_empty()).then_some(thinking),
+            text,
+        }
     }
 
-    fn finish(self) -> Completion {
+    pub(crate) fn finish(self) -> Completion {
         Completion {
             text: self.text,
             tool_calls: self.tool_calls,
@@ -453,6 +707,22 @@ impl Assembler {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn llama_cpp_context_overflow_is_told_from_other_refusals() {
+        let status = |status: u16, body: &str| ModelError::Status {
+            status,
+            body: body.into(),
+            retry_after_s: None,
+        };
+        assert!(status(400, "Context size has been exceeded.").is_context_overflow());
+        assert!(
+            status(500, "{\"error\":\"Context size has been exceeded\"}").is_context_overflow()
+        );
+        assert!(!status(400, "invalid request").is_context_overflow());
+        assert!(!status(429, "slow down").is_context_overflow());
+        assert!(!ModelError::Decode("bad frame".into()).is_context_overflow());
+    }
+
     use super::*;
     use axum::Router;
     use axum::routing::post;
@@ -514,7 +784,9 @@ mod tests {
             Some(Usage {
                 prompt_tokens: 12,
                 completion_tokens: 5,
-                cached_tokens: 4
+                cached_tokens: 4,
+                charged: None,
+                cost_unknown: false,
             })
         );
     }
@@ -557,6 +829,79 @@ mod tests {
 
         assert!(streamed.is_empty() && completion.text.is_empty());
         assert!(completion.first_token.is_some_and(|first| first >= before));
+    }
+
+    #[tokio::test]
+    async fn reasoning_streams_as_thinking_deltas_in_order_with_the_reply() {
+        let endpoint = fake_endpoint(concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Let me\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\" think\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        ))
+        .await;
+        let mut seen: Vec<(bool, String)> = Vec::new();
+        let completion = stream_chat_deltas(
+            &reqwest::Client::new(),
+            &endpoint,
+            ChatRequest {
+                model: "m",
+                messages: &[],
+                tools: &[],
+                slot: None,
+                max_tokens: None,
+                effort: None,
+            },
+            None,
+            |delta| match delta {
+                StreamDelta::Thinking(text) => seen.push((true, text.into())),
+                StreamDelta::Text(text) => seen.push((false, text.into())),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                (true, "Let me".to_string()),
+                (true, " think".to_string()),
+                (false, "Done".to_string())
+            ]
+        );
+        // The reasoning is display-only: the assembled reply holds none of it.
+        assert_eq!(completion.text, "Done");
+    }
+
+    #[tokio::test]
+    async fn a_chunk_carrying_both_reasoning_fields_shows_it_once() {
+        let endpoint = fake_endpoint(concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Same\",\"reasoning\":\"Same\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"\",\"reasoning\":\" next\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        ))
+        .await;
+        let mut thought = String::new();
+        stream_chat_deltas(
+            &reqwest::Client::new(),
+            &endpoint,
+            ChatRequest {
+                model: "m",
+                messages: &[],
+                tools: &[],
+                slot: None,
+                max_tokens: None,
+                effort: None,
+            },
+            None,
+            |delta| {
+                if let StreamDelta::Thinking(text) = delta {
+                    thought.push_str(text);
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(thought, "Same next");
     }
 
     #[tokio::test]
@@ -740,6 +1085,87 @@ mod tests {
         // Too small a cap for any budget leaves thinking off.
         let tiny = body_with(Some(Effort::Low), Some(600), anthropic);
         assert!(tiny.get("thinking").is_none());
+    }
+
+    fn slot_body(effort: Option<Effort>, slot: Option<u32>, url: &str) -> serde_json::Value {
+        request_body(
+            ChatRequest {
+                model: "m",
+                messages: &[],
+                tools: &[],
+                slot,
+                max_tokens: None,
+                effort,
+            },
+            ReasoningStyle::for_base_url(url),
+        )
+    }
+
+    #[test]
+    fn only_low_effort_on_a_slot_switches_thinking_off() {
+        let local = "http://127.0.0.1:8080/v1";
+        let low = slot_body(Some(Effort::Low), Some(0), local);
+        assert_eq!(
+            low["chat_template_kwargs"],
+            json!({ "enable_thinking": false })
+        );
+        // Above `low` the body is what it was before: no template kwargs at all.
+        for effort in [Effort::Medium, Effort::High, Effort::Max] {
+            let body = slot_body(Some(effort), Some(0), local);
+            assert!(body.get("chat_template_kwargs").is_none(), "{effort}");
+            assert!(body.get("reasoning_effort").is_some(), "{effort}");
+        }
+    }
+
+    #[test]
+    fn explicit_template_kwargs_merge_with_the_engines_switch() {
+        let local = "http://127.0.0.1:8080/v1";
+        let mut body = slot_body(Some(Effort::Low), Some(0), local);
+        merge_extra(
+            &mut body,
+            &json!({"chat_template_kwargs": {"preserve_thinking": true}}),
+        );
+        assert_eq!(
+            body["chat_template_kwargs"],
+            json!({ "enable_thinking": false, "preserve_thinking": true })
+        );
+        // An explicit key wins over the engine's.
+        merge_extra(
+            &mut body,
+            &json!({"chat_template_kwargs": {"enable_thinking": true}}),
+        );
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
+        // Other fields are replaced, and a body without kwargs just takes them.
+        let mut plain = slot_body(Some(Effort::High), Some(0), local);
+        merge_extra(
+            &mut plain,
+            &json!({"chat_template_kwargs": {"enable_thinking": false}, "stream": false}),
+        );
+        assert_eq!(
+            plain["chat_template_kwargs"],
+            json!({ "enable_thinking": false })
+        );
+        assert_eq!(plain["stream"], false);
+    }
+
+    #[test]
+    fn thinking_is_sent_only_to_a_slot_and_only_to_a_model_that_reasons() {
+        let local = "http://127.0.0.1:8080/v1";
+        // A model that cannot reason is sent no effort and no thinking switch.
+        assert!(
+            slot_body(None, Some(0), local)
+                .get("chat_template_kwargs")
+                .is_none()
+        );
+        // Hosted providers have no slot, and none gets the llama.cpp field.
+        for url in [
+            "https://api.openai.com/v1",
+            "https://openrouter.ai/api/v1",
+            "https://api.anthropic.com/v1",
+        ] {
+            let body = slot_body(Some(Effort::Low), None, url);
+            assert!(body.get("chat_template_kwargs").is_none(), "{url}");
+        }
     }
 
     #[test]

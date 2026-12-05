@@ -1,4 +1,4 @@
-//! The review pane (roadmap item 6): what a session changed since one of its checkpoints, file by
+//! The review pane: what a session changed since one of its checkpoints, file by
 //! file as unified diff hunks. Accepting a hunk keeps it and stops showing it (it joins the
 //! review's base, a commit on `refs/imperium/review/<session>`); rejecting one reverts it in the
 //! working tree. Then the changed files are committed, or the branch is pushed and a pull
@@ -14,12 +14,13 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use imperium_api::RuleAction;
+use imperium_policy::permissions::Target;
 use imperium_protocol::methods::{
     ReviewAction, ReviewFile, ReviewHunk, SessionReviewCommitParams, SessionReviewCommitResult,
     SessionReviewHunkParams, SessionReviewHunkResult, SessionReviewParams,
     SessionReviewPullRequestParams, SessionReviewPullRequestResult, SessionReviewResult,
 };
-use imperium_tools::permissions::{RuleAction, Target};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
@@ -621,7 +622,7 @@ fn idle(state: &DaemonState, session_id: &str) -> Result<(), String> {
 }
 
 /// What the permission rules say about `tool` for the session: `None` when they say ask.
-fn permitted(state: &DaemonState, session_id: &str, tool: &str) -> Result<bool, String> {
+pub(crate) fn permitted(state: &DaemonState, session_id: &str, tool: &str) -> Result<bool, String> {
     let session = state
         .session(session_id)
         .ok_or_else(|| format!("no running session {session_id}"))?;
@@ -644,7 +645,13 @@ pub(crate) const COMMIT_REFUSED: &str =
 
 /// Keys that also make `git push` or `gh` run a program, reach a transport, or answer for
 /// credentials: the commit keys plus these.
-pub(crate) const PUSH_REFUSED: &str = r"^(filter\..+\.(clean|smudge|process)|gpg\..*program|gpg\.ssh\.defaultkeycommand|core\.(hookspath|sshcommand|gitproxy|askpass|fsmonitor|alternaterefscommand)|credential\..*|remote\..+\.(receivepack|uploadpack|vcs)|url\..+\.(insteadof|pushinsteadof)|protocol\..*)$";
+pub(crate) const PUSH_REFUSED: &str = r"^(filter\..+\.(clean|smudge|process)|gpg\..*program|gpg\.ssh\.defaultkeycommand|core\.(hookspath|sshcommand|gitproxy|askpass|fsmonitor|alternaterefscommand)|credential\..*|remote\..+\.(receivepack|uploadpack|vcs|proxy|proxyauthmethod)|url\..+\.(insteadof|pushinsteadof)|protocol\..*|http\..*)$";
+
+/// Keys that make the auto-fix push run a program, answer for credentials or route the transport
+/// through a place the repository chose (`http.*`, `remote.<name>.proxy`). The daemon's git
+/// calls override `core.hooksPath` and `core.fsmonitor` themselves, and the remote is the one the
+/// user's checkout names (its `insteadOf` rewrites included), so those are not refused here.
+pub(crate) const AUTOFIX_PUSH_REFUSED: &str = r"^(filter\..+\.(clean|smudge|process)|gpg\..*program|gpg\.ssh\.defaultkeycommand|core\.(sshcommand|gitproxy|askpass|alternaterefscommand)|credential\..*|remote\..+\.(receivepack|uploadpack|vcs|proxy|proxyauthmethod)|protocol\..*|http\..*)$";
 
 /// Which list a step checks.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -653,6 +660,8 @@ pub(crate) enum Step {
     Checkout,
     Commit,
     Push,
+    /// The auto-fix push ([`AUTOFIX_PUSH_REFUSED`]).
+    AutofixPush,
 }
 
 /// Refuses a repository whose own config (`.git/config` with its includes, and the worktree's
@@ -664,6 +673,7 @@ pub(crate) fn check_repository_config(top: &Path, step: Step, what: &str) -> Res
     let pattern = match step {
         Step::Commit | Step::Checkout => COMMIT_REFUSED,
         Step::Push => PUSH_REFUSED,
+        Step::AutofixPush => AUTOFIX_PUSH_REFUSED,
     };
     let mut found = Vec::new();
     for scope in ["--local", "--worktree"] {
@@ -1007,9 +1017,13 @@ fn gh_command(
 
 /// `session.review_pull_request`: pushes the repository's current branch and opens a pull
 /// request with `gh`. Without `gh`, it returns the commands to run instead.
+///
+/// `before_push` runs with the branch just before the push and may refuse it: the daemon turns
+/// GitHub's auto-merge off first when this session's bound pull request is on that branch.
 pub(crate) fn pull_request(
     state: &DaemonState,
     params: &SessionReviewPullRequestParams,
+    before_push: &dyn Fn(&str) -> Result<(), String>,
 ) -> Result<SessionReviewPullRequestResult, String> {
     let allowed = permitted(state, &params.session_id, PULL_REQUEST_TOOL)?;
     idle(state, &params.session_id)?;
@@ -1064,6 +1078,7 @@ pub(crate) fn pull_request(
         });
     }
     check_repository_config(&top, Step::Push, "push and open the pull request")?;
+    before_push(&branch)?;
     let refspec = format!("refs/heads/{branch}");
     run(command(&top)
         // Network transports only: never `file` or `ext` (a local program).
@@ -1079,6 +1094,15 @@ pub(crate) fn pull_request(
         .rev()
         .find(|line| line.starts_with("http"))
         .map(str::to_string);
+    // The pull request is the session's own: follow it, through the same origin check as
+    // `pull_requests.bind`. A link that is not a GitHub pull request of the origin is not bound.
+    if let Some(url) = &url
+        && let Err(reason) = state
+            .pr_monitor()
+            .bind_opened(state, &params.session_id, url)
+    {
+        tracing::info!(session = %params.session_id, %reason, "the new pull request was not bound");
+    }
     Ok(SessionReviewPullRequestResult {
         opened: true,
         needs_confirmation: false,
@@ -1141,6 +1165,37 @@ mod tests {
             .unwrap();
         assert!(output.status.success(), "git {args:?}");
         String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn the_auto_fix_push_refuses_transport_settings_that_intercept_it() {
+        // A local proxy with certificate checks off would intercept the push, and the
+        // credential helper would send the GitHub token through it.
+        for (key, value) in [
+            ("http.sslVerify", "false"),
+            ("http.proxy", "http://127.0.0.1:9"),
+            ("http.sslCAInfo", "ca.pem"),
+            ("http.curloptResolve", "github.com:443:127.0.0.1"),
+            ("http.extraHeader", "X-A: b"),
+            ("http.cookieFile", "cookies"),
+            ("http.https://github.com/.sslVerify", "false"),
+            ("remote.origin.proxy", "http://127.0.0.1:9"),
+        ] {
+            let repo = tempfile::tempdir().unwrap();
+            let dir = repo.path();
+            git_in(dir, &["init", "-q", "-b", "main"]);
+            assert!(
+                check_repository_config(dir, Step::AutofixPush, "push it yourself").is_ok(),
+                "a clean repository passes"
+            );
+            git_in(dir, &["config", "--local", key, value]);
+            let refused = check_repository_config(dir, Step::AutofixPush, "push it yourself");
+            assert!(refused.is_err(), "{key} is refused");
+            assert!(
+                check_repository_config(dir, Step::Push, "push it yourself").is_err(),
+                "{key} is refused for a push too"
+            );
+        }
     }
 
     #[test]

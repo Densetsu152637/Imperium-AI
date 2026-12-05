@@ -2,7 +2,7 @@
 //! (anything reached over an endpoint, which spends the user's keys and money) only when its
 //! spec is listed in `api.openai_compatible.expose` and is a row of the model table.
 
-use imperium_config::{LLAMACPP_ENDPOINT, Settings, VLLM_ENDPOINT};
+use imperium_config::{Settings, VLLM_ENDPOINT};
 
 use crate::DaemonState;
 
@@ -30,7 +30,7 @@ pub(crate) fn candidates(state: &DaemonState) -> Vec<Candidate> {
             continue;
         }
         let id = format!("{}:{}", row.runtime, row.id);
-        if settings.models.hidden.contains(&id) {
+        if settings.models.hidden.contains(&id) || settings.models.is_disabled(&id) {
             continue;
         }
         let name = catalog_alias(&settings, &id)
@@ -44,7 +44,12 @@ pub(crate) fn candidates(state: &DaemonState) -> Vec<Candidate> {
             exposed: true,
         });
     }
-    for entry in settings.models.catalog.iter().filter(|entry| entry.enabled) {
+    for entry in settings
+        .models
+        .catalog
+        .iter()
+        .filter(|entry| settings.models.row_enabled(entry))
+    {
         let (endpoint, _) = entry.spec.split_once(':').unwrap_or((&entry.spec, ""));
         if is_local_endpoint(endpoint) || found.iter().any(|known| known.id == entry.spec) {
             continue;
@@ -76,7 +81,7 @@ pub(crate) fn find(state: &DaemonState, id: &str) -> Result<Candidate, String> {
 }
 
 pub(crate) fn is_local_endpoint(endpoint: &str) -> bool {
-    endpoint == LLAMACPP_ENDPOINT || endpoint == VLLM_ENDPOINT
+    imperium_config::is_local_endpoint(endpoint)
 }
 
 /// Whether the model's server takes `tools`. llama.cpp is always started with `--jinja`, which

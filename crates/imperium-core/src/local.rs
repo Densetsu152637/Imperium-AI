@@ -21,8 +21,10 @@ use imperium_protocol::methods::{
 
 use crate::residency::{MachineProbe, MemoryProbe, ResidencyController};
 
-/// vLLM runs on Linux (including WSL2) only; elsewhere its models are listed but cannot load.
-const VLLM_AVAILABLE: bool = cfg!(target_os = "linux");
+/// vLLM runs natively on Linux (including inside WSL2). On Windows it runs inside a WSL2
+/// distribution when one is set up ([`imperium_local::wsl`]); elsewhere its models are listed but
+/// cannot load.
+const VLLM_NATIVE: bool = cfg!(target_os = "linux");
 
 #[derive(Debug)]
 pub struct LocalRuntime {
@@ -37,6 +39,11 @@ pub struct LocalRuntime {
     server: Arc<Mutex<(String, PathBuf)>>,
     /// Starts the servers; `None` in tests that use a fake.
     launcher: Option<Arc<ProcessLauncher>>,
+    /// Whether vLLM models can load here: Linux, or Windows with vLLM set up in WSL2.
+    vllm_available: bool,
+    /// The data folder, where an approved `ncm-server` is recorded
+    /// ([`imperium_local::ncm_runtime`]); `None` in tests.
+    ncm_data: Option<PathBuf>,
 }
 
 fn set_server(
@@ -54,7 +61,7 @@ fn set_server(
 
 /// Folders to scan: `models.folders`, plus the download folder when it exists and is not
 /// already inside one of them.
-pub fn scan_folders(paths: &Paths, settings: &Settings) -> Vec<PathBuf> {
+pub(crate) fn scan_folders(paths: &Paths, settings: &Settings) -> Vec<PathBuf> {
     let mut folders = settings.models.folders.clone();
     let downloads = settings.models.download_dir(paths.data_dir());
     if downloads.is_dir() && !folders.iter().any(|folder| downloads.starts_with(folder)) {
@@ -65,7 +72,7 @@ pub fn scan_folders(paths: &Paths, settings: &Settings) -> Vec<PathBuf> {
 
 /// The local models pinned to the CPU lane by `placement = "cpu"` rows of the model table, with
 /// how each is served.
-pub fn cpu_pins(settings: &Settings) -> HashMap<String, CpuLane> {
+pub(crate) fn cpu_pins(settings: &Settings) -> HashMap<String, CpuLane> {
     settings
         .models
         .catalog
@@ -98,12 +105,16 @@ impl LocalRuntime {
             hardware,
             server: Arc::new(Mutex::new(("cpu".into(), PathBuf::from("llama-server")))),
             launcher: None,
+            vllm_available: VLLM_NATIVE,
+            ncm_data: None,
         }
     }
 
     /// Scans the model folders ([`scan_folders`]), probes the hardware, and starts the
     /// supervisor. `None` when there is nothing to scan. Must run inside the Tokio runtime.
     pub fn start(paths: &Paths, settings: &Settings) -> Option<Self> {
+        // Servers a daemon that was killed left running.
+        imperium_local::ledger::sweep(&paths.data_dir().join("logs"));
         let folders = scan_folders(paths, settings);
         if folders.is_empty() {
             return None;
@@ -123,17 +134,48 @@ impl LocalRuntime {
             tracing::warn!(path = %skipped.path.display(), reason = %skipped.reason, "skipped model file");
         }
         let vllm = &settings.runtime.vllm;
-        let launcher = Arc::new(
-            ProcessLauncher::new(
-                server.clone(),
-                PathBuf::from(&vllm.command),
-                paths.data_dir().join("logs"),
-            )
-            .with_slot_dir(paths.data_dir().join("swap")),
+        // The managed environment (`imperium runtime vllm setup`) unless the user chose a command.
+        let mut launcher = ProcessLauncher::new(
+            server.clone(),
+            PathBuf::from(&vllm.command),
+            paths.data_dir().join("logs"),
+        )
+        .with_slot_dir(paths.data_dir().join("swap"))
+        // NCM models run only the ncm-server the user approved, never one found on PATH.
+        .with_ncm_data_dir(paths.data_dir().to_path_buf());
+        let mut vllm_available = VLLM_NATIVE;
+        // On Windows vLLM runs in WSL2 when the managed environment was set up there (or the
+        // command points into WSL); anything else leaves its models unavailable.
+        let resolved = imperium_local::vllm_env::resolve_for(
+            paths.data_dir(),
+            vllm,
+            cfg!(windows),
+            &imperium_local::wsl::default_distro_name,
         );
+        match vllm_launch(resolved, settings.daemon.server) {
+            imperium_local::vllm_env::Launch::Command(program) => {
+                launcher = launcher.with_program(imperium_local::backend::VLLM, program);
+            }
+            imperium_local::vllm_env::Launch::Docker { docker, image } => {
+                launcher = launcher.with_docker_vllm(docker, image, paths.data_dir());
+            }
+            imperium_local::vllm_env::Launch::Wsl {
+                wsl,
+                distro,
+                program,
+            } => {
+                tracing::info!(%distro, %program, "vLLM runs inside WSL2");
+                launcher = launcher.with_wsl_vllm(wsl, distro, program);
+                vllm_available = true;
+            }
+        }
+        let launcher = Arc::new(launcher);
         let runtimes = Runtimes {
             vllm: vllm.clone(),
-            vllm_available: VLLM_AVAILABLE,
+            vllm_available,
+            ncm: settings.runtime.ncm.clone(),
+            // Read when the daemon starts, like the rest of runtime.ncm.
+            ncm_cuda: imperium_local::ncm_runtime::approved_cuda(paths.data_dir()),
         };
         let supervisor = Supervisor::start(
             found.models,
@@ -161,9 +203,28 @@ impl LocalRuntime {
             hardware,
             server: Arc::new(Mutex::new((pack, server))),
             launcher: Some(launcher),
+            vllm_available,
+            ncm_data: Some(paths.data_dir().to_path_buf()),
         };
         local.detect_if_missing(paths, settings);
         Some(local)
+    }
+
+    /// Why an NCM model cannot load, if it cannot: its file's own problem, or no approved
+    /// `ncm-server` (there are no releases yet; the user builds and approves one).
+    fn ncm_problem(&self, model: &imperium_local::scan::LocalModel) -> Option<String> {
+        if model.format != Format::NcmSafetensors {
+            return model.info.load_problem.clone();
+        }
+        if let Some(problem) = &model.info.load_problem {
+            return Some(problem.clone());
+        }
+        let data = self.ncm_data.as_deref()?;
+        match imperium_local::ncm_runtime::approved(data) {
+            Ok(Some(_)) => None,
+            Ok(None) => Some(imperium_local::ncm_runtime::HOW_TO_INSTALL.to_string()),
+            Err(problem) => Some(problem),
+        }
     }
 
     /// The hardware the models are planned against.
@@ -290,7 +351,12 @@ impl LocalRuntime {
                 .models
                 .get(&row.id)
                 .and_then(|own| own.alias.clone());
+            let spec = format!("{}:{}", row.runtime, row.id);
+            // `enabled` is what may run: the model's own switch and the global one.
+            row.own_enabled = !settings.models.is_switched_off(&spec);
+            row.enabled = !settings.models.is_disabled(&spec);
         }
+        listing.local_enabled = settings.models.local.enabled;
         listing.enabled = !listing.configured_folders.is_empty() || !listing.models.is_empty();
         listing
     }
@@ -324,17 +390,22 @@ impl LocalRuntime {
                     alias: None,
                     reasoning: imperium_api::LocalModels::reasons(&*self.supervisor, &model.id)
                         .unwrap_or_else(|| imperium_api::reasoning_by_name(&model.id)),
-                    runtime: match model.format {
-                        Format::Gguf => "llamacpp".into(),
-                        Format::Safetensors => "vllm".into(),
-                    },
+                    runtime: model.format.endpoint().into(),
                     path: model.path.display().to_string(),
                     repo: model.repo.clone(),
                     mmproj: model.mmproj.as_ref().map(|path| path.display().to_string()),
-                    problem: (model.format == Format::Safetensors && !VLLM_AVAILABLE).then(|| {
-                        "vLLM, which serves Hugging Face folders, runs on Linux or WSL2 only; \
-                         use a GGUF build of this model here"
-                            .to_string()
+                    problem: self.ncm_problem(model).or_else(|| {
+                        (model.format == Format::Safetensors && !self.vllm_available).then(|| {
+                            let message = if cfg!(windows) {
+                                "vLLM, which serves Hugging Face folders, runs inside WSL2 on \
+                             Windows: run `imperium runtime vllm setup --wsl`, or use a GGUF \
+                             build of this model"
+                            } else {
+                                "vLLM, which serves Hugging Face folders, runs on Linux or WSL2 \
+                             only; use a GGUF build of this model here"
+                            };
+                            message.to_string()
+                        })
                     }),
                     architecture: model.info.architecture.clone(),
                     quantization: model.info.quantization().map(str::to_string),
@@ -369,6 +440,9 @@ impl LocalRuntime {
                     context_auto: launch.context_auto,
                     pool_tokens: status.map_or(planned_pool, |s| s.pool_tokens),
                     pool_reserved_tokens: status.map_or(0, |s| s.pool_reserved_tokens),
+                    // The daemon's listing marks the models the user switched off.
+                    enabled: true,
+                    own_enabled: true,
                 }
             })
             .collect();
@@ -419,6 +493,7 @@ impl LocalRuntime {
                 llama_cpp_ref: llama_cpp_ref().into(),
                 auto_install: self.supervisor.settings().auto_install,
             }),
+            local_enabled: true,
         }
     }
 }
@@ -435,12 +510,12 @@ fn placement_name(placement: Option<&Placement>, hardware: &Hardware) -> &'stati
 
 /// How a model of `size_bytes` not on disk yet would load within `budget`, for download
 /// choices: `gpu`, `partial`, `cpu`, or `none`. vLLM needs the GPU and Linux.
-pub fn fit(size_bytes: u64, weights: Weights, budget: Budget) -> &'static str {
+pub(crate) fn fit(size_bytes: u64, weights: Weights, budget: Budget) -> &'static str {
     imperium_local::suggest::fit(size_bytes, weights, budget).as_str()
 }
 
 /// The memory budget when no local runtime is running, from a fresh hardware probe.
-pub fn probed_budget(settings: &Settings) -> Budget {
+pub(crate) fn probed_budget(settings: &Settings) -> Budget {
     Budget::of(
         &probe(&settings.hardware),
         settings.runtime.llamacpp.ram_headroom_mb * 1024 * 1024,
@@ -448,7 +523,7 @@ pub fn probed_budget(settings: &Settings) -> Budget {
 }
 
 /// The listing when no folders are configured.
-pub fn disabled() -> LocalModelListResult {
+pub(crate) fn disabled() -> LocalModelListResult {
     LocalModelListResult {
         enabled: false,
         folders: Vec::new(),
@@ -458,6 +533,28 @@ pub fn disabled() -> LocalModelListResult {
         skipped: Vec::new(),
         hardware: None,
         runtime: None,
+        local_enabled: true,
+    }
+}
+
+/// What the daemon starts for vLLM, from what `resolve_for` found: the same, except that a
+/// server (`server`, `daemon.server`) never starts Docker-mode vLLM (it would need the Docker
+/// socket). A data folder carried over from a desktop may record a Docker setup; the server then
+/// starts the `vllm` on `PATH`, as with no setup at all.
+fn vllm_launch(
+    resolved: imperium_local::vllm_env::Launch,
+    server: bool,
+) -> imperium_local::vllm_env::Launch {
+    use imperium_local::vllm_env::{Launch, Mode};
+    match resolved {
+        Launch::Docker { docker, image } => match Mode::Docker.allowed(server) {
+            Ok(()) => Launch::Docker { docker, image },
+            Err(why) => {
+                tracing::warn!("{why}; starting `vllm` from PATH instead");
+                Launch::Command(PathBuf::from(imperium_local::vllm_env::DEFAULT_COMMAND))
+            }
+        },
+        other => other,
     }
 }
 
@@ -465,14 +562,30 @@ pub fn disabled() -> LocalModelListResult {
 mod tests {
     use std::time::Duration;
 
+    use imperium_api::LocalModels;
     use imperium_config::{Config, Layer, Source};
-    use imperium_engine::LocalModels;
     use imperium_local::gguf::GgufInfo;
     use imperium_local::hardware::Gpu;
     use imperium_local::scan::LocalModel;
     use imperium_local::supervisor::{LaunchFuture, LaunchSpec, Launcher, Server};
 
     use super::*;
+
+    #[test]
+    fn a_server_never_starts_docker_mode_vllm() {
+        use imperium_local::vllm_env::{DEFAULT_COMMAND, Launch};
+        let docker = || Launch::Docker {
+            docker: PathBuf::from("docker"),
+            image: "vllm/vllm-openai:v0.11.0".into(),
+        };
+        assert_eq!(
+            vllm_launch(docker(), true),
+            Launch::Command(PathBuf::from(DEFAULT_COMMAND))
+        );
+        assert_eq!(vllm_launch(docker(), false), docker());
+        let command = Launch::Command(PathBuf::from("/opt/vllm/bin/vllm"));
+        assert_eq!(vllm_launch(command.clone(), true), command);
+    }
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -603,6 +716,8 @@ mod tests {
             hardware,
             server: Arc::new(Mutex::new(("cpu".into(), PathBuf::from("llama-server")))),
             launcher: None,
+            vllm_available: VLLM_NATIVE,
+            ncm_data: None,
         };
         let row = |listing: &LocalModelListResult, id: &str| {
             listing

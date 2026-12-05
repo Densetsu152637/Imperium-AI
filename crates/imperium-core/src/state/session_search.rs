@@ -149,7 +149,8 @@ impl DaemonState {
         if id.is_empty() {
             return None;
         }
-        let model = match self.resolve_model(Some(&id)) {
+        // A model switched off in Settings → Models is not called, for embeddings either.
+        let model = match self.resolve_usable_model(Some(&id)) {
             Ok(model) => model,
             Err(error) => {
                 tracing::warn!(model = %id, %error, "embedding model unavailable; session search uses keywords only");
@@ -158,6 +159,12 @@ impl DaemonState {
         };
         if model.local {
             tracing::warn!(model = %id, "a local model cannot embed yet; session search uses keywords only");
+            return None;
+        }
+        // The embedder calls the endpoint itself, with the model's key and no gateway client:
+        // an Imperium Cloud model would be spent unnumbered and unbooked.
+        if model.kind == imperium_config::IMPERIUM_KIND {
+            tracing::warn!(model = %id, "an Imperium Cloud model cannot embed; session search uses keywords only");
             return None;
         }
         let client = reqwest::Client::builder()
@@ -613,6 +620,7 @@ mod tests {
         let context = ToolContext {
             root: std::path::Path::new("."),
             emit: &emit,
+            sampler: None,
         };
         tool.call(&context, TOOL, arguments).await.unwrap()
     }
@@ -672,5 +680,46 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let state = daemon(home.path(), "[memory]\nsession_search = false\n");
         assert!(state.search_sessions(query("anything")).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod imperium_embedder_tests {
+    use std::sync::Arc;
+
+    use imperium_config::{CloudSecret, CloudSecrets, MemorySecrets, Paths};
+
+    use crate::DaemonState;
+
+    /// The embedder calls its endpoint itself, so an Imperium Cloud model is refused as an
+    /// embedding model (session search falls back to keywords), key or no key, while an ordinary
+    /// hosted endpoint still embeds.
+    #[test]
+    fn an_imperium_cloud_model_is_not_an_embedding_model() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        let config = |model: &str| {
+            format!(
+                "[endpoints.imperium]\nkind = \"imperium\"\n[endpoints.hosted]\nbase_url = \"https://x.example/v1\"\n\
+                 [memory]\nembedding_model = \"{model}\"\n"
+            )
+        };
+        for (model, embeds) in [
+            ("imperium:openai/text-embed", false),
+            ("hosted:embed", true),
+        ] {
+            std::fs::write(paths.user_config_file(), config(model)).unwrap();
+            let settings = imperium_config::load(&paths, None, Vec::new())
+                .unwrap()
+                .settings()
+                .unwrap();
+            let secrets = Arc::new(MemorySecrets::new());
+            CloudSecrets::new(secrets.clone())
+                .store(CloudSecret::Key, "imk_test_placeholder")
+                .unwrap();
+            let state = DaemonState::with_secrets(paths.clone(), settings, None, secrets);
+            assert_eq!(state.embedder().is_some(), embeds, "{model}");
+        }
     }
 }

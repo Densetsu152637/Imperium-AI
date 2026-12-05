@@ -46,6 +46,15 @@ pub struct ToolCheck {
     pub command: Option<String>,
 }
 
+/// One open tab of the session's browser, as reported with [`ToolEvent::BrowserView`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserTabView {
+    pub id: String,
+    pub url: String,
+    pub title: String,
+    pub active: bool,
+}
+
 /// Something a call produced that the session reports to its clients.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -56,11 +65,14 @@ pub enum ToolEvent {
         kind: String,
         prompt: String,
     },
-    /// The browser's page after an action, with a base64 PNG screenshot.
+    /// The browser's page after an action, with a base64 JPEG screenshot, the tab it is and
+    /// every open tab.
     BrowserView {
         url: String,
         title: String,
         screenshot: String,
+        tab: String,
+        tabs: Vec<BrowserTabView>,
     },
     /// The live preview changed: `url` is the loopback page now shown, or `None` once it is
     /// closed. `command` is the process serving it, when the session started one.
@@ -76,6 +88,48 @@ pub struct ToolContext<'a> {
     pub root: &'a Path,
     /// Reports an event to the session's clients, attributed to the calling agent.
     pub emit: &'a (dyn Fn(ToolEvent) + Send + Sync),
+    /// Answers a sampling request an outside server (MCP) makes while the call runs, by asking
+    /// the user and then the session's model; `None` where there is no one to ask.
+    pub sampler: Option<&'a dyn Sampler>,
+}
+
+/// One message of a sampling request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SamplingMessage {
+    /// Written by the assistant rather than the user.
+    pub assistant: bool,
+    pub text: String,
+}
+
+/// What an outside server asks the session's model to continue, already bounded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SamplingRequest {
+    /// The server's name in the configuration.
+    pub server: String,
+    pub system_prompt: Option<String>,
+    pub messages: Vec<SamplingMessage>,
+    /// Most tokens the reply may generate.
+    pub max_tokens: u32,
+}
+
+/// The model's reply to a sampling request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SamplingReply {
+    pub text: String,
+    /// The model that wrote it.
+    pub model: String,
+    /// The reply was cut at `max_tokens`.
+    pub truncated: bool,
+}
+
+/// A sampling request's outcome: the reply, or why it was refused or failed.
+pub type SamplingFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<SamplingReply, String>> + Send + 'a>>;
+
+/// Runs a sampling request: asks the user to approve it, checks the budgets, and calls the
+/// session's model. An error is the reason it was refused.
+pub trait Sampler: Send + Sync {
+    fn sample<'a>(&'a self, request: SamplingRequest) -> SamplingFuture<'a>;
 }
 
 /// A set of tools offered to every agent in a session.
@@ -101,6 +155,24 @@ pub trait ToolProvider: Send + Sync + fmt::Debug {
     /// Prepares the tools before the session's first turn (such as starting servers).
     fn start(&self) -> StartFuture<'_> {
         Box::pin(async { Vec::new() })
+    }
+
+    /// Whether the call to `name` is approved afresh every time: it asks even where the tool
+    /// was allowed for the session, an allow rule covers it, the session was pre-approved or the
+    /// permission mode is `full`, and offers no "always allow" rule. Deny rules and plan mode
+    /// still refuse it. For a call that writes outside what a rule can describe (a download).
+    fn always_asks(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// Whether the call to `name` only reads: it changes nothing (in files, services or the
+    /// session), does not depend on a call before it in the same step, and may run at the same
+    /// time as other reads when `harness.parallel_reads` is on. Off (`false`) unless overridden:
+    /// a provider opts each such tool in by name. The call still passes its check, hooks and
+    /// permission judge in call order; it runs ahead only when none of them would ask or
+    /// change it, with no events from the tool and no sampling while it runs ahead.
+    fn read_only(&self, _name: &str) -> bool {
+        false
     }
 
     /// Instructions added to the system prompt while the tools are offered.
@@ -144,18 +216,49 @@ pub fn parse_arguments<T: DeserializeOwned>(arguments: &str) -> Result<T, String
     serde_json::from_str(arguments).map_err(|error| format!("invalid arguments: {error}"))
 }
 
-/// The first `limit` characters of `text`, with an ellipsis when it was longer.
+/// The first `limit` characters of `text`, with an ellipsis when it was longer. Any Imperium
+/// key in `text` is masked first ([`mask_keys`]), so a cut never leaves part of a key's body in
+/// the clear.
 pub fn truncate_chars(text: &str, limit: usize) -> String {
+    let text = mask_keys(text);
     if text.chars().count() <= limit {
-        return text.to_string();
+        return text.into_owned();
     }
     let kept: String = text.chars().take(limit).collect();
     format!("{kept}…")
 }
 
+/// `text` with every Imperium Cloud key (`imk_live_…`, `imk_test_…`, whole or cut short)
+/// masked: see `imperium_cloud_api::key::redact`.
+pub fn mask_keys(text: &str) -> std::borrow::Cow<'_, str> {
+    imperium_cloud_api::key::redact(text)
+}
+
+/// [`mask_keys`] for a window cut out of longer text, whose edges may cut a key in two: see
+/// `imperium_cloud_api::key::redact_window`.
+pub fn mask_keys_in_window(
+    text: &str,
+    cut_front: bool,
+    cut_back: bool,
+) -> std::borrow::Cow<'_, str> {
+    imperium_cloud_api::key::redact_window(text, cut_front, cut_back)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A key cut by the truncation is masked before the cut, whatever the limit.
+    #[test]
+    fn truncation_masks_a_key_first() {
+        let key = format!("imk_test_{}", "aB3dE5gH7jK9mN1pQ3sT5vW7yZ012345abcdef");
+        let text = format!("{{\"command\":\"curl -H 'Bearer {key}'\"}}");
+        for limit in 0..text.len() + 2 {
+            let cut = truncate_chars(&text, limit);
+            assert!(!cut.contains("aB3dE5gH7jK9mN1p"), "{limit}: {cut}");
+            assert!(!cut.contains("pQ3sT5vW7yZ01234"), "{limit}: {cut}");
+        }
+    }
 
     #[test]
     fn empty_arguments_are_an_empty_object() {

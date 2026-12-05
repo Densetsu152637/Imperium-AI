@@ -23,14 +23,15 @@
 mod prompt;
 mod tools;
 
+use imperium_api::time::unix_ms;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use chrono::{Local, TimeZone};
-use imperium_engine::Load;
+use imperium_api::Load;
 use imperium_protocol::agents::EnvironmentAgent;
 use imperium_protocol::initiative::{
     DigestItem, INITIATIVE_CHANGED, INITIATIVE_NOTICE, Initiative, InitiativeNotice, InitiativeRef,
@@ -72,18 +73,12 @@ pub(crate) const REVIEW_TOOLS: &[&str] = &[
     "spawn_agent",
     "await_tasks",
     "list_agents",
+    "list_knowledge_agents",
+    "ask_agent",
     "suggest_work",
     "work_digest",
     "start_session",
 ];
-
-pub(crate) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        })
-}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -229,7 +224,7 @@ impl Ticket {
                     .or_default()
                     .started
                     .push(Started {
-                        at: now_ms(),
+                        at: unix_ms(),
                         session_id: session_id.to_string(),
                     });
             }
@@ -306,8 +301,7 @@ impl InitiativeBook {
         };
         let written = text.map_err(std::io::Error::other).and_then(|text| {
             let temporary = path.with_extension("json.tmp");
-            std::fs::write(&temporary, text)?;
-            std::fs::rename(&temporary, path)
+            imperium_api::fs::replace_file(path, &temporary, text)
         });
         if let Err(error) = written {
             tracing::warn!(path = %path.display(), %error, "could not save the initiative file");
@@ -416,7 +410,7 @@ impl InitiativeBook {
         self.change(agent_id, |agent| {
             agent.reports.push(Report {
                 message_id: message_id.to_string(),
-                at: now_ms(),
+                at: unix_ms(),
             });
         });
     }
@@ -434,7 +428,7 @@ impl InitiativeBook {
     /// Forgets the reports that were answered: those neither in `keep` (the agent's queue and
     /// the message it is handling) nor registered within the grace period.
     fn keep_reports(&self, agent_id: &str, keep: &[String]) {
-        let now = now_ms();
+        let now = unix_ms();
         let changed = {
             let mut book = lock(&self.inner.book);
             book.agents.get_mut(agent_id).is_some_and(|agent| {
@@ -477,7 +471,7 @@ impl InitiativeBook {
         lock(&self.inner.live)
             .chats
             .get(agent_id)
-            .is_some_and(|at| now_ms().saturating_sub(*at) < within_ms)
+            .is_some_and(|at| unix_ms().saturating_sub(*at) < within_ms)
     }
 
     /// Records how a review ended. Nothing is written for an agent that was deleted.
@@ -541,7 +535,7 @@ impl InitiativeBook {
             }
             review.added += 1;
         }
-        let now = now_ms();
+        let now = unix_ms();
         let result = self.change(agent_id, |agent| {
             let key = normal(&title);
             let repeated = agent.suggestions.iter().any(|known| {
@@ -605,7 +599,7 @@ impl InitiativeBook {
         }
         self.change(agent_id, |agent| {
             agent.digest = Some(WorkDigest {
-                created_at: now_ms(),
+                created_at: unix_ms(),
                 summary,
                 items,
             });
@@ -917,7 +911,7 @@ fn notice(
 
 /// Starts looking for due reviews: every `initiative.poll_s` the daemon checks each persistent
 /// agent that has initiative. Between looks it does nothing.
-pub fn start(daemon: &Arc<DaemonState>) {
+pub(crate) fn start(daemon: &Arc<DaemonState>) {
     let weak = Arc::downgrade(daemon);
     tokio::spawn(async move {
         loop {
@@ -937,8 +931,8 @@ pub fn start(daemon: &Arc<DaemonState>) {
 
 /// One look at every agent: reviews those that have initiative, are due and may run now.
 /// Returns the agents reviewed, by agent id.
-pub async fn tick(daemon: &Arc<DaemonState>) -> Vec<String> {
-    let now = now_ms();
+pub(crate) async fn tick(daemon: &Arc<DaemonState>) -> Vec<String> {
+    let now = unix_ms();
     let mut reviewed = Vec::new();
     for env in daemon.environments().list() {
         for agent in &env.agents {
@@ -983,7 +977,7 @@ pub(crate) async fn run_review(
         return Err(stop.message);
     }
     let settings = daemon.settings();
-    let now = now_ms();
+    let now = unix_ms();
     let mut tasks = due(daemon, &agent.id, now);
     if trigger == Trigger::User {
         tasks.review = true;
@@ -1132,7 +1126,7 @@ fn conclude_review(
     if let Some((env, agent)) = daemon.environments().find_agent_anywhere(agent_id) {
         // A failed review waits out the interval like a finished one, so it does not retry in
         // a loop.
-        book.finish_review(agent_id, now_ms(), review.digest_attempted, error.clone());
+        book.finish_review(agent_id, unix_ms(), review.digest_attempted, error.clone());
         announce(daemon, agent_id);
         if review.added > 0 {
             notice(
@@ -1183,7 +1177,7 @@ fn facts(
 ) -> prompt::Facts {
     let book = daemon.initiative();
     let data = book.snapshot(&agent.id);
-    let now = now_ms();
+    let now = unix_ms();
     let mut sessions: Vec<(u64, String)> = Vec::new();
     for session in daemon.sessions() {
         let summary = daemon.summary(&session);
@@ -1380,7 +1374,7 @@ pub(crate) fn watch_agent(
                         book.mark_review_started(&agent_id);
                     } else if !follow_up_turn(&daemon, &agent_id) {
                         // Not the daemon's: the user is talking to the agent.
-                        book.note_user_chat(&agent_id, now_ms());
+                        book.note_user_chat(&agent_id, unix_ms());
                     }
                 }
                 SessionEvent::TextDelta { text } if root => book.push_review_text(&agent_id, &text),
@@ -1417,7 +1411,7 @@ pub(crate) fn check_source(
     let source = source.trim();
     let refused = || {
         format!(
-            "source {source:?} is not something you read in this environment: name a file or folder inside its folders (for example docs/12-roadmap.md#next) or a session id from the list"
+            "source {source:?} is not something you read in this environment: name a file or folder inside its folders (for example docs/backlog.md#next) or a session id from the list"
         )
     };
     if source.is_empty() {
@@ -1814,7 +1808,7 @@ mod tests {
             .unwrap()
             .reports
             .iter_mut()
-            .for_each(|report| report.at = now_ms().saturating_sub(REPORT_GRACE_MS + 1));
+            .for_each(|report| report.at = unix_ms().saturating_sub(REPORT_GRACE_MS + 1));
         book.keep_reports("e", &["q2".to_string()]);
         assert!(!book.is_report("e", "q1"));
         assert!(book.is_report("e", "q2"), "still queued");
@@ -1877,10 +1871,10 @@ mod tests {
     fn user_chat_counts_for_a_while() {
         let book = book();
         assert!(!book.chatted_within("e", 60_000));
-        book.note_user_chat("e", now_ms());
+        book.note_user_chat("e", unix_ms());
         assert!(book.chatted_within("e", 60_000));
         assert!(!book.chatted_within("e", 0));
-        book.note_user_chat("e", now_ms().saturating_sub(120_000));
+        book.note_user_chat("e", unix_ms().saturating_sub(120_000));
         assert!(!book.chatted_within("e", 60_000));
     }
 
@@ -1902,6 +1896,8 @@ mod tests {
             "web_fetch",
             "web_search",
             "memory_remember",
+            "memory_edit",
+            "memory_forget",
             "install_extension",
             "set_model_card",
             "activate_plugin",
@@ -1915,11 +1911,11 @@ mod tests {
     #[test]
     fn a_source_is_named_in_the_brief_once() {
         assert_eq!(
-            with_source("Improve my timeline", Some("docs/12-roadmap.md#next")),
-            "Improve my timeline\n\n(From docs/12-roadmap.md#next.)"
+            with_source("Improve my timeline", Some("docs/backlog.md#next")),
+            "Improve my timeline\n\n(From docs/backlog.md#next.)"
         );
-        let cited = "Do item 3 of docs/12-roadmap.md";
-        assert_eq!(with_source(cited, Some("docs/12-roadmap.md")), cited);
+        let cited = "Do item 3 of docs/backlog.md";
+        assert_eq!(with_source(cited, Some("docs/backlog.md")), cited);
         assert_eq!(with_source("x", None), "x");
     }
 

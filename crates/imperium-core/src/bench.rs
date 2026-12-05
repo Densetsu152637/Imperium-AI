@@ -225,12 +225,14 @@ fn save(state: &DaemonState, result: &BenchResult) -> std::io::Result<()> {
     }
     let temporary = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(&Saved { results }).map_err(std::io::Error::other)?;
-    std::fs::write(&temporary, bytes)?;
-    std::fs::rename(&temporary, &path)
+    imperium_api::fs::replace_file(&path, &temporary, bytes)
 }
 
 /// `models.bench_results`.
-pub fn results(state: &DaemonState, params: ModelBenchResultsParams) -> ModelBenchResultsResult {
+pub(crate) fn results(
+    state: &DaemonState,
+    params: ModelBenchResultsParams,
+) -> ModelBenchResultsResult {
     let saved = {
         let _guard = state
             .bench()
@@ -365,7 +367,10 @@ fn current_fingerprints(state: &DaemonState, runtime: &str) -> (String, String) 
 // ---- starting a run ----
 
 /// `models.bench`: chooses the models, starts the run, and returns it.
-pub fn start(state: Arc<DaemonState>, params: ModelBenchParams) -> Result<BenchRun, ErrorObject> {
+pub(crate) fn start(
+    state: Arc<DaemonState>,
+    params: ModelBenchParams,
+) -> Result<BenchRun, ErrorObject> {
     if state.local_runtime().is_none() {
         return Err(invalid(
             "No local models are set up; add a model folder first.",
@@ -377,6 +382,7 @@ pub fn start(state: Arc<DaemonState>, params: ModelBenchParams) -> Result<BenchR
             let id = wanted
                 .strip_prefix("llamacpp:")
                 .or_else(|| wanted.strip_prefix("vllm:"))
+                .or_else(|| wanted.strip_prefix("ncm:"))
                 .unwrap_or(wanted);
             let Some(row) = listing.models.iter().find(|row| row.id == id) else {
                 return Err(invalid(format!(
@@ -386,12 +392,18 @@ pub fn start(state: Arc<DaemonState>, params: ModelBenchParams) -> Result<BenchR
             if let Some(problem) = &row.problem {
                 return Err(invalid(format!("{} cannot run here: {problem}", row.id)));
             }
+            if !row.enabled {
+                return Err(invalid(format!(
+                    "{} is turned off (\"Use this model\" in Settings → Models)",
+                    row.id
+                )));
+            }
             vec![row.id.clone()]
         }
         _ => listing
             .models
             .iter()
-            .filter(|row| row.problem.is_none())
+            .filter(|row| row.problem.is_none() && row.enabled)
             .map(|row| row.id.clone())
             .collect(),
     };

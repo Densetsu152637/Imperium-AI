@@ -5,15 +5,27 @@
 // Each is staged with `session.attach` and shows as a chip until the message is sent or the chip
 // removed. Holding the push-to-talk key (Settings → Chat) or the mic button records speech;
 // releasing it transcribes into the message box (`voice.transcribe`) without sending, and Esc
-// cancels.
+// cancels. Typing `@` opens a picker over the session's files (`session.files`): the chosen path goes
+// into the message and the file becomes a chip, staged like any attachment but refused by the daemon
+// when it is outside the session's folders. A slash command (`/init`, `/code-review`,
+// `/security-review`) is not sent as text but asks the daemon to run it (`onCommand`).
 
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { ArrowUp, ListPlus, Mic, Paperclip, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 
-import type { Attachment, SendMode, SessionAttachResult, VoiceTranscribeResult } from "@imperium/protocol";
+import type {
+  BuiltinCommand,
+  Attachment,
+  SendMode,
+  SessionAttachResult,
+  SessionFile,
+  SessionFilesResult,
+  VoiceTranscribeResult,
+} from "@imperium/protocol";
 
 import {
+  addMention,
   addUploading,
   baseName,
   canSend,
@@ -25,11 +37,15 @@ import {
   removeChip,
   thumbnail,
   type Chip,
-} from "../attachments";
+} from "../sessions/attachments";
 import { ComposerChips } from "../components/AttachmentChips";
+import { MentionPicker, mentionOptionId } from "../components/MentionPicker";
+import { IconButton } from "../components/IconButton";
 import type { DaemonClient } from "../daemon/client";
 import { insideTauri } from "../daemon/connection";
-import { useSettings } from "../settings";
+import { useSettings } from "../settings/settings";
+import { activeMention, composeMessage, insertMention, mentionToken, syncMentions, withoutMention } from "../sessions/mentions";
+import { builtinOf, parseSlash } from "../sessions/slash";
 import {
   Recorder,
   formatElapsed,
@@ -40,7 +56,7 @@ import {
   pttStep,
   type PttEvent,
   type PttState,
-} from "../voice";
+} from "../sessions/voice";
 
 /** The most a browser uploads in one `session.attach` (the daemon connection takes about 16 MiB per message). */
 const UPLOAD_LIMIT = 12 * 1024 * 1024;
@@ -52,6 +68,8 @@ type Props = {
   client: DaemonClient | null;
   placeholder: string;
   onSend: (text: string, mode: SendMode, attachments: Attachment[]) => void;
+  /** A slash command, with what followed it; without it (a subagent's view) it is an ordinary message. */
+  onCommand?: (command: BuiltinCommand, args: string) => void;
   /** Text to put in the message box (a message branched from, to edit); `nonce` repeats it. */
   prefill?: { text: string; nonce: number } | null;
 };
@@ -61,13 +79,22 @@ const chipKey = () => `chip-${++nextKey}`;
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
-export function Composer({ sessionId, busy, hidden, client, placeholder, onSend, prefill = null }: Props) {
+/** Matches the picker asks for at a time. */
+const MENTION_LIMIT = 8;
+
+export function Composer({ sessionId, busy, hidden, client, placeholder, onSend, onCommand, prefill = null }: Props) {
   const settings = useSettings();
   const [draft, setDraft] = useState("");
   const [chips, setChips] = useState<Chip[]>([]);
   const [dragging, setDragging] = useState(false);
   const [ptt, setPtt] = useState<PttState>({ phase: "idle" });
   const [now, setNow] = useState(Date.now());
+  const [caret, setCaret] = useState(0);
+  const [found, setFound] = useState<{ files: SessionFile[]; truncated: boolean }>({ files: [], truncated: false });
+  const [picked, setPicked] = useState(0);
+  // The `@` Esc closed the picker for, so typing on does not reopen it.
+  const [dismissed, setDismissed] = useState<number | null>(null);
+  const pickerId = useId();
   const pttRef = useRef(ptt);
   const recorder = useRef(new Recorder());
   const starting = useRef<Promise<void> | null>(null);
@@ -79,7 +106,60 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
   useEffect(() => {
     setDraft("");
     setChips([]);
+    setFound({ files: [], truncated: false });
   }, [sessionId]);
+
+  // ---- @ mentions ----
+
+  const mention = activeMention(draft, caret);
+  const query = mention?.query ?? null;
+  useEffect(() => {
+    if (query === null || !client) {
+      setFound({ files: [], truncated: false });
+      setDismissed(null);
+      return;
+    }
+    let current = true;
+    const timer = window.setTimeout(() => {
+      client
+        .call<SessionFilesResult>("session.files", { session_id: sessionId, query, limit: MENTION_LIMIT })
+        .then((result) => {
+          if (!current) return;
+          setFound({ files: result.files, truncated: result.truncated });
+          setPicked(0);
+        })
+        .catch(() => current && setFound({ files: [], truncated: false }));
+    }, 80);
+    return () => {
+      current = false;
+      window.clearTimeout(timer);
+    };
+  }, [client, sessionId, query]);
+  const pickerOpen = mention !== null && dismissed !== mention.start && found.files.length > 0;
+
+  const chooseMention = (file: SessionFile) => {
+    if (!mention) return;
+    const token = mentionToken(file.relative);
+    const next = insertMention(draft, mention, file.relative);
+    setDraft(next.text);
+    setCaret(next.caret);
+    requestAnimationFrame(() => {
+      field.current?.focus();
+      field.current?.setSelectionRange(next.caret, next.caret);
+    });
+    if (chips.some((chip) => chip.mention === token)) return;
+    const key = chipKey();
+    setChips((all) => addMention(all, key, token, file.relative, file.directory ? file.path : undefined));
+    if (!file.directory) void stage(key, { name: baseName(file.path), path: file.path, mention: true });
+  };
+
+  // Deleting a mention's token from the message drops its chip.
+  useEffect(() => {
+    setChips((all) => {
+      const kept = syncMentions(all, draft);
+      return kept.length === all.length ? all : kept;
+    });
+  }, [draft]);
 
   // A message branched from comes back for editing.
   useEffect(() => {
@@ -91,7 +171,7 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
   // ---- Attachments ----
 
   const stage = useCallback(
-    async (key: string, params: { name: string; path?: string; data?: string }, preview?: string) => {
+    async (key: string, params: { name: string; path?: string; data?: string; mention?: boolean }, preview?: string) => {
       if (!client) {
         setChips((all) => markFailed(all, key, "Not connected to the daemon"));
         return;
@@ -284,7 +364,12 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
   // shortcut that steers directly is Ctrl+Shift+Enter.
   const send = (mode: SendMode = "queue") => {
     if (!canSend(draft, chips)) return;
-    onSend(draft.trim(), mode, readyAttachments(chips));
+    const slash = chips.length === 0 ? parseSlash(draft) : null;
+    if (slash && onCommand) {
+      onCommand(builtinOf(slash.command), slash.rest);
+    } else {
+      onSend(composeMessage(draft, chips), mode, readyAttachments(chips));
+    }
     setDraft("");
     setChips([]);
   };
@@ -322,20 +407,19 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
           {ptt.phase === "error" && (
             <>
               <span>{ptt.message}</span>
-              <button
-                type="button"
-                className="ghost icon-only"
-                onClick={() => dispatch({ type: "dismiss" })}
-                aria-label="Dismiss"
-                title="Dismiss"
-              >
-                <X aria-hidden="true" />
-              </button>
+              <IconButton icon={X} label="Dismiss" size="sm" onClick={() => dispatch({ type: "dismiss" })} />
             </>
           )}
         </div>
       )}
-      <ComposerChips chips={chips} onRemove={(key) => setChips((all) => removeChip(all, key))} />
+      <ComposerChips
+        chips={chips}
+        onRemove={(key) => {
+          const gone = chips.find((chip) => chip.key === key);
+          if (gone?.mention) setDraft((current) => withoutMention(current, gone.mention ?? ""));
+          setChips((all) => removeChip(all, key));
+        }}
+      />
       <form
         className="composer"
         onSubmit={(event) => {
@@ -343,15 +427,13 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
           send();
         }}
       >
-        <button
-          type="button"
-          className="ghost icon-only composer-tool"
+        <IconButton
+          icon={Paperclip}
+          label="Attach files"
+          tooltip="Attach files (or paste, or drop them here)"
+          className="composer-tool"
           onClick={() => void choose()}
-          aria-label="Attach files"
-          title="Attach files (or paste, or drop them here)"
-        >
-          <Paperclip aria-hidden="true" />
-        </button>
+        />
         <input
           ref={picker}
           type="file"
@@ -362,12 +444,30 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
             event.target.value = "";
           }}
         />
+        {pickerOpen && (
+          <MentionPicker
+            id={pickerId}
+            files={found.files}
+            index={picked}
+            truncated={found.truncated}
+            onChoose={chooseMention}
+            onHover={setPicked}
+          />
+        )}
         <textarea
           ref={field}
           value={draft}
           aria-label="Message"
           placeholder={placeholder}
-          onChange={(event) => setDraft(event.target.value)}
+          role={pickerOpen ? "combobox" : undefined}
+          aria-expanded={pickerOpen || undefined}
+          aria-controls={pickerOpen ? pickerId : undefined}
+          aria-activedescendant={pickerOpen ? mentionOptionId(pickerId, picked) : undefined}
+          onChange={(event) => {
+            setDraft(event.target.value);
+            setCaret(event.target.selectionStart);
+          }}
+          onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
           onPaste={(event) => {
             const files = [...event.clipboardData.files];
             if (files.length === 0) return;
@@ -375,6 +475,25 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
             attachFiles(files);
           }}
           onKeyDown={(event) => {
+            if (pickerOpen && mention) {
+              const last = found.files.length - 1;
+              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                event.preventDefault();
+                const step = event.key === "ArrowDown" ? 1 : -1;
+                setPicked((index) => (index + step < 0 ? last : index + step > last ? 0 : index + step));
+                return;
+              }
+              if ((event.key === "Enter" && !event.shiftKey) || event.key === "Tab") {
+                event.preventDefault();
+                chooseMention(found.files[Math.min(picked, last)]);
+                return;
+              }
+              if (event.key === "Escape") {
+                event.preventDefault();
+                setDismissed(mention.start);
+                return;
+              }
+            }
             if (event.key !== "Enter") return;
             const modified = event.ctrlKey || event.metaKey;
             if (modified && event.shiftKey) {
@@ -390,16 +509,16 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
           }}
           rows={1}
         />
-        <button
-          type="button"
-          className={`ghost icon-only composer-tool mic${recording ? " recording" : ""}`}
-          aria-label={recording ? "Recording: release to transcribe" : "Hold to talk"}
-          aria-pressed={recording}
-          title={
+        <IconButton
+          icon={Mic}
+          label={recording ? "Recording: release to transcribe" : "Hold to talk"}
+          tooltip={
             settings.pushToTalkKey === "off"
               ? "Hold to talk; release to transcribe into the message"
               : `Hold to talk (or hold ${settings.pushToTalkKey}); release to transcribe into the message`
           }
+          className={`composer-tool mic${recording ? " recording" : ""}`}
+          aria-pressed={recording}
           disabled={ptt.phase === "transcribing"}
           onPointerDown={(event) => {
             event.preventDefault();
@@ -415,18 +534,16 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
               pttRef.current.phase === "recording" ? { type: "release", at: Date.now() } : { type: "press", at: Date.now() },
             );
           }}
-        >
-          <Mic aria-hidden="true" />
-        </button>
-        <button
+        />
+        <IconButton
           type="submit"
+          icon={busy ? ListPlus : ArrowUp}
+          label={busy ? "Queue" : "Send"}
+          tooltip={busy ? "Queue for after this turn (Enter)" : "Send (Enter)"}
+          variant="primary"
           className="send"
           disabled={!ready}
-          aria-label={busy ? "Queue" : "Send"}
-          title={busy ? "Queue for after this turn (Enter)" : "Send (Enter)"}
-        >
-          {busy ? <ListPlus aria-hidden="true" /> : <ArrowUp aria-hidden="true" />}
-        </button>
+        />
       </form>
     </div>
   );

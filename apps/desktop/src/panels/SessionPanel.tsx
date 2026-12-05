@@ -11,6 +11,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
 import type {
+  BuiltinCommand,
   Attachment,
   BudgetStatus,
   LocalModelRow,
@@ -27,8 +28,8 @@ import type {
   SessionControlResult,
 } from "@imperium/protocol";
 
-import { ProjectIcon, projectName, type ProjectIcons } from "../projectIcons";
-import { entryForEvent } from "../sessionSearch";
+import { ProjectIcon, projectName, type ProjectIcons } from "../environments/projectIcons";
+import { entryForEvent } from "../sessions/sessionSearch";
 import {
   ROOT,
   agentName,
@@ -42,26 +43,32 @@ import {
   totals,
   type Entry,
   type SessionState,
-} from "../sessions";
-import { describeUsage, formatShare, indicator, modelSpec } from "../budgets";
+} from "../sessions/sessions";
+import { describeUsage, formatShare, indicator, modelSpec } from "../models/budgets";
 import { describeRule } from "../components/PermissionsEditor";
-import { RowMenu } from "../components/RowMenu";
+import { Badge } from "../components/Badge";
+import { IconButton } from "../components/IconButton";
+import { Menu } from "../components/Menu";
+import { Notice } from "../components/Notice";
 import { Select } from "../components/Select";
 import { Switch } from "../components/Switch";
+import { ThinkingBlock } from "../components/ThinkingBlock";
 import { ToolCall } from "../components/ToolCall";
 import { JumpToLatest } from "../components/JumpToLatest";
 import { ToolGroup } from "../components/ToolGroup";
-import { useFollowScroll } from "../useFollowScroll";
-import { groupToolRuns, itemForEntry } from "../toolCalls";
+import { useFollowScroll } from "../sessions/useFollowScroll";
+import { groupToolRuns, itemForEntry } from "../sessions/toolCalls";
 import { WaitLine } from "../components/WaitLine";
-import { describeWait, type Residency } from "../waits";
-import { modelName, useModelNames } from "../modelNames";
+import { describeWait, type Residency } from "../sessions/waits";
+import { modelName, useModelNames } from "../models/modelNames";
 import type { DaemonClient } from "../daemon/client";
 import { SentAttachments } from "../components/AttachmentChips";
+import { reasoningAvailable } from "../sessions/effort";
 import { Composer } from "./Composer";
 import { CompareForm } from "./ComparePanel";
 import { ContextBreakdownView } from "./ContextBreakdown";
 import { ModelSuggestionCard } from "./ModelSuggestionCard";
+import { PullRequestCard } from "./PullRequestCard";
 import {
   EffortSelect,
   PermissionModeSelect,
@@ -70,18 +77,22 @@ import {
   type PermissionMode,
 } from "./ModelSelect";
 import { StatusBadge } from "./StatusBadge";
-import { useSettings } from "../settings";
-import { canStop, isStopShortcut, isStopped } from "../stop";
-import { editStillValid, queueActions, queueLabel, steeredLabel, type QueueChange } from "../queue";
+import { formatShortcut } from "../commands/registry";
+import { useSettings } from "../settings/settings";
+import { bindingFor, isCapturing, triggers } from "../settings/shortcuts";
+import { canStop, isStopped } from "../sessions/stop";
+import { editStillValid, queueActions, queueLabel, steeredLabel, type QueueChange } from "../sessions/queue";
 import { ModelName } from "../components/ModelName";
-import { startedByNote } from "../agents";
-import { branchNote } from "../branches";
+import { startedByNote } from "../sessions/agents";
+import { branchNote } from "../sessions/branches";
 
 type Props = {
   session: SessionState;
   icons: ProjectIcons;
   /** Sends a message: `queue` starts a turn, or waits while one runs; `steer` joins the running turn. */
   onSend: (text: string, mode: SendMode, attachments: Attachment[]) => void;
+  /** A slash command: has the daemon send its built-in prompt (`session.builtin`). */
+  onCommand?: (command: BuiltinCommand, args: string) => void;
   /** Edits, removes, or steers a queued message (`session.queue`). */
   onChangeQueued: (id: string, change: QueueChange) => void;
   onRespond: (requestId: number, decision: PermissionDecision) => void;
@@ -145,6 +156,7 @@ export function SessionPanel({
   session,
   icons,
   onSend,
+  onCommand,
   onChangeQueued,
   onRespond,
   onAlwaysAllow,
@@ -186,7 +198,7 @@ export function SessionPanel({
   const sessionId = session.summary.session_id;
   const items = useMemo(() => groupToolRuns(session.entries), [session.entries]);
 
-  // Follows the newest output until the reader scrolls up (roadmap item 20).
+  // Follows the newest output until the reader scrolls up.
   const follow = useFollowScroll({
     count: items.length,
     activity: `${entryCount}:${lastLength}`,
@@ -243,11 +255,12 @@ export function SessionPanel({
         residency,
         name: (id) => modelName(aliases, id),
       });
+  const stopKeys = formatShortcut(bindingFor(settings.shortcuts, "session.stop"));
   const wait = stopped && described?.action !== "budget" ? null : described;
-  // Ctrl+. (Cmd+. on macOS) stops a running session or resumes a stopped one.
+  // The stop shortcut (Ctrl+. by default; Settings → Keyboard) stops a running session or resumes a stopped one.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (!isStopShortcut(event) || archived) return;
+      if (isCapturing() || !triggers(event, settings.shortcuts, "session.stop") || archived) return;
       if (stopped || stoppable) {
         event.preventDefault();
         onStop(!stopped);
@@ -255,7 +268,7 @@ export function SessionPanel({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [stopped, stoppable, archived, onStop]);
+  }, [stopped, stoppable, archived, onStop, settings.shortcuts]);
 
   return (
     <div className="session">
@@ -270,13 +283,13 @@ export function SessionPanel({
             <button
               className="stop-session ghost danger"
               onClick={() => onStop(true)}
-              title="Stop: pause the agent and its subagents at their next safe point (Ctrl+.)"
+              title={`Stop: pause the agent and its subagents at their next safe point (${stopKeys})`}
             >
               <Square aria-hidden="true" /> Stop
             </button>
           )}
           {stopped ? (
-            <button className="resume-now primary" onClick={() => onStop(false)} title="Resume all work (Ctrl+.)">
+            <button className="resume-now primary" onClick={() => onStop(false)} title={`Resume all work (${stopKeys})`}>
               <Play aria-hidden="true" /> Resume
             </button>
           ) : (
@@ -313,6 +326,13 @@ export function SessionPanel({
         </p>
       )}
 
+      <PullRequestCard
+        sessionId={sessionId}
+        url={session.summary.pull_request_url ?? null}
+        archived={archived}
+        client={client}
+      />
+
       {session.plan && <PlanView plan={session.plan} />}
 
       <div className="conversation" aria-live="polite" ref={conversation}>
@@ -338,6 +358,7 @@ export function SessionPanel({
               onOpenAgent={onOpenAgent}
               agentName={(id) => agentName(session, id)}
               onBranch={archived ? undefined : onBranch}
+              capped={session.summary.capped === true}
             />
           ),
         )}
@@ -393,15 +414,7 @@ export function SessionPanel({
           className="session-drawer"
           aria-label={drawer === "context" ? "Context and outputs" : drawer === "compare" ? "Compare models" : "Session options"}
         >
-          <button
-            type="button"
-            className="ghost icon-only session-drawer-close"
-            onClick={() => setDrawer(null)}
-            aria-label="Close"
-            title="Close"
-          >
-            <X aria-hidden="true" />
-          </button>
+          <IconButton icon={X} label="Close" size="sm" className="session-drawer-close" onClick={() => setDrawer(null)} />
           {drawer === "compare" ? (
             onCompare && (
               <CompareForm
@@ -479,6 +492,10 @@ export function SessionPanel({
         client={client}
         placeholder={composerHint(settings.sendKey === "enter", session.busy)}
         onSend={send}
+        onCommand={onCommand && ((command, args) => {
+          follow.resume();
+          onCommand(command, args);
+        })}
         prefill={prefill}
       />
 
@@ -494,10 +511,12 @@ export function SessionPanel({
           onOpenLocalModels={onOpenLocalModels}
           onSwitch={onSetModel}
         />
-        {onSetEffort && session.summary.reasoning && (
+        {onSetEffort && (
           <EffortSelect
             key={`effort-${session.summary.session_id}`}
             current={session.summary.effort}
+            reasons={reasoningAvailable(session.summary)}
+            hasModel={session.summary.model !== null}
             disabled={archived}
             onChange={onSetEffort}
           />
@@ -510,6 +529,14 @@ export function SessionPanel({
             onChange={onSetPermissionMode}
           />
         )}
+        {session.summary.capped && (
+          <Badge
+            tone="warn"
+            title="Every call that is not a read asks, whatever the mode or the rules say, and an approval covers one call only. A session started from review comments written by other people stays capped for good: start a new session, or branch, to work uncapped. A session woken by review comments is capped until the wake ends."
+          >
+            capped (review wake)
+          </Badge>
+        )}
         <span className="session-footer-spacer" />
         {sum.costUsd !== null && (
           <span className="session-cost muted" title="Session cost">
@@ -517,30 +544,28 @@ export function SessionPanel({
           </span>
         )}
         {onCompare && !archived && (
-          <button
-            type="button"
-            className="ghost icon-only footer-button"
+          <IconButton
+            icon={GitCompare}
+            label="Compare models"
+            tooltip="Compare models: send one message to a copy of this conversation on several models"
+            size="sm"
+            className="footer-button"
             onClick={() => toggle("compare")}
-            aria-label="Compare models"
             aria-expanded={drawer === "compare"}
             aria-controls={drawer === "compare" ? drawerId : undefined}
             disabled={session.busy}
-            title="Compare models: send one message to a copy of this conversation on several models"
-          >
-            <GitCompare aria-hidden="true" />
-          </button>
+          />
         )}
-        <button
-          type="button"
-          className="ghost icon-only footer-button"
+        <IconButton
+          icon={SlidersHorizontal}
+          label="Session options"
+          tooltip={`Session options: Markdown and usage limits (when usage runs out: ${describePolicy(session.summary.resume_policy)})`}
+          size="sm"
+          className="footer-button"
           onClick={() => toggle("options")}
-          aria-label="Session options"
           aria-expanded={drawer === "options"}
           aria-controls={drawer === "options" ? drawerId : undefined}
-          title={`Session options: Markdown and usage limits (when usage runs out: ${describePolicy(session.summary.resume_policy)})`}
-        >
-          <SlidersHorizontal aria-hidden="true" />
-        </button>
+        />
         <BudgetMark
           budgets={budgets}
           environmentId={session.summary.environment_id ?? null}
@@ -683,6 +708,7 @@ function QuestionsView({
             </span>
           )}
           <input
+            className="field"
             id={`${inputId}-${index}`}
             value={answers[index] ?? ""}
             disabled={entry.answered}
@@ -712,9 +738,12 @@ export function EntryView({
   onOpenAgent,
   agentName = (id) => id,
   onBranch,
+  capped = false,
 }: {
   entry: Entry;
   rendered: boolean;
+  /** The session is capped (review wake): an approval covers one call and cannot be kept for the session. */
+  capped?: boolean;
   onRespond: Props["onRespond"];
   onAlwaysAllow?: Props["onAlwaysAllow"];
   onAnswer: Props["onAnswer"];
@@ -727,15 +756,14 @@ export function EntryView({
   const branch = (title: string) =>
     onBranch &&
     entry.event !== undefined && (
-      <button
-        type="button"
-        className="ghost icon-only message-action"
-        aria-label="Branch from here"
-        title={title}
+      <IconButton
+        icon={GitBranch}
+        label="Branch from here"
+        tooltip={title}
+        size="sm"
+        className="message-action"
         onClick={() => onBranch(entry.event!)}
-      >
-        <GitBranch aria-hidden="true" />
-      </button>
+      />
     );
   switch (entry.kind) {
     case "user":
@@ -761,6 +789,8 @@ export function EntryView({
           {rendered ? <ReactMarkdown remarkPlugins={[remarkGfm]}>{entry.text}</ReactMarkdown> : <pre>{entry.text}</pre>}
         </div>
       );
+    case "thinking":
+      return <ThinkingBlock entry={entry} />;
     case "tool":
       return <ToolCall entry={entry} />;
     case "task":
@@ -784,9 +814,9 @@ export function EntryView({
         <div className="permission" role="group" aria-label="Permission request">
           <span>
             {entry.agentId !== "root" && (
-              <span className="badge running" title={entry.agentId}>
+              <Badge tone="accent" title={entry.agentId}>
                 {agentName(entry.agentId)}
-              </span>
+              </Badge>
             )}{" "}
             Allow{" "}
             <strong>{entry.summary}</strong>?
@@ -801,10 +831,22 @@ export function EntryView({
               <button className="ghost danger small" onClick={() => onRespond(entry.requestId, "deny")}>
                 Deny
               </button>
-              <RowMenu
+              <Menu
                 label="More ways to allow"
                 items={[
-                  { label: "Always this session", icon: ShieldCheck, onSelect: () => onRespond(entry.requestId, "allow_for_session") },
+                  ...(capped
+                    ? []
+                    : [
+                        entry.tool === "run_command"
+                          ? {
+                              // A command allowed for the session is that exact command line only.
+                              label: "Always this command, this session",
+                              icon: ShieldCheck,
+                              title: "Runs this exact command line again without asking for the rest of the session; any other command still asks.",
+                              onSelect: () => onRespond(entry.requestId, "allow_for_session"),
+                            }
+                          : { label: "Always this session", icon: ShieldCheck, onSelect: () => onRespond(entry.requestId, "allow_for_session") },
+                      ]),
                   ...(entry.suggestedRule && onAlwaysAllow
                     ? [
                         {
@@ -831,9 +873,17 @@ export function EntryView({
         </p>
       );
     case "error":
-      return <p className="error">Turn failed: {entry.message}</p>;
+      return (
+        <Notice tone="danger" title="Turn failed" className="entry-notice">
+          {entry.message}
+        </Notice>
+      );
     case "notice":
-      return <p className="notice">{entry.message}</p>;
+      return (
+        <Notice tone="info" className="entry-notice">
+          {entry.message}
+        </Notice>
+      );
     case "suggestion":
       return null;
   }
@@ -883,6 +933,7 @@ export function QueueView({
             <span className="queue-kind">{queueLabel(message)}</span>
             {isEditing ? (
               <input
+                className="field"
                 aria-label="Edit queued message"
                 autoFocus
                 value={editing.text}
@@ -908,25 +959,25 @@ export function QueueView({
             )}
             <span className="buttons">
               {actions.includes("edit") && !isEditing && (
-                <button
-                  className="ghost icon-only row-tool"
+                <IconButton
+                  icon={Pencil}
+                  label="Edit queued message"
+                  size="sm"
+                  className="row-tool"
                   onClick={() => setEditing({ id: message.id, text: message.text })}
-                  aria-label="Edit queued message"
-                  title="Edit"
-                >
-                  <Pencil aria-hidden="true" />
-                </button>
+                />
               )}
-              <button
-                className="ghost icon-only row-tool danger"
+              <IconButton
+                icon={Trash}
+                label="Remove queued message"
+                variant="danger"
+                size="sm"
+                className="row-tool"
                 onClick={() => onChange(message.id, { kind: "remove" })}
-                aria-label="Remove queued message"
-                title="Remove"
-              >
-                <Trash aria-hidden="true" />
-              </button>
+              />
               {actions.includes("steer") && (
                 <button
+                  type="button"
                   className="ghost small steer"
                   onClick={() => onChange(message.id, { kind: "steer" })}
                   aria-label="Steer the running turn with this message"
@@ -1002,6 +1053,7 @@ function ResumeControls({ policy, onSave }: { policy: ResumePolicy; onSave: Prop
           <label>
             At
             <input
+              className="field"
               type="time"
               required
               value={draft.at_time ?? ""}
@@ -1013,6 +1065,7 @@ function ResumeControls({ policy, onSave }: { policy: ResumePolicy; onSave: Prop
           <label title={draft.mode === "retry_every" ? undefined : "How often to retry when no reset time is known"}>
             {draft.mode === "retry_every" ? "Every" : "Retry every"}
             <input
+              className="field"
               type="number"
               min={1}
               max={1440}
@@ -1026,6 +1079,7 @@ function ResumeControls({ policy, onSave }: { policy: ResumePolicy; onSave: Prop
           <label>
             Give up after
             <input
+              className="field"
               type="number"
               min={1}
               max={168}

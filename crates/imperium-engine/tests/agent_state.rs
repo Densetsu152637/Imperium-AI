@@ -147,11 +147,16 @@ fn start(url: &str, dir: &std::path::Path, resume: bool) -> Session {
         max_steps: 8,
         auto_compact: false,
         auto_compact_at: None,
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: Default::default(),
         keep_agent_state: true,
         background: None,
         checkpoints: None,
         budget_gate: None,
         effort: Default::default(),
+        knowledge: Default::default(),
         journal_path: dir.join(".sessions/s.jsonl"),
     })
     .unwrap()

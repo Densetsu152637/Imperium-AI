@@ -5,8 +5,11 @@
 import { LoaderCircle, Play, Square } from "lucide-react";
 import { useEffect, useState } from "react";
 
-import { formatElapsed, type WaitView } from "../waits";
-import { modelAliases } from "../modelNames";
+import { formatShortcut } from "../commands/registry";
+import { useSettings } from "../settings/settings";
+import { bindingFor } from "../settings/shortcuts";
+import { formatElapsed, type WaitView } from "../sessions/waits";
+import { modelAliases } from "../models/modelNames";
 
 /** The current time, every second while `active`. */
 function useNow(active: boolean): number {
@@ -39,6 +42,7 @@ function modelLabel(model: string): string {
 
 export function WaitLine({ view, compact = false, ...handlers }: { view: WaitView; compact?: boolean } & WaitHandlers) {
   const now = useNow(true);
+  const stopKeys = formatShortcut(bindingFor(useSettings().shortcuts, "session.stop"));
   const elapsed = formatElapsed(now - view.since);
   return (
     <div className={`wait-line${compact ? " compact" : ""}`} role="status" title={view.model ? modelLabel(view.model) : undefined}>
@@ -48,26 +52,26 @@ export function WaitLine({ view, compact = false, ...handlers }: { view: WaitVie
         {elapsed}
       </span>
       {view.action === "stop" && handlers.onStop && (
-        <button type="button" className="ghost danger" onClick={handlers.onStop} title="Stop: pause the agent and its subagents at their next safe point (Ctrl+.)">
+        <button type="button" className="ghost danger small" onClick={handlers.onStop} title={`Stop: pause the agent and its subagents at their next safe point (${stopKeys})`}>
           <Square aria-hidden="true" /> Stop
         </button>
       )}
       {view.action === "resume" && handlers.onResume && (
-        <button type="button" className="ghost" onClick={handlers.onResume}>
+        <button type="button" className="ghost small" onClick={handlers.onResume}>
           <Play aria-hidden="true" /> Resume
         </button>
       )}
       {view.action === "resume_now" && handlers.onResumeNow && (
-        <button type="button" className="ghost" onClick={handlers.onResumeNow}>
+        <button type="button" className="ghost small" onClick={handlers.onResumeNow}>
           Resume now
         </button>
       )}
       {view.action === "budget" && handlers.onBudget && (
         <>
-          <button type="button" className="primary" onClick={() => handlers.onBudget?.(true)}>
+          <button type="button" className="primary small" onClick={() => handlers.onBudget?.(true)}>
             Send anyway
           </button>
-          <button type="button" className="ghost" onClick={() => handlers.onBudget?.(false)}>
+          <button type="button" className="ghost small" onClick={() => handlers.onBudget?.(false)}>
             Don&apos;t send
           </button>
         </>

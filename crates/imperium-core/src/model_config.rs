@@ -21,7 +21,7 @@ const HEADER: &str = "# Written by the Imperium desktop app (Models dialog). Set
                       # win over config.toml, key by key. The app rewrites this file.\n\n";
 
 /// Every local model's settings and every model-table row's, as saved and as in effect.
-pub fn config(state: &DaemonState) -> ModelConfigResult {
+pub(crate) fn config(state: &DaemonState) -> ModelConfigResult {
     let file = state.paths().app_models_file();
     let saved = read_app_file(&file).unwrap_or_else(|error| {
         tracing::warn!("{error}");
@@ -32,7 +32,7 @@ pub fn config(state: &DaemonState) -> ModelConfigResult {
 
 /// Saves the updates to the app layer and applies them; with `dry_run`, only checks them and
 /// returns what the result would be.
-pub fn set_config(
+pub(crate) fn set_config(
     state: &DaemonState,
     params: ModelSetConfigParams,
 ) -> Result<ModelConfigResult, String> {
@@ -57,23 +57,23 @@ pub fn set_config(
             })
             .ok_or_else(|| format!("local model {}: no such model in models.folders", update.id))?;
         let settings = &update.settings;
-        if model.format == imperium_local::scan::Format::Safetensors
+        if model.format != imperium_local::scan::Format::Gguf
             && (settings.cache_type_k.is_some()
                 || settings.cache_type_v.is_some()
                 || settings.flash_attn.is_some()
                 || settings.max_gpu_layers.is_some())
         {
             return Err(format!(
-                "local model {}: cache types, flash attention and GPU layers do not apply to a vLLM model",
-                update.id
+                "local model {}: cache types, flash attention and GPU layers do not apply to a {} model",
+                update.id,
+                runtime_name(model.format)
             ));
         }
-        if model.format == imperium_local::scan::Format::Safetensors
-            && settings.draft_model.is_some()
-        {
+        if model.format != imperium_local::scan::Format::Gguf && settings.draft_model.is_some() {
             return Err(format!(
-                "local model {}: a draft model does not apply to a vLLM model",
-                update.id
+                "local model {}: a draft model does not apply to a {} model",
+                update.id,
+                runtime_name(model.format)
             ));
         }
         if settings.draft_model.as_deref() == Some(update.id.as_str()) {
@@ -122,9 +122,13 @@ pub fn set_config(
         );
     }
     if let Some(hidden) = &params.hidden {
-        set_hidden(&mut saved, hidden);
+        set_specs(&mut saved, "hidden", hidden);
+    }
+    if let Some(disabled) = &params.disabled {
+        set_specs(&mut saved, "disabled", disabled);
     }
     let candidate = candidate(state, &file, &saved)?;
+    refuse_disabled_default(&current, &candidate)?;
     if params.dry_run {
         return Ok(result(state, &candidate, &saved));
     }
@@ -201,8 +205,17 @@ pub(crate) struct CardChange {
     pub after: Option<String>,
 }
 
+/// The name of the runtime that serves `format`, for messages.
+fn runtime_name(format: imperium_local::scan::Format) -> &'static str {
+    match format {
+        imperium_local::scan::Format::Gguf => "llama.cpp",
+        imperium_local::scan::Format::Safetensors => "vLLM",
+        imperium_local::scan::Format::NcmSafetensors => "NCM",
+    }
+}
+
 /// Finds where `model` keeps its card: a model table row by id (or by spec), else a local model
-/// by id (or by its `llamacpp:` / `vllm:` spec).
+/// by id (or by its `llamacpp:` / `vllm:` / `ncm:` spec).
 pub(crate) fn card_target(state: &DaemonState, model: &str) -> Result<(String, CardKind), String> {
     let model = model.trim();
     let settings = state.settings();
@@ -212,6 +225,7 @@ pub(crate) fn card_target(state: &DaemonState, model: &str) -> Result<(String, C
     let local_id = model
         .strip_prefix("llamacpp:")
         .or_else(|| model.strip_prefix("vllm:"))
+        .or_else(|| model.strip_prefix("ncm:"))
         .unwrap_or(model);
     let local = state.local_runtime().and_then(|local| {
         local
@@ -329,8 +343,27 @@ fn write_app_file(file: &Path, saved: &Table) -> Result<(), String> {
         .map_err(|error| format!("could not replace {}: {error}", file.display()))
 }
 
-/// Sets `models.hidden` to `specs` (sorted, each once), or removes it when there are none.
-fn set_hidden(saved: &mut Table, specs: &[String]) {
+/// Refuses switching off the model new sessions start on (`models.default`): the user picks
+/// another default first (`models.use`), so a new session never starts on a model that is off.
+/// A default that was already off before this save (a hand edit) does not block other changes.
+fn refuse_disabled_default(current: &Settings, candidate: &Settings) -> Result<(), String> {
+    let Some(default) = candidate.models.default.as_deref() else {
+        return Ok(());
+    };
+    // `models.default` may be a model table id as well as a spec.
+    let spec = candidate.models.spec_of(default);
+    if candidate.models.is_disabled(spec) && !current.models.is_disabled(spec) {
+        return Err(format!(
+            "{spec} is the default model for new sessions, so it cannot be turned off. Choose \
+             another default model first, then turn this one off"
+        ));
+    }
+    Ok(())
+}
+
+/// Sets `models.<key>` (a list of model specs, such as `hidden` or `disabled`) to `specs`
+/// (sorted, each once), or removes it when there are none.
+fn set_specs(saved: &mut Table, key: &str, specs: &[String]) {
     let mut specs: Vec<String> = specs
         .iter()
         .map(|spec| spec.trim().to_string())
@@ -346,9 +379,9 @@ fn set_hidden(saved: &mut Table, specs: &[String]) {
         return;
     };
     if specs.is_empty() {
-        models.remove("hidden");
+        models.remove(key);
     } else {
-        models.insert("hidden".into(), strings(&specs));
+        models.insert(key.into(), strings(&specs));
     }
 }
 
@@ -507,6 +540,7 @@ fn effective(launch: &ModelLaunch) -> LocalLaunchEffective {
         },
         context_auto: launch.context_auto,
         pool_tokens: launch.pool_tokens,
+        pool_max: launch.pool_max.max(launch.pool_tokens),
         pool_fixed: launch.pool_fixed,
         pool_clamped: launch.pool_clamped,
         slots: launch.slots,
@@ -549,20 +583,37 @@ fn result(state: &DaemonState, settings: &Settings, saved: &Table) -> ModelConfi
             .iter()
             .map(|model| {
                 // Sized for the model like the supervisor sizes it: the context ceiling, and
-                // the pool it starts with (or has grown to).
-                let launch = supervisor.sized(model, &settings.launch_of(&model.id));
-                let (footprint, placement) = supervisor.plan_with(model, &launch);
+                // the pool it starts with (or has grown to). The memory figures are those of
+                // the pool at its ceiling, what the model may reserve, not of its start.
+                let (launch, footprint, placement) =
+                    supervisor.config_estimate(model, &settings.launch_of(&model.id));
                 let cpu_lane = settings.cpu_row(&model.id).is_some();
                 let (draft_in_use, draft_notice) = supervisor.draft_state(model, &launch);
-                let vllm = model.format == imperium_local::scan::Format::Safetensors;
+                let spec = format!("{}:{}", model.format.endpoint(), model.id);
                 LocalModelConfig {
                     id: model.id.clone(),
-                    runtime: if vllm { "vllm" } else { "llamacpp" }.into(),
+                    runtime: model.format.endpoint().into(),
                     saved: from_local(
                         saved_entry(saved, &["runtime", "llamacpp", "models"], &model.id)
                             .unwrap_or_default(),
                     ),
-                    effective: effective(&launch),
+                    effective: LocalLaunchEffective {
+                        // Without the model's KV size per token the planner estimates the
+                        // cache from the file size, whatever the pool: no token count then.
+                        pool_max: if model
+                            .info
+                            .kv_bytes_per_token_kv(
+                                imperium_local::planner::cache_element_bytes(&launch.cache_type_k),
+                                imperium_local::planner::cache_element_bytes(&launch.cache_type_v),
+                            )
+                            .is_some()
+                        {
+                            effective(&launch).pool_max
+                        } else {
+                            0
+                        },
+                        ..effective(&launch)
+                    },
                     required_bytes: footprint.required_bytes(),
                     kv_pool_bytes: footprint.kv_bytes,
                     placement: runtime.placement_label(placement.as_ref(), cpu_lane).into(),
@@ -575,6 +626,22 @@ fn result(state: &DaemonState, settings: &Settings, saved: &Table) -> ModelConfi
                     metadata_card: imperium_local::card::metadata_card(model),
                     draft_in_use,
                     draft_notice,
+                    // The model's own switch: the dialog edits `models.disabled`; the global
+                    // one (`models.local.enabled`) is set in Settings → Local models.
+                    enabled: !settings.models.is_switched_off(&spec),
+                    weights_bytes: footprint.weights_bytes,
+                    layers: footprint.layers,
+                    // What the planner would do with the effective settings: the layers it
+                    // offloads and the memory split between the GPU and system RAM.
+                    gpu_layers: placement
+                        .as_ref()
+                        .and_then(|placed| match footprint.layers {
+                            Some(layers) => Some(placed.gpu_layers.min(layers)),
+                            // "Every layer" with no layer count in the header has no number.
+                            None => (placed.gpu_layers != u32::MAX).then_some(placed.gpu_layers),
+                        }),
+                    vram_bytes: placement.as_ref().map_or(0, |placed| placed.vram_bytes),
+                    ram_bytes: placement.as_ref().map_or(0, |placed| placed.ram_bytes),
                 }
             })
             .collect()
@@ -627,5 +694,49 @@ fn result(state: &DaemonState, settings: &Settings, saved: &Table) -> ModelConfi
         cache_types: CACHE_TYPES.iter().map(ToString::to_string).collect(),
         file: state.paths().app_models_file().display().to_string(),
         hidden: settings.models.hidden.clone(),
+        disabled: settings.models.disabled.clone(),
+        default_model: settings.models.default.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn launch(pool_tokens: u32, pool_max: u32, pool_fixed: bool) -> ModelLaunch {
+        ModelLaunch {
+            context: 32_768,
+            context_auto: false,
+            pool_tokens,
+            pool_fixed,
+            pool_clamped: false,
+            pool_max,
+            slots: 4,
+            cache_type_k: "f16".into(),
+            cache_type_v: "f16".into(),
+            flash_attn: "auto".into(),
+            max_gpu_layers: None,
+            max_wait_s: 600,
+            max_output_tokens: 0,
+            extra_args: Vec::new(),
+            draft: None,
+        }
+    }
+
+    #[test]
+    fn the_pool_it_starts_with_and_the_most_it_may_grow_to_are_both_reported() {
+        let sized = launch(8192, 131_072, false);
+        assert_eq!(effective(&sized).pool_tokens, 8192, "what it starts with");
+        assert_eq!(effective(&sized).pool_max, 131_072, "what it may reserve");
+    }
+
+    #[test]
+    fn a_fixed_pool_is_its_own_ceiling() {
+        assert_eq!(effective(&launch(65_536, 65_536, true)).pool_max, 65_536);
+    }
+
+    #[test]
+    fn a_ceiling_below_the_start_is_not_reported_below_it() {
+        assert_eq!(effective(&launch(16_384, 4096, false)).pool_max, 16_384);
     }
 }

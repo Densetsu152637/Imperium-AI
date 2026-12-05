@@ -1,0 +1,204 @@
+use super::pull_requests::forbidden;
+use super::*;
+
+/// The settings that are ways into this machine (the phone listener, the OpenAI-compatible API):
+/// only the user changes them through `config.set` ([`Connection::user_only`]), and nobody on a
+/// server.
+pub(super) const ACCESS_SETTINGS: &[&str] = &["phone", "api"];
+
+/// The settings that widen what agents may do without asking: permission modes and the auto
+/// classifier, the isolation tier, the projects whose `.mcp.json` servers start, plugin folders
+/// and the plugins switched off, domains fetched without asking, and the GitHub auto-fix and
+/// auto-merge switches, and the Ratio harness keys. A token holder that is not the user (an agent's command, a mod's page)
+/// changing one would widen its own work, so `config.set` of one passes
+/// [`Connection::user_only_widening`].
+///
+/// Both lists are mirrored in the desktop app's `userOnlySettings.ts` and `runtime_call.rs`.
+pub(super) const WIDENING_SETTINGS: &[&str] = &[
+    "permissions",
+    "isolation",
+    "mcp.trusted_projects",
+    "extensions.plugin_dirs",
+    "extensions.disabled_plugins",
+    "web.allow_domains",
+    "github.autofix.push",
+    "github.autofix.comment",
+    "github.automerge.allowed",
+    "github.session_gh",
+    // Ratio harnesses: whether they run, which one runs and what
+    // it is configured with are the user's own choices.
+    "ratio",
+    "harness.select",
+    "harness.offered",
+    "harness.settings",
+];
+
+/// Whether `key` is one of `groups` or inside one. Setting keys are matched exactly by the
+/// registry, so a prefix test covers every spelling the daemon would write.
+fn in_groups(groups: &[&str], key: &str) -> bool {
+    groups.iter().any(|group| {
+        key == *group
+            || key
+                .strip_prefix(group)
+                .is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
+/// Whether `key` is one of [`ACCESS_SETTINGS`].
+pub(super) fn user_only_setting(key: &str) -> bool {
+    in_groups(ACCESS_SETTINGS, key)
+}
+
+/// Whether `key` is one of [`WIDENING_SETTINGS`].
+pub(super) fn widening_setting(key: &str) -> bool {
+    in_groups(WIDENING_SETTINGS, key)
+}
+
+/// For tests in other crates that drive the daemon over loopback TCP standing in for the user's
+/// own command (the CLI's): every caller passes [`Connection::user_only`]. There is no such
+/// switch in a release build.
+#[cfg(any(test, feature = "testing"))]
+static EVERY_CALLER_IS_THE_USER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Turns [`EVERY_CALLER_IS_THE_USER`] on or off, for the whole process.
+#[cfg(any(test, feature = "testing"))]
+pub fn treat_every_caller_as_the_user_for_tests(on: bool) {
+    EVERY_CALLER_IS_THE_USER.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// What a refused caller is told to do instead.
+const USE_YOUR_OWN: &str = "run the `imperium` command from your own terminal, or use the \
+     desktop app";
+
+impl Connection {
+    /// The `access` methods: `None` for a method of another group.
+    ///
+    /// Every one but `api.get` hands out or changes a way into this machine (a pairing code, a
+    /// paired device, the OpenAI-compatible API and its token), so each is the user's own call:
+    /// it is answered only to a process of the user's own on the local socket
+    /// ([`Self::user_only`]). `api.get` says whether the API is on and where; it holds no token.
+    pub(super) fn dispatch_access(
+        &mut self,
+        c: &mut Dispatch<'_>,
+    ) -> Option<Result<Value, ErrorObject>> {
+        Some(match c.method {
+            PhonePair::NAME => call::<PhonePair>(c.params.take(), |_: PhonePairParams| {
+                self.user_only("pair a phone")?;
+                Ok(PhonePairResult {
+                    pairing: self.state.devices().new_code(),
+                    url: self.state.phone_url(),
+                })
+            }),
+            PhoneDevices::NAME => call::<PhoneDevices>(c.params.take(), |_: PhoneDevicesParams| {
+                self.user_only("list the paired phones")?;
+                Ok(PhoneDevicesResult {
+                    devices: self.state.devices().list(),
+                })
+            }),
+            PhoneRevoke::NAME => {
+                call::<PhoneRevoke>(c.params.take(), |params: PhoneRevokeParams| {
+                    self.user_only("unpair a phone")?;
+                    let found = self
+                        .state
+                        .devices()
+                        .revoke(&params.id)
+                        .map_err(|message| ErrorObject::new(codes::INTERNAL_ERROR, message))?;
+                    Ok(PhoneRevokeResult { found })
+                })
+            }
+            ApiGet::NAME => call::<ApiGet>(c.params.take(), |_: ApiGetParams| {
+                Ok(crate::openai::status(&self.state))
+            }),
+            ApiSet::NAME => call_later::<ApiSet, _>(c.params.take(), c.later, |params| {
+                let admitted = self.user_only("change the OpenAI-compatible API");
+                let state = Arc::clone(&self.state);
+                async move {
+                    admitted?;
+                    crate::openai::set(state, params).await
+                }
+            }),
+            ApiToken::NAME => call::<ApiToken>(c.params.take(), |params| {
+                self.user_only("read or rotate the API token")?;
+                crate::openai::token(&self.state, params)
+            }),
+            _ => return None,
+        })
+    }
+
+    /// Whether this connection is a process of the user's own on the local socket
+    /// ([`crate::peer::may_grant`]): refused (`-32005`) for a paired device, for a connection
+    /// that is not on the local socket (loopback TCP, which a mod's page or anything holding the
+    /// token can open, or a client forwarded from another machine), for a process an agent ran
+    /// (`run_command`, a hook, an MCP server or a plugin's process, which carry the spawn mark),
+    /// for one under `sshd`, and for everyone on a server, where nobody makes grants. `what`
+    /// finishes "a paired device cannot ...".
+    pub(super) fn user_only(&self, what: &str) -> Result<(), ErrorObject> {
+        self.user_or_phone(false, what)
+    }
+
+    /// [`Self::user_only_widening`] for a call that starts or steers a turn in session `id`, when
+    /// that session reaches further than a plain one
+    /// ([`crate::DaemonState::session_reaches_further`]): a persistent or project agent's session,
+    /// one bound to an agent, or one in an environment whose own permissions allow more. A plain
+    /// session stays open, since every answer in it is the user's own.
+    pub(super) fn steering_gate(&self, id: &str, what: &str) -> Result<(), ErrorObject> {
+        if self.state.session_reaches_further(id) {
+            self.user_only_widening(false, what)?;
+        }
+        Ok(())
+    }
+
+    /// The gate of every call that approves, escalates or widens what agents may do (a
+    /// permission answer, a permission mode, the rules, a widening setting, an agent's profile):
+    /// [`Self::user_or_phone`] on a desktop. **On a server** no caller can be told from a person
+    /// (`peer::may_grant` makes no grant there, and remote clients come in over SSH), so these
+    /// stay open to every token holder as before, and an agent's command that reaches the socket
+    /// can still answer for itself there: the residual of server mode
+    /// until agents' commands are kept off the socket.
+    pub(super) fn user_only_widening(
+        &self,
+        phone_may: bool,
+        what: &str,
+    ) -> Result<(), ErrorObject> {
+        if self.on_server() && self.allowed.is_none() {
+            return Ok(());
+        }
+        self.user_or_phone(phone_may, what)
+    }
+
+    /// [`Self::user_only`], except that a paired phone is let in too when `phone_may` (it has
+    /// already passed its scopes, which only the phone listener sets, after the device token: a
+    /// loopback or local-socket client never has them, so it cannot pass as a phone).
+    pub(super) fn user_or_phone(&self, phone_may: bool, what: &str) -> Result<(), ErrorObject> {
+        if phone_may && self.allowed.is_some() {
+            return Ok(());
+        }
+        if self.allowed.is_some() {
+            return Err(forbidden(format!("a paired device cannot {what}")));
+        }
+        #[cfg(feature = "testing")]
+        if self.desktop_app_for_tests
+            || EVERY_CALLER_IS_THE_USER.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(());
+        }
+        let Some((pid, accepted_at)) = self.peer else {
+            return Err(forbidden(format!(
+                "only a process of your own on the local socket may {what}, and this connection \
+                 is not on it (loopback TCP or a forwarded client): {USE_YOUR_OWN}"
+            )));
+        };
+        crate::peer::may_grant(&self.state, pid, accepted_at).map_err(|refused| {
+            forbidden(match refused {
+                crate::peer::Refused::Server => {
+                    format!("nobody may {what} on a daemon in server mode")
+                }
+                crate::peer::Refused::NotAPerson => format!(
+                    "only a process of your own may {what}, not one an agent ran (a command, a \
+                     hook, an MCP server) or one over SSH: {USE_YOUR_OWN}"
+                ),
+            })
+        })
+    }
+}

@@ -167,8 +167,13 @@ fn start_with(
         budget_gate: Some(gate),
         auto_compact: false,
         auto_compact_at: None,
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: Default::default(),
         keep_agent_state: true,
         effort: Default::default(),
+        knowledge: Default::default(),
         journal_path: dir.join(".journal/test.jsonl"),
     })
     .unwrap()
@@ -392,7 +397,7 @@ async fn pre_approved_tools_and_full_mode_do_not_skip_the_ask() {
     session
         .workspace()
         .permissions()
-        .set_mode(imperium_tools::permissions::PermissionMode::Full);
+        .set_mode(imperium_api::PermissionMode::Full);
     let mut events = session.subscribe();
     let (prompts, _) = run_answering(&session, &mut events, PermissionDecision::Allow).await;
     assert_eq!(prompts.len(), 1, "full mode does not skip it");

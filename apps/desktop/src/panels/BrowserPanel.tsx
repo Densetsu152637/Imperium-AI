@@ -1,26 +1,45 @@
 // The session's browser: the page after the agent's latest action, which the user can take over.
 // While the user drives, clicks on the page, typing, scrolling, and the address bar act in the
 // agent's browser (`session.browser_act`) and the agent's browser tools are refused; *Give back
-// to the agent* returns it. Each action returns a fresh screenshot, so the page updates on
-// interaction rather than streaming.
+// to the agent* returns it. Both go through the app's own commands (sessions/browserTakeover.ts):
+// the daemon answers them only to the desktop app's process, never to the webview's connection. Each action returns a fresh screenshot, so the page updates on
+// interaction rather than streaming. Each open tab shows in a strip above the page with its own
+// latest screenshot; the user can look at any tab, and while driving can open, switch, and close
+// tabs (the page the agent's tools work on is the active one).
 
-import { ArrowLeft, ArrowRight, RotateCw } from "lucide-react";
-import { type FormEvent, type KeyboardEvent, type MouseEvent, useCallback, useEffect, useRef, useState } from "react";
-import type { BrowserAction, BrowserActResult, BrowserControlResult } from "@imperium/protocol";
+import { ArrowLeft, ArrowRight, Plus, RotateCw, X } from "lucide-react";
+import { type FormEvent, type KeyboardEvent, type MouseEvent, useCallback, useEffect, useId, useRef, useState } from "react";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import type { BrowserAction } from "@imperium/protocol";
 
+import { EmptyState } from "../components/EmptyState";
+import { IconButton } from "../components/IconButton";
+import { Notice } from "../components/Notice";
+import { type TabItem, Tabs, tabPanelProps } from "../components/Tabs";
 import type { DaemonClient } from "../daemon/client";
-import { browserAddress, clickFraction, keyAction } from "../preview";
-import type { SessionState } from "../sessions";
+import { withAttachedDaemon } from "../daemon/userCall";
+import { actInBrowser, controlBrowser } from "../sessions/browserTakeover";
+import { browserAddress, clickFraction, keyAction, shownTab } from "../sessions/preview";
+import type { SessionState } from "../sessions/sessions";
 
 /** How long typed characters are gathered before they are sent as one action. */
 const TYPE_DELAY_MS = 200;
 
 const message = (failure: unknown): string => (failure instanceof Error ? failure.message : String(failure));
 
+/** The app's own command bridge; outside the desktop app (a plain browser) there is none. */
+const appInvoke = (command: string, args: Record<string, unknown>): Promise<unknown> =>
+  isTauri() ? withAttachedDaemon(invoke)(command, args) : Promise.reject(new Error("The browser can be taken over only in the desktop app."));
+
 export function BrowserPanel({ session, client }: { session: SessionState | null; client: DaemonClient | null }) {
   const sessionId = session?.summary.session_id ?? null;
-  const view = session?.browser;
+  const mirror = session?.browserTabs ?? null;
   const driving = session?.driver === "user";
+  // The tab on screen: the one the user chose to look at, or (always, while driving) the active one.
+  const [chosen, setChosen] = useState<string | null>(null);
+  const shown = shownTab(mirror, driving ? null : chosen);
+  const view = (shown ? mirror?.pages[shown] : undefined) ?? session?.browser;
+  const tabs = mirror?.tabs ?? [];
   const hasView = Boolean(view);
   const [error, setError] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
@@ -28,13 +47,14 @@ export function BrowserPanel({ session, client }: { session: SessionState | null
   const queue = useRef<Promise<void>>(Promise.resolve());
   const typing = useRef({ text: "", timer: 0 });
   const image = useRef<HTMLImageElement | null>(null);
+  const tabsBase = useId();
 
   const act = useCallback(
     (action: BrowserAction) => {
       if (!client || !sessionId) return;
       queue.current = queue.current.then(async () => {
         try {
-          await client.call<BrowserActResult>("session.browser_act", { session_id: sessionId, action });
+          await actInBrowser(appInvoke, sessionId, action);
           setError(null);
         } catch (failure) {
           setError(message(failure));
@@ -88,13 +108,43 @@ export function BrowserPanel({ session, client }: { session: SessionState | null
     if (!client || !sessionId) return;
     setWorking(true);
     try {
-      await client.call<BrowserControlResult>("session.browser_control", { session_id: sessionId, user });
+      await controlBrowser(appInvoke, sessionId, user);
       setError(null);
     } catch (failure) {
       setError(message(failure));
     } finally {
       setWorking(false);
     }
+  };
+
+  const selectTab = (id: string) => {
+    if (driving) {
+      flushTyping();
+      act({ type: "switch_tab", tab: id });
+    } else {
+      setChosen(id);
+    }
+  };
+
+  // While driving, each tab choice is a real `switch_tab` in the agent's browser. The shared Tabs
+  // selects on every arrow key, so here the arrows (and Home and End) only move focus; Enter,
+  // Space or a click choose. Caught before Tabs sees the key.
+  const moveTabFocus = (event: KeyboardEvent<HTMLElement>) => {
+    const target = event.target as HTMLElement;
+    if (target.getAttribute("role") !== "tab") return;
+    const tabs = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]:not(:disabled)')];
+    const from = tabs.indexOf(target);
+    const last = tabs.length - 1;
+    const next =
+      event.key === "ArrowRight" ? (from + 1) % tabs.length
+      : event.key === "ArrowLeft" ? (from - 1 + tabs.length) % tabs.length
+      : event.key === "Home" ? 0
+      : event.key === "End" ? last
+      : -1;
+    if (next < 0 || from < 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    tabs[next]?.focus();
   };
 
   const click = (event: MouseEvent<HTMLImageElement>) => {
@@ -133,23 +183,35 @@ export function BrowserPanel({ session, client }: { session: SessionState | null
   };
 
   if (!session || !client) {
-    return <p className="empty">The browser appears here when an agent opens a page.</p>;
+    return <EmptyState className="compact" title="No browser yet" body="The browser appears here when an agent opens a page." />;
   }
+
+  // The shared tabs; the agent's active tab carries a dot after its title.
+  const tabItems: TabItem[] = tabs.map((tab) => ({
+    id: tab.id,
+    label: (
+      <span title={tab.active ? `${tab.url} (the agent's active tab)` : tab.url}>
+        {tab.title || tab.url || "New tab"}
+      </span>
+    ),
+    badge: tab.active ? (
+      <span role="img" aria-label="the agent's active tab">
+        ●
+      </span>
+    ) : undefined,
+  }));
+  const shownInfo = tabs.find((tab) => tab.id === shown);
 
   return (
     <div className="browser">
       <div className="browser-bar">
         {driving ? (
           <>
-            <button className="ghost icon-only" onClick={() => act({ type: "back" })} aria-label="Back" title="Back">
-              <ArrowLeft aria-hidden="true" />
-            </button>
-            <button className="ghost icon-only" onClick={() => act({ type: "forward" })} aria-label="Forward" title="Forward">
-              <ArrowRight aria-hidden="true" />
-            </button>
-            <button className="ghost icon-only" onClick={() => act({ type: "reload" })} aria-label="Reload" title="Reload">
-              <RotateCw aria-hidden="true" />
-            </button>
+            <span className="browser-nav">
+              <IconButton icon={ArrowLeft} label="Back" onClick={() => act({ type: "back" })} />
+              <IconButton icon={ArrowRight} label="Forward" onClick={() => act({ type: "forward" })} />
+              <IconButton icon={RotateCw} label="Reload" onClick={() => act({ type: "reload" })} />
+            </span>
             <form className="browser-address" onSubmit={go}>
               <input
                 key={view?.url ?? ""}
@@ -160,7 +222,7 @@ export function BrowserPanel({ session, client }: { session: SessionState | null
                 spellCheck={false}
               />
             </form>
-            <button className="ghost" onClick={() => void control(false)} disabled={working}>
+            <button className="ghost browser-give" onClick={() => void control(false)} disabled={working}>
               Give back to agent
             </button>
           </>
@@ -173,18 +235,37 @@ export function BrowserPanel({ session, client }: { session: SessionState | null
           </>
         )}
       </div>
+      {tabs.length > 0 && (
+        <div className="browser-tabs" onKeyDownCapture={driving ? moveTabFocus : undefined}>
+          <Tabs
+            className="browser-tab-list"
+            items={tabItems}
+            value={shown ?? ""}
+            onChange={selectTab}
+            label="Browser tabs"
+            idBase={tabsBase}
+          />
+          {driving && (
+            <span className="browser-tab-tools">
+              {tabs.length > 1 && shownInfo && (
+                <IconButton
+                  icon={X}
+                  label={`Close ${shownInfo.title || shownInfo.url || "tab"}`}
+                  tooltip="Close tab"
+                  onClick={() => act({ type: "close_tab", tab: shownInfo.id })}
+                />
+              )}
+              <IconButton icon={Plus} label="New tab" onClick={() => act({ type: "new_tab" })} />
+            </span>
+          )}
+        </div>
+      )}
       {driving && (
-        <p className="muted browser-note" role="status">
-          You are driving. The agent's browser tools are unavailable until you give the browser back.
-        </p>
+        <Notice tone="info">You are driving. The agent's browser tools are unavailable until you give the browser back.</Notice>
       )}
-      {error && (
-        <p className="error" role="alert">
-          {error}
-        </p>
-      )}
+      {error && <Notice tone="danger">{error}</Notice>}
       {view ? (
-        <figure className="browser-view">
+        <figure className="browser-view" {...(shown && tabs.length > 0 ? { ...tabPanelProps(tabsBase, shown), tabIndex: -1 } : {})}>
           <figcaption title={view.url}>
             <strong>{view.title || "Untitled"}</strong> <span className="muted">{view.url}</span>
           </figcaption>
@@ -200,7 +281,11 @@ export function BrowserPanel({ session, client }: { session: SessionState | null
           </div>
         </figure>
       ) : (
-        <p className="empty">The browser appears here when an agent opens a page, or take it over to open one.</p>
+        <EmptyState
+          className="compact"
+          title="No page open"
+          body="The browser appears here when an agent opens a page, or take it over to open one."
+        />
       )}
     </div>
   );

@@ -1,4 +1,4 @@
-//! Worktrees for parallel writing subagents (roadmap item 26). A writer subagent started with
+//! Worktrees for parallel writing subagents. A writer subagent started with
 //! `access: "write"` gets a new git worktree of every repository its delegator's folders are
 //! in, on its own branch made from that repository's current `HEAD`; its file tools and
 //! commands work there, so writers running together never edit the same files. When it stops
@@ -19,8 +19,8 @@ use std::process::Command;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use imperium_policy::permissions::{CallKind, Target, safety_floor};
 use imperium_protocol::methods::SessionWorktree;
-use imperium_tools::permissions::{CallKind, Target, safety_floor};
 use imperium_tools::{WriterStart, WriterTrees};
 use serde::{Deserialize, Serialize};
 

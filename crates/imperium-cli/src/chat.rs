@@ -1,31 +1,36 @@
 //! `imperium chat`: an interactive session in the terminal.
 
 use std::collections::VecDeque;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 
 use anyhow::Context;
 use imperium_cli::client::Client;
 use imperium_protocol::methods::{
-    ContextFit, MODEL_RESIDENCY, ModelResidency, RewindMode, SessionAgentResume,
-    SessionAgentResumeParams, SessionAgents, SessionAgentsParams, SessionAnswer,
-    SessionAnswerParams, SessionBranch, SessionBranchParams, SessionCheckpoints,
+    BuiltinCommand, ContextFit, MODEL_RESIDENCY, ModelResidency, RewindMode, SessionAgentAsk,
+    SessionAgentAskParams, SessionAgentAskResult, SessionAgentKnowledge,
+    SessionAgentKnowledgeParams, SessionAgentResume, SessionAgentResumeParams, SessionAgents,
+    SessionAgentsParams, SessionAnswer, SessionAnswerParams, SessionAttach, SessionAttachParams,
+    SessionBranch, SessionBranchParams, SessionBuiltin, SessionBuiltinParams, SessionCheckpoints,
     SessionCheckpointsParams, SessionCheckpointsResult, SessionCompare, SessionCompareParams,
     SessionComparePick, SessionComparePickParams, SessionControl, SessionControlParams,
-    SessionCreate, SessionCreateParams, SessionQueue, SessionQueueParams, SessionRespond,
-    SessionRespondParams, SessionReview, SessionReviewParams, SessionReviewResult, SessionRewind,
-    SessionRewindParams, SessionRewindResult, SessionSend, SessionSendParams, SessionSubscribe,
-    SessionSubscribeParams, SessionSuggestionRespond, SuggestionRespondParams,
+    SessionCreate, SessionCreateParams, SessionFile, SessionFiles, SessionFilesParams, SessionInit,
+    SessionInitParams, SessionQueue, SessionQueueParams, SessionRespond, SessionRespondParams,
+    SessionReview, SessionReviewParams, SessionReviewResult, SessionRewind, SessionRewindParams,
+    SessionRewindResult, SessionSend, SessionSendParams, SessionSubscribe, SessionSubscribeParams,
+    SessionSuggestionRespond, SuggestionRespondParams,
 };
 use imperium_protocol::session::{
-    AgentEvent, AgentStatus, AgentSummary, ContextCategory, ExtensionKind, LocalWaitReason,
-    PauseCause, PermissionDecision, Question, QueuedMessage, ROOT_AGENT, SESSION_EVENT, SendMode,
-    SessionEvent, SessionEventParams, StepStatus, TokenCountMethod,
+    AgentEvent, AgentStatus, AgentSummary, Attachment, ContextCategory, ExtensionKind,
+    KnowledgeCard, KnowledgeStatus, LocalWaitReason, PauseCause, PermissionDecision, Question,
+    QuestionOutcome, QueuedMessage, ROOT_AGENT, SESSION_EVENT, SendMode, SessionEvent,
+    SessionEventParams, StepStatus, TokenCountMethod,
 };
 use tokio::sync::mpsc;
 
-use crate::{block_on, connect};
+use crate::{block_on, connect, thinking};
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     env: Option<String>,
     project: Option<PathBuf>,
@@ -34,6 +39,7 @@ pub fn run(
     worktree: Option<Option<String>>,
     subfolder: Option<String>,
     read_only: bool,
+    show_thinking: bool,
 ) -> anyhow::Result<()> {
     // With neither --env nor --project the session starts in the built-in Home environment,
     // which has no project folders to put on a worktree.
@@ -109,18 +115,23 @@ pub fn run(
             "Type a message. While the agent works, messages queue and run in order; /steer \
              <text> adds a message to the running turn, /queue lists what waits. /context shows \
              what the model is reading, /model <id> switches models, /effort <low|medium|high|max> \
-             sets how hard a reasoning model thinks, /mode <ask|default|accept_edits|plan|full> \
+             sets how hard a reasoning model thinks, /mode <ask|default|auto|accept_edits|plan|full> \
              sets how actions are approved, /compact summarises older turns, /rewind lists \
              checkpoints and puts files and the conversation back to one, /diff [n] shows what \
              the session changed (since checkpoint n); /branch continues in a copy of this \
              conversation, /compare <model> <model> -- <message> runs a message on several \
              models and /pick <n> keeps one; /download, /dismiss, or /never answer a \
-             model download suggestion; an \
+             model download suggestion; /init has the agent write or update the project's \
+             AGENTS.md; /code-review and /security-review [low|medium|high|max] [PR number, \
+             branch or path] review the pending changes, or that target, and report findings; \
+             /files <text> searches the session's files, and an @path in a message attaches that file (an @folder is only named); an \
              empty line (when idle) or /exit quits."
         );
         let mut lines = read_lines();
         let mut chat = Chat {
             context_summary,
+            show_thinking,
+            tty: std::io::stdout().is_terminal(),
             ..Chat::default()
         };
         chat.prompt();
@@ -145,8 +156,17 @@ pub fn run(
                     if notification.method != SESSION_EVENT {
                         continue;
                     }
-                    let params: SessionEventParams = serde_json::from_value(notification.params)
-                        .context("could not read a session event")?;
+                    // A newer daemon may send an event this client does not know; skipping it
+                    // keeps an older chat going (clients ignore unknown session events).
+                    let params = match serde_json::from_value::<SessionEventParams>(notification.params) {
+                        Ok(params) => params,
+                        Err(error) => {
+                            if std::env::var_os("IMPERIUM_DEBUG").is_some() {
+                                eprintln!("debug: skipped a session event this client cannot read: {error}");
+                            }
+                            continue;
+                        }
+                    };
                     if params.session_id == session_id {
                         chat.on_event(params.agent_event);
                     }
@@ -177,6 +197,9 @@ enum Asking {
     Permission {
         request_id: u64,
         summary: String,
+        /// Whether the request is for `run_command`, whose "always" covers that exact command
+        /// line only.
+        command: bool,
     },
     /// An `ask_user` batch, answered one question per line.
     Questions {
@@ -200,6 +223,12 @@ enum Flow {
 #[derive(Default)]
 struct Chat {
     context_summary: bool,
+    /// `--show-thinking`: print a model's reasoning, not only its one-line summary.
+    show_thinking: bool,
+    /// A `thinking…` line is open: its text (`--show-thinking`) or its summary is still to come.
+    thinking_open: bool,
+    /// Standard output is a terminal, so a line can be finished in place.
+    tty: bool,
     busy: bool,
     /// Permission requests and question batches in the order asked; the next line answers the
     /// first.
@@ -216,8 +245,15 @@ struct Chat {
 impl Chat {
     fn prompt(&self) {
         match self.asking.front() {
-            Some(Asking::Permission { summary, .. }) => {
-                print!("\nAllow: {summary}? [y]es / [a]lways this session / [n]o: ");
+            Some(Asking::Permission {
+                summary, command, ..
+            }) => {
+                let always = if *command {
+                    "[a]lways this exact command this session"
+                } else {
+                    "[a]lways this session"
+                };
+                print!("\nAllow: {summary}? [y]es / {always} / [n]o: ");
             }
             Some(Asking::Questions {
                 tag,
@@ -362,6 +398,55 @@ impl Chat {
                     })
                     .await?;
                 print!("{}", describe_agents(&result.agents));
+            }
+            Some(Command::Ask(agent_id, question)) => {
+                println!("Asking {agent_id}…");
+                let result = client
+                    .call::<SessionAgentAsk>(SessionAgentAskParams {
+                        session_id: session_id.to_string(),
+                        agent_id,
+                        question,
+                        timeout_s: None,
+                    })
+                    .await;
+                match result {
+                    Ok(result) => print!("{}", describe_answer(&result)),
+                    Err(error) => println!("{error}"),
+                }
+            }
+            Some(Command::Keep(agent_id, topic)) => {
+                let result = client
+                    .call::<SessionAgentKnowledge>(SessionAgentKnowledgeParams {
+                        session_id: session_id.to_string(),
+                        agent_id: agent_id.clone(),
+                        topic: Some(topic),
+                        retire: false,
+                    })
+                    .await;
+                match result {
+                    Ok(result) => match result.card {
+                        Some(card) => println!(
+                            "{agent_id} is kept as knowledge.\n{}",
+                            describe_knowledge(&card)
+                        ),
+                        None => println!("{agent_id} is kept as knowledge."),
+                    },
+                    Err(error) => println!("{error}"),
+                }
+            }
+            Some(Command::Retire(agent_id)) => {
+                let result = client
+                    .call::<SessionAgentKnowledge>(SessionAgentKnowledgeParams {
+                        session_id: session_id.to_string(),
+                        agent_id: agent_id.clone(),
+                        topic: None,
+                        retire: true,
+                    })
+                    .await;
+                match result {
+                    Ok(_) => println!("{agent_id} is an ordinary idle subagent again."),
+                    Err(error) => println!("{error}"),
+                }
             }
             Some(Command::ResumeAgent(agent_id, text)) => {
                 let result = client
@@ -511,12 +596,71 @@ impl Chat {
                     Err(error) => println!("{error}"),
                 }
             }
-            Some(Command::Steer(text)) => self.send(client, session_id, text, true).await?,
+            Some(Command::Init(guidance)) => {
+                let result = client
+                    .call::<SessionInit>(SessionInitParams {
+                        session_id: session_id.to_string(),
+                        guidance,
+                        confirm_budget: None,
+                    })
+                    .await;
+                match result {
+                    Ok(_) => {
+                        println!("Asking the agent to analyse the project and write AGENTS.md.");
+                        if !self.busy {
+                            self.busy = true;
+                            self.sent_while_idle = true;
+                        }
+                    }
+                    Err(error) => println!("{error}"),
+                }
+            }
+            Some(Command::Review(command, args)) => {
+                let result = client
+                    .call::<SessionBuiltin>(SessionBuiltinParams {
+                        session_id: session_id.to_string(),
+                        command,
+                        args: (!args.is_empty()).then_some(args),
+                        confirm_budget: None,
+                    })
+                    .await;
+                match result {
+                    Ok(_) => {
+                        println!(
+                            "Asking the agent for the review; it reports findings and edits nothing."
+                        );
+                        if !self.busy {
+                            self.busy = true;
+                            self.sent_while_idle = true;
+                        }
+                    }
+                    Err(error) => println!("{error}"),
+                }
+            }
+            Some(Command::Files(query)) => {
+                let result = client
+                    .call::<SessionFiles>(SessionFilesParams {
+                        session_id: session_id.to_string(),
+                        query,
+                        limit: Some(FILES_SHOWN),
+                    })
+                    .await;
+                match result {
+                    Ok(result) => print!("{}", describe_files(&result.files, result.truncated)),
+                    Err(error) => println!("{error}"),
+                }
+            }
+            Some(Command::Steer(text)) => {
+                let attachments = self.attach_mentions(client, session_id, &text).await;
+                self.send(client, session_id, text, true, attachments)
+                    .await?
+            }
             Some(Command::Suggestion(action)) => {
                 self.answer_suggestion(client, session_id, action).await?
             }
             None => {
-                self.send(client, session_id, text.to_string(), false)
+                let attachments = self.attach_mentions(client, session_id, text).await;
+                self.send(client, session_id, text.to_string(), false, attachments)
                     .await?
             }
         }
@@ -561,6 +705,42 @@ impl Chat {
         Ok(())
     }
 
+    /// Attaches the files a message mentions with `@path` (`session.attach` with `mention`, so
+    /// the daemon holds each to the session's folders and permission rules, in a remote
+    /// session too). A word that names no file stays plain text, a folder is only named in the
+    /// text, and a file the session may not read is reported and left unattached.
+    async fn attach_mentions(
+        &self,
+        client: &mut Client,
+        session_id: &str,
+        text: &str,
+    ) -> Vec<Attachment> {
+        let mut attached = Vec::new();
+        for path in mention_paths(text) {
+            let result = client
+                .call::<SessionAttach>(SessionAttachParams {
+                    session_id: session_id.to_string(),
+                    name: String::new(),
+                    path: Some(path.clone()),
+                    data: None,
+                    mention: Some(true),
+                })
+                .await;
+            match result {
+                Ok(result) => attached.push(result.attachment),
+                Err(error) => {
+                    let reason = error.to_string();
+                    if reason.contains("outside the workspace")
+                        || reason.contains("permission rule")
+                    {
+                        println!("{}", dim(&format!("@{path} not attached: {reason}")));
+                    }
+                }
+            }
+        }
+        attached
+    }
+
     /// Sends a message: it starts a turn when the agent is idle and otherwise queues (or,
     /// steering, joins the running turn); the daemon's `message_queued` says which.
     async fn send(
@@ -569,6 +749,7 @@ impl Chat {
         session_id: &str,
         text: String,
         steer: bool,
+        attachments: Vec<Attachment>,
     ) -> anyhow::Result<()> {
         client
             .call::<SessionSend>(SessionSendParams {
@@ -577,7 +758,7 @@ impl Chat {
                 mode: steer.then_some(SendMode::Steer),
                 agent_id: None,
                 confirm_budget: None,
-                attachments: Vec::new(),
+                attachments,
             })
             .await?;
         if !self.busy {
@@ -595,6 +776,11 @@ impl Chat {
         } else {
             format!("[{agent_id}] ")
         };
+        // Output of another kind never lands on a `thinking…` line still open.
+        if thinking::closes_open_line(self.thinking_open, root, &event) {
+            println!();
+            self.thinking_open = false;
+        }
         match event {
             SessionEvent::TurnStarted { text, .. } if root => {
                 self.busy = true;
@@ -626,15 +812,31 @@ impl Chat {
                 std::io::stdout().flush().ok();
             }
             SessionEvent::TextDelta { .. } => {}
+            // Reasoning is one line (or, with --show-thinking, its text too); subagents' stay
+            // out of the terminal, like their replies.
+            SessionEvent::ThinkingDelta { .. } | SessionEvent::ThinkingFinished { .. } if root => {
+                if let Some(output) = thinking::print_for(
+                    self.show_thinking,
+                    self.tty,
+                    &mut self.thinking_open,
+                    &event,
+                ) {
+                    print!("{output}");
+                    std::io::stdout().flush().ok();
+                }
+            }
+            SessionEvent::ThinkingDelta { .. } | SessionEvent::ThinkingFinished { .. } => {}
             SessionEvent::ToolStarted { summary, .. } => println!("\n{tag}· {summary}"),
             SessionEvent::PermissionRequested {
                 request_id,
                 summary,
+                tool,
                 ..
             } => {
                 self.asking.push_back(Asking::Permission {
                     request_id,
                     summary: format!("{tag}{summary}"),
+                    command: tool == "run_command",
                 });
                 if self.asking.len() == 1 {
                     self.prompt();
@@ -748,6 +950,12 @@ impl Chat {
             }
             SessionEvent::TurnCompleted { .. } => {}
             SessionEvent::TurnFailed { message } => println!("\n{tag}failed: {message}"),
+            // Saved allow rules that are not applied are a warning: standard error says so too.
+            SessionEvent::Notice { message }
+                if message.starts_with(imperium_policy::permissions::RULES_NOT_APPLIED) =>
+            {
+                eprintln!("warning: {message}");
+            }
             SessionEvent::Notice { message } => println!("\n{tag}note: {message}"),
             SessionEvent::MemoryUsed { names } => {
                 println!("\n{tag}· recalled {}", names.join(", "));
@@ -832,6 +1040,13 @@ impl Chat {
                     println!("\n{tag}· activated plugin {name} ({} tools)", tools.len());
                 }
             },
+            SessionEvent::ToolsLoaded { names, via } => {
+                let how = match via {
+                    imperium_protocol::session::ToolLoadVia::Search => "looked up tools",
+                    imperium_protocol::session::ToolLoadVia::Call => "ran through call_tool",
+                };
+                println!("\n{tag}· {how}: {}", names.join(", "));
+            }
             SessionEvent::MessageQueued { id, text, steer } => {
                 let first = text.lines().next().unwrap_or_default();
                 if steer {
@@ -886,6 +1101,31 @@ impl Chat {
             SessionEvent::CompactionStarted { model } => {
                 println!("\n{tag}· compacting the conversation for {model}");
             }
+            SessionEvent::KnowledgeChanged {
+                agent_id,
+                card,
+                retired,
+            } => match card {
+                Some(card) if !retired && card.questions == 0 && card.usage.prompt_tokens == 0 => {
+                    println!(
+                        "\n{tag}· {agent_id} is kept as a knowledge agent: {}",
+                        card.topic
+                    );
+                }
+                None if retired => println!("\n{tag}· {agent_id} is no longer kept as knowledge"),
+                _ => {}
+            },
+            SessionEvent::QuestionAsked { from, to, text, .. } => {
+                println!(
+                    "\n{tag}· {from} asks {to}: {}",
+                    text.lines().next().unwrap_or_default()
+                );
+            }
+            SessionEvent::QuestionAnswered {
+                outcome,
+                question_id,
+                ..
+            } => println!("\n{tag}· question {question_id} ended: {outcome:?}"),
             // This client prints the result of its own /model and /compact, and lists the
             // queue on /queue.
             SessionEvent::ModelChanged { .. }
@@ -911,10 +1151,22 @@ enum Command {
     Queue,
     /// `/steer <text>`: a message for the running turn.
     Steer(String),
+    /// `/init [guidance]`: the agent analyses the project and writes or updates `AGENTS.md`.
+    Init(Option<String>),
+    /// `/code-review` or `/security-review` with their arguments (an effort level, a target).
+    Review(BuiltinCommand, String),
+    /// `/files [text]`: the session's files and folders that match, as `@` mentions find them.
+    Files(String),
     /// `/agents`: the session's agents and their kept state.
     Agents,
     /// `/resume-agent <id> <text>`: a follow-up for a finished subagent.
     ResumeAgent(String, String),
+    /// `/ask <agent> <question>`: asks a knowledge agent, as `ask_agent` does.
+    Ask(String, String),
+    /// `/keep <id> <topic>`: keeps a finished subagent as a knowledge agent.
+    Keep(String, String),
+    /// `/retire <id>`: makes a knowledge agent an ordinary subagent again.
+    Retire(String),
     /// `/download`, `/dismiss`, or `/never`: the answer to a model download suggestion, as
     /// `session.suggestion_respond` names it.
     Suggestion(&'static str),
@@ -936,6 +1188,11 @@ enum Command {
 
 const COMPARE_USAGE: &str =
     "Usage: /compare <model> <model> [<model> <model>] -- <message> (two to four models)";
+const ASK_USAGE: &str =
+    "Usage: /ask <agent id or title> <question> (a knowledge agent; see /agents)";
+const KEEP_USAGE: &str =
+    "Usage: /keep <id> <topic> (keeps a finished read-only subagent as a knowledge agent)";
+const RETIRE_USAGE: &str = "Usage: /retire <id> (a knowledge agent)";
 const PICK_USAGE: &str = "Usage: /pick <n> (the number of a branch from the latest /compare)";
 
 /// `/compare <model> <model> [...] -- <message>`: two to four models, then the message.
@@ -980,10 +1237,7 @@ fn describe_checkpoints(result: &SessionCheckpointsResult) -> String {
             "(the files before a rewind)".to_string()
         } else {
             let line = checkpoint.prompt.lines().next().unwrap_or_default();
-            let mut shown: String = line.chars().take(70).collect();
-            if shown.len() < line.len() {
-                shown.push('…');
-            }
+            let shown = imperium_api::truncate_chars(line, 70);
             format!("before \"{shown}\"")
         };
         out.push_str(&format!("  #{} {what}\n", checkpoint.number));
@@ -1092,6 +1346,26 @@ fn command(text: &str) -> Option<Command> {
     if text == "/rewind" || text.starts_with("/rewind ") {
         return rewind_command(&text["/rewind".len()..]).map(Command::Rewind);
     }
+    if text == "/init" || text.starts_with("/init ") {
+        let guidance = text["/init".len()..].trim();
+        return Some(Command::Init(
+            (!guidance.is_empty()).then(|| guidance.to_string()),
+        ));
+    }
+    for (name, command) in [
+        ("/code-review", BuiltinCommand::CodeReview),
+        ("/security-review", BuiltinCommand::SecurityReview),
+    ] {
+        if text == name || text.starts_with(&format!("{name} ")) {
+            return Some(Command::Review(
+                command,
+                text[name.len()..].trim().to_string(),
+            ));
+        }
+    }
+    if text == "/files" || text.starts_with("/files ") {
+        return Some(Command::Files(text["/files".len()..].trim().to_string()));
+    }
     match text {
         "/context" => return Some(Command::Context),
         "/queue" => return Some(Command::Queue),
@@ -1105,6 +1379,27 @@ fn command(text: &str) -> Option<Command> {
         let steer = steer.trim();
         return (!steer.is_empty()).then(|| Command::Steer(steer.to_string()));
     }
+    for (prefix, usage) in [
+        ("/ask", ASK_USAGE),
+        ("/keep", KEEP_USAGE),
+        ("/retire", RETIRE_USAGE),
+    ] {
+        if text == prefix || text.starts_with(&format!("{prefix} ")) {
+            let (first, others) = agent_and_rest(&text[prefix.len()..]);
+            return Some(match prefix {
+                "/retire" if !first.is_empty() && others.is_empty() => {
+                    Command::Retire(first.to_string())
+                }
+                "/ask" if !first.is_empty() && !others.is_empty() => {
+                    Command::Ask(first.to_string(), others.to_string())
+                }
+                "/keep" if !first.is_empty() && !others.is_empty() => {
+                    Command::Keep(first.to_string(), others.to_string())
+                }
+                _ => Command::Usage(usage),
+            });
+        }
+    }
     if let Some(rest) = text.strip_prefix("/resume-agent ") {
         let (agent_id, follow_up) = rest.trim().split_once(char::is_whitespace)?;
         let follow_up = follow_up.trim();
@@ -1112,6 +1407,74 @@ fn command(text: &str) -> Option<Command> {
             .then(|| Command::ResumeAgent(agent_id.to_string(), follow_up.to_string()));
     }
     control_command(text).map(Command::Control)
+}
+
+/// Most matches `/files` shows.
+const FILES_SHOWN: u32 = 20;
+/// Most files one message may attach (the protocol's limit).
+const MAX_MENTIONS: usize = 20;
+
+/// The paths a message mentions: each `@path` (or `@"a path with spaces"`) that starts a word,
+/// without the punctuation that ends a sentence, once each and at most [`MAX_MENTIONS`].
+fn mention_paths(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut found: Vec<String> = Vec::new();
+    let mut at = 0;
+    while at < chars.len() {
+        if chars[at] != '@' || (at > 0 && !chars[at - 1].is_whitespace()) {
+            at += 1;
+            continue;
+        }
+        let mut end = at + 1;
+        let path: String = if chars.get(end) == Some(&'"') {
+            let start = end + 1;
+            end = start;
+            while end < chars.len() && chars[end] != '"' {
+                end += 1;
+            }
+            if end >= chars.len() {
+                at += 1;
+                continue;
+            }
+            let quoted = chars[start..end].iter().collect();
+            end += 1;
+            quoted
+        } else {
+            while end < chars.len() && !chars[end].is_whitespace() {
+                end += 1;
+            }
+            chars[at + 1..end]
+                .iter()
+                .collect::<String>()
+                .trim_end_matches([',', '.', ';', ':', '!', '?', ')'])
+                .to_string()
+        };
+        if !path.is_empty() && !found.contains(&path) && found.len() < MAX_MENTIONS {
+            found.push(path);
+        }
+        at = end;
+    }
+    found
+}
+
+/// The matches of `/files`, one per line (a folder ends in `/`).
+fn describe_files(files: &[SessionFile], truncated: bool) -> String {
+    if files.is_empty() {
+        return "No files match.\n".into();
+    }
+    let mut out = String::new();
+    for file in files {
+        out.push_str(&file.relative);
+        if file.directory {
+            out.push('/');
+        }
+        out.push('\n');
+    }
+    if truncated {
+        out.push_str("More match: type more of the name to narrow the list.\n");
+    }
+    out.push_str("Mention one in a message as @path to attach it.\n");
+    out
 }
 
 /// The agents as `/agents` prints them.
@@ -1142,13 +1505,87 @@ fn describe_agents(agents: &[AgentSummary]) -> String {
             "  {} ({status}{resumable}) {} · {} turns{cost}: {title}\n",
             agent.agent_id, agent.model, agent.turns
         ));
+        if let Some(card) = &agent.knowledge {
+            out.push_str(&describe_knowledge(card));
+        }
     }
     if agents.iter().any(|agent| agent.agent_id != ROOT_AGENT) {
         out.push_str("  /resume-agent <id> <text> gives a finished subagent a follow-up.\n");
+        out.push_str(
+            "  /keep <id> <topic> keeps a finished reader as a knowledge agent; /ask <id> <question> asks one; /retire <id> ends it.\n",
+        );
     } else {
         out.push_str("  No subagents yet.\n");
     }
     out
+}
+
+/// A knowledge agent's card as `/agents` prints it under the agent's line.
+fn describe_knowledge(card: &KnowledgeCard) -> String {
+    let status = match card.status {
+        KnowledgeStatus::Ready => "ready".to_string(),
+        KnowledgeStatus::Answering => format!("answering, {} waiting", card.queued),
+        KnowledgeStatus::Busy => "busy with a follow-up".to_string(),
+    };
+    let stale = card.sources.iter().filter(|source| source.stale).count();
+    let sources = card.sources.len() + card.more_sources as usize;
+    let mut parts = vec![
+        format!("knowledge: {} ({status})", card.topic),
+        if stale > 0 {
+            format!("{sources} sources, {stale} changed")
+        } else {
+            format!("{sources} sources")
+        },
+        format!("{} questions", card.questions),
+    ];
+    if let Some(cost) = &card.est_question_cost {
+        parts.push(format!("about {} tokens a question", cost.tokens));
+    }
+    if let Some(ratio) = card.last_cached_ratio {
+        parts.push(format!("{:.0} % cached last time", ratio * 100.0));
+    }
+    if card.untrusted.web {
+        parts.push("holds web material".into());
+    }
+    if card.untrusted.tools {
+        parts.push("holds tool results".into());
+    }
+    format!("      {}\n", parts.join(" · "))
+}
+
+/// An answer to `/ask`, with the marks it carries.
+fn describe_answer(result: &SessionAgentAskResult) -> String {
+    let mut out = match result.outcome {
+        QuestionOutcome::Answered => format!("{}\n", result.answer),
+        other => format!("The question ended ({other:?}): {}\n", result.answer),
+    };
+    let marks: Vec<&str> = [
+        (
+            result.degraded,
+            "degraded: its sources changed since it read them",
+        ),
+        (result.untrusted_web, "may hold web material"),
+        (result.untrusted_tools, "may hold tool results"),
+    ]
+    .into_iter()
+    .filter_map(|(set, mark)| set.then_some(mark))
+    .collect();
+    if !marks.is_empty() {
+        out.push_str(&format!("({})\n", marks.join("; ")));
+    }
+    out
+}
+
+/// Splits `/ask`'s argument into the agent (a word, or a title in double quotes) and the rest.
+fn agent_and_rest(text: &str) -> (&str, &str) {
+    let text = text.trim();
+    if let Some(quoted) = text.strip_prefix('"')
+        && let Some((title, rest)) = quoted.split_once('"')
+    {
+        return (title.trim(), rest.trim());
+    }
+    text.split_once(char::is_whitespace)
+        .map_or((text, ""), |(first, rest)| (first, rest.trim()))
 }
 
 /// The queue as `/queue` prints it.
@@ -1214,6 +1651,7 @@ fn describe_mode(mode: &str) -> String {
     let what = match mode {
         "ask" => "every write, edit, and command asks, whatever the allow rules say",
         "accept_edits" => "file edits run without asking; commands follow the rules",
+        "auto" => "a classifier decides the calls that would ask; when it is unsure, you are asked",
         "plan" => "agents only read and plan; writes and commands are refused",
         "full" => "everything runs without asking except what deny rules or the safety floor stop",
         _ => "writes, edits, and commands ask unless a rule allows them",
@@ -1526,6 +1964,76 @@ mod tests {
     }
 
     #[test]
+    fn init_and_files_are_commands() {
+        assert_eq!(command("/init"), Some(Command::Init(None)));
+        assert_eq!(
+            command("/init  focus on the tests "),
+            Some(Command::Init(Some("focus on the tests".into())))
+        );
+        assert_eq!(command("/files"), Some(Command::Files(String::new())));
+        assert_eq!(
+            command("/files lib rs"),
+            Some(Command::Files("lib rs".into()))
+        );
+        assert_eq!(command("/initialise"), None);
+    }
+
+    #[test]
+    fn review_commands_take_their_arguments() {
+        assert_eq!(
+            command("/code-review"),
+            Some(Command::Review(BuiltinCommand::CodeReview, String::new()))
+        );
+        assert_eq!(
+            command("/code-review  high 123 "),
+            Some(Command::Review(
+                BuiltinCommand::CodeReview,
+                "high 123".into()
+            ))
+        );
+        assert_eq!(
+            command("/security-review feat/x"),
+            Some(Command::Review(
+                BuiltinCommand::SecurityReview,
+                "feat/x".into()
+            ))
+        );
+        assert_eq!(command("/security-reviews"), None);
+        assert_eq!(command("/code-reviewer"), None);
+    }
+
+    #[test]
+    fn messages_mention_files_with_at_paths() {
+        assert_eq!(
+            mention_paths("explain @src/lib.rs and @README.md, then @src/lib.rs again."),
+            ["src/lib.rs", "README.md"]
+        );
+        assert_eq!(
+            mention_paths(r#"read @"my notes.md" (and @docs/)"#),
+            ["my notes.md", "docs/"]
+        );
+        // An address, a lone @ and an unclosed quote are not mentions.
+        assert!(mention_paths("mail me@example.com or @ or @\"open").is_empty());
+        assert_eq!(mention_paths("@a.txt"), ["a.txt"]);
+        let many: String = (0..30).map(|n| format!("@f{n} ")).collect();
+        assert_eq!(mention_paths(&many).len(), MAX_MENTIONS);
+    }
+
+    #[test]
+    fn files_list_one_per_line_with_folders_marked() {
+        let file = |relative: &str, directory| SessionFile {
+            path: format!("/work/{relative}"),
+            folder: "/work".into(),
+            relative: relative.into(),
+            directory,
+        };
+        let text = describe_files(&[file("src", true), file("src/lib.rs", false)], true);
+        assert!(text.starts_with("src/\nsrc/lib.rs\n"), "{text}");
+        assert!(text.contains("More match"), "{text}");
+        assert_eq!(describe_files(&[], false), "No files match.\n");
+    }
+
+    #[test]
     fn suggestion_answers_are_commands() {
         assert_eq!(command("/download"), Some(Command::Suggestion("download")));
         assert_eq!(command("/never"), Some(Command::Suggestion("never")));
@@ -1633,6 +2141,125 @@ mod tests {
         );
         assert_eq!(command("/rewind x"), None);
         assert_eq!(command("/rewind 2 all"), None);
+    }
+
+    #[test]
+    fn knowledge_commands_are_recognised() {
+        assert_eq!(
+            command("/ask t1  where is the rounding done? "),
+            Some(Command::Ask(
+                "t1".into(),
+                "where is the rounding done?".into()
+            ))
+        );
+        assert_eq!(
+            command("/keep t2 the billing crate"),
+            Some(Command::Keep("t2".into(), "the billing crate".into()))
+        );
+        assert_eq!(command("/retire t2"), Some(Command::Retire("t2".into())));
+        for malformed in ["/ask", "/ask t1", "/keep t1", "/retire", "/retire t1 now"] {
+            assert!(
+                matches!(command(malformed), Some(Command::Usage(_))),
+                "{malformed}"
+            );
+        }
+        assert_eq!(command("please /ask t1 this"), None);
+        // A title with spaces is quoted.
+        assert_eq!(
+            command("/ask \"Billing crate reader\" where is rounding done?"),
+            Some(Command::Ask(
+                "Billing crate reader".into(),
+                "where is rounding done?".into()
+            ))
+        );
+        assert_eq!(
+            command("/retire \"Billing crate reader\""),
+            Some(Command::Retire("Billing crate reader".into()))
+        );
+        assert!(matches!(
+            command("/ask \"Billing crate reader\""),
+            Some(Command::Usage(_))
+        ));
+    }
+
+    fn card(topic: &str) -> KnowledgeCard {
+        use imperium_protocol::session::{
+            KnowledgeSource, KnowledgeSourceKind, KnowledgeUntrusted, QuestionCost, TokenUsage,
+        };
+        KnowledgeCard {
+            agent_id: "t1".into(),
+            title: "Reader".into(),
+            model: "m".into(),
+            local: false,
+            topic: topic.into(),
+            sources: vec![
+                KnowledgeSource {
+                    kind: KnowledgeSourceKind::File,
+                    target: "a.rs".into(),
+                    size: Some(1),
+                    modified_ms: Some(1),
+                    stale: true,
+                },
+                KnowledgeSource {
+                    kind: KnowledgeSourceKind::File,
+                    target: "b.rs".into(),
+                    size: Some(1),
+                    modified_ms: Some(1),
+                    stale: false,
+                },
+            ],
+            more_sources: 3,
+            untrusted: KnowledgeUntrusted {
+                web: true,
+                tools: false,
+            },
+            context_tokens: 100,
+            context_window: Some(1000),
+            est_question_cost: Some(QuestionCost {
+                tokens: 800,
+                cost_usd: None,
+            }),
+            last_cached_ratio: Some(0.5),
+            questions: 4,
+            usage: TokenUsage::default(),
+            cost_usd: None,
+            status: KnowledgeStatus::Answering,
+            queued: 2,
+            stale_fraction: 0.5,
+        }
+    }
+
+    #[test]
+    fn agents_show_a_knowledge_agents_card() {
+        let text = describe_knowledge(&card("the parser"));
+        assert_eq!(
+            text,
+            "      knowledge: the parser (answering, 2 waiting) · 5 sources, 1 changed · 4 questions · about 800 tokens a question · 50 % cached last time · holds web material\n"
+        );
+        let reply = |outcome, answer: &str| SessionAgentAskResult {
+            question_id: "q1".into(),
+            outcome,
+            answer: answer.into(),
+            degraded: false,
+            untrusted_web: false,
+            untrusted_tools: false,
+        };
+        assert_eq!(
+            describe_answer(&reply(QuestionOutcome::Answered, "it is 42")),
+            "it is 42\n"
+        );
+        assert!(describe_answer(&reply(QuestionOutcome::Timeout, "too slow")).contains("Timeout"));
+        // The marks the answer carries are printed after it.
+        let marked = SessionAgentAskResult {
+            degraded: true,
+            untrusted_web: true,
+            untrusted_tools: true,
+            ..reply(QuestionOutcome::Answered, "it is 42")
+        };
+        assert_eq!(
+            describe_answer(&marked),
+            "it is 42\n(degraded: its sources changed since it read them; may hold web material; may hold tool results)\n"
+        );
     }
 
     #[test]

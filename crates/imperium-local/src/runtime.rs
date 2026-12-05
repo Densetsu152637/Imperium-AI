@@ -8,11 +8,15 @@
 //! machine that starts, takes the flags Imperium passes, and preferably sees the GPU
 //! ([`resolve`]).
 //!
-//! llama.cpp has no updater of its own, so the build moves with Imperium: when an update pins a
-//! newer release, [`auto_install`] says to install it the next time a local model is needed;
-//! the earlier build is kept (and used) until the new one has passed its checks and loaded a
-//! model once ([`refs_to_remove`]).
+//! llama.cpp has no updater of its own. An install or an update (`imperium runtime update`)
+//! fetches llama.cpp's latest release, installs it beside the others under
+//! `runtimes/llama.cpp/<build>/`, smoke-tests it, and only then switches to it ([`activate`]);
+//! the build used before stays for rollback (`imperium runtime use --build`), and no more than
+//! two builds are kept. A `custom_path` outside the data folder is never modified: an update
+//! installs the new build in a sibling folder instead ([`Place::Beside`]). Nothing is downloaded
+//! without the user's approval: [`auto_install`] only says when to offer it.
 
+use imperium_api::encoding::hex;
 use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,7 +24,7 @@ use std::pin::Pin;
 
 use futures_util::StreamExt;
 use imperium_config::LlamaCppSettings;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::hardware::{Hardware, platform};
@@ -46,23 +50,135 @@ pub fn archive_name(pack: &str) -> String {
     format!("imperium-runtime-llama.cpp-{pack}")
 }
 
-/// The folder a build (`<os>-<arch>-<backend>`) is installed in.
+/// The folder a build (`<os>-<arch>-<backend>`) of the pinned release is installed in.
 pub fn pack_dir(data_dir: &Path, pack: &str) -> PathBuf {
-    runtimes_root(data_dir).join(archive_name(pack))
+    pack_dir_in(data_dir, llama_cpp_ref(), pack)
 }
 
-fn runtimes_root(data_dir: &Path) -> PathBuf {
-    releases_root(data_dir).join(llama_cpp_ref())
+/// The folder a build of `release` (such as `b12900`) is installed in.
+pub fn pack_dir_in(data_dir: &Path, release: &str, pack: &str) -> PathBuf {
+    release_root(data_dir, release).join(archive_name(pack))
+}
+
+fn release_root(data_dir: &Path, release: &str) -> PathBuf {
+    releases_root(data_dir).join(release)
 }
 
 /// The folder holding one folder per installed llama.cpp release.
-fn releases_root(data_dir: &Path) -> PathBuf {
+pub fn releases_root(data_dir: &Path) -> PathBuf {
     data_dir.join("runtimes").join("llama.cpp")
 }
 
 /// The build number of a release ref such as `b12180`.
 pub fn ref_build(reference: &str) -> Option<u64> {
     reference.strip_prefix('b')?.parse().ok()
+}
+
+/// Whether `reference` is a llama.cpp release ref of the plain form `b<digits>`: the only form
+/// used as a folder name, so nothing else (a path, `b+5`) is ever joined onto a path.
+pub fn valid_ref(reference: &str) -> bool {
+    reference.strip_prefix('b').is_some_and(|digits| {
+        !digits.is_empty() && digits.len() <= 9 && digits.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+/// Which installed release new loads use, kept in `active.json` beside the releases: the one a
+/// first install or an update switched to, and the one before it (kept for rollback, so at most
+/// two builds stay installed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Active {
+    pub release: String,
+    #[serde(default)]
+    pub previous: Option<String>,
+}
+
+fn active_path(data_dir: &Path) -> PathBuf {
+    releases_root(data_dir).join("active.json")
+}
+
+/// The release in use and the one kept before it; `None` before the first switch, or when the
+/// file is unreadable or names something that is not a release ref.
+pub fn read_active(data_dir: &Path) -> Option<Active> {
+    let text = std::fs::read_to_string(active_path(data_dir)).ok()?;
+    let active: Active = serde_json::from_str(&text).ok()?;
+    (valid_ref(&active.release) && active.previous.as_deref().is_none_or(valid_ref))
+        .then_some(active)
+}
+
+/// Switches new loads to the installed `release`, keeps the one used before as `previous`, and
+/// deletes every other installed release (never more than two builds stay). The files of a
+/// build still in use (a model loaded from it, on Windows) are left for a later try.
+pub fn activate(data_dir: &Path, release: &str) -> std::io::Result<()> {
+    if !valid_ref(release) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{release} is not a llama.cpp release"),
+        ));
+    }
+    let previous = match read_active(data_dir) {
+        Some(old) if old.release != release => Some(old.release),
+        Some(old) => old.previous,
+        None => installed_refs(data_dir)
+            .into_iter()
+            .find(|name| name != release),
+    }
+    .filter(|name| name != release);
+    let active = Active {
+        release: release.to_string(),
+        previous,
+    };
+    let path = active_path(data_dir);
+    std::fs::create_dir_all(releases_root(data_dir))?;
+    let temp = path.with_extension("json.tmp");
+    let text = serde_json::to_string_pretty(&active).map_err(std::io::Error::other)?;
+    std::fs::write(&temp, text)?;
+    std::fs::rename(&temp, &path)?;
+    prune_builds(data_dir);
+    Ok(())
+}
+
+/// Rolls back (or forward) to the installed `release` (`imperium runtime use --build`): the
+/// release must be installed with a `llama-server`.
+pub fn use_build(data_dir: &Path, release: &str) -> Result<(), String> {
+    if !valid_ref(release) {
+        return Err(format!("{release} is not a llama.cpp build such as b12180"));
+    }
+    let has_server = std::fs::read_dir(release_root(data_dir, release))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| server_in(&entry.path()).is_file());
+    if !has_server {
+        let installed = installed_refs(data_dir);
+        return Err(format!(
+            "{release} is not installed under {} (installed: {})",
+            releases_root(data_dir).display(),
+            if installed.is_empty() {
+                "none".to_string()
+            } else {
+                installed.join(", ")
+            }
+        ));
+    }
+    activate(data_dir, release).map_err(|error| error.to_string())
+}
+
+/// Deletes the installed releases other than the one in use and the one kept before it.
+pub fn prune_builds(data_dir: &Path) {
+    let Some(active) = read_active(data_dir) else {
+        return;
+    };
+    for name in installed_refs(data_dir) {
+        if name == active.release || active.previous.as_deref() == Some(name.as_str()) {
+            continue;
+        }
+        match std::fs::remove_dir_all(release_root(data_dir, &name)) {
+            Ok(()) => tracing::info!(release = %name, "removed an old llama.cpp build"),
+            Err(error) => {
+                tracing::debug!(release = %name, %error, "old llama.cpp build not removed yet");
+            }
+        }
+    }
 }
 
 /// The build number of the pinned release ([`llama_cpp_ref`]).
@@ -111,7 +227,14 @@ pub fn refs_to_remove(installed: &[String], current: &str, current_started: bool
 /// (a model still loaded from it, on Windows) is left for a later try.
 pub fn remove_earlier_releases(data_dir: &Path, current_started: bool) {
     let installed = installed_refs(data_dir);
+    let kept = read_active(data_dir);
     for old in refs_to_remove(&installed, llama_cpp_ref(), current_started) {
+        // The build in use and the one kept for rollback stay, whatever their age.
+        if kept.as_ref().is_some_and(|kept| {
+            kept.release == old || kept.previous.as_deref() == Some(old.as_str())
+        }) {
+            continue;
+        }
         let dir = releases_root(data_dir).join(&old);
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => tracing::info!(release = %old, "removed an earlier llama.cpp build"),
@@ -175,12 +298,17 @@ fn server_for(
     }
     let packs = packs_for(backend, hardware);
     let current = llama_cpp_ref();
-    // The pinned release first, then (until it is installed) the newest earlier one.
-    let releases = std::iter::once(current.to_string()).chain(
-        installed_refs(data_dir)
-            .into_iter()
-            .filter(|name| ref_build(name) < ref_build(current)),
-    );
+    // The release an install or update switched to, then the pinned release, then (until it is
+    // installed) the newest earlier one.
+    let releases = read_active(data_dir)
+        .map(|active| active.release)
+        .into_iter()
+        .chain(std::iter::once(current.to_string()))
+        .chain(
+            installed_refs(data_dir)
+                .into_iter()
+                .filter(|name| ref_build(name) < ref_build(current)),
+        );
     releases
         .flat_map(|release| {
             let root = releases_root(data_dir).join(release);
@@ -345,7 +473,8 @@ pub fn build_number(version: Option<&str>) -> Option<u64> {
     word.strip_prefix('b').unwrap_or(word).parse().ok()
 }
 
-/// Whether the daemon installs llama.cpp's build for this machine by itself.
+/// Whether llama.cpp's build for this machine should be offered for download (the daemon never
+/// downloads it without the user's approval).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoInstall {
     /// Keep the `llama-server` in use (or the lack of one).
@@ -366,7 +495,7 @@ impl AutoInstall {
     }
 }
 
-/// Whether to install llama.cpp's build without being asked, from what [`resolve`] chose
+/// Whether to offer llama.cpp's build for download, from what [`resolve`] chose
 /// (`installed_ref`: the release of the build in use when it is one installed under the data
 /// folder, [`installed_ref`]): never for a custom `llama-server`, with
 /// `runtime.llamacpp.auto_install` off, or once an installation has been tried since the
@@ -420,6 +549,11 @@ pub enum InstallError {
         expected: String,
         actual: String,
     },
+    #[error(
+        "llama.cpp's latest release is {found}, not the {approved} you approved: look at what it \
+         downloads again before approving"
+    )]
+    Changed { approved: String, found: String },
     #[error("{0} does not contain llama-server")]
     MissingServer(String),
     #[error("no llama.cpp build works on this machine: {0}")]
@@ -434,15 +568,19 @@ fn io(context: impl Into<String>) -> impl FnOnce(std::io::Error) -> InstallError
 }
 
 /// A GitHub release, as the REST API lists it.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Release {
     #[serde(default)]
     pub tag_name: String,
     pub assets: Vec<Asset>,
+    /// The API this release was read from (empty: [`GITHUB_API`]); never read from or written
+    /// to JSON. Assets are downloaded only from official addresses under it ([`check_origin`]).
+    #[serde(skip)]
+    pub api: String,
 }
 
 /// A release asset.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Asset {
     pub name: String,
     /// The API URL, which serves the file to `Accept: application/octet-stream` (the
@@ -460,6 +598,10 @@ pub struct Asset {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
     pub pack: String,
+    /// The release the assets belong to, such as `b12900`.
+    pub release: String,
+    /// The API the release was read from (empty: [`GITHUB_API`]).
+    pub api: String,
     pub assets: Vec<Asset>,
 }
 
@@ -546,6 +688,12 @@ pub fn select(release: &Release, pack: &str) -> Option<Selection> {
     );
     Some(Selection {
         pack: pack.to_string(),
+        release: if release.tag_name.is_empty() {
+            llama_cpp_ref().to_string()
+        } else {
+            release.tag_name.clone()
+        },
+        api: release.api.clone(),
         assets,
     })
 }
@@ -581,7 +729,112 @@ pub async fn fetch_release(
         .bytes()
         .await
         .map_err(|error| fail(error.to_string()))?;
-    serde_json::from_slice(&bytes).map_err(|error| fail(error.to_string()))
+    let mut release: Release =
+        serde_json::from_slice(&bytes).map_err(|error| fail(error.to_string()))?;
+    release.api = api.to_string();
+    Ok(release)
+}
+
+/// A release asset's name as one plain file name: letters, digits and `.`, `-`, `_`, `+`, no
+/// separators, and not `.` or `..`.
+pub fn safe_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 200
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+'))
+}
+
+/// The address of release asset `id` under the API at `api`: where llama.cpp's own repository
+/// serves it, and the only place an asset is downloaded from.
+pub fn official_asset_prefix(api: &str) -> String {
+    format!(
+        "{}/repos/{LLAMA_CPP_REPOSITORY}/releases/assets/",
+        api.trim_end_matches('/')
+    )
+}
+
+/// Reads llama.cpp's latest release from `api` (normally [`GITHUB_API`]). Refuses a release
+/// whose tag is not a plain `b<digits>` build.
+pub async fn fetch_latest(http: &reqwest::Client, api: &str) -> Result<Release, InstallError> {
+    let url = format!(
+        "{}/repos/{LLAMA_CPP_REPOSITORY}/releases/latest",
+        api.trim_end_matches('/')
+    );
+    let fail = |error: String| InstallError::Release("latest".to_string(), error);
+    let response = http
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", USER_AGENT)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|error| fail(error.to_string()))?;
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| fail(error.to_string()))?;
+    let mut release: Release =
+        serde_json::from_slice(&bytes).map_err(|error| fail(error.to_string()))?;
+    release.api = api.to_string();
+    if !valid_ref(&release.tag_name) {
+        return Err(fail(format!(
+            "the release is named {:?}, not a build such as b12180",
+            release.tag_name
+        )));
+    }
+    Ok(release)
+}
+
+/// Whether `asset` may be downloaded: a plain file name at an official address, which is
+/// `<api>/repos/ggml-org/llama.cpp/releases/assets/<id>` (`api` empty: [`GITHUB_API`]). Checked
+/// again for every asset just before it is fetched, whatever planned the install.
+pub fn check_origin(api: &str, asset: &Asset) -> Result<(), InstallError> {
+    let api = if api.is_empty() { GITHUB_API } else { api };
+    let id = asset
+        .url
+        .strip_prefix(&official_asset_prefix(api))
+        .unwrap_or_default();
+    if !safe_file_name(&asset.name)
+        || id.is_empty()
+        || !id.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(InstallError::Download(
+            asset.name.clone(),
+            format!("{} is not an official llama.cpp release asset", asset.url),
+        ));
+    }
+    Ok(())
+}
+
+/// The release the user approved, `approved` (a tag such as `b12900`), read again: the latest
+/// when that is what was approved, the pinned release when that was. When the latest has moved
+/// on since the user was shown the other one, nothing is installed ([`InstallError::Changed`]).
+pub async fn fetch_approved(
+    http: &reqwest::Client,
+    api: &str,
+    approved: &str,
+) -> Result<Release, InstallError> {
+    if !valid_ref(approved) {
+        return Err(InstallError::Release(
+            approved.to_string(),
+            "name the release you approved, such as b12900".into(),
+        ));
+    }
+    let release = if approved == llama_cpp_ref() {
+        fetch_release(http, api, approved).await?
+    } else {
+        fetch_latest(http, api).await?
+    };
+    if release.tag_name != approved {
+        return Err(InstallError::Changed {
+            approved: approved.to_string(),
+            found: release.tag_name,
+        });
+    }
+    Ok(release)
 }
 
 /// Progress: the build being installed, bytes downloaded so far, and its assets' total size.
@@ -631,32 +884,90 @@ async fn download(
     Ok(())
 }
 
-/// Downloads and verifies `selection`'s assets and installs them as its build under
-/// `data_dir`, replacing an earlier install only once everything is in place. Returns the
-/// path of `llama-server`.
+/// Where an install puts a build.
+#[derive(Debug, Clone)]
+pub enum Place {
+    /// Under the data folder, `runtimes/llama.cpp/<release>/imperium-runtime-llama.cpp-<pack>`,
+    /// replacing an earlier install of the same build.
+    Managed(PathBuf),
+    /// In a new folder `<container>/<release>` next to the user's own llama.cpp folders (an
+    /// update of a `custom_path`): never replaces anything, and refuses when it exists.
+    Beside(PathBuf),
+}
+
+impl Place {
+    /// Where `pack` of `release` is installed.
+    pub fn target(&self, release: &str, pack: &str) -> PathBuf {
+        match self {
+            Place::Managed(data_dir) => pack_dir_in(data_dir, release, pack),
+            Place::Beside(container) => container.join(release),
+        }
+    }
+
+    /// The folder the download is unpacked in before it moves to its place: on the same volume
+    /// as the target, so the move is a rename.
+    fn staging(&self, release: &str, pack: &str) -> PathBuf {
+        match self {
+            Place::Managed(data_dir) => {
+                release_root(data_dir, release).join(format!(".staging-{pack}"))
+            }
+            Place::Beside(container) => container.join(format!(".imperium-staging-{release}")),
+        }
+    }
+
+    /// Removes the folder of `release` when nothing is left in it (a failed install).
+    fn tidy(&self, release: &str) {
+        if let Place::Managed(data_dir) = self {
+            let _ = std::fs::remove_dir(release_root(data_dir, release));
+        }
+    }
+}
+
+/// Downloads and verifies `selection`'s assets and installs them as its build at `place`,
+/// replacing an earlier install only once everything is in place (and, for [`Place::Beside`],
+/// never replacing anything). Returns the path of `llama-server`.
 pub async fn install_selection(
     http: &reqwest::Client,
-    data_dir: &Path,
+    place: &Place,
     selection: &Selection,
     progress: Progress<'_>,
 ) -> Result<PathBuf, InstallError> {
     let pack = selection.pack.as_str();
-    let root = runtimes_root(data_dir);
-    let staging = root.join(format!(".staging-{pack}"));
+    let target = place.target(&selection.release, pack);
+    let in_the_way = || {
+        InstallError::Io(
+            target.display().to_string(),
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "already exists; Imperium never replaces a folder it did not install",
+            ),
+        )
+    };
+    if matches!(place, Place::Beside(_)) && std::fs::symlink_metadata(&target).is_ok() {
+        return Err(in_the_way());
+    }
+    let staging = place.staging(&selection.release, pack);
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(io(staging.display().to_string()))?;
     let result = stage(http, selection, &staging, progress).await;
     let installed = match result {
         Ok(staged) => {
-            let target = pack_dir(data_dir, pack);
-            let _ = std::fs::remove_dir_all(&target);
-            std::fs::rename(&staged, &target)
-                .map_err(io(target.display().to_string()))
-                .map(|()| server_in(&target))
+            if matches!(place, Place::Managed(_)) {
+                let _ = std::fs::remove_dir_all(&target);
+            }
+            // Beside the user's folders, one that appeared meanwhile is not replaced.
+            if matches!(place, Place::Beside(_)) && std::fs::symlink_metadata(&target).is_ok() {
+                Err(in_the_way())
+            } else {
+                std::fs::rename(&staged, &target)
+                    .map_err(io(target.display().to_string()))
+                    .map(|()| server_in(&target))
+            }
         }
         Err(error) => Err(error),
     };
     let _ = std::fs::remove_dir_all(&staging);
+    place.tidy(&selection.release);
     installed
 }
 
@@ -674,6 +985,7 @@ async fn stage(
     let mut offset = 0;
     let mut unpacked = Vec::new();
     for (index, asset) in selection.assets.iter().enumerate() {
+        check_origin(&selection.api, asset)?;
         let archive = staging.join(&asset.name);
         download(http, asset, &archive, &report, offset).await?;
         offset += asset.size;
@@ -700,7 +1012,7 @@ async fn stage(
         merge_into(&content_root(companion), &bin)?;
     }
     let manifest = serde_json::json!({
-        "llama_cpp_ref": llama_cpp_ref(),
+        "llama_cpp_ref": selection.release,
         "repository": LLAMA_CPP_REPOSITORY,
         "assets": selection.assets.iter().map(|asset| serde_json::json!({
             "name": asset.name,
@@ -713,26 +1025,261 @@ async fn stage(
     Ok(built)
 }
 
-/// Unpacks a `.zip` or `.tar.gz`; both refuse entries that would land outside `into`.
+/// What one archive may unpack to. An archive that goes past any limit is refused with
+/// `InvalidData` and the staging folder holding the partial tree is removed.
+///
+/// llama.cpp's largest release (a CUDA build plus its runtime libraries) unpacks to a few GiB in
+/// a few hundred files, so the real limits leave generous headroom while still stopping a
+/// decompression bomb or an archive of millions of entries from filling the disk. Sizes are
+/// counted from the bytes actually written or decompressed, never from sizes an entry declares.
+/// The one declared figure used is a zip entry's compressed size, which bounds the ratio check
+/// (the zip crate reads no more than that from the file). Sparse tar entries, whose holes would
+/// expand without being counted, are refused.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// Total bytes unpacked from one archive (for a tar, decompressed bytes including headers).
+    bytes: u64,
+    /// Entries (files, folders and links) in one archive.
+    entries: usize,
+    /// A zip entry over this many bytes must not expand more than `ratio` times its compressed
+    /// size.
+    ratio_floor: u64,
+    /// The largest uncompressed-to-compressed ratio allowed for a zip entry over `ratio_floor`.
+    ratio: u64,
+}
+
+/// The limits for real installs: 8 GiB, 20 000 entries, and no entry over 100 MB that expands
+/// more than 200:1.
+const LIMITS: Limits = Limits {
+    bytes: 8 << 30,
+    entries: 20_000,
+    ratio_floor: 100_000_000,
+    ratio: 200,
+};
+
+fn over_limit(message: String) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+}
+
+fn too_many_bytes(limits: Limits) -> std::io::Error {
+    over_limit(format!(
+        "archive unpacks to more than {} bytes",
+        limits.bytes
+    ))
+}
+
+/// Unpacks a `.zip` or `.tar.gz`; both refuse entries that would land outside `into` and
+/// archives that go past [`LIMITS`].
 fn extract(archive: &Path, into: &Path) -> Result<(), InstallError> {
     let context = || format!("unpacking {}", archive.display());
     let file = std::fs::File::open(archive).map_err(io(archive.display().to_string()))?;
     std::fs::create_dir_all(into).map_err(io(into.display().to_string()))?;
     if archive.extension().is_some_and(|ext| ext == "zip") {
-        zip::ZipArchive::new(file)
-            .and_then(|mut zip| zip.extract(into))
-            .map_err(|error| InstallError::Io(context(), std::io::Error::other(error)))
+        extract_zip(file, into, LIMITS).map_err(io(context()))
     } else {
-        tar::Archive::new(flate2::read::GzDecoder::new(file))
-            .unpack(into)
-            .map_err(io(context()))
+        extract_tar(flate2::read::GzDecoder::new(file), into, LIMITS).map_err(io(context()))
     }
+}
+
+/// Fails with `InvalidData` once more than `left` bytes have been read through it, and records
+/// that it did so in `tripped` so the cause survives whatever wraps the error.
+struct CappedReader<R> {
+    inner: R,
+    left: u64,
+    tripped: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl<R: std::io::Read> std::io::Read for CappedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        match self.left.checked_sub(read as u64) {
+            Some(left) => self.left = left,
+            None => {
+                self.tripped.set(true);
+                return Err(over_limit("archive is over the byte limit".into()));
+            }
+        }
+        Ok(read)
+    }
+}
+
+/// Refuses tar entries other than regular files, folders and links that stay inside the archive:
+/// sparse files, devices, FIFOs and unknown types (which the tar crate would write as regular
+/// files), and symlinks or hard links whose target is absolute or contains `..`.
+fn check_tar_entry<R: std::io::Read>(entry: &tar::Entry<'_, R>) -> std::io::Result<()> {
+    use std::path::Component;
+    let kind = entry.header().entry_type();
+    let name = || String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+    let refuse = |why: &str| over_limit(format!("refusing tar entry {:?}: {why}", name()));
+    if kind.is_gnu_sparse() {
+        return Err(refuse("sparse files are not allowed"));
+    }
+    // `git archive` and some posix tars lead with a pax global header; the tar crate writes
+    // nothing for it.
+    if kind.is_pax_global_extensions() {
+        return Ok(());
+    }
+    if kind.is_symlink() || kind.is_hard_link() {
+        let target = entry
+            .link_name()?
+            .ok_or_else(|| refuse("link has no target"))?;
+        if !target
+            .components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+        {
+            return Err(refuse("link target is absolute or contains `..`"));
+        }
+        return Ok(());
+    }
+    if kind.is_file() || kind.is_dir() || kind.is_contiguous() {
+        return Ok(());
+    }
+    Err(refuse("not a regular file, folder or link"))
+}
+
+/// Unpacks a tar stream into `into`. The tar crate's own path checks apply to each entry
+/// (`unpack_in` skips an entry that would leave `into`, which is refused here), the entry count
+/// is capped, and the decompressed stream is capped, so a small archive cannot expand without
+/// bound. Long-name and pax headers are read whole by the tar crate, but only from that capped
+/// stream. Entries are unpacked one at a time, so the crate's deferred handling of read-only
+/// folders (applied after the whole archive) is lost; llama.cpp's folders are 0755.
+fn extract_tar(reader: impl std::io::Read, into: &Path, limits: Limits) -> std::io::Result<()> {
+    let tripped = std::rc::Rc::new(std::cell::Cell::new(false));
+    let capped = CappedReader {
+        inner: reader,
+        left: limits.bytes,
+        tripped: tripped.clone(),
+    };
+    let unpack = || -> std::io::Result<()> {
+        let mut archive = tar::Archive::new(capped);
+        for (count, entry) in archive.entries()?.enumerate() {
+            if count >= limits.entries {
+                return Err(over_limit(format!(
+                    "archive holds more than {} entries",
+                    limits.entries
+                )));
+            }
+            let mut entry = entry?;
+            check_tar_entry(&entry)?;
+            if !entry.unpack_in(into)? {
+                let name = entry.path_bytes().into_owned();
+                return Err(over_limit(format!(
+                    "refusing tar entry {:?}: path escapes the destination",
+                    String::from_utf8_lossy(&name)
+                )));
+            }
+        }
+        Ok(())
+    };
+    unpack().map_err(|error| {
+        if tripped.get() {
+            too_many_bytes(limits)
+        } else {
+            error
+        }
+    })
+}
+
+/// Unpacks a zip into `into`, writing only regular files and folders beneath it.
+///
+/// Entries with an absolute path, a `..` component or a drive prefix are refused, as are symlinks
+/// and any other non-regular entry (a FIFO or device entry, which the zip crate would otherwise
+/// write as an ordinary file), so nothing can land or link outside `into`. Files are created
+/// exclusively, so an entry can never be written through an existing link. The entry count and
+/// the bytes actually written are held to `limits`.
+fn extract_zip(file: std::fs::File, into: &Path, limits: Limits) -> std::io::Result<()> {
+    use std::io::Read;
+    use std::path::Component;
+    let refuse = |name: &str, why: &str| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("refusing zip entry {name:?}: {why}"),
+        )
+    };
+    let mut archive = zip::ZipArchive::new(file).map_err(std::io::Error::other)?;
+    if archive.len() > limits.entries {
+        return Err(over_limit(format!(
+            "archive holds more than {} entries",
+            limits.entries
+        )));
+    }
+    let mut written_total = 0u64;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(std::io::Error::other)?;
+        let name = entry
+            .name()
+            .map_err(|_| refuse("?", "unreadable entry name"))?
+            .into_owned();
+        if name.split(['/', '\\']).any(|part| part == "..") {
+            return Err(refuse(&name, "contains `..`"));
+        }
+        let bytes = name.as_bytes();
+        if name.starts_with(['/', '\\']) || (bytes.len() > 1 && bytes[1] == b':') {
+            return Err(refuse(&name, "path is absolute"));
+        }
+        let relative = entry
+            .enclosed_name()
+            .ok_or_else(|| refuse(&name, "path escapes the destination"))?;
+        if !relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+        {
+            return Err(refuse(&name, "path is absolute or has a prefix"));
+        }
+        // Only regular files and folders. `is_file` is just "not a folder and not a symlink", so
+        // a FIFO or device entry has to be refused by its unix file type.
+        if entry.is_symlink() {
+            return Err(refuse(&name, "symlinks are not allowed"));
+        }
+        if let Some(kind) = entry.unix_mode().map(|mode| mode & 0o170_000) {
+            let allowed = kind == 0 || kind == 0o100_000 || (kind == 0o040_000 && entry.is_dir());
+            if !allowed {
+                return Err(refuse(&name, "not a regular file or folder"));
+            }
+        }
+        let target = into.join(&relative);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&target)?;
+            continue;
+        }
+        if !entry.is_file() {
+            return Err(refuse(&name, "not a regular file"));
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Read one byte past the allowance, so exceeding it is seen without writing much more.
+        let remaining = limits.bytes - written_total;
+        let ratio_cap = entry
+            .compressed_size()
+            .saturating_mul(limits.ratio)
+            .max(limits.ratio_floor);
+        let allowed = remaining.min(ratio_cap);
+        let mut out = std::fs::File::create_new(&target)?;
+        let written = std::io::copy(&mut (&mut entry).take(allowed + 1), &mut out)?;
+        drop(out);
+        if written > allowed {
+            return Err(if allowed == remaining {
+                too_many_bytes(limits)
+            } else {
+                refuse(&name, "expands too much for its compressed size")
+            });
+        }
+        written_total += written;
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode & 0o777))?;
+        }
+    }
+    Ok(())
 }
 
 /// The folder holding `llama-server`, searched `depth` folders deep.
 fn find_server_dir(dir: &Path, depth: usize) -> Option<PathBuf> {
     let exe = format!("llama-server{}", std::env::consts::EXE_SUFFIX);
-    if dir.join(&exe).is_file() {
+    // A symlinked server or folder is not followed.
+    if std::fs::symlink_metadata(dir.join(&exe)).is_ok_and(|meta| meta.is_file()) {
         return Some(dir.to_path_buf());
     }
     if depth == 0 {
@@ -741,8 +1288,8 @@ fn find_server_dir(dir: &Path, depth: usize) -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(dir)
         .ok()?
         .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
         .collect();
     dirs.sort();
     dirs.iter()
@@ -779,10 +1326,6 @@ fn merge_into(from: &Path, into: &Path) -> Result<(), InstallError> {
         std::fs::rename(entry.path(), &target).map_err(io(target.display().to_string()))?;
     }
     Ok(())
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Whether an installed build is good enough to keep.
@@ -840,14 +1383,17 @@ pub type Verify<'a> =
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installed {
     pub pack: String,
+    /// The release it belongs to, such as `b12900`.
+    pub release: String,
     pub server: PathBuf,
     /// The builds passed over and why, in order.
     pub skipped: Vec<String>,
 }
 
-/// Installs the first of `packs` (best first) that `release` has and that `verify` accepts.
-/// A build that does not run is removed and the next one tried; one that runs without seeing
-/// the GPU is kept only when no later build does better. A failed download stops at once.
+/// Installs the first of `packs` (best first) that `release` has and that `verify` accepts, under
+/// `data_dir`. A build that does not run is removed and the next one tried; one that runs
+/// without seeing the GPU is kept only when no later build does better. A failed download stops
+/// at once.
 pub async fn install_first_working(
     http: &reqwest::Client,
     release: &Release,
@@ -856,9 +1402,32 @@ pub async fn install_first_working(
     verify: Verify<'_>,
     progress: Progress<'_>,
 ) -> Result<Installed, InstallError> {
+    install_first_working_at(
+        http,
+        release,
+        &Place::Managed(data_dir.to_path_buf()),
+        packs,
+        verify,
+        progress,
+    )
+    .await
+}
+
+/// [`install_first_working`] at `place`. Beside the user's folders there is one folder for the
+/// release, so the build that runs without the GPU is never kept while a later one is tried
+/// (the update passes a strict [`smoke_test`], which refuses it).
+pub async fn install_first_working_at(
+    http: &reqwest::Client,
+    release: &Release,
+    place: &Place,
+    packs: &[String],
+    verify: Verify<'_>,
+    progress: Progress<'_>,
+) -> Result<Installed, InstallError> {
     let mut skipped = Vec::new();
     let mut fallback: Option<(String, PathBuf)> = None;
     let mut tried = false;
+    let shared = matches!(place, Place::Beside(_));
     for pack in packs {
         let Some(selection) = select(release, pack) else {
             skipped.push(format!(
@@ -867,15 +1436,21 @@ pub async fn install_first_working(
             ));
             continue;
         };
+        if shared && fallback.is_some() {
+            // The folder of the earlier build that runs without the GPU is in the way.
+            break;
+        }
         tried = true;
-        let server = install_selection(http, data_dir, &selection, progress).await?;
+        let server = install_selection(http, place, &selection, progress).await?;
+        let target = place.target(&selection.release, pack);
         match verify(pack.clone(), server.clone()).await {
             Verdict::Good => {
                 if let Some((earlier, _)) = fallback.take() {
-                    let _ = std::fs::remove_dir_all(pack_dir(data_dir, &earlier));
+                    let _ = std::fs::remove_dir_all(place.target(&selection.release, &earlier));
                 }
                 return Ok(Installed {
                     pack: pack.clone(),
+                    release: selection.release,
                     server,
                     skipped,
                 });
@@ -885,18 +1460,25 @@ pub async fn install_first_working(
                 if fallback.is_none() {
                     fallback = Some((pack.clone(), server));
                 } else {
-                    let _ = std::fs::remove_dir_all(pack_dir(data_dir, pack));
+                    let _ = std::fs::remove_dir_all(&target);
+                    place.tidy(&selection.release);
                 }
             }
             Verdict::Broken(why) => {
                 skipped.push(format!("{pack}: {why}"));
-                let _ = std::fs::remove_dir_all(pack_dir(data_dir, pack));
+                let _ = std::fs::remove_dir_all(&target);
+                place.tidy(&selection.release);
             }
         }
     }
     match fallback {
         Some((pack, server)) => Ok(Installed {
             pack,
+            release: if release.tag_name.is_empty() {
+                llama_cpp_ref().to_string()
+            } else {
+                release.tag_name.clone()
+            },
             server,
             skipped,
         }),
@@ -908,21 +1490,18 @@ pub async fn install_first_working(
     }
 }
 
-/// Installs llama.cpp's build for this machine: reads the pinned release from `api` and
-/// installs the first of `packs` that runs here ([`install_first_working`], checked with
-/// [`runtime_check::check`]).
-pub async fn install(
-    http: &reqwest::Client,
-    api: &str,
-    data_dir: &Path,
-    packs: &[String],
+/// The check of an installed build, for [`install_first_working`]: it starts and takes every
+/// flag Imperium passes, and where this machine has a GPU and the build is for one, sees it.
+/// With `strict` a build that runs without the GPU is refused (an update never switches a
+/// machine's GPU build to one that does not use the GPU).
+pub fn smoke_test(
     hardware: &Hardware,
-    progress: Progress<'_>,
-) -> Result<Installed, InstallError> {
-    let release = fetch_release(http, api, llama_cpp_ref()).await?;
-    let checking = hardware.clone();
-    let verify = move |pack: String, server: PathBuf| {
-        let hardware = checking.clone();
+    strict: bool,
+) -> impl Fn(String, PathBuf) -> Pin<Box<dyn Future<Output = Verdict> + Send>> + Send + Sync + 'static
+{
+    let hardware = hardware.clone();
+    move |pack: String, server: PathBuf| {
+        let hardware = hardware.clone();
         Box::pin(async move {
             let check = runtime_check::check(&server, &hardware).await;
             let missing = if check.runs {
@@ -930,10 +1509,29 @@ pub async fn install(
             } else {
                 None
             };
-            install_verdict(&pack, &check, missing.as_deref(), &hardware)
+            match install_verdict(&pack, &check, missing.as_deref(), &hardware) {
+                Verdict::NoGpu(why) if strict => Verdict::Broken(why),
+                verdict => verdict,
+            }
         }) as Pin<Box<dyn Future<Output = Verdict> + Send>>
-    };
-    install_first_working(http, &release, data_dir, packs, &verify, progress).await
+    }
+}
+
+/// Installs llama.cpp's build for this machine from `release`, the exact release the user was
+/// shown and approved (read with [`fetch_approved`]): the first of `packs` that has a build and
+/// runs here ([`install_first_working`], checked with [`smoke_test`]). Every asset is checked
+/// against its official address and SHA-256 digest as it is fetched. The caller switches to it
+/// ([`activate`]).
+pub async fn install_release(
+    http: &reqwest::Client,
+    release: &Release,
+    data_dir: &Path,
+    packs: &[String],
+    hardware: &Hardware,
+    progress: Progress<'_>,
+) -> Result<Installed, InstallError> {
+    let verify = smoke_test(hardware, false);
+    install_first_working(http, release, data_dir, packs, &verify, progress).await
 }
 
 #[cfg(test)]
@@ -1503,29 +2101,528 @@ echo 'version: 6000 (abc)'
         }
     }
 
+    /// Writes `build`'s zip to a file under `root` and extracts it into `root/out`.
+    fn extract_crafted(
+        root: &Path,
+        build: impl FnOnce(&mut zip::ZipWriter<std::io::Cursor<Vec<u8>>>),
+    ) -> std::io::Result<()> {
+        extract_crafted_with(root, LIMITS, build)
+    }
+
+    fn extract_crafted_with(
+        root: &Path,
+        limits: Limits,
+        build: impl FnOnce(&mut zip::ZipWriter<std::io::Cursor<Vec<u8>>>),
+    ) -> std::io::Result<()> {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        build(&mut zip);
+        extract_zip_bytes(root, zip.finish().unwrap().into_inner(), limits)
+    }
+
+    fn extract_zip_bytes(root: &Path, bytes: Vec<u8>, limits: Limits) -> std::io::Result<()> {
+        let path = root.join("crafted.zip");
+        std::fs::write(&path, bytes).unwrap();
+        extract_zip(
+            std::fs::File::open(&path).unwrap(),
+            &root.join("out"),
+            limits,
+        )
+    }
+
+    /// Small limits so the caps can be hit with a few bytes.
+    const SMALL: Limits = Limits {
+        bytes: 1_000,
+        entries: 2,
+        ratio_floor: 100,
+        ratio: 4,
+    };
+
+    fn add(zip: &mut zip::ZipWriter<std::io::Cursor<Vec<u8>>>, name: &str) {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"payload").unwrap();
+    }
+
+    #[test]
+    fn zip_extraction_unpacks_regular_entries() {
+        let root = tempfile::tempdir().unwrap();
+        extract_crafted(root.path(), |zip| {
+            add(zip, "top/bin/llama-server");
+            zip.add_directory("top/empty", zip::write::SimpleFileOptions::default())
+                .unwrap();
+        })
+        .unwrap();
+        let out = root.path().join("out");
+        assert_eq!(
+            std::fs::read(out.join("top/bin/llama-server")).unwrap(),
+            b"payload"
+        );
+        assert!(out.join("top/empty").is_dir());
+    }
+
+    #[test]
+    fn zip_extraction_refuses_parent_traversal() {
+        let root = tempfile::tempdir().unwrap();
+        let error = extract_crafted(root.path(), |zip| add(zip, "../escaped.txt")).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(!root.path().join("escaped.txt").exists());
+        let error =
+            extract_crafted(root.path(), |zip| add(zip, "a/../../escaped.txt")).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(!root.path().join("escaped.txt").exists());
+    }
+
+    #[test]
+    fn zip_extraction_refuses_absolute_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("absolute.txt");
+        let name = outside.to_string_lossy().replace('\\', "/");
+        for entry in [name.as_str(), "/absolute.txt"] {
+            let error = extract_crafted(root.path(), |zip| add(zip, entry)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{entry}");
+        }
+        assert!(!outside.exists());
+    }
+
+    #[test]
+    fn zip_extraction_refuses_symlinks_pointing_outside() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let target = outside.to_string_lossy().into_owned();
+        for link_target in ["../../outside", target.as_str()] {
+            let error = extract_crafted(root.path(), |zip| {
+                zip.add_symlink(
+                    "link",
+                    link_target,
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+                add(zip, "link/escaped.txt");
+            })
+            .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::InvalidData,
+                "{link_target}"
+            );
+            assert!(!root.path().join("out/link").exists());
+            assert!(!outside.join("escaped.txt").exists());
+        }
+    }
+
+    #[test]
+    fn zip_extraction_refuses_backslash_traversal() {
+        let root = tempfile::tempdir().unwrap();
+        for entry in ["..\\escaped.txt", "a\\..\\..\\escaped.txt"] {
+            let error = extract_crafted(root.path(), |zip| add(zip, entry)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{entry}");
+            assert!(!root.path().join("escaped.txt").exists());
+        }
+    }
+
+    #[test]
+    fn zip_extraction_refuses_drive_relative_names() {
+        let root = tempfile::tempdir().unwrap();
+        for entry in ["C:x", "C:\\x", "c:/x"] {
+            let error = extract_crafted(root.path(), |zip| add(zip, entry)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{entry}");
+        }
+        assert!(!root.path().join("out/x").exists());
+    }
+
+    #[test]
+    fn zip_extraction_refuses_nul_in_names() {
+        let root = tempfile::tempdir().unwrap();
+        let error = extract_crafted(root.path(), |zip| add(zip, "bin/llama\0-server")).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(!root.path().join("out/bin").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_extraction_keeps_the_exec_bit_of_regular_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        extract_crafted(root.path(), |zip| {
+            zip.start_file(
+                "llama-server",
+                zip::write::SimpleFileOptions::default().unix_permissions(0o755),
+            )
+            .unwrap();
+            zip.write_all(b"payload").unwrap();
+            zip.start_file(
+                "plain.txt",
+                zip::write::SimpleFileOptions::default().unix_permissions(0o644),
+            )
+            .unwrap();
+            zip.write_all(b"payload").unwrap();
+        })
+        .unwrap();
+        let mode = |name: &str| {
+            std::fs::metadata(root.path().join("out").join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode("llama-server"), 0o755);
+        assert_eq!(mode("plain.txt"), 0o644);
+    }
+
+    /// Rewrites the unix file type of the only entry in `zip`'s bytes, as an archive made
+    /// elsewhere could carry it.
+    fn with_file_type(mut zip: Vec<u8>, file_type: u32) -> Vec<u8> {
+        let central = zip
+            .windows(4)
+            .rposition(|window| window == b"PK\x01\x02")
+            .unwrap();
+        zip[central + 5] = 3; // made by: unix
+        let mode = (file_type | 0o644) << 16;
+        zip[central + 38..central + 42].copy_from_slice(&mode.to_le_bytes());
+        zip
+    }
+
+    #[test]
+    fn zip_extraction_refuses_non_regular_unix_entries() {
+        let build = || {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            add(&mut zip, "pipe");
+            zip.finish().unwrap().into_inner()
+        };
+        for (kind, file_type) in [
+            ("fifo", 0o010_000),
+            ("character device", 0o020_000),
+            ("block device", 0o060_000),
+            ("socket", 0o140_000),
+            ("folder type on a file", 0o040_000),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let error = extract_zip_bytes(root.path(), with_file_type(build(), file_type), LIMITS)
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{kind}");
+            assert!(!root.path().join("out/pipe").exists(), "{kind}");
+        }
+        let root = tempfile::tempdir().unwrap();
+        extract_zip_bytes(root.path(), with_file_type(build(), 0o100_000), LIMITS).unwrap();
+        assert!(root.path().join("out/pipe").is_file());
+    }
+
+    #[test]
+    fn zip_extraction_caps_the_entry_count() {
+        let root = tempfile::tempdir().unwrap();
+        extract_crafted_with(root.path(), SMALL, |zip| {
+            add(zip, "a");
+            add(zip, "b");
+        })
+        .unwrap();
+        let error = extract_crafted_with(root.path(), SMALL, |zip| {
+            add(zip, "c");
+            add(zip, "d");
+            add(zip, "e");
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(!root.path().join("out/e").exists());
+    }
+
+    #[test]
+    fn zip_extraction_caps_the_bytes_written() {
+        let root = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            bytes: 10,
+            entries: 100,
+            ..SMALL
+        };
+        // Two 7-byte entries pass one at a time but not together.
+        extract_crafted_with(root.path(), limits, |zip| add(zip, "a")).unwrap();
+        let error = extract_crafted_with(root.path(), limits, |zip| {
+            add(zip, "b");
+            add(zip, "c");
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        // The entry that crossed the line is cut off, not written in full.
+        assert!(
+            root.path()
+                .join("out/c")
+                .metadata()
+                .map_or(true, |meta| meta.len() <= 4)
+        );
+    }
+
+    #[test]
+    fn zip_extraction_caps_the_expansion_ratio() {
+        let deflated = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let limits = Limits {
+            bytes: 1 << 20,
+            entries: 10,
+            ..SMALL
+        };
+        // 10 000 zeros deflate to a few bytes: far past 4:1 and over the 100-byte floor.
+        let root = tempfile::tempdir().unwrap();
+        let error = extract_crafted_with(root.path(), limits, |zip| {
+            zip.start_file("zeros", deflated).unwrap();
+            zip.write_all(&[0; 10_000]).unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        // Under the floor the ratio does not matter.
+        let root = tempfile::tempdir().unwrap();
+        extract_crafted_with(root.path(), limits, |zip| {
+            zip.start_file("zeros", deflated).unwrap();
+            zip.write_all(&[0; 90]).unwrap();
+        })
+        .unwrap();
+    }
+
+    fn untar(files: &[(&str, &[u8])], limits: Limits, root: &Path) -> std::io::Result<()> {
+        let bytes = archive("crafted.tar.gz", files);
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        extract_tar(
+            flate2::read::GzDecoder::new(std::io::Cursor::new(bytes)),
+            &root.join("out"),
+            limits,
+        )
+    }
+
+    #[test]
+    fn tar_extraction_unpacks_regular_entries() {
+        let root = tempfile::tempdir().unwrap();
+        untar(&[("top/bin/llama-server", b"payload")], LIMITS, root.path()).unwrap();
+        assert_eq!(
+            std::fs::read(root.path().join("out/top/bin/llama-server")).unwrap(),
+            b"payload"
+        );
+    }
+
+    #[test]
+    fn tar_extraction_caps_the_entry_count() {
+        let root = tempfile::tempdir().unwrap();
+        // Tar headers and padding alone are over 1 000 bytes per entry.
+        let limits = Limits {
+            bytes: 1 << 20,
+            ..SMALL
+        };
+        untar(&[("a", b"x"), ("b", b"x")], limits, root.path()).unwrap();
+        let error = untar(
+            &[("c", b"x"), ("d", b"x"), ("e", b"x")],
+            limits,
+            root.path(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(!root.path().join("out/e").exists());
+    }
+
+    #[test]
+    fn tar_extraction_caps_the_decompressed_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            bytes: 4_000,
+            entries: 100,
+            ..SMALL
+        };
+        // 100 KB of zeros compress to almost nothing but unpack past the cap.
+        let error = untar(&[("big", &[0; 100_000])], limits, root.path()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            root.path()
+                .join("out/big")
+                .metadata()
+                .map_or(true, |meta| meta.len() < 100_000)
+        );
+    }
+
+    /// A tar holding one header of `kind` named `name` (linking to `link`), with no data.
+    fn tar_entry(kind: tar::EntryType, name: &str, link: &str) -> Vec<u8> {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_path(name).unwrap();
+        header.set_size(0);
+        header.set_mode(0o644);
+        // Written to the header directly, as `set_link_name` is not meant for hostile targets.
+        header.as_old_mut().linkname[..link.len()].copy_from_slice(link.as_bytes());
+        header.set_cksum();
+        let mut builder = tar::Builder::new(Vec::new());
+        builder.append(&header, std::io::empty()).unwrap();
+        builder.into_inner().unwrap()
+    }
+
+    fn untar_bytes(bytes: Vec<u8>, root: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        extract_tar(std::io::Cursor::new(bytes), &root.join("out"), LIMITS)
+    }
+
+    #[test]
+    fn tar_extraction_refuses_unsafe_entry_types() {
+        use tar::EntryType;
+        let cases = [
+            ("fifo", EntryType::Fifo, "x", ""),
+            ("character device", EntryType::Char, "x", ""),
+            ("block device", EntryType::Block, "x", ""),
+            (
+                "symlink to outside",
+                EntryType::Symlink,
+                "link",
+                "../../outside",
+            ),
+            (
+                "symlink to absolute path",
+                EntryType::Symlink,
+                "link",
+                "/etc",
+            ),
+            (
+                "hard link outside",
+                EntryType::Link,
+                "hard",
+                "../../etc/passwd",
+            ),
+            (
+                "hard link to absolute path",
+                EntryType::Link,
+                "hard",
+                "/etc/passwd",
+            ),
+        ];
+        for (what, kind, name, link) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let error = untar_bytes(tar_entry(kind, name, link), root.path()).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{what}");
+            assert!(
+                std::fs::read_dir(root.path().join("out"))
+                    .unwrap()
+                    .next()
+                    .is_none(),
+                "{what}"
+            );
+        }
+    }
+
+    /// A GNU tar header field holding `n` in octal.
+    fn octal12(n: u64) -> [u8; 12] {
+        let mut field = [0u8; 12];
+        field.copy_from_slice(format!("{n:011o}\0").as_bytes());
+        field
+    }
+
+    #[test]
+    fn tar_extraction_refuses_well_formed_sparse_entries() {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::GNUSparse);
+        header.set_path("sparse").unwrap();
+        header.set_size(512);
+        header.set_mode(0o644);
+        let gnu = header.as_gnu_mut().unwrap();
+        gnu.sparse[0].offset = octal12(1 << 20);
+        gnu.sparse[0].numbytes = octal12(512);
+        gnu.realsize = octal12((1 << 20) + 512);
+        header.set_cksum();
+        let mut builder = tar::Builder::new(Vec::new());
+        builder.append(&header, &[7u8; 512][..]).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let error = untar_bytes(builder.into_inner().unwrap(), root.path()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("sparse"), "{error}");
+        assert!(
+            std::fs::read_dir(root.path().join("out"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn tar_extraction_accepts_a_pax_global_header() {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::XGlobalHeader);
+        header.set_path("pax_global_header").unwrap();
+        let record = b"15 comment=abc\n";
+        header.set_size(record.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        let mut builder = tar::Builder::new(Vec::new());
+        builder.append(&header, &record[..]).unwrap();
+        let mut file = tar::Header::new_gnu();
+        file.set_size(7);
+        file.set_mode(0o755);
+        file.set_cksum();
+        builder
+            .append_data(&mut file, "top/llama-server", &b"payload"[..])
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        untar_bytes(builder.into_inner().unwrap(), root.path()).unwrap();
+        assert_eq!(
+            std::fs::read(root.path().join("out/top/llama-server")).unwrap(),
+            b"payload"
+        );
+        assert!(!root.path().join("out/pax_global_header").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_extraction_keeps_links_that_stay_inside() {
+        use tar::EntryType;
+        let root = tempfile::tempdir().unwrap();
+        untar_bytes(
+            tar_entry(EntryType::Symlink, "lib.so", "lib.so.1"),
+            root.path(),
+        )
+        .unwrap();
+        let link = root.path().join("out/lib.so");
+        assert_eq!(std::fs::read_link(link).unwrap(), Path::new("lib.so.1"));
+    }
+
+    #[test]
+    fn tar_extraction_refuses_parent_traversal() {
+        let root = tempfile::tempdir().unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(1);
+        header.set_mode(0o644);
+        // `append_data` rejects `..`, so the name goes into the header directly.
+        header.as_old_mut().name[..13].copy_from_slice(b"../escaped.tx");
+        header.set_cksum();
+        builder.append(&header, &b"x"[..]).unwrap();
+        let bytes = builder.into_inner().unwrap();
+        std::fs::create_dir_all(root.path().join("out")).unwrap();
+        let error = extract_tar(
+            std::io::Cursor::new(bytes),
+            &root.path().join("out"),
+            LIMITS,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(!root.path().join("escaped.tx").exists());
+    }
+
     /// Serves `files` at `/assets/<name>` and a release listing them at the API path.
     async fn serve(files: Vec<(String, Vec<u8>, Option<String>)>) -> (String, Release) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let mut app = Router::new();
         let mut assets = Vec::new();
-        for (name, body, digest) in files {
+        for (id, (name, body, digest)) in files.into_iter().enumerate() {
+            let id = id + 1;
             assets.push(Asset {
                 name: name.clone(),
-                url: format!("{url}/assets/{name}"),
+                url: format!("{url}/repos/{LLAMA_CPP_REPOSITORY}/releases/assets/{id}"),
                 size: body.len() as u64,
                 digest: Some(
                     digest.unwrap_or_else(|| format!("sha256:{}", hex(&Sha256::digest(&body)))),
                 ),
             });
             app = app.route(
-                &format!("/assets/{name}"),
+                &format!("/repos/{LLAMA_CPP_REPOSITORY}/releases/assets/{id}"),
                 get_route(move || async move { body }),
             );
         }
         let release = Release {
             tag_name: REF.into(),
             assets,
+            api: url.clone(),
         };
         let listing = serde_json::json!({
             "tag_name": REF,

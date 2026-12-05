@@ -4,13 +4,14 @@
 //! `.gitignore` and `.ignore` files unless `include_ignored` is set, and leaves out files a deny
 //! rule covers. Results are sorted by path and paged with `offset`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
 use regex::RegexBuilder;
 
-use crate::permissions::{RuleAction, glob};
 use crate::{ToolError, Workspace};
+use imperium_api::RuleAction;
+use imperium_policy::permissions::glob;
 
 /// Default and largest number of results one call returns.
 pub(crate) const DEFAULT_RESULTS: usize = 100;
@@ -69,6 +70,40 @@ impl Walked {
     }
 }
 
+/// The directory walk every search shares: `.git` is skipped, ignore files are honoured when
+/// `respect` is set, links are not followed, and entries come sorted by name.
+pub(crate) fn walker(base: &Path, respect: bool) -> WalkBuilder {
+    let mut builder = WalkBuilder::new(base);
+    builder
+        .hidden(false)
+        .follow_links(false)
+        .require_git(false)
+        .git_ignore(respect)
+        .git_global(respect)
+        .git_exclude(respect)
+        .ignore(respect)
+        .parents(respect)
+        .filter_entry(|entry| entry.file_name() != ".git")
+        .sort_by_file_name(|a, b| a.cmp(b));
+    builder
+}
+
+/// Whether a permission rule asks about or denies one of `tools` for the resolved path `full`.
+/// A search never asks per file, so it leaves such a file out.
+pub(crate) fn withheld_by_rule(workspace: &Workspace, tools: &[&str], full: &Path) -> bool {
+    let permissions = workspace.permissions();
+    if !permissions.has_ask_or_deny_rules() {
+        return false;
+    }
+    let target = workspace.rule_target_resolved(full);
+    tools.iter().any(|name| {
+        matches!(
+            permissions.evaluate(name, &target),
+            Some(RuleAction::Deny | RuleAction::Ask)
+        )
+    })
+}
+
 /// Files under the scope's folder, sorted by path, minus those a rule asks about or denies for
 /// `tool` or for `read_file` (a search never asks per file, so it leaves them out).
 fn walk(
@@ -86,21 +121,7 @@ fn walk(
     if !base.exists() {
         return Err(ToolError::Io(format!("{}: no such folder", scope.path)));
     }
-    let respect = !scope.include_ignored;
-    let mut builder = WalkBuilder::new(&base);
-    builder
-        .hidden(false)
-        .follow_links(false)
-        .require_git(false)
-        .git_ignore(respect)
-        .git_global(respect)
-        .git_exclude(respect)
-        .ignore(respect)
-        .parents(respect)
-        .filter_entry(|entry| entry.file_name() != ".git")
-        .sort_by_file_name(|a, b| a.cmp(b));
-    let permissions = workspace.permissions();
-    let check_rules = permissions.has_ask_or_deny_rules();
+    let builder = walker(&base, !scope.include_ignored);
     let mut found = Vec::new();
     let mut visited = 0;
     let mut stopped = false;
@@ -128,21 +149,13 @@ fn walk(
             .unwrap_or(entry.path())
             .to_string_lossy()
             .replace('\\', "/");
-        if !keep(&relative) {
+        // The browser profile is not searched at all, and not counted: it is no rule's doing.
+        if !keep(&relative) || workspace.refuses_access(&full) {
             continue;
         }
-        if check_rules {
-            let target = workspace.rule_target_resolved(&full);
-            let guarded = |name: &str| {
-                matches!(
-                    permissions.evaluate(name, &target),
-                    Some(RuleAction::Deny | RuleAction::Ask)
-                )
-            };
-            if guarded(tool) || guarded("read_file") {
-                withheld += 1;
-                continue;
-            }
+        if withheld_by_rule(workspace, &[tool, "read_file"], &full) {
+            withheld += 1;
+            continue;
         }
         found.push(Found { full });
     }
@@ -213,7 +226,7 @@ fn page_note(shown: usize, total: usize, offset: usize, more: bool, noun: &str) 
 }
 
 /// Files whose names match `pattern` under the scope's folder.
-pub fn glob_files(
+pub(crate) fn glob_files(
     workspace: &Workspace,
     pattern: &str,
     scope: &Scope,
@@ -254,7 +267,7 @@ pub struct GrepQuery {
 
 /// Lines matching a regular expression in the files under the scope's folder, as
 /// `path:line:text`, with `path-line-text` context lines and `--` between separate groups.
-pub fn grep_files(
+pub(crate) fn grep_files(
     workspace: &Workspace,
     query: &GrepQuery,
     scope: &Scope,
@@ -322,12 +335,7 @@ pub fn grep_files(
                 };
                 for (index, line) in lines.iter().enumerate().take(to + 1).skip(from) {
                     let separator = if hits.contains(&index) { ':' } else { '-' };
-                    let line = if line.chars().count() > MAX_LINE_CHARS {
-                        let cut: String = line.chars().take(MAX_LINE_CHARS).collect();
-                        format!("{cut}…")
-                    } else {
-                        line.to_string()
-                    };
+                    let line = imperium_api::truncate_chars(line, MAX_LINE_CHARS);
                     out.push_str(&format!(
                         "{shown_path}{separator}{}{separator}{line}\n",
                         index + 1
@@ -369,7 +377,8 @@ pub fn grep_files(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::permissions::{PermissionRule, Permissions, SharedRules};
+    use imperium_api::PermissionRule;
+    use imperium_policy::permissions::{Permissions, SharedRules};
 
     fn scope(path: &str) -> Scope {
         Scope {
@@ -548,6 +557,32 @@ mod tests {
         let listed = glob_files(&asked, ".env", &scope(".")).unwrap();
         assert!(listed.starts_with("no files match"), "{listed}");
         assert!(listed.contains("left out"), "{listed}");
+    }
+
+    #[test]
+    fn a_search_never_reads_the_browser_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("data").join("browser");
+        std::fs::create_dir_all(profile.join("Default")).unwrap();
+        std::fs::write(profile.join("Local State"), "ALPHA key\n").unwrap();
+        std::fs::write(profile.join("Default").join("Preferences"), "ALPHA\n").unwrap();
+        std::fs::write(dir.path().join("notes.md"), "ALPHA\n").unwrap();
+        imperium_policy::permissions::refuse_access_under(&profile);
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let query = GrepQuery {
+            pattern: "ALPHA".into(),
+            glob: None,
+            case_insensitive: false,
+            context: 0,
+        };
+        let found = grep_files(&workspace, &query, &scope(".")).unwrap();
+        assert!(found.contains("notes.md:1:"), "{found}");
+        assert!(!found.contains("browser"), "{found}");
+        let listed = glob_files(&workspace, "*", &scope(".")).unwrap();
+        assert!(listed.contains("notes.md"), "{listed}");
+        assert!(!listed.contains("browser"), "{listed}");
+        // Searching the profile itself is refused like reading it.
+        assert!(grep_files(&workspace, &query, &scope("data/browser")).is_err());
     }
 
     #[test]

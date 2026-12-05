@@ -4,10 +4,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use imperium_api::Usage;
 use imperium_engine::{ChatClient, ChatClients, ResolvedModel, Session, SessionConfig};
-use imperium_models::{
-    ChatFuture, ChatRequest, Completion, Endpoint, TokenFuture, Tokenizer, Usage,
-};
+use imperium_models::{ChatFuture, ChatRequest, Completion, Endpoint, TokenFuture, Tokenizer};
 use imperium_protocol::session::{SessionEvent, TokenCountMethod};
 use imperium_tools::Workspace;
 use serde_json::Value;
@@ -40,6 +39,8 @@ impl ChatClient for Scripted {
                     prompt_tokens: 900,
                     completion_tokens: 4,
                     cached_tokens: 0,
+                    charged: None,
+                    cost_unknown: false,
                 }),
                 first_token: None,
             })
@@ -121,8 +122,13 @@ async fn a_session_calls_the_client_registered_for_its_endpoint_kind() {
         budget_gate: None,
         auto_compact: false,
         auto_compact_at: None,
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: Default::default(),
         keep_agent_state: true,
         effort: Default::default(),
+        knowledge: Default::default(),
         journal_path: dir.path().join("journal.jsonl"),
     })
     .unwrap();
@@ -205,8 +211,13 @@ async fn an_unknown_endpoint_kind_fails_the_turn() {
         budget_gate: None,
         auto_compact: false,
         auto_compact_at: None,
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: Default::default(),
         keep_agent_state: true,
         effort: Default::default(),
+        knowledge: Default::default(),
         journal_path: dir.path().join("journal.jsonl"),
     })
     .unwrap();

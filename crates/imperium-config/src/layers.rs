@@ -222,11 +222,38 @@ impl Config {
         &self.layers
     }
 
+    /// What [`Self::settings`] leaves out because a secret reference names another owner's
+    /// secret (see `Settings::drop_foreign_secret_references`), one line per entry, so the user is
+    /// told why a connector turned off or a key disappeared. Empty when the settings do not parse.
+    pub fn secret_reference_warnings(&self) -> Vec<String> {
+        let Ok(mut settings) = Value::Table(self.merged.clone()).try_into::<Settings>() else {
+            return Vec::new();
+        };
+        settings.apply_overrides();
+        settings.drop_foreign_secret_references()
+    }
+
     pub fn settings(&self) -> Result<Settings, ConfigError> {
         let mut settings: Settings = Value::Table(self.merged.clone())
             .try_into()
             .map_err(|error| ConfigError::Invalid(Box::new(error)))?;
         settings.apply_overrides();
+        // Reported once, by `load`, in `warnings`.
+        let _ = settings.drop_foreign_secret_references();
+        // `models.local.enabled` unset anywhere: off, unless local models were set up before the
+        // switch existed. The built-in defaults leave it unset on purpose.
+        let explicit = self
+            .merged
+            .get("models")
+            .and_then(Value::as_table)
+            .and_then(|models| models.get("local"))
+            .and_then(Value::as_table)
+            .is_some_and(|local| local.contains_key("enabled"));
+        // Once migrated, unset means off; before, it follows older local setup (see
+        // `migrate_local_switch`, which the daemon runs at its first start).
+        if !explicit && !settings.models.local.migrated {
+            settings.models.local.enabled = settings.has_local_setup();
+        }
         settings.validate().map_err(ConfigError::Inconsistent)?;
         Ok(settings)
     }
@@ -297,7 +324,10 @@ fn read_layers(
 ) -> Result<Vec<Layer>, ConfigError> {
     let mut layers = vec![Layer::defaults()];
     let user = paths.user_config_file();
-    layers.extend(Layer::from_file(&user, Source::User(user.clone()))?);
+    layers.extend(
+        Layer::from_file(&user, Source::User(user.clone()))?
+            .map(|layer| without_environment_only(layer, warnings)),
+    );
     // A project's files belong to its repository, so they are never merged as settings: they
     // could name workflow packs or servers to trust, or loosen anything. They can only narrow
     // ([`crate::EnvironmentConfig`]), which is checked against the settings built here.
@@ -315,7 +345,7 @@ fn read_layers(
     }
     let app = paths.app_models_file();
     match Layer::from_file(&app, Source::App(app.clone())) {
-        Ok(layer) => layers.extend(layer),
+        Ok(layer) => layers.extend(layer.map(|layer| without_environment_only(layer, warnings))),
         Err(error @ ConfigError::Parse { .. }) => {
             warnings.push(format!("ignored the app settings file: {error}"));
         }
@@ -336,6 +366,7 @@ pub fn load(
     let layers = read_layers(paths, project, env, &mut warnings)?;
     let layers = drop_invalid_app_entries(layers, &mut warnings);
     let mut config = Config::from_layers(layers);
+    warnings.extend(config.secret_reference_warnings());
     config.warnings = warnings;
     Ok(config)
 }
@@ -368,6 +399,31 @@ pub fn replace_app_layer(mut layers: Vec<Layer>, file: PathBuf, table: Table) ->
         }
     }
     layers
+}
+
+/// Settings read only from the environment (`IMPERIUM_…`), never from a file: `daemon.server`.
+/// Server mode opens the calls that only the user may make on a desktop to every token holder
+/// (nobody can be told from a person there), so a file an agent could write, or `config.set`,
+/// turning it on would let that agent restart the daemon as a server and approve its own work.
+/// The server image sets it in the environment.
+pub(crate) const ENVIRONMENT_ONLY_SETTINGS: &[&str] = &["daemon.server"];
+
+/// `layer` without the [`ENVIRONMENT_ONLY_SETTINGS`], each one it held named in `warnings`.
+fn without_environment_only(mut layer: Layer, warnings: &mut Vec<String>) -> Layer {
+    for key in ENVIRONMENT_ONLY_SETTINGS {
+        let (path, leaf) = key.rsplit_once('.').expect("a dotted key");
+        let parts: Vec<&str> = path.split('.').collect();
+        if let Some(table) = section_mut(&mut layer.table, &parts)
+            && table.remove(leaf).is_some()
+        {
+            warnings.push(format!(
+                "{}: ignored {key}: it is read only from the environment (IMPERIUM_{}), never                  from a file",
+                layer.source,
+                key.to_ascii_uppercase().replace('.', "__")
+            ));
+        }
+    }
+    layer
 }
 
 fn section<'a>(table: &'a Table, path: &[&str]) -> Option<&'a Table> {
@@ -507,6 +563,8 @@ mod tests {
     fn defaults_parse_into_settings() {
         let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
         assert_eq!(settings.daemon.port, 0);
+        // Evaluation runs and plugin approvals are refused without the local socket.
+        assert!(settings.daemon.socket);
         assert!(settings.models.suggest_downloads);
         assert!(!settings.models.suggestions.is_empty());
     }
@@ -574,6 +632,19 @@ api_key = { secret = 'Bad Name' }",
             ),
         ]);
         assert!(bad_secret.settings().is_err());
+    }
+
+    #[test]
+    fn the_socket_stays_on_unless_a_layer_turns_it_off() {
+        let socket = |text: &str| {
+            Config::from_layers([Layer::defaults(), layer(Source::User("u".into()), text)])
+                .settings()
+                .unwrap()
+                .daemon
+                .socket
+        };
+        assert!(socket("[daemon]\nport = 1"));
+        assert!(!socket("[daemon]\nsocket = false"));
     }
 
     #[test]
@@ -842,6 +913,65 @@ max_wait_s = 9",
         );
         assert!(settings.models.folders.is_empty());
         assert_eq!(settings.hardware.vram_mb, None);
+    }
+
+    #[test]
+    fn ncm_settings_have_defaults_and_refuse_moving_the_listener() {
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let ncm = &settings.runtime.ncm;
+        assert_eq!(ncm.custom_path, None);
+        assert_eq!(ncm.device.as_str(), "auto");
+        assert_eq!(
+            ncm.context,
+            crate::ContextLimit::Tokens(crate::NCM_DEFAULT_CONTEXT)
+        );
+        assert!(ncm.extra_args.is_empty());
+        let with = |toml: &str| {
+            Config::from_layers([
+                Layer::defaults(),
+                layer(Source::User("u".into()), &format!("[runtime.ncm]\n{toml}")),
+            ])
+            .settings()
+        };
+        for bad in [
+            r#"extra_args = ["--host", "0.0.0.0"]"#,
+            r#"extra_args = ["--host=0.0.0.0"]"#,
+            r#"extra_args = ["--port", "80"]"#,
+            r#"extra_args = ["--PORT=80"]"#,
+            r#"extra_args = ["--ho", "0.0.0.0"]"#,
+            r#"extra_args = ["--po=80"]"#,
+            r#"device = "rocm""#,
+            r#"custom_path = "relative/ncm-server""#,
+        ] {
+            assert!(with(bad).is_err(), "{bad} is accepted");
+        }
+        let fine = with(
+            "extra_args = [\"--prefill-chunk\", \"512\", \"--no-prefix-reuse\"]\ncontext = \"auto\"",
+        )
+        .unwrap();
+        assert_eq!(fine.runtime.ncm.context, crate::ContextLimit::Auto);
+        assert!(crate::moves_listener("--host"));
+        assert!(!crate::moves_listener("--h"));
+        assert!(!crate::moves_listener("--hostname-for-logs"));
+        assert!(!crate::moves_listener("-c"));
+    }
+
+    #[test]
+    fn ncm_models_are_served_locally_and_its_endpoint_is_reserved() {
+        let reserved = "[endpoints.ncm]\nbase_url = \"http://x/v1\"";
+        assert!(
+            Config::from_layers([Layer::defaults(), layer(Source::User("u".into()), reserved)])
+                .settings()
+                .is_err()
+        );
+        let cloud = "[[models.catalog]]\nid = \"p\"\nspec = \"ncm:princeps-ncm-250m\"\nlocation = \"cloud\"\ntier = \"basic\"";
+        assert!(
+            Config::from_layers([Layer::defaults(), layer(Source::User("u".into()), cloud)])
+                .settings()
+                .is_err()
+        );
+        assert!(crate::is_local_endpoint("ncm"));
+        assert!(!crate::valid_endpoint_id("ncm"));
     }
 
     #[test]
