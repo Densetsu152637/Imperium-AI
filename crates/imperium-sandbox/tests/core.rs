@@ -435,7 +435,16 @@ fn a_link_to_a_secret_folder_is_reported_and_never_read_through() {
     let copy = copy_of(&prepared);
     // On Unix the link is recreated as a link; on Windows the reparse point is skipped. In both
     // the folder it names is not copied.
-    assert!(!copy.join("dot-ssh/id_rsa_canary").exists());
+    // (On Unix the recreated link still names the host folder, so the path resolves through it;
+    // what matters is that nothing was copied: the entry is a link, not a folder holding files.)
+    assert!(
+        !fs::symlink_metadata(copy.join("dot-ssh"))
+            .map(|meta| meta.is_dir())
+            .unwrap_or(false)
+    );
+    if !cfg!(unix) {
+        assert!(!copy.join("dot-ssh/id_rsa_canary").exists());
+    }
     assert!(
         !prepared
             .copy
