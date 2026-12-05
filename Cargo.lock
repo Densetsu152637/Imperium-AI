@@ -3111,6 +3111,7 @@ dependencies = [
  "imperium-ipc",
  "imperium-policy",
  "imperium-tools",
+ "landlock",
  "regex",
  "serde",
  "serde_json",

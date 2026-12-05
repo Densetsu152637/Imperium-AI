@@ -25,7 +25,7 @@ always-running `CI gate` job fails if any job failed, so it can be the single re
 request or merge group changes against its base (the same comparison the presence check uses) and
 sets `code=false` when every one is under `docs/`, is a Markdown file in the repository root, is a
 `LICENSE*` file in the root, or is under `.github/ISSUE_TEMPLATE/`. Then `rust`, `deny`,
-`script-worker`, `limits`, `web`, `python`, `python-cas`, `harnesses` and `presence-e2e` do not run; `docs`,
+`script-worker`, `limits`, `confine (ubuntu-24.04)`, `web`, `python`, `python-cas`, `harnesses` and `presence-e2e` do not run; `docs`,
 `workflows`, `source branch` and the `CI gate` always do. Other Markdown is code, not
 documentation: `policy/` is compiled into crates (`include_str!`), `crates/*/schemas/prompts/` is
 read by tests, and crate READMEs can be pulled into rustdoc. So are `.github/workflows/**`,
@@ -47,6 +47,7 @@ gate on `needs.detect.outputs.code == 'true'` too, or it runs on every docs-only
 | `deny`      | `Cargo.toml` exists  | `cargo deny check` (advisories, licences, sources; `deny.toml`) and the Monty pin check (`scripts/ci/check-monty-pin.sh`) |
 | `script-worker` | `Cargo.toml` exists | The script worker and its driver: clippy and tests on Linux x86-64, Linux aarch64, macOS and Windows (on Windows through the daemon's confined launch: the probe runs in the worker's AppContainer and checks that it cannot read a user-only file, a labelled file, the CI runner's own test Credential Manager entry or a loopback port, cannot start a second process or break away from its job, and holds no handle it was not given; the labels cover new and renamed files, and a file moved in keeps its old descriptor, so a user-only file moved in stays closed and one moved from a folder open to containers is logged as the residual), then a release build that logs cold start, binary size and resident memory (`MEASURE` lines in the step summary) |
 | `limits` | `Cargo.toml` exists | The resource-cap probes (`imperium-limits`) on Linux, Windows and macOS, Linux inside a delegated cgroup v2 subtree that `sudo` creates with a hard ceiling of its own (`scripts/ci/limits-cgroup.sh`); then, on Linux, the peak tasks and processes of a workspace build and a headless Chromium session (`scripts/ci/limits-measure.sh`). `MEASURE` lines go to the step summary |
+| `confine (ubuntu-24.04)` | `Cargo.toml` exists | The CAS confinement profile's tests (`imperium-tools --test confine`) on Ubuntu 24.04, where AppArmor may restrict unprivileged user namespaces: the profile must either work or report `Unavailable` with a reason, never run unconfined. The `rust` job runs the same tests with `IMPERIUM_REQUIRE_CONFINE=1` on Ubuntu 22.04 and macOS |
 | `web`       | `package.json` exists | pnpm install (frozen), lint, typecheck, test, build          |
 | `python`    | `sidecars/media/pyproject.toml` exists | uv sync (locked), ruff, pytest              |
 | `python-cas` | `sidecars/cas/pyproject.toml` exists | uv sync (locked, no build), ruff check and format, pytest on Linux, Windows, macOS |
