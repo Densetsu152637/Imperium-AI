@@ -72,7 +72,7 @@ scenario root-scope cgroup "scope imperium-core" -- \
     --setenv=XDG_RUNTIME_DIR="/run/user/$uid" \
     --setenv=DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
     --setenv=IMPERIUM_HOME="$work/root-scope" "$core"
-scenario no-bus "rlimit + poll" "not used" -- \
+scenario no-bus "rlimit + poll" "a transient scope" -- \
   env -u XDG_RUNTIME_DIR -u DBUS_SESSION_BUS_ADDRESS "$core"
 
 rm -rf "$work"
