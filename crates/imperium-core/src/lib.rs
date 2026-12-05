@@ -63,6 +63,7 @@ mod skill_records;
 mod state;
 mod suggestions;
 pub mod terminal;
+pub mod tls_listener;
 mod token;
 mod voice;
 mod workspaces;

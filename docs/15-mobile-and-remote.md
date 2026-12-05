@@ -29,18 +29,30 @@ otherwise: a pairing code is a way into the machine. Pairing therefore needs a l
 on the computer itself: `imperium --remote <host> phone pair` over SSH is refused. A connection
 that subscribes to a session again gets its history again but no second stream of its events.
 
-**The phone link is not encrypted yet.** The listener speaks plain HTTP and WebSocket: the
-pairing code, the device token (in the `/pair` reply and in every WebSocket upgrade) and
-everything the phone is shown cross the network as they are, so anyone who can see that traffic
-can read it, and with the token act as the phone (list sessions, follow them, answer approvals).
-So `phone.bind` accepts only a loopback address (`127.0.0.1`, `::1`, `localhost`) unless
-`phone.allow_lan = true`; a refused address leaves the daemon running without the listener and
-says why in its log. Reach a loopback listener from the phone through something that encrypts,
-such as `tailscale serve --bg http://127.0.0.1:7681` (HTTPS with a certificate the phone trusts,
-on your tailnet only) or an SSH tunnel. `phone.allow_lan` serves the network directly, with
-nothing added by the listener; `imperium phone pair` and the phone page warn when it is reachable
-that way. The staged fix (TLS from the daemon, then a PAKE-authenticated Noise channel for the
-native app) is planned.
+**TLS for network binds.** Without `phone.allow_lan` the listener speaks plain HTTP and
+WebSocket, so `phone.bind` accepts only a loopback address (`127.0.0.1`, `::1`, `localhost`); a
+refused address leaves the daemon running without the listener and says why in its log. Reach a
+loopback listener from the phone through something that encrypts, such as
+`tailscale serve --bg http://127.0.0.1:7681` (HTTPS with a certificate the phone trusts, on your
+tailnet only) or an SSH tunnel.
+
+With `phone.allow_lan = true` the listener serves HTTPS and WSS only (TLS 1.2 or 1.3, HTTP/1.1),
+and a plain-HTTP request to it is never answered. Its certificate is self-signed (ECDSA P-256,
+valid for a year, covering `localhost`, the loopback addresses, the bound address and this
+computer's host name) and is kept in `phone-tls/` under the daemon's data folder, with the key
+readable by the user only on Unix (on Windows it relies on the folder's inherited access list).
+It is made again when it is a year old, when the names it covers change, or on request:
+`imperium phone pair --new-certificate` (`phone.pair` with `new_certificate`) replaces it, and
+phones that accepted the old one must accept the new one. A self-signed certificate cannot be
+checked against an authority, so `imperium phone pair` prints its SHA-256 fingerprint (also
+`phone.pair`'s `fingerprint`) next to the code: on the phone, open the certificate details from
+the browser's warning, compare the fingerprint, and accept only if they match. A different
+fingerprint means something else is answering. Whether Safari on iOS keeps a WebSocket working
+after the certificate exception is accepted is not yet checked on a device; if it does not,
+`tailscale serve` is the only supported path on iOS. The pairing code and device token are no
+longer visible on the wire, but anyone on the network can still try the code, so the withdrawal
+after a few wrong tries stays. The staged fix continues with a PAKE-authenticated Noise channel
+for the native app.
 
 Not yet: everything under [Pairing](#pairing) and [Connectivity](#connectivity) below (QR
 pairing, key exchange, end-to-end encryption, mDNS, the relay), push notifications, the Tauri

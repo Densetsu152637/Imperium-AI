@@ -7,31 +7,35 @@ use imperium_protocol::methods::{
 
 use crate::{block_on, connect};
 
-pub fn pair() -> anyhow::Result<()> {
+pub fn pair(new_certificate: bool) -> anyhow::Result<()> {
     block_on(async {
         let (mut client, _) = connect().await?;
-        let result = client.call::<PhonePair>(PhonePairParams {}).await?;
-        match &result.url {
-            Some(url) if on_this_computer(url) => println!(
+        let result = client
+            .call::<PhonePair>(PhonePairParams { new_certificate })
+            .await?;
+        match (&result.url, &result.fingerprint) {
+            (Some(url), Some(fingerprint)) => println!(
+                "The phone listener at {url} serves HTTPS with a certificate this computer \
+                 made (phone.allow_lan). The phone's browser warns that it is not trusted: \
+                 open the certificate details, check that the SHA-256 fingerprint is\n\n    \
+                 {fingerprint}\n\nand only then accept it. A different fingerprint means \
+                 someone else is answering: do not enter the code. Then enter this code:"
+            ),
+            (Some(url), None) if on_this_computer(url) => println!(
                 "The phone listener is at {url}, on this computer only. Reach it from the phone \
                  through an encrypting proxy, such as `tailscale serve --bg {}` (then open the \
                  https address it prints), and enter this code:",
                 url.trim_end_matches('/')
             ),
-            Some(url) if on_tailscale(url) => println!(
-                "The phone listener at {url} is on a Tailscale address (phone.allow_lan): \
-                 Tailscale encrypts the link between your devices, though the listener itself \
-                 adds nothing. On the phone, with Tailscale on, open {url} and enter this code:"
-            ),
-            Some(url) => {
+            (Some(url), None) => {
                 println!(
-                    "Warning: the phone listener at {url} is not encrypted (phone.allow_lan). \
-                     Anyone on that network can read this pairing, the phone's token and what \
-                     it is shown, and can then act as the phone."
+                    "Warning: the phone listener at {url} is not encrypted. Anyone on that \
+                     network can read this pairing, the phone's token and what it is shown, and \
+                     can then act as the phone."
                 );
                 println!("On the phone, open {url} and enter this code:");
             }
-            None => println!(
+            (None, _) => println!(
                 "The phone listener is off: phone.bind is unset, or it is not a loopback \
                  address and phone.allow_lan is not set (the daemon's log says which). Set \
                  phone.bind to an address such as 127.0.0.1:7681 and restart the daemon. Then \
@@ -50,6 +54,7 @@ pub fn pair() -> anyhow::Result<()> {
 /// The address in the phone app's `http://<address>/` URL.
 fn address(url: &str) -> Option<std::net::SocketAddr> {
     url.trim_start_matches("http://")
+        .trim_start_matches("https://")
         .trim_end_matches('/')
         .parse()
         .ok()
@@ -58,21 +63,6 @@ fn address(url: &str) -> Option<std::net::SocketAddr> {
 /// Whether the phone app's URL is on a loopback address.
 fn on_this_computer(url: &str) -> bool {
     address(url).is_some_and(|address| address.ip().is_loopback())
-}
-
-/// Whether the phone app's URL is in Tailscale's ranges (100.64.0.0/10, fd7a:115c:a1e0::/48),
-/// where WireGuard encrypts the link (unless the IPv4 address is an ISP's shared one).
-fn on_tailscale(url: &str) -> bool {
-    address(url).is_some_and(|address| match address.ip() {
-        std::net::IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            a == 100 && (64..128).contains(&b)
-        }
-        std::net::IpAddr::V6(v6) => {
-            let [a, b, c, ..] = v6.segments();
-            a == 0xfd7a && b == 0x115c && c == 0xa1e0
-        }
-    })
 }
 
 pub fn devices() -> anyhow::Result<()> {
