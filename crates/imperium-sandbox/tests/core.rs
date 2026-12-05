@@ -383,11 +383,11 @@ fn a_link_to_a_secret_folder_is_reported_and_never_read_through() {
             .iter()
             .any(|(path, _)| path.contains("id_rsa_canary"))
     );
-    assert!(matches!(
-        prepared.copy.manifest.get("dot-ssh"),
-        Some(imperium_sandbox::ManifestEntry::Link { .. })
-    ));
     if cfg!(unix) {
+        assert!(matches!(
+            prepared.copy.manifest.get("dot-ssh"),
+            Some(imperium_sandbox::ManifestEntry::Link { .. })
+        ));
         assert_eq!(prepared.copy.links.len(), 1);
         assert!(copy.join("dot-ssh").is_symlink());
     } else {
@@ -921,6 +921,7 @@ fn the_total_a_run_may_bring_back_is_capped() {
         &prepared.copy.manifest,
         &ExtractOptions {
             max_total_bytes: 15,
+            max_file_bytes: 12,
             ..ExtractOptions::default()
         },
     )

@@ -334,13 +334,13 @@ impl Visitor for Writer<'_> {
             return Ok(());
         }
         let target = target.unwrap_or_default();
-        self.report.manifest.insert(
-            rel.to_owned(),
-            ManifestEntry::Link {
-                target: target.clone(),
-            },
-        );
         if recreate_link(&target, &self.target(rel)) {
+            self.report.manifest.insert(
+                rel.to_owned(),
+                ManifestEntry::Link {
+                    target: target.clone(),
+                },
+            );
             self.report.links.push(LinkNote {
                 path: rel.to_owned(),
                 target,

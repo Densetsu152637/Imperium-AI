@@ -471,6 +471,9 @@ pub fn check_final_path(
                 })
                 .collect()
         });
+    if below.is_empty() {
+        return Ok(());
+    }
     match components_problem(&below.join("/"), rules) {
         Some(reason) => Err(reason),
         None => Ok(()),
