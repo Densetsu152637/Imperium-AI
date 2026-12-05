@@ -625,6 +625,11 @@ impl Agent {
             }
         };
         let summary = self.annotate(check.summary.clone());
+        if check.command.is_some() {
+            self.shared.activity.note_command();
+        } else {
+            self.shared.activity.note_provider();
+        }
         // A call that runs a command is judged as `run_command` on that command.
         let (rule_tool, target, kind, floor_override) = match &check.command {
             Some(command) => (
@@ -1222,6 +1227,21 @@ impl Agent {
                     .await
             {
                 return finish(false, "The user denied this action.".into());
+            }
+        }
+        match invocation.access() {
+            Access::Read => {}
+            Access::Execute => self.shared.activity.note_command(),
+            Access::Write => {
+                if let Some(path) = invocation.path()
+                    && let Ok(resolved) = self.workspace.resolve_writable(path)
+                {
+                    self.shared
+                        .activity
+                        .note_edit(&resolved, self.id != ROOT_AGENT);
+                } else {
+                    self.shared.activity.note_command();
+                }
             }
         }
         let started = self.tool_started(call, tool, summary);

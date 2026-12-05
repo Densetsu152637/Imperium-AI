@@ -793,6 +793,37 @@ impl imperium_engine::TurnCheckpoints for SessionCheckpoints {
         });
     }
 
+    fn changes(&self) -> Vec<imperium_engine::FileChange> {
+        let mut inner = self.lock();
+        let mut found = Vec::new();
+        // Taken out so the hash caches can be borrowed beside the snapshots.
+        let Some(pending) = inner.pending.take() else {
+            return found;
+        };
+        for snapshot in &pending.snapshots {
+            let cache = inner.caches.entry(snapshot.top.clone()).or_default();
+            match working_files(&snapshot.top, cache) {
+                Ok(files) => {
+                    for path in differing(&snapshot.files, &files) {
+                        if !safe_relative(&path) {
+                            continue;
+                        }
+                        found.push(imperium_engine::FileChange {
+                            before: snapshot.files.get(&path).map(|entry| entry.sha.clone()),
+                            after: files.get(&path).map(|entry| entry.sha.clone()),
+                            path: snapshot.top.join(&path),
+                        });
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(session = %self.session_id, %error, "could not list the repository's files for the turn's changes");
+                }
+            }
+        }
+        inner.pending = Some(pending);
+        found
+    }
+
     fn after_turn(&self) {
         /// Ends the turn however `after_turn` returns.
         struct Ended<'a>(&'a AtomicBool);

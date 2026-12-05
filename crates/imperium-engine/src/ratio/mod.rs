@@ -88,6 +88,9 @@ pub struct HostConfig {
     pub headless: bool,
     /// `[harness.settings."<package>"]` of the user's configuration (`meta.setting`).
     pub harness_settings: BTreeMap<String, BTreeMap<String, String>>,
+    /// The turn's change set, which `tools.call_tool("turn.changes", ...)` answers (the frame's
+    /// scope must also allow the tool).
+    pub changes: Option<Arc<dyn crate::turn_changes::ChangeSource>>,
 }
 
 impl HostConfig {
@@ -103,6 +106,7 @@ impl HostConfig {
             usage: None,
             headless: false,
             harness_settings: BTreeMap::new(),
+            changes: None,
         }
     }
 }
@@ -128,6 +132,7 @@ pub struct RatioHost {
     record: Mutex<RunRecord>,
     main: Mutex<Vec<MainMessage>>,
     prepared: Mutex<Option<Arc<Prepared>>>,
+    changes: Option<Arc<dyn crate::turn_changes::ChangeSource>>,
 }
 
 impl std::fmt::Debug for RatioHost {
@@ -177,6 +182,45 @@ fn no_tools(tool: &str) -> HostError {
 }
 
 impl RatioHost {
+    /// `turn.changes`: the files the turn has changed, from the session's checkpoint. Read
+    /// only; the frame's scope must allow the tool, and the source leaves out what the agent
+    /// could not read through its tools.
+    fn turn_changes(&self, frame: &FrameCtx) -> HostFuture<Result<ToolOutcome, HostError>> {
+        let tool = crate::turn_changes::TOOL;
+        if !frame.scope.tools.allows(tool) {
+            return ready(Err(HostError::Denied {
+                by: DeniedBy::Attenuation,
+                message: format!("`{tool}` is outside the frame's tools"),
+            }));
+        }
+        let Some(source) = self.changes.clone() else {
+            return ready(Err(HostError::NotFound {
+                message: format!("no tool `{tool}`: this session has no change set"),
+            }));
+        };
+        self.spawn(async move {
+            let report = source
+                .changes()
+                .await
+                .map_err(|message| HostError::Invalid {
+                    message: format!("`{tool}`: {message}"),
+                })?;
+            let value = Value::record(vec![
+                ("call_id", Value::text(tool)),
+                ("name", Value::text(tool)),
+                ("text", Value::text(&report.to_json())),
+            ])
+            .map_err(|fault| HostError::Invalid {
+                message: format!("`{tool}`: the result is too large to return ({fault:?})"),
+            })?;
+            Ok(ToolOutcome { value })
+        })
+    }
+
+    pub(super) fn has_changes(&self) -> bool {
+        self.changes.is_some()
+    }
+
     pub fn new(config: HostConfig) -> Arc<RatioHost> {
         Arc::new(RatioHost {
             runtime: config.runtime,
@@ -197,6 +241,7 @@ impl RatioHost {
             record: Mutex::new(RunRecord::default()),
             main: Mutex::new(Vec::new()),
             prepared: Mutex::new(None),
+            changes: config.changes,
         })
     }
 
@@ -622,10 +667,13 @@ impl Host for RatioHost {
 
     fn call_tool(
         self: Arc<Self>,
-        _frame: FrameCtx,
+        frame: FrameCtx,
         _cx: EffectCtx,
         call: ToolInvocation,
     ) -> HostFuture<Result<ToolOutcome, HostError>> {
+        if &*call.tool == crate::turn_changes::TOOL {
+            return self.turn_changes(&frame);
+        }
         ready(Err(no_tools(&call.tool)))
     }
 

@@ -220,6 +220,10 @@ impl Agent {
             mode: self.shared.workspace.permissions().mode(),
             attended: self.shared.attended,
             gate: self.shared.budget_gate.clone(),
+            changes: Some(Arc::new(crate::turn_changes::SessionChanges::new(
+                Arc::clone(&self.shared),
+                self.profile_refusal("read_file").is_none(),
+            ))),
         };
         let (turn, usage) =
             crate::ratio::run_harness_turn(harness, side, &text, i64::try_from(index).unwrap_or(0))

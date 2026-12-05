@@ -459,6 +459,119 @@ fn every_engine_operation_of_consuls_program_is_answered() {
     assert!(matches!(refused, Err(HostError::Unsupported { .. })));
 }
 
+// ---- turn.changes ----
+
+/// A change set that answers one file.
+#[derive(Debug)]
+struct OneChange;
+
+impl imperium_engine::turn_changes::ChangeSource for OneChange {
+    fn changes(&self) -> imperium_engine::turn_changes::ChangeFuture {
+        Box::pin(async {
+            Ok(imperium_engine::turn_changes::ChangeReport {
+                changes: vec![imperium_engine::turn_changes::Change {
+                    path: "src/lib.rs".into(),
+                    status: "modified",
+                    before: Some("aaa".into()),
+                    after: Some("bbb".into()),
+                    source: imperium_engine::turn_changes::Source::Command,
+                    possible: Vec::new(),
+                }],
+                total: 1,
+                truncated: false,
+            })
+        })
+    }
+}
+
+fn changes_host(rt: &tokio::runtime::Runtime, scope: Scope, with_source: bool) -> Arc<RatioHost> {
+    let mut config = HostConfig::new(rt.handle().clone(), scope);
+    config.headless = true;
+    if with_source {
+        config.changes = Some(Arc::new(OneChange));
+    }
+    RatioHost::new(config)
+}
+
+fn tool_scope() -> Scope {
+    let mut scope = session_scope();
+    scope.tools = ratio::frame::ToolSet::of(ratio::frame::ToolPat::parse("turn.changes"));
+    scope
+}
+
+#[test]
+fn turn_changes_answers_the_change_set_as_untrusted_text_when_the_scope_allows_it() {
+    let rt = runtime();
+    let scope = tool_scope();
+    let host = changes_host(&rt, scope.clone(), true);
+    let frame = root_frame(&scope);
+    let cancel = CancelToken::new();
+    let answered = ratio::block_on(Arc::clone(&host).call_tool(
+        frame.clone(),
+        effect(&cancel),
+        call("turn.changes", "tools.call_tool"),
+    ))
+    .expect("answered");
+    let text = answered
+        .value
+        .field("text")
+        .and_then(|v| v.as_text().map(str::to_owned));
+    let json: serde_json::Value = serde_json::from_str(&text.expect("a text field")).unwrap();
+    assert_eq!(json["untrusted"], true);
+    assert_eq!(json["changes"][0]["path"], "src/lib.rs");
+    assert_eq!(json["changes"][0]["source"], "command");
+    assert_eq!(json["changes"][0]["before"], "aaa");
+    // The tool is had where the scope allows it; no other is.
+    let has = |name: &str| {
+        ratio::block_on(Arc::clone(&host).operate(
+            frame.clone(),
+            effect(&cancel),
+            op("tools.has", vec![("name", Value::text(name))]),
+        ))
+        .expect("answered")
+        .as_bool()
+    };
+    assert_eq!(has("turn.changes"), Some(true));
+    assert_eq!(has("web_search"), Some(false));
+}
+
+#[test]
+fn turn_changes_is_refused_outside_the_scope_and_without_a_change_set() {
+    let rt = runtime();
+    let cancel = CancelToken::new();
+    // The scope has no tools: attenuation refuses it.
+    let scope = session_scope();
+    let host = changes_host(&rt, scope.clone(), true);
+    let refused = ratio::block_on(Arc::clone(&host).call_tool(
+        root_frame(&scope),
+        effect(&cancel),
+        call("turn.changes", "tools.call_tool"),
+    ));
+    assert!(
+        matches!(refused, Err(HostError::Denied { .. })),
+        "{refused:?}"
+    );
+    let has = ratio::block_on(Arc::clone(&host).operate(
+        root_frame(&scope),
+        effect(&cancel),
+        op("tools.has", vec![("name", Value::text("turn.changes"))]),
+    ))
+    .expect("answered");
+    assert_eq!(has.as_bool(), Some(false));
+    // The scope allows it, but the session has no change set.
+    let scope = tool_scope();
+    let host = changes_host(&rt, scope.clone(), false);
+    let missing = ratio::block_on(Arc::clone(&host).call_tool(
+        root_frame(&scope),
+        effect(&cancel),
+        call("turn.changes", "tools.call_tool"),
+    ));
+    assert!(
+        matches!(missing, Err(HostError::NotFound { .. })),
+        "{missing:?}"
+    );
+}
+
 // ---- Ratio's frame cases ----
 
 /// A host the fixture made, as the suite holds it and as it is.
