@@ -3,11 +3,13 @@
 //! built-in kinds speak the OpenAI-compatible Chat Completions API, and a client for another API
 //! (such as Anthropic Messages or OpenAI Responses) is registered under a new kind.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use serde_json::Value;
 
@@ -232,16 +234,17 @@ impl Default for ChatClients {
         clients.register(DEFAULT_KIND, |http, endpoint| {
             // A tokenizer is asked only of an endpoint that is this machine, over a client that
             // connects to exactly the addresses checked and follows no redirect.
-            let local = loopback_addresses(&endpoint.base_url, &system_resolver)
-                .and_then(|(host, addrs)| pinned_client(&host, &addrs));
-            if let Some(local) = local {
+            if let Some(local) = local_client(&endpoint.base_url) {
                 Arc::new(LlamaCpp::new(local, endpoint))
             } else {
                 Arc::new(OpenAiCompatible::new(http.clone(), endpoint))
             }
         });
-        clients.register("llamacpp", |http, endpoint| {
-            Arc::new(LlamaCpp::new(http.clone(), endpoint))
+        // A llama.cpp server is trusted with the tokenizer, not with a redirect: whatever its
+        // address, this client follows none and uses no proxy.
+        clients.register("llamacpp", |_http, endpoint| {
+            let http = local_client(&endpoint.base_url).unwrap_or_else(no_redirect_client);
+            Arc::new(LlamaCpp::new(http, endpoint))
         });
         // The gateway client makes its own HTTP client, which never follows a redirect.
         clients.register("imperium", |_http, endpoint| {
@@ -290,11 +293,13 @@ impl fmt::Debug for ChatClients {
 /// Looks a name up: its addresses, or none when it does not resolve.
 type Resolver<'a> = &'a dyn Fn(&str, u16) -> Vec<IpAddr>;
 
-fn system_resolver(host: &str, port: u16) -> Vec<IpAddr> {
-    (host, port)
-        .to_socket_addrs()
-        .map(|addrs| addrs.map(|addr| addr.ip()).collect())
-        .unwrap_or_default()
+/// What `localhost` names: this machine, as RFC 6761 has it, without asking the system's
+/// resolver (a blocking call, and one a hosts file or DNS answer could change).
+fn system_resolver(_host: &str, _port: u16) -> Vec<IpAddr> {
+    vec![
+        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+    ]
 }
 
 /// Whether `ip` is this machine: `127.0.0.0/8`, `::1`, or either inside an IPv4-mapped address.
@@ -323,6 +328,10 @@ fn loopback_addresses(base_url: &str, resolve: Resolver<'_>) -> Option<(String, 
     {
         return None;
     }
+    // A percent-encoded host is refused rather than decoded.
+    if url.authority().contains('%') {
+        return None;
+    }
     let port = url.port_or_known_default()?;
     let host = url.host_str()?.to_string();
     let bare = host.trim_start_matches('[').trim_end_matches(']');
@@ -345,6 +354,35 @@ fn loopback_addresses(base_url: &str, resolve: Resolver<'_>) -> Option<(String, 
             .map(|ip| SocketAddr::new(ip, port))
             .collect(),
     ))
+}
+
+/// A client that follows no redirect and uses no proxy.
+fn no_redirect_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_default()
+}
+
+/// The pinned client for `base_url` when it is this machine, built once per URL.
+fn local_client(base_url: &str) -> Option<reqwest::Client> {
+    static CACHE: Mutex<Option<HashMap<String, reqwest::Client>>> = Mutex::new(None);
+    if let Some(client) = CACHE
+        .lock()
+        .ok()
+        .and_then(|cache| cache.as_ref()?.get(base_url).cloned())
+    {
+        return Some(client);
+    }
+    let (host, addrs) = loopback_addresses(base_url, &system_resolver)?;
+    let client = pinned_client(&host, &addrs)?;
+    if let Ok(mut cache) = CACHE.lock() {
+        cache
+            .get_or_insert_with(HashMap::new)
+            .insert(base_url.to_string(), client.clone());
+    }
+    Some(client)
 }
 
 /// A client that connects to `addrs` for `host` (no second lookup), uses no proxy and follows
@@ -396,6 +434,9 @@ mod tests {
             "http://localhost.:1234/v1",
             "http://[::1]:8080/v1",
             "http://[::ffff:127.0.0.1]:8080/v1",
+            "http://2130706433:8080/v1",
+            "http://0177.0.0.1:8080/v1",
+            "http://0x7f.0.0.1:8080/v1",
         ] {
             assert!(is_loopback(good, &lo), "{good}");
         }
@@ -408,6 +449,11 @@ mod tests {
             "http://localhost.evil.com/v1",
             "http://127.0.0.1.nip.io/v1",
             "http://[::ffff:10.0.0.1]/v1",
+            "http://%6c%6f%63%61%6c%68%6f%73%74:8080/v1",
+            "http://[fe80::1%25eth0]:8080/v1",
+            "http://0.0.0.0:8080/v1",
+            "http://[::]:8080/v1",
+            "http://[::127.0.0.1]:8080/v1",
             "ftp://127.0.0.1/v1",
             "not a url",
         ] {
@@ -449,6 +495,37 @@ mod tests {
             }
         });
         port
+    }
+
+    #[tokio::test]
+    async fn a_llamacpp_endpoint_does_not_follow_a_redirect() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncReadExt;
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_port = other.local_addr().unwrap().port();
+        let hit = Arc::new(AtomicBool::new(false));
+        let seen = hit.clone();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = other.accept().await {
+                let mut buffer = [0u8; 64];
+                let _ = socket.read(&mut buffer).await;
+                seen.store(true, Ordering::SeqCst);
+            }
+        });
+        let port = redirecting_to(format!("http://127.0.0.1:{other_port}/tokenize")).await;
+        // Through the registered kind, with a shared client that would follow the redirect.
+        let shared = reqwest::Client::new();
+        let client = ChatClients::default()
+            .build(
+                "llamacpp",
+                &shared,
+                endpoint(&format!("http://127.0.0.1:{port}/v1")),
+            )
+            .unwrap();
+        let counted = client.tokenizer().unwrap().count_tokens("secret").await;
+        assert!(counted.is_err());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!hit.load(Ordering::SeqCst), "the redirect was followed");
     }
 
     #[tokio::test]
