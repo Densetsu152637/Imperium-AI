@@ -99,6 +99,7 @@ import { BrowserPanel } from "./panels/BrowserPanel";
 import { PreviewPanel } from "./panels/PreviewPanel";
 import { LocalModelsPanel } from "./panels/LocalModelsPanel";
 import { localEnabled } from "./models/localModels";
+import { CloudModelPicker } from "./panels/CloudModelPicker";
 import { ModelsPanel } from "./panels/ModelsPanel";
 import { TelemetryPanel } from "./panels/TelemetryPanel";
 import { ResourcesPanel } from "./panels/ResourcesPanel";
@@ -286,6 +287,8 @@ export function App() {
   const [pendingPreset, setPendingPreset] = useState<LayoutPreset | null>(null);
   const updates = useUpdates();
   const [modelTable, setModelTable] = useState<ModelListResult | null>(null);
+  // The Imperium Cloud model picker (opened from the Models panel).
+  const [cloudPicker, setCloudPicker] = useState(false);
   const [localModels, setLocalModels] = useState<LocalModelListResult | null>(null);
   // Every view shows a model by its alias (modelNames.ts).
   useEffect(() => setModelAliases(modelTable?.models ?? [], localModels?.models ?? []), [modelTable, localModels]);
@@ -580,6 +583,8 @@ export function App() {
   }, [connect]);
 
   const client = status.kind === "connected" ? status.client : null;
+  // One caller per connection, so the picker is not handed a new function on every render.
+  const cloudCall = useMemo(() => (client ? <T,>(method: string, params?: unknown) => client.call<T>(method, params) : null), [client]);
 
   // The daemon keeps a copy of the hidden models (`models.hidden`), so agents' list_models
   // leaves them out too. Only the main window writes it, and only when it differs.
@@ -1368,7 +1373,7 @@ export function App() {
       title: "Review",
       body: <ReviewPanel session={session} client={client} onOpenSession={selectSession} />,
     },
-    { id: "models", title: "Models", body: <ModelsPanel table={modelTable} localOn={localEnabled(localModels)} onConfigure={() => setModelDialog({ tab: "table" })} /> },
+    { id: "models", title: "Models", body: <ModelsPanel table={modelTable} localOn={localEnabled(localModels)} onConfigure={() => setModelDialog({ tab: "table" })} onAddCloudModel={client ? () => setCloudPicker(true) : undefined} /> },
     {
       id: "local-models",
       title: "Local models",
@@ -1811,6 +1816,14 @@ export function App() {
           archived={!!sessions[deleting].summary.archived}
           onConfirm={eraseAsked}
           onClose={() => setDeleting(null)}
+        />
+      )}
+      {cloudPicker && cloudCall && (
+        <CloudModelPicker
+          call={cloudCall}
+          callAsUser={(method, params) => userCaller.call(method, params ?? {})}
+          onClose={() => setCloudPicker(false)}
+          onAdded={refreshModels}
         />
       )}
       {modelDialog && (
