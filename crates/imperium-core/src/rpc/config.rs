@@ -202,7 +202,11 @@ impl Connection {
                 if super::access::widening_setting(&params.key) {
                     self.user_only_widening(false, &format!("change {}", params.key))?;
                 }
-                crate::config::set(&self.state, params)
+                let key = params.key.clone();
+                let done = crate::config::set(&self.state, params)?;
+                // A cap that went up (or a changed `limits.mode`) is announced with its source.
+                crate::limits::config_changed(&key, self.peer.map(|(pid, _)| pid));
+                Ok(done)
             }),
             PersonalitiesList::NAME => {
                 call::<PersonalitiesList>(c.params.take(), |_: PersonalitiesListParams| {

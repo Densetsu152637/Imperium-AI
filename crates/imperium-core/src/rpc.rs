@@ -1180,6 +1180,19 @@ mod tests {
                 ConfigSet::NAME,
                 json!({"key": "github.autofix.push", "value": "auto"}),
             ),
+            // Caps on every process Imperium starts: a raised cap, the mode and the watchdog.
+            (
+                ConfigSet::NAME,
+                json!({"key": "limits.commands.memory_mb", "value": 1_000_000}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "limits.mode", "value": "off"}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "limits.watchdog.enabled", "value": false}),
+            ),
             (
                 EnvironmentCreate::NAME,
                 json!({"name": "Wide", "permissions": {"grants": [], "rules": []}}),

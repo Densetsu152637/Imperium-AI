@@ -9,6 +9,7 @@ mod cloud;
 mod env;
 mod initiative;
 mod lifetime;
+mod limits;
 mod local;
 mod mcp_login;
 mod memory;
@@ -163,6 +164,11 @@ enum Command {
     Daemon {
         #[command(subcommand)]
         command: DaemonCommand,
+    },
+    /// Resource caps on every process Imperium starts.
+    Limits {
+        #[command(subcommand)]
+        command: LimitsCommand,
     },
     /// Environments: named sets of folders sessions work in.
     Env {
@@ -368,6 +374,17 @@ enum MemoryCommand {
         /// Only global is listed here; environment memory is the environment's Memory.md file.
         #[arg(long)]
         scope: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum LimitsCommand {
+    /// How the caps are enforced here (`cgroup`, `rlimit + poll`, `job` or `poll`), the caps in
+    /// force, and any cap that was raised since the last start.
+    Status {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1296,6 +1313,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             "disable" => autostart::disable(),
             _ => autostart::status(),
         },
+        Command::Limits {
+            command: LimitsCommand::Status { json },
+        } => limits::status(json),
         Command::Project { command } => match command {
             ProjectCommand::List => project::list(),
             ProjectCommand::Tell { text, project } => project::tell(text, project),
