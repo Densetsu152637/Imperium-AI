@@ -3069,6 +3069,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "imperium-sandbox"
+version = "0.2.0"
+dependencies = [
+ "imperium-policy",
+ "rustix",
+ "serde",
+ "sha2 0.11.3",
+ "similar",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "imperium-script"
 version = "0.2.0"
 dependencies = [

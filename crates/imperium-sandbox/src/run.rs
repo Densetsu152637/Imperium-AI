@@ -1,0 +1,293 @@
+//! A run's private folder, its lock, and the sweep of folders a crash left behind.
+//!
+//! ```text
+//! <run root>/<run id>/
+//!   workspace/   a copy of the caller's workspace
+//!   home/        empty
+//!   tmp/         empty
+//!   manifest     the copy's starting manifest, written here and never mounted
+//!   lock         held (an exclusive file lock) while the run is alive
+//! ```
+
+use std::{
+    collections::hash_map::RandomState,
+    fs::{self, File, TryLockError},
+    hash::{BuildHasher, Hasher},
+    io,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
+
+use crate::{SandboxError, manifest::Manifest};
+
+const LOCK_FILE: &str = "lock";
+const MANIFEST_FILE: &str = "manifest";
+const KEEP_FILE: &str = "keep";
+/// A folder with no lock file yet is a run still being made; it is stale only after this long.
+const UNLOCKED_GRACE: Duration = Duration::from_secs(120);
+
+/// The folder run folders live in.
+#[derive(Clone, Debug)]
+pub struct RunRoot {
+    path: PathBuf,
+}
+
+impl RunRoot {
+    #[must_use]
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    /// A cache folder on disk, not the system temporary folder (a tmpfs on many systems, where
+    /// the copy would sit in memory): `$XDG_CACHE_HOME/imperium-sandbox`, else
+    /// `~/.cache/imperium-sandbox`; `%LOCALAPPDATA%\imperium-sandbox` on Windows and
+    /// `~/Library/Caches/imperium-sandbox` on macOS.
+    #[must_use]
+    pub fn default_path() -> Option<PathBuf> {
+        let base = if cfg!(windows) {
+            std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        } else if cfg!(target_os = "macos") {
+            std::env::home_dir().map(|home| home.join("Library").join("Caches"))
+        } else {
+            std::env::var_os("XDG_CACHE_HOME")
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::home_dir().map(|home| home.join(".cache")))
+        }?;
+        Some(base.join("imperium-sandbox"))
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn ensure(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&self.path)
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(&self.path)
+        }
+    }
+}
+
+/// The folders of one run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunPaths {
+    /// The run folder itself; never bound into a sandbox.
+    pub folder: PathBuf,
+    pub workspace: PathBuf,
+    pub home: PathBuf,
+    pub tmp: PathBuf,
+}
+
+/// One run's folder. Dropping it deletes the folder (success, failure, timeout or a client
+/// that went away); a crash leaves it for [`sweep`].
+#[derive(Debug)]
+pub struct Run {
+    id: String,
+    paths: RunPaths,
+    lock: Option<File>,
+    discard_on_drop: bool,
+}
+
+fn random_id() -> String {
+    // `RandomState` is seeded by the OS; two of them give 128 bits.
+    let mut id = String::with_capacity(32);
+    for _ in 0..2 {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u128(
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos()),
+        );
+        hasher.write_u32(std::process::id());
+        id.push_str(&format!("{:016x}", hasher.finish()));
+    }
+    id
+}
+
+impl Run {
+    /// Makes a fresh run folder under `root` and takes its lock.
+    ///
+    /// # Errors
+    ///
+    /// An I/O error when the folder or its lock cannot be made.
+    pub fn create(root: &RunRoot) -> Result<Self, SandboxError> {
+        root.ensure().map_err(|error| {
+            SandboxError::io(format!("creating {}", root.path.display()), error)
+        })?;
+        let (id, folder) = loop {
+            let id = random_id();
+            let folder = root.path.join(&id);
+            match fs::create_dir(&folder) {
+                Ok(()) => break (id, folder),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(SandboxError::io(
+                        format!("creating {}", folder.display()),
+                        error,
+                    ));
+                }
+            }
+        };
+        let paths = RunPaths {
+            workspace: folder.join("workspace"),
+            home: folder.join("home"),
+            tmp: folder.join("tmp"),
+            folder,
+        };
+        let mut run = Self {
+            id,
+            paths,
+            lock: None,
+            discard_on_drop: true,
+        };
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(run.paths.folder.join(LOCK_FILE))
+            .map_err(|error| SandboxError::io("creating the run's lock", error))?;
+        lock.try_lock()
+            .map_err(|error| SandboxError::io("taking the run's lock", io::Error::other(error)))?;
+        run.lock = Some(lock);
+        for dir in [&run.paths.workspace, &run.paths.home, &run.paths.tmp] {
+            fs::create_dir(dir)
+                .map_err(|error| SandboxError::io(format!("creating {}", dir.display()), error))?;
+        }
+        Ok(run)
+    }
+
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    #[must_use]
+    pub fn paths(&self) -> &RunPaths {
+        &self.paths
+    }
+
+    /// Writes the copy's starting manifest into the run folder (outside `workspace/`, so a
+    /// sandboxed command never sees it).
+    ///
+    /// # Errors
+    ///
+    /// An I/O error.
+    pub fn write_manifest(&self, manifest: &Manifest) -> Result<(), SandboxError> {
+        fs::write(self.paths.folder.join(MANIFEST_FILE), manifest.to_text())
+            .map_err(|error| SandboxError::io("writing the run's manifest", error))
+    }
+
+    /// Deletes the run folder now, releasing the lock first.
+    ///
+    /// # Errors
+    ///
+    /// An I/O error when the folder cannot be removed (the next [`sweep`] retries).
+    pub fn discard(mut self) -> Result<(), SandboxError> {
+        self.discard_on_drop = false;
+        self.lock = None;
+        remove_folder(&self.paths.folder).map_err(|error| {
+            SandboxError::io(format!("removing {}", self.paths.folder.display()), error)
+        })
+    }
+
+    /// Keeps the folder for debugging (`--sandbox-keep`): [`sweep`] leaves it alone. Returns its
+    /// path.
+    ///
+    /// # Errors
+    ///
+    /// An I/O error when the marker cannot be written.
+    pub fn keep(mut self) -> Result<PathBuf, SandboxError> {
+        fs::write(self.paths.folder.join(KEEP_FILE), b"")
+            .map_err(|error| SandboxError::io("marking the run kept", error))?;
+        self.discard_on_drop = false;
+        Ok(self.paths.folder.clone())
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        if self.discard_on_drop {
+            self.lock = None;
+            let _ = remove_folder(&self.paths.folder);
+        }
+    }
+}
+
+fn remove_folder(folder: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(folder) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// What a sweep did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Swept {
+    /// The folders removed.
+    pub removed: Vec<PathBuf>,
+    /// How many folders a live run still holds locked.
+    pub locked: usize,
+}
+
+/// Removes the run folders whose lock is no longer held (a crashed daemon or wrapper left
+/// them). A folder whose run holds its lock, or that was kept for debugging, stays.
+///
+/// # Errors
+///
+/// An I/O error when the run root cannot be read; a folder that cannot be removed is left for
+/// the next sweep.
+pub fn sweep(root: &RunRoot) -> io::Result<Swept> {
+    let mut swept = Swept::default();
+    let entries = match fs::read_dir(&root.path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(swept),
+        Err(error) => return Err(error),
+    };
+    for entry in entries.flatten() {
+        let folder = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&folder) else {
+            continue;
+        };
+        if !meta.is_dir() || folder.join(KEEP_FILE).exists() {
+            continue;
+        }
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .open(folder.join(LOCK_FILE));
+        let stale = match lock {
+            Ok(lock) => match lock.try_lock() {
+                Ok(()) => {
+                    drop(lock);
+                    true
+                }
+                Err(TryLockError::WouldBlock) => {
+                    swept.locked += 1;
+                    false
+                }
+                Err(TryLockError::Error(_)) => false,
+            },
+            // Not locked yet: a run still being made, unless it has sat that way for a while.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => meta
+                .modified()
+                .ok()
+                .and_then(|made| made.elapsed().ok())
+                .is_some_and(|age| age > UNLOCKED_GRACE),
+            Err(_) => false,
+        };
+        if stale && remove_folder(&folder).is_ok() {
+            swept.removed.push(folder);
+        }
+    }
+    Ok(swept)
+}
