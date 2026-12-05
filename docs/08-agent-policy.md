@@ -25,7 +25,7 @@ git, research, debugging, and other workflows, plus personalities.
 
 ## Pack updates
 
-**Status:** implemented (roadmap 31, stage 3a), as the `imperium pack` command. It needs no
+**Status:** implemented, as the `imperium pack` command. It needs no
 daemon and no protocol change: sources are read from the user's config folder, pins are files in
 the data folder, and a session reads the pins when it starts.
 

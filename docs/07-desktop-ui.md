@@ -242,7 +242,7 @@ A message sent while the agent is busy waits in the queue, which already shows i
 ### Review panel (implemented)
 
 The Review panel (beside Agents; closable and detachable like the others) shows what the open
-session changed and puts it back or commits it (roadmap item 6):
+session changed and puts it back or commits it:
 
 - **Since:** the shared Select of the session's checkpoints, the first (*session start*) by
   default, each named by the message it came before; the list follows new checkpoints
@@ -273,7 +273,7 @@ why there is nothing to review.
 
 ### Preview and Browser panels (implemented)
 
-Two panels show pages beside the chat (roadmap item 9). Both are closable and detachable like
+Two panels show pages beside the chat. Both are closable and detachable like
 the others and follow the open session.
 
 - **Preview** shows the page the session's project serves. An agent opens it with
@@ -606,7 +606,7 @@ presets; see [scaling and wide displays](#scaling-and-wide-displays).
 ### Moving panels and modules (implemented)
 
 The [panel editor](#panel-editor-implemented) moves panels between and into columns and locks the
-layout outside it. Roadmap item 35 adds, on the same pure rules (`layout/placement.ts`,
+layout outside it. It also adds, on the same pure rules (`layout/placement.ts`,
 `layout/moves.ts`, `layout/shapes.ts`, `layout/presets.ts`, each with node tests):
 
 - **Out into a window, and back.** In the editor, dragging a panel past the window's edge (the
@@ -2069,8 +2069,7 @@ with a Hugging Face source gets a *Download* button that runs the same `models.h
 `models.download` calls as the Local models panel's form. The ghost × icon button dismisses the card for good (the
 `houseModelsDismissed` setting), and it never shows once any model is present. Not built, until
 the models are fully trained: a hardware-based pick of size and quantisation, progress and resume
-on the card, checksum verification, and making the model the default after the download
-([12](12-roadmap.md), item 44).
+on the card, checksum verification, and making the model the default after the download.
 
 ## Model configuration dialog (implemented)
 

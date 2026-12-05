@@ -1,11 +1,11 @@
-"""Stage 3: the MCP front (plan D6), through the SDK's in-memory client and a real stdio process.
+"""The MCP front, through the SDK's in-memory client and a real stdio process.
 
 The in-memory tests run the real server and pool, whose workers are real hooked workers. The
 whole hostile corpus goes through `tools/call` (each line as the main argument of one tool, in
 turn), and no reply may be `refused` (an audit event outside the allow-list) or `crashed`. The
 stdio test starts `python -I -B -m imperium_cas` on Linux and macOS through a bootstrap (the
-package is not installed; stage 7 covers the real launch through the `.pth`), and on Windows it
-waits for stage 7, because the server needs the broker there.
+package is not installed; the real launch through the `.pth` is covered elsewhere), and on
+Windows it waits for the broker, because the server needs it there.
 """
 
 import json
@@ -283,7 +283,7 @@ def stdio_command() -> list[str]:
     return command
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the server needs the broker (stage 7)")
+@pytest.mark.skipif(sys.platform == "win32", reason="the server needs the broker (not built yet)")
 def test_a_real_stdio_server():
     messages = [
         {

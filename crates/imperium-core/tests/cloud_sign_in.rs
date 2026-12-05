@@ -1,5 +1,5 @@
-//! Imperium Cloud sign-in, key handling and gates through the daemon (cloud plan 1.2 and 1.7,
-//! stage C3), against the fake gateway.
+//! Imperium Cloud sign-in, key handling and gates through the daemon,
+//! against the fake gateway.
 //!
 //! The built-in host is process-wide (`cloud_host::set_test_default`), so the tests here run one
 //! at a time.

@@ -96,8 +96,7 @@ after the first sentence: "The fear of God is the beginning of all knowledge: ho
 humbly; say what you have verified, say when you don't know, and never invent facts, files or
 results." It is a single shared constant (`PROVERB` in `agent/prompts.rs`), not repeated per tool.
 
-**Implemented:** the root agent's system prompt carries a short style contract
-([roadmap item 19](12-roadmap.md)), and
+**Implemented:** the root agent's system prompt carries a short style contract, and
 [`emperor-root.md`](../crates/imperium-protocol/schemas/prompts/emperor-root.md) has the same
 rules under *Response style*; the vendored Emperor prompt carries them, and a trained model
 learns them only at a later training round:
@@ -111,7 +110,7 @@ learns them only at a later training round:
 - For facts that can change, search (`web_search`, `search_sessions`, memory, `list_models`)
   instead of relying on training. Settled real-world facts, arithmetic and logic may come from
   what the model already knows; facts about the project, its files and its environment must
-  come from the tools (the base prompts of every model carry this, roadmap item 61 stage 1).
+  come from the tools (the base prompts of every model carry this).
   It changes the stock prompt hash, so eval results recorded before it do not compare directly.
 - Check results before reporting, and say plainly what was not verified.
 
@@ -318,15 +317,13 @@ than in a sequential run.
 
 ## Reactive tool loading (implemented)
 
-Roadmap [item 61](12-roadmap.md#next-in-order); the design and its reasons are in
-[the plan](plans/reactive-tools.md). Every model call used to carry every tool schema the agent
+Every model call used to carry every tool schema the agent
 may use: 21 tools and 14,375 bytes of tool JSON for a headless root, a floor of about 4,500
 prompt tokens on each call of a small local model. With `harness.tool_loading` on, an agent is
 offered a small **fixed** list instead (5,328 bytes in the same run) and reaches every other
 tool on demand. The setting is `auto`, `on` or `off` in `[harness]`
 ([10](10-configuration.md)); `auto` is on for an agent whose own model runs on this machine and
-follows the model at turn boundaries. It is `off` by default until the measurement of plan
-stage 5. With it off nothing changes: the tools sent are byte-identical to before and dispatch is
+follows the model at turn boundaries. It is `off` by default until it is measured. With it off nothing changes: the tools sent are byte-identical to before and dispatch is
 exactly as it was.
 
 **The list.** The core tools in their usual order, then `tool_search`, then `call_tool`. The core
@@ -397,7 +394,7 @@ category and the schemas inside a `tool_search` result under their tools' source
 
 ### Stable prompt prefix (implemented)
 
-Roadmap R2.3. A provider's prompt cache and a local runtime's slot reuse the longest prefix of
+A provider's prompt cache and a local runtime's slot reuse the longest prefix of
 the system message and the tool list that a request shares with the one before, so within a
 session both only grow at the end. There is no clock or per-call text in the system prompt;
 the rest is by construction:
@@ -439,7 +436,7 @@ loader did; see [harness variants](#harness-variants) and the output keys under
 checklist in the desktop app and the CLI. Not yet: the automatic plan phase, approval modes,
 progress checks, and re-planning described below.
 
-**The plan survives compaction (implemented, roadmap R2.12).** An agent holds the latest plan
+**The plan survives compaction (implemented).** An agent holds the latest plan
 it set with `update_plan` (read back from the newest successful call, or from a carried block,
 when its conversation is restored, so a resumed session or subagent has it too). A
 [compaction](#switching-models-and-compaction) summarises the `update_plan` call away, so it
@@ -519,7 +516,7 @@ reused) and may call only read and web tools, checked at dispatch. Context one r
 loaded is reused instead of reloaded by every implementer. Knowledge agents never ask in turn,
 writers are not promotable, and nothing from a question is kept. Built in three stages: the tools, forks, framing, events and settings; local residency; and the
 clients and prompts. Design, safety rules and
-build order: [21](21-knowledge-agents.md) (roadmap item 45).
+build order: [21](21-knowledge-agents.md).
 
 ### Choosing a model
 
@@ -550,7 +547,7 @@ line. `task_spawned`, `task_resumed`, `task_paused`, and `task_finished` also ca
 
 ### Large tool results
 
-**Implemented** (roadmap R2.5). `read_file` and `list_dir` bound their own output to the agent's
+**Implemented.** `read_file` and `list_dir` bound their own output to the agent's
 window, but `run_command`, `grep` with context, `web_fetch`, MCP tools, `command_output` and the
 rest can still return a great deal. A result longer than a threshold is written to a file in the
 session's results folder, `<data>/sessions/<session id>.results/`, and the conversation keeps
@@ -837,7 +834,7 @@ turn. The desktop shows it in the session's *Context and outputs* section
   trigger (summarising could not get under it); the agent then gives one notice saying so, once
   for the agent's lifetime (not once per turn), and stays quiet afterwards. The session's `auto_compact` flag stays what it was: also fit
   the root conversation at the start of each turn (environment agents).
-- **Clearing stale tool results first (implemented, roadmap R2.7):** when a compaction is due
+- **Clearing stale tool results first (implemented):** when a compaction is due
   (and only then, so the prefix a provider or local model has cached is not rewritten on every
   call), the agent first tries a cheaper reduction. It replaces the results of repeatable
   read-only tools (`read_file`, `grep`, `glob`, `list_dir`, `web_fetch`, `web_search`, also
@@ -1275,18 +1272,18 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 | --- | --- |
 | `--task <file.json \| text>` | A JSON file with a `prompt` string (also read: `user_prompt`, `input`, `message`; the id from `id`, `task_id` or `name`), or the prompt itself. Every other field of a file is kept in the output as `task.raw`. |
 | `--workspace <dir>` | The folder the agent works in, as a project of the daemon (made an environment if it is not one). Point it at a copy: the tools can change it where the permissions let them. |
-| `--agent <name>` | Run the agent file `agents/<name>.md` (roadmap 48: the user's `<config>/agents/`, plugins', a trusted project's) as the root agent instead of the standard one: its instructions follow the base ones, and only the tools it lists are offered. A file that lists `tools` with nothing in the list (`tools: []`) has no tools at all, a single-turn critic. Only a root run reads the empty list this way; `spawn_agent` still treats it as not narrowed. |
+| `--agent <name>` | Run the agent file `agents/<name>.md` (the user's `<config>/agents/`, plugins', a trusted project's) as the root agent instead of the standard one: its instructions follow the base ones, and only the tools it lists are offered. A file that lists `tools` with nothing in the list (`tools: []`) has no tools at all, a single-turn critic. Only a root run reads the empty list this way; `spawn_agent` still treats it as not narrowed. |
 | `--root-model <url>[#<id>]`, `--model-id <id>` | The endpoint's OpenAI-compatible base URL and the model id there. `--api-key-env VAR` names the environment variable with the key; it is never printed. |
 | `--context-tokens N` | The model's context window: it drives compaction and fills `{context_tokens}` and `{context_k}` in variant text. |
 | `--effort`, `--thinking on\|off`, `--chat-template-kwargs '<json>'` | Reasoning passthrough: `reasoning_effort`, and `chat_template_kwargs` (`enable_thinking`, anything else a chat template reads) merged into every request body of the root model. |
 | `--variant <name\|path>`, `--prompt-overlay <file>`, `--flag k=v` | See [variants](#harness-variants). |
 | `--subagent-replay <file>` | Answer subagents from recordings, with no model call for them. |
-| `--harness <package\|file.ratio>` | Run a Ratio harness as the root agent's loop instead of the native one ([RatioHost](plans/ratio-host.md), stage 1b): a package (`consul`, `user:consul`, `std:default`; a bare name is `std`, then `user`), or a `.ratio` file. Refused unless your own config sets `ratio.enabled = true` (an environment's config can only turn it off). `user:<name>` is `<config>/harnesses/<name>/`, else the package Imperium ships from `harnesses/`. A file has a project's trust unless its canonical path is under `<config>/harnesses/`, and a link is refused: `<config>/harnesses` itself, the file, its folder, any folder on the path that resolves into `<config>/harnesses/`, and every component of a file the package reads. A package reads only its entry file and what it imports. Refused by a daemon older than protocol 0.79, which would ignore it. The harness's model calls go to the run's endpoint; it calls no tools yet. |
+| `--harness <package\|file.ratio>` | Run a Ratio harness as the root agent's loop instead of the native one: a package (`consul`, `user:consul`, `std:default`; a bare name is `std`, then `user`), or a `.ratio` file. Refused unless your own config sets `ratio.enabled = true` (an environment's config can only turn it off). `user:<name>` is `<config>/harnesses/<name>/`, else the package Imperium ships from `harnesses/`. A file has a project's trust unless its canonical path is under `<config>/harnesses/`, and a link is refused: `<config>/harnesses` itself, the file, its folder, any folder on the path that resolves into `<config>/harnesses/`, and every component of a file the package reads. A package reads only its entry file and what it imports. Refused by a daemon older than protocol 0.79, which would ignore it. The harness's model calls go to the run's endpoint; it calls no tools yet. |
 | `--ratio-tape <file>`, `--ratio-tape-mode record\|replay` | Record the harness's turn to a tape file (default), or replay it: a replay answers every effect (model calls, `meta.setting`, the clock) from the tape, verified against it, and calls no model. The file is a header line (`format`, the SHA-256 of the tape, the package and its hash, the Ratio, IR and tape versions) and Ratio's tape; a file whose tape no longer matches the header's digest is refused before the run starts (the digest catches accidental edits and damage, not a deliberate one: whoever can edit the file can rewrite the header too), and Ratio refuses a tape of another version or one that diverges. Needs `--harness`, and a daemon of protocol 0.80 or later. |
 | `--model-alias <name>=<target>` | A model name the harness uses (`princeps` for Consul), resolved to the run's own endpoint: `root`, or `<base url>#<model id>` with `--root-model`'s base URL. Anything else (a catalogue id, another endpoint) is refused. Repeatable. |
 | `--cost-ceiling USD`, `--token-ceiling N`, `--price-in`, `--price-out` | Prices are per million tokens. A ceiling is checked before each model call (the root's and any real subagent's), so the last call can pass it by its own size. A cost ceiling needs prices. |
 | `--permission-mode` | Default `default`. A call that would ask is always denied (recorded under `permission_requests`); `plan` and `ask` are stricter, `accept_edits` lets edits through, `full` runs everything the user's deny and ask rules and the safety floor do not stop (including `web_fetch`), except commands (see [no host processes](#headless-runs-start-no-process-on-the-host)), and warns on stderr; `auto` is refused (it asks a classifier model). |
-| `--sandbox auto\|require\|none` | Where commands run. Default `auto`: in a throwaway sandbox when there is one, otherwise every command is refused. `require` refuses the run before any model call when there is none (`exit_reason` `sandbox_unavailable`, exit code 4); `none` makes no sandbox and refuses every command (a plan-only run). No throwaway sandbox exists yet ([headless sandbox plan](plans/headless-sandbox.md)), so commands are refused in every mode. |
+| `--sandbox auto\|require\|none` | Where commands run. Default `auto`: in a throwaway sandbox when there is one, otherwise every command is refused. `require` refuses the run before any model call when there is none (`exit_reason` `sandbox_unavailable`, exit code 4); `none` makes no sandbox and refuses every command (a plan-only run). No throwaway sandbox exists yet, so commands are refused in every mode. |
 | `--config-home <dir>` | Look up named variants under this folder's `config` folder (laid out as `IMPERIUM_HOME`) instead of the user's. The daemon's own configuration is always the one that applies. |
 | `--local` | The root model runs on this machine, so the harness aids set to `auto` count as on. |
 | `--timeout-s`, `--journal <file>` | A wall-clock limit (default 1800), enforced by the daemon too (the session stops at the deadline and is deleted 30 seconds later, even if the command is gone), and a file the session's events are written to, one JSON object per line. The session itself is not kept: it is deleted when the run ends, or when the connection that made it closes. |
@@ -1355,12 +1352,12 @@ Keys: `schema_version`, `mode` (`run` or `print_prompt`),
 folder hashes the same as `--print-prompt`) and the tool schemas of the first root request, after
 the variant's edits. It changes when loading is on; with `--flag tool_loading=off` it differs from
 runs made before reactive loading only by the knowledge-source sentence of the base prompt.
-Stable prompt prefix (R2.3) changed it again: with loading off the root's list gains
+The stable prompt prefix changed it again: with loading off the root's list gains
 `list_knowledge_agents` and `ask_agent` (when `knowledge.enabled`) and lists MCP servers' and
 plugins' tools last; with the harness aids or the loader on the system prompt has those
-paragraphs at its end. Evals baselined before R2.3 need a new baseline.
+paragraphs at its end. Evals baselined before the stable prompt prefix need a new baseline.
 The `edit_file` schema change (an optional `replace_all` boolean, a changed description) changes
-it once more, on top of the tool-list change of R2.3 that has already landed: eval results
+it once more, on top of the tool-list change of the stable prompt prefix that has already landed: eval results
 recorded before it do not compare directly.
 
 `tool_loading` (additive; null before the root's first request) reports how the root was offered
@@ -1393,8 +1390,7 @@ first three cases.
 ### Headless runs start no process on the host
 
 The user's rule is that a headless run's commands, the read-only ones included, run only in a
-throwaway sandbox, and are denied when there is none
-([permissions plan](plans/permissions-claude-parity.md#headless-runs)). Approval cannot keep
+throwaway sandbox, and are denied when there is none. Approval cannot keep
 to it, because `full` never asks, so it is kept where processes start: an evaluation
 session's workspace is made `without_host_processes`, and every place `imperium-tools`
 starts a process refuses before it builds one (`run_command`, background commands, and a
@@ -1407,8 +1403,7 @@ the flag. A write delegation (`spawn_agent` with `access: "write"`) gets no work
 evaluation session has no writer trees, so it never runs `git worktree add` or `git add -A`
 in the host repository, and its writers share the session's folder. Preview servers are not
 offered (the session's tools are the engine's and the offline web tools). Code mode stays off
-in headless runs until it runs inside the throwaway sandbox (an obligation on
-[code mode stage 2](plans/code-mode.md#stage-2-the-tool-the-driver-and-dispatch)). File
+in headless runs until it runs inside the throwaway sandbox. File
 tools on local folders are unchanged. The `sandbox` block of the output says so:
 `{"mode": "auto", "available": false, "backend": null, "reason": "no throwaway sandbox yet"}`.
 An evaluation in an environment reached through a runtime's client (a Docker container
@@ -1417,8 +1412,6 @@ fail. `imperium run` checks the daemon's protocol in the handshake first: a daem
 0.77 would drop `--sandbox` unread and run commands on the host, so the run is refused with
 exit code 4 (`sandbox_unavailable`, "restart or upgrade the daemon") before anything else is
 asked of it, and a result without a `sandbox` block fails the run (`exit_reason` `error`).
-The throwaway sandbox itself comes in later stages of the
-[headless sandbox plan](plans/headless-sandbox.md).
 
 ### Harness variants
 

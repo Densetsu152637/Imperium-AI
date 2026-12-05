@@ -1,6 +1,6 @@
 //! Stamps the release tag and commit into `--version` (see `build-support/build_version.rs`), and
 //! embeds the Ratio harness packages this repository ships (`harnesses/<name>/`), which the
-//! daemon's registry lists as `user:<name>` (docs/plans/ratio-host.md, D7).
+//! daemon's registry lists as `user:<name>`.
 
 include!("../../build-support/build_version.rs");
 

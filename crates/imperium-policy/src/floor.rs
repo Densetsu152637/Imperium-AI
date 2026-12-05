@@ -792,7 +792,7 @@ fn changes_agents(args: &[String]) -> bool {
         || after("models", &["pull"])
         || after("config", &["undo"])
         // Signs this computer in to or out of Imperium Cloud, or changes its local spending
-        // caps: the user's own account and money (cloud plan 1.2).
+        // caps: the user's own account and money.
         || after("cloud", &["login", "logout", "limits"])
         || changes_web_setting(args)
         || changes_secret(args)

@@ -232,7 +232,7 @@ gets the same refusal. `imperium runtime vllm setup|remove` run in the command's
 refuse when it, or a process it descends from, carries the daemon's spawned mark. Under the `policy` tier the floor's reading of command text is a best-effort speed bump that a command obfuscated far enough can get past. The daemon's user-only checks above read no command text, so spelling tricks do not pass them, but they are guards that decide from process ancestry and the spawned mark, not boundaries: a process an agent detaches outside its own tree with the mark cleared is not caught. The only boundary is the OS or container isolation tier, which becomes the default (see [what holds](05-tools-and-isolation.md#what-holds-and-what-is-a-speed-bump)). Limits: interpreters and scripts (`python -c "import subprocess; …"`) are unseen by the
 floor; the daemon RPC through a `run_command` that reads the endpoint file under the policy tier
 is a residual; and a launch-time hash check of the binary against its install record is a
-residual too (roadmap: a manifest of the executable plus the libraries it loads). `status`,
+residual too (a manifest of the executable plus the libraries it loads). `status`,
 `candidates`, `vllm status` and `ncm status` stay unfloored (`status` also runs the daily,
 cached `runtime.check_update`, which downloads nothing). The daemon's `config.set` of those keys,
 and `runtime.install`, `runtime.update` and `runtime.set_server`, are refused unless the caller
@@ -768,7 +768,7 @@ again).
 
 ### Residency controller (implemented)
 
-**Implemented (roadmap item 16):** `imperium-core` owns every decision about which local models
+**Implemented:** `imperium-core` owns every decision about which local models
 and KV caches are in memory; the `imperium-local` supervisor carries them out and decides
 nothing on its own. The controller (`crates/imperium-core/src/residency.rs`) is a plan → actions
 loop over one vocabulary (`imperium-local::residency`): actions `load`, `unload`, `save_slot`,
@@ -1166,8 +1166,7 @@ listed but unavailable, as before; the `problem` text says to run the command.
 
 Princeps, Imperium's own local model (`princeps-ncm-250m`, a Next Concept Model, and the token
 baseline `princeps-tok-250m`), is one safetensors file served by `ncm-server` from
-Imperium-Models (`models/ncm/runtime`). It is stage 1 and the interim part of stage 2a of the
-Princeps plan (`docs/plans/princeps-local-model.md`, PR #325); Emperor and Consul are harness
+Imperium-Models (`models/ncm/runtime`). Emperor and Consul are harness
 profiles over it, not models.
 
 - **Detection.** A `.safetensors` file outside a Hugging Face folder is read for its header:
@@ -1262,7 +1261,7 @@ profiles over it, not models.
   run by path there, defended by the data folder), refusing a binary inside any project folder
   (only the session workspaces, the worktree folder and the temporary folders are known to the
   CLI), confirming CUDA from `/props` (today's `ncm-server --version` prints only `0.0.0`, so the
-  user is asked), and the catalogue rows and `princeps` tag of the plan's D1. Tests cover
+  user is asked), and the catalogue rows and `princeps` tag. Tests cover
   detection, the launch line, the allowlist, approval, the copy folder and tamper refusal, the
   503 watch and the queueing with a fake launcher; nothing here has run against a real
   `ncm-server`.
@@ -1986,7 +1985,7 @@ small fixed prompt set against one installed local model, or against each model 
 here, and reports and saves the numbers. **It never runs unasked**: no schedule, startup, or
 agent starts it, and there is no setting that does (so there is nothing to add to
 [10](10-configuration.md); the results file is below). Speculative decoding with a draft model
-is a separate, later item ([12](12-roadmap.md)); the benchmark is how its gain will be judged.
+is a separate, later item; the benchmark is how its gain will be judged.
 
 - **Through the normal path.** The benchmark is a caller of the supervisor like a session: it
   takes a slot with `acquire_with` as a **background** call

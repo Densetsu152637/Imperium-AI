@@ -1,4 +1,4 @@
-// Branched sessions and model comparisons (roadmap item 7; docs/07-desktop-ui.md): where a
+// Branched sessions and model comparisons (docs/07-desktop-ui.md): where a
 // branch sits in the session list, what each branch of a comparison said and cost, and the
 // rules for starting a comparison. Pure, so they are tested without a window (test/branches.test.ts).
 

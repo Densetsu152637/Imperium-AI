@@ -1,5 +1,5 @@
 //! Windows: a file in the daemon's folders that cannot take the `NO_READ_UP` label makes code mode
-//! unavailable, naming that file (plan C1, "Windows"; N2). Its own test binary, because the
+//! unavailable, naming that file. Its own test binary, because the
 //! failure is recorded for the rest of the process, as it is for the daemon.
 #![cfg(windows)]
 #![allow(unsafe_code)]

@@ -1,4 +1,4 @@
-// Comparing models (roadmap item 7). `CompareForm` starts a comparison from a session: pick two to
+// Comparing models. `CompareForm` starts a comparison from a session: pick two to
 // four models, write the message; the daemon branches the session once per model and sends each the
 // same message. `ComparePanel` then shows the replies side by side, one column per model with its
 // tokens, cost and time, and a "Keep this one" button that keeps a branch and archives the others.

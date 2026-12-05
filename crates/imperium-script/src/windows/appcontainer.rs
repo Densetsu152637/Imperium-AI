@@ -1,8 +1,8 @@
-//! The worker's AppContainer (plan C9, "Windows confinement"; stage 1c).
+//! The worker's AppContainer.
 //!
 //! A Low-integrity token alone still carries the user's SID, so a Low process can read every file
 //! the user can read outside the labelled folders and can ask the Local Security Authority for the
-//! user's Credential Manager entries (`CredReadW`, found in stage 1b). The confined launch
+//! user's Credential Manager entries (`CredReadW`). The confined launch
 //! therefore also puts the worker in an AppContainer with no capabilities: the kernel checks a
 //! second identity, the package SID, against every access list, and objects that do not name it
 //! (or `ALL APPLICATION PACKAGES`) are closed to it, whatever they grant the user. That takes the
@@ -238,7 +238,7 @@ impl Closing {
     /// all (`D:NO_ACCESS_CONTROL`, everyone may do anything), or an allow entry (effective or
     /// inheritable) for `ALL APPLICATION PACKAGES` (`AC`), `ALL RESTRICTED APPLICATION PACKAGES`
     /// or the worker's package SID. Another container's package or capability SID (the CAS
-    /// container's grant on its runtime folder, plan cas-mcp) does not reach the worker and is
+    /// container's grant on its runtime folder) does not reach the worker and is
     /// kept.
     #[must_use]
     pub fn opens(&self, sddl: &str) -> bool {
@@ -304,7 +304,7 @@ impl Closing {
 /// then propagates it to what the folder holds.
 ///
 /// The `NO_READ_UP` label alone does not stop the worker once it runs in its AppContainer: in
-/// stage 1c CI the container, at Low, read files under the Medium `NO_READ_UP` label whose access
+/// CI the container, at Low, read files under the Medium `NO_READ_UP` label whose access
 /// list granted its package SID, where a plain Low process was refused the same files; an
 /// inheritable entry denying `ALL APPLICATION PACKAGES` did not stop it either. The container's
 /// own access check, which refuses whatever names none of its SIDs, did. So the daemon's folders
@@ -536,7 +536,7 @@ mod tests {
 
     #[test]
     fn another_containers_grant_survives() {
-        // The CAS container's read and execute on its runtime folder (plan cas-mcp), and a
+        // The CAS container's read and execute on its runtime folder, and a
         // capability SID: neither reaches the worker's container.
         let closing = closing();
         let current = "D:AI(A;OICIID;FA;;;SY)(A;OICI;0x1200a9;;;S-1-15-2-99-88)\

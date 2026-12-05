@@ -1,4 +1,4 @@
-//! The daemon's terminals (stage 2a of `docs/plans/terminal-file-panes.md`): shells on pseudo
+//! The daemon's terminals: shells on pseudo
 //! terminals, started for the desktop app in a session's working folder.
 //!
 //! Each terminal belongs to a running session (four at most) and the daemon holds sixteen at
@@ -6,7 +6,7 @@
 //! after an hour with nothing attached, and when the daemon stops; it is **not** daemon work, so
 //! it keeps no idle daemon alive. The shell runs outside every isolation tier and permission
 //! rule (it is the user's), so no agent, tool, hook or mod reaches this module: only the
-//! protocol's desktop-only `terminal.*` methods do (stage 2b, `rpc/terminal.rs`).
+//! protocol's desktop-only `terminal.*` methods do (`rpc/terminal.rs`).
 //!
 //! Terminal bytes go nowhere but the terminal's ring and its subscribers: nothing here logs
 //! them, only ids, sizes and exit codes.
@@ -248,7 +248,7 @@ fn end_in_background(terminals: Vec<Arc<Terminal>>) {
 impl DaemonState {
     /// Opens a terminal in the session's working folder (the first folder, its worktree when it
     /// works in one), attached once for the caller. The shell and its environment are the
-    /// daemon's choice (decision D6): nothing from the caller but the size reaches the spawn.
+    /// daemon's choice: nothing from the caller but the size reaches the spawn.
     pub async fn open_terminal(
         &self,
         session_id: &str,

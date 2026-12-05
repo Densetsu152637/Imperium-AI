@@ -1,4 +1,4 @@
-//! Review-comment wake (pr-card stage 7): a new review, review comment or conversation comment
+//! Review-comment wake: a new review, review comment or conversation comment
 //! from a user with write access wakes the session that owns the pull request, under capped
 //! permissions, with the text framed as untrusted data; the daemon commits, and a push waits for
 //! approval. GitHub is the fake server, Git is real with a local bare repository as `origin`

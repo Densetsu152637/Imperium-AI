@@ -25,7 +25,7 @@ pub(super) const WIDENING_SETTINGS: &[&str] = &[
     "github.autofix.comment",
     "github.automerge.allowed",
     "github.session_gh",
-    // Ratio harnesses (docs/plans/ratio-host.md, D8): whether they run, which one runs and what
+    // Ratio harnesses: whether they run, which one runs and what
     // it is configured with are the user's own choices.
     "ratio",
     "harness.select",
@@ -155,7 +155,7 @@ impl Connection {
     /// (`peer::may_grant` makes no grant there, and remote clients come in over SSH), so these
     /// stay open to every token holder as before, and an agent's command that reaches the socket
     /// can still answer for itself there: the residual of server mode
-    /// (`docs/plans/server-package.md`) until its stage 3 keeps agents' commands off the socket.
+    /// until agents' commands are kept off the socket.
     pub(super) fn user_only_widening(
         &self,
         phone_may: bool,

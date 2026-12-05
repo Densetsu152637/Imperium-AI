@@ -1,6 +1,6 @@
 //! The protocol loop: framed `monty-proto` requests on stdin, events on stdout.
 //!
-//! An Imperium-owned loop over `monty::MontyRun` (plan C1, F12). It replaces `monty-proto`'s
+//! An Imperium-owned loop over `monty::MontyRun`. It replaces `monty-proto`'s
 //! `worker` feature, which pulls in the type checker (ruff's `ty`, salsa and `zip`) that a program
 //! never uses. It keeps the same framing and message types, but serves only what one program
 //! needs, in order:

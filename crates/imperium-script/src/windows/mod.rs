@@ -1,4 +1,4 @@
-//! Windows confinement of the worker, applied by the daemon (plan C1, "Windows").
+//! Windows confinement of the worker, applied by the daemon.
 //!
 //! [`launch`] starts a program (the worker, or a test probe) suspended, with a restricted token at
 //! Low integrity, in an AppContainer with no capabilities ([`appcontainer`]), in a job object,

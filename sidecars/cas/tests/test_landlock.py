@@ -1,4 +1,4 @@
-"""Stage 2b: the front's Landlock execute rule (plan D4, R2-3).
+"""The front's Landlock execute rule.
 
 The ruleset comes first: an AST check of `__main__.py` and `landlock.py`, and at run time the
 stdin reader refuses to read before `confine()` has recorded its result. On Linux with Landlock,
@@ -91,7 +91,7 @@ def test_the_front_starts_and_ends_with_stdin():
     """`python -m imperium_cas` confines itself, then serves MCP until stdin ends.
 
     The SDK imports `pywin32` on Windows, whose own `.pth` adds its folders, so the site-packages
-    folder is added as a site directory (`PYTHONPATH` alone skips `.pth` files; plan stage 6)."""
+    folder is added as a site directory (`PYTHONPATH` alone skips `.pth` files)."""
     import sysconfig
 
     site = sysconfig.get_paths()["purelib"]

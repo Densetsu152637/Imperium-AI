@@ -1,5 +1,5 @@
 //! The Imperium Cloud model catalogue and the picker's add, through the daemon, against the fake
-//! gateway (cloud plan 1.3 and stage C4).
+//! gateway.
 //!
 //! The built-in host is process-wide (`cloud_host::set_test_default`), so the tests here run one
 //! at a time.

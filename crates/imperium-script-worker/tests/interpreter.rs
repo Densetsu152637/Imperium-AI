@@ -64,7 +64,7 @@ async fn a_failed_call_raises_in_the_program_and_can_be_caught() {
     assert_eq!(prints, "caught the user denied this\n");
 }
 
-/// Goal 1 of the plan: files, environment, sockets, processes and modules are not there.
+/// Files, environment, sockets, processes and modules are not there.
 #[tokio::test]
 async fn capabilities_are_denied() {
     let snippets = [
@@ -87,7 +87,7 @@ async fn capabilities_are_denied() {
     }
 }
 
-/// A2: `eval` and `exec` exist inside Monty (stage 1a), so a program that names them is refused
+/// `eval` and `exec` exist inside Monty, so a program that names them is refused
 /// before any worker starts. Hygiene, not a boundary: the slot count shows no worker ran.
 #[tokio::test]
 async fn programs_that_name_eval_or_exec_are_refused_before_a_worker_starts() {
@@ -119,7 +119,7 @@ async fn programs_that_name_eval_or_exec_are_refused_before_a_worker_starts() {
     assert_eq!(outcome.prints, "eval and exec\n");
 }
 
-/// The stage 1a review: `answer` clears a deadline that a cancelled `next_until` left behind, so a
+/// `answer` clears a deadline that a cancelled `next_until` left behind, so a
 /// large answer is not cut off by it. The answer here is larger than a pipe's buffer, so with the
 /// stale deadline it could not be written in time and the program would end as crashed.
 #[tokio::test]
@@ -178,7 +178,7 @@ async fn a_huge_allocation_ends_on_the_memory_budget() {
     );
 }
 
-/// N1: the driver, not the worker, ends a program that never stops making requests.
+/// The driver, not the worker, ends a program that never stops making requests.
 #[tokio::test]
 async fn suspension_loops_are_stopped_by_the_driver() {
     let mut limits = quick_limits();
@@ -266,7 +266,7 @@ async fn run_ok(launcher: &imperium_script::Launcher) -> String {
         .prints
 }
 
-/// F8: the host may hold a call far longer than `request_timeout`; the worker is not timed then.
+/// The host may hold a call far longer than `request_timeout`; the worker is not timed then.
 #[tokio::test]
 async fn a_held_call_outlives_the_request_timeout() {
     let mut limits = quick_limits();

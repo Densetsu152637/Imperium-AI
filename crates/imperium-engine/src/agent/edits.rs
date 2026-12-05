@@ -1,4 +1,4 @@
-//! A variant's tool edits on the root agent (docs/plans/reactive-tools.md, R7): drops leave the
+//! A variant's tool edits on the root agent: drops leave the
 //! universe, renames and descriptions are applied where a request is built and reversed where a
 //! reply arrives (`crate::tool_edits`), and an evaluation's watcher is told what the root was
 //! offered and reached.

@@ -1,4 +1,4 @@
-//! The Linux per-terminal supervisor (decision D5 of `docs/plans/terminal-file-panes.md`).
+//! The Linux per-terminal supervisor.
 //!
 //! The PTY's child is the daemon's own executable re-run as
 //! `imperium-core pty-supervisor --daemon <pid>:<start time> -- <shell> <args>`. The supervisor
@@ -559,7 +559,7 @@ fn live_descendants(root: i32) -> Vec<Target> {
 
 /// Signals `target` if it is still the process the walk saw.
 ///
-/// Pid reuse between the walk and the signal (the plan's stage note 4) is closed, not accepted:
+/// Pid reuse between the walk and the signal is closed, not accepted:
 /// a pidfd is opened for whatever holds the pid now, the start time is read again, and the
 /// signal goes through the pidfd only if the start time is the one the walk recorded. A process
 /// that ended and whose pid was reused has a later start time, and an open pidfd cannot follow

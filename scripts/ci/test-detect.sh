@@ -94,8 +94,8 @@ changes() {
 }
 git add -A
 git commit -qm sidecars
-changes "docs and markdown only" false pull_request docs/a.md docs/plans/b.md README.md
-changes "root markdown and a nested docs markdown" false pull_request CONTRIBUTING.md docs/plans/deep/c.md
+changes "docs and markdown only" false pull_request docs/a.md docs/guides/b.md README.md
+changes "root markdown and a nested docs markdown" false pull_request CONTRIBUTING.md docs/guides/deep/c.md
 changes "a licence and an issue template" false pull_request LICENSE LICENSE-MIT .github/ISSUE_TEMPLATE/bug.yml
 changes "a non-markdown file under docs" false pull_request docs/diagram.svg
 changes "docs only in a merge group" false merge_group docs/a.md

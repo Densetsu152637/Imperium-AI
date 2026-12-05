@@ -19,7 +19,7 @@ use imperium_protocol::methods::{EnvironmentCreateParams, EnvironmentInfo};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
-const SOURCE: &str = "docs/12-roadmap.md#next";
+const SOURCE: &str = "docs/backlog.md#next";
 const BRIEF: &str = "Start the next unfinished item of the roadmap and improve my timeline";
 
 fn sse(chunk: Value) -> String {
@@ -95,7 +95,7 @@ async fn fake_model(log: Log, hold: Hold) -> String {
                     // Reads a file the user's rules ask about, so the review waits on an approval
                     // nobody answers.
                     match tools_since {
-                        0 => call_body("read_file", json!({"path": "docs/12-roadmap.md"})),
+                        0 => call_body("read_file", json!({"path": "docs/backlog.md"})),
                         _ => text_body("Read it."),
                     }
                 } else if said.starts_with("Initiative review for the environment")
@@ -283,7 +283,7 @@ async fn fixture(mode: Initiative, extra: &str) -> Fixture {
     // The files the agents cite as their sources.
     std::fs::create_dir_all(folder.path().join("docs")).unwrap();
     std::fs::write(
-        folder.path().join("docs/12-roadmap.md"),
+        folder.path().join("docs/backlog.md"),
         "# Roadmap\n## next\nImprove the timeline.\n",
     )
     .unwrap();
@@ -1657,7 +1657,7 @@ async fn a_review_cannot_write_run_or_reach_out_even_where_the_rules_allow_it() 
 async fn a_source_that_is_not_in_the_environment_is_refused_for_a_suggestion_too() {
     let fixture = fixture(Initiative::Suggest, "").await;
     // The fake suggests with the roadmap as its source; remove the file and it is refused.
-    std::fs::remove_file(fixture._folder.path().join("docs/12-roadmap.md")).unwrap();
+    std::fs::remove_file(fixture._folder.path().join("docs/backlog.md")).unwrap();
     fixture.daemon.initiative_tick().await;
     let state = initiative_state(&fixture, &fixture.agent.id);
     assert!(

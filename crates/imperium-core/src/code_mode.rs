@@ -1,4 +1,4 @@
-//! The daemon's part of code mode's confinement (docs/plans/code-mode.md, C1 "Windows").
+//! The daemon's part of code mode's confinement.
 //!
 //! On Windows the worker runs at Low integrity, so everything Imperium keeps must carry a Medium
 //! `NO_READ_UP` label a Low process cannot read past. The label is inherited, so files and
@@ -11,7 +11,7 @@
 //! time, so it happens only for code mode: [`enable`] when code mode is on at start or is turned
 //! on, and [`follow_move`] after the working folders move, only once code mode was enabled in this
 //! daemon. A daemon that never uses code mode never labels anything. Nothing calls [`enable`]
-//! until stage 2 adds `harness.code_mode` (plan stage 2).
+//! until `harness.code_mode` exists.
 
 use std::{
     path::{Path, PathBuf},

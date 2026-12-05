@@ -2,7 +2,7 @@
 // drive them without a window (test/cloudCatalogue.test.ts). The daemon fetches and caches the
 // catalogue (`cloud.catalogue`, only while signed in) and writes the model-table row (`cloud.add_model`,
 // the user's own call); nothing here formats an amount: every price is the daemon's own string, with
-// "A$" or "US$", never a bare dollar sign (cloud plan 1.4).
+// "A$" or "US$", never a bare dollar sign.
 
 import type { CloudAddModelResult, CloudCatalogueModel, CloudCatalogueResult, CloudRoutePolicy } from "@imperium/protocol";
 

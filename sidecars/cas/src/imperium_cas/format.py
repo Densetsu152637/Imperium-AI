@@ -1,7 +1,7 @@
-"""A tool's value as D6's result: plain text, LaTeX and a kind (worker side).
+"""A tool's value as a result: plain text, LaTeX and a kind (worker side).
 
-The text is SymPy's `sstr` with `**` written `^`, and matrices and lists written as D1's nested
-lists (`[[1, 2], [3, 4]]`), so an expression, number or matrix result parses back in D1's
+The text is SymPy's `sstr` with `**` written `^`, and matrices and lists written as nested
+lists (`[[1, 2], [3, 4]]`), so an expression, number or matrix result parses back in the input
 language (`tests/test_roundtrip.py`). Sets print in SymPy's own sorted order, and everything a
 tool lists itself (eigenvalues, factors, points) is sorted by `default_sort_key` or by name, so
 a result never depends on the worker's hash seed (`-I` ignores `PYTHONHASHSEED`).

@@ -1,6 +1,6 @@
 //! Imperium Cloud on this computer: sign-in and sign-out, where the device key is kept, the
 //! account's status, usage and security notices, the local caps' record, and the portal's
-//! top-up page (docs/plans/imperium-cloud.md, 1.2 and stage C3).
+//! top-up page.
 //!
 //! - **Sign-in** ([`sign_in`]) is the OAuth authorization-code flow with PKCE `S256` and an RFC
 //!   8252 loopback redirect (the authorization page opens in the **system browser**, never the
@@ -63,7 +63,7 @@ const NOTICE_INTERVAL: Duration = Duration::from_secs(300);
 /// The first wait before a queued revocation is tried again; it doubles up to the maximum.
 const REVOKE_RETRY_FIRST: Duration = Duration::from_secs(30);
 const REVOKE_RETRY_MAX: Duration = Duration::from_secs(900);
-/// The web portal (cloud plan O15 names the domain; this reserved name resolves nowhere).
+/// The web portal (a reserved name that resolves nowhere).
 pub(crate) const PORTAL_URL: &str = "https://account.imperium-cloud.invalid";
 /// What a caller is told when it is not signed in.
 const NOT_SIGNED_IN: &str = "this computer is not signed in to Imperium Cloud: run `imperium \
@@ -451,7 +451,7 @@ pub(crate) fn limits(state: &DaemonState) -> CloudLimits {
 }
 
 /// Whether `next` raises any cap of `current`: a larger amount, a cap removed, or the local API
-/// allowed. A call that raises one is a raise as a whole (cloud plan 1.5).
+/// allowed. A call that raises one is a raise as a whole.
 pub(crate) fn raises(current: &CloudLimits, next: &CloudLimits) -> bool {
     let looser = |now: Option<i64>, then: Option<i64>| match (now, then) {
         (Some(_), None) => true,
@@ -465,7 +465,7 @@ pub(crate) fn raises(current: &CloudLimits, next: &CloudLimits) -> bool {
 }
 
 /// `cloud.set_limits`, after its gate: records `next`. Enforcing the caps (and signing the file)
-/// is stage C5's.
+/// is not built yet.
 pub(crate) fn set_limits(state: &DaemonState, next: &CloudLimits) -> Result<(), ErrorObject> {
     for amount in [next.per_session_micro, next.daily_micro, next.monthly_micro]
         .into_iter()

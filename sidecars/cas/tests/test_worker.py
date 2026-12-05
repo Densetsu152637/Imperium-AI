@@ -112,7 +112,7 @@ def test_one_call_in_one_reply_out_then_exit():
     assert proc.wait(WORKER_TIMEOUT) == worker.EXIT_OK
     proc.stdout.close()
     proc.stderr.close()
-    assert ready["pid"] == proc.pid  # spawned with the base interpreter (plan D3)
+    assert ready["pid"] == proc.pid  # spawned with the base interpreter
     assert ready["ready"] and ready["limits"] == {"--cpu-seconds": 15, "--memory-mib": 1024}
     assert ready["audit_hook"] is True  # installed before the request is read
     assert reply == {"ok": True, "text": "x**2 + 2*x"}

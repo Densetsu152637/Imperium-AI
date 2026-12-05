@@ -1,6 +1,5 @@
 //! The model catalogue: `GET /v1/models` fetched while signed in, cached in
-//! `<data>/cloud/catalogue.json`, and the add of one of its models to the model table
-//! (docs/plans/imperium-cloud.md, 1.3 and stage C4).
+//! `<data>/cloud/catalogue.json`, and the add of one of its models to the model table.
 //!
 //! - **Fetching.** Only while signed in: signed out, nothing is asked of the gateway and the
 //!   answer is empty. A caller that has just opened the Models panel or the picker passes

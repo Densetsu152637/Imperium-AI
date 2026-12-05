@@ -1,4 +1,4 @@
-"""The front's Landlock execute rule (plan D4, R2-3), applied before anything else runs.
+"""The front's Landlock execute rule, applied before anything else runs.
 
 `imperium_cas.__main__` calls `confine()` as its first statement, before any other import and
 before stdin is read. On Linux with Landlock (ABI 1 or later) the ruleset handles
@@ -10,7 +10,7 @@ inherit the ruleset.
 What this does and does not do: it blocks a direct `execve` of a shell or anything else in
 `/usr/bin`. It does not cover the ELF loader itself: `ld.so <binary>` maps and runs any ELF file
 the process can read, without an `execve` of that file. So this rule is defence in depth; the
-boundary on Linux is the `bwrap` profile (plan D4, stage 4), which binds only the environment
+boundary on Linux is the `bwrap` profile, which binds only the environment
 root and the system library folders.
 
 - Landlock present but the ruleset fails: exit with `FAILED` before stdin is read.

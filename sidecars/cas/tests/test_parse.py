@@ -106,7 +106,7 @@ def test_constants_symbols_and_functions():
     assert d("atan2(y, x)") == "(atan2 y x)"
     assert d("log(8, 2)") == "(log 8 2)"
     assert d("Max(1, 2, 3)") == "(Max 1 2 3)"
-    # A table name with no "(" is a symbol (plan D1: "any other identifier is a Symbol").
+    # A table name with no "(" is a symbol.
     assert d("sin") == "sin"
     assert d("re+im") == "(+ re im)"
 
