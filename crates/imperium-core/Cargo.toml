@@ -14,6 +14,9 @@ base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 constant_time_eq = "0.6.1"
 futures-util = "0.3.34"
+# The TLS listener (`tls_listener.rs`): hyper-util serves axum's router over the accepted stream.
+hyper = { version = "1.12.0", default-features = false }
+hyper-util = { version = "0.1.21", features = ["tokio", "server-auto", "service"] }
 getrandom = "0.4.3"
 imperium-api = { version = "0.2.0", path = "../imperium-api" }
 imperium-automation = { version = "0.2.0", path = "../imperium-automation" }
@@ -39,14 +42,20 @@ imperium-tools = { version = "0.2.0", path = "../imperium-tools" }
 imperium-web = { version = "0.2.0", path = "../imperium-web" }
 imperium-workflow = { version = "0.2.0", path = "../imperium-workflow" }
 notify-rust = "4.18.2"
+# The self-signed certificate of the TLS listener (`tls_listener.rs`); aws-lc-rs is the provider
+# rustls and reqwest already use.
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
 reqwest = { version = "0.13.5", features = ["json", "stream"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = "1.0.229"
 serde_json = "1.0.154"
 similar = "2.7.0"
 sha2 = "0.11.1"
 sysinfo = { version = "0.38.4", default-features = false, features = ["system"] }
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tower-service = "0.3.3"
 toml = "1.2.1"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
@@ -112,5 +121,5 @@ imperium-github = { path = "../imperium-github", features = ["test-host"] }
 imperium-github-fake = { path = "../imperium-github-fake" }
 imperium-tools = { path = "../imperium-tools", features = ["test-support"] }
 tempfile = "3.27.0"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "test-util"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "test-util"] }
 tokio-tungstenite = "0.30.0"

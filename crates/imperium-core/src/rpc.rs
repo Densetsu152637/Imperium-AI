@@ -1883,6 +1883,7 @@ mod tests {
         let mut user = handshaken().as_desktop_app_for_tests();
         let paired = result(user.handle_text(&request(2, PhonePair::NAME, json!({}))));
         assert!(paired["pairing"]["code"].is_string(), "{paired}");
+        assert!(paired["fingerprint"].is_null(), "no TLS here: {paired}");
         let listed = result(user.handle_text(&request(3, PhoneDevices::NAME, json!({}))));
         assert_eq!(listed["devices"], json!([]));
     }
