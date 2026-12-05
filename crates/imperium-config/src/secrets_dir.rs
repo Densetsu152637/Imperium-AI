@@ -403,12 +403,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_fifo_and_a_folder_are_refused_without_blocking() {
-        use std::os::unix::ffi::OsStrExt;
         let (dir, store) = store_with(&[]);
-        let fifo = dir.path().join("pipe");
-        let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        // SAFETY: `path` is a valid NUL-terminated string.
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        // The workspace forbids `unsafe`, so the FIFO is made by the `mkfifo` command.
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.path().join("pipe"))
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success());
         std::fs::create_dir(dir.path().join("folder")).unwrap();
         for special in ["pipe", "folder"] {
             let error = store.load(&name(special)).unwrap_err();
