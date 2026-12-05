@@ -66,7 +66,7 @@ pub(crate) fn unavailable_on_server(feature: &'static str) -> ErrorObject {
              the desktop app on its own machine may drive it"
         }
         f::MCP_LOGIN => {
-            "signing in to an MCP server (mcp.login) is unavailable on a server (daemon.server):              its tokens need a writable store and its redirect cannot reach a browser elsewhere;              a remote MCP server that takes a static token gets it as a Docker secret, named in              `bearer_secret` or `secret_env`"
+            "signing in to an MCP server (mcp.login) is unavailable on a server (daemon.server): its tokens need a writable store and its redirect cannot reach a browser elsewhere; a remote MCP server that takes a static token gets it as a Docker secret, named in `bearer_secret` or `secret_env`"
         }
         f::CONTAINER_TIER => imperium_config::CONTAINER_TIER_ON_SERVER,
         f::CLOUD_SIGN_IN => {

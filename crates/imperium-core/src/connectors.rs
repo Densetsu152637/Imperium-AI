@@ -693,7 +693,11 @@ pub(crate) fn remove(
             tracing::warn!(server = %params.name, %error, "could not delete a connector's sign-in");
         }
     }
-    if params.forget_secrets {
+    if params.forget_secrets && state.secrets().read_only() {
+        // Docker secrets are the stack's files, not the daemon's: the server is removed from the
+        // config and its secret files are left for the operator to remove.
+        tracing::info!(server = %params.name, "the removed server's secrets are Docker secrets and were left in place");
+    } else if params.forget_secrets {
         for reference in secrets {
             if let Err(error) = state.secrets().delete(&reference.secret) {
                 tracing::warn!(secret = %reference.secret, %error, "could not delete a connector's secret");

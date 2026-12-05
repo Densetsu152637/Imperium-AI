@@ -84,23 +84,30 @@ impl DirectorySecrets {
         }
     }
 
-    #[cfg(not(unix))]
+    /// One open, no check first: `FILE_FLAG_OPEN_REPARSE_POINT` opens a symbolic link or a
+    /// junction itself instead of following it, and [`DirectorySecrets::read`] then refuses the
+    /// handle when it is one (a check before the open could be swapped for a link in between).
+    #[cfg(windows)]
     fn open(&self, name: &SecretName) -> Result<Option<std::fs::File>, SecretError> {
-        let path = self.path_of(name);
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(Self::unusable(name, "it is a symbolic link"));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(Self::unusable(
-                    name,
-                    format!("it could not be opened ({})", error.kind()),
-                ));
-            }
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(self.path_of(name));
+        match opened {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(Self::unusable(
+                name,
+                format!("it could not be opened ({})", error.kind()),
+            )),
         }
-        match std::fs::File::open(&path) {
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn open(&self, name: &SecretName) -> Result<Option<std::fs::File>, SecretError> {
+        match std::fs::File::open(self.path_of(name)) {
             Ok(file) => Ok(Some(file)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(Self::unusable(
@@ -114,12 +121,22 @@ impl DirectorySecrets {
     /// the file is a link or not a regular file, over 64 KiB, not UTF-8 or unreadable. One
     /// trailing newline is removed.
     pub fn read(&self, name: &SecretName) -> Result<Option<String>, SecretError> {
+        if cfg!(windows) && is_reserved_device_name(name.as_str()) {
+            return Err(Self::unusable(
+                name,
+                "its name is a reserved device name on Windows",
+            ));
+        }
         let Some(file) = self.open(name)? else {
             return Ok(None);
         };
         let meta = file.metadata().map_err(|error| {
             Self::unusable(name, format!("it could not be read ({})", error.kind()))
         })?;
+        // A link or junction opened as itself (Windows); on Unix `O_NOFOLLOW` never yields one.
+        if meta.file_type().is_symlink() {
+            return Err(Self::unusable(name, "it is a symbolic link"));
+        }
         if !meta.is_file() {
             return Err(Self::unusable(name, "it is not a regular file"));
         }
@@ -176,6 +193,16 @@ impl DirectorySecrets {
     fn warn_if_loose(&self, _: &SecretName, _: &std::fs::Metadata) {
         let _ = &self.warned;
     }
+}
+
+/// Whether `name` is a Windows device name (`con`, `nul`, `prn`, `aux`, `com1`-`com9`,
+/// `lpt1`-`lpt9`), alone or with an extension: opening it would reach a device, not a file.
+fn is_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
+    matches!(stem.as_str(), "con" | "nul" | "prn" | "aux")
+        || (stem.len() == 4
+            && (stem.starts_with("com") || stem.starts_with("lpt"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
 }
 
 impl Sealed for DirectorySecrets {}
@@ -293,6 +320,65 @@ mod tests {
                 matches!(bad.parse::<SecretName>(), Err(SecretError::InvalidName(_))),
                 "{bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn reserved_windows_device_names_are_recognised() {
+        for reserved in [
+            "con", "nul", "prn", "aux", "com1", "lpt9", "con.txt", "nul.key", "com3.x.y",
+        ] {
+            assert!(is_reserved_device_name(reserved), "{reserved}");
+        }
+        for fine in [
+            "console",
+            "com0",
+            "com10",
+            "lpt",
+            "api-key",
+            "x.con",
+            "auxiliary",
+        ] {
+            assert!(!is_reserved_device_name(fine), "{fine}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_reserved_names_links_and_junctions_even_when_swapped_in() {
+        let (dir, store) = store_with(&[("real", b"the-real-secret"), ("key", b"first")]);
+        // A reserved name is refused before any open (it would reach a device).
+        for reserved in ["con", "nul", "com1", "aux.txt"] {
+            let error = store.load(&name(reserved)).unwrap_err();
+            assert!(
+                error.to_string().contains("reserved"),
+                "{reserved}: {error}"
+            );
+        }
+        assert_eq!(store.load(&name("key")).unwrap().as_deref(), Some("first"));
+
+        // A junction swapped in for the file after the store was made.
+        let target = dir.path().join("target-dir");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::remove_file(dir.path().join("key")).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(dir.path().join("key"))
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let error = store.load(&name("key")).unwrap_err();
+        assert!(matches!(error, SecretError::Unusable { .. }), "{error}");
+
+        // A symbolic link swapped in (needs the privilege to make one; skipped without it).
+        std::fs::remove_dir(dir.path().join("key")).unwrap();
+        if std::os::windows::fs::symlink_file(dir.path().join("real"), dir.path().join("key"))
+            .is_ok()
+        {
+            let error = store.load(&name("key")).unwrap_err();
+            assert!(error.to_string().contains("symbolic link"), "{error}");
+            assert!(!error.to_string().contains("the-real-secret"), "{error}");
         }
     }
 

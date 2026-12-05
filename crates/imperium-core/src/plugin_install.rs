@@ -1230,7 +1230,7 @@ pub(crate) async fn uninstall(
                 // Docker secrets are the stack's, not the daemon's: the plugin is uninstalled and
                 // its secret files stay where the operator put them.
                 notes.push(
-                    "the plugin's secrets were left: they are Docker secrets, so remove their                      files from the stack's secrets yourself"
+                    "the plugin's secrets were left: they are Docker secrets, so remove their files from the stack's secrets yourself"
                         .to_string(),
                 );
             } else if params.delete_secrets {

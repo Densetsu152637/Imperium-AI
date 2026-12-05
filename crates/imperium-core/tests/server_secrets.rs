@@ -38,6 +38,7 @@ fn server(secrets: &Path) -> (Arc<DaemonState>, tempfile::TempDir) {
         None,
         Arc::new(DirectorySecrets::new(secrets)),
     );
+    state.migrate_plugins();
     (state, home)
 }
 
@@ -227,4 +228,171 @@ fn the_api_token_is_the_docker_secret_file_and_a_missing_one_leaves_the_api_off(
         std::fs::read_to_string(secrets.path().join("api.openai-token")).unwrap(),
         "imp-from-docker\n"
     );
+}
+
+/// A folder marketplace `mk` with one plugin `keyed` whose server needs `${API_KEY}`.
+fn marketplace(dir: &Path) {
+    let write = |path: &str, text: &str| {
+        let file = dir.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    write(
+        ".claude-plugin/marketplace.json",
+        &json!({"name": "mk", "owner": {"name": "Owner"},
+                "plugins": [{"name": "keyed", "source": "./keyed"}]})
+        .to_string(),
+    );
+    write("keyed/.claude-plugin/plugin.json", r#"{"name": "keyed"}"#);
+    write(
+        "keyed/.mcp.json",
+        &json!({"mcpServers": {"api": {"command": "echo", "env": {"TOKEN": "${API_KEY}"}}}})
+            .to_string(),
+    );
+}
+
+/// Installs `keyed@mk` through the protocol.
+async fn install_keyed(connection: &mut Connection, market: &Path) {
+    let added = call(
+        connection,
+        "plugins.marketplace_add",
+        json!({"source": market.display().to_string()}),
+    )
+    .await;
+    assert!(matches!(added.outcome, Outcome::Result(_)), "{added:?}");
+    let preview = call(connection, "plugins.inspect", json!({"id": "keyed@mk"})).await;
+    let Outcome::Result(preview) = preview.outcome else {
+        panic!("inspect failed: {preview:?}");
+    };
+    let installed = call(
+        connection,
+        "plugins.install",
+        json!({"id": "keyed@mk", "sha256": preview["sha256"]}),
+    )
+    .await;
+    assert!(
+        matches!(installed.outcome, Outcome::Result(_)),
+        "{installed:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_plugins_secret_cannot_be_saved_or_deleted_and_uninstalling_leaves_it() {
+    let secrets = tempfile::tempdir().unwrap();
+    std::fs::write(
+        secrets.path().join("plugin.keyed.api_key"),
+        "from-docker
+",
+    )
+    .unwrap();
+    let market = tempfile::tempdir().unwrap();
+    marketplace(market.path());
+    let (state, home) = server(secrets.path());
+    let mut connection = connect(&state).await;
+    install_keyed(&mut connection, market.path()).await;
+    let docker_before = files(secrets.path());
+
+    refused_write(
+        call(
+            &mut connection,
+            "plugins.set_secret",
+            json!({"name": "keyed", "variable": "API_KEY", "value": VALUE}),
+        )
+        .await,
+        "plugin.keyed.api_key",
+    );
+    refused_write(
+        call(
+            &mut connection,
+            "plugins.delete_secret",
+            json!({"name": "keyed", "variable": "API_KEY"}),
+        )
+        .await,
+        "plugin.keyed.api_key",
+    );
+
+    let removed = call(
+        &mut connection,
+        "plugins.uninstall",
+        json!({"name": "keyed", "delete_secrets": true}),
+    )
+    .await;
+    let Outcome::Result(removed) = removed.outcome else {
+        panic!("uninstall failed: {removed:?}");
+    };
+    let notes = removed["notes"].to_string();
+    assert!(notes.contains("were left"), "{notes}");
+    assert!(!notes.contains(VALUE), "{notes}");
+
+    // The Docker secret is untouched and the value reached no file under the home.
+    assert_eq!(files(secrets.path()), docker_before);
+    for (path, bytes) in files(home.path()) {
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains(VALUE),
+            "{path} holds the value"
+        );
+    }
+}
+
+/// Without server mode but over the directory store, a caller that is not the user gets only
+/// `-32010` from every secret write, and nothing is written anywhere.
+#[tokio::test]
+async fn a_non_server_daemon_over_docker_secrets_answers_secret_writes_with_32010_alone() {
+    let secrets = tempfile::tempdir().unwrap();
+    std::fs::write(
+        secrets.path().join("api.openai-token"),
+        "imp-from-docker
+",
+    )
+    .unwrap();
+    let market = tempfile::tempdir().unwrap();
+    marketplace(market.path());
+    let home = tempfile::tempdir().unwrap();
+    let mut off_server = settings();
+    off_server.daemon.server = false;
+    let state = DaemonState::with_secrets(
+        Paths::under(home.path()),
+        off_server,
+        None,
+        Arc::new(DirectorySecrets::new(secrets.path())),
+    );
+    state.migrate_plugins();
+    let mut connection = connect(&state).await;
+    install_keyed(&mut connection, market.path()).await;
+    let before = (files(home.path()), files(secrets.path()));
+
+    refused_write(
+        call(
+            &mut connection,
+            "plugins.set_secret",
+            json!({"name": "keyed", "variable": "API_KEY", "value": VALUE}),
+        )
+        .await,
+        "plugin.keyed.api_key",
+    );
+    refused_write(
+        call(
+            &mut connection,
+            "plugins.delete_secret",
+            json!({"name": "keyed", "variable": "API_KEY"}),
+        )
+        .await,
+        "plugin.keyed.api_key",
+    );
+    refused_write(
+        call(&mut connection, "api.token", json!({"rotate": true})).await,
+        "api.openai-token",
+    );
+    refused_write(
+        call(
+            &mut connection,
+            "mcp.save",
+            json!({"name": "mine", "create": true,
+                   "config": {"url": "https://example.com/mcp", "bearer_secret": "mcp.mine.token"},
+                   "secrets": {"mcp.mine.token": VALUE}}),
+        )
+        .await,
+        "mcp.mine.token",
+    );
+    assert_eq!((files(home.path()), files(secrets.path())), before);
 }

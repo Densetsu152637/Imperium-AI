@@ -389,8 +389,11 @@ settings layers, and the app settings file is ignored for them with a warning. T
 offered by `config.set`.
 
 - **Reading.** The name is validated as for every secret, so it cannot leave the folder. The file
-  must be a regular file (opened without following a symbolic link, so a link, a FIFO or a folder
-  is refused), at most 64 KiB, UTF-8; one trailing newline is removed; an empty file is "not
+  must be a regular file, opened in one step without following a link (`O_NOFOLLOW` on Unix,
+  `FILE_FLAG_OPEN_REPARSE_POINT` and a check of the opened handle on Windows, so a symbolic link
+  or junction swapped in is refused), so a link, a FIFO or a folder is refused; Windows device
+  names (`con`, `nul`, `prn`, `aux`, `com1`-`com9`, `lpt1`-`lpt9`, with or without an extension)
+  are refused as names on Windows. The file is at most 64 KiB, UTF-8; one trailing newline is removed; an empty file is "not
   stored". It is read at each load, so replacing a file and restarting the stack is enough. There
   is no fallback: a name with no file is not stored, never looked up in a keychain or
   `secrets.enc`. Errors and logs name the secret and never its content, and the folder is never
@@ -403,7 +406,9 @@ offered by `config.set`.
   `plugins.delete_secret`, `mcp.save` and `mcp.install` with secret values, `models.add_endpoint`
   with an API key, `api.token` with `rotate`, and `imperium secret set` and `delete` (which
   follow the daemon's `secrets.backend` record, `directory`, and fail before reading a value).
-  `plugins.uninstall` with `delete_secrets` uninstalls and says the secrets were left.
+  `plugins.uninstall` with `delete_secrets` uninstalls and says the secrets were left;
+  `mcp.remove` with `forget_secrets` removes the connector from the config and leaves its secret
+  files (the daemon logs that it did).
   `mcp.login` is `-32010` (`feature: "mcp_login"`) on a server or over this store, and
   `mcp.logout` has nothing to remove. A remote MCP server that takes a static token gets it from
   a file through `bearer_secret` or `secret_env`.

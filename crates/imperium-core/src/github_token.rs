@@ -112,7 +112,7 @@ impl TokenSource for SecretToken {
             match self.secrets.load(&name) {
                 Ok(Some(value)) if !value.trim().is_empty() => Ok(Secret::new(value.trim())),
                 Ok(_) => Err(format!(
-                    "no GitHub token: add the secret `{GITHUB_TOKEN_SECRET}` (on a server, the                      Docker secret file of that name) and restart"
+                    "no GitHub token: add the secret `{GITHUB_TOKEN_SECRET}` (on a server, the Docker secret file of that name) and restart"
                 )),
                 // `SecretError`'s text names the secret and the reason, never the content.
                 Err(error) => Err(format!("could not read the GitHub token: {error}")),
