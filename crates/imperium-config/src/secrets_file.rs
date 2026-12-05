@@ -1549,4 +1549,70 @@ mod tests {
         assert!(auto.delete(&name("a")).unwrap());
         assert_eq!(auto.load(&name("a")).unwrap(), None);
     }
+
+    // Written by the code before argon2 0.6 and chacha20poly1305 0.11 (experimental at f8b01894),
+    // holding the secret `alpha` = "first value". A secrets file made by an earlier build has to
+    // keep opening after the dependency bump.
+    const OLD_PASSPHRASE_FILE: &str = r#"{
+  "version": 1,
+  "kdf": {
+    "kind": "argon2id",
+    "salt": "6ACETbmjn95KEAHi0bYl2g==",
+    "memory_kib": 8192,
+    "iterations": 1,
+    "lanes": 1
+  },
+  "nonce": "7tpxxz4otxxi3CikV1W7/Kjs//BagHNl",
+  "ciphertext": "s9mlicmgsyrMDfWr4sAr5cctlMew/4Kvr/ETJ6SRVH7PGz74phus"
+}"#;
+    const OLD_KEY_FILE: &str = r#"{
+  "version": 1,
+  "kdf": {
+    "kind": "keyfile"
+  },
+  "nonce": "EE//c0uEMI4TpBDneFFkcxD1o6eXAS8/",
+  "ciphertext": "tUR7dmHz0X7Q7Oj3dRYVdWLD8H858u0nZzcoRVnDXSpp8JSOJu4T"
+}"#;
+
+    #[test]
+    fn a_passphrase_file_made_before_the_dependency_bump_still_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        write_private(
+            &dir.path().join("secrets.enc"),
+            OLD_PASSPHRASE_FILE.as_bytes(),
+        );
+        let store = passphrase_store(dir.path(), "fixture passphrase");
+        assert_eq!(
+            store.load(&name("alpha")).unwrap().as_deref(),
+            Some("first value")
+        );
+        let error = passphrase_store(dir.path(), "wrong")
+            .load(&name("alpha"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("wrong passphrase"), "{error}");
+    }
+
+    #[test]
+    fn a_key_file_secret_file_made_before_the_dependency_bump_still_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        write_private(&dir.path().join("secrets.key"), &[7u8; KEY_LEN]);
+        write_private(&dir.path().join("secrets.enc"), OLD_KEY_FILE.as_bytes());
+        assert_eq!(
+            key_file_store(dir.path())
+                .load(&name("alpha"))
+                .unwrap()
+                .as_deref(),
+            Some("first value")
+        );
+    }
+
+    fn write_private(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
 }
