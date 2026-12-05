@@ -14,3 +14,8 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# The bundled SQLite behind the lookup packs is C: at opt-level 0 its test packs take minutes to
+# index and the latency bounds measured on them would not mean anything.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
