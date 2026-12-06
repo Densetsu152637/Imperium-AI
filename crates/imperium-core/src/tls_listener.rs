@@ -4,18 +4,20 @@
 //! The module knows nothing about phones or any other service. A caller opens a [`TlsServer`]
 //! (the certificate and key under a folder it names), shows the user [`TlsServer::fingerprint`] so
 //! they can compare it with what the browser reports before accepting the certificate warning,
-//! and hands a bound `TcpListener` to [`serve`]. Only HTTP/1.1 over TLS 1.2 or 1.3 is offered
-//! (ALPN `http/1.1`), which is what WebSocket upgrades need; a plain-HTTP client fails the
-//! handshake and is never answered. A client that goes silent after the handshake, or between
-//! requests, is dropped after [`Limits::header_read_timeout`], and one connection may not stay
-//! at HTTP for longer than [`Limits::connection_lifetime`] (a WebSocket upgrade leaves the HTTP
-//! connection, so a long-lived socket is not cut by it).
+//! gives a client that pins the key [`TlsServer::spki_sha256`], and hands a bound `TcpListener`
+//! to [`serve`]. Only HTTP/1.1 over TLS 1.3 is offered (ALPN `http/1.1`), which is what
+//! WebSocket upgrades need; a TLS 1.2 client and a plain-HTTP client fail the handshake and are
+//! never answered. A client that goes silent after the handshake, or between requests, is
+//! dropped after [`Limits::header_read_timeout`], and one connection may not stay at HTTP for
+//! longer than [`Limits::connection_lifetime`] (a WebSocket upgrade leaves the HTTP connection,
+//! so a long-lived socket is not cut by it).
 //!
-//! The certificate is ECDSA P-256, valid for a year. It is made again only when it is older than
-//! [`MAX_AGE`], when its files do not load, or on request ([`TlsServer::regenerate`]); a change
-//! in the names it should cover is reported ([`TlsServer::names_changed`]) but never replaces a
-//! certificate the user has already accepted. The key is readable by its owner only: mode 0600
-//! on Unix, and on Windows a protected DACL with one entry for the current user.
+//! The certificate is ECDSA P-256, valid for a year. It is made again when it is older than
+//! [`MAX_AGE`], when the names it should cover change ([`TlsServer::names_changed`]), or when
+//! its file does not load; each time with the key it already has, so the SHA-256 of its
+//! SubjectPublicKeyInfo, which a client pins, stays the same. Only [`TlsServer::regenerate`]
+//! makes a new key (and a key file that does not load). The key is readable by its owner only:
+//! mode 0600 on Unix, and on Windows a protected DACL with one entry for the current user.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -105,6 +107,7 @@ pub struct TlsServer {
 struct Current {
     acceptor: TlsAcceptor,
     fingerprint: String,
+    spki_sha256: String,
 }
 
 impl std::fmt::Debug for TlsServer {
@@ -117,18 +120,19 @@ impl std::fmt::Debug for TlsServer {
 }
 
 impl TlsServer {
-    /// Opens the certificate under `dir`, making one when there is none, when it is old, or when
-    /// it does not load. `names` (host names and IP addresses, `localhost` and the like) are what
-    /// a new certificate covers; an existing one is kept even when they differ from what it
-    /// covers, and [`TlsServer::names_changed`] says so.
+    /// Opens the certificate under `dir`, making one when there is none, when it is old, when
+    /// `names` (host names and IP addresses, `localhost` and the like) differ from what it
+    /// covers, or when it does not load. A certificate made here keeps the key already on disk
+    /// when that key loads, so its [`TlsServer::spki_sha256`] does not change.
     pub fn open(dir: impl Into<PathBuf>, names: Vec<String>) -> Result<Self, TlsError> {
         let dir = dir.into();
         let mut names = names;
         names.sort();
         names.dedup();
         let (current, names_changed) = match load(&dir) {
-            Some((current, covered)) => (current, covered != names),
-            None => (generate(&dir, &names)?, false),
+            Some((current, covered)) if covered == names => (current, false),
+            Some(_) => (generate(&dir, &names, kept_key(&dir))?, true),
+            None => (generate(&dir, &names, kept_key(&dir))?, false),
         };
         Ok(TlsServer {
             dir,
@@ -138,22 +142,31 @@ impl TlsServer {
         })
     }
 
-    /// Whether the certificate kept from an earlier run covers other names than the ones this
-    /// server was opened with. It is still served: only [`TlsServer::regenerate`] replaces it.
+    /// Whether the certificate kept from an earlier run covered other names than the ones this
+    /// server was opened with, so a new one was made for them with the same key.
     pub fn names_changed(&self) -> bool {
         self.names_changed
     }
 
     /// The certificate's SHA-256 fingerprint as a browser shows it: uppercase hex pairs joined by
-    /// colons. A user compares it with the certificate details before accepting the warning.
+    /// colons. A user compares it with the certificate details before accepting the warning. It
+    /// changes whenever the certificate is made again.
     pub fn fingerprint(&self) -> String {
         self.current().fingerprint
     }
 
-    /// Replaces the certificate and key with new ones; connections accepted from now on use them,
-    /// and the old fingerprint stops being valid. Returns the new fingerprint.
+    /// The SHA-256 of the certificate's SubjectPublicKeyInfo, as uppercase hex pairs joined by
+    /// colons: what a client pins. It stays the same while the key does, across a certificate
+    /// made again for age, names or a damaged file; only [`TlsServer::regenerate`] changes it.
+    pub fn spki_sha256(&self) -> String {
+        self.current().spki_sha256
+    }
+
+    /// Replaces the key and the certificate with new ones; connections accepted from now on use
+    /// them, and the old fingerprint and SPKI hash stop being valid, so every client that pinned
+    /// the old key must pin the new one. Returns the new fingerprint.
     pub fn regenerate(&self) -> Result<String, TlsError> {
-        let fresh = generate(&self.dir, &self.names)?;
+        let fresh = generate(&self.dir, &self.names, None)?;
         let fingerprint = fresh.fingerprint.clone();
         *self.current.write().unwrap_or_else(PoisonError::into_inner) = fresh;
         Ok(fingerprint)
@@ -181,6 +194,60 @@ fn fingerprint_of(der: &[u8]) -> String {
         .join(":")
 }
 
+/// `AA:BB:...` for the SHA-256 of the SubjectPublicKeyInfo of a DER certificate, or `None` when
+/// the bytes are not a certificate.
+pub fn spki_sha256_of_certificate(der: &[u8]) -> Option<String> {
+    spki_of(der).map(fingerprint_of)
+}
+
+/// The whole DER element (tag, length and content) of the SubjectPublicKeyInfo of an X.509
+/// certificate: `Certificate ::= SEQUENCE { tbsCertificate SEQUENCE { [0] version OPTIONAL,
+/// serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo, ... }, ... }`.
+fn spki_of(certificate: &[u8]) -> Option<&[u8]> {
+    const SEQUENCE: u8 = 0x30;
+    const VERSION: u8 = 0xA0;
+    let (SEQUENCE, _, certificate, _) = der_element(certificate)? else {
+        return None;
+    };
+    let (SEQUENCE, _, tbs, _) = der_element(certificate)? else {
+        return None;
+    };
+    let (tag, _, _, after) = der_element(tbs)?;
+    let mut rest = if tag == VERSION { after } else { tbs };
+    // serialNumber, signature, issuer, validity and subject.
+    for _ in 0..5 {
+        rest = der_element(rest)?.3;
+    }
+    match der_element(rest)? {
+        (SEQUENCE, whole, _, _) => Some(whole),
+        _ => None,
+    }
+}
+
+/// The first DER element of `input`: its tag, the whole element, its content and what follows
+/// it. Only single-byte tags and definite lengths, which is all DER has in a certificate.
+fn der_element(input: &[u8]) -> Option<(u8, &[u8], &[u8], &[u8])> {
+    let (&tag, after_tag) = input.split_first()?;
+    let (&first, after_length) = after_tag.split_first()?;
+    let (length, header) = if first < 0x80 {
+        (usize::from(first), 2)
+    } else {
+        let count = usize::from(first & 0x7F);
+        if count == 0 || count > std::mem::size_of::<usize>() || after_length.len() < count {
+            return None;
+        }
+        let length = after_length[..count]
+            .iter()
+            .fold(0usize, |length, byte| (length << 8) | usize::from(*byte));
+        (length, 2 + count)
+    };
+    let end = header.checked_add(length)?;
+    if input.len() < end || tag & 0x1F == 0x1F {
+        return None;
+    }
+    Some((tag, &input[..end], &input[header..end], &input[end..]))
+}
+
 /// The fingerprint with colons and case dropped, for comparing what a person typed or a tool
 /// printed with [`TlsServer::fingerprint`].
 pub fn normalise_fingerprint(fingerprint: &str) -> String {
@@ -196,8 +263,13 @@ fn acceptor_for(
     key: PrivateKeyDer<'static>,
 ) -> Result<Current, TlsError> {
     let fingerprint = fingerprint_of(cert.as_ref());
+    let spki_sha256 = spki_sha256_of_certificate(cert.as_ref()).ok_or_else(|| {
+        rustls::Error::General("the certificate has no readable public key".into())
+    })?;
+    // TLS 1.3 only: every phone browser this serves speaks it, and it leaves out the older
+    // handshakes and cipher suites.
     let mut config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()?
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)?;
     // WebSocket upgrades are an HTTP/1.1 feature.
@@ -205,7 +277,15 @@ fn acceptor_for(
     Ok(Current {
         acceptor: TlsAcceptor::from(Arc::new(config)),
         fingerprint,
+        spki_sha256,
     })
+}
+
+/// The key on disk, when it loads: a certificate made again keeps it, so what clients pin stays
+/// valid. A key that does not load is replaced by a new one.
+fn kept_key(dir: &Path) -> Option<rcgen::KeyPair> {
+    let pem = std::fs::read_to_string(dir.join(KEY_FILE)).ok()?;
+    rcgen::KeyPair::from_pem(&pem).ok()
 }
 
 /// The certificate on disk and the names it was made for, when it is young enough and loads.
@@ -225,12 +305,21 @@ fn load(dir: &Path) -> Option<(Current, Vec<String>)> {
     Some((current, covered.lines().map(str::to_string).collect()))
 }
 
-fn generate(dir: &Path, names: &[String]) -> Result<Current, TlsError> {
+/// Makes a certificate for `names` with `key`, or with a new key when it is `None`, and stores
+/// both under `dir`.
+fn generate(
+    dir: &Path,
+    names: &[String],
+    key: Option<rcgen::KeyPair>,
+) -> Result<Current, TlsError> {
     let io = |path: &Path| {
         let path = path.to_path_buf();
         move |source| TlsError::Io { path, source }
     };
-    let key_pair = rcgen::KeyPair::generate()?;
+    let key_pair = match key {
+        Some(key) => key,
+        None => rcgen::KeyPair::generate()?,
+    };
     let mut params = rcgen::CertificateParams::new(names.to_vec())?;
     let today = chrono::Utc::now().date_naive();
     let day = |date: chrono::NaiveDate| {
@@ -381,6 +470,16 @@ fn is_per_connection(error: &std::io::Error) -> bool {
 /// does after the user accepts the certificate. For tests of a listener.
 #[cfg(any(test, feature = "testing"))]
 pub fn pinned_client_config(fingerprint: &str) -> Arc<rustls::ClientConfig> {
+    pinned_client_config_for(fingerprint, rustls::DEFAULT_VERSIONS)
+}
+
+/// [`pinned_client_config`] offering only `versions` (TLS 1.2 alone, say). For tests of a
+/// listener.
+#[cfg(any(test, feature = "testing"))]
+pub fn pinned_client_config_for(
+    fingerprint: &str,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> Arc<rustls::ClientConfig> {
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerifier};
     use rustls::pki_types::{ServerName, UnixTime};
     use rustls::{DigitallySignedStruct, SignatureScheme};
@@ -446,8 +545,8 @@ pub fn pinned_client_config(fingerprint: &str) -> Arc<rustls::ClientConfig> {
 
     let provider = Arc::new(aws_lc_rs::default_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
-        .with_safe_default_protocol_versions()
-        .expect("the default protocol versions")
+        .with_protocol_versions(versions)
+        .expect("protocol versions the provider supports")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Pinned {
             fingerprint: normalise_fingerprint(fingerprint),
@@ -486,54 +585,118 @@ mod tests {
     }
 
     #[test]
-    fn only_regenerating_makes_a_new_certificate_and_changed_names_are_reported() {
+    fn only_regenerating_makes_a_new_key() {
         let dir = tempfile::tempdir().unwrap();
         let tls = TlsServer::open(dir.path().join("tls"), names()).unwrap();
-        let before = tls.fingerprint();
+        let (before, pinned) = (tls.fingerprint(), tls.spki_sha256());
         let after = tls.regenerate().unwrap();
         assert_ne!(before, after);
         assert_eq!(tls.fingerprint(), after);
+        assert_ne!(tls.spki_sha256(), pinned, "a new key");
         // What is on disk is the new one.
-        assert_eq!(
-            TlsServer::open(dir.path().join("tls"), names())
-                .unwrap()
-                .fingerprint(),
-            after
-        );
-        let mut more = names();
-        more.push("192.168.1.20".into());
-        // The certificate the user accepted stays; only the report says the names differ.
-        let wider = TlsServer::open(dir.path().join("tls"), more).unwrap();
-        assert_eq!(wider.fingerprint(), after);
-        assert!(wider.names_changed());
-        let same = TlsServer::open(dir.path().join("tls"), names()).unwrap();
-        assert!(!same.names_changed());
+        let reopened = TlsServer::open(dir.path().join("tls"), names()).unwrap();
+        assert_eq!(reopened.fingerprint(), after);
+        assert_eq!(reopened.spki_sha256(), tls.spki_sha256());
     }
 
     #[test]
-    fn a_damaged_or_old_certificate_is_replaced() {
+    fn a_certificate_made_again_for_new_names_keeps_the_key() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tls");
-        let before = TlsServer::open(&path, names()).unwrap().fingerprint();
-        std::fs::write(path.join(CERT_FILE), "not a certificate").unwrap();
-        let repaired = TlsServer::open(&path, names()).unwrap().fingerprint();
-        assert_ne!(before, repaired);
-        // A key from another certificate does not pair with this one, so it cannot be used.
-        let other = tempfile::tempdir().unwrap();
-        TlsServer::open(other.path().join("tls"), names()).unwrap();
-        std::fs::copy(other.path().join("tls").join(KEY_FILE), path.join(KEY_FILE)).unwrap();
-        let replaced = TlsServer::open(&path, names()).unwrap().fingerprint();
-        assert_ne!(repaired, replaced);
-        // Older than MAX_AGE: the file's own age, set back past the limit.
+        let first = TlsServer::open(&path, names()).unwrap();
+        let mut more = names();
+        more.push("192.168.1.20".into());
+        let wider = TlsServer::open(&path, more.clone()).unwrap();
+        assert!(wider.names_changed());
+        assert_ne!(
+            wider.fingerprint(),
+            first.fingerprint(),
+            "a new certificate"
+        );
+        assert_eq!(wider.spki_sha256(), first.spki_sha256(), "the same key");
+        // The new names are now the ones on disk.
+        let same = TlsServer::open(&path, more).unwrap();
+        assert!(!same.names_changed());
+        assert_eq!(same.fingerprint(), wider.fingerprint());
+    }
+
+    /// Sets the certificate file's own age past [`MAX_AGE`].
+    fn age_past_the_limit(path: &Path) {
         let file = std::fs::File::options()
             .write(true)
             .open(path.join(CERT_FILE))
             .unwrap();
         file.set_modified(SystemTime::now() - MAX_AGE - Duration::from_secs(60))
             .unwrap();
-        drop(file);
-        let renewed = TlsServer::open(&path, names()).unwrap().fingerprint();
-        assert_ne!(replaced, renewed);
+    }
+
+    #[test]
+    fn a_damaged_or_old_certificate_is_made_again_with_the_same_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tls");
+        let first = TlsServer::open(&path, names()).unwrap();
+        let pinned = first.spki_sha256();
+        std::fs::write(path.join(CERT_FILE), "not a certificate").unwrap();
+        let repaired = TlsServer::open(&path, names()).unwrap();
+        assert_ne!(first.fingerprint(), repaired.fingerprint());
+        assert_eq!(repaired.spki_sha256(), pinned);
+        // Older than MAX_AGE.
+        age_past_the_limit(&path);
+        let renewed = TlsServer::open(&path, names()).unwrap();
+        assert_ne!(repaired.fingerprint(), renewed.fingerprint());
+        assert_eq!(renewed.spki_sha256(), pinned);
+        // The missing names file is a damaged certificate too.
+        std::fs::remove_file(path.join(NAMES_FILE)).unwrap();
+        assert_eq!(
+            TlsServer::open(&path, names()).unwrap().spki_sha256(),
+            pinned
+        );
+    }
+
+    #[test]
+    fn a_key_that_does_not_load_is_replaced_and_a_foreign_one_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tls");
+        let first = TlsServer::open(&path, names()).unwrap();
+        // A key from another certificate does not pair with this one, so the certificate is
+        // made again around that key.
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = TlsServer::open(other_dir.path().join("tls"), names()).unwrap();
+        std::fs::copy(
+            other_dir.path().join("tls").join(KEY_FILE),
+            path.join(KEY_FILE),
+        )
+        .unwrap();
+        let swapped = TlsServer::open(&path, names()).unwrap();
+        assert_eq!(swapped.spki_sha256(), other.spki_sha256());
+        assert_ne!(swapped.spki_sha256(), first.spki_sha256());
+        // A key file that does not load cannot be kept.
+        std::fs::write(path.join(KEY_FILE), "not a key").unwrap();
+        let fresh = TlsServer::open(&path, names()).unwrap();
+        assert_ne!(fresh.spki_sha256(), swapped.spki_sha256());
+    }
+
+    #[test]
+    fn the_spki_hash_is_that_of_the_keys_public_half() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tls");
+        let tls = TlsServer::open(&path, names()).unwrap();
+        // rcgen encodes the SubjectPublicKeyInfo from the key alone; the hash read out of the
+        // certificate must be the hash of that.
+        use rcgen::PublicKeyData;
+        let key = std::fs::read_to_string(path.join(KEY_FILE)).unwrap();
+        let spki = rcgen::KeyPair::from_pem(&key)
+            .unwrap()
+            .subject_public_key_info();
+        assert_eq!(tls.spki_sha256(), fingerprint_of(&spki));
+        let cert = std::fs::read(path.join(CERT_FILE)).unwrap();
+        let cert = CertificateDer::from_pem_slice(&cert).unwrap();
+        assert_eq!(
+            spki_sha256_of_certificate(cert.as_ref()).unwrap(),
+            fingerprint_of(&spki)
+        );
+        assert_eq!(spki_sha256_of_certificate(b"\x30\x03\x02\x01\x01"), None);
+        assert_eq!(spki_sha256_of_certificate(b""), None);
     }
 
     #[cfg(unix)]
@@ -653,6 +816,31 @@ mod tests {
         let reply = get_who(address, pinned_client_config(&tls.fingerprint())).await;
         assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
         assert!(reply.contains("127.0.0.1:"), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn only_tls_1_3_is_spoken() {
+        let (address, tls, _dir) = listening().await;
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+
+        // The pinned client offers 1.2 and 1.3 and gets 1.3.
+        let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+        let stream = tokio_rustls::TlsConnector::from(pinned_client_config(&tls.fingerprint()))
+            .connect(name.clone(), tcp)
+            .await
+            .unwrap();
+        assert_eq!(
+            stream.get_ref().1.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+
+        // A client that speaks only 1.2, and would otherwise accept the certificate, is refused.
+        let only_12 = pinned_client_config_for(&tls.fingerprint(), &[&rustls::version::TLS12]);
+        let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+        let refused = tokio_rustls::TlsConnector::from(only_12)
+            .connect(name, tcp)
+            .await;
+        assert!(refused.is_err(), "a TLS 1.2 client was served");
     }
 
     #[tokio::test]

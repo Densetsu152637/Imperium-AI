@@ -413,8 +413,8 @@ enum TokenCommand {
 enum PhoneCommand {
     /// Show a one-time code for pairing a phone.
     Pair {
-        /// Make a new certificate for the phone listener first (phone.allow_lan): phones that
-        /// accepted the old one must accept the new one.
+        /// Make a new key and certificate for the phone listener first (phone.allow_lan): every
+        /// paired phone must pair again.
         #[arg(long)]
         new_certificate: bool,
     },

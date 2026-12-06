@@ -1742,7 +1742,7 @@ Usage: imperium phone pair [OPTIONS]
 
 Options:
       --new-certificate
-          Make a new certificate for the phone listener first (phone.allow_lan): phones that accepted the old one must accept the new one
+          Make a new key and certificate for the phone listener first (phone.allow_lan): every paired phone must pair again
 
       --remote <REMOTE>
           Talk to a remote daemon connected with `imperium remote connect`

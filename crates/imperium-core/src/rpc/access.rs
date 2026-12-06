@@ -85,17 +85,19 @@ impl Connection {
         Some(match c.method {
             PhonePair::NAME => call::<PhonePair>(c.params.take(), |params: PhonePairParams| {
                 self.user_only("pair a phone")?;
-                let fingerprint = if params.new_certificate == Some(true) {
+                if params.new_certificate == Some(true) {
                     self.state
                         .regenerate_phone_certificate()
-                        .map_err(|message| ErrorObject::new(codes::INTERNAL_ERROR, message))?
-                } else {
-                    self.state.phone_fingerprint()
-                };
+                        .map_err(|message| ErrorObject::new(codes::INTERNAL_ERROR, message))?;
+                }
                 Ok(PhonePairResult {
                     pairing: self.state.devices().new_code(),
                     url: self.state.phone_url(),
-                    fingerprint,
+                    fingerprint: self.state.phone_fingerprint(),
+                    spki_sha256: self
+                        .state
+                        .phone_spki_sha256()
+                        .map(|spki| crate::tls_listener::normalise_fingerprint(&spki)),
                 })
             }),
             PhoneDevices::NAME => call::<PhoneDevices>(c.params.take(), |_: PhoneDevicesParams| {

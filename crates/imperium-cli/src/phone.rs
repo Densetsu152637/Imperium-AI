@@ -15,14 +15,30 @@ pub fn pair(new_certificate: bool) -> anyhow::Result<()> {
                 new_certificate: new_certificate.then_some(true),
             })
             .await?;
+        if new_certificate && result.fingerprint.is_some() {
+            println!(
+                "The phone listener has a new key and certificate: every phone paired before \
+                 must pair again.\n"
+            );
+        }
         match (&result.url, &result.fingerprint) {
-            (Some(url), Some(fingerprint)) => println!(
-                "The phone listener at {url} serves HTTPS with a certificate this computer \
-                 made (phone.allow_lan). The phone's browser warns that it is not trusted: \
-                 open the certificate details, check that the SHA-256 fingerprint is\n\n    \
-                 {fingerprint}\n\nand only then accept it. A different fingerprint means \
-                 someone else is answering: do not enter the code. Then enter this code:"
-            ),
+            (Some(url), Some(fingerprint)) => {
+                println!(
+                    "The phone listener at {url} serves HTTPS with a certificate this computer \
+                     made (phone.allow_lan). The phone's browser warns that it is not trusted: \
+                     open the certificate details, check that the SHA-256 fingerprint is\n\n    \
+                     {fingerprint}\n\nand only then accept it. A different fingerprint means \
+                     someone else is answering: do not enter the code."
+                );
+                if let Some(spki) = &result.spki_sha256 {
+                    println!(
+                        "\nThe phone app pins the certificate's key, whose SHA-256 (of its \
+                         SubjectPublicKeyInfo) is\n\n    {spki}\n\nIt stays the same when the \
+                         certificate is renewed, and changes only with --new-certificate."
+                    );
+                }
+                println!("\nThen enter this code:");
+            }
             (Some(url), None) if on_this_computer(url) => println!(
                 "The phone listener is at {url}, on this computer only. Reach it from the phone \
                  through an encrypting proxy, such as `tailscale serve --bg {}` (then open the \
