@@ -183,10 +183,12 @@ their labels and trust. That one place is the index: a `<scope-index>` block in 
 or anywhere else in that one, is text. A restored conversation reads the index back from that
 block and the summary blocks, for the scopes the agent's store holds as ejected only, and gives new scopes ids
 above every id the book and the store hold (a name in the conversation counts only for a scope the
-store holds, so a forged huge id cannot use the ids up). Ids are never reused while the store
-keeps their files; a copy of a session without its `.scopes` folder can give an id its
-conversation still names to new work. A recall never mistakes the one for the other: each stored
-copy has a fingerprint that its summary block and index line carry (below).
+store holds, so a forged huge id cannot use the ids up). The floor also counts the agent's own
+`scope_ejected` events in the session's journal (below), which code writes and no text can forge.
+So ids are never reused while either the store keeps their files or the journal keeps their
+events; only a copy of a session without both can give an id its conversation still names to new
+work, and a recall never mistakes the one for the other: each stored copy has a fingerprint that
+its summary block and index line carry (below).
 An agent whose ids ran out opens no more scopes.
 
 The full material of a scope has a place to live before anything uses it: the scope store,

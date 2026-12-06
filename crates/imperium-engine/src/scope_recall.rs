@@ -192,6 +192,16 @@ pub(crate) fn journalled_fingerprints(
         .collect()
 }
 
+/// The largest id `journalled` names ([`journalled_fingerprints`]): new scopes start above it.
+/// The journal is written by code, so an id there was given out.
+pub(crate) fn journalled_floor(journalled: &[(ScopeId, String)]) -> ScopeId {
+    journalled
+        .iter()
+        .map(|(id, _)| *id)
+        .max()
+        .unwrap_or(UNSCOPED)
+}
+
 /// A scope found for a recall: its stored copy and what the conversation says of it.
 #[derive(Debug)]
 pub(crate) struct Found {
@@ -1351,6 +1361,54 @@ mod tests {
 
     fn book_without_history(messages: &[ChatMessage], id: ScopeId) -> ScopeBook {
         book(&[id], messages.len())
+    }
+
+    #[test]
+    fn the_journal_keeps_a_restored_agent_from_giving_an_id_out_again() {
+        let event = |agent: &str, scope: &str| AgentEvent {
+            agent_id: agent.into(),
+            event: SessionEvent::ScopeEjected {
+                scope: scope.into(),
+                fingerprint: "aaaaaaaaaaaaaaaa".into(),
+            },
+        };
+        // The root ejected scopes 1 and 5; a subagent ejected its own 9.
+        let history = vec![event("root", "1"), event("t1", "t1/9"), event("root", "5")];
+        let root = journalled_fingerprints(&history, "root", &AgentKey::Root);
+        let sub = journalled_fingerprints(&history, "t1", &AgentKey::subagent("t1"));
+        assert_eq!((journalled_floor(&root), journalled_floor(&sub)), (5, 9));
+        assert_eq!(journalled_floor(&[]), UNSCOPED);
+        // The store was lost (it holds nothing), yet the root's next scope is 6, not 1.
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScopeStore::at(dir.path().join("s.scopes"));
+        let floor = store.max_id().max(journalled_floor(&root));
+        let mut book = ScopeBook::restore(
+            true,
+            default_policies(),
+            &PlanIds::default(),
+            floor,
+            store.ejected_ids(),
+            2,
+        );
+        book.handle(
+            &crate::scope::ScopeEvent::BeginTask { title: "t".into() },
+            2,
+        );
+        assert_eq!(book.current(), 6);
+        // A floor at the end of the range opens nothing rather than wrapping.
+        let mut full = ScopeBook::restore(
+            true,
+            default_policies(),
+            &PlanIds::default(),
+            journalled_floor(&[(ScopeId::MAX, "x".into())]),
+            BTreeSet::new(),
+            2,
+        );
+        full.handle(
+            &crate::scope::ScopeEvent::BeginTask { title: "t".into() },
+            2,
+        );
+        assert_eq!(full.current(), UNSCOPED);
     }
 
     #[test]

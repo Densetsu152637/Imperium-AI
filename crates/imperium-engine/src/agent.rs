@@ -314,6 +314,10 @@ pub(crate) struct Agent {
     /// set, no hosted model is given the conversation. Kept across restarts by the journal's
     /// `conversation_labelled` events on the main conversation.
     labelled: u32,
+    /// The largest id of this agent's scopes that the journal's `scope_ejected` events name: a
+    /// restored book's new scopes start above it (and above the store's), so while the journal
+    /// survives an id is never given out twice.
+    scope_journal_floor: crate::scope::ScopeId,
 }
 
 /// The labels the journal says the main conversations of `agents` hold: every
@@ -572,6 +576,7 @@ impl Agent {
             call_started: std::sync::atomic::AtomicBool::new(false),
             call_args_failed: std::sync::atomic::AtomicBool::new(false),
             labelled: 0,
+            scope_journal_floor: crate::scope::UNSCOPED,
         }
     }
 

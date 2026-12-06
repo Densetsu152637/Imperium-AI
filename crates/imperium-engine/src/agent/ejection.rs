@@ -204,14 +204,24 @@ impl Agent {
 
     /// Reads back from the journal every fingerprint this agent's scopes were stored with (its
     /// `scope_ejected` events), after [`Agent::restore`] rebuilt the scope book.
+    /// The largest id among them also becomes a floor for new scope ids: when it is above what
+    /// the book has given out (the store was lost, so the restored book started too low), the
+    /// book is rebuilt above it, so while the journal survives an id is never given out twice.
     pub(crate) fn restore_scope_fingerprints(&mut self, history: &[AgentEvent]) {
         if !self.scopes.enabled() {
             return;
         }
         let own = self.scope_agent();
-        for (id, fingerprint) in
-            crate::scope_recall::journalled_fingerprints(history, &self.id, &own)
-        {
+        let journalled = crate::scope_recall::journalled_fingerprints(history, &self.id, &own);
+        let floor = crate::scope_recall::journalled_floor(&journalled);
+        if floor > self.scope_journal_floor {
+            self.scope_journal_floor = floor;
+            if floor >= self.scopes.last_id() {
+                // Nothing was tagged since the restore, so the book can be built again.
+                self.restore_scopes();
+            }
+        }
+        for (id, fingerprint) in journalled {
             self.scopes.record_fingerprint(id, &fingerprint);
         }
     }
