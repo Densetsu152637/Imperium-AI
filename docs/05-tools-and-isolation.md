@@ -1730,7 +1730,7 @@ command the daemon.
 | What | Where | In the OS tier |
 | --- | --- | --- |
 | Endpoint file (access token, port, socket path) | `<data>/daemon.json` | Linux: `/dev/null` bound over it; macOS: `file-read*` denied |
-| Local socket (`daemon.socket`) | `<data>/ipc/` (`daemon.sock`) | Linux: empty tmpfs over the folder; macOS: `file-read*` and `network-outbound` to a unix socket under it denied |
+| Local socket (`daemon.socket`) | `<data>/ipc/`, or the `daemon.socket_dir` folder (`daemon.sock`, `endpoint.json`) | Linux: empty tmpfs over the folder; macOS: `file-read*` and `network-outbound` to a unix socket under it denied |
 | Paired phones | `<data>/devices.json` (SHA-256 of each token) | hidden like the endpoint file |
 | Forwarded remote daemons (`imperium remote`) | `<data>/remotes/` (`<name>.json`: the remote's token and its forwarded loopback port) | hidden like the socket folder (tmpfs, or denied). The forwarded local ports are not denied on macOS: they are not known when the daemon starts, and the token is hidden |
 | Encrypted secret store and its key | `<data>/secrets.enc`, `secrets.key`, `secrets.lock`, and the file named by `IMPERIUM_SECRETS_PASSPHRASE_FILE` | hidden like the endpoint file (a keychain-backed store has no files) |
@@ -2070,7 +2070,7 @@ apply). With `daemon.socket` on at the host (Unix hosts), `imperium remote conne
 <destination> --socket` forwards the host's Unix socket to a local socket instead of a TCP
 port (`ssh -N -L <local>.sock:<remote>/ipc/daemon.sock`, the local end mode 0600), and the
 recorded endpoint then has no URL, only that socket
-([02](02-architecture.md#protocol)). Not yet: installing `imperium-core` on the host,
+([02](02-architecture.md#protocol)). For a server in a container, `--server-dir <host folder>` (with `--socket`) reads the folder's `endpoint.json` with `cat` and forwards its `daemon.sock`, without `imperium` on the host or anything started there. Not yet: installing `imperium-core` on the host,
 `~/.ssh/config` discovery in the app, choosing a remote in the desktop app (its connection form accepts the
 recorded URL and token), and cross-host routing. The calls the daemon answers only to a process of the user's own on its local socket (pairing a phone, the OpenAI-compatible API and its token, connectors, plugin secrets, runtime downloads, the terminal settings) are refused over `imperium --remote` and any other SSH-forwarded connection, and from the app's own Terminal pane (its shell carries the spawn mark): they need a local session on the host itself.
 
