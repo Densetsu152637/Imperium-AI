@@ -1,0 +1,61 @@
+# lookup-packs
+
+Offline builders for the reference lookup packs, and the check of `packs/lookup.lock`. A pack is
+one SQLite file in the format of the `imperium-lookup` crate. Builders run in CI and in release
+jobs. They never run inside the app, never at query time, and never download anything themselves.
+
+| Pack          | Kind       | Built from                                                          | Licence             |
+| ------------- | ---------- | ------------------------------------------------------------------- | ------------------- |
+| `wordnet`     | dictionary | WordNet 3.1 database files (`wn3.1.dict.tar.gz`)                     | WordNet licence     |
+| `rust-std`    | api        | rustdoc JSON of `alloc`, `core` and `std` (`rust-docs-json` tarball) | MIT OR Apache-2.0   |
+| `python-docs` | api        | the plain-text Python documentation (`python-<version>-docs-text.zip`) | Python-2.0          |
+
+Packs under a share-alike licence are not built here yet; `lookup-packs` has no builder for them,
+and the lock check refuses a share-alike entry that is not marked `licence_cleared`.
+
+## Commands
+
+```text
+lookup-packs pin <file>...                 print the SHA-256 and size of each file
+lookup-packs check-lock [<lock>]           validate packs/lookup.lock
+lookup-packs list <lock> [--pack <name>]   print each upstream artifact: pack, file, URL
+lookup-packs build <pack> --lock <lock> --input-dir <dir> --out <dir> --builder-commit <sha>
+lookup-packs probe <pack.db> <query>       print the passage ids a query returns
+```
+
+`build` reads the upstream artifacts named in the lock from `--input-dir`, checks each against its
+pinned SHA-256 (an unpinned artifact is refused, and so is a mismatch), and writes
+`<out>/<pack>/<version>/pack.db` and `manifest.json`. It prints one JSON line with the pack's
+SHA-256, size and row count. Nothing is written when an artifact is refused.
+
+The same input and the same `--builder-commit` give the same bytes: entries are written in a
+fixed order, and the manifest carries `built_at` from the lock rather than the clock.
+
+## The lock file
+
+`packs/lookup.lock` pins, per pack, its upstream artifacts (URL, SHA-256, size), the attribution
+and licence the manifest carries, and the published pack (`release`). A release in state
+`pending` has not been built and published, and is not installable. To change a pin, download the
+new artifact, run `lookup-packs pin`, update the lock (and `built_at`), and run
+`scripts/ci/lookup-packs-verify.sh --real` for the pack.
+
+## Sources and limits
+
+- **WordNet**: one entry per lemma and part of speech, senses in WordNet's order with synonyms,
+  broader terms and examples. Irregular forms come from the `*.exc` files; regular noun and verb
+  endings are generated, so `ran` and `banked` find `run` and `bank`.
+- **Rust standard library**: stable, public, documented API: modules, types, traits, functions,
+  macros, the methods of inherent `impl` blocks (`Vec::push`, `str::split`), enum variants and
+  trait methods. rustdoc JSON is published for nightly toolchains only, so the pin is a dated
+  nightly (`rust-docs-json-preview`); only stable items are listed. The builder reads
+  `format_version` 61 and refuses another. rustdoc's JSON omits the inherent methods that `alloc`
+  adds to slices and `str` (such as `[T]::sort` and `str::replace`), so they are not in the pack.
+- **Python**: every signature in the `library/` and `builtins/` pages, with the first paragraphs of
+  its body; module pages give a module entry.
+
+## Verifying
+
+`scripts/ci/lookup-packs-verify.sh` validates the lock and runs the tests (fixtures in the real
+upstream formats, built twice and compared). With `--real` it also downloads the pinned upstream
+artifacts, builds each real pack twice, compares the two, prints the sizes and checks a few
+lookups.

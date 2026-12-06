@@ -3017,6 +3017,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "imperium-lookup-packs"
+version = "0.2.0"
+dependencies = [
+ "flate2",
+ "imperium-lookup",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "toml 1.2.3+spec-1.1.0",
+ "zip 9.9.0",
+]
+
+[[package]]
 name = "imperium-mcp"
 version = "0.2.0"
 dependencies = [
