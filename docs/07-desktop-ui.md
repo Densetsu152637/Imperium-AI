@@ -935,8 +935,8 @@ top of the window) with one search box over:
 - **Actions:** new session, new session in each environment, new environment, Open Settings,
   Open Connectors, Open Plugins, Configure models, switch to the light or dark theme, check for updates, and
   for the open session: compact the conversation, archive or unarchive, pin or unpin. Mods'
-  own commands are listed here too, titled `Mod <mod name>: <title>` so they cannot pose as the
-  app's own, while the mod is on and one
+  own commands are listed here too, titled `Mod <mod name>: <title>` (the name cleaned to one line of at most
+  80 characters) so they cannot pose as the app's own, while the mod is on and one
   of its panels (or the trusted mod itself) is running
   ([palette commands](06-extensibility.md#palette-commands-implemented)).
 - **Sessions** by title (with the environment's name), and **Archived sessions** in a group of

@@ -929,7 +929,10 @@ or a policy of their own first, and are later work.
   install dialog).
 - **Offered while the mod runs.** The palette lists each command as `mod:<mod>:<id>` under
   Actions, titled `Mod <mod name>: <title>` with the mod's id beside it (a title is the mod's
-  free text, and no built-in command's title starts with `Mod `, so a mod cannot pose as one), while the mod is on and something of it is running:
+  free text, and no built-in command's title starts with `Mod `, so a mod cannot pose as one).
+  The name is cleaned for display, not refused at load (that would stop existing mods): control
+  characters, newlines and bidirectional controls become spaces, and it is cut to 80 characters
+  (`modDisplayName` in `apps/desktop/src/mods/modCommands.ts`). Offered while the mod is on and something of it is running:
   one of its panels' frames, or the mod itself in the app's window. A command a mod declares
   but whose panels are all closed is not offered.
 - **Run where the mod runs.** `ctx.commands.onRun(id, handler)` registers the handler (no
@@ -1197,7 +1200,9 @@ sandbox exists to stop, so the manifest alone never grants it:
      the folder still hashes to it, reading the entry in the same pass. Then it raises the
      **operating system's prompt** for the id and hash, unless the user confirmed this content
      earlier in the same run of the daemon (at install, or at an earlier load) and the mod has
-     not been installed, updated, uninstalled or restored since. Any failure is
+     not been installed, updated, uninstalled or restored since. If that happens while the
+     prompt waits (each forget bumps a per-id generation the load captured before reading the
+     record), the load is refused and nothing is remembered. Any failure is
      an error starting with `trust was not granted`, and nothing loads.
   3. It answers the entry module's source, the bytes it hashed. The native side keeps it and
      serves it on the `imperium-mod:` protocol at `/trusted/<id>/<sha256>.js`, for exactly that

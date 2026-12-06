@@ -69,13 +69,34 @@ export class ModCommands {
 /** The app's one set (each window runs its own copy of the app, and so its own set). */
 export const modCommands = new ModCommands();
 
+/** The most of a mod's name the palette shows, in characters. */
+export const MOD_NAME_LIMIT = 80;
+
+// Control characters, line and paragraph separators, and the bidirectional marks, embeddings,
+// overrides and isolates, which could reorder or hide the label around the name.
+const UNSAFE = /[\p{Cc}\p{Zl}\p{Zp}\u200E\u200F\u202A-\u202E\u2066-\u2069]+/gu;
+
+/**
+ * A mod's name as the app shows it: the manifest's name is free text, which the daemon does not
+ * restrict (doing so would stop existing mods from loading), so it is cleaned here instead:
+ * control characters, newlines and bidirectional controls become spaces, runs of white space
+ * one space, and the result is cut to {@link MOD_NAME_LIMIT} characters with an ellipsis.
+ */
+export function modDisplayName(name: string): string {
+  const clean = name.replace(UNSAFE, " ").replace(/\s+/g, " ").trim();
+  const chars = [...clean];
+  if (chars.length === 0) return "(unnamed)";
+  return chars.length > MOD_NAME_LIMIT ? `${chars.slice(0, MOD_NAME_LIMIT - 1).join("").trimEnd()}…` : clean;
+}
+
 /**
  * A mod command's title as the palette shows it: the mod's title is free text, so it is labelled
- * with the word `Mod` and the mod's name (`Mod Counter: Reset the count`). No built-in command's
- * title starts with `Mod `, so a mod cannot pose as one.
+ * with the word `Mod` and the mod's cleaned name ({@link modDisplayName}), as in
+ * `Mod Counter: Reset the count`. No built-in command's title starts with `Mod `, so a mod cannot
+ * pose as one.
  */
 export function modCommandTitle(modName: string, title: string): string {
-  return `Mod ${modName}: ${title}`;
+  return `Mod ${modDisplayName(modName)}: ${title}`;
 }
 
 /**

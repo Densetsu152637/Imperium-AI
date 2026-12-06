@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { ModCommands, modCommandEntries, modCommandTitle } from "../src/mods/modCommands.ts";
+import { MOD_NAME_LIMIT, ModCommands, modCommandEntries, modCommandTitle, modDisplayName } from "../src/mods/modCommands.ts";
 
 const mods = [
   { id: "counter", name: "Counter", commands: [{ id: "reset", title: "Reset the count" }] },
@@ -57,4 +57,26 @@ test("a mod's command is labelled with the mod, so it cannot pose as a built-in 
   assert.ok(entry.title.startsWith("Mod "));
   assert.equal(entry.subtitle, "Mod posing");
   assert.equal(modCommandTitle("Counter", "Reset"), "Mod Counter: Reset");
+});
+
+test("a mod's name is shown on one line, without control characters, and cut to the limit", () => {
+  assert.equal(modDisplayName("Counter\nOpen Settings"), "Counter Open Settings");
+  assert.equal(modDisplayName("Tab\there\r\u0000\u001b[31m"), "Tab here [31m");
+  assert.equal(modDisplayName("a\u2028b\u2029c"), "a b c");
+  assert.equal(modDisplayName("\u202Eevil\u202C name"), "evil name", "no bidirectional override");
+  assert.equal(modDisplayName(" \n\t "), "(unnamed)");
+  const long = modDisplayName("x".repeat(500));
+  assert.equal([...long].length, MOD_NAME_LIMIT);
+  assert.ok(long.endsWith("\u2026"));
+  assert.equal(modDisplayName("y".repeat(MOD_NAME_LIMIT)), "y".repeat(MOD_NAME_LIMIT), "at the limit: kept whole");
+  assert.equal(modCommandTitle("Bad\nName", "Reset"), "Mod Bad Name: Reset");
+  const commands = new ModCommands();
+  commands.attach("multi");
+  const [entry] = modCommandEntries(
+    [{ id: "multi", name: "Line one\nOpen Settings", commands: [{ id: "c", title: "Go" }] }],
+    () => true,
+    commands,
+  );
+  assert.equal(entry.title, "Mod Line one Open Settings: Go");
+  assert.ok(!/[\n\r]/.test(entry.title));
 });
