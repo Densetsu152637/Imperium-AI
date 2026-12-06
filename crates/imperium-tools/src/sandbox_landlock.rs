@@ -205,8 +205,9 @@ fn sweep_stale_temp_folders() {
     }
 }
 
-/// The process that runs `command` in `plan.cwd` under a Landlock ruleset built from `plan`.
-#[cfg(target_os = "linux")]
+/// The process that runs `command` in `plan.cwd` under a Landlock ruleset built from `plan`
+/// (the tests' entry; commands start through [`confined_command`]).
+#[cfg(all(target_os = "linux", test))]
 pub(crate) fn command(
     plan: &Plan<'_>,
     command: &str,
