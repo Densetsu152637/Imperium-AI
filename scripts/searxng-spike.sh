@@ -242,7 +242,7 @@ valkey:
 # `plugins` replaces upstream's whole default list. The default tracker_url_remover plugin fetches
 # ClearURLs rules from cdn.jsdelivr.net when it initialises (once, then cached), so no plugin is
 # loaded: the instance only ever contacts the engines that are on.
-plugins: {}
+plugins: {{}}
 outgoing:
   request_timeout: 5.0
   max_request_timeout: 8.0
