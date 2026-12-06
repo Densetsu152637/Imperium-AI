@@ -126,6 +126,11 @@ impl Listener {
         })
     }
 
+    /// A pipe has no folder to choose, so `folder` is unused (`daemon.socket_dir` is for Unix).
+    pub fn bind_in(folder: &Path) -> io::Result<Self> {
+        Self::bind(folder)
+    }
+
     /// The pipe's name, for the endpoint file.
     pub fn address(&self) -> String {
         self.name.clone()

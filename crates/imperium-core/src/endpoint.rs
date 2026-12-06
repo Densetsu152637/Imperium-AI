@@ -22,6 +22,13 @@ impl EndpointFile {
             options.mode(0o600);
         }
         let mut file = options.open(path)?;
+        // The mode above applies to a new file only; a leftover one (a crash, a bind mount) keeps
+        // its old mode, so it is set before the token is written.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         file.write_all(&json)?;
         file.sync_all()?;
         Ok(EndpointFile {

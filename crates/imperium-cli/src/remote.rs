@@ -97,6 +97,51 @@ fn remote_endpoint(destination: &str) -> anyhow::Result<DaemonEndpoint> {
     serde_json::from_slice(&output.stdout).context("the remote endpoint was not valid JSON")
 }
 
+/// The host folder of a server's socket (`--server-dir`), as it is put inside single quotes in
+/// the command run over SSH. It must be absolute and hold no character that could end the
+/// quoting or start another line: a quote of either kind, a control character (a newline among
+/// them) or a NUL. Returns it without a trailing slash.
+fn server_dir_arg(dir: &str) -> anyhow::Result<String> {
+    if !dir.starts_with('/') {
+        bail!("--server-dir must be an absolute folder on the host (starting with /), not {dir:?}");
+    }
+    if dir
+        .chars()
+        .any(|character| character == '\'' || character == '"' || character.is_control())
+    {
+        bail!("--server-dir must not contain a quote, a newline or another control character");
+    }
+    Ok(dir.trim_end_matches('/').to_string())
+}
+
+/// The command that prints a server's `endpoint.json` on the host: `cat`, so the host needs no
+/// `imperium`. `dir` is a result of [`server_dir_arg`], passed as one quoted argument.
+fn endpoint_read_command(dir: &str) -> String {
+    format!("cat -- '{dir}/{}'", imperium_config::SOCKET_DIR_ENDPOINT)
+}
+
+/// A server's endpoint, read from `<dir>/endpoint.json` on the host. Nothing is started there: a
+/// missing file means the stack is not running (or `dir` is not its socket folder).
+fn server_endpoint(destination: &str, dir: &str) -> anyhow::Result<DaemonEndpoint> {
+    let output = ssh_output(destination, &endpoint_read_command(dir))?;
+    if !output.status.success() {
+        bail!(
+            "could not read {dir}/{} on {destination}: {}. Start the server stack there, and check \
+             that {dir} is the host folder mounted as its socket folder.",
+            imperium_config::SOCKET_DIR_ENDPOINT,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let endpoint: DaemonEndpoint = serde_json::from_slice(&output.stdout)
+        .context("the server's endpoint.json was not valid JSON")?;
+    if endpoint.socket.is_none() {
+        bail!(
+            "{destination}'s endpoint.json names no socket; its daemon runs without daemon.socket"
+        );
+    }
+    Ok(endpoint)
+}
+
 fn free_port() -> anyhow::Result<u16> {
     Ok(std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
@@ -125,19 +170,30 @@ pub fn connect(
     name: Option<String>,
     local_port: Option<u16>,
     over_socket: bool,
+    server_dir: Option<String>,
 ) -> anyhow::Result<()> {
     let name = name.unwrap_or_else(|| destination.replace(['@', ':', '/', '\\'], "_"));
-    let remote = remote_endpoint(destination)?;
+    // A server in a container: its folder is on the host, `imperium` need not be (it never is
+    // started there), and the socket is the folder's `daemon.sock`.
+    let server_dir = server_dir.as_deref().map(server_dir_arg).transpose()?;
+    if server_dir.is_some() && !over_socket {
+        bail!("--server-dir forwards the server's socket; add --socket");
+    }
+    let remote = match &server_dir {
+        Some(dir) => server_endpoint(destination, dir)?,
+        None => remote_endpoint(destination)?,
+    };
     let paths = Paths::from_env()?;
     let file = endpoint_file(&paths, &name);
     let (forwarded, args) = if over_socket {
-        let remote_socket = match remote.socket.clone() {
-            Some(socket) if socket.starts_with('/') => socket,
-            Some(_) => bail!(
+        let remote_socket = match (&server_dir, remote.socket.clone()) {
+            (Some(dir), _) => format!("{dir}/{}", imperium_config::SOCKET_FILE),
+            (None, Some(socket)) if socket.starts_with('/') => socket,
+            (None, Some(_)) => bail!(
                 "{destination} listens on a Windows named pipe, which SSH cannot forward; \
                  connect without --socket"
             ),
-            None => bail!(
+            (None, None) => bail!(
                 "{destination} has no local socket; set daemon.socket = true there and restart its daemon, \
                  or check its log for why the socket could not open"
             ),
@@ -239,6 +295,62 @@ mod tests {
         assert_eq!(
             args,
             "-N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L 127.0.0.1:40000:127.0.0.1:52011 gpu-box"
+        );
+    }
+
+    #[test]
+    fn a_server_folder_is_read_with_cat_as_one_quoted_argument() {
+        let dir = server_dir_arg("/srv/imperium/run").unwrap();
+        assert_eq!(
+            endpoint_read_command(&dir),
+            "cat -- '/srv/imperium/run/endpoint.json'"
+        );
+        // A trailing slash does not double up; spaces stay inside the quotes.
+        let dir = server_dir_arg("/srv/my stack/run/").unwrap();
+        assert_eq!(
+            endpoint_read_command(&dir),
+            "cat -- '/srv/my stack/run/endpoint.json'"
+        );
+    }
+
+    #[test]
+    fn a_relative_server_folder_or_one_that_could_break_the_quoting_is_refused() {
+        for bad in [
+            "run",
+            "./run",
+            "",
+            "~/run",
+            "/srv/it's",
+            "/srv/\"run\"",
+            "/srv/run\nrm -rf x",
+            "/srv/run\rx",
+            "/srv/run\0x",
+            "/srv/run\t",
+        ] {
+            assert!(server_dir_arg(bad).is_err(), "{bad:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn a_server_socket_forward_matches_the_host_socket_forward() {
+        let dir = server_dir_arg("/srv/imperium/run").unwrap();
+        let socket = format!("{dir}/{}", imperium_config::SOCKET_FILE);
+        let server = socket_forward_args(
+            "gpu-box",
+            std::path::Path::new("/home/me/remotes/gpu-box.sock"),
+            &socket,
+        );
+        let host = socket_forward_args(
+            "gpu-box",
+            std::path::Path::new("/home/me/remotes/gpu-box.sock"),
+            "/srv/imperium/run/daemon.sock",
+        );
+        assert_eq!(server, host);
+        assert!(server.contains(&"StreamLocalBindMask=0177".to_string()));
+        assert_eq!(
+            server.last().map(String::as_str),
+            Some("gpu-box"),
+            "the destination ends the arguments"
         );
     }
 

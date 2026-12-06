@@ -1,7 +1,7 @@
 //! The Unix domain socket transport.
 
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use tokio::net::{UnixListener, UnixStream};
@@ -42,6 +42,33 @@ impl Listener {
             .create(&directory)?;
         // An existing folder keeps its mode through `create`; make it private regardless.
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+        Self::bind_socket(&directory)
+    }
+
+    /// Binds the socket in `folder` itself, a folder the operator chose (`daemon.socket_dir`,
+    /// bind-mounted from the host in the server image). Nothing is repaired: an existing folder
+    /// must be a real folder (not a link), owned by this process's user, with no group or other
+    /// permission bits, or it is refused with a message naming what to fix. A missing folder is
+    /// created (mode 0700). Then as [`Listener::bind`].
+    pub fn bind_in(folder: &Path) -> io::Result<Self> {
+        match std::fs::symlink_metadata(folder) {
+            Ok(metadata) => check_folder(folder, &metadata, effective_uid())?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(folder)?;
+                // Private whatever the umask said, then checked as an existing folder is, so a
+                // link that appeared between the two calls is not trusted either.
+                std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
+                check_folder(folder, &std::fs::symlink_metadata(folder)?, effective_uid())?;
+            }
+            Err(error) => return Err(error),
+        }
+        Self::bind_socket(folder)
+    }
+
+    fn bind_socket(directory: &Path) -> io::Result<Self> {
         let path = directory.join(SOCKET);
         remove_stale(&path)?;
         let inner = UnixListener::bind(&path)?;
@@ -64,6 +91,46 @@ impl Drop for Listener {
         // Best effort: the next start also clears a leftover.
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+/// The user this process runs as.
+#[allow(unsafe_code)]
+fn effective_uid() -> u32 {
+    // SAFETY: `geteuid` takes no arguments, touches no memory and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Refuses a socket folder another user could use: a link (it could point anywhere), anything
+/// that is not a folder, a folder owned by another user, or one with group or other bits.
+fn check_folder(folder: &Path, metadata: &std::fs::Metadata, uid: u32) -> io::Result<()> {
+    let refuse = |why: String| Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+    if metadata.file_type().is_symlink() {
+        return refuse(format!(
+            "the socket folder {} is a symbolic link; use the real folder",
+            folder.display()
+        ));
+    }
+    if !metadata.is_dir() {
+        return refuse(format!(
+            "the socket folder {} is not a folder",
+            folder.display()
+        ));
+    }
+    if metadata.uid() != uid {
+        return refuse(format!(
+            "the socket folder {} is owned by user {}, not by the daemon's user {uid}; chown it",
+            folder.display(),
+            metadata.uid()
+        ));
+    }
+    let mode = metadata.mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return refuse(format!(
+            "the socket folder {} has mode {mode:03o}; it must be 700 (chmod 700)",
+            folder.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Removes `path` when it is a socket nobody listens on.
@@ -159,5 +226,74 @@ mod tests {
         let error = Listener::bind(dir.path()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&path).unwrap(), b"mine");
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn a_chosen_folder_is_created_private_and_used_again_when_it_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("run");
+
+        let listener = Listener::bind_in(&folder).unwrap();
+        assert_eq!(PathBuf::from(listener.address()), folder.join(SOCKET));
+        assert_eq!(mode_of(&folder), 0o700);
+        assert_eq!(mode_of(&folder.join(SOCKET)), 0o600);
+        drop(listener);
+        assert!(!folder.join(SOCKET).exists());
+        // The folder stays, and a restart binds in it again.
+        drop(Listener::bind_in(&folder).unwrap());
+    }
+
+    #[test]
+    fn a_chosen_folder_with_group_or_other_bits_is_refused_and_left_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        for bits in [0o750, 0o705, 0o770, 0o777] {
+            let folder = dir.path().join(format!("open-{bits:o}"));
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(bits)).unwrap();
+            let error = Listener::bind_in(&folder).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains("chmod 700"), "{error}");
+            // Refused means untouched: nothing was repaired and no socket was made.
+            assert_eq!(mode_of(&folder), bits);
+            assert!(!folder.join(SOCKET).exists());
+        }
+    }
+
+    #[test]
+    fn a_chosen_folder_that_is_a_link_or_a_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let error = Listener::bind_in(&link).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+        assert!(!real.join(SOCKET).exists());
+
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let error = Listener::bind_in(&file).unwrap_err();
+        assert!(error.to_string().contains("not a folder"), "{error}");
+    }
+
+    #[test]
+    fn a_chosen_folder_owned_by_another_user_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("run");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let metadata = std::fs::symlink_metadata(&folder).unwrap();
+        // The check compares against the daemon's uid, so a different one stands for the
+        // folder belonging to someone else.
+        check_folder(&folder, &metadata, effective_uid()).unwrap();
+        let error = check_folder(&folder, &metadata, effective_uid() + 1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("owned by user"), "{error}");
     }
 }
