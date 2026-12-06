@@ -7,6 +7,8 @@ impl Agent {
     /// for the message first; the first message carries their status, so the root decides
     /// whether to resume, re-brief, or cancel them.
     pub(super) async fn take_steering(&mut self) {
+        // A message steered from a labelled conversation labels this agent.
+        self.labelled |= self.shared.labels_of(&self.id);
         let steering = self.inbox.take_steering();
         if steering.is_empty() {
             return;
@@ -373,6 +375,8 @@ impl Agent {
         // The turn driver seam: a session with a Ratio harness
         // runs its root agent's turns as the harness's `@turn` entry; every other agent, and
         // every other session, runs the native loop below.
+        // A message queued from a labelled conversation labels this agent.
+        self.labelled |= self.shared.labels_of(&self.id);
         if self.labelled != 0 && !self.model.local {
             return self.refuse_labelled(text, attachments);
         }

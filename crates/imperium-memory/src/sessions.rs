@@ -134,7 +134,9 @@ pub struct SearchQuery<'a> {
     /// `Some(true)`: archived sessions only; `Some(false)`: running ones only; `None`: both.
     pub archived: Option<bool>,
     pub limit: usize,
-    /// A session to leave out (the one searching).
+    /// A session to leave out (the one searching: an agent's search). An agent's search also
+    /// never sees another session's chunks from its first labelled (secret) conversation on;
+    /// the user's own search (`None`) does.
     pub exclude: Option<&'a str>,
 }
 
@@ -754,6 +756,10 @@ impl SessionIndex {
     /// model the chunks were embedded with; without it, ranking is by keyword alone.
     pub fn search(&self, query: &SearchQuery, query_vector: Option<&[f32]>) -> Vec<SearchHit> {
         let terms = retrieval::query_terms(query.text, MIN_WORD);
+        // An agent searching never reads another session's labelled chunks.
+        let hidden = |indexed: &Indexed, chunk: usize| {
+            query.exclude.is_some() && indexed.labelled_from.is_some_and(|from| chunk >= from)
+        };
         let sessions = self.lock();
         let candidates: Vec<(&String, &Indexed)> = sessions
             .iter()
@@ -767,6 +773,7 @@ impl SessionIndex {
                 indexed
                     .open
                     .as_ref()
+                    .filter(|_| !hidden(indexed, indexed.chunks.len()))
                     .map(|open| (id.as_str(), retrieval::words(&open.text, MIN_WORD)))
             })
             .collect();
@@ -822,6 +829,9 @@ impl SessionIndex {
             };
             for (id, indexed) in &candidates {
                 for (chunk, tf) in indexed.postings.get(term).into_iter().flatten() {
+                    if hidden(indexed, *chunk as usize) {
+                        continue;
+                    }
                     let kind = indexed.chunks[*chunk as usize].kind;
                     let length = f64::from(indexed.lengths[*chunk as usize]);
                     let entry = keyword.entry((id.as_str(), *chunk)).or_default();
@@ -862,6 +872,9 @@ impl SessionIndex {
                     continue;
                 }
                 for (chunk, chunk_vector) in &indexed.vectors {
+                    if hidden(indexed, *chunk as usize) {
+                        continue;
+                    }
                     let similarity = retrieval::cosine(vector, chunk_vector);
                     if similarity >= MIN_SIMILARITY {
                         semantic.push(((id.as_str(), *chunk), similarity));

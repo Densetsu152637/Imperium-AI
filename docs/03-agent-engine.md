@@ -1270,7 +1270,9 @@ and what it writes and makes belongs to that frame.
   asked instead), a steered or queued message to a subagent, a question to a knowledge agent, an
   MCP server's sampling request, the session's generated title, and session search (from the
   first labelled event on, the session's chunks are indexed by keyword only and never embedded,
-  and a query its agents write is never embedded).
+  and a query its agents write is never embedded; an agent's search in any other session never
+  reads those chunks, while the user's own search does). A subagent a labelled conversation
+  steers or queues a message to is labelled too, and so is a retry of its task.
 - **`model.chat`.** Sends the engine's system prompt for the conversation and its messages, streams
   the reply text of the main conversation to the client as `text_delta`, and adds the reply to
   the conversation when it is handed to the program. A call that is cut (cancelled, dropped, past

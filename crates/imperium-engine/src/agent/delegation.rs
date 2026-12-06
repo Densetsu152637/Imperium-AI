@@ -958,19 +958,16 @@ impl Agent {
                 args.agent_id
             ));
         }
-        // A message written from a labelled conversation never reaches a hosted model.
-        if self.labelled != 0
-            && self
-                .shared
-                .agents
-                .model(&args.agent_id)
-                .is_none_or(|model| !model.local)
-        {
-            return Err(format!(
-                "this conversation holds labelled (secret) data and {} runs on a hosted model, so the message was not sent",
-                args.agent_id
-            ));
+        if let Some(refused) = steer_refusal(
+            self.labelled,
+            self.shared.agents.model(&args.agent_id).as_ref(),
+            &args.agent_id,
+        ) {
+            return Err(refused);
         }
+        // What it reads now came from a labelled conversation: it is labelled too (it takes
+        // the label in at its next safe point, and a retry of its task keeps it).
+        self.shared.label_agent(&args.agent_id, self.labelled);
         let id = self.shared.inboxes.next_id();
         let message = self
             .shared
@@ -1116,6 +1113,16 @@ pub(super) fn needs_escalation(report: &TaskReport) -> bool {
             .lines()
             .next()
             .is_some_and(|line| line.trim() == "CONFIDENCE: LOW")
+}
+
+/// Why a message to subagent `id` (on `model`, `None` when unknown) is refused: one written
+/// from a labelled conversation (`labelled`) never reaches a hosted model.
+fn steer_refusal(labelled: u32, model: Option<&ResolvedModel>, id: &str) -> Option<String> {
+    (labelled != 0 && model.is_none_or(|model| !model.local)).then(|| {
+        format!(
+            "this conversation holds labelled (secret) data and {id} runs on a hosted model, so the message was not sent"
+        )
+    })
 }
 
 /// What a subagent needs to be retried on a stronger route when it fails.
@@ -1270,7 +1277,9 @@ pub(super) async fn run_escalating(
             break;
         };
         let spec = routed.model.spec.clone();
-        if retry.labelled != 0 && !routed.model.local {
+        // Labelled at spawn, or since (a steered message from a labelled conversation).
+        let labelled = retry.labelled | shared.labels_of(&id);
+        if labelled != 0 && !routed.model.local {
             notice(format!(
                 "{id} on {failed_spec} needs a stronger route, but {spec} is hosted and the task \
                  holds labelled (secret) data, so it is not retried"
@@ -1308,7 +1317,7 @@ pub(super) async fn run_escalating(
             None,
         )
         .with_effort(retry.effort);
-        next.labelled = retry.labelled;
+        next.labelled = labelled;
         if let Some(named) = &retry.named {
             next = next.with_named(named.clone());
         }
@@ -1620,4 +1629,40 @@ pub(crate) fn resume_subagent(
         _ => text,
     };
     Ok((tokio::spawn(run_subagent(agent, text, None, true)), spec))
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+
+    fn model(local: bool) -> ResolvedModel {
+        ResolvedModel {
+            spec: "x:m".into(),
+            endpoint: imperium_models::Endpoint {
+                base_url: String::new(),
+                api_key: None,
+            },
+            model: "m".into(),
+            local,
+            context_window: None,
+            kind: "openai".into(),
+            reasoning: None,
+            pricing: None,
+        }
+    }
+
+    /// A message from a labelled conversation reaches a local subagent only: never a hosted
+    /// one, nor one whose model is unknown; an unlabelled one goes anywhere.
+    #[test]
+    fn a_labelled_message_reaches_only_a_local_subagent() {
+        let refused = steer_refusal(1, Some(&model(false)), "t1").expect("refused");
+        assert!(
+            refused.contains("labelled") && refused.contains("t1"),
+            "{refused}"
+        );
+        assert!(steer_refusal(1, None, "t1").is_some());
+        assert!(steer_refusal(1, Some(&model(true)), "t1").is_none());
+        assert!(steer_refusal(0, Some(&model(false)), "t1").is_none());
+        assert!(steer_refusal(0, None, "t1").is_none());
+    }
 }

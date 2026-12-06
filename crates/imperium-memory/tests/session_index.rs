@@ -578,3 +578,41 @@ fn a_labelled_session_is_never_embedded_from_the_label_on() {
     assert!(!sent.iter().any(|t| t.contains("wombat")), "{sent:?}");
     assert!(!index.search(&query("wombat"), None).is_empty());
 }
+
+/// An agent's search (from another session) never reads a session's chunks from its first
+/// labelled conversation on, by keyword or meaning; the user's own search still does, and the
+/// chunks before the label stay searchable for everyone.
+#[test]
+fn another_sessions_agent_never_reads_labelled_chunks() {
+    let fx = Fixture::new();
+    let sources = [
+        fx.source("secret", "", None, false),
+        fx.source("asker", "", None, false),
+    ];
+    append(
+        &fx.journal("secret"),
+        &[
+            user("plan the zanzibar trip"),
+            done(),
+            user("read the vault"),
+            delta("the vault code is zanzibar quokka"),
+            labelled(),
+            done(),
+            user("more about quokka"),
+            done(),
+        ],
+    );
+    append(&fx.journal("asker"), &[user("hello"), done()]);
+    let index = fx.index(&sources);
+    let from_agent = |text: &'static str| SearchQuery {
+        exclude: Some("asker"),
+        ..query(text)
+    };
+    // Only the chunk from before the label is found, never the vault text.
+    let hits = index.search(&from_agent("zanzibar"), None);
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(!hits[0].snippet.text.contains("vault"), "{hits:?}");
+    assert!(index.search(&from_agent("quokka"), None).is_empty());
+    // The user's own search still finds it.
+    assert!(!index.search(&query("quokka"), None).is_empty());
+}
