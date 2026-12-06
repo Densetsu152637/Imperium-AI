@@ -9,7 +9,7 @@ import type { DownloadJob, SessionControlResult, SuggestionRespondResult } from 
 
 import { IconButton } from "../components/IconButton";
 import { Notice } from "../components/Notice";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import type { SuggestionEntry } from "../sessions/sessions";
 
 const GIB = 1024 * 1024 * 1024;

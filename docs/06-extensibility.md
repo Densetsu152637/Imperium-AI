@@ -1294,22 +1294,16 @@ asking**, using what the operating system says about the caller.
 - **How it was confirmed is recorded.** The approval keeps `confirmed: "os" | "dev"`. A release
   daemon honours only `os`; a record from before the field, or `dev`, is untrusted there, so the
   user is asked again.
-- **Residual risk, and how the loader closes it.** The approvals file (`mod-approvals.json`) is
-  the user's own data: a process running as the same user can edit it directly and write
-  `trusted` and `confirmed: "os"` itself, without any prompt, and `mods.list` then reports the
-  mod as trusted. The grant check protects the grant path, not the file, so the loader does not
-  rely on the file: `mods.load_trusted` re-checks the record and the folder's hash at load and
-  raises the operating system's prompt again before the first load of each mod and content in a
-  run of the daemon ([the loader](#trusted-main-context-mods-implemented)). A forged record
-  therefore still needs the user's own confirmation, for that id and hash, before anything of
-  the mod runs in the window; this holds after a reinstall too, since every install, update,
-  uninstall or undo of the id forgets what the run remembered for it, and only a confirmed
-  install remembers again. What remains: the confirmation is remembered in the daemon's
-  memory for the rest of its run (while that install stands), so a mod confirmed once and then edited is caught by the hash
-  check, not by a new prompt; the prompt shows no details under polkit; same-user input
-  automation could click the prompt (a secure desktop or an input-authenticity check would
-  close that); and a Windows job object (breakaway disallowed) or Linux
-  `PR_SET_CHILD_SUBREAPER` for the detached-process gap above is still open.
+- **Residual risk.** The approvals file (`mod-approvals.json`) is the user's own data: a process
+  running as the same user can edit it directly and write `trusted` and `confirmed: "os"` itself,
+  without any prompt. The check protects the grant path, not the file. Follow-up before the
+  loader ships: re-confirm at load time (an OS prompt when a trusted mod is first loaded in a
+  session), or keep the record in OS-protected storage the user's other processes cannot write.
+  Also open: same-user input automation that clicks the prompt (a secure desktop or an
+  input-authenticity check), and a Windows job object (breakaway disallowed) or Linux
+  `PR_SET_CHILD_SUBREAPER` for the detached-process gap above. The loader still waits on the
+  policy work under
+  [trusted main-context mods](#trusted-main-context-mods-trust-implemented-loader-not-built).
 
 Contribution points: new panels, modules placeable inside any panel
 ([layout](07-desktop-ui.md#modules-inside-panels)), extensions to any panel's slots, panel wrappers and

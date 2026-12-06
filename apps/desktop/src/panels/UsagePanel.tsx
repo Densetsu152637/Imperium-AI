@@ -11,7 +11,7 @@ import { EmptyState } from "../components/EmptyState";
 import { LoadingState } from "../components/LoadingState";
 import { Notice } from "../components/Notice";
 import { describeUsage, formatShare, formatUsd } from "../models/budgets";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { formatTokens } from "../sessions/sessions";
 
 const DAYS = 30;

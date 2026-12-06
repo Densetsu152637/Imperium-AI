@@ -18,7 +18,7 @@ import { matches, DialogNavGroup, DialogNavItem, Dialog } from "../components/Di
 import { Row } from "../components/SettingsRow";
 import { ShortcutsSection } from "../components/ShortcutsSection";
 import { Switch as Toggle } from "../components/Switch";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { type Daemon, DaemonSettings } from "../shared/DaemonControl";
 import { addModelFolder } from "../panels/ModelSetup";
 import { preview } from "../shared/notify";
