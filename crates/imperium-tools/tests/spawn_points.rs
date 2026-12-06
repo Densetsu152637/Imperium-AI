@@ -63,8 +63,9 @@ const SPAWN_POINTS: &[(&str, &str, usize, &str)] = &[
         "runtime.rs",
         "Command::new(",
         1,
-        "ProcessRunner, a remote runtime's client, started by caps::run_capped: reached only \
-         through remote_files, whose remote() checks the flag before the runner is asked",
+        "ProcessRunner, a remote runtime's client, started by caps::run_capped: a workspace \
+         reaches it only through remote_files, whose remote() checks the flag before the runner \
+         is asked; the daemon's own runtime checks also call it, and those belong to no workspace",
     ),
     (
         "sandbox.rs",
