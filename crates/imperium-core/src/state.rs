@@ -345,6 +345,11 @@ fn hide_credentials_from_os_tier(paths: &Paths, settings: &Settings) {
     {
         hidden.push(file.into());
     }
+    // A socket folder the operator chose (`daemon.socket_dir`) holds the socket and `endpoint.json`
+    // (with the token) just as `<data>/ipc` does.
+    if let Some(folder) = &settings.daemon.socket_dir {
+        hidden.push(folder.clone());
+    }
     imperium_tools::hide_from_os_sandbox(hidden);
     // The endpoint file exists while the daemon runs: while it is missing (a folder around it was
     // renamed away), no command runs in the OS or container tier.
@@ -615,6 +620,8 @@ impl DaemonState {
             terminals: crate::terminal::TerminalService::default(),
         });
         state.apply_load_view();
+        // A cap that stops a command is told to every client (`resource.limited`).
+        crate::limits::connect(state.announcements.clone());
         // After a restart the folders environments add are guarded from the start, not only once
         // a session in each has loaded.
         state.guard_environment_plugin_folders();

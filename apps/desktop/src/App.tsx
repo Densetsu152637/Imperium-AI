@@ -139,6 +139,7 @@ import { bindingFor } from "./settings/shortcuts";
 import { CommandPalette, useRegisterCommands } from "./commands/CommandPalette";
 import { splashDone } from "./shared/boot";
 import { Tour } from "./tour/Tour";
+import { HelpMenu } from "./tour/HelpMenu";
 import { useTour } from "./tour/useTour";
 import { emitPanelEvent, detachedPanelId, listenPanelEvents, openPanelWindow } from "./shared/panelWindows";
 import { ConnectorsWindow } from "./connectors/ConnectorsWindow";
@@ -1704,6 +1705,7 @@ export function App() {
           />
         )}
         <div className="titlebar-tools">
+          <HelpMenu onTour={startTour} onSettings={(section) => { setSettingsRequest({ section }); setShowSettings(true); }} />
           <IconButton
             icon={Plug}
             onClick={() => setShowConnectors((open) => !open)}

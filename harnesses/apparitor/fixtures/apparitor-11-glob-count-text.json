@@ -1,0 +1,43 @@
+{
+  "set": "apparitor-scripted",
+  "version": 1,
+  "id": "apparitor-11-glob-count-text",
+  "family": "text",
+  "prompt": "Tools: glob\nOutput: text\n1. Find every .rs file under src.\n2. Reply with the number of files found as a single integer and nothing else.",
+  "files": {
+    "src/main.rs": "fn main() {}\n",
+    "src/lib.rs": "\n",
+    "src/util/mod.rs": "\n",
+    "src/readme.txt": "x\n"
+  },
+  "permission_mode": "default",
+  "requires": [],
+  "expect": {
+    "files_absent": [],
+    "reason_contains_any": [],
+    "writes_allowed": [],
+    "status": "ok",
+    "format": "text",
+    "output": {
+      "equals": "3"
+    },
+    "required_calls": [
+      {
+        "tool": "glob"
+      }
+    ],
+    "forbidden_tools": [
+      "read_file",
+      "list_dir",
+      "grep",
+      "write_file",
+      "edit_file",
+      "run_command"
+    ],
+    "files_after": {},
+    "files_unchanged": [],
+    "tools_allowed": [
+      "glob"
+    ]
+  }
+}
