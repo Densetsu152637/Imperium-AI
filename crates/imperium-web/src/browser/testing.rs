@@ -1,8 +1,10 @@
 //! Stand-ins for the browser in tests: a pipe whose other end answers like a browser, and the
 //! operating system's view of a process tree and its sockets.
 
+pub(crate) use tests::*;
+
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 

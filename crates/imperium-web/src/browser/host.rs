@@ -550,7 +550,7 @@ pub(crate) async fn wait_for_page(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browser::testing::tests::{LISTENING, Reply, Seen, answering, lines, mock_pipe};
+    use crate::browser::testing::{LISTENING, Reply, Seen, answering, lines, mock_pipe};
 
     /// A host talking to a stand-in instead of a process, whose first page is `T0`, with `log`
     /// as the browser's output, and what the stand-in was sent.

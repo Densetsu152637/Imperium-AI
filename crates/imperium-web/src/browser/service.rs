@@ -371,7 +371,7 @@ impl Inner {
 mod tests {
     use super::*;
     use crate::browser::browser_for_tests;
-    use crate::browser::testing::tests::process_exists;
+    use crate::browser::testing::process_exists;
     use axum::Router;
     use axum::response::Html;
     use axum::routing::get;

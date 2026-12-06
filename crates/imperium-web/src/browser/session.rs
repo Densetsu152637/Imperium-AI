@@ -865,7 +865,7 @@ mod tests {
     use crate::browser::browser_for_tests;
     use crate::browser::host::FirstPage;
     use crate::browser::service::{BrowserConfig, BrowserService, ProfileMode};
-    use crate::browser::testing::tests::{LISTENING, Reply, Seen, answering, mock_pipe};
+    use crate::browser::testing::{LISTENING, Reply, Seen, answering, mock_pipe};
 
     use axum::Router;
     use axum::routing::get;
@@ -1064,7 +1064,7 @@ mod tests {
         // The listing sees a port this process holds, so an empty answer below means something.
         let own = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         assert!(
-            crate::browser::testing::tests::listening_pids().contains(&std::process::id()),
+            crate::browser::testing::listening_pids().contains(&std::process::id()),
             "the listing does not see this test's own port"
         );
         drop(own);
@@ -1073,10 +1073,10 @@ mod tests {
         let (_service, mut browser) = launch_for_tests(&program, profile.path()).await;
         // It answers on its pipe, and has finished starting (the warm-up ran).
         assert!(browser.view().await.unwrap().screenshot.len() > 100);
-        let tree = crate::browser::testing::tests::process_tree(
+        let tree = crate::browser::testing::process_tree(
             browser.process_id().expect("the browser's process id"),
         );
-        let listening: Vec<u32> = crate::browser::testing::tests::listening_pids()
+        let listening: Vec<u32> = crate::browser::testing::listening_pids()
             .into_iter()
             .filter(|pid| tree.contains(pid))
             .collect();
