@@ -15,8 +15,9 @@
 //! whole to a `.tmp` and then renamed over its name (a `.tmp` left by a crash is ignored and
 //! replaced by the next write), and the folder counts against the same size budget as the saved
 //! results ([`crate::spill::check_budget`]). Scope ids are integers parsed from names, never
-//! joined as text, so no id can walk out of the folder, and an agent key is cut down to
-//! `[A-Za-z0-9_-]` before it is a folder name, so no task id can either.
+//! joined as text, so no id can walk out of the folder, and an agent key holds only `[a-z0-9_-]`
+//! (a task id outside that is hashed, [`AgentKey::subagent`]), so no task id can either, and no
+//! two task ids share a folder, on a case-insensitive file system too.
 //!
 //! This stage is the store alone: nothing here changes what a conversation holds.
 
@@ -29,6 +30,7 @@ use crate::artefacts::CHARS_PER_TOKEN;
 use crate::scope::{Scope, ScopeId, ScopeKind, ScopeState, UNSCOPED};
 use crate::spill::{
     RESULTS_EXT, SCOPES_EXT, budget_dirs, check_budget, is_link, refuse_link, shared_bytes,
+    subfolders,
 };
 
 /// The format of every file in the store.
@@ -54,8 +56,15 @@ pub(crate) const SUMMARY_OPEN: &str = "<scope-summary id=\"";
 const ROOT_DIR: &str = "root";
 /// What a subagent's folder name starts with, ahead of its key.
 const AGENT_DIR_PREFIX: &str = "agent-";
-/// Most characters of a subagent key, so a folder name stays short.
+/// Most characters of a subagent key taken verbatim from its task id, so a folder name stays
+/// short.
 const MAX_KEY_CHARS: usize = 64;
+/// What a hashed key starts with. A verbatim key never does, so the two forms cannot meet.
+const HASHED_PREFIX: char = '_';
+/// Most characters of the readable part of a hashed key.
+const HASHED_READABLE_CHARS: usize = 32;
+/// The hex digits of the task id's SHA-256 a hashed key ends with: 64 bits.
+const HASH_HEX_DIGITS: usize = 16;
 
 /// The agent a scope belongs to. Each agent numbers its scopes from 1, so an id alone names a
 /// scope only within one agent.
@@ -63,38 +72,42 @@ const MAX_KEY_CHARS: usize = 64;
 pub(crate) enum AgentKey {
     /// The session's root agent. Its scopes are named by a bare id.
     Root,
-    /// A subagent, by a key made from its task id: only `[A-Za-z0-9_-]`, never empty.
+    /// A subagent, by a key made from its task id: only `[a-z0-9_-]`, never empty.
     Sub(String),
 }
 
 impl AgentKey {
-    /// The key of the subagent whose task id is `task_id`. Characters outside `[A-Za-z0-9_-]`
-    /// become `_`, and a task id that had to change (or was cut at [`MAX_KEY_CHARS`]) gets a hash
-    /// of the original on the end, so two task ids never share a folder.
+    /// The key of the subagent whose task id is `task_id`, one to one. A task id of 1 to
+    /// [`MAX_KEY_CHARS`] characters from `[a-z0-9_-]` that does not start with `_` is the key as
+    /// it is (the engine's `t<digits>` ids stay readable). Any other (an uppercase letter
+    /// included, since a case-insensitive file system would fold it onto the lowercase id) is
+    /// hashed: `_`, a readable part (lowercased, other characters as `_`, cut short), `-` and 64
+    /// bits of its SHA-256 in hex. Only a hashed key starts with `_`, and every key is lowercase,
+    /// so two task ids share a folder only when their hashes collide.
     pub(crate) fn subagent(task_id: &str) -> AgentKey {
-        let mut key: String = task_id
-            .chars()
-            .map(|c| if is_key_char(c) { c } else { '_' })
-            .take(MAX_KEY_CHARS)
-            .collect();
-        if key.is_empty() || key != task_id {
-            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-            for byte in task_id.bytes() {
-                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-            }
-            if key.is_empty() {
-                key.push_str("agent");
-            }
-            key = format!("{key}-{:08x}", hash & 0xffff_ffff);
+        if is_verbatim_key(task_id) {
+            return AgentKey::Sub(task_id.to_string());
         }
-        AgentKey::Sub(key)
+        let readable: String = task_id
+            .chars()
+            .map(|c| c.to_ascii_lowercase())
+            .map(|c| if is_key_char(c) { c } else { '_' })
+            .take(HASHED_READABLE_CHARS)
+            .collect();
+        let digest = <sha2::Sha256 as sha2::Digest>::digest(task_id.as_bytes());
+        let hex: String = digest
+            .iter()
+            .take(HASH_HEX_DIGITS / 2)
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        AgentKey::Sub(format!("{HASHED_PREFIX}{readable}-{hex}"))
     }
 
-    /// The key a marker names: the text must already be a valid key (what [`Self::subagent`]
-    /// made), so a hand-made marker cannot name a folder the store would not have made.
+    /// The key a marker names: the text must have a shape [`Self::subagent`] makes (a verbatim
+    /// key, or a hashed one), so a hand-made marker cannot name a folder the store would not have
+    /// made.
     fn parse(text: &str) -> Option<AgentKey> {
-        let fits = !text.is_empty() && text.chars().count() <= MAX_KEY_CHARS + 9;
-        (fits && text.chars().all(is_key_char)).then(|| AgentKey::Sub(text.to_string()))
+        (is_verbatim_key(text) || is_hashed_key(text)).then(|| AgentKey::Sub(text.to_string()))
     }
 
     /// The name of the agent's folder inside the scope folder.
@@ -106,8 +119,35 @@ impl AgentKey {
     }
 }
 
+/// A character a subagent key may hold: `[a-z0-9_-]`.
 fn is_key_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+    c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-'
+}
+
+/// Whether `text` is a key taken verbatim from a task id: 1 to [`MAX_KEY_CHARS`] key characters,
+/// not starting with [`HASHED_PREFIX`].
+fn is_verbatim_key(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_KEY_CHARS
+        && !text.starts_with(HASHED_PREFIX)
+        && text.chars().all(is_key_char)
+}
+
+/// Whether `text` has the shape of a hashed key: [`HASHED_PREFIX`], at most
+/// [`HASHED_READABLE_CHARS`] key characters, `-` and [`HASH_HEX_DIGITS`] lowercase hex digits.
+fn is_hashed_key(text: &str) -> bool {
+    let Some((readable, hex)) = text
+        .strip_prefix(HASHED_PREFIX)
+        .and_then(|rest| rest.rsplit_once('-'))
+    else {
+        return false;
+    };
+    readable.len() <= HASHED_READABLE_CHARS
+        && readable.chars().all(is_key_char)
+        && hex.len() == HASH_HEX_DIGITS
+        && hex
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
 }
 
 /// A scope named in full: the agent that owns it and its id.
@@ -380,25 +420,15 @@ impl ScopeStore {
     }
 
     /// The folders that share the session's size budget: the saved results, the scope folder and
-    /// the folder of every agent in it.
+    /// the folder of every agent in it. The same list a saved result is checked against
+    /// ([`budget_dirs`]), so the two cannot drift apart.
     fn budget_paths(&self) -> Vec<PathBuf> {
-        let mut dirs = budget_dirs(&self.root);
-        dirs.extend(self.agent_dirs());
-        dirs
+        budget_dirs(&self.root)
     }
 
     /// The folders of the agents in the scope folder (a link is not one).
     fn agent_dirs(&self) -> Vec<PathBuf> {
-        if is_link(&self.root) {
-            return Vec::new();
-        }
-        std::fs::read_dir(&self.root)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-            .map(|entry| entry.path())
-            .collect()
+        subfolders(&self.root)
     }
 
     /// Writes `scope`, replacing a file of the same id. Refuses a folder that is a link, a scope
@@ -1109,6 +1139,23 @@ mod tests {
     }
 
     #[test]
+    fn a_subagents_scope_counts_against_a_saved_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("s.jsonl");
+        let worker = ScopeStore::for_journal(&journal)
+            .with_limits(2_000, 1_000_000)
+            .for_agent(AgentKey::subagent("t3"));
+        worker.put(&stored(1, &"s".repeat(1_200))).unwrap();
+        // Only the subagent's folder holds a scope, and it still takes from the results' room.
+        let results = results_dir(&journal);
+        let error =
+            crate::spill::save_within(&results, "grep", &"r".repeat(900), 2_000).unwrap_err();
+        assert!(error.to_string().contains("would pass"), "{error}");
+        // A result that fits the room left is saved.
+        crate::spill::save_within(&results, "grep", &"r".repeat(50), 2_000).unwrap();
+    }
+
+    #[test]
     fn the_exclusion_list_names_the_results_and_scope_folders() {
         assert_eq!(RESULT_LIKE_DIRS, ["results", "scopes"]);
         let journal = Path::new("sessions/abc.jsonl");
@@ -1248,8 +1295,12 @@ mod tests {
         let AgentKey::Sub(key) = sub(&long) else {
             panic!("a subagent key");
         };
-        assert!(key.chars().count() <= MAX_KEY_CHARS + 9);
+        assert!(key.len() <= MAX_KEY_CHARS, "{key}");
         assert_ne!(sub(&long), sub(&format!("{long}y")));
+        // The longest verbatim key is kept; one character more is hashed.
+        let longest = "x".repeat(MAX_KEY_CHARS);
+        assert_eq!(sub(&longest), AgentKey::Sub(longest.clone()));
+        assert_ne!(sub(&format!("{longest}x")), sub(&longest));
         // A task id that tries to leave the folder writes inside it.
         let dir = tempfile::tempdir().unwrap();
         let root = ScopeStore::at(dir.path().join("s.scopes"));
@@ -1258,6 +1309,80 @@ mod tests {
             .unwrap();
         assert_eq!(names(dir.path()), ["s.scopes"]);
         assert_eq!(names(&dir.path().join("s.scopes")).len(), 1);
+    }
+
+    #[test]
+    fn task_ids_that_differ_only_in_case_never_share_a_folder() {
+        // The engine's own ids are kept as they are.
+        assert_eq!(sub("t1"), AgentKey::Sub("t1".into()));
+        assert_eq!(sub("t42"), AgentKey::Sub("t42".into()));
+        // An uppercase letter is hashed, so `T1` cannot fold onto `t1` on a case-insensitive
+        // file system: the folder names differ even lowercased.
+        let (upper, lower) = (sub("T1"), sub("t1"));
+        assert_ne!(upper, lower);
+        assert_ne!(
+            upper.dir_name().to_lowercase(),
+            lower.dir_name().to_lowercase()
+        );
+        assert_ne!(sub("T1"), sub("t1_"));
+        // Every key is lowercase.
+        for task in ["T1", "Task-7", "ABC", "a B"] {
+            let AgentKey::Sub(key) = sub(task) else {
+                panic!("a subagent key");
+            };
+            assert_eq!(key, key.to_lowercase(), "{task}");
+        }
+        // On disk too: both write, and each reads back its own.
+        let dir = tempfile::tempdir().unwrap();
+        let root = ScopeStore::at(dir.path().join("s.scopes"));
+        root.for_agent(sub("T1")).put(&stored(1, "upper")).unwrap();
+        root.for_agent(sub("t1")).put(&stored(1, "lower")).unwrap();
+        let read = |task: &str| {
+            root.for_agent(sub(task)).get(1).unwrap().unwrap().parts[0]
+                .content
+                .clone()
+        };
+        assert_eq!((read("T1"), read("t1")), ("upper".into(), "lower".into()));
+    }
+
+    #[test]
+    fn a_task_id_spelled_like_a_hashed_key_does_not_take_its_folder() {
+        let AgentKey::Sub(hashed) = sub("a b") else {
+            panic!("a subagent key");
+        };
+        assert!(
+            hashed.starts_with(HASHED_PREFIX) && is_hashed_key(&hashed),
+            "{hashed}"
+        );
+        // A task id that is the hashed key itself is hashed again, to another key.
+        assert_ne!(sub(&hashed), sub("a b"));
+        // So is the readable part with the hash, without the prefix, which is verbatim.
+        let forged = hashed.trim_start_matches(HASHED_PREFIX).to_string();
+        assert_eq!(sub(&forged), AgentKey::Sub(forged.clone()));
+        assert_ne!(sub(&forged), sub("a b"));
+        // A task id that starts with the prefix is never verbatim.
+        assert_ne!(sub("_x"), AgentKey::Sub("_x".into()));
+    }
+
+    #[test]
+    fn a_marker_names_only_a_key_the_store_makes() {
+        let AgentKey::Sub(hashed) = sub("Task 7") else {
+            panic!("a subagent key");
+        };
+        let too_long = "x".repeat(MAX_KEY_CHARS + 1);
+        let text = format!(
+            "{EJECTED_STUB_OPEN}{hashed}/3] {EJECTED_STUB_OPEN}_x/4] \
+             {EJECTED_STUB_OPEN}_x-0123/5] {EJECTED_STUB_OPEN}{too_long}/6] \
+             {EJECTED_STUB_OPEN}{}/7]",
+            "x".repeat(MAX_KEY_CHARS)
+        );
+        assert_eq!(
+            referenced_ids(&[&text]),
+            BTreeSet::from([
+                ScopeRef::new(sub("Task 7"), 3),
+                ScopeRef::new(sub(&"x".repeat(MAX_KEY_CHARS)), 7),
+            ])
+        );
     }
 
     #[test]
@@ -1364,6 +1489,23 @@ mod tests {
             "the root's"
         );
         assert!(child.for_agent(sub("task-7")).get(1).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_file_of_the_old_flat_layout_is_never_read_or_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let (parent_journal, child_journal) =
+            (dir.path().join("aaaa.jsonl"), dir.path().join("bbbb.jsonl"));
+        let folder = scopes_dir(&parent_journal);
+        std::fs::create_dir_all(&folder).unwrap();
+        let flat = serde_json::to_vec(&stored(1, "flat")).unwrap();
+        std::fs::write(folder.join("1.json"), flat).unwrap();
+        let root = ScopeStore::for_journal(&parent_journal);
+        assert!(root.get(1).unwrap().is_none());
+        assert!(root.ids().is_empty() && root.index().is_empty());
+        let prefix = format!("{EJECTED_STUB_OPEN}1]");
+        inherit_scopes(&parent_journal, &child_journal, "aaaa", "bbbb", &[&prefix]).unwrap();
+        assert!(!scopes_dir(&child_journal).exists());
     }
 
     #[test]

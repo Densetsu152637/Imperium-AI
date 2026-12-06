@@ -1183,6 +1183,12 @@ mod tests {
         assert!(!is_ejected("[ejected: scope 7]", &other, &ejected));
         assert!(!is_ejected("[ejected: scope 8]", &AgentKey::Root, &ejected));
         assert!(is_ejected("[ejected: scope t-1/7]", &other, &ejected));
+        // A task id that is hashed into its key names its scopes by that key.
+        let hashed = AgentKey::subagent("Task One");
+        let named = stub(&ScopeRef::new(hashed.clone(), 7));
+        assert!(named.starts_with("[ejected: scope _"), "{named}");
+        assert!(is_ejected(&named, &hashed, &ejected));
+        assert!(!is_ejected(&named, &AgentKey::Root, &ejected));
     }
 
     #[test]
