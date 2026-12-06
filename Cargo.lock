@@ -3094,6 +3094,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "imperium-phone-link"
+version = "0.2.0"
+dependencies = [
+ "futures-util",
+ "imperium-protocol",
+ "ring",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
+]
+
+[[package]]
 name = "imperium-policy"
 version = "0.2.0"
 dependencies = [

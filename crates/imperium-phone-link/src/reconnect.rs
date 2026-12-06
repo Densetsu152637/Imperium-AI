@@ -1,0 +1,91 @@
+use std::time::Duration;
+
+use imperium_protocol::methods::Peer;
+use ring::rand::{SecureRandom, SystemRandom};
+
+use crate::connection::Connection;
+use crate::credential::Credential;
+use crate::error::LinkError;
+use crate::transport::Transport;
+
+/// Capped exponential backoff with jitter.
+#[derive(Debug, Clone)]
+pub struct Backoff {
+    /// The wait before the first retry.
+    pub initial: Duration,
+    /// No wait is longer than this.
+    pub cap: Duration,
+    /// The share of each wait that may be shaved off at random (0 for none, 1 for up to all).
+    pub jitter: f64,
+    /// Give up after this many failed attempts (`None` never gives up).
+    pub max_attempts: Option<u32>,
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Backoff {
+            initial: Duration::from_millis(500),
+            cap: Duration::from_secs(30),
+            jitter: 0.5,
+            max_attempts: None,
+        }
+    }
+}
+
+impl Backoff {
+    /// The wait before retry number `retry` (0 for the first), given a random `unit` in `[0, 1]`.
+    /// The wait doubles each retry up to the cap; jitter only shortens it, so the cap holds.
+    pub fn delay(&self, retry: u32, unit: f64) -> Duration {
+        let doubled = self
+            .initial
+            .saturating_mul(1u32 << retry.min(31))
+            .min(self.cap);
+        let shaved = self.jitter.clamp(0.0, 1.0) * unit.clamp(0.0, 1.0);
+        doubled.mul_f64(1.0 - shaved)
+    }
+}
+
+/// A random number in `[0, 1)` from the operating system, for [`connect_with_retry`]'s jitter.
+pub fn random_unit() -> f64 {
+    let mut bytes = [0u8; 8];
+    if SystemRandom::new().fill(&mut bytes).is_err() {
+        return 0.5;
+    }
+    (u64::from_le_bytes(bytes) >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Opens a [`Connection`] to `computer` with the stored token, retrying what could succeed on a
+/// later attempt (a network failure, a timeout) after a backoff wait, and stopping at once on
+/// what never will: no stored token, a refused token, a changed key, a bad handshake signature,
+/// an incompatible protocol. `random` supplies each jitter unit in `[0, 1]`; pass
+/// [`random_unit`] in production.
+pub async fn connect_with_retry(
+    transport: &dyn Transport,
+    credentials: &dyn Credential,
+    computer: &str,
+    client: &Peer,
+    backoff: &Backoff,
+    random: &mut dyn FnMut() -> f64,
+) -> Result<Connection, LinkError> {
+    let token = credentials
+        .load(computer)
+        .map_err(|error| LinkError::Credential(error.0))?
+        .ok_or(LinkError::NotPaired)?;
+    let mut failures = 0u32;
+    loop {
+        match Connection::open(transport, &token, client.clone()).await {
+            Ok(connection) => return Ok(connection),
+            Err(error) if error.is_retryable() => {
+                if backoff
+                    .max_attempts
+                    .is_some_and(|limit| failures + 1 >= limit)
+                {
+                    return Err(error);
+                }
+                tokio::time::sleep(backoff.delay(failures, random())).await;
+                failures = failures.saturating_add(1);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
