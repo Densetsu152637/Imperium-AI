@@ -342,6 +342,7 @@ fn ordering_is_deterministic_and_pinned() {
             "fixture-dict:2026-01-01:run#1",
             "fixture-dict:2026-01-01:runner#0",
             "fixture-dict:2026-01-01:running#0",
+            "fixture-dict:2026-01-01:sprint#0",
         ]
     );
 }

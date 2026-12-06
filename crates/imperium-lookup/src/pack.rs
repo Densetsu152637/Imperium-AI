@@ -164,7 +164,7 @@ fn authorize(ctx: AuthContext<'_>) -> Authorization {
         AuthAction::Function { function_name }
             if matches!(
                 function_name,
-                "bm25" | "lower" | "length" | "min" | "max" | "count"
+                "bm25" | "match" | "lower" | "length" | "min" | "max" | "count"
             ) =>
         {
             Authorization::Allow
