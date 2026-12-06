@@ -1682,8 +1682,8 @@ impl Default for ExtensionSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct HookSettings {
     /// `session.start`, `session.end`, `prompt.submit`, `turn.start`, `turn.end`,
-    /// `tool.before`, `tool.after`, `agent.spawn`, `agent.complete`, or `permission.requested`
-    /// (Claude Code names such as `PreToolUse` also work).
+    /// `tool.before`, `tool.after`, `agent.spawn`, `agent.complete`, `permission.requested`, or
+    /// `github.pr.review` (Claude Code names such as `PreToolUse` also work).
     pub event: String,
     /// Tool names, `|`-separated; empty matches every tool.
     #[serde(default)]

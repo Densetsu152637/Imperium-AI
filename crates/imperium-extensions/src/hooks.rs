@@ -51,6 +51,12 @@ pub enum HookEvent {
     TurnStart,
     TurnEnd,
     PermissionRequested,
+    /// A review, review comment or conversation comment arrived on a pull request bound to the
+    /// session whose auto-fix switch is on, with `address_review` among the responders. Raised by
+    /// the daemon from its own poll once per comment (a comment whose permission lookup failed is
+    /// told of at the pass that succeeds), observer only; the payload names the comments (ids,
+    /// kinds, logins) without their text.
+    GithubPrReview,
 }
 
 impl HookEvent {
@@ -66,6 +72,7 @@ impl HookEvent {
             HookEvent::TurnStart => "turn.start",
             HookEvent::TurnEnd => "turn.end",
             HookEvent::PermissionRequested => "permission.requested",
+            HookEvent::GithubPrReview => "github.pr.review",
         }
     }
 
@@ -82,6 +89,7 @@ impl HookEvent {
             "turn.start" => HookEvent::TurnStart,
             "turn.end" => HookEvent::TurnEnd,
             "permission.requested" => HookEvent::PermissionRequested,
+            "github.pr.review" => HookEvent::GithubPrReview,
             _ => return None,
         })
     }
@@ -903,6 +911,7 @@ mod tests {
             ("turn.start", HookEvent::TurnStart),
             ("turn.end", HookEvent::TurnEnd),
             ("permission.requested", HookEvent::PermissionRequested),
+            ("github.pr.review", HookEvent::GithubPrReview),
         ] {
             assert_eq!(HookEvent::parse(name), Some(event), "{name}");
         }
@@ -911,6 +920,7 @@ mod tests {
             HookEvent::TurnStart,
             HookEvent::TurnEnd,
             HookEvent::PermissionRequested,
+            HookEvent::GithubPrReview,
         ] {
             assert_eq!(HookEvent::parse(event.as_str()), Some(event));
             // Observers only: none of them can hold a turn, a tool, or an approval.

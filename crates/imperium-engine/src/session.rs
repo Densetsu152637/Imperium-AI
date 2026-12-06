@@ -576,6 +576,17 @@ impl Session {
         }
     }
 
+    /// Tells the hooks of `github.pr.review` that comments arrived on the session's pull
+    /// request, without waiting for them (the observer-only delivery of `permission.requested`:
+    /// detached, capped, never able to block or rewrite anything). `payload` holds what the
+    /// daemon chose to share; nothing a hook answers comes back. A session whose tools have not
+    /// started yet has no hooks to run.
+    pub fn observe_pull_request_review(&self, payload: serde_json::Value) {
+        if let Some(shared) = self.shared.0.get() {
+            shared.observe_in(&shared.workspace, HookEvent::GithubPrReview, None, payload);
+        }
+    }
+
     /// Resumes a stopped session: every agent goes on from where it halted.
     pub fn resume_work(&self) {
         if self.controls.is_stopped() {

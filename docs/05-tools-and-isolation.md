@@ -1043,8 +1043,9 @@ web or earlier sessions, `ask_user`, delegation) still run, and the app-config t
 and `plan`; `install_extension` and `uninstall_extension` ask in every other mode too.
 
 **Woken turns are capped (implemented).** When the daemon wakes a
-session because someone wrote a review comment on its pull request
-([14](14-projects-and-automation.md#review-comment-wake-implemented-stage-7-protocol-063)), the
+session because someone wrote a review comment on its pull request, its checks failed or it
+conflicts with its base branch
+([14](14-projects-and-automation.md#review-comment-wake-implemented-stage-7-protocol-063), [conflicts](14-projects-and-automation.md#merge-conflicts-the-review-hook-event-and-evaluating-a-model-implemented-stage-9)), the
 turn runs in the stricter of the session's mode and `ask`: every mode but `plan` becomes `ask`
 (allow rules, *Always this session* approvals, `accept_edits`, `full` and `auto` do not apply
 during the turn), and `plan` stays `plan`. Deny rules and the safety floor apply as always, and
