@@ -3133,6 +3133,7 @@ dependencies = [
 name = "imperium-sandbox"
 version = "0.2.0"
 dependencies = [
+ "imperium-ipc",
  "imperium-limits",
  "imperium-policy",
  "imperium-sandbox",
