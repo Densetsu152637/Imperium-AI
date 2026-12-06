@@ -2868,6 +2868,8 @@ dependencies = [
  "tauri-plugin-notification",
  "tauri-plugin-updater",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

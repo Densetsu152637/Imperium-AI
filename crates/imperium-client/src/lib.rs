@@ -5,8 +5,10 @@
 
 pub mod launch;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 
 use futures_util::{SinkExt, StreamExt};
@@ -22,6 +24,7 @@ use imperium_protocol::methods::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -260,6 +263,52 @@ impl Client {
         }
     }
 
+    /// Splits the connection so calls and notifications no longer take turns: a [`Caller`] that
+    /// may be cloned and used from several tasks at once, and the [`Notifications`] the daemon
+    /// sends, in arrival order (those already read while waiting for a response come first).
+    /// A reader task, started here (so this runs inside a Tokio runtime), resolves each response
+    /// to the call with its id; when the connection ends it fails every call still waiting and
+    /// closes the notifications. [`Client::call`] is unchanged for existing users.
+    pub fn into_split(self) -> (Caller, Notifications) {
+        let (sink, mut stream) = self.socket.split();
+        let (notify_tx, notify_rx) = mpsc::unbounded_channel();
+        for notification in self.pending {
+            let _ = notify_tx.send(notification);
+        }
+        let shared = Arc::new(Shared {
+            sink: tokio::sync::Mutex::new(sink),
+            next_id: AtomicI64::new(self.next_id),
+            waiting: StdMutex::new(Some(HashMap::new())),
+            closed: AtomicBool::new(false),
+        });
+        let reader = Arc::clone(&shared);
+        tokio::spawn(async move {
+            let failure = loop {
+                tokio::select! {
+                    () = notify_tx.closed() => break "the notifications were dropped".to_string(),
+                    message = read_message(&mut stream) => match message {
+                        Ok(Incoming::Response(response)) => reader.resolve(response),
+                        Ok(Incoming::Notification(notification)) => {
+                            // A receiver that is gone ends the loop at the next `closed`.
+                            let _ = notify_tx.send(notification);
+                        }
+                        Err(error) => break error.to_string(),
+                    },
+                }
+            };
+            reader.fail_all(&failure);
+        });
+        (
+            Caller {
+                shared,
+                daemon: self.daemon,
+            },
+            Notifications {
+                receiver: notify_rx,
+            },
+        )
+    }
+
     /// The next server notification, in arrival order.
     pub async fn next_notification(&mut self) -> Result<Notification, ClientError> {
         if let Some(notification) = self.pending.pop_front() {
@@ -285,35 +334,42 @@ impl Client {
     }
 
     async fn next_message(&mut self) -> Result<Incoming, ClientError> {
-        loop {
-            let message = self
-                .socket
-                .next()
-                .await
-                .ok_or_else(|| ClientError::Protocol("imperium-core closed the connection".into()))?
-                .map_err(|error| ClientError::Connect(Box::new(error)))?;
-            match message {
-                Message::Text(text) => {
-                    let value: serde_json::Value =
-                        serde_json::from_str(text.as_str()).map_err(protocol_error)?;
-                    // Notifications carry a method and no id; responses carry an id.
-                    return if value.get("method").is_some() && value.get("id").is_none() {
-                        serde_json::from_value(value)
-                            .map(Incoming::Notification)
-                            .map_err(protocol_error)
-                    } else {
-                        serde_json::from_value(value)
-                            .map(Incoming::Response)
-                            .map_err(protocol_error)
-                    };
-                }
-                Message::Close(_) => {
-                    return Err(ClientError::Protocol(
-                        "imperium-core closed the connection".into(),
-                    ));
-                }
-                Message::Binary(_) | Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
+        read_message(&mut self.socket).await
+    }
+}
+
+/// Reads frames until a JSON-RPC message arrives.
+async fn read_message<S>(socket: &mut S) -> Result<Incoming, ClientError>
+where
+    S: futures_util::Stream<Item = Result<Message, tungstenite::Error>> + Unpin,
+{
+    loop {
+        let message = socket
+            .next()
+            .await
+            .ok_or_else(|| ClientError::Protocol("imperium-core closed the connection".into()))?
+            .map_err(|error| ClientError::Connect(Box::new(error)))?;
+        match message {
+            Message::Text(text) => {
+                let value: serde_json::Value =
+                    serde_json::from_str(text.as_str()).map_err(protocol_error)?;
+                // Notifications carry a method and no id; responses carry an id.
+                return if value.get("method").is_some() && value.get("id").is_none() {
+                    serde_json::from_value(value)
+                        .map(Incoming::Notification)
+                        .map_err(protocol_error)
+                } else {
+                    serde_json::from_value(value)
+                        .map(Incoming::Response)
+                        .map_err(protocol_error)
+                };
             }
+            Message::Close(_) => {
+                return Err(ClientError::Protocol(
+                    "imperium-core closed the connection".into(),
+                ));
+            }
+            Message::Binary(_) | Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
         }
     }
 }
@@ -321,6 +377,164 @@ impl Client {
 enum Incoming {
     Response(Response),
     Notification(Notification),
+}
+
+type Sink = futures_util::stream::SplitSink<WebSocketStream<Transport>, Message>;
+type Waiting = HashMap<RequestId, oneshot::Sender<Result<Response, ClientError>>>;
+
+/// What a [`Caller`] and its reader task share.
+struct Shared {
+    sink: tokio::sync::Mutex<Sink>,
+    next_id: AtomicI64,
+    /// The calls waiting for a response; `None` once the connection has ended.
+    waiting: StdMutex<Option<Waiting>>,
+    closed: AtomicBool,
+}
+
+impl Shared {
+    fn resolve(&self, response: Response) {
+        let Some(id) = response.id.clone() else {
+            return;
+        };
+        let waiter = self
+            .waiting
+            .lock()
+            .ok()
+            .and_then(|mut waiting| waiting.as_mut().and_then(|waiting| waiting.remove(&id)));
+        if let Some(waiter) = waiter {
+            let _ = waiter.send(Ok(response));
+        }
+    }
+
+    /// The connection ended: every call still waiting fails, and later ones do too.
+    fn fail_all(&self, reason: &str) {
+        self.closed.store(true, Ordering::SeqCst);
+        let waiting = self
+            .waiting
+            .lock()
+            .ok()
+            .and_then(|mut waiting| waiting.take());
+        for (_, waiter) in waiting.into_iter().flatten() {
+            let _ = waiter.send(Err(ClientError::Protocol(reason.to_string())));
+        }
+    }
+}
+
+/// The calling half of a split connection (see [`Client::into_split`]). Cloning it shares the
+/// connection: calls from different tasks overlap, each answered by its own response.
+#[derive(Clone)]
+pub struct Caller {
+    shared: Arc<Shared>,
+    daemon: HandshakeResult,
+}
+
+impl std::fmt::Debug for Caller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Caller")
+            .field("closed", &self.is_closed())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Caller {
+    /// What the daemon reported in the handshake.
+    pub fn daemon(&self) -> &HandshakeResult {
+        &self.daemon
+    }
+
+    /// Whether the connection has ended (a call then fails at once).
+    pub fn is_closed(&self) -> bool {
+        self.shared.closed.load(Ordering::SeqCst)
+    }
+
+    pub async fn call<M: Method>(&self, params: M::Params) -> Result<M::Result, ClientError> {
+        let params = serde_json::to_value(params).map_err(protocol_error)?;
+        let value = self.call_value(M::NAME, params).await?;
+        serde_json::from_value(value).map_err(protocol_error)
+    }
+
+    /// Calls a method by name with untyped parameters. Fails with a protocol error when the
+    /// connection ends before the reply, and drops the wait if this future is dropped.
+    pub async fn call_value(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, ClientError> {
+        let id = RequestId::Number(self.shared.next_id.fetch_add(1, Ordering::SeqCst));
+        let (reply, answer) = oneshot::channel();
+        {
+            let mut waiting = self
+                .shared
+                .waiting
+                .lock()
+                .map_err(|_| ClientError::Protocol("the client's state is poisoned".into()))?;
+            let Some(waiting) = waiting.as_mut() else {
+                return Err(ClientError::Protocol(
+                    "imperium-core closed the connection".into(),
+                ));
+            };
+            waiting.insert(id.clone(), reply);
+        }
+        // Takes the wait out again however this call ends before its reply.
+        let _forget = Forget {
+            shared: &self.shared,
+            id: &id,
+        };
+        let request = Request {
+            jsonrpc: JsonRpcVersion,
+            id: id.clone(),
+            method: method.to_string(),
+            params: Some(params),
+        };
+        let text = serde_json::to_string(&request).map_err(protocol_error)?;
+        self.shared
+            .sink
+            .lock()
+            .await
+            .send(Message::Text(text.into()))
+            .await
+            .map_err(|error| ClientError::Connect(Box::new(error)))?;
+        let response = answer
+            .await
+            .map_err(|_| ClientError::Protocol("imperium-core closed the connection".into()))??;
+        match response.outcome {
+            Outcome::Result(value) => Ok(value),
+            Outcome::Error(error) => Err(ClientError::Rpc(error)),
+        }
+    }
+}
+
+struct Forget<'a> {
+    shared: &'a Shared,
+    id: &'a RequestId,
+}
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut waiting) = self.shared.waiting.lock()
+            && let Some(waiting) = waiting.as_mut()
+        {
+            waiting.remove(self.id);
+        }
+    }
+}
+
+/// The notifications of a split connection, in arrival order.
+#[derive(Debug)]
+pub struct Notifications {
+    receiver: mpsc::UnboundedReceiver<Notification>,
+}
+
+impl Notifications {
+    /// The underlying receiver, for a caller that routes notifications from its own task.
+    pub fn into_receiver(self) -> mpsc::UnboundedReceiver<Notification> {
+        self.receiver
+    }
+
+    /// The next notification, or `None` once the connection has ended and all were read.
+    pub async fn next(&mut self) -> Option<Notification> {
+        self.receiver.recv().await
+    }
 }
 
 /// The most one frame or message from the daemon may hold. The WebSocket library's default
@@ -342,4 +556,214 @@ fn authorization(token: &str) -> Result<tungstenite::http::HeaderValue, ClientEr
 
 fn protocol_error(error: serde_json::Error) -> ClientError {
     ClientError::Protocol(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use imperium_protocol::methods::Ping;
+    use serde_json::json;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
+
+    type Server = WebSocketStream<TcpStream>;
+
+    fn endpoint(port: u16) -> DaemonEndpoint {
+        DaemonEndpoint {
+            url: format!("ws://127.0.0.1:{port}/rpc"),
+            token: "t".into(),
+            pid: 1,
+            protocol: PROTOCOL_VERSION,
+            socket: None,
+        }
+    }
+
+    fn peer() -> Peer {
+        Peer {
+            name: "test".into(),
+            version: "0".into(),
+        }
+    }
+
+    async fn read(server: &mut Server) -> serde_json::Value {
+        loop {
+            match server.next().await.unwrap().unwrap() {
+                Message::Text(text) => return serde_json::from_str(text.as_str()).unwrap(),
+                other => assert!(matches!(other, Message::Ping(_) | Message::Pong(_))),
+            }
+        }
+    }
+
+    async fn send(server: &mut Server, value: serde_json::Value) {
+        server
+            .send(Message::Text(value.to_string().into()))
+            .await
+            .unwrap();
+    }
+
+    /// Accepts one client and answers its handshake; the test drives the rest. A notification
+    /// is sent between the handshake's request and its reply, so one is already queued.
+    async fn accept(listener: &TcpListener) -> Server {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut server = accept_async(stream).await.unwrap();
+        let request = read(&mut server).await;
+        assert_eq!(request["method"], "system.handshake");
+        send(
+            &mut server,
+            json!({"jsonrpc": "2.0", "method": "early", "params": {}}),
+        )
+        .await;
+        let result = serde_json::to_value(HandshakeResult {
+            daemon: peer(),
+            protocol: PROTOCOL_VERSION,
+            server: false,
+        })
+        .unwrap();
+        send(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": request["id"], "result": result}),
+        )
+        .await;
+        server
+    }
+
+    async fn connected() -> (Caller, Notifications, Server) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let address = endpoint(port);
+        let (client, server) = tokio::join!(Client::connect(&address, peer()), accept(&listener));
+        let (caller, notifications) = client.unwrap().into_split();
+        (caller, notifications, server)
+    }
+
+    #[tokio::test]
+    async fn split_mode_interleaves_calls_and_notifications() {
+        let (caller, mut notifications, mut server) = connected().await;
+        // What arrived while the handshake waited is delivered first.
+        assert_eq!(notifications.next().await.unwrap().method, "early");
+
+        // Two calls at once from two tasks; the daemon answers them in the other order, with
+        // notifications between.
+        let first = tokio::spawn({
+            let caller = caller.clone();
+            async move { caller.call_value("a", json!({})).await }
+        });
+        let a = read(&mut server).await;
+        let second = tokio::spawn({
+            let caller = caller.clone();
+            async move { caller.call_value("b", json!({})).await }
+        });
+        let b = read(&mut server).await;
+        assert_eq!(
+            (a["method"].as_str(), b["method"].as_str()),
+            (Some("a"), Some("b"))
+        );
+        send(
+            &mut server,
+            json!({"jsonrpc": "2.0", "method": "n1", "params": {}}),
+        )
+        .await;
+        send(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": b["id"], "result": "B"}),
+        )
+        .await;
+        send(
+            &mut server,
+            json!({"jsonrpc": "2.0", "method": "n2", "params": {}}),
+        )
+        .await;
+        send(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": a["id"], "result": "A"}),
+        )
+        .await;
+        send(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": 999, "result": "nobody asked"}),
+        )
+        .await;
+        send(
+            &mut server,
+            json!({"jsonrpc": "2.0", "method": "n3", "params": {}}),
+        )
+        .await;
+
+        assert_eq!(second.await.unwrap().unwrap(), json!("B"));
+        assert_eq!(first.await.unwrap().unwrap(), json!("A"));
+        let mut methods = Vec::new();
+        for _ in 0..3 {
+            methods.push(notifications.next().await.unwrap().method);
+        }
+        assert_eq!(methods, ["n1", "n2", "n3"]);
+
+        // An error reply reaches only its own call.
+        let failing = tokio::spawn({
+            let caller = caller.clone();
+            async move { caller.call::<Ping>(Default::default()).await }
+        });
+        let request = read(&mut server).await;
+        send(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32005, "message": "no"}}),
+        )
+        .await;
+        match failing.await.unwrap() {
+            Err(ClientError::Rpc(error)) => assert_eq!(error.code, -32005),
+            other => panic!("{other:?}"),
+        }
+        assert!(!caller.is_closed());
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_fails_pending_calls_and_later_ones() {
+        let (caller, mut notifications, mut server) = connected().await;
+        assert_eq!(notifications.next().await.unwrap().method, "early");
+        let waiting: Vec<_> = (0..3)
+            .map(|_| {
+                let caller = caller.clone();
+                tokio::spawn(async move { caller.call_value("slow", json!({})).await })
+            })
+            .collect();
+        for _ in 0..3 {
+            read(&mut server).await;
+        }
+        drop(server);
+        for call in waiting {
+            assert!(matches!(
+                call.await.unwrap(),
+                Err(ClientError::Protocol(_) | ClientError::Connect(_))
+            ));
+        }
+        assert!(notifications.next().await.is_none());
+        assert!(caller.is_closed());
+        assert!(matches!(
+            caller.call_value("later", json!({})).await,
+            Err(ClientError::Protocol(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_unsplit_client_still_calls_in_turn() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let address = endpoint(port);
+        let (client, mut server) =
+            tokio::join!(Client::connect(&address, peer()), accept(&listener));
+        let mut client = client.unwrap();
+        let call = tokio::spawn(async move {
+            let answer = client.call_value("x", json!({})).await;
+            (answer, client.next_notification().await)
+        });
+        let request = read(&mut server).await;
+        send(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": request["id"], "result": 1}),
+        )
+        .await;
+        let (answer, notification) = call.await.unwrap();
+        assert_eq!(answer.unwrap(), json!(1));
+        // The notification read during the handshake is still queued for `next_notification`.
+        assert_eq!(notification.unwrap().method, "early");
+    }
 }
