@@ -325,3 +325,74 @@ async fn the_user_takes_the_browser_over_drives_it_and_gives_it_back() {
     assert_eq!(control, [true, false]);
     assert_eq!(titles.last().map(String::as_str), Some("Driven"));
 }
+
+/// Whether a process with this id exists, as the operating system's own tool reports it.
+fn process_exists(pid: u32) -> bool {
+    let mut command = if cfg!(windows) {
+        let mut command = std::process::Command::new("tasklist");
+        command.args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"]);
+        command
+    } else {
+        let mut command = std::process::Command::new("ps");
+        command.args(["-p", &pid.to_string(), "-o", "pid="]);
+        command
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let output = command.output().expect("could not list the processes");
+    let listing = String::from_utf8_lossy(&output.stdout);
+    if cfg!(windows) {
+        listing.contains(&format!("\"{pid}\""))
+    } else {
+        listing
+            .split_whitespace()
+            .any(|word| word == pid.to_string())
+    }
+}
+
+/// Runs where Chrome, Chromium, or Edge is installed; skipped elsewhere.
+#[tokio::test]
+async fn stopping_the_daemon_leaves_no_browser_process_behind() {
+    if imperium_web::browser::browser_for_tests().is_none() {
+        eprintln!("no Chrome, Chromium, or Edge found; skipping");
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), true);
+    let (session, _) = state
+        .create_session(&project.path().display().to_string(), None)
+        .unwrap();
+    let id = session.id().to_string();
+    let mut connection = connect(&state);
+    let taken = call(
+        &mut connection,
+        "session.browser_control",
+        json!({"session_id": id, "user": true}),
+    )
+    .await
+    .unwrap();
+    let taken: BrowserControlResult = serde_json::from_value(taken).unwrap();
+    assert!(taken.view.is_some_and(|view| !view.screenshot.is_empty()));
+    // One process serves the session, and the operating system sees it.
+    let pids = state.browser_process_ids();
+    assert_eq!(pids.len(), 1, "{pids:?}");
+    assert!(process_exists(pids[0]), "the browser is not running");
+
+    // The daemon stops: nothing holds it any more.
+    drop(connection);
+    drop(session);
+    drop(state);
+    let mut gone = false;
+    for _ in 0..100 {
+        if !process_exists(pids[0]) {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(gone, "the browser process {} outlived the daemon", pids[0]);
+}

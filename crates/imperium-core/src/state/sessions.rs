@@ -879,12 +879,53 @@ impl DaemonState {
             .cloned()
     }
 
-    /// Lets go of a session's browser handle, so the browser ends with the session.
+    /// Lets go of a session's browser handle and closes its browser, so the browser ends with
+    /// the session. A profile of the session's own (a mode no setting selects yet) stays on
+    /// disk: the session's journal does too.
     pub(crate) fn forget_browser(&self, id: &str) {
-        self.browsers
+        let setup = self
+            .browsers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(id);
+        if let Some(setup) = setup {
+            setup.service.end_session(id, false);
+        }
+    }
+
+    /// The browser service for `program`: the daemon's one, made first if there is none, or
+    /// replaced when the settings now name another program or window mode (the sessions of the
+    /// old one keep it until they end).
+    pub(crate) fn browser_service(&self, program: PathBuf, headless: bool) -> Arc<BrowserService> {
+        let mut slot = self
+            .browser_service
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(service) = slot
+            .as_ref()
+            .filter(|service| service.program() == program && service.headless() == headless)
+        {
+            return Arc::clone(service);
+        }
+        let service = BrowserService::new(BrowserConfig::new(
+            program,
+            self.paths.browser_profile_dir(),
+            headless,
+        ));
+        *slot = Some(Arc::clone(&service));
+        service
+    }
+
+    /// The ids of the browser processes the daemon runs, for the tests that look at what the
+    /// operating system sees.
+    #[doc(hidden)]
+    pub fn browser_process_ids(&self) -> Vec<u32> {
+        self.browser_service
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|service| service.process_ids())
+            .unwrap_or_default()
     }
 
     pub fn session(&self, id: &str) -> Option<Arc<Session>> {
