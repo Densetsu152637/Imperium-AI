@@ -32,12 +32,11 @@ presence_paths+='apps/desktop/src-tauri/capabilities/|apps/desktop/src-tauri/tau
 presence_paths+='apps/desktop/src-tauri/linux/|Cargo\.lock'
 presence_paths+=')'
 # Documentation-only changes skip the build and test jobs when their base passed CI: every changed
-# path is under docs/, a Markdown file in the repository root, a licence file or an issue template.
-# Any other Markdown is code: policy/ and crates/*/schemas/prompts/ are compiled in or read by
-# tests. Workflows, scripts and harnesses are code too. Nothing under docs/ is built from or tested
-# against. A root AGENTS.md or CLAUDE.md is code as well: Imperium reads those as project notes.
-docs_only_paths='^(docs/|[^/]+\.md$|LICENSE[^/]*$|\.github/ISSUE_TEMPLATE/)'
-agent_notes_paths='^(AGENTS|CLAUDE)\.md$'
+# path is a Markdown file under docs/ that was added or modified. Nothing builds from or tests
+# against docs/. Anything else is code: other Markdown (policy/ is compiled in, prompts are read by
+# tests, a root AGENTS.md is read as project notes), other files under docs/, licences, workflows,
+# scripts and harnesses. So is any deletion, type change or rename (read as a delete and an add).
+docs_only_paths='^docs/.+[.]md$'
 presence=true
 code=true
 docs_only=false
@@ -57,11 +56,9 @@ if [ -n "$base" ] && [ "$base" != 0000000000000000000000000000000000000000 ] &&
   # An empty or unreadable diff runs everything too, and so does a path git has to quote.
   case "${EVENT_NAME:-}" in
     pull_request | merge_group)
-      if changed="$(git diff --name-only --no-renames "$base" HEAD)" && [ -n "$changed" ]; then
-        first_code="$(printf '%s\n' "$changed" | grep -vE "$docs_only_paths" | head -n 1 || true)"
-        if [ -z "$first_code" ]; then
-          first_code="$(printf '%s\n' "$changed" | grep -E "$agent_notes_paths" | head -n 1 || true)"
-        fi
+      if changed="$(git diff --name-status --no-renames "$base" HEAD)" && [ -n "$changed" ]; then
+        # The first line that is not an added or modified Markdown file under docs/.
+        first_code="$(awk -F '	' -v docs="$docs_only_paths"           '!(($1 == "A" || $1 == "M") && $2 ~ docs) { print $1 " " $2; exit }' <<< "$changed")"
         summary="$(printf '%s\n' "$changed" | wc -l | tr -d ' ') changed paths; first non-docs path: ${first_code:-none}"
         if [ -z "$first_code" ]; then
           docs_only=true
