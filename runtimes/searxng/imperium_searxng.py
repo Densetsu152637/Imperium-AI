@@ -35,6 +35,7 @@ if not sys.path or sys.path[0] != _HERE:
 import argparse  # noqa: E402
 import hmac  # noqa: E402
 import json  # noqa: E402
+import pathlib  # noqa: E402
 import threading  # noqa: E402
 import types  # noqa: E402
 
@@ -163,7 +164,7 @@ def _serve_granian(port):
         blocking_threads=4,
         # Spike only: to record which mechanism lets a worker import this module under
         # `-I`; the real install removes the switch.
-        working_dir=None if os.environ.get("IMPERIUM_SPIKE_NO_WORKING_DIR") else _HERE,
+        working_dir=None if os.environ.get("IMPERIUM_SPIKE_NO_WORKING_DIR") else pathlib.Path(_HERE),
     ).serve()
 
 
