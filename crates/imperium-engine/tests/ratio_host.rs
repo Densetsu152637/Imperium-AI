@@ -176,7 +176,7 @@ fn probe(name: &str, source: &str) -> Program {
 }
 
 fn h2_plan_message() -> String {
-    let text = std::fs::read_to_string(harnesses_dir().join("consul.fixtures/h2-plan.json"))
+    let text = std::fs::read_to_string(harnesses_dir().join("consul/fixtures/h2-plan.json"))
         .expect("the H2 plan fixture");
     let task: serde_json::Value = serde_json::from_str(&text).expect("JSON");
     task["message"].as_str().expect("a message").to_owned()
