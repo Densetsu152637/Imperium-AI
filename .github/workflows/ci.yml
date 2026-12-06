@@ -162,6 +162,14 @@ jobs:
           persist-credentials: false
       - name: Monty pin
         run: bash scripts/ci/check-monty-pin.sh
+      # The SearXNG pin agreeing with its lock, and a commit change coming with a lock change.
+      - name: SearXNG pin
+        env:
+          DIFF_BASE: ${{ github.event.pull_request.base.sha }}
+        run: bash scripts/ci/check-searxng-pin.sh
+      # The lock pins every requirement of the pinned commit (fetches that commit's requirements.txt).
+      - name: SearXNG lock covers the pinned commit
+        run: bash scripts/searxng-spike.sh lock-check
       # One Ratio pin for the harnesses and the daemon.
       - name: Ratio pin
         env:
