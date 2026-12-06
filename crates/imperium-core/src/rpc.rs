@@ -2161,7 +2161,9 @@ mod tests {
             ConfigSet::NAME,
             json!({"key": "endpoints.x.base_url", "value": "u"}),
         ));
-        assert_eq!(error_code(&unknown), Some(codes::INVALID_PARAMS));
+        // A key no agent may set (an unknown one fails closed) is refused before it is looked
+        // up, with its own code, to a caller that is not the user.
+        assert_eq!(error_code(&unknown), Some(codes::USER_ONLY_SETTING));
     }
 
     #[test]
