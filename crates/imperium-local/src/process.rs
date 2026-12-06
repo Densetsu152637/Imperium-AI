@@ -28,6 +28,8 @@ const POLL: Duration = Duration::from_millis(250);
 /// long one answer may take.
 const NCM_HEALTH_EVERY: Duration = Duration::from_secs(2);
 const NCM_HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a `GET /slots` KV read may take before the residency controller gives up on it.
+const KV_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// `/health` timeouts in a row after which a loaded `ncm-server` is taken for hung.
 const NCM_HUNG_AFTER: u32 = 3;
 

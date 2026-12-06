@@ -42,9 +42,11 @@ impl DaemonState {
 
     /// Deletes the session's scratch folder.
     pub(super) fn remove_session_scratch(&self, environment: &str, session: &str) {
-        if let Err(error) =
-            workspaces::remove_session_dir(&self.workspaces_root(), environment, session)
-        {
+        // The removal may retry with sleeps (Windows): off the async workers.
+        let root = self.workspaces_root();
+        if let Err(error) = super::archive::run_blocking(|| {
+            workspaces::remove_session_dir(&root, environment, session)
+        }) {
             tracing::warn!(%environment, %session, %error, "could not delete the session's scratch folder");
         }
     }
@@ -100,6 +102,22 @@ impl DaemonState {
                 workspaces::session_dir(root, &environment, session.id())
                     .filter(|dir| dir.is_dir())
                     .map(|_| (session.id().to_string(), session.status().0))
+            })
+            .collect()
+    }
+
+    /// `session: command` for every background command still running in the given sessions.
+    fn background_commands(&self, affected: &[(String, SessionStatus)]) -> Vec<String> {
+        affected
+            .iter()
+            .filter_map(|(id, _)| self.session(id).map(|session| (id, session)))
+            .flat_map(|(id, session)| {
+                session
+                    .workspace()
+                    .processes()
+                    .active_commands()
+                    .into_iter()
+                    .map(move |command| format!("{id}: `{command}`"))
             })
             .collect()
     }
@@ -163,6 +181,20 @@ impl DaemonState {
                      for them to finish or stop them, then move the folders",
                     busy.join(", ")
                 ));
+            }
+            // A background command an agent started may be running in a scratch folder, which
+            // keeps the folder from being moved (Windows) and would be cut off by the restart
+            // below: say which and leave them running.
+            if new != old {
+                let running = self.background_commands(&affected);
+                if !running.is_empty() {
+                    return Err(format!(
+                        "these sessions have background commands running: {}. Stop them (ask the agent, or \
+                         stop the session; archiving a session ends its commands), then move \
+                         the folders",
+                        running.join("; ")
+                    ));
+                }
             }
             // Code mode: no worker starts from here until the new place is labelled (Windows);
             // dropped if the move fails.

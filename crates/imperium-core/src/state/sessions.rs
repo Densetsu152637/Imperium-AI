@@ -325,7 +325,17 @@ impl DaemonState {
                 "this is a persistent agent of its environment; delete the agent in the environment".into(),
             );
         }
+        // Its background commands end first, and the kills finish before the scratch folder is
+        // deleted below: a command still running in it would keep the folder from being removed.
+        let handle = self.session(id);
+        if let Some(session) = &handle {
+            super::archive::run_blocking(|| session.stop_processes_now());
+        }
         self.forget_session(id);
+        // Once more, in case a command started between the first stop and the session leaving.
+        if let Some(session) = &handle {
+            super::archive::run_blocking(|| session.stop_processes_now());
+        }
         // A browser profile of its own goes with it.
         self.forget_browser(id, true);
         // A pull request it had turned auto-merge on for is not watched any more: off.
@@ -913,11 +923,9 @@ impl DaemonState {
             service.reconfigure(program, headless);
             return service;
         }
-        let service = BrowserService::new(BrowserConfig::new(
-            program,
-            self.paths.browser_profile_dir(),
-            headless,
-        ));
+        let mut config = BrowserConfig::new(program, self.paths.browser_profile_dir(), headless);
+        config.preview = self.preview_ports.clone();
+        let service = BrowserService::new(config);
         let mut slot = self
             .browser_service
             .lock()

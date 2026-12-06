@@ -183,6 +183,8 @@ struct Setup {
     mode: PermissionMode,
     attended: bool,
     context: Option<Arc<imperium_workflow::ContextIndex>>,
+    /// Resume the session journalled at this path instead of starting a fresh one.
+    resume: Option<std::path::PathBuf>,
 }
 
 impl Setup {
@@ -197,6 +199,7 @@ impl Setup {
             mode: PermissionMode::Auto,
             attended: true,
             context: None,
+            resume: None,
         }
     }
 }
@@ -222,7 +225,7 @@ fn start(dir: &std::path::Path, setup: Setup) -> Session {
         enforce: imperium_config::Enforce::Off,
         pre_approved: Vec::new(),
         launcher: None,
-        resume: false,
+        resume: setup.resume.is_some(),
         resume_policy: imperium_engine::default_resume_policy(),
         instructions: None,
         personality: None,
@@ -239,7 +242,10 @@ fn start(dir: &std::path::Path, setup: Setup) -> Session {
         keep_agent_state: false,
         effort: Default::default(),
         knowledge: Default::default(),
-        journal_path: dir.join(format!(".journal-{number}.jsonl")),
+        journal_path: setup
+            .resume
+            .clone()
+            .unwrap_or_else(|| dir.join(format!(".journal-{number}.jsonl"))),
     })
     .unwrap();
     session.set_permission_mode(setup.mode);
@@ -709,6 +715,7 @@ async fn a_session_that_stays_on_this_machine_never_sends_a_call_to_a_hosted_cla
             mode: PermissionMode::Auto,
             attended: true,
             context: None,
+            resume: None,
         }
     };
 
@@ -1000,4 +1007,59 @@ async fn a_stop_while_classifying_raises_no_question_and_is_not_a_fallback() {
     );
     assert!(!dir.path().join("a.txt").exists());
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+}
+
+/// A conversation that read labelled (secret) data is never put to a hosted classifier: the
+/// user is asked instead, and the hosted model receives nothing.
+#[tokio::test]
+async fn a_labelled_conversation_is_never_put_to_a_hosted_classifier() {
+    let hosted = fake(Vec::new(), verdict(true, "fine")).await;
+    let here = fake(
+        vec![
+            tool_call("write_file", r#"{"path":"a.txt","content":"x"}"#),
+            sse("Done."),
+        ],
+        verdict(true, "fine"),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join(".labelled.jsonl");
+    let setup = |resume: Option<std::path::PathBuf>| {
+        let local: Arc<dyn LocalModels> = Arc::new(OnlyLocal {
+            url: here.url.clone(),
+        });
+        Setup {
+            model: resolved("llamacpp:local-main", "", true),
+            local: Some(local),
+            catalog: vec![guard_row(&hosted.url)],
+            settings: auto("guard"),
+            rules: Vec::new(),
+            mode: PermissionMode::Auto,
+            attended: true,
+            context: None,
+            resume,
+        }
+    };
+    {
+        // A Ratio turn that read a secret leaves this on the root's main conversation.
+        let first = start(
+            dir.path(),
+            Setup {
+                resume: Some(journal.clone()),
+                ..setup(None)
+            },
+        );
+        first.notify(SessionEvent::ConversationLabelled {
+            conversation: 1,
+            message: 1,
+            labels: 1,
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let session = start(dir.path(), setup(Some(journal)));
+    let turn = run(&session, "write a.txt", PermissionDecision::Deny).await;
+    assert_eq!(turn.asked.len(), 1, "{:?}", turn.asked);
+    assert!(turn.asked[0].1.contains("labelled"), "{:?}", turn.asked);
+    assert_eq!(hosted.calls.load(Ordering::SeqCst), 0);
+    assert!(!dir.path().join("a.txt").exists());
 }
