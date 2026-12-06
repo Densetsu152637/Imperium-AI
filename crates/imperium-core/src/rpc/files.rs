@@ -1,7 +1,12 @@
 //! `files.*`: the file pane's read-only view of a session's folders.
 //!
-//! Answered to any full client; a paired phone is refused before a handler runs, because the
-//! phone's allowed methods do not name them (`phone.rs`). Nothing here is offered to agents.
+//! Answered only to the user's own process, gated like `session.run_tool`
+//! ([`Connection::user_only_widening`]): a paired phone is refused before a handler runs (the
+//! phone's allowed methods do not name them, `phone.rs`), and so is a process an agent ran (it
+//! carries the spawn mark), a plain token holder on loopback TCP and anyone under `sshd`. The
+//! desktop app is the user's own process. On a server, where no caller can be told from a
+//! person, the calls stay open to token holders as `session.run_tool` does. Nothing here is
+//! offered to agents as a tool.
 
 use imperium_protocol::methods::{
     FileContent, FilesRead, FilesReadParams, FilesRoots, FilesRootsParams, FilesRootsResult,
@@ -9,6 +14,9 @@ use imperium_protocol::methods::{
 
 use super::*;
 use crate::files::FilesError;
+
+/// What the gate's refusal finishes: "a paired device cannot ...".
+const GATE: &str = "read a session's files";
 
 fn files_error(error: FilesError) -> ErrorObject {
     let code = match &error {
@@ -37,6 +45,7 @@ impl Connection {
     ) -> Option<Result<Value, ErrorObject>> {
         Some(match c.method {
             FilesRoots::NAME => call::<FilesRoots>(c.params.take(), |params: FilesRootsParams| {
+                self.user_only_widening(false, GATE)?;
                 self.state
                     .files_roots(&params.session_id)
                     .map(|roots| FilesRootsResult { roots })
@@ -44,8 +53,10 @@ impl Connection {
             }),
             FilesRead::NAME => {
                 call_later::<FilesRead, _>(c.params.take(), c.later, |params: FilesReadParams| {
+                    let admitted = self.user_only_widening(false, GATE);
                     let state = Arc::clone(&self.state);
                     async move {
+                        admitted?;
                         let content: FileContent =
                             state.files_read(params).await.map_err(files_error)?;
                         Ok(content)

@@ -131,15 +131,17 @@ mod imp {
                 OpenError::Io(error)
             }
         })?;
-        // Windows: a junction or any other reparse point is not a plain folder.
+        // Windows: a symbolic link or a junction (the reparse tags that stand for another
+        // name: std's `is_symlink`, the same classification as `IsReparseTagNameSurrogate`) is
+        // not a plain folder. Other reparse points, such as a cloud-files placeholder, are.
         #[cfg(windows)]
+        if child
+            .metadata()
+            .map_err(OpenError::Io)?
+            .file_type()
+            .is_symlink()
         {
-            use std::os::windows::fs::MetadataExt;
-            const REPARSE_POINT: u32 = 0x400;
-            let attributes = child.metadata().map_err(OpenError::Io)?.file_attributes();
-            if attributes & REPARSE_POINT != 0 {
-                return Err(OpenError::Link);
-            }
+            return Err(OpenError::Link);
         }
         Ok(child)
     }
@@ -158,6 +160,51 @@ mod imp {
             const ERROR_STOPPED_ON_SYMLINK: i32 = 681;
             error.raw_os_error() == Some(ERROR_STOPPED_ON_SYMLINK)
         }
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use super::*;
+
+    /// Makes `link` lead to `target`: a symbolic link, or on Windows a junction (which needs no
+    /// privilege). False when neither could be made.
+    fn link(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .is_ok_and(|output| output.status.success())
+        }
+    }
+
+    /// A plain folder opens, and a link or a junction at any component is refused: the
+    /// classification of what counts as a link (name-surrogate reparse points only on Windows).
+    #[test]
+    fn a_plain_folder_opens_and_a_link_at_any_component_is_refused() {
+        let base = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(base.path()).unwrap();
+        std::fs::create_dir_all(base.join("real/inner")).unwrap();
+        assert!(open_no_follow(&base.join("real/inner")).is_ok());
+        if !link(&base.join("real"), &base.join("alias")) {
+            eprintln!("skipped the link cases: none could be made here");
+            return;
+        }
+        assert!(matches!(
+            open_no_follow(&base.join("alias")),
+            Err(OpenError::Link)
+        ));
+        assert!(matches!(
+            open_no_follow(&base.join("alias/inner")),
+            Err(OpenError::Link)
+        ));
     }
 }
 

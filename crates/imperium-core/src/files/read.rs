@@ -85,8 +85,13 @@ pub(super) fn read(
                 )),
             ));
         }
-        let mut bytes = head;
-        file.read_to_end(&mut bytes).map_err(FilesError::Io)?;
+        // The file may have grown since it was measured: never read past the limit.
+        let Some(bytes) = read_image(&mut file, head)? else {
+            return Ok(whole(
+                FileKind::Binary,
+                Some("an image over 10 MiB; images that large are not shown".to_owned()),
+            ));
+        };
         let mut content = whole(FileKind::Image, None);
         content.image = Some(FileImage {
             mime: mime.to_owned(),
@@ -121,6 +126,16 @@ pub(super) fn read(
     content.offset = first;
     content.next_offset = (end < size).then_some(end);
     Ok(content)
+}
+
+/// The rest of an image after its `head`, or `None` when it is over [`MAX_IMAGE`] bytes in all.
+fn read_image(file: &mut impl Read, head: Vec<u8>) -> Result<Option<Vec<u8>>, FilesError> {
+    let mut bytes = head;
+    let room = (MAX_IMAGE + 1).saturating_sub(bytes.len() as u64);
+    file.take(room)
+        .read_to_end(&mut bytes)
+        .map_err(FilesError::Io)?;
+    Ok((bytes.len() as u64 <= MAX_IMAGE).then_some(bytes))
 }
 
 /// The words for a failed open.
@@ -397,6 +412,16 @@ mod tests {
         assert_eq!((decoded.text.as_str(), decoded.consumed), ("a", 2));
         let decoded = Encoding::Utf16Be.decode(&[0, b'a', 0xd8, 0x3d, 0xde, 0x00], false, true);
         assert_eq!(decoded.text, "a\u{1f600}");
+    }
+
+    #[test]
+    fn an_image_that_grew_past_the_limit_is_not_read_whole() {
+        let size = MAX_IMAGE;
+        let mut over = std::io::repeat(7).take(size + 1000);
+        assert!(read_image(&mut over, vec![1; 100]).unwrap().is_none());
+        let mut exact = std::io::repeat(7).take(size - 100);
+        let bytes = read_image(&mut exact, vec![1; 100]).unwrap().unwrap();
+        assert_eq!(bytes.len() as u64, size);
     }
 
     #[test]

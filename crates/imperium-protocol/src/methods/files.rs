@@ -1,8 +1,11 @@
 //! `files.*`: the file pane's read-only view of a session's folders.
 //!
 //! Every path is a `{root, path}` pair: `root` is an index from `files.roots` and `path` is
-//! relative to it. The methods are answered to any full client and refused to a paired phone
-//! (`-32005`). They never apply the agents' deny rules, which say what agents may touch; the
+//! relative to it. The methods are refused to a paired phone
+//! (`-32005`). Nor are they answered to a process an agent ran (it carries the spawn mark), to a
+//! plain token holder on loopback TCP or to anyone under `sshd`: only the user's own process on the
+//! local socket, the desktop app among them (on a server, as for `session.run_tool`, every token
+//! holder). They never apply the agents' deny rules, which say what agents may touch; the
 //! viewer is the user's.
 
 use super::*;

@@ -17,7 +17,9 @@
 //! refused for an archived session and for one that runs in a remote runtime.
 //!
 //! Agent deny rules do not apply here: they say what agents may touch, and this is the user's
-//! viewer. Nothing in this module writes, and no agent tool reaches it.
+//! viewer. Nothing in this module writes and no agent tool reaches it; the protocol methods are
+//! answered only to the user's own process (`rpc/files.rs`), because the files a session can
+//! reach are not all files its agents may read.
 
 mod names;
 mod open;
@@ -26,7 +28,9 @@ mod read;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use cap_std::fs::Dir;
 use imperium_protocol::methods::{
@@ -42,6 +46,8 @@ pub use read::{MAX_IMAGE, MAX_TEXT};
 
 /// Directory handles held open at once, across every session.
 pub const MAX_HANDLES: usize = 64;
+/// The longest a session's close waits for the reads in progress.
+const CLOSE_WAIT: Duration = Duration::from_secs(3);
 
 /// Why a file could not be listed or read.
 #[derive(Debug, thiserror::Error)]
@@ -158,14 +164,16 @@ impl Root {
     }
 }
 
-/// One session's roots. Operations hold the read side of `closed` while they run, so closing
-/// (the write side) waits for them and nothing opens afterwards.
+/// One session's roots. Operations hold the read side of `running` while they run, and none
+/// starts once `closed` is set, so closing waits for the reads in progress (a bounded time) and
+/// nothing opens afterwards.
 #[derive(Debug)]
 struct SessionFiles {
     id: String,
     remote: bool,
     roots: Vec<Root>,
-    closed: RwLock<bool>,
+    closed: AtomicBool,
+    running: RwLock<()>,
 }
 
 impl SessionFiles {
@@ -256,20 +264,49 @@ impl FileService {
             id: session_id.to_owned(),
             remote,
             roots,
-            closed: RwLock::new(false),
+            closed: AtomicBool::new(false),
+            running: RwLock::new(()),
         });
         let records = files.records();
         locked(&self.sessions).insert(session_id.to_owned(), files);
         records
     }
 
-    /// Closes a session's handles and forgets its roots. Waits for the reads in progress, so
-    /// that when it returns nothing of the session is open and nothing opens again.
+    /// Closes a session's handles and forgets its roots. Nothing new opens from here on, and the
+    /// reads in progress are waited for so that, when it returns, nothing of the session is open.
+    ///
+    /// The wait is short and bounded: a read holds a session for one file (at most a 1 MiB text
+    /// read or a 10 MiB image), and this runs in the middle of archiving or deleting, which may
+    /// be on an async worker, so it polls for at most [`CLOSE_WAIT`] and then goes on with a
+    /// warning. A read it did not wait for keeps only its own handle until it ends.
     pub fn end_session(&self, session_id: &str) {
         let removed = locked(&self.sessions).remove(session_id);
         if let Some(files) = removed {
-            *files.closed.write().unwrap_or_else(PoisonError::into_inner) = true;
+            files.closed.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + CLOSE_WAIT;
+            loop {
+                match files.running.try_write() {
+                    Ok(_idle) => break,
+                    Err(std::sync::TryLockError::Poisoned(_)) => break,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        if Instant::now() >= deadline {
+                            tracing::warn!(
+                                session = session_id,
+                                "a file read was still running when the session's file handles                                  were closed"
+                            );
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }
         }
+        self.close_handles(session_id);
+    }
+
+    /// Closes a session's open directory handles; its roots stay known and reopen on the next
+    /// read (a move of the working folders closes them so Windows can move what they hold open).
+    pub fn close_handles(&self, session_id: &str) {
         locked(&self.handles)
             .open
             .retain(|((held, _), _)| held != session_id);
@@ -337,8 +374,8 @@ impl FileService {
         index: u32,
         work: impl FnOnce(&Dir) -> Result<T, FilesError>,
     ) -> Result<(T, bool), FilesError> {
-        let closed = files.closed.read().unwrap_or_else(PoisonError::into_inner);
-        if *closed {
+        let _running = files.running.read().unwrap_or_else(PoisonError::into_inner);
+        if files.closed.load(Ordering::SeqCst) {
             return Err(FilesError::Archived(files.id.clone()));
         }
         if files.remote {

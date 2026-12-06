@@ -1922,6 +1922,100 @@ mod tests {
         assert_eq!(listed["devices"], json!([]));
     }
 
+    /// `files.roots` and `files.read` show what a session's folders hold, past its agents'
+    /// rules, so like `session.run_tool` they are the user's own: a plain token holder (loopback
+    /// TCP), a paired device and a command an agent ran (it carries the spawn mark) are refused
+    /// with `-32005`; the desktop app is let through, and so is anyone on a server, as for
+    /// `session.run_tool`.
+    #[tokio::test]
+    async fn file_reads_are_answered_only_to_the_users_own_process() {
+        use imperium_protocol::methods::{FilesRead, FilesRoots};
+        let calls = || {
+            [
+                (FilesRoots::NAME, json!({"session_id": "no-such-session"})),
+                (
+                    FilesRead::NAME,
+                    json!({"session_id": "no-such-session", "root": 0, "path": "a.txt"}),
+                ),
+            ]
+        };
+        async fn code(connection: &mut Connection, method: &str, params: Value) -> i32 {
+            let handled = settle(connection.handle_text(&request(9, method, params))).await;
+            let response = handled.response.expect("a reply");
+            let Outcome::Error(error) = response.outcome else {
+                panic!("{method} was answered");
+            };
+            error.code
+        }
+        let mut token_holder = handshaken();
+        for (method, params) in calls() {
+            assert_eq!(
+                code(&mut token_holder, method, params).await,
+                codes::FORBIDDEN,
+                "token holder: {method}"
+            );
+        }
+
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Paths::under(home.path()), settings, None);
+        let mut scopes = vec![Handshake::NAME];
+        scopes.extend(calls().iter().map(|(method, _)| *method));
+        let mut phone = Connection::restricted(state, scopes);
+        phone.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        for (method, params) in calls() {
+            assert_eq!(
+                code(&mut phone, method, params).await,
+                codes::FORBIDDEN,
+                "paired device: {method}"
+            );
+        }
+
+        // A command an agent ran (it carries the spawn mark), on the local socket.
+        let mut program = if cfg!(windows) {
+            let mut program = std::process::Command::new("ping");
+            program.args(["-n", "6", "127.0.0.1"]);
+            program
+        } else {
+            let mut program = std::process::Command::new("sleep");
+            program.arg("5");
+            program
+        };
+        let mut agent = program
+            .env(imperium_tools::SPAWNED_MARK, "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let now = imperium_api::time::unix_ms() / 1000;
+        let mut command = handshaken().with_peer(Some((agent.id(), now)));
+        for (method, params) in calls() {
+            assert_eq!(
+                code(&mut command, method, params).await,
+                codes::FORBIDDEN,
+                "agent's command: {method}"
+            );
+        }
+        let _ = agent.kill();
+        let _ = agent.wait();
+
+        // The user's own process passes the gate (and finds no such session).
+        let mut user = handshaken().as_desktop_app_for_tests();
+        for (method, params) in calls() {
+            assert_eq!(
+                code(&mut user, method, params).await,
+                codes::SESSION_NOT_FOUND,
+                "the desktop app: {method}"
+            );
+        }
+    }
+
     #[test]
     fn methods_other_than_handshake_require_a_handshake_first() {
         let mut connection = connection();
