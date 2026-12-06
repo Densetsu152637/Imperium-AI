@@ -712,7 +712,12 @@ fn a_judgement_blocker_never_displaces_the_real_blocker_it_duplicates() {
 fn a_method_that_recovers_on_its_second_try_is_counted() {
     let real = finding_json("Step 2", "The copy loses rows.", REAL_QUOTE);
     let ran = run_when("clean_plan", &plan_replies(&[(WARRANT, &real)]));
-    assert!(ran.metrics.iter().any(|m| m.contains("consul_retry_recovered") && m.contains('1')), "{:?}", ran.metrics);
+    let recovered: Vec<f64> = ran.metrics.iter().filter(|(n, _)| n == "consul_retry_recovered").map(|(_, v)| *v).collect();
+    assert_eq!(recovered, [1.0], "{:?}", ran.metrics);
+    // Control: a clean run recovers nothing.
+    let clean = run("clean_plan", &clean_plan_replies());
+    let recovered: Vec<f64> = clean.metrics.iter().filter(|(n, _)| n == "consul_retry_recovered").map(|(_, v)| *v).collect();
+    assert_eq!(recovered, [0.0], "{:?}", clean.metrics);
 }
 
 #[test]

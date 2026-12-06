@@ -231,9 +231,8 @@ fn demote(x: Finding) -> Finding {
 
 /// Whether a method's failure is worth a second try: an endpoint error, a reply that did not match
 /// its schema, a timeout, or a usage limit. A refusal (`Denied`), a bad argument (`Invalid`), an
-/// exhausted budget and a cancelled session fail the same way again, so they are not retried. `ToolFailed` and `Unsupported` are deliberately not retried either: no
-/// method's model pass calls a tool that a second try would change, and an unsupported request is
-/// the backend's answer, not a chance event.
+/// exhausted budget and a cancelled session fail the same way again, so they are not retried. `ToolFailed` is not retried either: a failed tool call (precedent's
+/// `web_search`) is not a chance event. Nor is `Unsupported`: it is the backend's answer.
 fn transient(e: Error) -> Bool {
   e.kind is ModelFailed or e.kind is SchemaMismatch or e.kind is Timeout or e.kind is RateLimited
 }
