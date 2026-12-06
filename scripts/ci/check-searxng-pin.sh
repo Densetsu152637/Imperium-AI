@@ -4,7 +4,7 @@
 # hashes, and a change to the commit comes with a change to the lock. (That the lock covers every
 # requirement of the pinned commit is checked by the searxng-live lock job, which reads the
 # commit's requirements.txt.) Run from the repository root; DIFF_BASE is the pull request's base
-# commit, empty to skip the change-control check.
+# commit, empty to skip the change-control check (when set, an unfetchable base fails).
 set -euo pipefail
 
 # shellcheck source=/dev/null
@@ -33,8 +33,10 @@ awk '
 ' "$lock" || fail "a lock entry has no hash or an unpinned line (above)"
 
 base="${DIFF_BASE:-}"
-if [ -n "$base" ] && [ "$base" != 0000000000000000000000000000000000000000 ] &&
-  { git cat-file -e "$base^{commit}" 2>/dev/null || git fetch -q --no-tags --depth=1 origin "$base" 2>/dev/null; }; then
+if [ -n "$base" ] && [ "$base" != 0000000000000000000000000000000000000000 ]; then
+  # A base that cannot be fetched fails the check: it never skips the change-control test.
+  git cat-file -e "$base^{commit}" 2>/dev/null || git fetch -q --no-tags --depth=1 origin "$base" 2>/dev/null ||
+    fail "cannot fetch the base commit $base to check the change"
   if git diff "$base" HEAD -- runtimes/searxng.env | grep -qE '^[+-]SEARXNG_COMMIT='; then
     git diff --quiet "$base" HEAD -- "$lock" && fail "SEARXNG_COMMIT changed without a change to $lock"
   fi

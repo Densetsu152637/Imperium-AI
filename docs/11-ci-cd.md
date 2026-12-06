@@ -397,12 +397,13 @@ engine, is informational, and is replaced by the real workflow when the install 
 - **The pin is the commit.** GitHub's archive of that commit is what is installed; its digest is
   logged for information and is not pinned. Changing `SEARXNG_COMMIT` needs a change to the lock
   in the same pull request (`scripts/ci/check-searxng-pin.sh`, in the `deny` job, like the Monty
-  pin), and the `candidate lock` job fails when the lock does not pin every requirement of that
-  commit's `requirements.txt`. The lock is compiled with `--exclude-newer`, so a fresh compile
+  pin), and the `deny` job (so the merge gate) fails when the lock does not pin every requirement of
+  that commit's `requirements.txt`, which it fetches at the pinned commit. The lock is compiled with `--exclude-newer`, so a fresh compile
   reproduces it.
 - **Egress check, Linux only.** The Linux cells run the launcher under `strace -f` for `connect`.
-  The job fails on any connect to a non-loopback address and on any connect to port 53, which
-  includes lookups through the local `127.0.0.53` stub. macOS and Windows have no egress check.
+  It traces `connect`, `sendto`, `sendmsg` and `sendmmsg`, and the job fails on any
+  destination that is non-loopback or on port 53 (which includes lookups through the local
+  `127.0.0.53` stub), and when the trace log is missing or empty. macOS and Windows have no egress check.
 - **Review.** The repository has no `CODEOWNERS` file, so `runtimes/` has no automatic reviewer;
   a change there (a new pin, a new lock) needs the same review as any dependency change.
 - **Before the real install lands:** remove `IMPERIUM_SPIKE_NO_WORKING_DIR` from the launcher and

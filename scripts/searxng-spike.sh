@@ -68,8 +68,9 @@ cmd_lock() {
 }
 
 cmd_lock_check() {
-  fetch_source
-  "$PY" - "$work/src/requirements.txt" "$lock" "$GRANIAN_VERSION" "$WAITRESS_VERSION" <<'PYEOF'
+  # Only the pinned commit's requirements.txt is needed, so fetch that file, not the archive.
+  curl -fsSL --retry 3 -o "$work/requirements.txt"     "https://raw.githubusercontent.com/searxng/searxng/${SEARXNG_COMMIT}/requirements.txt"
+  "$PY" - "$work/requirements.txt" "$lock" "$GRANIAN_VERSION" "$WAITRESS_VERSION" <<'PYEOF'
 import re, sys
 req_path, lock_path, granian, waitress = sys.argv[1:5]
 def norm(n):
@@ -252,7 +253,7 @@ if args.no_working_dir:
 cmd = [args.python, "-I", args.launcher, "--serve", args.serve, "--port", str(port), "--imperium-launch", secrets.token_hex(8)]
 strace_log = os.path.join(run, "strace.txt")
 if args.strace:
-    cmd = ["strace", "-f", "-qq", "-e", "trace=connect", "-o", strace_log] + cmd
+    cmd = ["strace", "-f", "-qq", "-e", "trace=connect,sendto,sendmsg,sendmmsg", "-o", strace_log] + cmd
 log_path = os.path.join(run, "searxng.log")
 log = open(log_path, "wb")
 posix = os.name == "posix"
@@ -378,8 +379,11 @@ try:
             print("SPIKE_CHECK", label, "lan-unreachable SKIP no LAN address", flush=True)
 finally:
     stop()
+    if args.strace:
+        traced = os.path.exists(strace_log) and os.path.getsize(strace_log) > 0
+        check("egress-trace", traced, f"strace log {'present' if traced else 'missing or empty'}")
     if args.strace and os.path.exists(strace_log):
-        # Egress is any connect to a non-loopback address, and any connect to port 53 (a lookup,
+        # Egress is any connect or send to a non-loopback address, and any connect to port 53 (a lookup,
         # even through the local 127.0.0.53 stub, names a host and reaches a resolver).
         far = set()
         for line in open(strace_log, errors="replace"):

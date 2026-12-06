@@ -161,6 +161,9 @@ jobs:
         env:
           DIFF_BASE: ${{ github.event.pull_request.base.sha }}
         run: bash scripts/ci/check-searxng-pin.sh
+      # The lock pins every requirement of the pinned commit (fetches that commit's requirements.txt).
+      - name: SearXNG lock covers the pinned commit
+        run: bash scripts/searxng-spike.sh lock-check
       # One Ratio pin for the harnesses and the daemon.
       - name: Ratio pin
         env:
