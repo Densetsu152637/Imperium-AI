@@ -36,6 +36,11 @@ mod sampling_summary;
     reason = "the ejection and pin stages use what this stage only records"
 )]
 mod scope;
+#[allow(
+    dead_code,
+    reason = "the ejection stage uses what this stage only stores"
+)]
+mod scope_store;
 mod session;
 mod spill;
 mod status;
@@ -67,7 +72,8 @@ pub use session::{
     BridgeError, Session, SessionClosed, SessionConfig, SessionMemory, SessionOptions,
     new_session_id,
 };
-pub use spill::{SAVED_TO, SPILL_MARKER, results_dir};
+pub use scope_store::{inherit_scopes, scopes_dir};
+pub use spill::{RESULT_LIKE_DIRS, SAVED_TO, SPILL_MARKER, is_result_like, results_dir};
 pub use status::next_attempt;
 pub use title::task_title;
 pub use tool_edits::ToolWatch;

@@ -864,6 +864,30 @@ mod tests {
     }
 
     #[test]
+    fn an_export_never_carries_what_the_result_like_folders_hold() {
+        // The folders beside a journal that hold what the conversation once held (saved tool
+        // results, ejected scopes) are on one list, and an export, which is built from the
+        // journal's events alone, leaves every folder on it out. A surface that copies a
+        // session's files (item 11's share and sync, the phone replay) must consult the same
+        // list through `is_result_like`.
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("s1.jsonl");
+        let marker = "FOLDER-ONLY-SECRET";
+        for extension in imperium_engine::RESULT_LIKE_DIRS {
+            let folder = journal.with_extension(extension);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("1.json"), marker).unwrap();
+            assert!(imperium_engine::is_result_like(&folder), "{extension}");
+        }
+        assert!(imperium_engine::RESULT_LIKE_DIRS.contains(&"scopes"));
+        assert!(!imperium_engine::is_result_like(&journal));
+        for format in [ExportFormat::Markdown, ExportFormat::Json] {
+            let result = render("s1", "Fix the parser", &events(), format, true);
+            assert!(!result.content.contains(marker));
+        }
+    }
+
+    #[test]
     fn multi_line_titles_and_notices_cannot_break_the_markdown() {
         let mut list = events();
         list.push(at(
