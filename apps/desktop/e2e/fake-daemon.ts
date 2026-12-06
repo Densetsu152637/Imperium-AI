@@ -62,6 +62,7 @@ export function fakeSession(id: string, title: string, projectDir = "/work/demo"
     archived_at: null,
     created_at: 1_700_000_000_000,
     read_only: false,
+    reaches_further: false,
   };
 }
 
@@ -203,6 +204,7 @@ export class FakeDaemon {
         skipped: [],
         hardware: null,
         runtime: null,
+        local_enabled: true,
       }),
     );
     this.on("session.list", (): SessionListResult => ({ sessions: this.sessions }));
