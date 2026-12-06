@@ -456,22 +456,41 @@ async fn run_command(
     project: &Path,
     timeout: Duration,
 ) -> Result<(bool, String), String> {
-    let child = imperium_tools::shell(command)
-        .current_dir(project)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| format!("could not start the command: {error}"))?;
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
+    let mut process = imperium_tools::shell(command);
+    process.current_dir(project);
+    // A scheduled command runs under the command caps like an agent's, with no session.
+    let scope = imperium_tools::CapScope::default();
+    let spec = imperium_tools::RunSpec {
+        class: imperium_tools::CapClass::Command,
+        label: command,
+        scope: &scope,
+        owner: None,
+        hooked: false,
+    };
+    let output = imperium_tools::run_capped(process, spec, None, timeout)
         .await
-        .map_err(|_| format!("timed out after {} s", timeout.as_secs()))?
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| match error {
+            imperium_tools::ToolError::Timeout(secs) => format!("timed out after {secs} s"),
+            other => other.to_string(),
+        })?;
+    // What it left running keeps going in its unit, capped; a scheduled run has no session to
+    // end it with, so it is stopped now.
+    if let Some(left) = &output.lingering {
+        left.stop();
+    }
+    let success = output.limited.is_none() && output.code == Some(0);
     let text = format!(
-        "{}{}",
+        "{}{}{}",
         String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&output.stderr),
+        output
+            .limited
+            .as_deref()
+            .map(|limited| format!(
+                "
+stopped: {limited}"
+            ))
+            .unwrap_or_default()
     );
     // Keep the end, where results and errors usually are.
     let tail: String = text
@@ -483,7 +502,7 @@ async fn run_command(
         .into_iter()
         .rev()
         .collect();
-    Ok((output.status.success(), tail))
+    Ok((success, tail))
 }
 
 fn truncate(text: &str) -> String {

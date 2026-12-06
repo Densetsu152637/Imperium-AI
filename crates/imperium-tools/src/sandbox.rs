@@ -454,8 +454,31 @@ impl Sandbox {
         read_only: bool,
         session_gh: bool,
     ) -> Result<Command, ToolError> {
-        let mut process =
-            self.unscoped_command(roots, grants, command, name, read_only, session_gh)?;
+        self.capped_command_for(roots, grants, command, name, read_only, session_gh, &[])
+    }
+
+    /// Like [`Sandbox::named_command_for`], with `container_flags` (the resource caps'
+    /// `--memory`, `--pids-limit` and `--cpus`) added to a container-tier command's `run`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn capped_command_for(
+        &self,
+        roots: &[&Path],
+        grants: &[GrantedPath],
+        command: &str,
+        name: Option<&str>,
+        read_only: bool,
+        session_gh: bool,
+        container_flags: &[String],
+    ) -> Result<Command, ToolError> {
+        let mut process = self.unscoped_command(
+            roots,
+            grants,
+            command,
+            name,
+            read_only,
+            session_gh,
+            container_flags,
+        )?;
         // Every tier: the command (or its sandbox or container runtime) inherits nothing beyond
         // stdio, so a descriptor not yet marked close-on-exec (a terminal pane's pseudo
         // terminal while it opens) cannot reach it.
@@ -477,20 +500,23 @@ impl Sandbox {
         workspace: &crate::Workspace,
         command: &str,
         name: Option<&str>,
+        container_flags: &[String],
     ) -> Result<Command, ToolError> {
         workspace.check_host_processes()?;
         let roots = workspace.command_roots();
         let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
-        workspace.sandbox().named_command_for(
+        workspace.sandbox().capped_command_for(
             &roots,
             workspace.grants(),
             command,
             name,
             workspace.is_read_only(),
             workspace.session_gh(),
+            container_flags,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn unscoped_command(
         &self,
         roots: &[&Path],
@@ -499,6 +525,7 @@ impl Sandbox {
         name: Option<&str>,
         read_only: bool,
         session_gh: bool,
+        container_flags: &[String],
     ) -> Result<Command, ToolError> {
         let Some(root) = roots.first() else {
             return Err(ToolError::Io("the workspace has no folder".into()));
@@ -554,6 +581,9 @@ impl Sandbox {
             } => {
                 let mut process = Command::new(runtime);
                 let mut args = container_args(roots, grants, image, *network, command, read_only);
+                // After `run --rm -i`: the caps are the container's own, since its memory is
+                // not in the unit of the client that started it.
+                args.splice(3..3, container_flags.iter().cloned());
                 if let Some(name) = name {
                     // After `run --rm -i`.
                     args.splice(3..3, ["--name".to_string(), name.to_string()]);

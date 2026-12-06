@@ -4,6 +4,7 @@
 
 #![warn(unreachable_pub)]
 
+mod caps;
 mod exec;
 mod files;
 mod invocation;
@@ -18,6 +19,10 @@ mod search;
 mod workspace;
 mod writer_trees;
 
+pub use caps::{
+    CapClass, CapScope, CapSource, CappedOutput, LimitNotice, Plan, RunSpec,
+    install as install_cap_source, run_capped,
+};
 pub use exec::{SPAWNED_MARK, shell};
 pub use files::HOSTED_UNKNOWN_WINDOW_TOKENS;
 pub use invocation::{Access, Invocation, ToolError, specs};

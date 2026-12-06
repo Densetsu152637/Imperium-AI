@@ -1,9 +1,8 @@
-use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::process::Command;
 
-use crate::{Sandbox, ToolError, Workspace};
+use crate::{Sandbox, ToolError, Workspace, caps};
 
 /// Longest stdout or stderr returned to the model, in characters; the tail is kept.
 const MAX_STREAM_CHARS: usize = 30_000;
@@ -39,8 +38,9 @@ pub fn shell(command: &str) -> Command {
 /// Runs a shell command in the workspace root under the workspace's isolation tier (`cmd /C`
 /// on Windows, `sh -c` elsewhere, or inside the OS sandbox or container).
 ///
-/// On timeout the shell is killed; processes it started may keep running until they exit
-/// (in the container tier the container is removed with them).
+/// The command runs in a cap unit when the daemon has caps for commands: a cap that stops it is
+/// told to the agent in the result, and on timeout the whole tree is stopped. Processes it left
+/// running stay in the unit, still capped, until the session ends.
 pub(crate) async fn run_command(
     workspace: &Workspace,
     command: &str,
@@ -68,27 +68,48 @@ pub(crate) async fn run_command(
             tail(&String::from_utf8_lossy(&output.stderr)),
         ));
     }
-    let child = Sandbox::workspace_command(workspace, command, None)?
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| crate::sandbox::spawn_error(&error))?;
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|_| ToolError::Timeout(timeout.as_secs()))?
-        .map_err(|error| ToolError::Io(format!("command failed: {error}")))?;
-
-    let status = match output.status.code() {
-        Some(code) => format!("exit code {code}"),
-        None => "terminated by a signal".into(),
+    let scope = workspace.cap_scope();
+    // The container tier's memory is the container's own, not the unit's: its caps become
+    // `docker run` flags and are counted against the session while it runs.
+    let (container, reservation) = if matches!(workspace.sandbox(), Sandbox::Container { .. }) {
+        caps::container_caps(scope, workspace.owner(), command)?
+    } else {
+        Default::default()
     };
-    Ok(format!(
-        "{status}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+    let process = Sandbox::workspace_command(workspace, command, None, &container.flags)?;
+    let spec = caps::RunSpec {
+        class: caps::CapClass::Command,
+        label: command,
+        scope,
+        owner: workspace.owner(),
+        hooked: matches!(workspace.sandbox(), Sandbox::OsLandlock { .. }),
+    };
+    let output = caps::run_with(process, spec, None, timeout, reservation).await?;
+    if let Some(lingering) = output.lingering {
+        workspace.processes().keep(lingering);
+    }
+    let status = match (&output.limited, output.code) {
+        (Some(limited), _) => format!("stopped: {limited}"),
+        (None, Some(code)) => format!("exit code {code}"),
+        (None, None) => "terminated by a signal".into(),
+    };
+    let mut text = format!(
+        "{status}
+--- stdout ---
+{}
+--- stderr ---
+{}",
         tail(&String::from_utf8_lossy(&output.stdout)),
         tail(&String::from_utf8_lossy(&output.stderr)),
-    ))
+    );
+    if output.leftovers > 0 {
+        text.push_str(&format!(
+            "
+{} process(es) it started are still running, still under the command cap; they              are stopped when the session ends. Start anything meant to outlive a command as a              background command.",
+            output.leftovers
+        ));
+    }
+    Ok(text)
 }
 
 fn tail(text: &str) -> String {

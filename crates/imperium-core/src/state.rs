@@ -615,6 +615,8 @@ impl DaemonState {
             terminals: crate::terminal::TerminalService::default(),
         });
         state.apply_load_view();
+        // A cap that stops a command is told to every client (`resource.limited`).
+        crate::limits::connect(state.announcements.clone());
         // After a restart the folders environments add are guarded from the start, not only once
         // a session in each has loaded.
         state.guard_environment_plugin_folders();

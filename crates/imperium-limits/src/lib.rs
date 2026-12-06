@@ -357,6 +357,42 @@ impl Limits {
     }
 }
 
+impl Limits {
+    /// Like [`Limits::command`], for a command built elsewhere (a sandbox's or a container
+    /// runtime's), which keeps its program, arguments, environment, working folder and (off
+    /// Linux) its pre-exec hooks and raw arguments.
+    ///
+    /// On Linux the unit starts through the launcher, so the command is rebuilt behind it from
+    /// its program, arguments, environment changes and working folder; a hook set on `command`
+    /// with `pre_exec` does not carry over, and the caller sets it again on the result.
+    ///
+    /// # Errors
+    /// When the unit's job or cgroup cannot be created.
+    pub fn wrap(&self, spec: UnitSpec, command: Command) -> Result<UnitCommand, LimitError> {
+        #[cfg(target_os = "linux")]
+        {
+            let std = command.as_std();
+            let mut unit = self.command(spec, std.get_program())?;
+            unit.args(std.get_args());
+            for (name, value) in std.get_envs() {
+                match value {
+                    Some(value) => unit.env(name, value),
+                    None => unit.env_remove(name),
+                };
+            }
+            if let Some(dir) = std.get_current_dir() {
+                unit.current_dir(dir);
+            }
+            Ok(unit)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let (_, prepared) = self.inner.command(spec, command.as_std().get_program())?;
+            Ok(UnitCommand { command, prepared })
+        }
+    }
+}
+
 /// A command that starts in its own unit.
 pub struct UnitCommand {
     command: Command,
@@ -466,6 +502,17 @@ impl Unit {
         self.os.not_enforced()
     }
 
+    /// A cheap copy that can stop the unit and read its use from another task while this value
+    /// waits on it. Unlike dropping the [`Unit`], dropping a handle stops nothing.
+    #[must_use]
+    pub fn handle(&self) -> UnitHandle {
+        UnitHandle {
+            os: Arc::clone(&self.os),
+            stop_tx: self.stop_tx.clone(),
+            finished: self.finished.clone(),
+        }
+    }
+
     /// Stops the whole tree. [`Unit::ended`] then reports [`Ending::Stopped`] unless a cap got
     /// there first.
     pub fn stop(&self) {
@@ -496,6 +543,39 @@ impl Unit {
     #[must_use]
     pub fn snapshot_time(&self) -> Duration {
         self.os.snapshot_time()
+    }
+}
+
+/// A copy of a [`Unit`]'s controls: stop it, read its use, ask whether anything of it runs.
+#[derive(Clone)]
+pub struct UnitHandle {
+    os: Arc<backend::UnitOs>,
+    stop_tx: mpsc::UnboundedSender<()>,
+    finished: watch::Receiver<Option<Ending>>,
+}
+
+impl fmt::Debug for UnitHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnitHandle").finish_non_exhaustive()
+    }
+}
+
+impl UnitHandle {
+    /// Stops the whole tree (see [`Unit::stop`]).
+    pub fn stop(&self) {
+        let _ = self.stop_tx.send(());
+    }
+
+    /// Current and peak use.
+    #[must_use]
+    pub fn usage(&self) -> Usage {
+        self.os.usage()
+    }
+
+    /// Whether the unit's main process or anything it started may still run.
+    #[must_use]
+    pub fn alive(&self) -> bool {
+        self.finished.borrow().is_none()
     }
 }
 

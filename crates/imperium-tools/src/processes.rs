@@ -14,7 +14,7 @@ use imperium_api::framing::defuse_harness_tags;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{oneshot, watch};
 
-use crate::{Sandbox, ToolError, Workspace};
+use crate::{Sandbox, ToolError, Workspace, caps};
 
 /// Background commands one session may run at once.
 pub(crate) const MAX_RUNNING: usize = 8;
@@ -47,6 +47,9 @@ impl Eq for Processes {}
 struct Table {
     next: u64,
     entries: Vec<Entry>,
+    /// What foreground commands left running in their units (still capped); stopped with the
+    /// session.
+    lingering: Vec<imperium_limits::UnitHandle>,
 }
 
 #[derive(Debug)]
@@ -103,6 +106,9 @@ impl Drop for Table {
                 entry.stop().kill();
             }
         }
+        self.lingering
+            .iter()
+            .for_each(imperium_limits::UnitHandle::stop);
     }
 }
 
@@ -149,6 +155,9 @@ struct KillerInner {
     job: Mutex<Option<win32job::Job>>,
     /// A container to remove: its runtime and name.
     container: Option<(String, String)>,
+    /// The cap unit the command runs in, when the daemon has caps for commands: stopping it
+    /// stops the whole tree, and it knows whether anything of it still runs.
+    unit: Option<imperium_limits::UnitHandle>,
 }
 
 /// Runs a short helper program and waits for it, ignoring its output.
@@ -163,6 +172,21 @@ fn quietly(program: &str, args: &[&str]) -> bool {
 }
 
 impl Killer {
+    /// A killer for a command in a cap unit.
+    fn unit(
+        unit: imperium_limits::UnitHandle,
+        pid: Option<u32>,
+        container: Option<(String, String)>,
+    ) -> Self {
+        Killer(Arc::new(KillerInner {
+            pid,
+            #[cfg(windows)]
+            job: Mutex::new(None),
+            container,
+            unit: Some(unit),
+        }))
+    }
+
     fn new(child: &tokio::process::Child, container: Option<(String, String)>) -> Self {
         #[cfg(windows)]
         let job = child.raw_handle().and_then(|handle| {
@@ -177,11 +201,19 @@ impl Killer {
             #[cfg(windows)]
             job: Mutex::new(job),
             container,
+            unit: None,
         }))
     }
 
     /// Kills the command, everything it started, and its container.
     fn kill(&self) {
+        if let Some(unit) = &self.0.unit {
+            unit.stop();
+            if let Some((runtime, name)) = &self.0.container {
+                quietly(runtime, &["rm", "-f", name]);
+            }
+            return;
+        }
         #[cfg(windows)]
         {
             let job = lock(&self.0.job).take();
@@ -209,6 +241,9 @@ impl Killer {
 
     /// Whether any process the command started may still be alive.
     fn alive(&self) -> bool {
+        if let Some(unit) = &self.0.unit {
+            return unit.alive();
+        }
         #[cfg(windows)]
         {
             lock(&self.0.job).as_ref().is_some_and(|job| {
@@ -227,6 +262,13 @@ impl Killer {
     /// The ids of the processes still alive, for tests.
     #[cfg(test)]
     fn members(&self) -> Vec<u32> {
+        if self.0.unit.is_some() {
+            return if self.alive() {
+                self.0.pid.into_iter().collect()
+            } else {
+                Vec::new()
+            };
+        }
         #[cfg(windows)]
         {
             lock(&self.0.job)
@@ -304,31 +346,45 @@ impl Processes {
         let id = format!("p{}", table.next);
         // Unique across sessions and daemons sharing the container runtime.
         let container = container_name(&id);
-        let mut process = Sandbox::workspace_command(workspace, command, Some(&container))?;
-        process
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        process.process_group(0);
-        let mut child = process
-            .spawn()
-            .map_err(|error| crate::sandbox::spawn_error(&error))?;
-        let killer = Killer::new(
-            &child,
-            match workspace.sandbox() {
-                Sandbox::Container { runtime, .. } => Some((runtime.clone(), container)),
-                _ => None,
+        let scope = workspace.cap_scope();
+        let (container_caps, reservation) =
+            if matches!(workspace.sandbox(), Sandbox::Container { .. }) {
+                caps::container_caps(scope, workspace.owner(), command)?
+            } else {
+                Default::default()
+            };
+        let process = Sandbox::workspace_command(
+            workspace,
+            command,
+            Some(&container),
+            &container_caps.flags,
+        )?;
+        let spec = caps::RunSpec {
+            class: caps::CapClass::Command,
+            label: command,
+            scope,
+            owner: workspace.owner(),
+            hooked: matches!(workspace.sandbox(), Sandbox::OsLandlock { .. }),
+        };
+        let mut capped = caps::Capped::spawn(process, spec, false, reservation)?;
+        let container = match workspace.sandbox() {
+            Sandbox::Container { runtime, .. } => Some((runtime.clone(), container)),
+            _ => None,
+        };
+        let killer = match capped.handle() {
+            Some(handle) => Killer::unit(handle, capped.id(), container),
+            None => match capped.plain() {
+                Some(child) => Killer::new(child, container),
+                None => unreachable!("a command is a unit or a plain child"),
             },
-        );
+        };
         let waiter_killer = killer.clone();
         let output = Arc::new(Mutex::new(Output::default()));
         let mut pumps = Vec::new();
-        if let Some(stdout) = child.stdout.take() {
+        if let Some(stdout) = capped.stdout.take() {
             pumps.push(tokio::spawn(pump(stdout, Arc::clone(&output))));
         }
-        if let Some(stderr) = child.stderr.take() {
+        if let Some(stderr) = capped.stderr.take() {
             pumps.push(tokio::spawn(pump(stderr, Arc::clone(&output))));
         }
         let (status_tx, status) = watch::channel(None);
@@ -337,18 +393,19 @@ impl Processes {
         let ran = Arc::new(OnceLock::new());
         let waiter_ran = Arc::clone(&ran);
         tokio::spawn(async move {
+            let mut killed = killed;
             let ended = tokio::select! {
-                status = child.wait() => match status {
-                    Ok(status) => match status.code() {
-                        Some(code) => format!("exited with code {code}"),
-                        None => "terminated by a signal".to_string(),
-                    },
-                    Err(error) => format!("failed: {error}"),
+                outcome = capped.wait() => match outcome {
+                    caps::Outcome::Exited(Some(code)) => format!("exited with code {code}"),
+                    caps::Outcome::Exited(None) => "terminated by a signal".to_string(),
+                    // A cap stopped it: the text says which, and who can raise it.
+                    caps::Outcome::Limited(text) => format!("ended: {text}"),
+                    caps::Outcome::Stopped => "stopped".to_string(),
                 },
                 // Asked to stop, or the table (and with it the session) went away.
-                _ = killed => {
+                _ = &mut killed => {
                     let _ = tokio::task::spawn_blocking(move || waiter_killer.kill()).await;
-                    let _ = child.kill().await;
+                    capped.kill().await;
                     "stopped".to_string()
                 }
             };
@@ -359,6 +416,17 @@ impl Processes {
             }
             let _ = waiter_ran.set(started.elapsed());
             let _ = status_tx.send(Some(ended));
+            // What the command left running stays in its unit, capped, until none is left or
+            // it is stopped (a container's share of the session's memory is held that long).
+            tokio::select! {
+                () = capped.finished() => {}
+                _ = &mut killed => {
+                    if let Some(handle) = capped.handle() {
+                        handle.stop();
+                    }
+                    capped.finished().await;
+                }
+            }
         });
         // Make room: drop the oldest finished processes beyond the limit, only those with
         // nothing left running (dropping one loses its killer). One whose end the agent has not
@@ -392,6 +460,17 @@ impl Processes {
             notified: false,
         });
         Ok(id)
+    }
+
+    /// Keeps what a foreground command left running in its unit, to stop it with the session.
+    pub(crate) fn keep(&self, unit: imperium_limits::UnitHandle) {
+        let mut table = lock(&self.0);
+        table.lingering.retain(imperium_limits::UnitHandle::alive);
+        // A session that keeps starting such commands loses the oldest ones first.
+        while table.lingering.len() >= MAX_KEPT {
+            table.lingering.remove(0).stop();
+        }
+        table.lingering.push(unit);
     }
 
     /// The process's output from byte `since` (by default where the last read stopped), at most
@@ -476,6 +555,7 @@ impl Processes {
     /// The killers of every command that may still have something running, marked stopped.
     fn stop_entries(&self) -> Vec<Killer> {
         let mut table = lock(&self.0);
+        table.lingering.drain(..).for_each(|unit| unit.stop());
         table
             .entries
             .iter_mut()
@@ -684,7 +764,7 @@ fn clip_line(line: &str) -> String {
 
 /// `text` without ANSI escape sequences (`ESC [ ... final`, `ESC ] ... BEL` or `ESC \`, and
 /// two-character escapes) and without other control characters (a tab becomes a space).
-fn strip_controls(text: &str) -> String {
+pub(crate) fn strip_controls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(character) = chars.next() {

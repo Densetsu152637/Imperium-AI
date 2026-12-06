@@ -1924,10 +1924,26 @@ process cap and an optional CPU cap, enforced by the OS where the OS can (a Job 
 a delegated cgroup v2 on Linux) and by a poll of the tree where it cannot (macOS, and Linux with
 no delegated cgroup, which also sets `RLIMIT_DATA`). The crate is `imperium-limits`.
 
-**Implemented so far:** the settings, the daemon's cgroup setup, the change record and the
-standalone launcher below. The daemon does **not** yet start its own children (commands, MCP
-servers, hooks, the browser) through units, so the caps in `[limits]` are resolved and reported
-but not yet applied to them; those spawn sites follow.
+**Implemented so far:** the settings, the daemon's cgroup setup, the change record, the
+standalone launcher and **commands** (below). The daemon does **not** yet start its other
+children (MCP servers, hooks, the browser, local model servers, daemon tools) through units, so
+the caps of those classes in `[limits]` are resolved and reported but not yet applied to them;
+those spawn sites follow.
+
+- **Commands.** A foreground or background `run_command`, a scheduled command and an
+  environment runtime's client start inside a unit with the `commands` caps (or the
+  environment's own, `limits.environments."<id>".commands.*`), nested under the session's
+  aggregate and the total. A session's units count together against `limits.session.*`. A
+  command a cap stops, and everything it started, is stopped, and the agent is told which cap,
+  its value, the peak and the setting that raises it ("it cannot be raised from here"); a
+  background command's completion notice says the same, and clients get a `resource.limited`
+  notification (protocol 0.83). A foreground command that times out is stopped with its whole
+  tree. Processes a foreground command leaves running stay in its unit, still capped, until the
+  session ends; start anything meant to outlive a command as a background command. In `warn`
+  mode the unit has no cap and a crossing of the memory cap is only reported; with `off` no unit
+  is made. The container tier adds `--memory`, `--memory-swap` and `--pids-limit` (and `--cpus`
+  with a CPU cap) to `docker run`, and a container whose cap does not fit in what its session
+  has left is refused (`refused_start`). If a unit cannot be made, the command does not run.
 
 - **Settings.** A `[limits]` section of the user config ([10](10-configuration.md#implemented-settings)).
   Values are `"auto"` or a number of MiB (processes: a number); below 64 MiB, 8 processes or 5%

@@ -9,10 +9,8 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::ToolError;
@@ -173,33 +171,36 @@ impl Runner for ProcessRunner {
             let mut command = Command::new(&spec.program);
             // A remote runtime's client (`docker exec`, `ssh`) inherits nothing beyond stdio.
             imperium_ipc::close_inherited_on_exec(command.as_std_mut());
-            let mut child = command
-                .args(&spec.args)
-                .stdin(if stdin.is_some() {
-                    Stdio::piped()
-                } else {
-                    Stdio::null()
-                })
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|error| {
-                    ToolError::Io(format!("could not start {}: {error}", spec.program))
-                })?;
-            if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
-                pipe.write_all(bytes)
-                    .await
-                    .map_err(|error| ToolError::Io(format!("{}: {error}", spec.program)))?;
-                // Closing the pipe ends the input.
-                drop(pipe);
-            }
-            let output = tokio::time::timeout(timeout, child.wait_with_output())
+            command.args(&spec.args);
+            // A command cap applies to the client process; the runtime's own limits are its
+            // own (the container's, the remote host's).
+            let scope = crate::caps::CapScope::default();
+            let label = format!("{} {}", spec.program, spec.args.join(" "));
+            let run = crate::caps::RunSpec {
+                class: crate::caps::CapClass::Command,
+                label: &label,
+                scope: &scope,
+                owner: None,
+                hooked: false,
+            };
+            let output = crate::caps::run_capped(command, run, stdin, timeout)
                 .await
-                .map_err(|_| ToolError::Timeout(timeout.as_secs()))?
-                .map_err(|error| ToolError::Io(format!("{}: {error}", spec.program)))?;
+                .map_err(|error| match error {
+                    ToolError::Io(message) => ToolError::Io(format!("{}: {message}", spec.program)),
+                    other => other,
+                })?;
+            // A client that left processes behind (it should not) does not keep them.
+            if let Some(left) = &output.lingering {
+                left.stop();
+            }
+            if let Some(limited) = output.limited {
+                return Err(ToolError::Io(format!(
+                    "{}: stopped: {limited}",
+                    spec.program
+                )));
+            }
             Ok(RunOutput {
-                code: output.status.code(),
+                code: output.code,
                 stdout: output.stdout,
                 stderr: output.stderr,
             })
