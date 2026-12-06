@@ -1,9 +1,8 @@
-use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::process::Command;
 
-use crate::{Sandbox, ToolError, Workspace};
+use crate::{Sandbox, ToolError, Workspace, caps};
 
 /// Longest stdout or stderr returned to the model, in characters; the tail is kept.
 const MAX_STREAM_CHARS: usize = 30_000;
@@ -82,8 +81,9 @@ fn resolve_in(program: &str, path: &std::ffi::OsStr, pathext: &str) -> Option<st
 /// Runs a shell command in the workspace root under the workspace's isolation tier (`cmd /C`
 /// on Windows, `sh -c` elsewhere, or inside the OS sandbox or container).
 ///
-/// On timeout the shell is killed; processes it started may keep running until they exit
-/// (in the container tier the container is removed with them).
+/// The command runs in a cap unit when the daemon has caps for commands: a cap that stops it is
+/// told to the agent in the result, and on timeout the whole tree is stopped. Processes it left
+/// running stay in the unit, still capped, until the session ends.
 pub(crate) async fn run_command(
     workspace: &Workspace,
     command: &str,
@@ -111,27 +111,70 @@ pub(crate) async fn run_command(
             tail(&String::from_utf8_lossy(&output.stderr)),
         ));
     }
-    let child = Sandbox::workspace_command(workspace, command, None)?
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| crate::sandbox::spawn_error(&error))?;
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|_| ToolError::Timeout(timeout.as_secs()))?
-        .map_err(|error| ToolError::Io(format!("command failed: {error}")))?;
-
-    let status = match output.status.code() {
-        Some(code) => format!("exit code {code}"),
-        None => "terminated by a signal".into(),
+    let scope = workspace.cap_scope();
+    // The container tier's memory is the container's own, not the unit's: its caps become
+    // `run` flags and are counted against the session while it runs, and the run's ID file
+    // lets it be removed whenever its client does not end on its own.
+    let container = match workspace.sandbox() {
+        Sandbox::Container { runtime, .. } => Some(caps::container_run(
+            runtime,
+            scope,
+            workspace.owner(),
+            command,
+        )?),
+        _ => None,
     };
-    Ok(format!(
+    let flags = container.as_ref().map_or(&[][..], |run| &run.flags[..]);
+    let unenforced = container.as_ref().is_some_and(|run| run.unenforced);
+    let (process, confinement) = Sandbox::workspace_command(workspace, command, None, flags)?;
+    let spec = caps::RunSpec::for_sandbox(
+        workspace.sandbox(),
+        confinement.as_ref(),
+        command,
+        scope,
+        workspace.owner(),
+    )?;
+    let output =
+        caps::run_with(process, spec, None, timeout, container.map(|run| run.guard)).await?;
+    if let Some(lingering) = output.lingering {
+        workspace.processes().keep(lingering);
+    }
+    let status = match (&output.limited, output.code) {
+        (Some(limited), _) => format!("stopped: {limited}"),
+        (None, Some(code)) => format!("exit code {code}"),
+        (None, None) => "terminated by a signal".into(),
+    };
+    let mut text = format!(
         "{status}\n--- stdout ---\n{}\n--- stderr ---\n{}",
         tail(&String::from_utf8_lossy(&output.stdout)),
         tail(&String::from_utf8_lossy(&output.stderr)),
-    ))
+    );
+    if !output.leftovers.is_empty() {
+        text.push_str(&lingering_text(&output.leftovers));
+    }
+    if unenforced {
+        text.push_str(
+            "\nlimits not enforced by the container runtime (it cannot apply --memory and \
+             --pids-limit here); the container was watched instead.",
+        );
+    }
+    Ok(text)
+}
+
+/// The line about what a foreground command left running: how many, and their names.
+fn lingering_text(names: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let mut shown: Vec<&str> = names.iter().take(SHOWN).map(String::as_str).collect();
+    if names.len() > SHOWN {
+        shown.push("...");
+    }
+    format!(
+        "\n{} process(es) it started are still running: {}. They stay under the command \
+         cap and are stopped when the session ends; start anything meant to outlive a command \
+         as a background command.",
+        names.len(),
+        crate::caps::clean_label(&shown.join(", "))
+    )
 }
 
 fn tail(text: &str) -> String {
@@ -152,6 +195,19 @@ fn tail(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lingering_line_counts_and_names_what_is_left() {
+        let names: Vec<String> = ["sccache", "node", "a", "b", "c", "d"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let text = lingering_text(&names);
+        assert!(text.starts_with("\n6 process(es)"), "{text}");
+        assert!(text.contains("sccache, node, a, b, c, ..."), "{text}");
+        assert!(!text.contains("  "), "no runs of spaces: {text}");
+        assert!(text.contains("background command"), "{text}");
+    }
 
     #[tokio::test]
     async fn output_and_exit_code_are_reported() {
