@@ -30,6 +30,10 @@ const STOP_WAIT: Duration = Duration::from_secs(10);
 const NOTICE_LINES: usize = 5;
 /// Longest line a completion notice carries, in characters.
 const NOTICE_LINE_CHARS: usize = 200;
+/// How many times a stopped command's process group is killed again after the command was
+/// reaped, 20 ms apart, while anything is left in it.
+#[cfg(not(windows))]
+const SWEEPS: usize = 25;
 
 /// A session's background processes. Clones share the table.
 #[derive(Debug, Clone, Default)]
@@ -207,6 +211,23 @@ impl Killer {
         }
     }
 
+    /// After a stopped command was reaped: kills its process group again until it is empty, for
+    /// a short while. A process the command was forking while its group was killed can miss
+    /// that kill (macOS does not hold such a fork back the way Linux does) and would otherwise
+    /// run on. On Windows closing the job already killed every process in it.
+    fn sweep(&self) {
+        #[cfg(not(windows))]
+        if let Some(pid) = self.0.pid {
+            for _ in 0..SWEEPS {
+                if !self.alive() {
+                    return;
+                }
+                quietly("kill", &["-KILL", "--", &format!("-{pid}")]);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
     /// Whether any process the command started may still be alive.
     fn alive(&self) -> bool {
         #[cfg(windows)]
@@ -332,7 +353,7 @@ impl Processes {
             pumps.push(tokio::spawn(pump(stderr, Arc::clone(&output))));
         }
         let (status_tx, status) = watch::channel(None);
-        let (kill, killed) = oneshot::channel::<()>();
+        let (kill, mut killed) = oneshot::channel::<()>();
         let started = Instant::now();
         let ran = Arc::new(OnceLock::new());
         let waiter_ran = Arc::clone(&ran);
@@ -346,12 +367,19 @@ impl Processes {
                     Err(error) => format!("failed: {error}"),
                 },
                 // Asked to stop, or the table (and with it the session) went away.
-                _ = killed => {
-                    let _ = tokio::task::spawn_blocking(move || waiter_killer.kill()).await;
+                _ = &mut killed => {
+                    let killer = waiter_killer.clone();
+                    let _ = tokio::task::spawn_blocking(move || killer.kill()).await;
                     let _ = child.kill().await;
                     "stopped".to_string()
                 }
             };
+            // A stop that raced the command's own end (it died of the kill before this saw the
+            // request) is still a stop. Now that the command is reaped, kill whatever of its
+            // group escaped the first kill.
+            if !matches!(killed.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                let _ = tokio::task::spawn_blocking(move || waiter_killer.sweep()).await;
+            }
             // Let the pipes drain what is left (they close once every process holding them
             // has ended).
             for pump in pumps {
