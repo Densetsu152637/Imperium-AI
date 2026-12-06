@@ -14,17 +14,25 @@
 //! scope's summary in its place. A result fits within the spill threshold: longer material comes
 //! in pages, each naming the range that reads on, so nothing is copied out of the store.
 //!
-//! The pieces here are pure; the agent reads the store and the conversation
+//! An agent recalls only its own scopes: it reads its own part of the store
+//! ([`ScopeStore::for_agent`]), a number names one of its own scopes, and a full name of another
+//! agent's scope (`t2/7` from the root or from subagent `t1`) is refused. A scope
+//! is read only when the agent's scope book ejected it, and only when the stored copy is the one
+//! the conversation names (same title, labels, trust and, while its summary block is there, size):
+//! an id used again after the store was lost or replaced reads as no longer available, never as
+//! different material.
+//!
+//! The pieces here are pure; the agent hands in its store, book and conversation
 //! (`agent/recall.rs`).
 
 use std::collections::BTreeSet;
 
 use imperium_api::ChatMessage;
 
-use crate::scope::{Scope, ScopeId, ScopeState, UNSCOPED};
-use crate::scope_eject::{IndexLine, SUMMARY_CLOSE, clean_line, touched_path};
+use crate::scope::{ScopeBook, ScopeId, ScopeState, UNSCOPED};
+use crate::scope_eject::{Named, clean_line, clean_title, named, touched_path};
 use crate::scope_store::{
-    EJECTED_STUB_OPEN, Label, SUMMARY_OPEN, ScopeStore, StoredPart, StoredScope,
+    AgentKey, EJECTED_STUB_OPEN, Label, ScopeRef, ScopeStore, StoredPart, StoredScope, read_ref,
 };
 
 /// The tool that reads an ejected scope back.
@@ -119,67 +127,100 @@ impl Selection {
     }
 }
 
-/// The scope `id` as this session's store holds it. `known` is the scope as the agent's book
-/// has it, so a scope still in the conversation is told apart from one the session never had
-/// (another session's ids are not in this store, so they are never read).
-pub(crate) fn fetch(
-    store: &ScopeStore,
-    id: ScopeId,
-    known: Option<&Scope>,
-) -> Result<StoredScope, String> {
+/// The scope a recall's `id` argument names, which must be one of `own`'s: a number (or a number
+/// in a string) is `own`'s scope of that number, and a full name (`t1/7`, as a subagent's
+/// summary block writes it) must name `own`.
+pub(crate) fn requested(value: &serde_json::Value, own: &AgentKey) -> Result<ScopeRef, String> {
+    let malformed =
+        || "id is the scope's id, as its summary or index line names it (7, or t1/7)".to_string();
+    let number = |n: u64| ScopeId::try_from(n).map_err(|_| malformed());
+    let id = match value {
+        serde_json::Value::Number(n) => number(n.as_u64().ok_or_else(malformed)?)?,
+        serde_json::Value::String(text) => {
+            let text = text.trim();
+            if !text.is_empty() && text.chars().all(|c| c.is_ascii_digit()) {
+                text.parse::<ScopeId>().map_err(|_| malformed())?
+            } else {
+                let named = read_ref(text)
+                    .filter(|found| found.to_string() == text)
+                    .ok_or_else(malformed)?;
+                if named.agent != *own {
+                    return Err(format!(
+                        "scope {} is another agent's: an agent recalls only its own scopes",
+                        clean_line(text, 80)
+                    ));
+                }
+                named.id
+            }
+        }
+        _ => return Err(malformed()),
+    };
     if id == UNSCOPED {
         return Err("scope 0 is what belongs to no scope; it is never moved out".into());
     }
-    match store.get(id) {
-        Ok(Some(stored)) => Ok(stored),
-        Ok(None) => Err(match known {
-            Some(scope) if scope.state != ScopeState::Ejected => format!(
-                "scope {id} was not moved out of the conversation: its results are still there"
-            ),
-            _ => format!("there is no stored scope {id} in this session"),
-        }),
-        Err(error) => Err(format!("scope {id} could not be read: {error}")),
-    }
+    Ok(ScopeRef::new(own.clone(), id))
 }
 
-/// The summary of scope `id`: from its summary block when the conversation still holds one,
-/// else from its line in the scope index.
-pub(crate) fn summary_of(
+/// A scope found for a recall: its stored copy and what the conversation says of it.
+#[derive(Debug)]
+pub(crate) struct Found {
+    pub(crate) scope: ScopeRef,
+    pub(crate) stored: StoredScope,
+    pub(crate) named: Named,
+}
+
+/// The scope `scope` (one of `store`'s agent's) for a recall: one the agent's `book` ejected,
+/// read from the agent's own `store`, and the copy the conversation (`messages`, and the book's
+/// index) names. Anything else is an error that says which.
+pub(crate) fn find(
+    store: &ScopeStore,
+    book: &ScopeBook,
     messages: &[ChatMessage],
-    id: ScopeId,
-    index: &[IndexLine],
-) -> Option<String> {
-    let open = format!("{SUMMARY_OPEN}{id}\"");
-    messages
-        .iter()
-        .rev()
-        .find_map(|message| match message {
-            ChatMessage::Tool { content, .. } if content.starts_with(&open) => {
-                Some(block_text(content))
-            }
-            _ => None,
-        })
-        .filter(|text| !text.is_empty())
-        .or_else(|| {
-            index
-                .iter()
-                .find(|line| line.id == id)
-                .map(|line| line.line.clone())
-                .filter(|line| !line.is_empty())
-        })
+    scope: ScopeRef,
+) -> Result<Found, String> {
+    if scope.agent != *store.agent() {
+        return Err(format!(
+            "scope {scope} is another agent's: an agent recalls only its own scopes"
+        ));
+    }
+    let id = scope.id;
+    if !book.ejected().contains(&id) {
+        return Err(match book.scope(id) {
+            Some(known) if known.state != ScopeState::Ejected => format!(
+                "scope {scope} was not moved out of the conversation: its results are still there"
+            ),
+            _ => format!("there is no stored scope {scope} in this session"),
+        });
+    }
+    let gone = |why: &str| format!("scope {scope} is no longer available: {why}");
+    let stored = match store.get(id) {
+        Ok(Some(stored)) => stored,
+        Ok(None) => return Err(gone("its stored copy is gone")),
+        Err(error) => return Err(format!("scope {scope} could not be read: {error}")),
+    };
+    let Some(named) = named(messages, book.index(), &scope) else {
+        return Err(gone("nothing in the conversation names it any more"));
+    };
+    if !same_scope(&stored, &named) {
+        return Err(gone(
+            "the stored copy is not the scope the conversation names (the session's store was \
+             lost or replaced, and the id used again)",
+        ));
+    }
+    Ok(Found {
+        scope,
+        stored,
+        named,
+    })
 }
 
-/// The summary text of a summary block: the lines after its header and frame, before the
-/// computed fields.
-fn block_text(content: &str) -> String {
-    content
-        .lines()
-        .skip(2)
-        .take_while(|line| !line.starts_with("files touched: ") && *line != SUMMARY_CLOSE)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string()
+/// Whether `stored` is the scope the conversation names: the same title, labels and trust, and,
+/// while its summary block says how many tokens left, the same size.
+pub(crate) fn same_scope(stored: &StoredScope, named: &Named) -> bool {
+    clean_title(&stored.title) == named.line.title
+        && stored.labels() == named.line.labels
+        && stored.untrusted == named.line.untrusted
+        && named.tokens.is_none_or(|tokens| tokens == stored.tokens())
 }
 
 /// The model a recall is read by.
@@ -201,6 +242,8 @@ impl Reader<'_> {
 /// One recall: what to read, where to start, how much, and by whom.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Recall<'a> {
+    /// The scope, as the result names it.
+    pub(crate) scope: &'a ScopeRef,
     pub(crate) selection: Selection,
     /// Characters into the selected results' text to start from.
     pub(crate) offset: usize,
@@ -222,7 +265,7 @@ pub(crate) fn render(stored: &StoredScope, recall: &Recall<'_>) -> Result<String
             None => {
                 return Err(format!(
                     "scope {} holds {} results; there is no call:{n}",
-                    stored.id,
+                    recall.scope,
                     stored.parts.len()
                 ));
             }
@@ -235,7 +278,7 @@ pub(crate) fn render(stored: &StoredScope, recall: &Recall<'_>) -> Result<String
             .collect(),
     };
     let parts: Vec<&StoredPart> = selected.iter().map(|(_, part)| *part).collect();
-    let mut out = open_tag(stored, recall.selection, &parts);
+    let mut out = open_tag(stored, recall.scope, recall.selection, &parts);
     let withheld = parts
         .iter()
         .filter(|part| !recall.reader.may_read(part))
@@ -253,14 +296,19 @@ pub(crate) fn render(stored: &StoredScope, recall: &Recall<'_>) -> Result<String
             out.push('\n');
         }
         Selection::Files => out.push_str(&files_body(&parts, recall)),
-        Selection::All | Selection::Call(_) => page(&mut out, stored.id, &selected, recall)?,
+        Selection::All | Selection::Call(_) => page(&mut out, recall.scope, &selected, recall)?,
     }
     out.push_str(RECALL_CLOSE);
     Ok(out)
 }
 
 /// The opening tag and the frame. The labels, flags and title are the store's.
-fn open_tag(stored: &StoredScope, selection: Selection, parts: &[&StoredPart]) -> String {
+fn open_tag(
+    stored: &StoredScope,
+    scope: &ScopeRef,
+    selection: Selection,
+    parts: &[&StoredPart],
+) -> String {
     let labels: BTreeSet<Label> = parts.iter().map(|part| part.label).collect();
     let labels = labels
         .into_iter()
@@ -270,7 +318,7 @@ fn open_tag(stored: &StoredScope, selection: Selection, parts: &[&StoredPart]) -
     format!(
         "{RECALL_OPEN}{id}\" title=\"{title}\" part=\"{part}\" labels=\"{labels}\" \
          untrusted=\"{untrusted}\" local-only=\"{local_only}\">\n{FRAME}\n",
-        id = stored.id,
+        id = scope,
         title = clean_line(&stored.title, MAX_TITLE_CHARS),
         part = selection.name(),
         untrusted = parts.iter().any(|part| part.untrusted),
@@ -356,7 +404,7 @@ fn withheld_part(n: usize, part: &StoredPart, recall: &Recall<'_>) -> String {
 /// characters of the results this model may read; a withheld result takes none.
 fn page(
     out: &mut String,
-    id: ScopeId,
+    id: &ScopeRef,
     selected: &[(usize, &StoredPart)],
     recall: &Recall<'_>,
 ) -> Result<(), String> {
@@ -501,7 +549,19 @@ fn attribute(header: &str, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scope::ScopeKind;
+    use crate::plan::PlanIds;
+    use crate::scope::{Scope, ScopeKind, default_policies};
+    use crate::scope_eject::{IndexLine, Lookup, SUMMARY_CLOSE, Summary, summary_block};
+    use crate::scope_store::SUMMARY_OPEN;
+
+    static SEVEN: ScopeRef = ScopeRef {
+        agent: AgentKey::Root,
+        id: 7,
+    };
+
+    fn never(_: &str) -> bool {
+        false
+    }
 
     fn scope(id: ScopeId, state: ScopeState) -> Scope {
         Scope {
@@ -543,6 +603,7 @@ mod tests {
 
     fn recall(selection: Selection, reader: Reader<'static>) -> Recall<'static> {
         Recall {
+            scope: &SEVEN,
             selection,
             offset: 0,
             limit: None,
@@ -841,7 +902,16 @@ mod tests {
             },
         ];
         // The conversation itself is not labelled: the flag comes from what was recalled.
-        let material = crate::scope_eject::material(&messages, &[2], false, false);
+        let material = crate::scope_eject::material(
+            &messages,
+            &[2],
+            false,
+            false,
+            &Lookup {
+                ejected: &never,
+                provided: &never,
+            },
+        );
         assert_eq!(material.parts.len(), 1);
         let part = &material.parts[0];
         assert_eq!(part.label, Label::Web);
@@ -861,34 +931,214 @@ mod tests {
         }
     }
 
-    #[test]
-    fn only_this_sessions_store_is_read_and_a_scope_still_held_is_told_apart() {
-        let dir = tempfile::tempdir().unwrap();
-        let mine = ScopeStore::for_journal(&dir.path().join("mine.jsonl"));
-        let other = ScopeStore::for_journal(&dir.path().join("other.jsonl"));
-        other
-            .put(&stored(vec![part(
+    fn titled(id: ScopeId, title: &str, content: &str) -> StoredScope {
+        StoredScope::new(
+            &Scope {
+                title: title.into(),
+                ..scope(id, ScopeState::Ejected)
+            },
+            vec![part(
                 "read_file",
                 "a.rs",
-                "theirs",
+                content,
                 Label::WorkspaceFile,
                 false,
-            )]))
-            .unwrap();
-        // Another session's scope 7 is not this session's.
+            )],
+        )
+    }
+
+    /// The summary block ejection writes for `stored`, named `id`.
+    fn block_for(id: &ScopeRef, stored: &StoredScope) -> String {
+        let labels = stored.labels();
+        summary_block(&Summary {
+            id,
+            title: &stored.title,
+            outcome: "done",
+            ejected_tokens: stored.tokens(),
+            labels: &labels,
+            untrusted: stored.untrusted,
+            text: "notes on it",
+            files: &[],
+        })
+    }
+
+    /// A conversation whose one result was replaced by `block`.
+    fn holding(block: String) -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::System {
+                content: "system".into(),
+            },
+            ChatMessage::user("go"),
+            ChatMessage::Assistant {
+                content: None,
+                tool_calls: vec![crate::agent::test_call(
+                    "r",
+                    "read_file",
+                    "{\"path\":\"a.rs\"}",
+                )],
+            },
+            ChatMessage::Tool {
+                tool_call_id: "r".into(),
+                content: block,
+            },
+        ]
+    }
+
+    /// A restored book that holds `ejected` as ejected.
+    fn book(ejected: &[ScopeId], at: usize) -> ScopeBook {
+        ScopeBook::restore(
+            true,
+            default_policies(),
+            &PlanIds::default(),
+            ejected.iter().copied().max().unwrap_or(0),
+            ejected.iter().copied().collect(),
+            at,
+        )
+    }
+
+    #[test]
+    fn an_agent_recalls_only_its_own_scopes() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let root_store = ScopeStore::at(dir.path().join("s.scopes"));
+        let t1 = AgentKey::subagent("t1");
+        let sub_store = root_store.for_agent(t1.clone());
+        let root_scope = titled(7, "root work", "the root's file");
+        let sub_scope = titled(7, "sub work", "the subagent's file");
+        root_store.put(&root_scope).unwrap();
+        sub_store.put(&sub_scope).unwrap();
+        let root_ref = ScopeRef::root(7);
+        let sub_ref = ScopeRef::new(t1.clone(), 7);
+        let root_messages = holding(block_for(&root_ref, &root_scope));
+        let sub_messages = holding(block_for(&sub_ref, &sub_scope));
+        let root_book = book(&[7], root_messages.len());
+        let sub_book = book(&[7], sub_messages.len());
+
+        // The root reads its own scope 7.
+        let mine = requested(&json!(7), &AgentKey::Root).unwrap();
+        let found = find(&root_store, &root_book, &root_messages, mine).unwrap();
+        assert_eq!(found.stored.parts[0].content, "the root's file");
+        // It cannot name a subagent's.
+        let theirs = requested(&json!("t1/7"), &AgentKey::Root).unwrap_err();
+        assert!(theirs.contains("another agent's"), "{theirs}");
+        // The subagent's 7 is its own, by number or by its full name, never the root's.
+        for id in [json!(7), json!("7"), json!("t1/7")] {
+            let named = requested(&id, &t1).unwrap();
+            assert_eq!(named, sub_ref);
+            let found = find(&sub_store, &sub_book, &sub_messages, named).unwrap();
+            assert_eq!(found.stored.parts[0].content, "the subagent's file");
+        }
+        // Another subagent's name is refused, and so is the root's scope handed to its store.
         assert!(
-            fetch(&mine, 7, None)
+            requested(&json!("t2/7"), &t1)
                 .unwrap_err()
-                .contains("no stored scope 7 in this session")
+                .contains("another agent's")
         );
-        assert_eq!(fetch(&other, 7, None).unwrap().parts[0].content, "theirs");
-        // A scope this session has, still in the conversation.
         assert!(
-            fetch(&mine, 3, Some(&scope(3, ScopeState::Closed)))
+            find(&sub_store, &sub_book, &sub_messages, root_ref)
+                .unwrap_err()
+                .contains("another agent's")
+        );
+        // Ids that name nothing.
+        for bad in [json!(-1), json!(1.5), json!("x/"), json!(null), json!("7/")] {
+            assert!(requested(&bad, &t1).is_err(), "{bad}");
+        }
+        assert!(requested(&json!(0), &t1).unwrap_err().contains("scope 0"));
+        assert!(requested(&json!(4_294_967_296u64), &t1).is_err());
+    }
+
+    #[test]
+    fn a_scope_still_held_or_never_stored_is_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScopeStore::at(dir.path().join("s.scopes"));
+        let messages = holding("plain result".into());
+        let mut held = book(&[], messages.len());
+        held.handle(
+            &crate::scope::ScopeEvent::BeginTask { title: "t".into() },
+            2,
+        );
+        let open = held.current();
+        assert!(
+            find(&store, &held, &messages, ScopeRef::root(open))
                 .unwrap_err()
                 .contains("still there")
         );
-        assert!(fetch(&mine, 0, None).unwrap_err().contains("scope 0"));
+        assert!(
+            find(&store, &held, &messages, ScopeRef::root(9))
+                .unwrap_err()
+                .contains("no stored scope 9")
+        );
+        // Ejected, but its file is gone.
+        let lost = book(&[4], messages.len());
+        assert!(
+            find(&store, &lost, &messages, ScopeRef::root(4))
+                .unwrap_err()
+                .contains("no longer available: its stored copy is gone")
+        );
+    }
+
+    #[test]
+    fn an_id_used_again_after_the_store_was_lost_reads_as_no_longer_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScopeStore::at(dir.path().join("s.scopes"));
+        let id = ScopeRef::root(7);
+        let old = titled(7, "old work", "what the old scope read");
+        let messages = holding(block_for(&id, &old));
+        let ejected = book(&[7], messages.len());
+        store.put(&old).unwrap();
+        assert!(find(&store, &ejected, &messages, id.clone()).is_ok());
+
+        // The store was lost and the id given again to other work.
+        store.remove(7).unwrap();
+        store
+            .put(&titled(7, "new work", "something else entirely"))
+            .unwrap();
+        let gone = find(&store, &ejected, &messages, id.clone()).unwrap_err();
+        assert!(gone.contains("scope 7 is no longer available"), "{gone}");
+        assert!(
+            gone.contains("not the scope the conversation names"),
+            "{gone}"
+        );
+        // The same title but other material is caught by its size while the block is there.
+        store.remove(7).unwrap();
+        store
+            .put(&titled(
+                7,
+                "old work",
+                "other material of a different length",
+            ))
+            .unwrap();
+        assert!(find(&store, &ejected, &messages, id.clone()).is_err());
+
+        // With the block gone, the index line names it; with nothing naming it, it is gone.
+        store.remove(7).unwrap();
+        store.put(&old).unwrap();
+        let plain = holding("plain result".into());
+        let mut indexed = book(&[7], plain.len());
+        assert!(
+            find(&store, &indexed, &plain, id.clone())
+                .unwrap_err()
+                .contains("nothing in the conversation names it")
+        );
+        indexed.set_index(vec![IndexLine::new(
+            id.clone(),
+            "old work",
+            "done",
+            &old.labels(),
+            old.untrusted,
+            "notes on it",
+        )]);
+        let found = find(&store, &indexed, &plain, id.clone()).unwrap();
+        assert_eq!(found.named.summary, "notes on it");
+        indexed.set_index(vec![IndexLine::new(
+            id.clone(),
+            "other work",
+            "done",
+            &old.labels(),
+            old.untrusted,
+            "notes on it",
+        )]);
+        assert!(find(&store, &indexed, &plain, id).is_err());
     }
 
     #[test]
@@ -902,15 +1152,29 @@ mod tests {
             tool_call_id: "c".into(),
             content: block,
         }];
-        let index = vec![IndexLine::new(5, "five", "done", "from the index")];
+        let index = vec![IndexLine::new(
+            ScopeRef::root(5),
+            "five",
+            "done",
+            &[Label::WorkspaceFile],
+            true,
+            "from the index",
+        )];
+        let from_block = named(&messages, &index, &ScopeRef::root(4)).unwrap();
+        assert_eq!(from_block.summary, "first line\nsecond line");
+        assert_eq!(from_block.tokens, Some(9));
         assert_eq!(
-            summary_of(&messages, 4, &index).as_deref(),
-            Some("first line\nsecond line")
+            (from_block.line.labels.as_slice(), from_block.line.untrusted),
+            (&[Label::Web][..], true)
         );
+        let from_index = named(&messages, &index, &ScopeRef::root(5)).unwrap();
         assert_eq!(
-            summary_of(&messages, 5, &index).as_deref(),
-            Some("from the index")
+            (from_index.summary.as_str(), from_index.tokens),
+            ("from the index", None)
         );
-        assert_eq!(summary_of(&messages, 6, &index), None);
+        assert_eq!(named(&messages, &index, &ScopeRef::root(6)), None);
+        // A subagent's scope 4 is not the root's.
+        let theirs = ScopeRef::new(AgentKey::subagent("t1"), 4);
+        assert_eq!(named(&messages, &index, &theirs), None);
     }
 }

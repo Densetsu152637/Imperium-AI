@@ -184,7 +184,7 @@ block and the summary blocks, for the scopes the agent's store holds as ejected 
 above every id the book and the store hold (a name in the conversation counts only for a scope the
 store holds, so a forged huge id cannot use the ids up). Ids are never reused while the store
 keeps their files; a copy of a session without its `.scopes` folder can reuse ids its
-conversation still names, so recalling a scope will check that the stored scope is the one named.
+conversation still names, so a recall checks that the stored scope is the one named (below).
 An agent whose ids ran out opens no more scopes.
 
 The full material of a scope has a place to live before anything uses it: the scope store,
@@ -218,21 +218,31 @@ ignored: never read or copied to a branch (only an agent's folder is), though it
 against the budget until the session is deleted.
 
 With the setting on the agent also has three tools (with it off they are not in its list).
-`recall_scope { id, part?, range? }` reads an ejected scope back from the store; it is the only
-way in, takes an id and never a path, and needs no approval (it reads what the session already
-held). `part` is `summary`, `files` or `call:<n>`; every result when left out. The result is a
-`<recalled-scope>` frame marked as reference data, with each result in a `<recalled-part>` that
+`recall_scope { id, part?, range? }` reads one of the agent's own ejected scopes back from its
+own folder of the store; it is the only way in, takes an id and never a path, and needs no
+approval (it reads what the session already held). The id is a number, which names the agent's
+own scope of that number, or a full name as its summary block writes it (`t1/7` in subagent
+`t1`); a name of another agent's scope is refused, so a subagent never reads the root's scopes,
+nor the root a subagent's, nor one subagent another's. A scope is read only when the agent's
+scope book ejected it (one still in the conversation, or one never stored, is an error that
+says which), and only when the stored copy is the scope the conversation names: the same title,
+labels and trust as its summary block or, once that is compacted away, its index line, and the
+same size while the block is there. Otherwise, as when the store was lost or replaced and the
+id used again, the scope is "no longer available" and nothing is returned. `part` is `summary`, `files` or `call:<n>`; every result when left out. The result is a
+`<recalled-scope id="<name>">` frame marked as reference data, with each result in a `<recalled-part>` that
 repeats its tool, arguments, source label and untrusted flag from the store; the text is the
 stored text exactly, except that an opening of the frame's tags, a scope summary or index, the
 plan or the session state, or a stub, has its first bracket swapped for a look-alike. A result
 that only a model on this machine may read is withheld from any other model, which is told so
 and given the scope's summary in its place. A recall stays within the result-spill threshold:
 longer material comes in pages, each saying which `range` reads on, so nothing is copied out of
-the store. A recall belongs to the scope that asked, leaves with it (keeping the labels and flags
-of what it read back), and an old recall is cleared like an old file read. `begin_task { title }`
-and `end_task` let a model that works without a plan bound a task itself: what it reads between
-them is one scope (inside a plan step at most), ejected when the task ends; `end_task` with no
-task open is an error.
+the store. Like every tool result it is defanged on the way in. A recall belongs to the scope
+that asked, leaves with it (keeping the labels and flags of what it read back: the recall's own
+label is the harness's, raised to the highest label it read back), and an old recall is cleared
+like an old file read. `begin_task { title }` and `end_task` let a model that works without a plan
+bound a task itself: what it reads between them is one scope (inside a plan step at most),
+ejected when the task ends, and their replies name it as its blocks do (`3`, or `t1/3` in a
+subagent); `end_task` with no task open is an error.
 
 **Following the model.** `auto` follows the root's model, which can change in a session
 (escalating to a hosted model, or switching to a local one): the tools offered are chosen each

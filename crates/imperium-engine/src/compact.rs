@@ -1334,7 +1334,7 @@ b"
         }
         // The same scope recalled in three turns: the two older recalls go, the one in the
         // kept turns stays, and a recall that failed stays as an error does.
-        let stale = stale_results(&messages, 2);
+        let stale = stale_results(&messages, 2, &|_| false);
         assert_eq!(
             stale.iter().map(|stale| stale.index).collect::<Vec<_>>(),
             [3, 13]

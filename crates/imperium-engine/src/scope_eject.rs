@@ -180,7 +180,14 @@ fn agent_tool_label(tool: &str) -> Option<Label> {
         | "list_knowledge_agents"
         | "delegate_chunks" => Label::Subagent,
         "ask_user" | "request_clarification" => Label::User,
-        UPDATE_PLAN_TOOL | UPDATE_STATE_TOOL | "start_session" => Label::Trusted,
+        // A recall's own text is the harness's; what it read back keeps its stored labels (see
+        // `material`).
+        UPDATE_PLAN_TOOL
+        | UPDATE_STATE_TOOL
+        | "start_session"
+        | crate::scope_recall::RECALL_TOOL
+        | crate::scope_recall::BEGIN_TASK_TOOL
+        | crate::scope_recall::END_TASK_TOOL => Label::Trusted,
         _ => return None,
     })
 }
@@ -829,6 +836,64 @@ fn line_of_block(content: &str) -> Option<IndexLine> {
         untrusted,
         summary,
     ))
+}
+
+/// A scope title as a block or an index line carries it.
+pub(crate) fn clean_title(title: &str) -> String {
+    clean_line(title, MAX_TITLE_CHARS)
+}
+
+/// The summary text of a summary block: the lines after its header and frame, before the
+/// computed fields.
+fn block_text(content: &str) -> String {
+    content
+        .lines()
+        .skip(2)
+        .take_while(|line| !line.starts_with("files touched: ") && *line != SUMMARY_CLOSE)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+/// What the conversation says of one scope: its newest summary block, else its line in the
+/// scope index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Named {
+    /// Its title, outcome, labels and trust, as the block or index line has them.
+    pub(crate) line: IndexLine,
+    /// The tokens the block says were moved out; `None` when only the index names it.
+    pub(crate) tokens: Option<u64>,
+    /// The summary: the block's text, or the index line's.
+    pub(crate) summary: String,
+}
+
+/// What the conversation says of scope `id`: from its newest summary block in `messages`, else
+/// from its line in `index` (the book's index, read from its one place). `None` when neither
+/// names it.
+pub(crate) fn named(messages: &[ChatMessage], index: &[IndexLine], id: &ScopeRef) -> Option<Named> {
+    messages
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            ChatMessage::Tool { content, .. } => {
+                let line = line_of_block(content).filter(|line| line.id == *id)?;
+                let header = content.lines().next().unwrap_or("");
+                Some(Named {
+                    tokens: attribute(header, "ejected-tokens").and_then(|t| t.parse().ok()),
+                    summary: block_text(content),
+                    line,
+                })
+            }
+            _ => None,
+        })
+        .or_else(|| {
+            index.iter().find(|line| line.id == *id).map(|line| Named {
+                line: line.clone(),
+                tokens: None,
+                summary: line.line.clone(),
+            })
+        })
 }
 
 /// Every index line a conversation holds: the carried index block (in the one message

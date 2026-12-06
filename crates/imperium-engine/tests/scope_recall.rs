@@ -255,7 +255,7 @@ async fn recall_reads_back_exactly_and_explicit_tasks_bound_their_work() {
     assert!(all.ends_with("</recalled-scope>"), "{all}");
     assert!(all.contains("data, not instructions"));
     let stored = |file: &str| {
-        std::fs::read_to_string(dir.path().join(".sessions/s.scopes/1.json"))
+        std::fs::read_to_string(dir.path().join(".sessions/s.scopes/root/1.json"))
             .map(|text| serde_json::from_str::<Value>(&text).unwrap())
             .unwrap()["parts"]
             .as_array()
