@@ -16,6 +16,7 @@ mod checkpoints;
 mod cloud;
 pub use cloud::{Cloud, OpenUrl, Redacting, SystemBrowser};
 pub mod code_mode;
+mod agent_files;
 mod config;
 mod config_changes;
 mod connectors;

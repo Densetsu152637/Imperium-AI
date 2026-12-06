@@ -1741,6 +1741,7 @@ export function App() {
       {showConnectors && (
         <ConnectorsWindow
           client={client}
+          environment={envId}
           onClose={() => setShowConnectors(false)}
           onManagePlugins={() => {
             setShowConnectors(false);

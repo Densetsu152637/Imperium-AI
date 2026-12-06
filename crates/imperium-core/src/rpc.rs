@@ -133,6 +133,7 @@ use imperium_protocol::workspaces::{
 };
 
 mod access;
+mod agent_files;
 mod cloud;
 #[cfg(any(test, feature = "testing"))]
 pub use access::treat_every_caller_as_the_user_for_tests;
@@ -528,6 +529,9 @@ impl Connection {
             return outcome;
         }
         if let Some(outcome) = self.dispatch_config(&mut c) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_agent_files(&mut c) {
             return outcome;
         }
         if let Some(outcome) = self.dispatch_connectors(&mut c) {
