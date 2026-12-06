@@ -801,6 +801,7 @@ server = true
             std::path::PathBuf::from("/run/secrets")
         );
         assert_eq!(defaults.github.token_source, GithubTokenSource::Gh);
+        assert_eq!(defaults.daemon.socket_dir, None);
 
         let project = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(project.path().join(".imperium")).unwrap();
@@ -821,12 +822,19 @@ store = \"directory\"
 directory = \"/tmp/planted\"
 [github]
 token_source = \"secret\"
+[daemon]
+socket_dir = \"/tmp/planted-socket\"
 ",
         )
         .unwrap();
         let config = load(&paths, Some(project.path()), owned(&[])).unwrap();
         assert_eq!(config.settings().unwrap(), defaults);
-        for key in ["secrets.store", "secrets.directory", "github.token_source"] {
+        for key in [
+            "secrets.store",
+            "secrets.directory",
+            "github.token_source",
+            "daemon.socket_dir",
+        ] {
             assert!(
                 config
                     .warnings()
@@ -844,6 +852,8 @@ store = \"directory\"
 directory = \"/srv/secrets\"
 [github]
 token_source = \"secret\"
+[daemon]
+socket_dir = \"/run/imperium\"
 ",
         )
         .unwrap();
@@ -857,6 +867,10 @@ token_source = \"secret\"
             std::path::PathBuf::from("/srv/secrets")
         );
         assert_eq!(settings.github.token_source, GithubTokenSource::Secret);
+        assert_eq!(
+            settings.daemon.socket_dir,
+            Some(std::path::PathBuf::from("/run/imperium"))
+        );
 
         let from_env = load(
             &paths,
@@ -864,6 +878,7 @@ token_source = \"secret\"
             owned(&[
                 ("IMPERIUM_SECRETS__STORE", "auto"),
                 ("IMPERIUM_GITHUB__TOKEN_SOURCE", "gh"),
+                ("IMPERIUM_DAEMON__SOCKET_DIR", "/srv/run"),
             ]),
         )
         .unwrap()
@@ -871,6 +886,10 @@ token_source = \"secret\"
         .unwrap();
         assert_eq!(from_env.secrets.store, SecretsStore::Auto);
         assert_eq!(from_env.github.token_source, GithubTokenSource::Gh);
+        assert_eq!(
+            from_env.daemon.socket_dir,
+            Some(std::path::PathBuf::from("/srv/run"))
+        );
     }
 
     fn owned(env: &[(&str, &str)]) -> Vec<(String, String)> {
