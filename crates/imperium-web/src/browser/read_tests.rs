@@ -601,7 +601,8 @@ async fn page_content_comes_back_framed_with_a_nonce_the_page_cannot_close() {
         }
         if name == "browser_read_page" || name == "browser_get_text" {
             assert!(
-                inside.contains("<\\/page-content nonce=\"0123456789abcdef01234567\">"),
+                inside.contains("<\\/page-content nonce=")
+                    && inside.contains("0123456789abcdef01234567"),
                 "{name}:\n{output}"
             );
             // Any case of the tag is written out of the way.

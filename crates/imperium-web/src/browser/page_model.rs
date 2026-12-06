@@ -1367,7 +1367,8 @@ impl RefMap {
         })?;
         if self.next == 0 {
             return Err(format!(
-                "ref_{number} is not one this tab has given out: nothing has been read from it                  yet; read the page with browser_read_page or browser_find first"
+                "ref_{number} is not one this tab has given out: nothing has been read from it \
+                 yet; read the page with browser_read_page or browser_find first"
             ));
         }
         if self.document != document {
