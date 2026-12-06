@@ -975,7 +975,7 @@ combination; **Reset** returns one to its default. The rebindable ones are the c
 archived ones skipped), and showing or hiding the Environments (Ctrl+Shift+E), Sessions
 (Ctrl+Shift+S), Review (Ctrl+Shift+D), Models (Ctrl+Shift+M) and Usage (Ctrl+Shift+U) panels (a
 hidden or detached panel is brought forward, a docked one closed); the session and panel
-shortcuts work in the main window, and the palette lists them beside their commands. On macOS Cmd stands for
+shortcuts work in the main window (not while a dialog is open, and not on a held key), and the palette lists them beside their commands. Every binding here is rebindable; Ctrl+S in the environment and model dialogs saves only without Shift, so Ctrl+Shift+S still reaches the Sessions panel. On macOS Cmd stands for
 Ctrl, and a chord is stored as "Mod+Shift+K" so a binding means the same everywhere. Sending
 (Enter, Ctrl+Enter), New line, Esc and the palette's own keys are fixed, and the push-to-talk
 key keeps its own setting under Chat.

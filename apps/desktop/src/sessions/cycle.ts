@@ -1,6 +1,18 @@
 // Switching sessions by key: the session a step away from the open one, in list order. Pure so
 // node's test runner can import it.
 
+import type { SessionSummary } from "@imperium/protocol";
+
+import { nestBranches } from "./branches";
+
+/**
+ * The open sessions' ids in the order the Sessions panel draws them: group by group, each branch
+ * right after the session it was branched from (`nestBranches`, as the panel does per group).
+ */
+export function listedIds(groups: readonly { sessions: readonly { summary: SessionSummary }[] }[]): string[] {
+  return groups.flatMap((group) => nestBranches(group.sessions).map((nested) => nested.session.summary.session_id));
+}
+
 /**
  * The id of the session `delta` steps from `selected` among `ids` (the open sessions in list
  * order), wrapping at both ends. With no session open, +1 gives the first and -1 the last. Null

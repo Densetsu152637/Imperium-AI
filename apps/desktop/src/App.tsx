@@ -136,7 +136,8 @@ import type { LayoutNotice } from "./settings/LayoutRows";
 import { PANELS_ICON, SETTINGS_SECTIONS } from "./settings/sections";
 import { appCommands } from "./commands/appCommands";
 import { formatShortcut } from "./commands/registry";
-import { adjacentSession } from "./sessions/cycle";
+import { anyModalOpen } from "./tour/tourSteps";
+import { adjacentSession, listedIds } from "./sessions/cycle";
 import { bindingFor, isCapturing, PANEL_SHORTCUTS, triggers, type ShortcutId } from "./settings/shortcuts";
 import { CommandPalette, useRegisterCommands } from "./commands/CommandPalette";
 import { splashDone } from "./shared/boot";
@@ -1479,12 +1480,8 @@ export function App() {
   const cycleSession = (delta: 1 | -1) => {
     const scope = envView ? environment : null;
     const open = allSessions.filter((s) => !s.summary.archived && (!scope || environmentOf(s, environments)?.id === scope.id));
-    const order = groupSessions(open, environments, scope && sessionSort === "environment" ? "recent" : sessionSort).flatMap((group) => group.sessions);
-    const next = adjacentSession(
-      order.map((s) => s.summary.session_id),
-      selected,
-      delta,
-    );
+    const order = listedIds(groupSessions(open, environments, scope && sessionSort === "environment" ? "recent" : sessionSort));
+    const next = adjacentSession(order, selected, delta);
     if (next) selectSession(next);
   };
   /** Shows a hidden or detached panel, or hides a docked one. */
@@ -1575,7 +1572,7 @@ export function App() {
     if (isDetached) return;
     const actions: ShortcutId[] = ["session.next", "session.previous", ...Object.values(PANEL_SHORTCUTS)];
     const onKey = (event: KeyboardEvent) => {
-      if (isCapturing() || event.defaultPrevented) return;
+      if (event.repeat || isCapturing() || event.defaultPrevented || anyModalOpen()) return;
       const id = actions.find((action) => triggers(event, settings.shortcuts, action));
       if (!id) return;
       event.preventDefault();

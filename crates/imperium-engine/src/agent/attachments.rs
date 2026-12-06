@@ -85,12 +85,7 @@ impl Agent {
         unseen: &mut Vec<String>,
     ) {
         let settings = &self.shared.attachments;
-        let model = if settings.describe {
-            self.describing_model()
-        } else {
-            Err("describing images is turned off ([attachments] describe)".to_string())
-        };
-        let model = match model {
+        let model = match self.describing_model() {
             Ok(model) => model,
             Err(reason) => {
                 for one in pending {
@@ -214,68 +209,9 @@ impl Agent {
         }
     }
 
-    /// The model that describes images: `attachments.describe_with` (a row of the model table
-    /// by id or spec), else a row tagged `vision` that routing picks, on this machine when the
-    /// session's model runs here, so an image does not leave it unasked. The reason when there
-    /// is none.
+    /// The model that describes images for this agent's model; see [`describing_model_for`].
     fn describing_model(&self) -> Result<ResolvedModel, String> {
-        let catalog = &self.shared.catalog;
-        if let Some(named) = self
-            .shared
-            .attachments
-            .describe_with
-            .as_deref()
-            .map(str::trim)
-            .filter(|named| !named.is_empty())
-        {
-            return catalog
-                .iter()
-                .find(|row| row.id == named || row.model.spec == named)
-                .map(|row| row.model.clone())
-                .ok_or_else(|| {
-                    format!(
-                        "attachments.describe_with names {named}, which is not a row of the \
-                         model table"
-                    )
-                });
-        }
-        if !catalog
-            .iter()
-            .any(|row| row.tags.iter().any(|tag| tag == "vision"))
-        {
-            return Err("no model in the model table is tagged `vision`, and \
-                        attachments.describe_with is not set"
-                .into());
-        }
-        let tags = vec!["vision".to_string()];
-        let routed = route_noted(
-            catalog,
-            &self.shared.routing,
-            &self.model,
-            TaskRequest {
-                named: None,
-                tier: Tier::Basic,
-                location: self.model.local.then_some(Location::Local),
-                tags: &tags,
-                session: Some(&self.shared.session_id),
-                needs_tools: false,
-            },
-            self.shared.local.as_deref(),
-        );
-        let reads_images = catalog.iter().any(|row| {
-            row.model.spec == routed.model.spec && row.tags.iter().any(|tag| tag == "vision")
-        });
-        if routed.fell_back || !reads_images {
-            let mut reason = "no model that reads images can take it".to_string();
-            if self.model.local {
-                reason.push_str(" on this machine (set attachments.describe_with to use another)");
-            }
-            if !routed.notes.is_empty() {
-                reason.push_str(&format!(": {}", routed.notes.join("; ")));
-            }
-            return Err(reason);
-        }
-        Ok(routed.model)
+        describing_model_for(&self.shared, &self.model)
     }
 
     /// While the user has the session stopped, waits for it to go on and returns how long it
@@ -456,6 +392,77 @@ impl std::fmt::Display for CallError {
             CallError::Model(error) => std::fmt::Display::fmt(error, f),
         }
     }
+}
+
+/// The model that describes images for a session whose model is `session_model`:
+/// `attachments.describe_with` (a row of the model table by id or spec), else a row tagged
+/// `vision` that routing picks, on this machine when the session's model runs here, so an image
+/// does not leave it unasked. The reason when there is none. The composer's chip asks the same
+/// question through [`Session::describer_available`](crate::Session::describer_available), so the
+/// chip and the send agree.
+pub(crate) fn describing_model_for(
+    shared: &Shared,
+    session_model: &ResolvedModel,
+) -> Result<ResolvedModel, String> {
+    if !shared.attachments.describe {
+        return Err("describing images is turned off ([attachments] describe)".to_string());
+    }
+    let catalog = &shared.catalog;
+    if let Some(named) = shared
+        .attachments
+        .describe_with
+        .as_deref()
+        .map(str::trim)
+        .filter(|named| !named.is_empty())
+    {
+        return catalog
+            .iter()
+            .find(|row| row.id == named || row.model.spec == named)
+            .map(|row| row.model.clone())
+            .ok_or_else(|| {
+                format!(
+                    "attachments.describe_with names {named}, which is not a row of the \
+                     model table"
+                )
+            });
+    }
+    if !catalog
+        .iter()
+        .any(|row| row.tags.iter().any(|tag| tag == "vision"))
+    {
+        return Err("no model in the model table is tagged `vision`, and \
+                    attachments.describe_with is not set"
+            .into());
+    }
+    let tags = vec!["vision".to_string()];
+    let routed = route_noted(
+        catalog,
+        &shared.routing,
+        session_model,
+        TaskRequest {
+            named: None,
+            tier: Tier::Basic,
+            location: session_model.local.then_some(Location::Local),
+            tags: &tags,
+            session: Some(&shared.session_id),
+            needs_tools: false,
+        },
+        shared.local.as_deref(),
+    );
+    let reads_images = catalog.iter().any(|row| {
+        row.model.spec == routed.model.spec && row.tags.iter().any(|tag| tag == "vision")
+    });
+    if routed.fell_back || !reads_images {
+        let mut reason = "no model that reads images can take it".to_string();
+        if session_model.local {
+            reason.push_str(" on this machine (set attachments.describe_with to use another)");
+        }
+        if !routed.notes.is_empty() {
+            reason.push_str(&format!(": {}", routed.notes.join("; ")));
+        }
+        return Err(reason);
+    }
+    Ok(routed.model)
 }
 
 /// Why an image was not described. `fatal`: the model timed out or could not be reached, so

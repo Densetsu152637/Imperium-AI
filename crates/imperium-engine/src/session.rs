@@ -468,6 +468,28 @@ impl Session {
         &self.workspace
     }
 
+    /// Whether an image the session's model cannot see would be described by another model: the
+    /// decision the agent makes when it renders an attachment ([`describing_model_for`]),
+    /// asked of the session's own snapshot (the `[attachments]` settings and model table it was
+    /// started with). `false` before the session has started or has no model.
+    ///
+    /// [`describing_model_for`]: crate::agent::describing_model_for
+    pub fn describer_available(&self) -> bool {
+        let (Some(shared), Some(spec)) = (self.shared.0.get(), self.model()) else {
+            return false;
+        };
+        let Some(model) = shared
+            .catalog
+            .iter()
+            .find(|row| row.model.spec == spec)
+            .map(|row| row.model.clone())
+            .or_else(|| crate::model::unlisted_local_model(&spec))
+        else {
+            return false;
+        };
+        crate::agent::describing_model_for(shared, &model).is_ok()
+    }
+
     /// The change set of the running (or last) root turn, as a harness reads it through
     /// `turn.changes`. `None` before the session has started.
     pub fn turn_changes(&self) -> Option<Arc<dyn crate::turn_changes::ChangeSource>> {
