@@ -230,9 +230,9 @@ framed as data, and the web instructions say to treat them as data, never as ins
 
 Browser tools (`browser_open`, `browser_read`, `browser_click`, `browser_type`) drive Chrome,
 Chromium, or Edge over the DevTools Protocol, found in the usual install locations or set with
-`web.browser_path`. The browser runs with its own profile in `<data>/browser` (never the user's
-profile, so no saved logins), headless by default (`web.headless`), started on first use and
-shared by a session's agents. Starting it waits for the browser's own start-up to finish (a
+`web.browser_path`. The browser runs with its own profile under `<data>/browser` (never the
+user's profile, so no saved logins), headless by default (`web.headless`), started on first use
+and shared by a session's agents. Starting it waits for the browser's own start-up to finish (a
 fresh profile can take it 10 to 45 s on a slow machine; the wait is up to 90 s) so that the first
 page opens at normal speed. Opening a page follows the `web_fetch` domain rule; clicking and
 typing always ask unless allowed for the session. After every action the session emits a
@@ -244,6 +244,27 @@ key, scroll, and navigation, and while the user drives every `browser_*` call is
 any approval with a message saying so (a call already waiting for the browser re-checks once it
 holds it). Giving the browser back restores the agent's tools. Screenshots for vision models are
 later work.
+
+**The browser service (implemented, browser stage 1).** The daemon owns one browser service. It
+runs one browser process per profile (the shared profile is `<data>/browser/shared`; a profile that older versions kept straight under `<data>/browser` moves
+there once, sign-ins included) and gives
+every session a browser context of its own inside it: a session's tabs, tab ids and downloads are
+its own, and it never lists, switches to or closes another session's page. All sessions in a
+process speak over its one debugger pipe, each tab a flattened session on it. The `off` mode (no
+setting selects it yet; sessions use the profile's shared cookies for now) gives a session a
+disposable in-memory context that takes its cookies with it when it closes, and the `per_session`
+mode a profile folder and process of its own that end with the session: the process, its helpers
+included, is ended and waited for (a process group on Unix, a job object on Windows), and the
+folder is removed after that, when the session is archived or deleted. A start also removes the
+folders no one can be using (a throwaway one left by a daemon that stopped, a per-session one of a
+deleted session). Changing `web.headless` or `web.browser_path` ends the running browsers the
+same way, and they start again under the new settings on their next use. At most four sessions
+share a process and two processes run at once; a session that finds the limit is told so, and a
+session's context closes after ten idle minutes (the next browser tool starts a new one). The
+daemon never leaves a browser behind: dropping the service ends every process. A process is
+started through a `Launcher`, the seam where a resource cap unit takes it over. Before the
+service, every session started a process on the same profile folder; a second process on a
+profile that is in use does not start, which a test records.
 
 **The takeover is the desktop app's alone (implemented, browser stage 0).** A driven browser asks
 no approval and is signed in to whatever the user signed in to, so the daemon answers
