@@ -1,0 +1,24 @@
+// The title bar's Help menu: the tour, the keyboard settings and About (entries in helpMenu.ts).
+
+import { Info, Keyboard, Route, Settings, type LucideIcon } from "lucide-react";
+
+import { Menu } from "../components/Menu";
+import { helpEntries, type HelpAction } from "./helpMenu";
+
+const HELP_ICONS: Record<HelpAction, LucideIcon> = { tour: Route, shortcuts: Keyboard, about: Settings };
+
+export function HelpMenu({ onTour, onSettings }: { onTour: () => void; onSettings: (section: string) => void }) {
+  return (
+    <Menu
+      label="Help"
+      icon={Info}
+      items={helpEntries().map((entry) => ({
+        label: entry.label,
+        title: entry.title,
+        icon: HELP_ICONS[entry.action],
+        separatorBefore: entry.separatorBefore,
+        onSelect: () => (entry.action === "tour" ? onTour() : onSettings(entry.action === "shortcuts" ? "shortcuts" : "about")),
+      }))}
+    />
+  );
+}

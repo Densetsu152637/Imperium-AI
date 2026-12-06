@@ -6,7 +6,7 @@
 // `?panel=<id>`: it connects to the daemon itself but shows only that panel. The main window
 // owns the layout and the list of detached panels; see panelWindows.ts.
 
-import { Check, Info, Keyboard, PanelLeft, PanelRight, Plug, Plus, Puzzle, Route, Settings, type LucideIcon } from "lucide-react";
+import { Check, PanelLeft, PanelRight, Plug, Plus, Puzzle, Settings } from "lucide-react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -139,7 +139,7 @@ import { bindingFor } from "./settings/shortcuts";
 import { CommandPalette, useRegisterCommands } from "./commands/CommandPalette";
 import { splashDone } from "./shared/boot";
 import { Tour } from "./tour/Tour";
-import { helpEntries, type HelpAction } from "./tour/helpMenu";
+import { HelpMenu } from "./tour/HelpMenu";
 import { useTour } from "./tour/useTour";
 import { emitPanelEvent, detachedPanelId, listenPanelEvents, openPanelWindow } from "./shared/panelWindows";
 import { ConnectorsWindow } from "./connectors/ConnectorsWindow";
@@ -160,9 +160,6 @@ import { Badge } from "./components/Badge";
 import { IconButton } from "./components/IconButton";
 import { Menu } from "./components/Menu";
 import { attachDaemon, turnCallerFor, userCaller, widensRules, withAttachedDaemon } from "./daemon/userCall";
-
-/** The icon of each Help menu entry. */
-const HELP_ICONS: Record<HelpAction, LucideIcon> = { tour: Route, shortcuts: Keyboard, about: Settings };
 
 let migrating: Promise<EnvironmentInfo[]> | null = null;
 
@@ -1708,24 +1705,7 @@ export function App() {
           />
         )}
         <div className="titlebar-tools">
-          <Menu
-            label="Help"
-            icon={Info}
-            items={helpEntries().map((entry) => ({
-              label: entry.label,
-              title: entry.title,
-              icon: HELP_ICONS[entry.action],
-              separatorBefore: entry.separatorBefore,
-              onSelect: () => {
-                if (entry.action === "tour") {
-                  startTour();
-                } else {
-                  setSettingsRequest({ section: entry.action === "shortcuts" ? "shortcuts" : "about" });
-                  setShowSettings(true);
-                }
-              },
-            }))}
-          />
+          <HelpMenu onTour={startTour} onSettings={(section) => { setSettingsRequest({ section }); setShowSettings(true); }} />
           <IconButton
             icon={Plug}
             onClick={() => setShowConnectors((open) => !open)}
