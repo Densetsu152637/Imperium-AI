@@ -581,7 +581,7 @@ fn load(
     let components = fields.components;
     if !fields.user_config.is_empty() {
         notes.push(format!(
-            "{origin}: userConfig ({}) is not supported: its options are never asked for, and              ${{user_config.*}} references are not filled in",
+            "{origin}: userConfig ({}) is not supported: its options are never asked for, and ${{user_config.*}} references are not filled in",
             fields.user_config.join(", ")
         ));
     }
@@ -753,12 +753,19 @@ const MAX_SCRIPT_BYTES: u64 = 256 * 1024;
 /// an argument) that mention `additionalContext`: Claude Code adds that text to the
 /// conversation, and Imperium does not.
 fn unsupported_outputs(hooks: &[Hook], root: &Path, origin: &str) -> Vec<String> {
+    let Ok(root) = root.canonicalize() else {
+        return Vec::new();
+    };
     let mut files: Vec<PathBuf> = Vec::new();
     for hook in hooks {
         let words = std::iter::once(&hook.command).chain(hook.args.iter().flatten());
         for word in words {
-            let path = PathBuf::from(word);
-            if path.starts_with(root) && !files.contains(&path) {
+            // Only a file that really lies under the plugin folder is read: a link or a `..`
+            // that leaves it is not followed.
+            let Ok(path) = PathBuf::from(word).canonicalize() else {
+                continue;
+            };
+            if path.starts_with(&root) && !files.contains(&path) {
                 files.push(path);
             }
         }
@@ -775,12 +782,12 @@ fn unsupported_outputs(hooks: &[Hook], root: &Path, origin: &str) -> Vec<String>
         };
         if String::from_utf8_lossy(&bytes).contains("additionalContext") {
             let shown = path
-                .strip_prefix(root)
+                .strip_prefix(&root)
                 .unwrap_or(&path)
                 .display()
                 .to_string();
             notes.push(format!(
-                "{origin}: the hook script {shown} answers with hookSpecificOutput.additionalContext,                  which is not supported: the text is not added to the conversation"
+                "{origin}: the hook script {shown} answers with hookSpecificOutput.additionalContext, which is not supported: the text is not added to the conversation"
             ));
         }
     }
@@ -868,14 +875,17 @@ impl HookRun {
         let Some(args) = &self.args else {
             return self.command.clone();
         };
-        let mut line = self.command.clone();
+        let quote = |text: &str| {
+            if text.is_empty() || text.contains(|c: char| c.is_whitespace() || c == '"') {
+                Value::String(text.to_string()).to_string()
+            } else {
+                text.to_string()
+            }
+        };
+        let mut line = quote(&self.command);
         for arg in args {
             line.push(' ');
-            if arg.is_empty() || arg.contains(|c: char| c.is_whitespace() || c == '"') {
-                line.push_str(&Value::String(arg.clone()).to_string());
-            } else {
-                line.push_str(arg);
-            }
+            line.push_str(&quote(arg));
         }
         line
     }

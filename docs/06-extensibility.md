@@ -30,7 +30,7 @@ permissions, UI mod entry points, and router hints.
   `<config>/skills/`, the project's `.imperium/skills/` and `.claude/skills/`, and plugins'
   `skills/`; the first of a name wins. A plugin's skill is listed and loaded as
   `<plugin>:<skill>` (for example `doctrine:debugging`), and its bare name also works while no
-  other skill has it; a pack's skills folder (origin `pack:<name>`) is read by the same loader
+  other skill has it; a pack's skills folder (origin `pack:<name>`) is read by the same loader (`skills::SkillSource::pack`, which the workflow pack loader that comes later calls; no production path registers a pack folder yet). A name with a colon from a user, project or agent skill is refused (the colon belongs to the namespace), and a plugin skill that a skill of the same full name shadows is reported
   with the pack manifest's `skills_prefix`, or the `name` in its `.claude-plugin/plugin.json`,
   as the prefix. Every agent's instructions index each skill's name and
   description (and front matter `when_to_use`, when present), and agents call `load_skill`
@@ -816,14 +816,22 @@ tool events also get `tool_name`, and a hook's `matcher` filters tool events and
 | `turn.end` | `session_id` (after the turn's messages are saved) |
 | `tool.before` | `tool_input` (can block); `agent_id` and `agent_type` when a subagent makes the call, neither for the main agent, as in Claude Code |
 | `tool.after` | `tool_input`, `ok`, `tool_output` (cut to 8,000 characters; can replace the result); `agent_id` and `agent_type` as for `tool.before` |
-| `permission.requested` | `agent_id`, `tool`, `summary` (the request is shown to the user at the same time) |
+| `permission.requested` | `tool`, `summary` (the request is shown to the user at the same time); `agent_id` and `agent_type` as for `tool.before` |
 | `agent.spawn` | the new subagent's task details, with `agent_id` and `agent_type` |
 | `agent.complete` | `SubagentStop` in Claude Code: `session_id`, `agent_id` (the task), `agent_type` (the named agent, else `general-purpose`), `stop_hook_active` (always `false`), `last_assistant_message` (the report), and Imperium's `task_id`, `ok` and `report`. It only observes: a block does not hold the subagent back. Claude Code also sends `transcript_path`, `agent_transcript_path`, `permission_mode`, `prompt_id`, `effort` and `scratchpad_dir`, which Imperium does not (a plugin with a `SubagentStop` hook is told so) |
+
+| `github.pr.review` | `session_id`, `repo`, `pull_request`, `comments`: a list of `{id, kind, author, write_access}` for the reviews and comments that arrived on the session's bound pull request while its auto-fix switch is on and `address_review` is a responder, once each per daemon run (`kind` is `review`, `review_comment` or `conversation_comment`; `author` is the login GitHub gave; no text of the comment is sent) |
 
 Every command hook's payload also holds `hook_event` (Imperium's event name), `hook_event_name`
 (Claude Code's, where the event has one), `tool_name` for tool events, and `cwd` (the project
 folder the hook runs in).
-| `github.pr.review` | `session_id`, `repo`, `pull_request`, `comments`: a list of `{id, kind, author, write_access}` for the reviews and comments that arrived on the session's bound pull request while its auto-fix switch is on and `address_review` is a responder, once each per daemon run (`kind` is `review`, `review_comment` or `conversation_comment`; `author` is the login GitHub gave; no text of the comment is sent) |
+
+**Behaviour change: `agent_id`.** As in Claude Code, `agent_id` (with `agent_type`) is present
+only when a subagent is the one acting, and absent for the main agent, so a hook that tests
+`agent_id` to tell subagents from the main agent works unchanged. Before, `tool.before`,
+`tool.after` and `permission.requested` sent `agent_id: "root"` for the main agent; a hook of
+yours that matched that value must now test for the field's absence. The repository keeps no
+changelog; this note is the record.
 
 `session.end`, `turn.start`, `turn.end`, `permission.requested`, and `github.pr.review` only observe, and a block
 decision from them is ignored. A hook cannot answer a permission request, so no hook can approve

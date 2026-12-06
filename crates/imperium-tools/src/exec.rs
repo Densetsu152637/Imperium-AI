@@ -40,10 +40,43 @@ pub fn shell(command: &str) -> Command {
 /// it as one argument, whatever characters it holds. Marked and descriptor-limited like
 /// [`shell`].
 pub fn program(program: &str, args: &[String]) -> Command {
-    let mut process = Command::new(program);
+    #[cfg(windows)]
+    let resolved = resolve_in(
+        program,
+        &std::env::var_os("PATH").unwrap_or_default(),
+        &std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into()),
+    );
+    #[cfg(not(windows))]
+    let resolved: Option<std::path::PathBuf> = None;
+    let mut process = match resolved {
+        Some(path) => Command::new(path),
+        None => Command::new(program),
+    };
     process.args(args).env(SPAWNED_MARK, "1");
     imperium_ipc::close_inherited_on_exec(process.as_std_mut());
     process
+}
+
+/// On Windows a program named without an extension (`npx`) is found through `PATHEXT` the way
+/// the shell finds it (`npx.cmd`), which `CreateProcess` alone does not do. `None` when the name
+/// has an extension or a folder part, or no `PATH` folder holds a match; the caller then starts
+/// the name as given.
+#[cfg(any(windows, test))]
+fn resolve_in(program: &str, path: &std::ffi::OsStr, pathext: &str) -> Option<std::path::PathBuf> {
+    let name = std::path::Path::new(program);
+    if name.extension().is_some() || name.components().count() != 1 {
+        return None;
+    }
+    let extensions: Vec<&str> = pathext.split(';').filter(|ext| !ext.is_empty()).collect();
+    for dir in std::env::split_paths(path) {
+        for ext in &extensions {
+            let candidate = dir.join(format!("{program}{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 /// Runs a shell command in the workspace root under the workspace's isolation tier (`cmd /C`
@@ -168,5 +201,25 @@ mod tests {
         let kept = tail(&long);
         assert!(kept.starts_with("[3 earlier characters omitted]"));
         assert!(kept.ends_with("END"));
+    }
+
+    #[test]
+    fn a_bare_program_name_is_found_through_pathext() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        std::fs::write(second.path().join("npx.cmd"), "").unwrap();
+        std::fs::write(second.path().join("node.exe"), "").unwrap();
+        let path = std::env::join_paths([first.path(), second.path()]).unwrap();
+        let found = resolve_in("npx", &path, ".COM;.EXE;.BAT;.CMD").unwrap();
+        assert_eq!(found, second.path().join("npx.cmd"));
+        // The first extension in PATHEXT that exists wins, and a name with an extension or a
+        // folder part is left alone.
+        assert_eq!(
+            resolve_in("node", &path, ".EXE;.CMD").unwrap(),
+            second.path().join("node.exe")
+        );
+        assert!(resolve_in("npx.cmd", &path, ".CMD").is_none());
+        assert!(resolve_in("dir/npx", &path, ".CMD").is_none());
+        assert!(resolve_in("missing", &path, ".CMD").is_none());
     }
 }

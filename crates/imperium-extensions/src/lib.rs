@@ -348,8 +348,20 @@ pub fn load_with_secrets(
         &sources.skill_gate.withheld,
         &sources.skill_gate.agent,
     );
-    for skill in &mut skills {
-        skill.eager = eager(&skill.name) || eager(&skill.full_name());
+    // A namespaced skill matches by its full name, or by its bare name only while no other
+    // skill has it, so an eager name never pulls in a same-named skill of another plugin.
+    let bare_counts: Vec<usize> = skills
+        .iter()
+        .map(|skill| {
+            skills
+                .iter()
+                .filter(|other| other.name == skill.name)
+                .count()
+        })
+        .collect();
+    for (skill, count) in skills.iter_mut().zip(bare_counts) {
+        skill.eager = eager(&skill.full_name())
+            || (eager(&skill.name) && (skill.prefix.is_none() || count == 1));
     }
     notices.append(&mut skill_problems);
     agent_folders.push(AgentFolder::new(sources.config_dir.join("agents"), "user"));
@@ -844,5 +856,37 @@ body
             "{:?}",
             loaded.notices
         );
+    }
+
+    #[test]
+    fn an_eager_bare_name_matches_a_namespaced_skill_only_while_it_is_unique() {
+        let config = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        for plugin in ["a", "b"] {
+            let root = config.path().join("plugins").join(plugin);
+            write(
+                &root.join(".claude-plugin/plugin.json"),
+                &format!(r#"{{"name": "{plugin}"}}"#),
+            );
+            write(
+                &root.join("skills/style/SKILL.md"),
+                "---
+name: style
+description: Style
+---
+body
+",
+            );
+        }
+        let bare = load(&sources(config.path(), project.path(), true, &["style"]));
+        assert!(bare.skills.iter().all(|skill| !skill.eager));
+        let full = load(&sources(config.path(), project.path(), true, &["a:style"]));
+        let eager: Vec<String> = full
+            .skills
+            .iter()
+            .filter(|skill| skill.eager)
+            .map(Skill::full_name)
+            .collect();
+        assert_eq!(eager, ["a:style"]);
     }
 }

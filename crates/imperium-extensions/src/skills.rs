@@ -88,7 +88,8 @@ impl SkillSource {
 
     /// A pack's skills folder (origin `pack:<name>`), namespaced by the pack manifest's
     /// `skills_prefix` or, when it has none, by the name in the pack's
-    /// `.claude-plugin/plugin.json`. A pack with neither has bare skill names.
+    /// `.claude-plugin/plugin.json`. A pack with neither has bare skill names. Nothing in the
+    /// app registers a pack folder yet: the workflow pack loader that comes later calls this.
     pub fn pack(
         folder: PathBuf,
         pack_name: &str,
@@ -219,6 +220,13 @@ fn read_skill(
         ));
         return;
     };
+    if source.prefix.is_none() && name.contains(':') {
+        problems.push(format!(
+            "{}: the skill name {name:?} holds a colon, which only a plugin or pack namespace may; the skill was not loaded",
+            file.display()
+        ));
+        return;
+    }
     let skill = Skill {
         description: description.chars().take(DESCRIPTION_CHARS).collect(),
         hint: fields
@@ -236,6 +244,18 @@ fn read_skill(
         other.full_name() == skill.full_name() || (yields_to_bare && other.name == skill.name)
     });
     if taken {
+        if skill.prefix.is_some()
+            && let Some(first) = skills
+                .iter()
+                .find(|other| other.full_name() == skill.full_name())
+        {
+            problems.push(format!(
+                "{}: the skill {} is shadowed by {} and is not loaded",
+                file.display(),
+                skill.full_name(),
+                first.dir.display()
+            ));
+        }
         return;
     }
     let unsupported: Vec<&str> = fields
@@ -472,5 +492,46 @@ mod tests {
         let manifest = SkillSource::pack(folder, "mine", pack.path(), Some(" "));
         let (found, _) = discover_sources(&[manifest], &[], &[]);
         assert_eq!(found[0].full_name(), "doctrine:plan");
+    }
+
+    #[test]
+    fn a_colon_in_an_unnamespaced_name_is_refused_and_a_shadowed_plugin_skill_reported() {
+        let user = tempfile::tempdir().unwrap();
+        write_skill(
+            user.path(),
+            "x",
+            "name: a:b
+description: Nope",
+        );
+        let (skills, problems) = discover(&[(user.path().to_path_buf(), "user".into())]);
+        assert!(skills.is_empty());
+        assert!(problems.iter().any(|p| p.contains("colon")), "{problems:?}");
+
+        let one = tempfile::tempdir().unwrap();
+        let two = tempfile::tempdir().unwrap();
+        write_skill(
+            one.path(),
+            "lint",
+            "name: lint
+description: First",
+        );
+        write_skill(
+            two.path(),
+            "lint",
+            "name: lint
+description: Second",
+        );
+        let (skills, problems) = discover(&[
+            (one.path().to_path_buf(), "plugin:tools".into()),
+            (two.path().to_path_buf(), "plugin:tools".into()),
+        ]);
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].description, "First");
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("tools:lint is shadowed by")),
+            "{problems:?}"
+        );
     }
 }

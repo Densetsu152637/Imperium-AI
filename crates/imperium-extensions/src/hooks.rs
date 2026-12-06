@@ -87,7 +87,7 @@ impl HookEvent {
             "prompt.submit" | "UserPromptSubmit" => HookEvent::PromptSubmit,
             "tool.before" | "PreToolUse" => HookEvent::ToolBefore,
             "tool.after" | "PostToolUse" => HookEvent::ToolAfter,
-            "agent.spawn" => HookEvent::AgentSpawn,
+            "agent.spawn" | "SubagentStart" => HookEvent::AgentSpawn,
             "agent.complete" | "SubagentStop" | "Stop" => HookEvent::AgentComplete,
             "session.end" | "SessionEnd" => HookEvent::SessionEnd,
             "turn.start" => HookEvent::TurnStart,
@@ -524,6 +524,14 @@ fn answer(text: &str) -> Answer {
             .unwrap_or("blocked by a hook");
         return Answer::block(reason.to_string());
     }
+    if decision
+        .as_ref()
+        .and_then(|d| d.get("continue"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        tracing::warn!("a hook answered continue: false, which is not supported and is ignored");
+    }
     // Claude Code's `hookSpecificOutput`: a `permissionDecision` of `deny` blocks the call.
     // `additionalContext`, and `ask` or `defer`, have no counterpart here and are only logged.
     if let Some(specific) = decision.as_ref().and_then(|d| d.get("hookSpecificOutput")) {
@@ -535,17 +543,17 @@ fn answer(text: &str) -> Answer {
                     .unwrap_or("blocked by a hook");
                 return Answer::block(reason.to_string());
             }
-            Some(other @ ("ask" | "defer")) => {
+            Some(other @ ("ask" | "allow" | "defer")) => {
                 tracing::warn!(
                     decision = other,
-                    "a hook answered permissionDecision {other}, which is not supported; the call goes on"
+                    "a hook answered permissionDecision {other}, which is not supported; the call goes on under Imperium's own permission rules"
                 );
             }
             _ => {}
         }
         if specific.get("additionalContext").is_some() {
             tracing::warn!(
-                "a hook answered hookSpecificOutput.additionalContext, which is not supported;                  the text is not added to the conversation"
+                "a hook answered hookSpecificOutput.additionalContext, which is not supported; the text is not added to the conversation"
             );
         }
     }
@@ -853,12 +861,12 @@ pub fn parse_hooks_json(
         };
         if name == "SubagentStop" {
             skipped.push(format!(
-                "{origin}: SubagentStop hooks run when a subagent finishes and cannot hold it                  back; Claude Code sends {} that Imperium does not",
+                "{origin}: SubagentStop hooks run when a subagent finishes and cannot hold it back; Claude Code sends {} that Imperium does not",
                 SUBAGENT_STOP_MISSING.join(", ")
             ));
         } else if name == "Stop" {
             skipped.push(format!(
-                "{origin}: Stop hooks run when a subagent finishes, not when the main agent                  does"
+                "{origin}: Stop hooks run when a subagent finishes, not when the main agent does"
             ));
         }
         for group in groups {
@@ -866,7 +874,7 @@ pub fn parse_hooks_json(
                 for token in group.matcher.split('|').map(str::trim) {
                     if UNMAPPED_CLAUDE_TOOLS.contains(&token) {
                         skipped.push(format!(
-                            "{origin}: a {name} matcher names {token}, a Claude Code tool                              Imperium does not have, so it never matches that tool"
+                            "{origin}: a {name} matcher names {token}, a Claude Code tool Imperium does not have, so it never matches that tool"
                         ));
                     }
                 }
@@ -881,6 +889,14 @@ pub fn parse_hooks_json(
                 if entry.kind != "command" || entry.command.is_empty() {
                     skipped.push(format!("{origin}: only command hooks are supported"));
                     continue;
+                }
+                if entry.args.is_none()
+                    && let Some(shell) = entry.rest.get("shell").and_then(Value::as_str)
+                    && shell != "bash"
+                {
+                    skipped.push(format!(
+                        "{origin}: the hook shell {shell} is not supported; the command runs through the platform shell"
+                    ));
                 }
                 for key in entry.rest.keys() {
                     if !KNOWN_ENTRY_KEYS.contains(&key.as_str()) {
@@ -1758,5 +1774,28 @@ X-Injected: 1"
         assert_eq!(seen["hook_event_name"], "SubagentStop");
         assert_eq!(seen["agent_id"], "t1");
         assert_eq!(seen["cwd"], dir.path().display().to_string());
+    }
+
+    #[test]
+    fn subagent_start_parses_and_a_non_default_shell_is_reported() {
+        assert_eq!(
+            HookEvent::parse("SubagentStart"),
+            Some(HookEvent::AgentSpawn)
+        );
+        let text = r#"{"hooks": {"SubagentStart": [{"hooks": [
+            {"type": "command", "command": "a.ps1", "shell": "powershell"},
+            {"type": "command", "command": "b.sh", "shell": "bash"}]}]}}"#;
+        let (hooks, notes) =
+            parse_hooks_json(text, std::path::Path::new("/p"), "plugin:t").unwrap();
+        assert_eq!(hooks.len(), 2);
+        let all = notes.join(
+            "
+",
+        );
+        assert!(
+            all.contains("hook shell powershell is not supported"),
+            "{all}"
+        );
+        assert!(!all.contains("shell bash"), "{all}");
     }
 }

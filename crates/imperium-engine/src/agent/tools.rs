@@ -596,7 +596,7 @@ impl Agent {
             &self.workspace,
             HookEvent::PermissionRequested,
             Some(tool),
-            json!({"agent_id": self.id, "tool": tool, "summary": summary}),
+            self.hook_payload(json!({"tool": tool, "summary": summary})),
         );
         // Asleep until the person answers: the local runtime may swap the model out meanwhile.
         let waiting = self
