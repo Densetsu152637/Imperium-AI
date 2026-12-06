@@ -388,15 +388,16 @@ Skill body.
         mcp(mcp_server(Arc::clone(&asked)).await),
     );
     // The user cannot invoke the skill, so `/mcp__docs__deploy` is the server's prompt.
+    turn(&session, "/mcp__docs__deploy").await;
+    let said = seen.lock().unwrap()[0].conversation.clone();
+    assert!(said.contains("untrusted prompt content"), "{said}");
+    assert!(!said.contains("Skill body."), "{said}");
+    assert_eq!(count(&asked, "prompts/get"), 1);
+    // ...and it is offered under that name.
     let names: Vec<_> = session
         .slash_prompts()
         .into_iter()
         .map(|p| p.command)
         .collect();
     assert_eq!(names, ["mcp__docs__review", "mcp__docs__deploy"]);
-    turn(&session, "/mcp__docs__deploy").await;
-    let said = seen.lock().unwrap()[0].conversation.clone();
-    assert!(said.contains("untrusted prompt content"), "{said}");
-    assert!(!said.contains("Skill body."), "{said}");
-    assert_eq!(count(&asked, "prompts/get"), 1);
 }

@@ -672,7 +672,8 @@ impl Session {
 
     /// The MCP prompts the user may invoke here as `/mcp__<server>__<prompt>`, for completion;
     /// empty until the session's task has started and its servers have connected. A prompt
-    /// whose name a built-in command or a skill has is left out.
+    /// whose name a built-in command or a skill the user may invoke has is left out, as is all
+    /// but the first of several prompts with one name.
     pub fn slash_prompts(&self) -> Vec<imperium_api::PromptInfo> {
         self.shared
             .0
