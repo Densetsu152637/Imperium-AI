@@ -19,7 +19,7 @@
 //! as a bypass. As with the rest of the floor this is a guard against an agent's mistakes, not a
 //! boundary: a script or a program that pushes itself is not seen.
 
-use crate::rules::reader::{Dialect, analyse, name_of, program_name, unquote};
+use crate::rules::reader::{CommandPart, Dialect, analyse, name_of, program_name, unquote};
 
 /// How deep a shell string inside a shell string is read.
 const MAX_DEPTH: usize = 3;
@@ -70,6 +70,9 @@ fn scan_line(line: &str, depth: usize, found: &mut GitUse) {
                     .core
                     .first()
                     .is_some_and(|program| program.contains(['%', '!']));
+            if dialect == Dialect::Posix {
+                environment_aliases(part, found);
+            }
             unclear |= scan_words(&part.core, depth, found);
             if dialect == Dialect::Cmd {
                 // `cmd` ends a command's name at `,`, `;`, `=` and `/` (`git,push`, `git/push`):
@@ -240,6 +243,42 @@ fn scan_words(words: &[String], depth: usize, found: &mut GitUse) -> bool {
         // parts of their own.
         "xargs" | "parallel" => true,
         _ => false,
+    }
+}
+
+/// Aliases a part defines through the environment before its program
+/// (`GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p`): one whose value could push is a
+/// push that was read. A key or value the line does not spell out is left to
+/// [`config_spellings`], which guesses.
+fn environment_aliases(part: &CommandPart, found: &mut GitUse) {
+    let Some(program) = part.core.first() else {
+        return;
+    };
+    let mut keys: Vec<(String, String)> = Vec::new();
+    let mut values: Vec<(String, String)> = Vec::new();
+    for word in part.text.split_whitespace() {
+        if word == program.as_str() {
+            break;
+        }
+        // The text is split at every space, quoted ones included: each piece is unquoted alone.
+        let word = unquote(word);
+        let Some((name, value)) = word.split_once('=') else {
+            continue;
+        };
+        if let Some(index) = name.strip_prefix("GIT_CONFIG_KEY_") {
+            keys.push((index.to_string(), value.to_ascii_lowercase()));
+        } else if let Some(index) = name.strip_prefix("GIT_CONFIG_VALUE_") {
+            values.push((index.to_string(), value.to_string()));
+        }
+    }
+    for (index, key) in &keys {
+        if key.starts_with("alias.")
+            && values
+                .iter()
+                .any(|(at, value)| at == index && alias_could_push(value))
+        {
+            found.push = true;
+        }
     }
 }
 
@@ -448,9 +487,12 @@ fn gh_words(args: &[String], found: &mut GitUse) {
         commands.next().map(String::as_str),
     ) {
         (Some("repo"), Some("create"))
-            if words
-                .iter()
-                .any(|word| word == "--push" || word == "--push=true") =>
+            if words.iter().any(|word| {
+                matches!(
+                    word.as_str(),
+                    "--push" | "--push=1" | "--push=t" | "--push=true"
+                )
+            }) =>
         {
             found.push = true;
         }
@@ -685,31 +727,25 @@ fn config_spellings(line: &str, found: &mut GitUse) {
 }
 
 /// Whether `line` is one `git config` command, read alike in both dialects, that only reads a
-/// setting (`--get`, `--get-all`, `--get-regexp`, `--list`, `get`, `list`) and changes none:
-/// naming `core.hooksPath` there overrides nothing.
+/// setting: naming `core.hooksPath` there overrides nothing. An allowlist: exactly one read
+/// action (`--get`, `--get-all`, `--get-regexp`, `--list`, `-l`, or `get` / `list` as the first
+/// word), every other word a known option without a value or a plain key. Anything else (an
+/// option that takes the next word as its value, such as `--comment --get`, which then writes)
+/// is not a read.
 fn single_config_read(line: &str) -> bool {
-    const READS: &[&str] = &[
-        "--get",
-        "--get-all",
-        "--get-regexp",
-        "--get-urlmatch",
-        "--list",
-        "-l",
-    ];
-    const WRITES: &[&str] = &[
-        "--add",
-        "--unset",
-        "--unset-all",
-        "--replace-all",
-        "--rename-section",
-        "--remove-section",
-        "--edit",
-        "-e",
-        "set",
-        "unset",
-        "edit",
-        "rename-section",
-        "remove-section",
+    const READS: &[&str] = &["--get", "--get-all", "--get-regexp", "--list", "-l"];
+    const FLAGS: &[&str] = &[
+        "--global",
+        "--system",
+        "--local",
+        "--worktree",
+        "--show-origin",
+        "--show-scope",
+        "-z",
+        "--null",
+        "--name-only",
+        "--includes",
+        "--all",
     ];
     [Dialect::Posix, Dialect::Cmd].into_iter().all(|dialect| {
         let analysis = analyse(line, dialect);
@@ -727,14 +763,23 @@ fn single_config_read(line: &str) -> bool {
         {
             return false;
         }
-        let words: Vec<String> = part.core[2..]
-            .iter()
-            .map(|word| unquote(word).to_ascii_lowercase())
-            .collect();
-        let first_command = words.iter().find(|word| !word.starts_with('-'));
-        let reads = words.iter().any(|word| READS.contains(&word.as_str()))
-            || matches!(first_command.map(String::as_str), Some("get" | "list"));
-        reads && !words.iter().any(|word| WRITES.contains(&word.as_str()))
+        let mut actions = 0;
+        for (at, word) in part.core[2..].iter().enumerate() {
+            let word = unquote(word).to_ascii_lowercase();
+            let read = READS.contains(&word.as_str())
+                || (at == 0 && matches!(word.as_str(), "get" | "list"));
+            let key = !word.is_empty()
+                && !word.starts_with('-')
+                && word
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+            if read {
+                actions += 1;
+            } else if !(key || FLAGS.contains(&word.as_str())) {
+                return false;
+            }
+        }
+        actions == 1
     })
 }
 
@@ -875,6 +920,9 @@ mod tests {
             "git --config-env alias.p=P status",
             "git config alias.s send-pack",
             "git config alias.h 'http-push x'",
+            // Defined through the environment, the value spelled out.
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p",
+            "env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.up 'GIT_CONFIG_VALUE_0=!git push' git up",
         ] {
             assert!(pushes(line), "{line}");
         }
@@ -887,6 +935,10 @@ mod tests {
         ] {
             assert!(!any_push(line), "{line}");
         }
+        // Through the environment, an alias that does not push is still only a guess.
+        assert!(guessed(
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.st GIT_CONFIG_VALUE_0=status git st"
+        ));
         assert!(bypasses("git -c alias.c='--no-pager commit -n' c"));
         assert!(bypasses("git --config-env=core.hooksPath=HOOKS commit"));
     }
@@ -949,7 +1001,8 @@ mod tests {
             "git commit -m $'fix push\\n'",
             // Names the settings an alias could be defined through.
             r#"rg -n "GIT_CONFIG|alias\." src"#,
-            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p",
+            // An alias whose value the line does not spell out.
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=$V git p",
         ] {
             assert!(guessed(line), "{line}");
         }
@@ -1010,6 +1063,9 @@ mod tests {
         for line in [
             "gh repo create my-repo --public --source=. --push",
             "gh repo create --private --source . --remote origin --push",
+            "gh repo create x --source=. --push=1",
+            "gh repo create x --source=. --push=t",
+            "gh repo create x --source=. --push=true",
             "gh.exe repo create x --source=. --push",
         ] {
             assert!(pushes(line), "{line}");
@@ -1017,7 +1073,12 @@ mod tests {
         for line in ["gh repo sync", "gh repo sync owner/fork --branch main"] {
             assert!(guessed(line), "{line}");
         }
-        for line in ["gh repo create x --public", "gh pr list", "gh repo view"] {
+        for line in [
+            "gh repo create x --public",
+            "gh repo create x --push=false",
+            "gh pr list",
+            "gh repo view",
+        ] {
             assert!(!any_push(line), "{line}");
         }
     }
@@ -1105,11 +1166,18 @@ mod tests {
             "git config --get core.hooksPath",
             "git config --global --get core.hooksPath",
             "git config get core.hooksPath",
+            "git config get --show-origin core.hooksPath",
             "git config --list",
         ] {
             assert!(!bypasses(line), "{line}");
         }
         for line in [
+            // `--comment` takes `--get` as its value: this writes the setting.
+            "git config --comment --get core.hooksPath /dev/null",
+            "git config --comm --get core.hooksPath /dev/null",
+            "git config --get core.hooksPath /dev/null",
+            "git config --get --get-all core.hooksPath",
+            "git config --type=path --get core.hooksPath",
             "git config --get core.hooksPath && git -c core.hooksPath=x commit",
             "git config --get core.hooksPath; git commit -m x",
             "git config --unset core.hooksPath",

@@ -245,6 +245,21 @@ async fn with_the_override_a_subagents_push_asks_every_time_and_a_no_stops_it() 
 }
 
 #[tokio::test]
+async fn a_push_only_guessed_asks_a_subagent_even_in_full_mode() {
+    // A program named by a `cmd` variable is not read, only its words: the push is guessed, so
+    // the subagent is asked rather than refused.
+    let (root, sub) = delegated("%GIT% push origin main");
+    let setup = start(root, sub, PermissionMode::Full, SubagentPush::Deny).await;
+    let turn = run_turn(&setup.session, "delegate", PermissionDecision::Deny).await;
+    assert_eq!(turn.asked.len(), 1, "{turn:?}");
+    assert_eq!(turn.asked[0].0, "run_command");
+    assert_eq!(turn.sub_results.len(), 1, "{turn:?}");
+    let (ok, output) = &turn.sub_results[0];
+    assert!(!ok, "{output}");
+    assert!(!output.contains("only the root agent pushes"), "{output}");
+}
+
+#[tokio::test]
 async fn skipping_a_hook_asks_for_a_subagent_and_the_root_alike() {
     for mode in MODES {
         let (root, sub) = delegated("git commit --no-verify -m x");

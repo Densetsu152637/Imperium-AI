@@ -51,6 +51,7 @@ const PUSHES: &[&str] = &[
     "gh repo create x --source=. --push",
     "git -c \"alias.p=--no-pager push\" p",
     "git --config-env=alias.p=P p",
+    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p",
 ];
 
 /// A push the reader could not read but the words of the line suggest: a subagent is asked,
@@ -61,7 +62,7 @@ const GUESSED_PUSHES: &[&str] = &[
     "%GIT% push",
     "git commit -m $'fix push\\n'",
     r#"rg -n "GIT_CONFIG|alias\." src"#,
-    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p",
+    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=$V git p",
     "gh repo sync",
 ];
 
@@ -89,6 +90,8 @@ const BYPASSES: &[&str] = &[
     "git -c core.hookspath=/dev/null commit",
     "git config core.hooksPath /tmp/hooks",
     "git config --global core.hooksPath .githooks",
+    "git config --comment --get core.hooksPath /dev/null",
+    "git config --comm --get core.hooksPath /dev/null",
     "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=x git commit",
     "env git commit --no-verify",
     "sudo git commit -n",

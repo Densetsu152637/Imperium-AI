@@ -1256,8 +1256,9 @@ string or a global option does not hide them.
   permission mode, plan mode included, whatever an allow rule says, with a reason that points at
   the root agent: the subagent commits in its worktree and the root publishes. Only a push the
   reader actually read is refused; a push only guessed from the words of a line it could not read
-  (below), an alias set through `GIT_CONFIG_*`, and `gh repo sync` **ask** instead, every time
-  and in every mode. `permissions.subagent_push = "ask"` (a user setting, `deny` by default,
+  (below), an alias set through `GIT_CONFIG_*` whose value the line does not spell out, and `gh
+  repo sync` **ask** instead, every time and in every mode. An alias the line defines in
+  `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` with a value that could push is read, and refused. `permissions.subagent_push = "ask"` (a user setting, `deny` by default,
   [10](10-configuration.md#implemented-settings)) relaxes the refusal to a question that is
   asked every time, in every mode that asks at all, and is not lifted by "allow for this
   session". A deny rule still denies. The root agent is not affected, and neither is an auto-fix
@@ -1270,7 +1271,10 @@ string or a global option does not hide them.
   core.hooksPath=…`, `--config-env`, `git config core.hooksPath`, `GIT_CONFIG_*` and
   `GIT_CONFIG_PARAMETERS` in the environment) ask every time, in every mode, like the rest of the
   floor. A line that is one `git config` read of the setting (`git config --get
-  core.hooksPath`) does not ask. A force push keeps asking as before.
+  core.hooksPath`) does not ask: exactly one read action, and every other word a plain key or a
+  known option without a value (`--global`, `--show-origin`, `-z`, …). Any other word asks, since
+  an option that takes a value can turn the read into a write (`git config --comment --get
+  core.hooksPath /dev/null` sets it). A force push keeps asking as before.
 
 These rules port two of the git rules the agent policy's own hooks enforce, and differ from them
 on purpose. Skipping a hook asks rather than being denied, so the user can still allow a commit
