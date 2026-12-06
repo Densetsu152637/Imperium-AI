@@ -214,3 +214,55 @@ pub harness task(task: TaskInput) -> Report
   let line = check_line(command, stood, round, craft is code)
   { text: finished(ok, line, r.text, r.stopped_at_limit), ok: ok }
 }
+
+// Tests: `ratio test aedile`. They check the harness's decisions with no model call.
+
+const CODE_BRIEF = """
+  Fix the failing test in parser.rs.
+  Check: `cargo test parser` passes.
+  """
+
+const GENERAL_BRIEF = "Write a summary of the meeting notes in notes.md for the team."
+
+test "a brief naming a test command is code work" {
+  assert(craft_of(CODE_BRIEF, none) is code, "a Check: line makes it code")
+}
+
+test "a writing brief is general work" {
+  assert(craft_of(GENERAL_BRIEF, none) is general, "no command, no test, no source file")
+}
+
+test "an aedile-code profile chooses code" {
+  assert(craft_of(GENERAL_BRIEF, "aedile-code") is code, "the profile wins over the brief")
+}
+
+test "the Check: line's command is the test command" {
+  assert(named_check(CODE_BRIEF) == "cargo test parser", "the command in backticks")
+  assert(named_check(GENERAL_BRIEF) == none, "no Check: line, no command")
+}
+
+test "a report is complete only with Done, Verified and Not done" {
+  assert(report_complete("Done: fixed it.\nVerified: cargo test passes.\nNot done: nothing."), "all three parts")
+  assert(not report_complete("Done: fixed it. All good."), "a missing part")
+}
+
+test "a QUESTION: reply is read as a question" {
+  assert(asked("QUESTION: which file?") == "which file?", "the question without its mark")
+  assert(asked("Done: fixed it.") == none, "a report is not a question")
+}
+
+test "the check line states the command and how the check stood" {
+  assert(check_line("cargo test parser", CheckState.passed, 0, true) == "Harness check: `cargo test parser` passed.", "passed")
+  assert(text.contains(check_line("cargo test parser", CheckState.failed, 3, true), "still fails after 3 fix rounds"), "failed after the rounds")
+  assert(check_line("cargo test parser", CheckState.failed, 0, true) == "Harness check: `cargo test parser` fails, and no fix round ran.", "failed before any fix round")
+}
+
+test "a code brief with no check is not verified, a general one has no check line" {
+  assert(text.contains(check_line(none, CheckState.not_run, 0, true), "not verified"), "code, no check")
+  assert(text.is_empty(check_line(none, CheckState.not_run, 0, false)), "general, no check")
+}
+
+test "a verified report is ready and an unverified one at the step limit is partial" {
+  assert(text.starts_with(finished(true, "", "Done: x\nVerified: y\nNot done: nothing", false), "Status: ready\nDone: x"), "ready")
+  assert(text.contains(finished(false, "Harness check: c", "Done: x", true), "Status: partial\nDone: x\nNot done: stopped at the step limit.\nHarness check: c"), "partial, and says what was not done")
+}
