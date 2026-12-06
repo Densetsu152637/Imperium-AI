@@ -187,7 +187,8 @@ impl DaemonState {
                 let running = self.background_commands(&affected);
                 if !running.is_empty() {
                     return Err(format!(
-                        "these sessions have background commands running: {}. Stop them (ask the agent, or stop the session), then move the folders",
+                        "these sessions have background commands running: {}. Stop them (ask the agent, or \
+                         stop the session), then move the folders",
                         running.join("; ")
                     ));
                 }
