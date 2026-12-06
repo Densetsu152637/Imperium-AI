@@ -736,7 +736,8 @@ export function App() {
     setSelected(created.session_id);
     setEnvId(env.id);
     if (text) {
-      const send: SessionSendParams = { session_id: created.session_id, text, mode: "queue" };
+      // `typed`: the user wrote it, so a leading `/<skill>` is expanded.
+      const send: SessionSendParams = { session_id: created.session_id, text, mode: "queue", typed: true };
       void sendWithBudget(client, send);
     }
   };
@@ -831,6 +832,7 @@ export function App() {
       session_id: selected,
       text,
       mode,
+      typed: true,
       ...(attachments.length > 0 ? { attachments } : {}),
     };
     void sendWithBudget(client, params);
@@ -898,7 +900,7 @@ export function App() {
       return;
     }
     changeSession(id, (session) => updateSent(session, null));
-    const params: SessionSendParams = { session_id: id, text: sent.text, mode: "queue", confirm_budget: true };
+    const params: SessionSendParams = { session_id: id, text: sent.text, mode: "queue", confirm_budget: true, typed: true };
     turnCaller(id, client).call("session.send", params).catch((error: unknown) => {
       changeSession(id, (session) => updateSent(session, undefined));
       report(error);
@@ -940,6 +942,7 @@ export function App() {
       text,
       mode: delivery.mode,
       agent_id: agentId,
+      typed: true,
       ...(attachments.length > 0 ? { attachments } : {}),
     };
     turnCaller(selected, client).call("session.send", params).catch((error: unknown) => {

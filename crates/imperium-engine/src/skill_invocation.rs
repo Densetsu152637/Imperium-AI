@@ -3,7 +3,9 @@
 //! **Invocation.** The model loads a skill with `load_skill`; the user invokes one by typing
 //! `/<skill> [arguments]` (or `/<plugin>:<skill>`) as a message that starts a turn. The message
 //! becomes the skill's instructions with the arguments filled in
-//! ([`skills::substitute_arguments`]). `disable-model-invocation: true` keeps a skill out of the
+//! ([`skills::substitute_arguments`]). Only a message the user typed is read this way (a
+//! `session.send` a client marks `typed`); text an agent or the daemon wrote, such as the brief
+//! of a session an agent starts, reaches the model as written. `disable-model-invocation: true` keeps a skill out of the
 //! model's index and refuses its `load_skill`, though the user may still invoke it;
 //! `user-invocable: false` hides it from `/`, though the model may still load it. A slash command
 //! built into Imperium's clients ([`BUILTIN_SLASH_COMMANDS`]) keeps its name: a skill with that
@@ -165,46 +167,28 @@ impl Entry {
     }
 }
 
-/// Redirections that only merge or discard output.
-const HARMLESS_REDIRECTS: &[&str] = &[
-    "2>&1",
-    "1>&2",
-    ">&2",
-    ">&1",
-    "2>/dev/null",
-    ">/dev/null",
-    "2>nul",
-    ">nul",
-    "2>NUL",
-    ">NUL",
-];
-
 /// Whether every command of `line` matches a skill's command pattern, as Claude Code matches
 /// `Bash(...)`: `*` stands for any text, a pattern ending in ` *` also matches its prefix alone,
-/// and the older `git diff:*` is `git diff *`. Each command of a compound line (`;`, `&&`, `||`,
-/// `|`, `&`) must match, and a line with command substitution or output redirection matches
-/// nothing. This only narrows: the call is still judged by the permission rules afterwards.
+/// and the older `git diff:*` is `git diff *`. The line is split and judged as the permission
+/// rules split and judge it ([`permissions::split_command`], [`permissions::risky`]): each
+/// command of a compound line (`;`, `&&`, `||`, `|`, `&`) must match, and a line with command
+/// substitution or output redirection into a file matches nothing; only a redirect that merges
+/// or discards output and stands as a whole token (`2>&1`, `>/dev/null`, `>nul`) is ignored, so
+/// `>nul.txt` still counts as writing a file. This only narrows: the call is still judged by
+/// the permission rules afterwards.
 fn command_matches(specifier: &str, line: &str) -> bool {
     let normal = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let pattern = match specifier.strip_suffix(":*") {
         Some(prefix) => format!("{} *", normal(prefix)),
         None => normal(specifier),
     };
-    let line = HARMLESS_REDIRECTS
-        .iter()
-        .fold(line.to_string(), |line, redirect| {
-            line.replace(redirect, " ")
-        });
-    if ["`", "$(", "<(", ">"]
-        .iter()
-        .any(|risky| line.contains(risky))
-    {
+    if permissions::risky(line) {
         return false;
     }
-    let commands: Vec<String> = line
-        .split([';', '&', '|', '\n', '\r'])
+    let commands: Vec<String> = permissions::split_command(line)
+        .iter()
+        .map(String::as_str)
         .map(normal)
-        .filter(|command| !command.is_empty())
         .collect();
     !commands.is_empty()
         && commands.iter().all(|command| {
@@ -559,10 +543,35 @@ mod tests {
         );
         assert!(!ok("git diff $(rm -rf build)"));
         assert!(!ok("git diff > patch.txt"));
+        // A redirect that discards output is ignored only as a whole token; one that goes on
+        // into a file name writes that file.
+        assert!(ok("git status >nul"));
+        assert!(ok("git status 2> /dev/null"));
+        assert!(!ok("git status >nul.txt"));
+        assert!(!ok("git status >/dev/null/../x"));
+        assert!(!ok("git status 2>&1out"));
         // A specifier on a tool whose calls carry nothing to check is not a permission.
         let web = SkillLimits::default();
         web.activate("root", limit("WebFetch(domain:example.com)"));
         assert!(web.refusal("root", "web_fetch").is_some());
+    }
+
+    #[test]
+    fn path_patterns_are_checked_against_the_file_a_call_names() {
+        let limits = SkillLimits::default();
+        limits.activate("root", limit("Read(./src/**)"));
+        assert_eq!(limits.refusal("root", "read_file"), None);
+        assert!(limits.refusal("root", "write_file").is_some());
+        let path = |relative: Option<&str>, absolute: &str| Target::Path {
+            absolute: absolute.into(),
+            relative: relative.map(str::to_string),
+        };
+        let ok = |target: &Target| limits.call_refusal("root", "read_file", target).is_none();
+        assert!(ok(&path(Some("src/lib.rs"), "/p/src/lib.rs")));
+        assert!(ok(&path(Some("src/a/b.rs"), "/p/src/a/b.rs")));
+        assert!(!ok(&path(Some("docs/notes.md"), "/p/docs/notes.md")));
+        // A file outside the working directory has no relative path to match.
+        assert!(!ok(&path(None, "/elsewhere/src/lib.rs")));
     }
 
     #[test]
