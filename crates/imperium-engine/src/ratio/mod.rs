@@ -587,23 +587,30 @@ impl Host for RatioHost {
         self: Arc<Self>,
         frame: FrameCtx,
         _cx: Option<EffectCtx>,
-        _model: ModelRef,
+        model: ModelRef,
         what: Countable,
     ) -> HostFuture<Result<TokenCount, HostError>> {
         let estimated = |text: &str| TokenCount {
             tokens: estimate_tokens(text),
             method: CountMethod::Estimated,
         };
-        let (text, labelled) = match what {
+        // The tokenizer counts bare text. A rendered request goes through no chat template here,
+        // so its count is an estimate however it is made.
+        let (text, labelled, bare) = match what {
             Countable::Text(t) => {
                 let labelled = t.is_labelled();
-                (t.value, labelled)
+                (t.value, labelled, true)
             }
-            Countable::Rendered(r) => (models::rendered_text(&r), !r.labels().is_empty()),
+            Countable::Rendered(r) => (models::rendered_text(&r), !r.labels().is_empty(), false),
         };
         let Some(entry) = self.frame_model(&frame).cloned() else {
             return ready(Ok(estimated(&text)));
         };
+        // The tokenizer is the frame's model's: a count for another model is an estimate.
+        let own = self.model(&model.0).is_ok_and(|m| m.name == entry.name);
+        if !bare || !own {
+            return ready(Ok(estimated(&text)));
+        }
         // A secret is never sent to a hosted model's tokenizer: it is estimated instead.
         if labelled && entry.location != Location::Local {
             return ready(Ok(estimated(&text)));

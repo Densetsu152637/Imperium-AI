@@ -2,7 +2,7 @@
 
 These moved here from Imperium-Models (`harnesses/` at b1a8f6d), at the user's request: the harnesses belong with the app that runs them. The evals and their data stay in Imperium-Models.
 
-Emperor (the root agent) and Consul (the critic) are two Ratio harnesses over one model, Princeps. The design is Imperium-Research `docs/emperor-consul-harnesses/design.md`: revision 2, plus the note for spec draft 0.18.
+Emperor (the root agent) and Consul (the critic) are two Ratio harnesses over one model, Princeps. The design is revision 2, plus the note for spec draft 0.18.
 
 | Package | Files | What it is |
 |---|---|---|
@@ -17,7 +17,7 @@ Emperor (the root agent) and Consul (the critic) are two Ratio harnesses over on
 - All six packages (the five harnesses and the driver's scenarios) pass `ratio check` with no errors and no warnings, against Ratio v0.6.0 (`739738f`, spec draft 0.39, pinned in `RATIO_REV`, which Imperium's RatioHost also builds against). They are written in Ratio's functional forms (comprehensions, `_` placeholders, `unwrap_or`), which compile to the same IR as the hand-written forms, so behaviour is unchanged.
 - **Consul runs.** The Rust driver in `driver/` runs Consul on Ratio's scripted host, and 16 tests pass. They cover the `critic` adapter (passing, blocking, incomplete), and the clean-plan accept, each method running in its own frame, the persona slot, a planted finding, an invented citation being dropped, a blank finding being dropped, grounding at the claim, a claim its own source refutes, recomputed arithmetic, failed methods, delta rounds, and an H2 reply that validates against Imperium-Models' `models/consul/src/consul/schema.py` (set `CONSUL_EVAL_DIR` to that folder; without it the check is skipped and says so).
 - **Emperor's plan gate runs.** Its decisions are pure, and 13 gate cases pass.
-- **The worker harnesses' decisions run.** 28 cases pass for Aedile, Apparitor and Quaestor. Their design is Imperium-Research `docs/emperor-consul-harnesses/worker-harnesses.md`. These cases found a real bug: `re.replace` replaces only the first match, so a bold `**Final answer:**` was missed. Quaestor and Apparitor now use `re.replace_all`.
+- **The worker harnesses' decisions run.** 28 cases pass for Aedile, Apparitor and Quaestor. These cases found a real bug: `re.replace` replaces only the first match, so a bold `**Final answer:**` was missed. Quaestor and Apparitor now use `re.replace_all`.
 - **The loops do not run yet.** Emperor's and the workers' loops need conversation `model.chat` and `model.loop`, which arrive with RatioHost (stage 13). So does running anything inside Imperium.
 - **The `test` blocks are not run yet.** They wait for a Ratio test runner. The driver covers the same behaviours now.
 
@@ -93,7 +93,7 @@ Each method answers one critical question in its own frame. The design's table m
 
 ## Changes from design revision 2
 
-These are build decisions. The design note in Imperium-Research records them.
+These are build decisions.
 
 1. **Consul's budget.** Revision 2 gave Consul three quarters of one window. A review runs up to eight method frames, each reading the artifact, so that is too small. `review_budget(window)` gives `tokens: window × 6` and `model_calls: 30`. Callers still set it in a call override, because reading the window is an engine effect.
 2. **`context: none` for Consul and its methods.** None of them needs a conversation: every model call is a single `model.generate*`. Each call is therefore unanchored, as the design intends.

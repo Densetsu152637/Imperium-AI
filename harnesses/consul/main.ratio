@@ -4,8 +4,7 @@ meta {
   description: "Consul, Imperium's critic: reviews a plan, a diff or a report with separate critique methods, each in its own frame",
 }
 
-// Design: Imperium-Research docs/emperor-consul-harnesses/design.md (revision 2 and the draft 0.18
-// note). Consul is one model, Princeps, behind a harness that supplies what a critic needs: a
+// Consul is one model, Princeps, behind a harness that supplies what a critic needs: a
 // fresh frame per method, checks that rest on tools rather than the model's word, and a debate
 // against the strongest rival. The read-only critic never does the work; a takeover after
 // repeated rejections is `std:consul_escalation`'s, in the task's own frame.
