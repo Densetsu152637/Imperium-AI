@@ -865,7 +865,7 @@ mod tests {
     use crate::browser::browser_for_tests;
     use crate::browser::host::FirstPage;
     use crate::browser::service::{BrowserConfig, BrowserService, ProfileMode};
-    use crate::browser::testing::{LISTENING, Reply, Seen, answering, lines, mock_pipe};
+    use crate::browser::testing::{LISTENING, Reply, Seen, answering, mock_pipe};
 
     use axum::Router;
     use axum::routing::get;

@@ -23,10 +23,15 @@ use crate::cdp::{Pipe, PipeSender};
 /// floods the connection with them.
 const DOWNLOAD_EVENTS: usize = 200;
 
+/// What a call's answer is: the result, or why there is none.
+type Answer = Result<Value, String>;
+/// Where a call's answer arrives.
+type AnswerReceiver = oneshot::Receiver<Answer>;
+
 /// A call waiting for its answer.
 struct Waiter {
     method: String,
-    reply: oneshot::Sender<Result<Value, String>>,
+    reply: oneshot::Sender<Answer>,
 }
 
 #[derive(Default)]
@@ -137,7 +142,7 @@ impl Conn {
         method: &str,
         params: Value,
         wait: bool,
-    ) -> Result<(u64, Option<oneshot::Receiver<Result<Value, String>>>), String> {
+    ) -> Result<(u64, Option<AnswerReceiver>), String> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let mut message = json!({"id": id, "method": method, "params": params});
         if let Some(session) = session {

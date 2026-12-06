@@ -208,10 +208,11 @@ impl ToolProvider for WebTools {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browser::{BROWSER_TOOLS, TabInfo, render_notices, render_tabs};
+    use crate::browser::{BROWSER_TOOLS, TabInfo, render_notices, render_tabs, size_label};
     use imperium_api::ToolEvent;
     use imperium_protocol::methods::BrowserAction;
-    use std::sync::Arc;
+    use imperium_tools::plain_path;
+    use serde_json::json;
 
     fn tools(browser: bool) -> WebTools {
         WebTools {

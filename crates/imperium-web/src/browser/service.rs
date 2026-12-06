@@ -453,16 +453,17 @@ mod tests {
         let base = site().await;
         let root = tempfile::tempdir().unwrap();
         let service = service(program, root.path(), Bounds::default());
-        let (mut first, mut second) = tokio::join!(
+        let (first, second) = tokio::join!(
             service.open(ProfileMode::Shared, "first"),
             service.open(ProfileMode::Shared, "second"),
         );
-        let (first, second) = (first.as_mut().unwrap(), second.as_mut().unwrap());
+        let (mut first, mut second) = (first.unwrap(), second.unwrap());
         // One process holds both.
         assert_eq!(service.process_ids().len(), 1);
         // They work at the same time: each opens pages while the other does.
         let url = |path: &str| format!("{base}/{path}");
-        let (a, c) = tokio::join!(first.open(&url("a"), false), second.open(&url("c"), false));
+        let (url_a, url_c) = (url("a"), url("c"));
+        let (a, c) = tokio::join!(first.open(&url_a, false), second.open(&url_c, false));
         assert!(a.unwrap().starts_with("Page A"));
         assert!(c.unwrap().starts_with("Page C"));
         first.open(&url("b"), true).await.unwrap();

@@ -436,7 +436,7 @@ pub(crate) fn escaped(text: &str) -> String {
 }
 
 /// A size as the approval shows it.
-fn size_label(bytes: u64) -> String {
+pub(crate) fn size_label(bytes: u64) -> String {
     const MB: u64 = 1024 * 1024;
     if bytes >= MB {
         format!("{} MB", bytes.div_ceil(MB))

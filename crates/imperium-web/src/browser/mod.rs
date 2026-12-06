@@ -27,6 +27,8 @@ pub use service::{Bounds, BrowserConfig, BrowserService, ProfileMode};
 pub use session::Browser;
 pub(crate) use tools::escaped;
 #[cfg(test)]
+pub(crate) use tools::size_label;
+#[cfg(test)]
 pub(crate) use tools::{BROWSER_TOOLS, render_notices, render_tabs};
 pub use tools::{BrowserSetup, BrowserTools, Takeover, USER_DRIVING};
 
