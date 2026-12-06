@@ -495,7 +495,8 @@ enum RemoteCommand {
 #[derive(Debug, Subcommand)]
 enum ServerCommand {
     /// Show where this machine's server daemon listens: the socket folder, and whether its
-    /// endpoint file is there. Reads local files only; starts nothing.
+    /// endpoint file is there. Reads this machine's files only (so not with --remote); starts
+    /// nothing.
     Info,
 }
 
@@ -1315,7 +1316,14 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         } => remote::connect(&destination, name, local_port, socket, server_dir),
         Command::Server {
             command: ServerCommand::Info,
-        } => server::info(),
+        } => {
+            if REMOTE.get().and_then(Option::as_deref).is_some() {
+                bail!(
+                    "`imperium server info` reads this machine's files only; it does not take --remote"
+                );
+            }
+            server::info()
+        }
         Command::Daemon {
             command: DaemonCommand::Start,
         } => remote::start_daemon(),

@@ -1,7 +1,8 @@
 //! `imperium server info`: where this machine's server daemon keeps its socket.
 //!
-//! Reads the configuration and looks at local files only (it never connects to the daemon or
-//! starts it), so it works from inside a container with `docker compose exec`.
+//! Reads the configuration and looks at local files only (it never speaks to the daemon or
+//! starts it; it only checks that the socket still accepts a connection, to tell a running daemon
+//! from the files one left), so it works from inside a container with `docker compose exec`.
 
 use imperium_config::{Paths, SOCKET_FILE};
 use imperium_protocol::discovery::read_endpoint;
@@ -27,10 +28,18 @@ fn describe(paths: &Paths, settings: &imperium_config::Settings) -> Vec<String> 
             }
         ),
     ];
-    if settings.daemon.socket_dir.is_some() {
+    if settings.daemon.socket_dir.is_some() && cfg!(windows) {
+        lines.push(
+            "daemon.socket_dir is unused on Windows: the daemon listens on a named pipe".into(),
+        );
+    } else if settings.daemon.socket_dir.is_some() {
         let file = Paths::socket_dir_endpoint_file(&folder);
         let state = match read_endpoint(&file) {
-            Ok(endpoint) => format!("written by process {}", endpoint.pid),
+            Ok(endpoint) if answers(&socket) => format!("written by process {}", endpoint.pid),
+            Ok(endpoint) => format!(
+                "stale: written by process {}, but nothing answers on the socket",
+                endpoint.pid
+            ),
             Err(_) => "not there (the daemon is not running)".to_string(),
         };
         lines.push(format!("endpoint file: {} ({state})", file.display()));
@@ -40,6 +49,17 @@ fn describe(paths: &Paths, settings: &imperium_config::Settings) -> Vec<String> 
         ));
     }
     lines
+}
+
+/// Whether something accepts connections on the socket (a daemon that died leaves its files).
+#[cfg(unix)]
+fn answers(socket: &std::path::Path) -> bool {
+    std::os::unix::net::UnixStream::connect(socket).is_ok()
+}
+
+#[cfg(not(unix))]
+fn answers(_socket: &std::path::Path) -> bool {
+    false
 }
 
 fn yes_no(on: bool) -> &'static str {
@@ -81,7 +101,41 @@ mod tests {
             text.contains(&format!("socket folder: {}", folder.display())),
             "{text}"
         );
-        assert!(text.contains("endpoint.json"), "{text}");
-        assert!(text.contains("not running"), "{text}");
+        #[cfg(unix)]
+        {
+            assert!(text.contains("endpoint.json"), "{text}");
+            assert!(text.contains("not running"), "{text}");
+
+            // Files left by a daemon that died are called stale, not running.
+            std::fs::create_dir_all(&folder).unwrap();
+            let endpoint = imperium_protocol::discovery::DaemonEndpoint {
+                url: String::new(),
+                token: "t".into(),
+                pid: 42,
+                socket: Some(SOCKET_FILE.into()),
+                protocol: imperium_protocol::PROTOCOL_VERSION,
+            };
+            std::fs::write(
+                Paths::socket_dir_endpoint_file(&folder),
+                serde_json::to_vec(&endpoint).unwrap(),
+            )
+            .unwrap();
+            let text = describe(&paths, &settings).join(
+                "
+",
+            );
+            assert!(text.contains("stale"), "{text}");
+
+            // With something listening it is written by that process.
+            let _listener =
+                std::os::unix::net::UnixListener::bind(folder.join(SOCKET_FILE)).unwrap();
+            let text = describe(&paths, &settings).join(
+                "
+",
+            );
+            assert!(text.contains("written by process 42"), "{text}");
+        }
+        #[cfg(windows)]
+        assert!(text.contains("unused on Windows"), "{text}");
     }
 }

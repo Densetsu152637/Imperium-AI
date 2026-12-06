@@ -39,6 +39,8 @@ pub fn forward_args(destination: &str, local: u16, remote: u16) -> Vec<String> {
         "ServerAliveInterval=30".into(),
         "-L".into(),
         format!("127.0.0.1:{local}:127.0.0.1:{remote}"),
+        // A destination that starts with `-` is a host name, never an option.
+        "--".into(),
         destination.into(),
     ]
 }
@@ -63,13 +65,15 @@ pub fn socket_forward_args(
         "StreamLocalBindUnlink=yes".into(),
         "-L".into(),
         format!("{}:{remote}", local.display()),
+        // A destination that starts with `-` is a host name, never an option.
+        "--".into(),
         destination.into(),
     ]
 }
 
 fn ssh_output(destination: &str, remote_command: &str) -> anyhow::Result<std::process::Output> {
     Command::new("ssh")
-        .args(["-o", "BatchMode=yes", destination, remote_command])
+        .args(["-o", "BatchMode=yes", "--", destination, remote_command])
         .stdin(Stdio::null())
         .output()
         .context("could not run ssh")
@@ -107,9 +111,12 @@ fn server_dir_arg(dir: &str) -> anyhow::Result<String> {
     }
     if dir
         .chars()
-        .any(|character| character == '\'' || character == '"' || character.is_control())
+        .any(|character| matches!(character, '\'' | '"' | ':') || character.is_control())
     {
-        bail!("--server-dir must not contain a quote, a newline or another control character");
+        bail!(
+            "--server-dir must not contain a quote, a colon, a newline or another control \
+             character"
+        );
     }
     Ok(dir.trim_end_matches('/').to_string())
 }
@@ -294,7 +301,7 @@ mod tests {
         let args = forward_args("gpu-box", 40000, 52011).join(" ");
         assert_eq!(
             args,
-            "-N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L 127.0.0.1:40000:127.0.0.1:52011 gpu-box"
+            "-N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L 127.0.0.1:40000:127.0.0.1:52011 -- gpu-box"
         );
     }
 
@@ -322,6 +329,7 @@ mod tests {
             "~/run",
             "/srv/it's",
             "/srv/\"run\"",
+            "/srv/a:b",
             "/srv/run\nrm -rf x",
             "/srv/run\rx",
             "/srv/run\0x",
@@ -366,7 +374,7 @@ mod tests {
             args,
             "-N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
              -o StreamLocalBindMask=0177 -o StreamLocalBindUnlink=yes \
-             -L /home/me/remotes/gpu-box.sock:/home/me/.local/share/imperium/ipc/daemon.sock gpu-box"
+             -L /home/me/remotes/gpu-box.sock:/home/me/.local/share/imperium/ipc/daemon.sock -- gpu-box"
         );
     }
 }

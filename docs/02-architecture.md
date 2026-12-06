@@ -200,12 +200,15 @@ volume: whoever can write `plugin-installs.json` or `skill-installs.json` there 
     server image sets it to the folder bind-mounted from the host) moves the folder. The daemon
     then repairs nothing: an existing folder must be a real folder (not a symbolic link), owned
     by the daemon's user and mode 0700, or the start stops with a message naming what to fix; a
-    missing one is created 0700. In that folder it also writes `endpoint.json` (mode 0600): the
+    missing one is created 0700. The folder is opened once without following a link and checked
+    through that descriptor, and the path is compared with it again after the bind and after the
+    endpoint file is written, so a folder swapped in between stops the start. On Windows the
+    setting is ignored with a warning (a pipe has no folder). In that folder it also writes `endpoint.json` (mode 0600): the
     same endpoint as `daemon.json`, with `socket` naming `daemon.sock` relative to the folder,
     removed at shutdown. The daemon cannot see the host side, so the parent of the host folder
     must not be writable by other users (whoever can write it can swap the folder before it is
-    mounted). `imperium server info` prints the folder in use from the configuration and local
-    files, and a desktop or plain SSH host keeps `<data>/ipc` unchanged.
+    mounted). `imperium server info` prints the folder in use from the configuration and this
+    machine's files (it does not take `--remote`) and says whether the endpoint file is stale, and a desktop or plain SSH host keeps `<data>/ipc` unchanged.
   - Windows: a named pipe `\\.\pipe\imperium-core-<random>`, new at every start, created with
     a protected DACL that grants only the current user's SID, local clients only, and as the
     first instance of its name so another process cannot take the name before the daemon. The

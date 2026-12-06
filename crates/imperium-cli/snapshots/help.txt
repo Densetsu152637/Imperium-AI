@@ -1993,7 +1993,7 @@ The server package: facts about this machine's server daemon
 Usage: imperium server [OPTIONS] <COMMAND>
 
 Commands:
-  info  Show where this machine's server daemon listens: the socket folder, and whether its endpoint file is there. Reads local files only; starts nothing
+  info  Show where this machine's server daemon listens: the socket folder, and whether its endpoint file is there. Reads this machine's files only (so not with --remote); starts nothing
   help  Print this message or the help of the given subcommand(s)
 
 Options:
@@ -2004,7 +2004,7 @@ Options:
           Print help
 
 ===== imperium server info =====
-Show where this machine's server daemon listens: the socket folder, and whether its endpoint file is there. Reads local files only; starts nothing
+Show where this machine's server daemon listens: the socket folder, and whether its endpoint file is there. Reads this machine's files only (so not with --remote); starts nothing
 
 Usage: imperium server info [OPTIONS]
 
@@ -2021,11 +2021,11 @@ Print this message or the help of the given subcommand(s)
 Usage: imperium server help [COMMAND]
 
 Commands:
-  info  Show where this machine's server daemon listens: the socket folder, and whether its endpoint file is there. Reads local files only; starts nothing
+  info  Show where this machine's server daemon listens: the socket folder, and whether its endpoint file is there. Reads this machine's files only (so not with --remote); starts nothing
   help  Print this message or the help of the given subcommand(s)
 
 ===== imperium server help info =====
-Show where this machine's server daemon listens: the socket folder, and whether its endpoint file is there. Reads local files only; starts nothing
+Show where this machine's server daemon listens: the socket folder, and whether its endpoint file is there. Reads this machine's files only (so not with --remote); starts nothing
 
 Usage: imperium server help info
 
@@ -4702,10 +4702,10 @@ The server package: facts about this machine's server daemon
 Usage: imperium help server [COMMAND]
 
 Commands:
-  info  Show where this machine's server daemon listens: the socket folder, and whether its endpoint file is there. Reads local files only; starts nothing
+  info  Show where this machine's server daemon listens: the socket folder, and whether its endpoint file is there. Reads this machine's files only (so not with --remote); starts nothing
 
 ===== imperium help server info =====
-Show where this machine's server daemon listens: the socket folder, and whether its endpoint file is there. Reads local files only; starts nothing
+Show where this machine's server daemon listens: the socket folder, and whether its endpoint file is there. Reads this machine's files only (so not with --remote); starts nothing
 
 Usage: imperium help server info
 

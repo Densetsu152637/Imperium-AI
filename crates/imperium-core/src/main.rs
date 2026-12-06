@@ -102,7 +102,16 @@ async fn run() -> anyhow::Result<()> {
     // A folder chosen with `daemon.socket_dir` (the server image's, bind-mounted from the host) is
     // the one way in over SSH, so a folder the daemon refuses (a link, another owner, group or
     // other bits) stops the start with the reason instead of leaving a server nobody can reach.
-    let socket_dir = settings.daemon.socket_dir.as_deref();
+    // A Windows daemon listens on a named pipe, which has no folder: the setting is ignored, and
+    // a pipe that cannot open stays a warning.
+    let socket_dir = if cfg!(windows) {
+        if settings.daemon.socket_dir.is_some() {
+            tracing::warn!("ignoring daemon.socket_dir: the daemon listens on a named pipe here");
+        }
+        None
+    } else {
+        settings.daemon.socket_dir.as_deref()
+    };
     let ipc = if settings.daemon.socket {
         let bound = match socket_dir {
             Some(folder) => imperium_ipc::Listener::bind_in(folder),
@@ -161,6 +170,12 @@ async fn run() -> anyhow::Result<()> {
         ),
         _ => None,
     };
+    // The folder was checked when the socket was bound; this says it is still the same folder now
+    // that the token has been written into it.
+    if let Some(ipc) = &ipc {
+        ipc.verify_folder()
+            .context("the socket folder changed while the daemon was starting")?;
+    }
     tracing::info!(%address, protocol = %PROTOCOL_VERSION, "imperium-core listening");
 
     let (stop, _) = watch::channel(false);

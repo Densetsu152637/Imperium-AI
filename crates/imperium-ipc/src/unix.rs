@@ -24,11 +24,23 @@ pub fn peer_pid(stream: &Stream) -> Option<u32> {
         .and_then(|pid| u32::try_from(pid).ok())
 }
 
+/// A chosen socket folder, held open so what was checked is what is used: the descriptor keeps
+/// the folder's inode from being reused, and `(dev, ino)` is compared with what the path names
+/// now ([`Listener::verify_folder`]).
+#[derive(Debug)]
+struct Pinned {
+    folder: PathBuf,
+    dev: u64,
+    ino: u64,
+    _handle: std::fs::File,
+}
+
 /// A listening socket at `<data>/ipc/daemon.sock`. The file is removed when this is dropped.
 #[derive(Debug)]
 pub struct Listener {
     inner: UnixListener,
     path: PathBuf,
+    pinned: Option<Pinned>,
 }
 
 impl Listener {
@@ -42,38 +54,73 @@ impl Listener {
             .create(&directory)?;
         // An existing folder keeps its mode through `create`; make it private regardless.
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
-        Self::bind_socket(&directory)
+        Self::bind_socket(&directory, None)
     }
 
     /// Binds the socket in `folder` itself, a folder the operator chose (`daemon.socket_dir`,
     /// bind-mounted from the host in the server image). Nothing is repaired: an existing folder
-    /// must be a real folder (not a link), owned by this process's user, with no group or other
-    /// permission bits, or it is refused with a message naming what to fix. A missing folder is
-    /// created (mode 0700). Then as [`Listener::bind`].
+    /// must be a real folder (not a link), owned by this process's user, mode 0700 (no group or
+    /// other bits, the owner able to use it), or it is refused with a message naming what to
+    /// fix. A missing folder is created (mode 0700). Then as [`Listener::bind`].
+    ///
+    /// The folder is opened once without following a link and checked through that descriptor
+    /// (`fstat`), not by its path, which another process could swap between a check and the use.
+    /// After the bind the path is compared with the descriptor again; callers repeat that with
+    /// [`Listener::verify_folder`] after writing files beside the socket.
     pub fn bind_in(folder: &Path) -> io::Result<Self> {
-        match std::fs::symlink_metadata(folder) {
-            Ok(metadata) => check_folder(folder, &metadata, effective_uid())?,
+        Self::bind_in_after(folder, &|| {})
+    }
+
+    /// [`Listener::bind_in`] with a hook that runs between the check and the bind (the window a
+    /// swap of the folder would use), for the tests.
+    fn bind_in_after(folder: &Path, between: &dyn Fn()) -> io::Result<Self> {
+        let handle = match open_folder(folder) {
+            Ok(handle) => handle,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 std::fs::DirBuilder::new()
                     .recursive(true)
                     .mode(0o700)
                     .create(folder)?;
-                // Private whatever the umask said, then checked as an existing folder is, so a
-                // link that appeared between the two calls is not trusted either.
-                std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
-                check_folder(folder, &std::fs::symlink_metadata(folder)?, effective_uid())?;
+                let handle = open_folder(folder)?;
+                // Private whatever the umask said, through the descriptor (`fchmod`).
+                handle.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+                handle
             }
             Err(error) => return Err(error),
-        }
-        Self::bind_socket(folder)
+        };
+        let metadata = handle.metadata()?;
+        check_folder(folder, &metadata, effective_uid())?;
+        let pinned = Pinned {
+            folder: folder.to_path_buf(),
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            _handle: handle,
+        };
+        between();
+        pinned.verify()?;
+        Self::bind_socket(folder, Some(pinned))
     }
 
-    fn bind_socket(directory: &Path) -> io::Result<Self> {
+    fn bind_socket(directory: &Path, pinned: Option<Pinned>) -> io::Result<Self> {
         let path = directory.join(SOCKET);
         remove_stale(&path)?;
         let inner = UnixListener::bind(&path)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        Ok(Listener { inner, path })
+        // From here the socket file is this listener's: a refusal below drops it, which removes
+        // the file again.
+        let listener = Listener {
+            inner,
+            path,
+            pinned,
+        };
+        listener.verify_folder()?;
+        std::fs::set_permissions(&listener.path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(listener)
+    }
+
+    /// For a folder chosen with [`Listener::bind_in`]: fails if the path no longer names the
+    /// folder that was checked (it was swapped or replaced by a link). Always fine otherwise.
+    pub fn verify_folder(&self) -> io::Result<()> {
+        self.pinned.as_ref().map_or(Ok(()), Pinned::verify)
     }
 
     /// Where clients connect (a file path), for the endpoint file.
@@ -86,11 +133,52 @@ impl Listener {
     }
 }
 
+impl Pinned {
+    fn verify(&self) -> io::Result<()> {
+        let now = std::fs::symlink_metadata(&self.folder)?;
+        if now.file_type().is_symlink() || now.dev() != self.dev || now.ino() != self.ino {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "the socket folder {} was replaced while the daemon was starting; \
+                     nothing else may change it",
+                    self.folder.display()
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Drop for Listener {
     fn drop(&mut self) {
         // Best effort: the next start also clears a leftover.
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+/// Opens `folder` read-only as a folder without following a link, so the checks that follow
+/// are on the folder opened, whatever the path names afterwards.
+fn open_folder(folder: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(folder)
+        .map_err(|error| match error.raw_os_error() {
+            Some(code) if code == libc::ELOOP || code == libc::EMLINK => io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "the socket folder {} is a symbolic link; use the real folder",
+                    folder.display()
+                ),
+            ),
+            Some(code) if code == libc::ENOTDIR => io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("the socket folder {} is not a folder", folder.display()),
+            ),
+            _ => error,
+        })
 }
 
 /// The user this process runs as.
@@ -124,7 +212,7 @@ fn check_folder(folder: &Path, metadata: &std::fs::Metadata, uid: u32) -> io::Re
         ));
     }
     let mode = metadata.mode() & 0o777;
-    if mode & 0o077 != 0 {
+    if mode & 0o077 != 0 || mode & 0o700 != 0o700 {
         return refuse(format!(
             "the socket folder {} has mode {mode:03o}; it must be 700 (chmod 700)",
             folder.display()
@@ -295,5 +383,53 @@ mod tests {
         let error = check_folder(&folder, &metadata, effective_uid() + 1).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(error.to_string().contains("owned by user"), "{error}");
+    }
+
+    #[test]
+    fn a_folder_swapped_for_a_link_after_the_check_is_caught_and_leaves_no_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("run");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let (moved, target) = (dir.path().join("moved"), elsewhere.clone());
+        let swap = {
+            let folder = folder.clone();
+            move || {
+                std::fs::rename(&folder, &moved).unwrap();
+                std::os::unix::fs::symlink(&target, &folder).unwrap();
+            }
+        };
+        let error = Listener::bind_in_after(&folder, &swap).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("replaced"), "{error}");
+        assert!(!elsewhere.join(SOCKET).exists());
+    }
+
+    #[test]
+    fn a_folder_swapped_after_the_bind_is_caught_by_verify_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("run");
+        let listener = Listener::bind_in(&folder).unwrap();
+        listener.verify_folder().unwrap();
+        std::fs::rename(&folder, dir.path().join("moved")).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        assert!(listener.verify_folder().is_err());
+        // Nothing to compare for the default folder.
+        let default = Listener::bind(dir.path()).unwrap();
+        default.verify_folder().unwrap();
+    }
+
+    #[test]
+    fn a_chosen_folder_the_owner_cannot_use_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("run");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let error = Listener::bind_in(&folder).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("chmod 700"), "{error}");
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 }
