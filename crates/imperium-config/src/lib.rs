@@ -17,6 +17,7 @@ mod cloud_endpoint;
 mod endpoints;
 mod environment;
 mod layers;
+mod limits;
 mod local_models;
 mod marketplaces;
 mod mcp_servers;
@@ -44,6 +45,12 @@ pub use environment::{
 };
 pub use layers::{
     Config, ConfigError, Explained, Layer, Source, load, load_layers, replace_app_layer,
+};
+pub use limits::{
+    Cap, ClassCaps, ClassLimits, Effective, EnvironmentLimits, GroupCaps, GroupLimits, LimitMode,
+    LimitsSettings, LimitsStatus, MIN_CPU_PERCENT, MIN_MEMORY_MB, MIN_PROCESSES, McpLimits,
+    ModelLimits, NamedLimits, WatchdogLimits, physical_memory, ram_for, size as limits_size,
+    status_file as limits_status_file,
 };
 pub use local_models::{
     CACHE_TYPES, CPU_LANE_MAX_WAIT_S, CPU_LANE_SLOTS, ContextLimit, DEFAULT_SLOTS, DraftLaunch,
