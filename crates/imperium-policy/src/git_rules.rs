@@ -10,14 +10,14 @@
 //! `powershell -Command` string is read again in each dialect, `git` options are skipped to the
 //! subcommand, and a `git -c alias.x=…` alias is followed.
 //!
-//! The result only ever makes a call stricter: a push is refused for a subagent, a hook bypass
-//! asks. It never feeds an allow, so a spelling that is read wrongly can ask once too often but
-//! cannot open anything. Where a line cannot be read (an unparseable line, a program named by a
-//! variable, an encoded PowerShell command, a launcher whose words come from elsewhere) the
-//! words of the whole line are looked at instead: `git` and `push` together count as a push, and
-//! a bypass spelling beside `git` as a bypass. As with the rest of the floor this is a guard
-//! against an agent's mistakes, not a boundary: a script or a program that pushes itself is not
-//! seen.
+//! The result only ever makes a call stricter: a push that was read is refused for a subagent, a
+//! push that is only guessed asks, and a hook bypass asks. It never feeds an allow, so a spelling
+//! that is read wrongly can ask once too often but cannot open anything. Where a line cannot be
+//! read (an unparseable or over-long line, a program named by a variable, an encoded PowerShell
+//! command, a launcher whose words come from elsewhere) the words of the whole line are looked at
+//! instead: `git` and `push` together count as a guessed push, and a bypass spelling beside `git`
+//! as a bypass. As with the rest of the floor this is a guard against an agent's mistakes, not a
+//! boundary: a script or a program that pushes itself is not seen.
 
 use crate::rules::reader::{Dialect, analyse, name_of, program_name, unquote};
 
@@ -27,9 +27,14 @@ const MAX_DEPTH: usize = 3;
 /// What a command line does with git that the git rules care about.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GitUse {
-    /// Some command pushes: `git push` in any spelling, `git send-pack`, `git subtree push`,
-    /// `git svn dcommit`, or defines an alias that could.
+    /// Some command, as the reader read it, pushes: `git push` in any spelling, `git
+    /// send-pack`, `git subtree push`, `git svn dcommit`, `gh repo create --push`, or defines
+    /// an alias that could. A subagent's call is refused.
     pub(crate) push: bool,
+    /// A push is guessed but was not read: the words of a line that could not be read name `git`
+    /// beside `push`, an alias is set through the environment, or `gh repo sync` updates a
+    /// remote. A subagent's call asks, in every mode, instead of being refused.
+    pub(crate) may_push: bool,
     /// Some command skips a hook: `--no-verify`, `git commit -n`, or a `core.hooksPath`
     /// override.
     pub(crate) bypasses_hooks: bool,
@@ -57,6 +62,14 @@ fn scan_line(line: &str, depth: usize, found: &mut GitUse) {
         let mut unclear = dialect == Dialect::Posix && !analysis.parseable;
         for part in &analysis.parts {
             unclear |= dialect == Dialect::Posix && part.dynamic;
+            // A program word holding `cmd`'s variables (`%G% push`, `!G! push`) is named only
+            // when the line runs. Looked at in the POSIX reading, whose parts text in single
+            // quotes does not split as `cmd`'s do.
+            unclear |= dialect == Dialect::Posix
+                && part
+                    .core
+                    .first()
+                    .is_some_and(|program| program.contains(['%', '!']));
             unclear |= scan_words(&part.core, depth, found);
             if dialect == Dialect::Cmd {
                 // `cmd` ends a command's name at `,`, `;`, `=` and `/` (`git,push`, `git/push`):
@@ -107,6 +120,11 @@ fn program_of(word: &str) -> String {
         "start",
         "xargs",
         "parallel",
+        "iex",
+        "invoke-expression",
+        "start-process",
+        "saps",
+        "gh",
     ];
     let candidates = [program_name(word), name_of(&word.replace(['"', '^'], ""))];
     for name in &candidates {
@@ -119,15 +137,25 @@ fn program_of(word: &str) -> String {
 }
 
 /// Whether the words launch something the floor could not read (`xargs`, a PowerShell encoded
-/// command, `git` without a subcommand); the whole line's words are then looked at.
+/// command, `git` without a subcommand, launchers nested deeper than is read); the whole line's
+/// words are then looked at.
 fn scan_words(words: &[String], depth: usize, found: &mut GitUse) -> bool {
+    if depth > MAX_DEPTH {
+        // `start start start …` and the like: past this, the words of the line are looked at
+        // instead, which keeps the launchers below from branching without end.
+        return true;
+    }
     let Some(first) = words.first() else {
         return false;
     };
     let name = program_of(first);
     let args = &words[1..];
     match name.as_str() {
-        "git" => git_words(args, depth, found),
+        "git" => git_words(args, depth, &[], found),
+        "gh" => {
+            gh_words(args, found);
+            false
+        }
         // The program files `git-push` and the like.
         other if other.starts_with("git-") => {
             git_subcommand(&other[4..], args, found);
@@ -182,14 +210,31 @@ fn scan_words(words: &[String], depth: usize, found: &mut GitUse) -> bool {
         }
         "call" => scan_words(args, depth + 1, found),
         "start" => {
-            // `start [/switches] ["title"] command ...`.
+            // `cmd`'s `start [/switches] ["title"] command ...`, or PowerShell's alias of
+            // `Start-Process`.
             let rest: Vec<String> = args
                 .iter()
                 .skip_while(|word| word.starts_with('/'))
                 .cloned()
                 .collect();
             let plain = scan_words(&rest, depth + 1, found);
-            plain | scan_words(rest.get(1..).unwrap_or_default(), depth + 1, found)
+            let titled = scan_words(rest.get(1..).unwrap_or_default(), depth + 1, found);
+            let started = start_process_words(args);
+            plain | titled | (!started.is_empty() && scan_words(&started, depth + 1, found))
+        }
+        "start-process" | "saps" => scan_words(&start_process_words(args), depth + 1, found),
+        "iex" | "invoke-expression" => {
+            // PowerShell's `Invoke-Expression [-Command] '<command>'` runs its string.
+            let script: Vec<String> = args
+                .iter()
+                .map(|word| unquote(word))
+                .filter(|word| {
+                    let lower = word.to_ascii_lowercase();
+                    !(lower.len() >= 2 && "-command".starts_with(lower.trim_end_matches(':')))
+                })
+                .collect();
+            scan_line(&script.join(" "), depth + 1, found);
+            false
         }
         // Their commands come from elsewhere; what the reader could read of them is scanned as
         // parts of their own.
@@ -295,11 +340,138 @@ fn powershell_script(args: &[String]) -> Script {
     }
 }
 
-/// Reads `git`'s words: global options skipped, an `-c alias.x=…` followed, then the
-/// subcommand. Whether the line must be looked at as a whole (no subcommand, or an alias that
-/// runs a shell).
-fn git_words(args: &[String], depth: usize, found: &mut GitUse) -> bool {
-    let mut aliases: Vec<(String, String)> = Vec::new();
+/// The command `Start-Process` (or its aliases `start` and `saps`) starts, as words: the program
+/// (`-FilePath` or the first positional word) followed by its arguments (`-ArgumentList` or the
+/// second positional word, a comma list such as `'push','origin'` included). Empty when no
+/// program is named.
+fn start_process_words(args: &[String]) -> Vec<String> {
+    /// Its options that take no value.
+    const SWITCHES: &[&str] = &[
+        "wait",
+        "nonewwindow",
+        "passthru",
+        "loaduserprofile",
+        "usenewenvironment",
+        "whatif",
+        "confirm",
+    ];
+    // One value, with the words a comma list runs on to (`'push', 'origin'`).
+    let value = |at: usize| -> (Vec<String>, usize) {
+        let mut taken = Vec::new();
+        let mut at = at;
+        while let Some(word) = args.get(at) {
+            taken.push(word.clone());
+            at += 1;
+            if !word.ends_with(',') {
+                break;
+            }
+        }
+        (taken, at)
+    };
+    let mut program: Option<String> = None;
+    let mut arguments: Vec<String> = Vec::new();
+    let mut positional = 0;
+    let mut index = 0;
+    while index < args.len() {
+        let lower = unquote(&args[index]).to_ascii_lowercase();
+        let option = lower
+            .strip_prefix('-')
+            .filter(|name| name.starts_with(|c: char| c.is_ascii_alphabetic()));
+        let Some(option) = option else {
+            let (taken, next) = value(index);
+            match positional {
+                0 => program = taken.first().cloned(),
+                1 => arguments.extend(taken),
+                _ => {}
+            }
+            positional += 1;
+            index = next;
+            continue;
+        };
+        let (name, glued) = match option.split_once(':') {
+            Some((name, glued)) => (name, (!glued.is_empty()).then_some(index)),
+            None => (option, None),
+        };
+        let file_path = "filepath".starts_with(name) || name == "path" || name == "pspath";
+        let argument_list = "argumentlist".starts_with(name) || name == "args";
+        if file_path || argument_list {
+            let (taken, next) = match glued {
+                // `-FilePath:git`: the value is the rest of the word.
+                Some(at) => {
+                    let word = &args[at];
+                    let rest = word.split_once(':').map_or("", |(_, rest)| rest);
+                    (vec![rest.to_string()], at + 1)
+                }
+                None => value(index + 1),
+            };
+            if file_path {
+                program = taken.first().cloned();
+            } else {
+                arguments.extend(taken);
+            }
+            index = next;
+        } else if glued.is_some()
+            || (name.len() >= 2 && SWITCHES.iter().any(|switch| switch.starts_with(name)))
+        {
+            index += 1;
+        } else {
+            index += 2;
+        }
+    }
+    let Some(program) = program else {
+        return Vec::new();
+    };
+    let mut words = vec![unquote(&program)];
+    for argument in &arguments {
+        let plain = unquote(argument);
+        let plain = plain.trim_start_matches("@(").trim_end_matches(')');
+        words.extend(
+            plain
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|word| !word.is_empty())
+                .map(unquote),
+        );
+    }
+    words
+}
+
+/// The GitHub CLI: `gh repo create … --push` pushes the new repository; `gh repo sync` updates a
+/// remote branch from another, which is not read further and asks.
+fn gh_words(args: &[String], found: &mut GitUse) {
+    let words: Vec<String> = args
+        .iter()
+        .map(|word| unquote(word).to_ascii_lowercase())
+        .collect();
+    let mut commands = words.iter().filter(|word| !word.starts_with('-'));
+    match (
+        commands.next().map(String::as_str),
+        commands.next().map(String::as_str),
+    ) {
+        (Some("repo"), Some("create"))
+            if words
+                .iter()
+                .any(|word| word == "--push" || word == "--push=true") =>
+        {
+            found.push = true;
+        }
+        (Some("repo"), Some("sync")) => found.may_push = true,
+        _ => {}
+    }
+}
+
+/// Reads `git`'s words: global options skipped, an `-c alias.x=…` followed (with the aliases
+/// `inherited` from the command an alias expanded from), then the subcommand. Whether the line
+/// must be looked at as a whole (no subcommand, or aliases nested deeper than is read).
+fn git_words(
+    args: &[String],
+    depth: usize,
+    inherited: &[(String, String)],
+    found: &mut GitUse,
+) -> bool {
+    if depth > MAX_DEPTH {
+        return true;
+    }
+    let mut aliases: Vec<(String, String)> = inherited.to_vec();
     let mut index = 0;
     while let Some(word) = args.get(index) {
         let word = unquote(word);
@@ -319,14 +491,17 @@ fn git_words(args: &[String], depth: usize, found: &mut GitUse) -> bool {
                 }
                 index += 2;
             }
-            "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
-            | "--super-prefix" | "--attr-source" => index += 2,
+            "--config-env" => {
+                if let Some(setting) = args.get(index + 1) {
+                    config_env(&unquote(setting), found);
+                }
+                index += 2;
+            }
+            "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
+            | "--attr-source" => index += 2,
             word if word.starts_with('-') => {
-                if word
-                    .to_ascii_lowercase()
-                    .starts_with("--config-env=core.hookspath")
-                {
-                    found.bypasses_hooks = true;
+                if let Some(setting) = word.strip_prefix("--config-env=") {
+                    config_env(setting, found);
                 }
                 index += 1;
             }
@@ -337,28 +512,51 @@ fn git_words(args: &[String], depth: usize, found: &mut GitUse) -> bool {
         // `xargs git` and the like: the subcommand comes from elsewhere.
         return true;
     };
-    let subcommand = unquote(subcommand);
+    let subcommand = unquote(subcommand).to_ascii_lowercase();
     let rest = &args[index + 1..];
-    if let Some((_, value)) = aliases
-        .iter()
-        .find(|(name, _)| *name == subcommand.to_ascii_lowercase())
-    {
-        // An alias that starts with `!` runs a shell command; otherwise it names a git command
-        // with arguments of its own.
+    // The last definition of a name is the one git uses.
+    if let Some((_, value)) = aliases.iter().rev().find(|(name, _)| *name == subcommand) {
+        // An alias that starts with `!` runs a shell command; otherwise it is git's words again,
+        // global options included (`-c alias.p='--no-pager push'`).
         if let Some(command) = value.trim().strip_prefix('!') {
             let line = format!("{command} {}", rest.join(" "));
             scan_line(&line, depth + 1, found);
-        } else {
-            let mut expanded: Vec<String> = value.split_whitespace().map(str::to_string).collect();
-            expanded.extend(rest.iter().cloned());
-            if let Some((first, tail)) = expanded.split_first() {
-                git_subcommand(&unquote(first), tail, found);
-            }
+            return false;
         }
-        return false;
+        let mut expanded: Vec<String> = value.split_whitespace().map(str::to_string).collect();
+        expanded.extend(rest.iter().cloned());
+        // git does not expand an alias inside itself.
+        let others: Vec<(String, String)> = aliases
+            .iter()
+            .filter(|(name, _)| *name != subcommand)
+            .cloned()
+            .collect();
+        return git_words(&expanded, depth + 1, &others, found);
     }
     git_subcommand(&subcommand, rest, found);
     false
+}
+
+/// A `--config-env=<name>=<variable>` setting: its value comes from the environment, so a
+/// `core.hooksPath` override is a bypass and an alias could push.
+fn config_env(setting: &str, found: &mut GitUse) {
+    let lower = setting.to_ascii_lowercase();
+    if lower.starts_with("core.hookspath") {
+        found.bypasses_hooks = true;
+    }
+    if lower.starts_with("alias.") {
+        found.push = true;
+    }
+}
+
+/// Whether an alias's value (`git config alias.p <value>`) could push: it names `push`,
+/// `send-pack` or `http-push`, or runs a shell (`!…`).
+fn alias_could_push(value: &str) -> bool {
+    let value = value.trim().to_ascii_lowercase();
+    value.starts_with('!')
+        || value
+            .split_whitespace()
+            .any(|word| matches!(word, "push" | "send-pack" | "http-push"))
 }
 
 /// A git subcommand with its arguments: whether it pushes or skips a hook.
@@ -388,11 +586,9 @@ fn git_subcommand(subcommand: &str, rest: &[String], found: &mut GitUse) {
             if let Some(at) = words
                 .iter()
                 .position(|word| word.to_ascii_lowercase().starts_with("alias."))
+                && alias_could_push(&words[at + 1..].join(" "))
             {
-                let value = words[at + 1..].join(" ").to_ascii_lowercase();
-                if value.starts_with('!') || value.split_whitespace().any(|word| word == "push") {
-                    found.push = true;
-                }
+                found.push = true;
             }
         }
         _ => {}
@@ -402,14 +598,15 @@ fn git_subcommand(subcommand: &str, rest: &[String], found: &mut GitUse) {
     }
 }
 
-/// `--no-verify` (also abbreviated, as git accepts it) on `commit`, `push`, `merge`, `am` and
-/// `rebase`, and `-n` on `commit` and `am`, where it means the same. The word after an option
-/// that takes a value (`-m -n`, `--message -n`) is that value, not an option.
+/// `--no-verify` (also abbreviated, as git accepts it) on `commit`, `push`, `merge`, `pull`, `am`
+/// and `rebase`, and `-n` on `commit` and `am`, where it means the same (on `pull` `-n` is
+/// `--no-stat`). The word after an option that takes a value (`-m -n`, `--message -n`) is that
+/// value, not an option.
 fn skips_hook(subcommand: &str, words: &[String]) -> bool {
     let value_letters: &[char] = match subcommand {
         "commit" => &['m', 'F', 'C', 'c', 't', 'u', 'S'],
         "am" => &['p', 'C'],
-        "push" | "merge" | "rebase" => &[],
+        "push" | "merge" | "pull" | "rebase" => &[],
         _ => return false,
     };
     let short_n = matches!(subcommand, "commit" | "am");
@@ -468,7 +665,8 @@ fn short_cluster_has_n(word: &str, value_letters: &[char]) -> bool {
 /// `core.hooksPath` override (`-c`, `--config-env`, `git config`, `GIT_CONFIG_*` and
 /// `GIT_CONFIG_PARAMETERS` in the environment) and an alias set through the environment. The
 /// line is looked at with its quotes, escapes and `^` removed, so `core.hooks""Path` is read as
-/// it runs. A false alarm (a command that merely names the setting beside `git`) only asks.
+/// it runs. A false alarm (a command that merely names the setting beside `git`) only asks; a
+/// line that is one `git config` read (`git config --get core.hooksPath`) does not.
 fn config_spellings(line: &str, found: &mut GitUse) {
     let flat: String = line
         .chars()
@@ -478,16 +676,71 @@ fn config_spellings(line: &str, found: &mut GitUse) {
     if !flat.contains("git") {
         return;
     }
-    if flat.contains("hookspath") || flat.contains("core.hook") {
+    if (flat.contains("hookspath") || flat.contains("core.hook")) && !single_config_read(line) {
         found.bypasses_hooks = true;
     }
     if flat.contains("git_config") && flat.contains("alias.") {
-        found.push = true;
+        found.may_push = true;
     }
 }
 
-/// The words of a line that could not be read, as they stand: `git` beside `push` is a push,
-/// and a bypass spelling beside `git` a bypass (`commit` with a `-n` option included).
+/// Whether `line` is one `git config` command, read alike in both dialects, that only reads a
+/// setting (`--get`, `--get-all`, `--get-regexp`, `--list`, `get`, `list`) and changes none:
+/// naming `core.hooksPath` there overrides nothing.
+fn single_config_read(line: &str) -> bool {
+    const READS: &[&str] = &[
+        "--get",
+        "--get-all",
+        "--get-regexp",
+        "--get-urlmatch",
+        "--list",
+        "-l",
+    ];
+    const WRITES: &[&str] = &[
+        "--add",
+        "--unset",
+        "--unset-all",
+        "--replace-all",
+        "--rename-section",
+        "--remove-section",
+        "--edit",
+        "-e",
+        "set",
+        "unset",
+        "edit",
+        "rename-section",
+        "remove-section",
+    ];
+    [Dialect::Posix, Dialect::Cmd].into_iter().all(|dialect| {
+        let analysis = analyse(line, dialect);
+        let [part] = analysis.parts.as_slice() else {
+            return false;
+        };
+        let written = part.text.split_whitespace().next().map(program_of);
+        if !analysis.parseable
+            || part.dynamic
+            || !part.assigned.is_empty()
+            || written.as_deref() != Some("git")
+            || part.core.len() < 3
+            || program_of(&part.core[0]) != "git"
+            || unquote(&part.core[1]) != "config"
+        {
+            return false;
+        }
+        let words: Vec<String> = part.core[2..]
+            .iter()
+            .map(|word| unquote(word).to_ascii_lowercase())
+            .collect();
+        let first_command = words.iter().find(|word| !word.starts_with('-'));
+        let reads = words.iter().any(|word| READS.contains(&word.as_str()))
+            || matches!(first_command.map(String::as_str), Some("get" | "list"));
+        reads && !words.iter().any(|word| WRITES.contains(&word.as_str()))
+    })
+}
+
+/// The words of a line that could not be read, as they stand: `git` beside `push` is a guessed
+/// push (it asks, it is not refused), and a bypass spelling beside `git` a bypass (`commit` with
+/// a `-n` option included).
 fn words_of_line(line: &str, found: &mut GitUse) {
     let flat: String = line
         .chars()
@@ -502,7 +755,7 @@ fn words_of_line(line: &str, found: &mut GitUse) {
         return;
     }
     if words.contains(&"push") {
-        found.push = true;
+        found.may_push = true;
     }
     let commit = words.contains(&"commit") || words.contains(&"am");
     if words.iter().any(|word| {
@@ -518,8 +771,21 @@ fn words_of_line(line: &str, found: &mut GitUse) {
 mod tests {
     use super::*;
 
+    /// A push the reader read: refused for a subagent.
     fn pushes(line: &str) -> bool {
         scan(line).push
+    }
+
+    /// A push only guessed from the words: asks for a subagent.
+    fn guessed(line: &str) -> bool {
+        let found = scan(line);
+        found.may_push && !found.push
+    }
+
+    /// Either.
+    fn any_push(line: &str) -> bool {
+        let found = scan(line);
+        found.push || found.may_push
     }
 
     fn bypasses(line: &str) -> bool {
@@ -574,7 +840,6 @@ mod tests {
             "x=$(git push)",
             "find . -maxdepth 0 -exec git push \\;",
             "xargs git push",
-            "echo push | xargs git",
             "wsl git push",
             "wsl -d Ubuntu -e git push",
             "start /b git push",
@@ -601,18 +866,29 @@ mod tests {
             "git config --global alias.p 'push origin'",
             "git config alias.up '!git push'",
             "git config alias.up '!sh -c something'",
-            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p",
+            // Global options in the alias, and an alias naming another.
+            "git -c \"alias.p=--no-pager push\" p",
+            "git -c alias.p='-C dir push' p origin",
+            "git -c alias.a=b -c alias.b=push a",
+            // Defined from the environment: the value is not known.
+            "git --config-env=alias.p=P p",
+            "git --config-env alias.p=P status",
+            "git config alias.s send-pack",
+            "git config alias.h 'http-push x'",
         ] {
             assert!(pushes(line), "{line}");
         }
-        // An alias that does not push, and a config read.
+        // An alias that does not push, one that names itself, and a config read.
         for line in [
             "git -c alias.st=status st",
+            "git -c alias.p=p p",
             "git config alias.st status",
             "git config --get alias.p",
         ] {
-            assert!(!pushes(line), "{line}");
+            assert!(!any_push(line), "{line}");
         }
+        assert!(bypasses("git -c alias.c='--no-pager commit -n' c"));
+        assert!(bypasses("git --config-env=core.hooksPath=HOOKS commit"));
     }
 
     #[test]
@@ -640,13 +916,110 @@ mod tests {
 
     #[test]
     fn a_line_that_cannot_be_read_is_looked_at_as_words() {
-        // A program built by the shell, beside `push`; an unparseable line.
-        assert!(pushes("$GIT push"));
-        assert!(pushes("git push \"unclosed"));
-        assert!(pushes("\"$(command -v git)\" push"));
-        assert!(pushes("g=git; $g push"));
-        assert!(!pushes("$GIT status"));
-        assert!(!pushes("echo hello world"));
+        // A program built by the shell, beside `push`; a launcher whose words come from
+        // elsewhere: only guessed, so a subagent is asked rather than refused.
+        for line in [
+            "$GIT push",
+            "\"$(command -v git)\" push",
+            "g=git; $g push",
+            "echo push | xargs git",
+        ] {
+            assert!(guessed(line), "{line}");
+        }
+        // An unparseable line: the part the reader could read may name the push itself.
+        assert!(any_push("git push \"unclosed"));
+        for line in ["$GIT status", "echo hello world"] {
+            assert!(!any_push(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_program_named_by_a_cmd_variable_is_looked_at_as_words() {
+        for line in ["%GIT% push", "!GIT! push", "set G=git& %G% push"] {
+            assert!(guessed(line), "{line}");
+        }
+        assert!(bypasses("%GIT% commit --no-verify"));
+        assert!(!any_push("%GIT% status"));
+    }
+
+    #[test]
+    fn a_push_only_guessed_from_words_is_not_taken_as_read() {
+        for line in [
+            // ANSI-C quoting makes the line unparseable; the message names `push`.
+            "git commit -m $'fix push\\n'",
+            // Names the settings an alias could be defined through.
+            r#"rg -n "GIT_CONFIG|alias\." src"#,
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p",
+        ] {
+            assert!(guessed(line), "{line}");
+        }
+        // A line over the reader's limit is not read past it.
+        let long = format!("git commit -m '{}' && git push", "x".repeat(10_000));
+        assert!(guessed(&long));
+    }
+
+    #[test]
+    fn a_long_chain_of_launchers_is_read_quickly() {
+        for launcher in ["start ", "call ", "start /b "] {
+            let line = format!("{}git push", launcher.repeat(200));
+            let started = std::time::Instant::now();
+            let found = scan(&line);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "{launcher}"
+            );
+            assert!(found.push || found.may_push, "{launcher}");
+        }
+        let line = format!("{}git status", "start ".repeat(200));
+        assert_eq!(scan(&line), GitUse::default());
+    }
+
+    #[test]
+    fn powershell_runs_its_strings_and_started_processes() {
+        for line in [
+            "iex 'git push'",
+            "Invoke-Expression 'git push origin main'",
+            "Invoke-Expression -Command 'git push'",
+            "powershell -Command \"iex 'git push'\"",
+            "pwsh -c \"Invoke-Expression -Command 'git push origin'\"",
+            "Start-Process git -ArgumentList 'push','origin'",
+            "Start-Process git -ArgumentList 'push', 'origin'",
+            "Start-Process -FilePath git -ArgumentList push -Wait",
+            "Start-Process -Wait -NoNewWindow git 'push origin'",
+            "saps git push",
+            "powershell -Command \"Start-Process git -ArgumentList 'push'\"",
+            "powershell -Command \"start git -ArgumentList 'push','origin'\"",
+        ] {
+            assert!(pushes(line), "{line}");
+        }
+        for line in [
+            "iex 'git status'",
+            "Start-Process git -ArgumentList 'status'",
+            "Start-Process notepad",
+        ] {
+            assert!(!any_push(line), "{line}");
+        }
+        assert!(bypasses("iex 'git commit --no-verify -m x'"));
+        assert!(bypasses(
+            "Start-Process git -ArgumentList 'commit','--no-verify'"
+        ));
+    }
+
+    #[test]
+    fn the_github_cli_pushes_with_repo_create_and_asks_with_repo_sync() {
+        for line in [
+            "gh repo create my-repo --public --source=. --push",
+            "gh repo create --private --source . --remote origin --push",
+            "gh.exe repo create x --source=. --push",
+        ] {
+            assert!(pushes(line), "{line}");
+        }
+        for line in ["gh repo sync", "gh repo sync owner/fork --branch main"] {
+            assert!(guessed(line), "{line}");
+        }
+        for line in ["gh repo create x --public", "gh pr list", "gh repo view"] {
+            assert!(!any_push(line), "{line}");
+        }
     }
 
     #[test]
@@ -668,6 +1041,8 @@ mod tests {
             "git am --no-verify x.patch",
             "git am -n x.patch",
             "git rebase --no-verify main",
+            "git pull --no-verify",
+            "git pull --rebase --no-verify origin main",
             "git -c core.hooksPath=x commit",
             "git -c core.hookspath=/dev/null commit -m x",
             "git -c CORE.HOOKSPATH=x commit",
@@ -710,6 +1085,8 @@ mod tests {
             "git push --dry-run",
             "git merge -n topic",
             "git rebase -n main",
+            "git pull -n",
+            "git pull --no-verify-signatures",
             "git status -n",
             "git -c user.name=x commit -m x",
             "git config user.name x",
@@ -723,6 +1100,28 @@ mod tests {
     }
 
     #[test]
+    fn reading_the_hooks_path_alone_does_not_ask() {
+        for line in [
+            "git config --get core.hooksPath",
+            "git config --global --get core.hooksPath",
+            "git config get core.hooksPath",
+            "git config --list",
+        ] {
+            assert!(!bypasses(line), "{line}");
+        }
+        for line in [
+            "git config --get core.hooksPath && git -c core.hooksPath=x commit",
+            "git config --get core.hooksPath; git commit -m x",
+            "git config --unset core.hooksPath",
+            "git config core.hooksPath x",
+            "env GIT_CONFIG_PARAMETERS=x git config --get core.hooksPath",
+            "git -c core.hooksPath=x config --get core.hooksPath",
+        ] {
+            assert!(bypasses(line), "{line}");
+        }
+    }
+
+    #[test]
     fn a_line_nested_deeper_than_is_read_is_looked_at_as_words() {
         let nest = |inner: &str| {
             let mut line = inner.to_string();
@@ -732,7 +1131,7 @@ mod tests {
             line
         };
         let line = nest("git push");
-        assert!(pushes(&line), "{line}");
+        assert!(any_push(&line), "{line}");
         let line = nest("git commit --no-verify");
         assert!(bypasses(&line), "{line}");
     }

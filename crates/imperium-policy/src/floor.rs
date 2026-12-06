@@ -1721,7 +1721,9 @@ mod tests {
 
     #[test]
     fn changing_trusted_projects_is_refused_in_every_mode() {
-        use crate::permissions::{CallKind, Decision, Permissions, Refusal, SharedRules, Target};
+        use crate::permissions::{
+            CallKind, Caller, Decision, Permissions, Refusal, SharedRules, Target,
+        };
         use imperium_api::PermissionMode;
         let refused = [
             "imperium config set mcp.trusted_projects '[\"/tmp/x\"]'",
@@ -1765,6 +1767,7 @@ mod tests {
             for line in refused {
                 assert!(command_refused(line), "{line}");
                 let judged = permissions.judge(
+                    Caller::ROOT,
                     "run_command",
                     &Target::Command(line.to_string()),
                     CallKind::Execute,

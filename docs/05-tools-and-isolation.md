@@ -1251,38 +1251,65 @@ instructions. They are read from the command line with the same command-line rea
 `Bash(...)` rules ([08](08-agent-policy.md#git-rules-the-pack-relies-on)), so a wrapper, a shell
 string or a global option does not hide them.
 
-- **A subagent never pushes.** A subagent's `git push` (and `git send-pack`, `git subtree push`,
-  `git svn dcommit`) is **refused** in every permission mode, plan mode included, whatever an
-  allow rule says, with a reason that points at the root agent: the subagent commits in its
-  worktree and the root publishes. `permissions.subagent_push = "ask"` (a user setting, `deny`
-  by default, [10](10-configuration.md#implemented-settings)) relaxes it to a question that is
+- **A subagent never pushes.** A subagent's `git push` (and `git send-pack`, `git http-push`,
+  `git subtree push`, `git svn dcommit`, `gh repo create … --push`) is **refused** in every
+  permission mode, plan mode included, whatever an allow rule says, with a reason that points at
+  the root agent: the subagent commits in its worktree and the root publishes. Only a push the
+  reader actually read is refused; a push only guessed from the words of a line it could not read
+  (below), an alias set through `GIT_CONFIG_*`, and `gh repo sync` **ask** instead, every time
+  and in every mode. `permissions.subagent_push = "ask"` (a user setting, `deny` by default,
+  [10](10-configuration.md#implemented-settings)) relaxes the refusal to a question that is
   asked every time, in every mode that asks at all, and is not lifted by "allow for this
   session". A deny rule still denies. The root agent is not affected, and neither is an auto-fix
   session, which is a root session and keeps its own push setting (`github.autofix.push`). The
-  engine tells the floor who is calling (`Permissions::judge_as`): an agent that cannot delegate
-  is a subagent. An environment's configuration file cannot set the key.
+  engine tells the floor who is calling (`Permissions::judge` takes the caller): an agent that
+  cannot delegate is a subagent. An environment's configuration file cannot set the key.
 - **Skipping a hook asks, for every agent.** `--no-verify` (or an abbreviation of it) on
-  `commit`, `push`, `merge`, `am` and `rebase`, `-n` on `commit` and `am` (`-nm`, `-an`), and any
-  `core.hooksPath` override (`git -c core.hooksPath=…`, `--config-env`, `git config
-  core.hooksPath`, `GIT_CONFIG_*` and `GIT_CONFIG_PARAMETERS` in the environment) ask every time,
-  in every mode, like the rest of the floor. A force push keeps asking as before.
+  `commit`, `push`, `merge`, `pull`, `am` and `rebase`, `-n` on `commit` and `am` (`-nm`, `-an`;
+  on `pull` `-n` is `--no-stat` and does not count), and any `core.hooksPath` override (`git -c
+  core.hooksPath=…`, `--config-env`, `git config core.hooksPath`, `GIT_CONFIG_*` and
+  `GIT_CONFIG_PARAMETERS` in the environment) ask every time, in every mode, like the rest of the
+  floor. A line that is one `git config` read of the setting (`git config --get
+  core.hooksPath`) does not ask. A force push keeps asking as before.
+
+These rules port two of the git rules the agent policy's own hooks enforce, and differ from them
+on purpose. Skipping a hook asks rather than being denied, so the user can still allow a commit
+the hook cannot run for. The hooks' other git rules are intentionally not ported: `push --mirror`
+(denied there), a push that deletes a remote ref (asked there), and rewriting history that is
+already pushed (`commit --amend`, `rebase`, `reset` or `filter-branch` on a pushed commit,
+denied there), which needs the repository's state rather than the command line. A force push
+already asks through the floor.
 
 What is read: global options before the subcommand (`git -C dir push`, `git --git-dir=… push`,
 `git -c k=v push`); wrappers (`env`, `sudo`, `nice`, `timeout`, `time`, `command`, `exec`,
 `nohup`); `sh -c`, `eval`, `env -S`; `cmd /c` and `powershell -Command` (read again in the
-reader's `cmd` and POSIX dialects, `cmd`'s `git,push` and `git/push` included); `wsl`, `start`,
-`call`, `su -c`; `xargs`, `find -exec`; `git-push` program names; and aliases, both
-`git -c alias.p=push p` (also an alias that runs a shell with `!`) and `git config alias.p push`
-(which a subagent may not define for a push or a shell). A line the reader cannot take apart (an
-unclosed quote, a program built by the shell, an encoded PowerShell command, `xargs git`) is
-looked at as words: `git` beside `push` counts as a push, a bypass spelling beside `git` as a
-bypass. Nothing here ever feeds an allow: a spelling read wrongly can only ask or refuse once too
-often. Expected false alarms: a subagent's command line that cannot be read and names `push`
-beside `git` (a commit message in an unclosed quote), and a command that merely names
-`core.hooksPath` beside `git`. Not seen, like the rest of the floor: a script or program that
-pushes itself (`python -c "…"`, a `Makefile` target), `gh` commands that push, a flag held in a
-shell variable (`git commit $FLAGS`), and an alias a program other than `git config` or `-c`
-defines. The isolation tiers, not the floor, are what confine such a subagent.
+reader's `cmd` and POSIX dialects, `cmd`'s `git,push` and `git/push` included); PowerShell's
+`iex` / `Invoke-Expression '…'` and `Start-Process git -ArgumentList …` (and its aliases
+`start` and `saps`); `wsl`, `start`, `call`, `su -c`; `xargs`, `find -exec`; `git-push`
+program names; and aliases: `git -c alias.p=push p`, expanded as git expands it (global options
+in the alias, `-c alias.p='--no-pager push'`, and one alias naming another, are read; an alias
+that runs a shell with `!` is read as that shell line), and the definitions `git config alias.p
+…` and `git --config-env=alias.p=…`, which count as a push when the value names `push`,
+`send-pack` or `http-push`, runs a shell (`!…`), or comes from the environment. Launchers nested
+past three levels (`start start start …`) are not followed further. A line the reader cannot
+take apart (an unclosed quote, a program built by the shell or named by a `cmd` variable such
+as `%G% push` or `!G!`, an encoded PowerShell command, `xargs git`, a line nested too deep) is
+looked at as words: `git` beside `push` counts as a guessed push, which asks, and a bypass
+spelling beside `git` as a bypass. Nothing here ever feeds an allow: a spelling read wrongly can
+only ask or refuse once too often.
+
+Expected false alarms, each of which asks a subagent rather than refusing it: a command line the
+reader cannot take apart that names `push` beside `git`, such as a commit message in ANSI-C
+quoting (`git commit -m $'fix push\n'`), one using `${NAME:-default}` or any `${…}` other than a
+plain `${NAME}`, an unclosed quote, or a line over 10,000 characters (read only up to the
+limit); and a command that merely names `GIT_CONFIG` beside `alias.` (`rg -n
+"GIT_CONFIG|alias\." src`). A command that merely names `core.hooksPath` beside `git`, other
+than a lone `git config` read, asks for every agent. Not seen, like the rest of the floor: a
+script or program that pushes itself (`python -c "…"`, a `Makefile` target), a push through the
+GitHub API (`gh api`, `gh pr merge`), a flag held in a shell
+variable (`git commit $FLAGS`), an alias a program other than `git config`, `-c` or
+`--config-env` defines (an edited `.gitconfig`), and a remote's own hooks. The isolation tiers,
+not the floor, are what confine such a subagent.
 
 ### Auto mode (implemented)
 

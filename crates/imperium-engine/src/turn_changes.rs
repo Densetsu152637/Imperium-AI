@@ -23,7 +23,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use imperium_policy::permissions::{CallKind, Decision};
+use imperium_policy::permissions::{CallKind, Caller, Decision};
 use imperium_tools::Workspace;
 
 use crate::checkpoints::ChangeScan;
@@ -326,7 +326,8 @@ impl ChangeSource for SessionChanges {
     }
 }
 
-/// Whether the agent could read `path` through its tools right now.
+/// Whether the agent could read `path` through its tools right now. The change set is the root
+/// turn's, so the root agent's reading is the one asked about.
 fn readable(workspace: &Workspace, path: &Path) -> bool {
     let text = path.to_string_lossy();
     if workspace.resolve(&text).is_err() {
@@ -336,7 +337,7 @@ fn readable(workspace: &Workspace, path: &Path) -> bool {
     matches!(
         workspace
             .permissions()
-            .judge("read_file", &target, CallKind::Read, None)
+            .judge(Caller::ROOT, "read_file", &target, CallKind::Read, None)
             .decision,
         Decision::Run
     )

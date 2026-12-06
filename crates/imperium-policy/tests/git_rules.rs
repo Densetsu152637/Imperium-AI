@@ -1,7 +1,8 @@
 //! The git rules of the floor, through the decision a caller gets: a subagent's `git push` is
-//! refused in every permission mode (and asks every time when the user relaxed it), a command
-//! that skips a hook asks for every agent, and a force push keeps asking. Each spelling the
-//! rules must read (options before the subcommand, wrappers, shells, aliases) is tried.
+//! refused in every permission mode (and asks every time when the user relaxed it), a push only
+//! guessed from the words of a line that could not be read asks, a command that skips a hook
+//! asks for every agent, and a force push keeps asking. Each spelling the rules must read
+//! (options before the subcommand, wrappers, shells, aliases) is tried.
 
 use imperium_api::{PermissionMode, PermissionRule, RuleAction, SubagentPush};
 use imperium_policy::permissions::{
@@ -44,9 +45,24 @@ const PUSHES: &[&str] = &[
     "git status; git push",
     "(git push)",
     "xargs git push",
+    "git-push",
+    "iex 'git push'",
+    "Start-Process git -ArgumentList 'push','origin'",
+    "gh repo create x --source=. --push",
+    "git -c \"alias.p=--no-pager push\" p",
+    "git --config-env=alias.p=P p",
+];
+
+/// A push the reader could not read but the words of the line suggest: a subagent is asked,
+/// every time and in every mode, instead of refused.
+const GUESSED_PUSHES: &[&str] = &[
     "echo push | xargs git",
     "$GIT push",
-    "git-push",
+    "%GIT% push",
+    "git commit -m $'fix push\\n'",
+    r#"rg -n "GIT_CONFIG|alias\." src"#,
+    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p",
+    "gh repo sync",
 ];
 
 /// A push that already asks today (it rewrites history), for every agent.
@@ -68,6 +84,7 @@ const BYPASSES: &[&str] = &[
     "git merge --no-verify topic",
     "git am --no-verify x.patch",
     "git rebase --no-verify main",
+    "git pull --no-verify",
     "git -c core.hooksPath=x commit -m x",
     "git -c core.hookspath=/dev/null commit",
     "git config core.hooksPath /tmp/hooks",
@@ -92,6 +109,8 @@ const PLAIN: &[&str] = &[
     "git log --oneline",
     "git fetch origin",
     "git pull",
+    "git pull -n",
+    "git config --get core.hooksPath",
     "git stash push -m x",
     "echo git push",
     "cargo test",
@@ -102,7 +121,7 @@ fn permissions(mode: PermissionMode, rules: Vec<PermissionRule>) -> Permissions 
 }
 
 fn judge(permissions: &Permissions, caller: Caller, line: &str) -> Judgement {
-    permissions.judge_as(
+    permissions.judge(
         caller,
         "run_command",
         &Target::Command(line.into()),
@@ -135,6 +154,27 @@ fn a_subagents_push_is_refused_in_every_mode_whatever_the_rules_say() {
                     "{mode}: {line}"
                 );
                 assert!(judged.floored, "{mode}: {line}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_push_only_guessed_asks_a_subagent_every_time_in_every_mode() {
+    for mode in PermissionMode::ALL {
+        for rules in [Vec::new(), allow_everything()] {
+            let permissions = permissions(mode, rules);
+            for caller in [SUBAGENT, SUBAGENT_ASKING] {
+                for line in GUESSED_PUSHES {
+                    let judged = judge(&permissions, caller, line);
+                    let expected = if mode == PermissionMode::Plan {
+                        Decision::Refuse(Refusal::Plan)
+                    } else {
+                        Decision::Ask { sticky: false }
+                    };
+                    assert_eq!(judged.decision, expected, "{mode} {caller:?}: {line}");
+                    assert!(judged.floored, "{mode} {caller:?}: {line}");
+                }
             }
         }
     }
@@ -185,9 +225,13 @@ fn a_deny_rule_still_denies_a_subagents_push_with_the_override() {
 fn the_root_agents_push_is_not_held_to_it() {
     let full = permissions(PermissionMode::Full, Vec::new());
     // Not what the floor already asks about for other reasons (`sudo`, a program the shell
-    // builds, an alias that runs a shell).
+    // builds, an alias that runs a shell, PowerShell's `iex` and `Start-Process`).
     let plain = |line: &&&str| {
-        !line.contains("sudo") && !line.starts_with('$') && !line.contains("alias.up")
+        !line.contains("sudo")
+            && !line.starts_with('$')
+            && !line.contains("alias.up")
+            && !line.starts_with("iex")
+            && !line.starts_with("Start-Process")
     };
     for line in PUSHES.iter().filter(plain) {
         let judged = judge(&full, Caller::ROOT, line);
@@ -201,11 +245,9 @@ fn the_root_agents_push_is_not_held_to_it() {
     ] {
         assert_eq!(judge(&default, Caller::ROOT, line).decision, Decision::Run);
     }
-    // `judge` is the root's call.
-    let target = Target::Command("git push".into());
+    // A push only guessed is not held against the root agent either.
     assert_eq!(
-        full.judge("run_command", &target, CallKind::Execute, None)
-            .decision,
+        judge(&full, Caller::ROOT, "gh repo sync").decision,
         Decision::Run
     );
 }
@@ -317,10 +359,10 @@ fn other_commands_are_left_as_they_were() {
 #[test]
 fn a_subagents_other_calls_are_not_touched() {
     let permissions = permissions(PermissionMode::Full, Vec::new());
-    let read = permissions.judge_as(SUBAGENT, "read_file", &Target::Other, CallKind::Read, None);
+    let read = permissions.judge(SUBAGENT, "read_file", &Target::Other, CallKind::Read, None);
     assert_eq!(read.decision, Decision::Run);
     // Only a command is read for a push: the same words as a path or a tool's argument are not.
-    let edit = permissions.judge_as(
+    let edit = permissions.judge(
         SUBAGENT,
         "write_file",
         &Target::Path {

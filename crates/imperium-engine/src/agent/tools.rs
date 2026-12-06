@@ -655,7 +655,7 @@ impl Agent {
         };
         let Judgement {
             decision, floored, ..
-        } = self.workspace.permissions().judge_as(
+        } = self.workspace.permissions().judge(
             self.caller(),
             rule_tool,
             &target,
@@ -1181,7 +1181,7 @@ impl Agent {
         } = self
             .workspace
             .permissions()
-            .judge_as(self.caller(), tool, &target, kind, None);
+            .judge(self.caller(), tool, &target, kind, None);
         if let Decision::Refuse(why) = decision {
             return finish(false, refused(why, &summary));
         }

@@ -172,7 +172,7 @@ impl Permissions {
         }
     }
 
-    /// Who makes a call, for [`Self::judge_as`]: the root agent, or a subagent held to this
+    /// Who makes a call, for [`Self::judge`]: the root agent, or a subagent held to this
     /// session's `permissions.subagent_push`.
     pub fn caller(&self, subagent: bool) -> Caller {
         if subagent {
@@ -228,26 +228,18 @@ impl Permissions {
         self.mode.get()
     }
 
-    /// Judges a call to `tool` on `target` of kind `kind`: what the rules say, whether the
-    /// safety floor covers it, and what the mode then makes of both ([`decide_call`]). The floor
-    /// is [`safety_floor`] of the call unless the caller knows better and gives `floor_override`
-    /// (a provider tool that asks every time is a floored call). The call is the root agent's;
-    /// for a subagent's use [`Self::judge_as`].
+    /// Judges a call `caller` makes to `tool` on `target` of kind `kind`: what the rules say,
+    /// whether the safety floor covers it, and what the mode then makes of both
+    /// ([`decide_call`]). The floor is [`safety_floor`] of the call unless the caller knows
+    /// better and gives `floor_override` (a provider tool that asks every time is a floored
+    /// call).
+    ///
+    /// A subagent's `git push` that the command-line reader read (any spelling, see [`Caller`])
+    /// is refused in every mode ([`Refusal::SubagentPush`]), or asks every time when the user
+    /// relaxed it (`permissions.subagent_push = "ask"`); only the root agent publishes. A push
+    /// only guessed from the words of a line that could not be read asks, floored, in every
+    /// mode. Neither a rule nor an answer to an earlier question lifts either.
     pub fn judge(
-        &self,
-        tool: &str,
-        target: &Target,
-        kind: CallKind,
-        floor_override: Option<bool>,
-    ) -> Judgement {
-        self.judge_as(Caller::ROOT, tool, target, kind, floor_override)
-    }
-
-    /// [`Self::judge`] for a call made by `caller`. A subagent's `git push` (any spelling, see
-    /// [`Caller`]) is refused in every mode ([`Refusal::SubagentPush`]), or asks every time when
-    /// the user relaxed it (`permissions.subagent_push = "ask"`); only the root agent publishes.
-    /// Neither a rule nor an answer to an earlier question lifts it.
-    pub fn judge_as(
         &self,
         caller: Caller,
         tool: &str,
@@ -278,19 +270,17 @@ impl Permissions {
             };
         }
         let mut floored = floor_override.unwrap_or_else(|| safety_floor(kind, target));
-        if let (CallKind::Execute, Target::Command(line), true) = (kind, target, caller.subagent)
-            && crate::git_rules::scan(line).push
-        {
-            match caller.subagent_push {
-                SubagentPush::Deny => {
-                    return Judgement {
-                        decision: Decision::Refuse(Refusal::SubagentPush),
-                        rule,
-                        floored: true,
-                    };
-                }
-                SubagentPush::Ask => floored = true,
+        if let (CallKind::Execute, Target::Command(line), true) = (kind, target, caller.subagent) {
+            let git = crate::git_rules::scan(line);
+            if git.push && caller.subagent_push == SubagentPush::Deny {
+                return Judgement {
+                    decision: Decision::Refuse(Refusal::SubagentPush),
+                    rule,
+                    floored: true,
+                };
             }
+            // A push read with the setting relaxed, or one only guessed: asked every time.
+            floored |= git.push || git.may_push;
         }
         let mut decision = decide_call(self.mode(), kind, rule, floored);
         // A capped turn asks for everything but a read, whatever the tool's default is (web
@@ -2249,7 +2239,7 @@ mod tests {
                 assert_eq!(permissions.evaluate(COMMAND_TOOL, &target), None, "{line}");
                 // It asks (`sudo` is also under the safety floor, so it asks every time).
                 let decision = permissions
-                    .judge(COMMAND_TOOL, &target, CallKind::Execute, None)
+                    .judge(Caller::ROOT, COMMAND_TOOL, &target, CallKind::Execute, None)
                     .decision;
                 assert!(
                     matches!(decision, Decision::Ask { .. }),
@@ -2596,14 +2586,16 @@ mod tests {
                     absolute: refused.to_string(),
                     relative: None,
                 };
-                let judged = permissions.judge("write_file", &target, CallKind::Edit, None);
+                let judged =
+                    permissions.judge(Caller::ROOT, "write_file", &target, CallKind::Edit, None);
                 assert_eq!(
                     judged.decision,
                     Decision::Refuse(Refusal::Configuration),
                     "{mode} {refused}"
                 );
                 // Reading is never covered.
-                let read = permissions.judge("read_file", &target, CallKind::Read, None);
+                let read =
+                    permissions.judge(Caller::ROOT, "read_file", &target, CallKind::Read, None);
                 assert_ne!(
                     read.decision,
                     Decision::Refuse(Refusal::Configuration),
@@ -2784,14 +2776,19 @@ mod tests {
             ("write_file", CallKind::Edit),
         ] {
             let permissions = allow(tool);
-            let judge = |p: &Permissions| p.judge(tool, &Target::Other, kind, None).decision;
+            let judge = |p: &Permissions| {
+                p.judge(Caller::ROOT, tool, &Target::Other, kind, None)
+                    .decision
+            };
             assert_eq!(judge(&permissions), RUN, "{tool} runs when not capped");
             permissions.cap();
             permissions.cap();
             assert_eq!(judge(&permissions), ASK_EVERY_TIME, "{tool}");
             // Floored, so a pre-approved tool is asked about too.
             assert!(
-                permissions.judge(tool, &Target::Other, kind, None).floored,
+                permissions
+                    .judge(Caller::ROOT, tool, &Target::Other, kind, None)
+                    .floored,
                 "{tool}"
             );
             permissions.uncap();
@@ -2803,7 +2800,13 @@ mod tests {
         permissions.cap();
         assert_eq!(
             permissions
-                .judge("read_file", &Target::Other, CallKind::Read, None)
+                .judge(
+                    Caller::ROOT,
+                    "read_file",
+                    &Target::Other,
+                    CallKind::Read,
+                    None
+                )
                 .decision,
             RUN
         );
@@ -2814,7 +2817,13 @@ mod tests {
         denied.cap();
         assert_eq!(
             denied
-                .judge("web_search", &Target::Other, other(false), None)
+                .judge(
+                    Caller::ROOT,
+                    "web_search",
+                    &Target::Other,
+                    other(false),
+                    None
+                )
                 .decision,
             Decision::Refuse(Refusal::Rule)
         );
