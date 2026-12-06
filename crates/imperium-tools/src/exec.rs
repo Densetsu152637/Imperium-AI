@@ -102,11 +102,7 @@ pub(crate) async fn run_command(
         (None, None) => "terminated by a signal".into(),
     };
     let mut text = format!(
-        "{status}
---- stdout ---
-{}
---- stderr ---
-{}",
+        "{status}\n--- stdout ---\n{}\n--- stderr ---\n{}",
         tail(&String::from_utf8_lossy(&output.stdout)),
         tail(&String::from_utf8_lossy(&output.stderr)),
     );
@@ -115,8 +111,8 @@ pub(crate) async fn run_command(
     }
     if unenforced {
         text.push_str(
-            "
-limits not enforced by the container runtime (it cannot apply --memory and              --pids-limit here); the container was watched instead.",
+            "\nlimits not enforced by the container runtime (it cannot apply --memory and \
+             --pids-limit here); the container was watched instead.",
         );
     }
     Ok(text)
@@ -130,8 +126,9 @@ fn lingering_text(names: &[String]) -> String {
         shown.push("...");
     }
     format!(
-        "
-{} process(es) it started are still running: {}. They stay under the command cap          and are stopped when the session ends; start anything meant to outlive a command as a          background command.",
+        "\n{} process(es) it started are still running: {}. They stay under the command \
+         cap and are stopped when the session ends; start anything meant to outlive a command \
+         as a background command.",
         names.len(),
         crate::caps::clean_label(&shown.join(", "))
     )
@@ -163,13 +160,7 @@ mod tests {
             .map(String::from)
             .collect();
         let text = lingering_text(&names);
-        assert!(
-            text.starts_with(
-                "
-6 process(es)"
-            ),
-            "{text}"
-        );
+        assert!(text.starts_with("\n6 process(es)"), "{text}");
         assert!(text.contains("sccache, node, a, b, c, ..."), "{text}");
         assert!(!text.contains("  "), "no runs of spaces: {text}");
         assert!(text.contains("background command"), "{text}");

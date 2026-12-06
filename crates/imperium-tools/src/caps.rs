@@ -140,6 +140,13 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// A session's aggregate as this module keeps it.
 struct Group {
     limits: Arc<Limits>,
+    /// The name of its job or cgroup in `limits`: the session's id and its owner's claim
+    /// ([`SessionClaim`]), so a session loaded again gets a group of its own, which nothing done
+    /// to the old one (an asynchronous kill and removal) can reach.
+    key: String,
+    /// Keys of earlier owners' groups, removed when the session's current owner goes away (or
+    /// at once when their own owner does).
+    retired: Vec<String>,
     /// The caps the settings give it.
     caps: Caps,
     warn: bool,
@@ -166,14 +173,14 @@ impl Group {
     }
 
     /// Applies [`Group::wanted`] when it changed. A failure leaves it to the next command.
-    fn sync(&mut self, session: &str) {
+    fn sync(&mut self) {
         let wanted = self.wanted();
         if self.applied == Some(wanted) {
             return;
         }
         self.applied = self
             .limits
-            .set_session(session, wanted)
+            .set_session(&self.key, wanted)
             .ok()
             .map(|()| wanted);
     }
@@ -185,12 +192,26 @@ fn groups() -> &'static Mutex<HashMap<String, Group>> {
     GROUPS.get_or_init(Mutex::default)
 }
 
+/// The name `session`'s group has in the units' host: the session's id and its current owner's
+/// claim, or the bare id when no owner has claimed it (a scheduled command has no session at
+/// all; a library user may have no owner).
+pub fn group_key(session: &str) -> String {
+    match lock(claims()).get(session) {
+        Some(token) => format!("{session}-{token}"),
+        None => session.to_owned(),
+    }
+}
+
 /// Brings `session`'s aggregate in line with `plan` (its caps and the mode) before a unit of it
-/// starts.
-fn enter(plan: &Plan, session: &str) {
+/// starts, and returns the name its group has in the units' host.
+fn enter(plan: &Plan, session: &str) -> String {
+    // Lock order: claims, then groups (released before groups is taken here).
+    let key = group_key(session);
     let mut table = lock(groups());
     let group = table.entry(session.to_owned()).or_insert_with(|| Group {
         limits: Arc::clone(&plan.limits),
+        key: key.clone(),
+        retired: Vec::new(),
         caps: Caps::default(),
         warn: plan.warn,
         applied: None,
@@ -201,9 +222,17 @@ fn enter(plan: &Plan, session: &str) {
         group.limits = Arc::clone(&plan.limits);
         group.applied = None;
     }
+    if group.key != key {
+        // Loaded again: a group of its own; the old one goes with its owner.
+        let old = std::mem::replace(&mut group.key, key.clone());
+        group.retired.push(old);
+        group.applied = None;
+        group.warned = false;
+    }
     group.caps = plan.session.unwrap_or_default();
     group.warn = plan.warn;
-    group.sync(session);
+    group.sync();
+    key
 }
 
 /// `limits.mode` or the session caps changed while the daemon ran: every session's aggregate
@@ -211,13 +240,13 @@ fn enter(plan: &Plan, session: &str) {
 /// command.
 pub fn groups_changed(warn: bool, session: Caps) {
     let mut table = lock(groups());
-    for (name, group) in table.iter_mut() {
+    for group in table.values_mut() {
         group.warn = warn;
         group.caps = session;
         if !warn {
             group.warned = false;
         }
-        group.sync(name);
+        group.sync();
     }
 }
 
@@ -257,17 +286,26 @@ impl SessionClaim {
 
 impl Drop for SessionClaim {
     fn drop(&mut self) {
-        {
-            let mut claims = lock(claims());
-            if claims.get(&self.session) != Some(&self.token) {
-                // A newer owner holds the session: its group stays.
-                return;
-            }
+        // Held throughout, so no new claim (and no new group key) can come between the check
+        // and the removal. Lock order: claims, then groups.
+        let mut claims = lock(claims());
+        let current = claims.get(&self.session) == Some(&self.token);
+        let mine = format!("{}-{}", self.session, self.token);
+        let mut groups = lock(groups());
+        if current {
             claims.remove(&self.session);
-        }
-        let group = lock(groups()).remove(&self.session);
-        if let Some(group) = group {
-            group.limits.remove_session(&self.session);
+            if let Some(group) = groups.remove(&self.session) {
+                group.limits.remove_session(&group.key);
+                for old in &group.retired {
+                    group.limits.remove_session(old);
+                }
+            }
+        } else if let Some(group) = groups.get_mut(&self.session)
+            && let Some(at) = group.retired.iter().position(|old| *old == mine)
+        {
+            // A newer owner holds the session: only this owner's own old group goes.
+            group.retired.remove(at);
+            group.limits.remove_session(&mine);
         }
     }
 }
@@ -284,7 +322,7 @@ impl Drop for Reservation {
         let mut table = lock(groups());
         if let Some(group) = table.get_mut(&self.session) {
             group.reserved = group.reserved.saturating_sub(self.bytes);
-            group.sync(&self.session);
+            group.sync();
         }
     }
 }
@@ -378,7 +416,7 @@ pub fn flush_container_removals(bound: Duration) -> usize {
     }
     pending.retain(|handle| !handle.is_finished());
     if pending.is_empty()
-        && let Some(Ok(folder)) = CID_FOLDER.get()
+        && let Some(folder) = lock(&CID_FOLDER).take()
     {
         let _ = std::fs::remove_dir_all(folder);
     }
@@ -396,36 +434,39 @@ pub(crate) fn quietly(program: &str, args: &[&str]) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-/// This daemon's folder for container ID files: private to the user (0700 on Unix), made fresh
-/// so no other user can have placed it or a link at its name.
-static CID_FOLDER: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+/// This daemon's folder for container ID files, once made.
+static CID_FOLDER: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-fn cid_folder() -> Result<&'static PathBuf, ToolError> {
-    CID_FOLDER
-        .get_or_init(|| {
-            let base = std::env::var_os("XDG_RUNTIME_DIR")
-                .filter(|dir| !dir.is_empty())
-                .map_or_else(std::env::temp_dir, PathBuf::from);
-            let mut last = None;
-            for attempt in 0..100u32 {
-                let folder = base.join(format!("imperium-cid-{}-{attempt}", std::process::id()));
-                let mut builder = std::fs::DirBuilder::new();
-                #[cfg(unix)]
-                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-                // `create` fails on anything already there, a link included.
-                match builder.create(&folder) {
-                    Ok(()) => return Ok(folder),
-                    Err(error) => last = Some(error),
-                }
-            }
-            Err(format!(
-                "cannot make the container ID folder in {}: {}",
-                base.display(),
-                last.map_or_else(String::new, |error| error.to_string())
+/// This daemon's folder for container ID files: a fresh one with a random name, private to the
+/// user (0700 on Unix), under `$XDG_RUNTIME_DIR` or the temporary folder. A failure is not kept:
+/// the next container run tries again.
+fn cid_folder() -> Result<PathBuf, ToolError> {
+    let mut folder = lock(&CID_FOLDER);
+    if let Some(path) = folder.as_ref() {
+        return Ok(path.clone());
+    }
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(std::env::temp_dir, PathBuf::from);
+    let made = tempfile::Builder::new()
+        .prefix("imperium-cid-")
+        .tempdir_in(&base)
+        .map_err(|error| {
+            ToolError::Io(format!(
+                "cannot make the container ID folder in {}: {error}",
+                base.display()
             ))
-        })
-        .as_ref()
-        .map_err(|message| ToolError::Io(message.clone()))
+        })?
+        .keep();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o700)).map_err(
+            |error| ToolError::Io(format!("cannot make {} private: {error}", made.display())),
+        )?;
+    }
+    *folder = Some(made.clone());
+    Ok(made)
 }
 
 /// A fresh `--cidfile` path in [`cid_folder`]: the runtime refuses one that exists.
@@ -556,7 +597,7 @@ pub(crate) fn container_run(
     let Some(group) = table.get_mut(session) else {
         return Ok(run);
     };
-    let used = group.limits.session_memory(session).unwrap_or(0);
+    let used = group.limits.session_memory(&group.key).unwrap_or(0);
     let held = group.reserved;
     if used.saturating_add(held).saturating_add(bytes) > allowed {
         drop(table);
@@ -583,7 +624,7 @@ pub(crate) fn container_run(
     }
     group.reserved = held.saturating_add(bytes);
     // Its memory is not in the session's units: what they may use shrinks by as much.
-    group.sync(session);
+    group.sync();
     drop(table);
     run.guard.reservation = Some(Reservation {
         session: session.clone(),
@@ -847,7 +888,8 @@ impl<'a> RunSpec<'a> {
     ) -> Result<Self, ToolError> {
         if matches!(sandbox, crate::Sandbox::OsLandlock { .. }) && confinement.is_none() {
             return Err(ToolError::Io(
-                "the command was not run: its Landlock confinement was lost on the way to its                  resource unit, and a Landlock-tier command never runs unconfined"
+                "the command was not run: its Landlock confinement was lost on the way to its \
+                 resource unit, and a Landlock-tier command never runs unconfined"
                     .into(),
             ));
         }
@@ -958,9 +1000,11 @@ impl Capped {
             class,
             label: clean_label(spec.label),
         };
-        if let Some(session) = &spec.scope.session {
-            enter(&plan, session);
-        }
+        let group = spec
+            .scope
+            .session
+            .as_deref()
+            .map(|session| enter(&plan, session));
         // Warn mode sets no enforced cap anywhere.
         let caps = if plan.warn {
             Caps::default()
@@ -970,7 +1014,7 @@ impl Capped {
         let unit_spec = UnitSpec {
             class: spec.class,
             caps,
-            session: spec.scope.session.clone(),
+            session: group,
             label: report.label.clone(),
         };
         // Only the unit's own setup is `refused_start`; the program not starting is its own
@@ -1184,7 +1228,7 @@ fn warn_session(session: &str, report: &Report) {
     let (Some(cap), false, true) = (group.caps.memory_bytes, group.warned, group.warn) else {
         return;
     };
-    let Some(used) = group.limits.session_memory(session) else {
+    let Some(used) = group.limits.session_memory(&group.key) else {
         return;
     };
     if used <= cap {
@@ -1367,6 +1411,8 @@ mod tests {
     fn a_session_aggregate_is_lifted_in_warn_mode_and_lowered_by_its_containers() {
         let mut group = Group {
             limits: test_limits(),
+            key: "lowered".into(),
+            retired: Vec::new(),
             caps: Caps {
                 memory_bytes: Some(1 << 30),
                 tasks: Some(100),
@@ -1379,7 +1425,7 @@ mod tests {
         };
         assert_eq!(group.wanted().memory_bytes, Some(768 << 20));
         assert_eq!(group.wanted().tasks, Some(100));
-        group.sync("lowered");
+        group.sync();
         assert_eq!(group.applied, Some(group.wanted()));
         assert_eq!(
             group.limits.group_caps("session:lowered"),
@@ -1389,7 +1435,7 @@ mod tests {
         assert_eq!(group.wanted().memory_bytes, Some(MIB), "never zero");
         group.warn = true;
         assert_eq!(group.wanted(), Caps::default());
-        group.sync("lowered");
+        group.sync();
         assert_eq!(
             group.limits.group_caps("session:lowered"),
             Some(Caps::default()),
@@ -1397,36 +1443,70 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_older_owner_going_away_leaves_a_resumed_sessions_aggregate() {
-        let limits = test_limits();
-        let plan = Plan {
-            limits: Arc::clone(&limits),
+    fn resumed_plan(limits: &Arc<Limits>) -> Plan {
+        Plan {
+            limits: Arc::clone(limits),
             caps: Caps::default(),
             warn: false,
             session: Some(Caps {
                 memory_bytes: Some(1 << 30),
                 ..Caps::default()
             }),
-        };
+        }
+    }
+
+    #[test]
+    fn an_older_owner_going_away_leaves_a_resumed_sessions_aggregate() {
+        let limits = test_limits();
+        let plan = resumed_plan(&limits);
         let old = SessionClaim::new("resumed");
-        enter(&plan, "resumed");
+        let old_key = enter(&plan, "resumed");
         // The session is loaded again while the old table is still alive.
         let new = SessionClaim::new("resumed");
-        enter(&plan, "resumed");
+        let new_key = enter(&plan, "resumed");
+        assert_ne!(old_key, new_key, "each owner's group has a name of its own");
         drop(old);
         assert!(
             lock(groups()).contains_key("resumed"),
             "the new owner's group stays"
         );
         assert_eq!(
-            limits.group_caps("session:resumed"),
+            limits.group_caps(&format!("session:{new_key}")),
             plan.session,
             "its job or cgroup is still there"
         );
+        assert_eq!(
+            limits.group_caps(&format!("session:{old_key}")),
+            None,
+            "the old owner's own group went with it"
+        );
         drop(new);
         assert!(!lock(groups()).contains_key("resumed"));
-        assert_eq!(limits.group_caps("session:resumed"), None);
+        assert_eq!(limits.group_caps(&format!("session:{new_key}")), None);
+    }
+
+    #[test]
+    fn a_session_claimed_again_after_its_old_owner_went_gets_a_fresh_group() {
+        let limits = test_limits();
+        let plan = resumed_plan(&limits);
+        let old = SessionClaim::new("again");
+        let old_key = enter(&plan, "again");
+        // The old owner goes (its removal may still be running in the background) ...
+        drop(old);
+        // ... and the session is claimed again at once.
+        let new = SessionClaim::new("again");
+        let new_key = enter(&plan, "again");
+        assert_ne!(
+            old_key, new_key,
+            "the old remover cannot reach the new group"
+        );
+        assert_eq!(limits.group_caps(&format!("session:{old_key}")), None);
+        assert_eq!(
+            limits.group_caps(&format!("session:{new_key}")),
+            plan.session
+        );
+        assert_eq!(group_key("again"), new_key);
+        drop(new);
     }
 
     #[test]
@@ -1440,7 +1520,8 @@ mod tests {
         let text = held_text(&text, 1 << 30, 4 << 30);
         assert!(
             text.starts_with(
-                "session memory limit 4 GiB reached (peak 3.0 GiB) (1 GiB of 4 GiB held by                  running containers); the command"
+                "session memory limit 4 GiB reached (peak 3.0 GiB) (1 GiB of 4 GiB held by \
+                 running containers); the command"
             ),
             "{text}"
         );

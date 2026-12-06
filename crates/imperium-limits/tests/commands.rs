@@ -417,7 +417,10 @@ async fn in_warn_mode_the_session_aggregate_only_warns() {
         .start(&workspace, &probe("alloc 32 192 --hold 60"))
         .expect("started");
     assert_eq!(
-        source.limits.group_caps("session:s-warn"),
+        source.limits.group_caps(&format!(
+            "session:{}",
+            imperium_tools::cap_group_key("s-warn")
+        )),
         Some(Caps::default()),
         "warn mode leaves the session's aggregate without an enforced cap"
     );
@@ -449,7 +452,10 @@ async fn in_warn_mode_the_session_aggregate_only_warns() {
     source.set_warn(false);
     imperium_tools::cap_groups_changed(false, memory_caps(320 * MIB));
     assert_eq!(
-        source.limits.group_caps("session:s-warn"),
+        source.limits.group_caps(&format!(
+            "session:{}",
+            imperium_tools::cap_group_key("s-warn")
+        )),
         Some(memory_caps(320 * MIB))
     );
     workspace.processes().stop_all();
@@ -656,7 +662,10 @@ async fn containers_are_admitted_against_the_session_and_lower_its_cap() {
         .start(&workspace, "sleep 60")
         .expect("the first container fits");
     assert_eq!(
-        source.limits.group_caps("session:s-admit"),
+        source.limits.group_caps(&format!(
+            "session:{}",
+            imperium_tools::cap_group_key("s-admit")
+        )),
         Some(memory_caps(144 * MIB)),
         "the session's units have what the container does not hold"
     );
@@ -677,7 +686,8 @@ async fn containers_are_admitted_against_the_session_and_lower_its_cap() {
 
     workspace.processes().stop(&first).await.expect("stopped");
     let deadline = Instant::now() + Duration::from_secs(30);
-    while source.limits.group_caps("session:s-admit") != Some(memory_caps(400 * MIB)) {
+    let key = format!("session:{}", imperium_tools::cap_group_key("s-admit"));
+    while source.limits.group_caps(&key) != Some(memory_caps(400 * MIB)) {
         assert!(
             Instant::now() < deadline,
             "the reservation was never given back"
@@ -715,4 +725,47 @@ async fn a_timed_out_container_is_removed() {
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+/// A session loaded again right after its old workspace went away gets a group of its own: the
+/// old owner's removal (on Linux an asynchronous `cgroup.kill` and `rmdir`) cannot reach the new
+/// one's commands.
+#[tokio::test]
+async fn a_resumed_session_keeps_its_group_when_the_old_one_is_removed() {
+    let _serial = SERIAL.lock().await;
+    let Some(source) = source() else { return };
+    source.set(memory_caps(256 * MIB));
+    source.set_session(Some(memory_caps(512 * MIB)));
+    let dir = tempfile::tempdir().unwrap();
+    let old = workspace(&dir, "s-resume");
+    let ran = run(&old, &probe("sleep 0")).await;
+    assert!(ran.starts_with("exit code 0"), "{ran}");
+    let old_key = imperium_tools::cap_group_key("s-resume");
+    // The old workspace goes, and the session is loaded again at once.
+    drop(old);
+    let new = workspace(&dir, "s-resume");
+    let id = new
+        .processes()
+        .start(&new, &probe("sleep 5"))
+        .expect("started");
+    let new_key = imperium_tools::cap_group_key("s-resume");
+    assert_ne!(old_key, new_key);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        new.processes().running(),
+        1,
+        "the old removal reached the new group"
+    );
+    if source.limits.not_enforced_groups().is_empty() && !cfg!(target_os = "macos") {
+        assert_eq!(
+            source.limits.group_caps(&format!("session:{new_key}")),
+            Some(memory_caps(512 * MIB))
+        );
+        assert!(
+            source.limits.session_memory(&new_key).is_some(),
+            "the new group's cgroup or job is there"
+        );
+    }
+    new.processes().stop(&id).await.expect("stopped");
+    source.set_session(None);
 }

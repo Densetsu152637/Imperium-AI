@@ -322,7 +322,8 @@ fn enforceable_ruleset(confinement: &Confinement) -> Result<landlock::RulesetCre
         // Without the ABI the command is refused rather than run with a network it was told
         // not to have.
         ConfineError::NoTcpRules => unavailable(
-            "isolation.network = false needs Landlock ABI 4 (Linux 6.7 or later), which this              kernel does not have",
+            "isolation.network = false needs Landlock ABI 4 (Linux 6.7 or later), which this \
+             kernel does not have",
         ),
         ConfineError::Ruleset(message) => ToolError::Io(message),
     })

@@ -487,10 +487,7 @@ async fn run_command(
         output
             .limited
             .as_deref()
-            .map(|limited| format!(
-                "
-stopped: {limited}"
-            ))
+            .map(|limited| format!("\nstopped: {limited}"))
             .unwrap_or_default()
     );
     // Keep the end, where results and errors usually are.
