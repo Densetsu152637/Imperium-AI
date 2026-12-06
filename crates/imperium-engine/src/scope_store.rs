@@ -1,7 +1,11 @@
 //! The scope store: the full material of a scope, kept on disk beside the session's journal.
 //!
-//! `<journal>.scopes/` holds one `<scope id>.json` per scope (its messages, the category and
-//! label of every part, and an untrusted flag) and an `index.json` of what is there. The journal
+//! `<journal>.scopes/` holds one folder per agent of the session (`root/` for the root agent and
+//! `agent-<key>/` for each subagent, the key made from its task id), and each folder holds one
+//! `<scope id>.json` per scope (its messages, the category and label of every part, and an
+//! untrusted flag) and an `index.json` of what is there. Every agent numbers its scopes from 1,
+//! so a scope is named by the agent and the id: `[ejected: scope <agent>/<N>]` and
+//! `<scope-summary id="<agent>/<N>"`, where a bare `<N>` names the root agent's scope. The journal
 //! cannot be the store (its tool output is truncated for display), and `messages.json` loses
 //! what ejection removes, so the folder is a copy that stands on its own: it survives a restart,
 //! a crash between a write and the replace of the conversation, and a branch of the session.
@@ -11,7 +15,8 @@
 //! whole to a `.tmp` and then renamed over its name (a `.tmp` left by a crash is ignored and
 //! replaced by the next write), and the folder counts against the same size budget as the saved
 //! results ([`crate::spill::check_budget`]). Scope ids are integers parsed from names, never
-//! joined as text, so no id can walk out of the folder.
+//! joined as text, so no id can walk out of the folder, and an agent key is cut down to
+//! `[A-Za-z0-9_-]` before it is a folder name, so no task id can either.
 //!
 //! This stage is the store alone: nothing here changes what a conversation holds.
 
@@ -37,11 +42,102 @@ const INDEX_NAME: &str = "index.json";
 /// The suffix of a file being written; one left behind by a crash is ignored.
 const TMP_SUFFIX: &str = ".tmp";
 
-/// What the conversation puts in place of a scope's tool results: `[ejected: scope 7]`. The
-/// stub names the scope, so a restored conversation, and a branch, can find the scopes it uses.
+/// What the conversation puts in place of a scope's tool results: `[ejected: scope 7]` for the
+/// root agent's scope and `[ejected: scope <agent>/7]` for a subagent's. The stub names the
+/// scope, so a restored conversation, and a branch, can find the scopes it uses.
 pub(crate) const EJECTED_STUB_OPEN: &str = "[ejected: scope ";
-/// The opening of the block that stands in for a scope's results: `<scope-summary id="7" ...>`.
+/// The opening of the block that stands in for a scope's results: `<scope-summary id="7" ...>`
+/// (`id="<agent>/7"` for a subagent's scope).
 pub(crate) const SUMMARY_OPEN: &str = "<scope-summary id=\"";
+
+/// The folder of the root agent inside the scope folder.
+const ROOT_DIR: &str = "root";
+/// What a subagent's folder name starts with, ahead of its key.
+const AGENT_DIR_PREFIX: &str = "agent-";
+/// Most characters of a subagent key, so a folder name stays short.
+const MAX_KEY_CHARS: usize = 64;
+
+/// The agent a scope belongs to. Each agent numbers its scopes from 1, so an id alone names a
+/// scope only within one agent.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum AgentKey {
+    /// The session's root agent. Its scopes are named by a bare id.
+    Root,
+    /// A subagent, by a key made from its task id: only `[A-Za-z0-9_-]`, never empty.
+    Sub(String),
+}
+
+impl AgentKey {
+    /// The key of the subagent whose task id is `task_id`. Characters outside `[A-Za-z0-9_-]`
+    /// become `_`, and a task id that had to change (or was cut at [`MAX_KEY_CHARS`]) gets a hash
+    /// of the original on the end, so two task ids never share a folder.
+    pub(crate) fn subagent(task_id: &str) -> AgentKey {
+        let mut key: String = task_id
+            .chars()
+            .map(|c| if is_key_char(c) { c } else { '_' })
+            .take(MAX_KEY_CHARS)
+            .collect();
+        if key.is_empty() || key != task_id {
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for byte in task_id.bytes() {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+            if key.is_empty() {
+                key.push_str("agent");
+            }
+            key = format!("{key}-{:08x}", hash & 0xffff_ffff);
+        }
+        AgentKey::Sub(key)
+    }
+
+    /// The key a marker names: the text must already be a valid key (what [`Self::subagent`]
+    /// made), so a hand-made marker cannot name a folder the store would not have made.
+    fn parse(text: &str) -> Option<AgentKey> {
+        let fits = !text.is_empty() && text.chars().count() <= MAX_KEY_CHARS + 9;
+        (fits && text.chars().all(is_key_char)).then(|| AgentKey::Sub(text.to_string()))
+    }
+
+    /// The name of the agent's folder inside the scope folder.
+    fn dir_name(&self) -> String {
+        match self {
+            AgentKey::Root => ROOT_DIR.to_string(),
+            AgentKey::Sub(key) => format!("{AGENT_DIR_PREFIX}{key}"),
+        }
+    }
+}
+
+fn is_key_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+/// A scope named in full: the agent that owns it and its id.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct ScopeRef {
+    pub(crate) agent: AgentKey,
+    pub(crate) id: ScopeId,
+}
+
+impl ScopeRef {
+    pub(crate) fn new(agent: AgentKey, id: ScopeId) -> ScopeRef {
+        ScopeRef { agent, id }
+    }
+
+    /// A scope of the root agent.
+    pub(crate) fn root(id: ScopeId) -> ScopeRef {
+        ScopeRef::new(AgentKey::Root, id)
+    }
+}
+
+impl std::fmt::Display for ScopeRef {
+    /// How a stub or summary block names the scope: `7` for the root agent's, `<agent>/7` for a
+    /// subagent's.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.agent {
+            AgentKey::Root => write!(f, "{}", self.id),
+            AgentKey::Sub(key) => write!(f, "{key}/{}", self.id),
+        }
+    }
+}
 
 /// Where a part of a scope came from; what decides which model may read it back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -171,46 +267,89 @@ pub fn scopes_dir(journal: &Path) -> PathBuf {
     journal.with_extension(SCOPES_EXT)
 }
 
-/// The scope ids a text names through a stub or a summary block.
-pub(crate) fn referenced_ids(texts: &[&str]) -> BTreeSet<ScopeId> {
-    let mut ids = BTreeSet::new();
+/// The scopes a text names through a stub or a summary block. A bare id (`scope 7`) is the root
+/// agent's; `<agent>/7` is a subagent's. The texts callers pass are often JSON (a serialized
+/// conversation or a journal), where the quote in a summary block is escaped (`\"`), so each text
+/// is also read with that escape undone.
+pub(crate) fn referenced_ids(texts: &[&str]) -> BTreeSet<ScopeRef> {
+    let mut refs = BTreeSet::new();
     for text in texts {
-        for marker in [EJECTED_STUB_OPEN, SUMMARY_OPEN] {
-            for (at, _) in text.match_indices(marker) {
-                let digits: String = text[at + marker.len()..]
-                    .chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect();
-                if let Ok(id) = digits.parse::<ScopeId>()
-                    && id != UNSCOPED
-                {
-                    ids.insert(id);
+        let unescaped = text.contains("\\\"").then(|| text.replace("\\\"", "\""));
+        for text in std::iter::once(*text).chain(unescaped.as_deref()) {
+            for marker in [EJECTED_STUB_OPEN, SUMMARY_OPEN] {
+                for (at, _) in text.match_indices(marker) {
+                    if let Some(found) = read_ref(&text[at + marker.len()..]) {
+                        refs.insert(found);
+                    }
                 }
             }
         }
     }
-    ids
+    refs
 }
 
-/// A session's scope store.
+/// The scope a marker's tail starts with: `7`, or `<agent>/7`, up to the first character that is
+/// not part of one. `None` for scope 0, a key that is not one the store makes and anything else.
+fn read_ref(tail: &str) -> Option<ScopeRef> {
+    let word: String = tail.chars().take_while(|c| is_key_char(*c)).collect();
+    let (agent, digits) = if tail[word.len()..].starts_with('/') {
+        let digits: String = tail[word.len() + 1..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        (AgentKey::parse(&word)?, digits)
+    } else if word.chars().all(|c| c.is_ascii_digit()) {
+        (AgentKey::Root, word)
+    } else {
+        return None;
+    };
+    let id = digits
+        .parse::<ScopeId>()
+        .ok()
+        .filter(|id| *id != UNSCOPED)?;
+    Some(ScopeRef::new(agent, id))
+}
+
+/// One agent's part of a session's scope store.
 #[derive(Debug, Clone)]
 pub(crate) struct ScopeStore {
+    /// The session's scope folder, `<journal>.scopes`, which holds a folder per agent.
+    root: PathBuf,
+    agent: AgentKey,
+    /// This agent's folder inside `root`.
     dir: PathBuf,
     cap: u64,
     per_scope: u64,
 }
 
 impl ScopeStore {
-    /// The store beside `journal`, with the session's size cap and the per-scope bound.
+    /// The root agent's store beside `journal`, with the session's size cap and the per-scope
+    /// bound. [`Self::for_agent`] reaches another agent's.
     pub(crate) fn for_journal(journal: &Path) -> ScopeStore {
         ScopeStore::at(scopes_dir(journal))
     }
 
-    pub(crate) fn at(dir: PathBuf) -> ScopeStore {
+    /// The root agent's store in the scope folder `root`.
+    pub(crate) fn at(root: PathBuf) -> ScopeStore {
+        ScopeStore::of(root, AgentKey::Root)
+    }
+
+    fn of(root: PathBuf, agent: AgentKey) -> ScopeStore {
         ScopeStore {
-            dir,
+            dir: root.join(agent.dir_name()),
+            root,
+            agent,
             cap: crate::spill::MAX_SESSION_BYTES,
             per_scope: MAX_SCOPE_BYTES,
+        }
+    }
+
+    /// The store of `agent` in the same session, with the same limits.
+    pub(crate) fn for_agent(&self, agent: AgentKey) -> ScopeStore {
+        ScopeStore {
+            cap: self.cap,
+            per_scope: self.per_scope,
+            ..ScopeStore::of(self.root.clone(), agent)
         }
     }
 
@@ -221,12 +360,45 @@ impl ScopeStore {
         self
     }
 
+    pub(crate) fn agent(&self) -> &AgentKey {
+        &self.agent
+    }
+
+    /// This agent's folder.
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
     }
 
     fn file(&self, id: ScopeId) -> PathBuf {
         self.dir.join(format!("{id}.json"))
+    }
+
+    /// Whether the folders can be read: the scope folder and this agent's folder both exist and
+    /// neither is a link.
+    fn readable(&self) -> bool {
+        !is_link(&self.root) && !is_link(&self.dir) && self.dir.is_dir()
+    }
+
+    /// The folders that share the session's size budget: the saved results, the scope folder and
+    /// the folder of every agent in it.
+    fn budget_paths(&self) -> Vec<PathBuf> {
+        let mut dirs = budget_dirs(&self.root);
+        dirs.extend(self.agent_dirs());
+        dirs
+    }
+
+    /// The folders of the agents in the scope folder (a link is not one).
+    fn agent_dirs(&self) -> Vec<PathBuf> {
+        if is_link(&self.root) {
+            return Vec::new();
+        }
+        std::fs::read_dir(&self.root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path())
+            .collect()
     }
 
     /// Writes `scope`, replacing a file of the same id. Refuses a folder that is a link, a scope
@@ -250,11 +422,16 @@ impl ScopeStore {
         self.prepare()?;
         let final_path = self.file(scope.id);
         let replacing = regular_len(&final_path);
-        let dirs = budget_dirs(&self.dir);
+        let dirs = self.budget_paths();
         let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
         check_budget(&dirs, size, replacing, self.cap)?;
         let tmp = write_tmp(&self.dir, &format!("{}.json", scope.id), &bytes)?;
+        // The index stops naming the id before its file changes, so a crash between the rename
+        // and the index update leaves an index that does not match the files, and the next read
+        // rebuilds it instead of trusting a stale entry.
+        self.update_index(scope.id, None);
         std::fs::rename(&tmp, &final_path)?;
+        sync_dir(&self.dir);
         self.update_index(scope.id, Some(entry_of(&scope, size)));
         Ok(())
     }
@@ -262,7 +439,7 @@ impl ScopeStore {
     /// The scope `id`, `None` when there is none. A file that is a link, is not this format or
     /// names another id is an error.
     pub(crate) fn get(&self, id: ScopeId) -> std::io::Result<Option<StoredScope>> {
-        if id == UNSCOPED || is_link(&self.dir) || !self.dir.is_dir() {
+        if id == UNSCOPED || !self.readable() {
             return Ok(None);
         }
         let path = self.file(id);
@@ -283,7 +460,7 @@ impl ScopeStore {
     /// be read, or does not match the files that are there (a crash between a write and the
     /// index update, a file added or removed by hand).
     pub(crate) fn index(&self) -> Vec<IndexEntry> {
-        if is_link(&self.dir) || !self.dir.is_dir() {
+        if !self.readable() {
             return Vec::new();
         }
         let on_disk = self.ids();
@@ -307,7 +484,7 @@ impl ScopeStore {
 
     /// The ids of the scope files in the folder, ascending.
     pub(crate) fn ids(&self) -> Vec<ScopeId> {
-        let mut ids: Vec<ScopeId> = entry_ids(&self.dir, false).into_iter().collect();
+        let mut ids: Vec<ScopeId> = self.entry_ids(false).into_iter().collect();
         ids.sort_unstable();
         ids
     }
@@ -315,15 +492,12 @@ impl ScopeStore {
     /// The largest id with a file in the folder, a `.tmp` and a file the index does not name
     /// included, so a new id is never one that was used. `0` when there is none.
     pub(crate) fn max_id(&self) -> ScopeId {
-        entry_ids(&self.dir, true)
-            .into_iter()
-            .max()
-            .unwrap_or(UNSCOPED)
+        self.entry_ids(true).into_iter().max().unwrap_or(UNSCOPED)
     }
 
     /// Removes scope `id` (and a `.tmp` of it). Nothing if there is none.
     pub(crate) fn remove(&self, id: ScopeId) -> std::io::Result<()> {
-        if id == UNSCOPED || is_link(&self.dir) {
+        if id == UNSCOPED || is_link(&self.root) || is_link(&self.dir) {
             return Ok(());
         }
         for name in [format!("{id}.json"), format!("{id}.json{TMP_SUFFIX}")] {
@@ -337,15 +511,34 @@ impl ScopeStore {
         Ok(())
     }
 
-    /// The bytes the folder's files take.
+    /// The bytes the files of every agent's folder take.
     pub(crate) fn bytes(&self) -> u64 {
-        shared_bytes(&[self.dir.as_path()])
+        let dirs = self.agent_dirs();
+        let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+        shared_bytes(&dirs)
     }
 
-    /// Makes the folder if it is missing, refusing one that is a link (before and after).
+    /// The ids parsed from the names of the regular files in this agent's folder.
+    fn entry_ids(&self, with_tmp: bool) -> BTreeSet<ScopeId> {
+        if is_link(&self.root) {
+            return BTreeSet::new();
+        }
+        entry_ids(&self.dir, with_tmp)
+    }
+
+    /// Makes the folders if they are missing, refusing one that is a link (before and after).
     fn prepare(&self) -> std::io::Result<()> {
+        refuse_link(&self.root)?;
         refuse_link(&self.dir)?;
+        let existed = self.dir.is_dir();
         std::fs::create_dir_all(&self.dir)?;
+        if !existed {
+            sync_dir(&self.root);
+            if let Some(parent) = self.root.parent() {
+                sync_dir(parent);
+            }
+        }
+        refuse_link(&self.root)?;
         refuse_link(&self.dir)
     }
 
@@ -422,6 +615,18 @@ impl ScopeStore {
     }
 }
 
+/// Flushes the folder `dir` itself, so a rename or a new entry in it survives a power loss. Done
+/// on Unix by opening the folder and syncing it; `std` cannot open a folder for sync on Windows,
+/// where this does nothing (NTFS journals the rename, but it is not forced to disk here).
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(folder) = std::fs::File::open(dir) {
+        let _ = folder.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
 fn entry_of(scope: &StoredScope, bytes: u64) -> IndexEntry {
     IndexEntry {
         id: scope.id,
@@ -461,6 +666,9 @@ fn parse(text: &str, id: ScopeId) -> std::io::Result<StoredScope> {
             scope.id
         )));
     }
+    // The flag is derived from the parts, never trusted from the file.
+    let mut scope = scope;
+    scope.untrusted = scope.parts.iter().any(|part| part.untrusted);
     Ok(scope)
 }
 
@@ -526,7 +734,8 @@ fn write_tmp(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
 
 /// Gives `child` its own copy of the scopes of `parent` that `referenced` (the text the child's
 /// conversation is made of: its messages and journal) names through stubs and summary blocks.
-/// A scope the prefix does not name (one after the branch point) is not copied. The copies are
+/// Each agent's scopes go to the same agent's folder in the child. A scope the prefix does not
+/// name (one after the branch point) is not copied. The copies are
 /// rewritten so the parent's results folder, and its scope folder, in any path they hold become
 /// the child's, whose copy of the files the paths now name; a recall in the child therefore
 /// reads the child's own `results/`. A folder that is a link, on either side, is never followed:
@@ -540,17 +749,19 @@ pub fn inherit_scopes(
 ) -> std::io::Result<()> {
     let from = ScopeStore::for_journal(parent_journal);
     let to = ScopeStore::for_journal(child_journal);
-    if is_link(from.dir()) || !from.dir().is_dir() {
+    if is_link(&from.root) || !from.root.is_dir() {
         return Ok(());
     }
-    if is_link(to.dir()) {
+    if is_link(&to.root) {
         return Err(std::io::Error::other(
             "the scope folder is a link, which is never followed",
         ));
     }
-    for id in referenced_ids(referenced) {
-        let path = from.file(id);
-        if is_link(&path) {
+    for reference in referenced_ids(referenced) {
+        let source = from.for_agent(reference.agent.clone());
+        let id = reference.id;
+        let path = source.file(id);
+        if is_link(source.dir()) || is_link(&path) {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(&path) else {
@@ -562,7 +773,7 @@ pub fn inherit_scopes(
         }
         let text = rewrite_prefix(&text, parent, child);
         let scope = parse(&text, id)?;
-        to.put(&scope)?;
+        to.for_agent(reference.agent).put(&scope)?;
     }
     Ok(())
 }
@@ -648,7 +859,7 @@ mod tests {
     fn a_scope_round_trips_with_its_labels_and_untrusted_flag() {
         let dir = tempfile::tempdir().unwrap();
         let store = ScopeStore::for_journal(&dir.path().join("s.jsonl"));
-        assert_eq!(store.dir(), dir.path().join("s.scopes"));
+        assert_eq!(store.dir(), dir.path().join("s.scopes").join("root"));
         let mut scope = StoredScope::new(
             &scope(7, "look it up"),
             vec![
@@ -903,8 +1114,289 @@ mod tests {
             "{EJECTED_STUB_OPEN}3] and {SUMMARY_OPEN}12\" title=\"x\"> and {EJECTED_STUB_OPEN}x] \
              and {EJECTED_STUB_OPEN}0] and scope 99 and {EJECTED_STUB_OPEN}4294967296]"
         );
-        assert_eq!(referenced_ids(&[&text]), BTreeSet::from([3, 12]));
+        assert_eq!(
+            referenced_ids(&[&text]),
+            BTreeSet::from([ScopeRef::root(3), ScopeRef::root(12)])
+        );
         assert!(referenced_ids(&["no stubs", ""]).is_empty());
+    }
+
+    #[test]
+    fn ids_are_found_in_json_serialized_messages() {
+        let block =
+            format!("{SUMMARY_OPEN}7\" title=\"t\">body</scope-summary> {EJECTED_STUB_OPEN}5]");
+        let json = serde_json::to_string(&[serde_json::json!({"role": "user", "content": block})])
+            .unwrap();
+        assert!(
+            !json.contains(SUMMARY_OPEN),
+            "the quote is escaped in {json}"
+        );
+        assert_eq!(
+            referenced_ids(&[&json]),
+            BTreeSet::from([ScopeRef::root(5), ScopeRef::root(7)])
+        );
+    }
+
+    fn sub(task: &str) -> AgentKey {
+        AgentKey::subagent(task)
+    }
+
+    #[test]
+    fn two_agents_store_scope_one_and_both_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("s.jsonl");
+        let root = ScopeStore::for_journal(&journal);
+        let worker = root.for_agent(sub("task-7"));
+        let other = root.for_agent(sub("task-8"));
+        root.put(&stored(1, "the root's material")).unwrap();
+        worker.put(&stored(1, "the worker's material")).unwrap();
+        other
+            .put(&stored(1, "the other worker's material"))
+            .unwrap();
+        worker.put(&stored(2, "the worker's second")).unwrap();
+        assert_eq!(
+            root.get(1).unwrap().unwrap().parts[0].content,
+            "the root's material"
+        );
+        assert_eq!(
+            worker.get(1).unwrap().unwrap().parts[0].content,
+            "the worker's material"
+        );
+        assert_eq!(
+            other.get(1).unwrap().unwrap().parts[0].content,
+            "the other worker's material"
+        );
+        // Ids, indexes and largest ids are each agent's own.
+        assert_eq!(
+            (root.ids(), worker.ids(), other.ids()),
+            (vec![1], vec![1, 2], vec![1])
+        );
+        assert_eq!((root.max_id(), worker.max_id(), other.max_id()), (1, 2, 1));
+        assert_eq!(root.index().len(), 1);
+        assert_eq!(worker.index().len(), 2);
+        assert!(other.get(2).unwrap().is_none());
+        // A reopened store finds the same, and removing one agent's scope leaves the others.
+        let reopened = ScopeStore::for_journal(&journal).for_agent(sub("task-7"));
+        assert_eq!(reopened.ids(), [1, 2]);
+        worker.remove(1).unwrap();
+        assert!(worker.get(1).unwrap().is_none());
+        assert_eq!(
+            root.get(1).unwrap().unwrap().parts[0].content,
+            "the root's material"
+        );
+        assert_eq!(other.ids(), [1]);
+    }
+
+    #[test]
+    fn the_agents_share_one_budget_and_their_labels_stay_with_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let root =
+            ScopeStore::for_journal(&dir.path().join("s.jsonl")).with_limits(4_000, 1_000_000);
+        let worker = root.for_agent(sub("w"));
+        root.put(&stored(1, &"a".repeat(900))).unwrap();
+        // The worker's scope counts against what the root already took.
+        let error = worker.put(&stored(1, &"b".repeat(3_000))).unwrap_err();
+        assert!(error.to_string().contains("would pass"), "{error}");
+        assert!(worker.get(1).unwrap().is_none());
+        worker.put(&stored(1, &"b".repeat(500))).unwrap();
+        assert!(root.bytes() > 1_400);
+        // Labels and the untrusted flag are kept per scope, per agent.
+        let mut web = stored(1, "x");
+        web.parts[0].label = Label::Web;
+        web.parts[0].untrusted = true;
+        worker.put(&web).unwrap();
+        assert!(worker.get(1).unwrap().unwrap().untrusted);
+        assert_eq!(worker.index()[0].labels, [Label::Web]);
+        assert!(!root.get(1).unwrap().unwrap().untrusted);
+        assert_eq!(root.index()[0].labels, [Label::WorkspaceFile]);
+    }
+
+    #[test]
+    fn a_task_id_becomes_a_safe_folder_name_and_two_ids_never_share_one() {
+        for task in [
+            "../../etc/passwd",
+            "a b",
+            "C:\\x",
+            "",
+            "\u{1F600}",
+            "root",
+            "a/b",
+        ] {
+            let AgentKey::Sub(key) = sub(task) else {
+                panic!("a subagent key");
+            };
+            assert!(!key.is_empty() && key.chars().all(is_key_char), "{key}");
+            let dir = ScopeStore::at(PathBuf::from("s.scopes")).for_agent(sub(task));
+            assert_eq!(dir.dir().parent(), Some(Path::new("s.scopes")), "{task}");
+        }
+        assert_eq!(sub("task-7"), AgentKey::Sub("task-7".into()));
+        assert_ne!(sub("a b"), sub("a_b"));
+        assert_ne!(sub("a b"), sub("a?b"));
+        assert_ne!(sub("root"), AgentKey::Root);
+        let long = "x".repeat(500);
+        let AgentKey::Sub(key) = sub(&long) else {
+            panic!("a subagent key");
+        };
+        assert!(key.chars().count() <= MAX_KEY_CHARS + 9);
+        assert_ne!(sub(&long), sub(&format!("{long}y")));
+        // A task id that tries to leave the folder writes inside it.
+        let dir = tempfile::tempdir().unwrap();
+        let root = ScopeStore::at(dir.path().join("s.scopes"));
+        root.for_agent(sub("../../outside"))
+            .put(&stored(1, "x"))
+            .unwrap();
+        assert_eq!(names(dir.path()), ["s.scopes"]);
+        assert_eq!(names(&dir.path().join("s.scopes")).len(), 1);
+    }
+
+    #[test]
+    fn markers_name_the_agent_and_a_bare_id_is_the_root_agent() {
+        let worker = sub("task-7");
+        assert_eq!(ScopeRef::root(3).to_string(), "3");
+        assert_eq!(ScopeRef::new(worker.clone(), 3).to_string(), "task-7/3");
+        let text = format!(
+            "{EJECTED_STUB_OPEN}task-7/3] {SUMMARY_OPEN}task-7/4\" title=\"t\"> \
+             {EJECTED_STUB_OPEN}5] {SUMMARY_OPEN}6\" title=\"t\"> \
+             {EJECTED_STUB_OPEN}task-7/0] {EJECTED_STUB_OPEN}task-7/] {EJECTED_STUB_OPEN}/3] \
+             {EJECTED_STUB_OPEN}a b/3] {EJECTED_STUB_OPEN}../x/3] {EJECTED_STUB_OPEN}x]"
+        );
+        assert_eq!(
+            referenced_ids(&[&text]),
+            BTreeSet::from([
+                ScopeRef::new(worker.clone(), 3),
+                ScopeRef::new(worker.clone(), 4),
+                ScopeRef::root(5),
+                ScopeRef::root(6),
+            ])
+        );
+        // In JSON the quote is escaped, as it is for a bare id.
+        let json = serde_json::to_string(&text).unwrap();
+        assert_eq!(referenced_ids(&[&json]), referenced_ids(&[&text]));
+        // A subagent whose task id is all digits is still told from the root agent.
+        let numeric = sub("12");
+        let text = format!("{EJECTED_STUB_OPEN}12/2] {EJECTED_STUB_OPEN}12]");
+        assert_eq!(
+            referenced_ids(&[&text]),
+            BTreeSet::from([ScopeRef::new(numeric, 2), ScopeRef::root(12)])
+        );
+    }
+
+    #[test]
+    fn a_branch_copies_each_agents_scopes_into_the_same_agents_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (parent_journal, child_journal) =
+            (dir.path().join("aaaa.jsonl"), dir.path().join("bbbb.jsonl"));
+        let parent = ScopeStore::for_journal(&parent_journal);
+        let worker = parent.for_agent(sub("task-7"));
+        let results = format!(
+            "{}/1-grep.txt",
+            dir.path()
+                .join("aaaa.results")
+                .display()
+                .to_string()
+                .replace('\\', "/")
+        );
+        parent.put(&stored(1, "root one")).unwrap();
+        parent
+            .put(&stored(2, "root two, after the branch point"))
+            .unwrap();
+        worker
+            .put(&stored(1, &format!("worker one, see {results}")))
+            .unwrap();
+        worker.put(&stored(2, "worker two")).unwrap();
+        worker
+            .put(&stored(3, "worker three, after the branch point"))
+            .unwrap();
+        parent
+            .for_agent(sub("task-9"))
+            .put(&stored(1, "another worker, not named"))
+            .unwrap();
+        let prefix = format!(
+            "{EJECTED_STUB_OPEN}1] {EJECTED_STUB_OPEN}task-7/1] {SUMMARY_OPEN}task-7/2\" title=\"t\">"
+        );
+        inherit_scopes(&parent_journal, &child_journal, "aaaa", "bbbb", &[&prefix]).unwrap();
+
+        let child = ScopeStore::for_journal(&child_journal);
+        let child_worker = child.for_agent(sub("task-7"));
+        assert_eq!(child.ids(), [1]);
+        assert_eq!(child_worker.ids(), [1, 2]);
+        assert!(child.for_agent(sub("task-9")).get(1).unwrap().is_none());
+        assert_eq!(child.get(1).unwrap().unwrap().parts[0].content, "root one");
+        let copied = child_worker.get(1).unwrap().unwrap();
+        assert!(copied.parts[0].content.contains("bbbb.results/1-grep.txt"));
+        assert!(!copied.parts[0].content.contains("aaaa.results"));
+        assert_eq!(
+            child_worker.get(2).unwrap().unwrap().parts[0].content,
+            "worker two"
+        );
+        assert_eq!(child_worker.index().len(), 2);
+        // The parent is untouched.
+        assert_eq!(worker.ids(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_bare_id_in_a_branch_copies_the_root_agents_scope_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (parent_journal, child_journal) =
+            (dir.path().join("aaaa.jsonl"), dir.path().join("bbbb.jsonl"));
+        let parent = ScopeStore::for_journal(&parent_journal);
+        parent.put(&stored(1, "the root's")).unwrap();
+        parent
+            .for_agent(sub("task-7"))
+            .put(&stored(1, "the worker's"))
+            .unwrap();
+        let prefix = format!("{EJECTED_STUB_OPEN}1]");
+        inherit_scopes(&parent_journal, &child_journal, "aaaa", "bbbb", &[&prefix]).unwrap();
+        let child = ScopeStore::for_journal(&child_journal);
+        assert_eq!(
+            child.get(1).unwrap().unwrap().parts[0].content,
+            "the root's"
+        );
+        assert!(child.for_agent(sub("task-7")).get(1).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_linked_agent_folder_is_refused_and_nothing_is_written_through_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = ScopeStore::at(dir.path().join("s.scopes"));
+        root.put(&stored(1, "one")).unwrap();
+        let worker = root.for_agent(sub("w"));
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(
+            real.join("1.json"),
+            serde_json::to_vec(&stored(1, "secret")).unwrap(),
+        )
+        .unwrap();
+        make_dir_link(&real, worker.dir());
+        assert!(worker.put(&stored(2, "x")).is_err());
+        assert_eq!(names(&real), ["1.json"]);
+        assert!(worker.get(1).unwrap().is_none());
+        assert!(worker.index().is_empty());
+        assert!(worker.ids().is_empty());
+        // The root agent's scopes are not affected.
+        assert_eq!(root.get(1).unwrap().unwrap().parts[0].content, "one");
+    }
+
+    #[test]
+    fn the_untrusted_flag_comes_from_the_parts_and_a_crash_leaves_no_stale_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScopeStore::at(dir.path().join("s.scopes"));
+        let mut scope = stored(1, "x");
+        scope.parts[0].untrusted = true;
+        store.put(&scope).unwrap();
+        // A file whose flag disagrees with its parts reads as the parts say.
+        let mut lie = serde_json::to_value(store.get(1).unwrap().unwrap()).unwrap();
+        lie["untrusted"] = false.into();
+        std::fs::write(store.file(1), serde_json::to_vec(&lie).unwrap()).unwrap();
+        assert!(store.get(1).unwrap().unwrap().untrusted);
+        assert!(store.index()[0].untrusted);
+        // A crash after the index was written without the id, before its file was renamed over:
+        // the index and the files disagree, so the index is rebuilt from the files.
+        store.update_index(1, None);
+        let rebuilt = store.index();
+        assert_eq!(rebuilt.len(), 1);
+        assert_eq!(rebuilt[0].id, 1);
     }
 
     #[test]
@@ -956,6 +1448,33 @@ mod tests {
         // The parent can go: the child's copies stay.
         std::fs::remove_dir_all(parent.dir()).unwrap();
         assert_eq!(child.get(2).unwrap().unwrap().parts[0].content, "kept");
+    }
+
+    #[test]
+    fn a_stub_only_in_the_copied_messages_is_enough_to_copy_its_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent_journal = dir.path().join("aaaa.jsonl");
+        ScopeStore::for_journal(&parent_journal)
+            .put(&stored(4, "kept"))
+            .unwrap();
+        // The journal names no scope; only messages.json (JSON, so quotes are escaped) does.
+        let journal = r#"{"event":"turn_completed"}"#;
+        let messages = serde_json::to_string(&[serde_json::json!({
+            "role": "user",
+            "content": format!("{SUMMARY_OPEN}4\" title=\"t\">x</scope-summary>"),
+        })])
+        .unwrap();
+        let child_journal = dir.path().join("bbbb.jsonl");
+        inherit_scopes(
+            &parent_journal,
+            &child_journal,
+            "aaaa",
+            "bbbb",
+            &[&messages, journal],
+        )
+        .unwrap();
+        let child = ScopeStore::for_journal(&child_journal);
+        assert_eq!(child.get(4).unwrap().unwrap().parts[0].content, "kept");
     }
 
     #[test]
