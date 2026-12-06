@@ -569,6 +569,12 @@ impl Session {
         self.workspace.processes().stop_all();
     }
 
+    /// Like [`Session::stop_processes`], with the kills finished when it returns (before the
+    /// session's scratch folder is deleted).
+    pub fn stop_processes_now(&self) {
+        self.workspace.processes().stop_all_now();
+    }
+
     /// How the session's calls are approved beside the rules.
     pub fn permission_mode(&self) -> PermissionMode {
         self.workspace.permissions().mode()

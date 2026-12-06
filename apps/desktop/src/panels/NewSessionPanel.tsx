@@ -13,7 +13,7 @@ import { IconButton } from "../components/IconButton";
 import { Notice } from "../components/Notice";
 import { Select } from "../components/Select";
 import { Switch } from "../components/Switch";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { environmentById } from "../environments/byId";
 import { houseModelSuggestion } from "../models/houseModels";
 import { useChangeSettings, useSettings } from "../settings/settings";

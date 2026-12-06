@@ -435,6 +435,11 @@ on the drive where their other data is kept):
     is the new one: the new session is started first and replaces the old only on success, and a
     client subscribed to the session keeps receiving, because the connection follows the session
     of the same id. Starting, archiving, and deleting sessions wait while a move runs;
+  - the move is also refused while one of those sessions has a background command running (one
+    an agent started with `run_command` and `background`, or processes it left behind), which can
+    hold its scratch folder open; the error names each session and command, and nothing is
+    stopped for the user. Archiving or deleting a session ends its background commands, and waits
+    for the kills, before its scratch folder is deleted;
   - `workspaces.root` set in the config file by hand, or by `IMPERIUM_WORKSPACES__ROOT`, is
     noticed when the daemon starts (the place the folders were last put is recorded in
     `<data>/workspaces-root.txt`) and moved the same way; if that fails, the daemon keeps using
