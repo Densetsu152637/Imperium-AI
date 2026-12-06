@@ -2,7 +2,7 @@
 //! client, its first line (the runtime's process id for it) is taken and never shown, and
 //! stopping it, or the session, is a second call to the runtime that stops its process group.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,14 +25,18 @@ struct Fake {
     ends: Mutex<Vec<oneshot::Sender<Option<i32>>>>,
     /// The scripts the blocking (stop) calls ran.
     stops: Mutex<Vec<String>>,
-    /// The stop calls fail, as an unreachable runtime's would.
+    /// The stop calls' client exits non-zero without the stop script's last word, as an
+    /// unreachable runtime's would.
     unreachable: AtomicBool,
     /// The stop calls work, but the commands ignore them and keep running.
     survive: AtomicBool,
+    /// How many started commands' waiters got to the end (waited for `finished`).
+    finished: Arc<AtomicUsize>,
 }
 
 struct FakeChild {
     end: oneshot::Receiver<Option<i32>>,
+    finished: Arc<AtomicUsize>,
 }
 
 impl SpawnedChild for FakeChild {
@@ -47,6 +51,13 @@ impl SpawnedChild for FakeChild {
 
     fn kill(&mut self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
+    }
+
+    fn finished(&mut self) -> BoxFuture<'_, ()> {
+        let finished = Arc::clone(&self.finished);
+        Box::pin(async move {
+            finished.fetch_add(1, Ordering::SeqCst);
+        })
     }
 }
 
@@ -96,6 +107,28 @@ impl Fake {
         let line = format!("{} {pid}\n{text}", self.marker(index));
         self.say(index, &line).await;
     }
+
+    /// The runtime says the `index`th command has ended (its shell's last line).
+    async fn end_line(&self, index: usize) {
+        let line = format!("{} end\n", self.marker(index));
+        self.say(index, &line).await;
+    }
+
+    /// The `index`th command's client closes its output.
+    fn close(&self, index: usize) {
+        self.outs.lock().unwrap()[index] = None;
+    }
+
+    /// Waits until a stop call names `needle`.
+    async fn wait_for_stop(&self, needle: &str) {
+        for _ in 0..100 {
+            if self.stops().iter().any(|script| script.contains(needle)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no stop call holds {needle:?}: {:?}", self.stops());
+    }
 }
 
 impl Runner for Fake {
@@ -129,26 +162,36 @@ impl Runner for Fake {
         Ok(Spawned {
             stdout: Some(Box::new(theirs)),
             stderr: None,
-            child: Box::new(FakeChild { end: ended }),
+            child: Box::new(FakeChild {
+                end: ended,
+                finished: Arc::clone(&self.finished),
+            }),
         })
     }
 
     fn run_blocking(&self, spec: &ProcessSpec, _timeout: Duration) -> Result<RunOutput, ToolError> {
+        // The stop call runs from `/`, not the workspace folder.
+        assert_eq!(spec.args[..4], ["exec", "-i", "-w", "/"], "{spec}");
+        let script = spec.args.last().unwrap().clone();
         if self.unreachable.load(Ordering::SeqCst) {
-            return Err(ToolError::Io("no route to host".into()));
+            // The client ran and failed: no error to start it, only a code and a message.
+            return Ok(RunOutput {
+                code: Some(255),
+                stdout: Vec::new(),
+                stderr: b"Error response from daemon: container web is not running".to_vec(),
+            });
         }
-        self.stops
-            .lock()
-            .unwrap()
-            .push(spec.args.last().unwrap().clone());
+        self.stops.lock().unwrap().push(script.clone());
         if !self.survive.load(Ordering::SeqCst) {
             for end in self.ends.lock().unwrap().drain(..) {
                 let _ = end.send(Some(143));
             }
         }
+        // What the script's last `echo` prints, as the runtime would.
+        let last = script.rsplit("echo ").next().unwrap_or_default();
         Ok(RunOutput {
             code: Some(0),
-            stdout: Vec::new(),
+            stdout: format!("{last}\n").into_bytes(),
             stderr: Vec::new(),
         })
     }
@@ -212,9 +255,17 @@ async fn the_start_script_carries_the_marker_and_setsid_only_when_the_runtime_ha
         "{spec}"
     );
     let script = spec.args.last().unwrap();
+    assert_eq!(
+        script,
+        &Remote::background_script("echo hi", &with.marker(0), true),
+        "{script}"
+    );
     assert!(script.starts_with("setsid sh -c "), "{script}");
-    assert!(script.ends_with(" & wait $!"), "{script}");
-    assert!(script.contains("imperium-pid-"), "{script}");
+    assert!(
+        script.contains(" & wait $!; echo \"imperium-pid-"),
+        "{script}"
+    );
+    assert!(script.ends_with(" end\""), "{script}");
     workspace.processes().stop_all();
 
     let without = Fake::with_tools("has git\n");
@@ -226,10 +277,18 @@ async fn the_start_script_carries_the_marker_and_setsid_only_when_the_runtime_ha
         .unwrap();
     let script = without.scripts().remove(0);
     assert!(!script.contains("setsid"), "{script}");
-    assert!(script.starts_with("echo \"imperium-pid-"), "{script}");
     assert!(
-        script.ends_with(&format!("exec sh -c {}", sh_quote(hostile))),
+        script.starts_with("sh -c 'echo \"imperium-pid-"),
         "{script}"
+    );
+    let marker = without.marker(0);
+    let inner = format!("echo \"{marker} $$\"; exec sh -c {}", sh_quote(hostile));
+    assert_eq!(
+        script,
+        format!(
+            "sh -c {} & wait $!; echo \"{marker} end\"",
+            sh_quote(&inner)
+        )
     );
     workspace.processes().stop_all();
 }
@@ -250,7 +309,7 @@ async fn the_process_id_line_is_taken_and_never_shown() {
     assert!(!output.contains("imperium-pid-"), "{output}");
     assert!(output.contains("running for"), "{output}");
 
-    // Stopping it makes one call to the runtime: TERM to the group, then KILL.
+    // Stopping it makes one call to the runtime: TERM to the group, then KILL if it is left.
     let stopped = call(&workspace, "command_stop", r#"{"id":"p1"}"#)
         .await
         .unwrap();
@@ -264,8 +323,8 @@ async fn the_process_id_line_is_taken_and_never_shown() {
     let kill = stops[0].find("kill -KILL -- -4242").expect("then KILL");
     assert!(term < kill, "{}", stops[0]);
     assert!(
-        stops[0].contains("kill -TERM 4242"),
-        "a lone process too: {}",
+        !stops[0].contains("kill -TERM 4242"),
+        "the group only, never a lone process by the same number: {}",
         stops[0]
     );
     assert_eq!(workspace.processes().running(), 0);
@@ -280,9 +339,17 @@ async fn a_command_that_ends_by_itself_is_reported_with_its_exit_code() {
         .unwrap();
     fake.print(0, 7, "built\n").await;
     wait_for(&workspace, "p1", "built").await;
+    // The runtime says it ended, then its client exits with its code.
+    fake.end_line(0).await;
+    fake.close(0);
     fake.ends.lock().unwrap().remove(0).send(Some(3)).unwrap();
     let output = wait_for(&workspace, "p1", "exited with code 3").await;
     assert!(output.contains("built"), "{output}");
+    assert!(
+        !output.contains("imperium-pid-"),
+        "the end line is never shown: {output}"
+    );
+    assert!(!output.contains("client ended"), "{output}");
     assert!(
         fake.stops().is_empty(),
         "nothing to stop: {:?}",
@@ -294,7 +361,7 @@ async fn a_command_that_ends_by_itself_is_reported_with_its_exit_code() {
 async fn an_unreachable_runtime_leaves_the_command_and_the_result_says_so() {
     let fake = Fake::with_tools("has setsid\n");
     let workspace = docker(&fake);
-    // Stopped before it printed its id: there is nothing to address.
+    // Stopped before it printed its id: it waits a little for the id, then says so...
     call(&workspace, "run_command", &background("one"))
         .await
         .unwrap();
@@ -303,8 +370,12 @@ async fn an_unreachable_runtime_leaves_the_command_and_the_result_says_so() {
         .unwrap();
     assert!(early.contains("could not be reached"), "{early}");
     assert!(fake.stops().is_empty());
+    // ...and the stop is remembered: it is made when the id comes after all.
+    fake.print(0, 4141, "").await;
+    fake.wait_for_stop("kill -TERM -- -4141").await;
 
-    // The id is known, but the runtime does not answer.
+    // The id is known, but the runtime does not answer: its client exits non-zero without the
+    // stop script's last word, which is not taken as reaching it.
     call(&workspace, "run_command", &background("two"))
         .await
         .unwrap();
@@ -357,6 +428,87 @@ async fn remote_entries_count_toward_the_limit_and_a_session_stop_stops_each() {
         );
     }
     assert_eq!(processes.running(), 0);
+}
+
+#[tokio::test]
+async fn a_stop_made_before_the_id_arrives_is_made_when_it_does() {
+    let fake = Fake::with_tools("has setsid\n");
+    let workspace = docker(&fake);
+    call(&workspace, "run_command", &background("slow"))
+        .await
+        .unwrap();
+    let (stopped, ()) = tokio::join!(call(&workspace, "command_stop", r#"{"id":"p1"}"#), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        fake.print(0, 555, "").await;
+    });
+    let stopped = stopped.unwrap();
+    assert!(!stopped.contains("could not be reached"), "{stopped}");
+    let stops = fake.stops();
+    assert_eq!(stops.len(), 1, "one call, however many asked: {stops:?}");
+    assert!(stops[0].contains("kill -TERM -- -555"), "{stops:?}");
+}
+
+#[tokio::test]
+async fn a_client_that_ends_before_its_command_has_the_command_stopped_there() {
+    let fake = Fake::with_tools("has setsid\n");
+    let workspace = docker(&fake);
+    call(&workspace, "run_command", &background("serve"))
+        .await
+        .unwrap();
+    fake.print(0, 321, "up\n").await;
+    wait_for(&workspace, "p1", "up").await;
+    // The connection dropped: the client exits, and the runtime never said the command ended.
+    fake.close(0);
+    fake.ends.lock().unwrap().remove(0).send(Some(255)).unwrap();
+    let output = wait_for(&workspace, "p1", "exited with code 255").await;
+    assert!(
+        output.contains("its client ended before the command did, so the command was stopped"),
+        "{output}"
+    );
+    let stops = fake.stops();
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    assert!(stops[0].contains("kill -TERM -- -321"), "{stops:?}");
+
+    // The runtime cannot be reached either: the result says the command may still run there.
+    fake.unreachable.store(true, Ordering::SeqCst);
+    call(&workspace, "run_command", &background("serve"))
+        .await
+        .unwrap();
+    fake.print(1, 654, "up\n").await;
+    wait_for(&workspace, "p2", "up").await;
+    fake.close(1);
+    fake.ends.lock().unwrap().remove(0).send(Some(255)).unwrap();
+    let output = wait_for(&workspace, "p2", "may still be running there").await;
+    assert!(output.contains("exited with code 255"), "{output}");
+}
+
+#[tokio::test]
+async fn a_stopped_command_s_waiter_runs_to_its_end() {
+    // The waiter selects on the stop signal twice; a receiver polled again after it completed
+    // panics, which would end the waiter before it waits for what the client left.
+    let fake = Fake::with_tools("has setsid\n");
+    let workspace = docker(&fake);
+    const COMMANDS: usize = 12;
+    for index in 0..COMMANDS {
+        let id = format!("p{}", index + 1);
+        call(&workspace, "run_command", &background("serve"))
+            .await
+            .unwrap();
+        fake.print(index, 2000 + index as u32, "up\n").await;
+        wait_for(&workspace, &id, "up").await;
+        fake.close(index);
+        let stopped = call(&workspace, "command_stop", &format!(r#"{{"id":"{id}"}}"#))
+            .await
+            .unwrap();
+        assert!(stopped.contains("stopped"), "{stopped}");
+    }
+    for _ in 0..100 {
+        if fake.finished.load(Ordering::SeqCst) == COMMANDS {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(fake.finished.load(Ordering::SeqCst), COMMANDS);
 }
 
 #[cfg(unix)]

@@ -7,14 +7,14 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use imperium_api::framing::defuse_harness_tags;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{oneshot, watch};
 
-use crate::runtime::{Remote, Runner, SpawnEnd, Spawned};
+use crate::runtime::{Remote, Runner, SpawnEnd, Spawned, stop_reached};
 use crate::{Sandbox, ToolError, Workspace, caps};
 
 /// Background commands one session may run at once.
@@ -30,6 +30,9 @@ const STOP_WAIT: Duration = Duration::from_secs(10);
 /// How long the call that stops a remote command's process group may take (it waits up to three
 /// seconds inside the runtime for the group to end after TERM).
 const STOP_CALL: Duration = Duration::from_secs(8);
+/// How long a stop asked for before a remote command printed its process id waits for the id
+/// (the stop is still made if the id comes later).
+const PID_WAIT: Duration = Duration::from_secs(2);
 /// Lines of a finished command's output a completion notice carries.
 const NOTICE_LINES: usize = 5;
 /// Longest line a completion notice carries, in characters.
@@ -108,11 +111,15 @@ impl Entry {
 impl Drop for Table {
     /// The session went away: nothing it started may outlive it.
     fn drop(&mut self) {
-        for entry in &mut self.entries {
-            if entry.active() {
-                entry.stop().kill();
-            }
-        }
+        // Off this thread when it is an async one: a remote command's stop is a blocking call
+        // to its runtime.
+        kill_all(
+            self.entries
+                .iter_mut()
+                .filter(|entry| entry.active())
+                .map(Entry::stop)
+                .collect(),
+        );
         self.lingering
             .iter()
             .for_each(imperium_limits::UnitHandle::stop);
@@ -167,43 +174,101 @@ struct KillerInner {
     unit: Option<imperium_limits::UnitHandle>,
     /// A remote runtime's command: its client is what the fields above end, and this ends the
     /// command itself, in the runtime.
-    remote: Option<RemoteStop>,
+    remote: Option<Arc<RemoteStop>>,
 }
 
 /// How to stop a background command that runs in a remote runtime: its client (`ssh`, `docker
 /// exec`) is a process here, but ending it does not end the command there (`ssh` without a
 /// terminal passes no hangup, and `docker exec` leaves the process running), so a second,
-/// short call to the runtime stops the command's process group.
+/// short call to the runtime stops the command (its process group, when it leads one).
 #[derive(Debug)]
 struct RemoteStop {
     runner: Arc<dyn Runner>,
     target: Remote,
-    /// The folder the stop call runs in.
-    cwd: String,
-    /// The command's process id in the runtime, once it has printed it.
-    pid: Arc<OnceLock<u32>>,
-    /// Set once the stop call has been made, so it is made once.
-    done: AtomicBool,
-    /// Set when a stop could not be made (the command's id was not known yet, or the runtime
-    /// did not answer): the command may still run there.
+    /// Whether the command leads a process group (it was started under `setsid`).
+    group: bool,
+    state: Mutex<StopState>,
+    /// Signalled when the command's process id arrives.
+    arrived: Condvar,
+    /// Set when a stop could not be made (the command's id never came, or the runtime did not
+    /// answer with the stop script's sentinel): the command may still run there.
     unreached: AtomicBool,
 }
 
+#[derive(Debug, Default)]
+struct StopState {
+    /// The command's process id in the runtime, once it has printed it.
+    pid: Option<u32>,
+    /// A stop was asked for (made as soon as the id is known).
+    wanted: bool,
+    /// Stops waiting here for the id to arrive.
+    waiting: usize,
+    /// The stop call has been made (it is made once).
+    done: bool,
+}
+
 impl RemoteStop {
-    /// Stops the command's process group in the runtime, once. Blocks for as long as the call
-    /// takes, at most [`STOP_CALL`].
+    fn new(runner: Arc<dyn Runner>, target: Remote, group: bool) -> Self {
+        RemoteStop {
+            runner,
+            target,
+            group,
+            state: Mutex::new(StopState::default()),
+            arrived: Condvar::new(),
+            unreached: AtomicBool::new(false),
+        }
+    }
+
+    /// The command's process id, once it has printed it.
+    fn pid(&self) -> Option<u32> {
+        lock(&self.state).pid
+    }
+
+    /// The command printed its process id. Returns whether a stop was asked for before it and
+    /// nothing is waiting to make it: the caller then makes it (off the async threads).
+    fn arrived(&self, pid: u32) -> bool {
+        let mut state = lock(&self.state);
+        if state.pid.is_some() {
+            return false;
+        }
+        state.pid = Some(pid);
+        self.arrived.notify_all();
+        state.wanted && state.waiting == 0 && !state.done
+    }
+
+    /// Stops the command in the runtime, once. A stop asked for before the command printed its
+    /// id waits up to [`PID_WAIT`] for it, and is remembered past that: it is made when the id
+    /// arrives. Blocks for as long as the call takes, at most [`STOP_CALL`] more.
     fn stop(&self) {
-        let Some(pid) = self.pid.get().copied() else {
-            self.unreached.store(true, Ordering::SeqCst);
-            return;
+        let pid = {
+            let mut state = lock(&self.state);
+            state.wanted = true;
+            if state.pid.is_none() {
+                state.waiting += 1;
+                state = self
+                    .arrived
+                    .wait_timeout_while(state, PID_WAIT, |state| state.pid.is_none())
+                    .map_or_else(|poisoned| poisoned.into_inner().0, |(state, _)| state);
+                state.waiting -= 1;
+            }
+            let Some(pid) = state.pid else {
+                self.unreached.store(true, Ordering::SeqCst);
+                return;
+            };
+            if state.done {
+                return;
+            }
+            state.done = true;
+            pid
         };
-        if self.done.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let spec = self.target.command(&self.cwd, &Remote::stop_script(pid));
-        if self.runner.run_blocking(&spec, STOP_CALL).is_err() {
-            self.unreached.store(true, Ordering::SeqCst);
-        }
+        let reached = Remote::stop_script(pid, self.group).is_some_and(|script| {
+            // Run from `/`: the workspace folder may be gone by now, and the stop needs none.
+            let spec = self.target.command("/", &script);
+            self.runner
+                .run_blocking(&spec, STOP_CALL)
+                .is_ok_and(|output| stop_reached(&output.stdout))
+        });
+        self.unreached.store(!reached, Ordering::SeqCst);
     }
 }
 
@@ -239,7 +304,7 @@ impl Killer {
     fn remote(
         unit: Option<imperium_limits::UnitHandle>,
         pid: Option<u32>,
-        stop: RemoteStop,
+        stop: Arc<RemoteStop>,
     ) -> Self {
         Killer(Arc::new(KillerInner {
             pid,
@@ -391,10 +456,20 @@ fn container_name(id: &str) -> String {
 }
 
 /// The process id a remote command's first line carries (`<marker> <pid>`), if `line` is it.
+/// An id of 1 or less names no command of ours and is not taken.
 fn marker_pid(line: &[u8], marker: &str) -> Option<u32> {
     let text = String::from_utf8_lossy(line);
     let rest = text.trim_end().strip_prefix(marker)?.strip_prefix(' ')?;
-    rest.trim().parse().ok()
+    rest.trim().parse().ok().filter(|pid| *pid > 1)
+}
+
+/// How many bytes at the end of `bytes` could be the start of `needle` (held back until the
+/// next read tells).
+fn held_back(bytes: &[u8], needle: &[u8]) -> usize {
+    (1..needle.len())
+        .rev()
+        .find(|&len| len <= bytes.len() && bytes.ends_with(&needle[..len]))
+        .unwrap_or(0)
 }
 
 /// A word unlikely to be printed by anything else, for a remote command's process id line.
@@ -414,44 +489,73 @@ fn remote_marker(id: &str) -> String {
 const MARKER_SEARCH: usize = 64 * 1024;
 
 /// Like [`pump`] for a remote command's standard output, whose first line is the process id the
-/// harness asked for: it is taken (into `pid`) and left out of the output; lines before it, if
-/// the runtime's shell printed any, are kept.
+/// harness asked for: it is taken (handed to `stop`, which makes a stop asked for before it) and
+/// left out of the output; lines before it, if the runtime's shell printed any, are kept. The
+/// `<marker> end` line the runtime prints once the command has ended is left out too, and sets
+/// `ended`: a client that closes its output without it left the command running.
 async fn remote_pump(
     mut pipe: impl AsyncRead + Unpin,
     output: Arc<Mutex<Output>>,
     marker: String,
-    pid: Arc<OnceLock<u32>>,
+    stop: Arc<RemoteStop>,
+    ended: Arc<AtomicBool>,
 ) {
+    let end_line = format!("{marker} end");
     let mut chunk = vec![0u8; 8192];
-    // Bytes read while the id line is still being looked for.
+    // Bytes read but not yet shown: while the id line is looked for, or that may be the start of
+    // the end line.
     let mut pending: Vec<u8> = Vec::new();
     let mut searching = true;
+    // The end line came: nothing after it is the command's.
+    let mut done = false;
     while let Ok(read) = pipe.read(&mut chunk).await {
         if read == 0 {
             break;
         }
-        if !searching {
-            lock(&output).push(&chunk[..read]);
+        if done {
             continue;
         }
         pending.extend_from_slice(&chunk[..read]);
         while searching && let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
             let line: Vec<u8> = pending.drain(..=end).collect();
-            match marker_pid(&line, &marker) {
-                Some(value) => {
-                    let _ = pid.set(value);
-                    searching = false;
+            if let Some(value) = marker_pid(&line, &marker) {
+                searching = false;
+                if stop.arrived(value) {
+                    let stop = Arc::clone(&stop);
+                    tokio::task::spawn_blocking(move || stop.stop());
                 }
-                None => lock(&output).push(&line),
+            } else if String::from_utf8_lossy(&line).trim_end() == end_line {
+                done = true;
+                break;
+            } else {
+                lock(&output).push(&line);
             }
         }
-        // Past the limit the line is not coming: show what there is.
-        if pending.len() > MARKER_SEARCH {
+        if done {
+            ended.store(true, Ordering::SeqCst);
+            pending.clear();
+            continue;
+        }
+        if searching {
+            // Past the limit the line is not coming: show what there is.
+            if pending.len() <= MARKER_SEARCH {
+                continue;
+            }
             searching = false;
         }
-        if !searching && !pending.is_empty() {
-            lock(&output).push(&std::mem::take(&mut pending));
+        if let Some(at) = pending
+            .windows(end_line.len())
+            .position(|window| window == end_line.as_bytes())
+        {
+            lock(&output).push(&pending[..at]);
+            pending.clear();
+            ended.store(true, Ordering::SeqCst);
+            done = true;
+            continue;
         }
+        let shown = pending.len() - held_back(&pending, end_line.as_bytes());
+        lock(&output).push(&pending[..shown]);
+        pending.drain(..shown);
     }
     if !pending.is_empty() {
         lock(&output).push(&pending);
@@ -562,6 +666,8 @@ impl Processes {
         let waiter_ran = Arc::clone(&ran);
         tokio::spawn(async move {
             let mut killed = killed;
+            // Whether `killed` has completed: a oneshot receiver must not be polled again after.
+            let mut stopped = false;
             let ended = tokio::select! {
                 outcome = capped.wait() => match outcome {
                     caps::Outcome::Exited(Some(code)) => format!("exited with code {code}"),
@@ -572,6 +678,7 @@ impl Processes {
                 },
                 // Asked to stop, or the table (and with it the session) went away.
                 _ = &mut killed => {
+                    stopped = true;
                     let _ = tokio::task::spawn_blocking(move || waiter_killer.kill()).await;
                     capped.kill().await;
                     "stopped".to_string()
@@ -588,7 +695,7 @@ impl Processes {
             // it is stopped (a container's share of the session's memory is held that long).
             tokio::select! {
                 () = capped.finished() => {}
-                _ = &mut killed => {
+                _ = &mut killed, if !stopped => {
                     if let Some(handle) = capped.handle() {
                         handle.stop();
                     }
@@ -650,19 +757,14 @@ impl Processes {
             mut child,
         } = spawned;
         let (status_tx, status) = watch::channel(None);
-        let pid = Arc::new(OnceLock::new());
-        let killer = Killer::remote(
-            child.unit(),
-            child.id(),
-            RemoteStop {
-                runner: Arc::clone(&remote.runner),
-                target: remote.target.clone(),
-                cwd: remote.folders[0].clone(),
-                pid: Arc::clone(&pid),
-                done: AtomicBool::new(false),
-                unreached: AtomicBool::new(false),
-            },
-        );
+        let stop = Arc::new(RemoteStop::new(
+            Arc::clone(&remote.runner),
+            remote.target.clone(),
+            tools.setsid,
+        ));
+        // Set once the runtime says the command has ended.
+        let ended_there = Arc::new(AtomicBool::new(false));
+        let killer = Killer::remote(child.unit(), child.id(), Arc::clone(&stop));
         let waiter_killer = killer.clone();
         let output = Arc::new(Mutex::new(Output::default()));
         let mut pumps = Vec::new();
@@ -671,7 +773,8 @@ impl Processes {
                 stdout,
                 Arc::clone(&output),
                 marker,
-                pid,
+                Arc::clone(&stop),
+                Arc::clone(&ended_there),
             )));
         }
         if let Some(stderr) = stderr {
@@ -683,7 +786,9 @@ impl Processes {
         let waiter_ran = Arc::clone(&ran);
         tokio::spawn(async move {
             let mut killed = killed;
-            let ended = tokio::select! {
+            // Whether `killed` has completed: a oneshot receiver must not be polled again after.
+            let mut stopped = false;
+            let mut ended = tokio::select! {
                 outcome = child.wait() => match outcome {
                     SpawnEnd::Exited(Some(code)) => format!("exited with code {code}"),
                     SpawnEnd::Exited(None) => "terminated by a signal".to_string(),
@@ -693,6 +798,7 @@ impl Processes {
                 // Asked to stop, or the table (and with it the session) went away: the command
                 // in the runtime first, then its client here.
                 _ = &mut killed => {
+                    stopped = true;
                     let _ = tokio::task::spawn_blocking(move || waiter_killer.kill()).await;
                     child.kill().await;
                     "stopped".to_string()
@@ -701,12 +807,26 @@ impl Processes {
             for pump in pumps {
                 let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
             }
+            // The client ended before the runtime said the command had (ssh lost its connection,
+            // the docker client was killed): the command may still run there, so it is stopped
+            // by its id, and the result says how that went.
+            if !stopped && !ended_there.load(Ordering::SeqCst) && stop.pid().is_some() {
+                let orphan = Arc::clone(&stop);
+                let _ = tokio::task::spawn_blocking(move || orphan.stop()).await;
+                ended.push_str(if stop.unreached.load(Ordering::SeqCst) {
+                    "; its client ended before the command did, and the runtime could not be \
+                     reached to stop it, so it may still be running there"
+                } else {
+                    "; its client ended before the command did, so the command was stopped in \
+                     the runtime"
+                });
+            }
             let _ = waiter_ran.set(started.elapsed());
             let _ = status_tx.send(Some(ended));
             // What the client left running stays in its unit until none is left or it is stopped.
             tokio::select! {
                 () = child.finished() => {}
-                _ = &mut killed => {
+                _ = &mut killed, if !stopped => {
                     if let Some(handle) = child.unit() {
                         handle.stop();
                     }
@@ -1522,19 +1642,31 @@ mod tests {
         assert_eq!(marker_pid(b"mark-1\n", "mark-1"), None);
         assert_eq!(marker_pid(b"mark-12 5\n", "mark-1"), None);
         assert_eq!(marker_pid(b"hello 5\n", "mark-1"), None);
+        // 1 and 0 name no command of ours.
+        assert_eq!(marker_pid(b"mark-1 1\n", "mark-1"), None);
+        assert_eq!(marker_pid(b"mark-1 0\n", "mark-1"), None);
         assert_ne!(remote_marker("p1"), remote_marker("p1"));
     }
 
-    /// What `remote_pump` makes of `pieces` read one after the other.
-    async fn pumped(pieces: &[&str]) -> (String, Option<u32>) {
+    /// What `remote_pump` makes of `pieces` read one after the other: the output, the id, and
+    /// whether the end line came.
+    async fn pumped(pieces: &[&str]) -> (String, Option<u32>, bool) {
         let (mut ours, theirs) = tokio::io::duplex(1024);
         let output = Arc::new(Mutex::new(Output::default()));
-        let pid = Arc::new(OnceLock::new());
+        let stop = Arc::new(RemoteStop::new(
+            Arc::new(crate::runtime::ProcessRunner),
+            Remote::Docker {
+                container: "web".into(),
+            },
+            true,
+        ));
+        let ended = Arc::new(AtomicBool::new(false));
         let pump = tokio::spawn(remote_pump(
             theirs,
             Arc::clone(&output),
             "mark-1".into(),
-            Arc::clone(&pid),
+            Arc::clone(&stop),
+            Arc::clone(&ended),
         ));
         for piece in pieces {
             tokio::io::AsyncWriteExt::write_all(&mut ours, piece.as_bytes())
@@ -1545,21 +1677,43 @@ mod tests {
         drop(ours);
         pump.await.unwrap();
         let bytes: Vec<u8> = lock(&output).bytes.iter().copied().collect();
-        (String::from_utf8(bytes).unwrap(), pid.get().copied())
+        (
+            String::from_utf8(bytes).unwrap(),
+            stop.pid(),
+            ended.load(Ordering::SeqCst),
+        )
     }
 
     #[tokio::test]
     async fn the_pump_takes_the_id_line_even_when_it_arrives_in_pieces() {
-        let (text, pid) = pumped(&["mark-1 31\nhello\n", "world\n"]).await;
+        let (text, pid, _) = pumped(&["mark-1 31\nhello\n", "world\n"]).await;
         assert_eq!((text.as_str(), pid), ("hello\nworld\n", Some(31)));
-        let (text, pid) = pumped(&["mar", "k-1 8", "8\nfirst\nsecond"]).await;
+        let (text, pid, _) = pumped(&["mar", "k-1 8", "8\nfirst\nsecond"]).await;
         assert_eq!((text.as_str(), pid), ("first\nsecond", Some(88)));
         // Lines a login shell printed before it stay.
-        let (text, pid) = pumped(&["Welcome\n", "mark-1 5\n", "out\n"]).await;
+        let (text, pid, _) = pumped(&["Welcome\n", "mark-1 5\n", "out\n"]).await;
         assert_eq!((text.as_str(), pid), ("Welcome\nout\n", Some(5)));
         // No id line at all: everything is output, and the id stays unknown.
-        let (text, pid) = pumped(&["just text\n", "no newline"]).await;
+        let (text, pid, ended) = pumped(&["just text\n", "no newline"]).await;
         assert_eq!((text.as_str(), pid), ("just text\nno newline", None));
+        assert!(!ended);
+    }
+
+    #[tokio::test]
+    async fn the_pump_takes_the_end_line_and_says_the_command_ended() {
+        let (text, pid, ended) = pumped(&["mark-1 31\nbuilt\n", "mark-1 end\n"]).await;
+        assert_eq!((text.as_str(), pid, ended), ("built\n", Some(31), true));
+        // In pieces, after output with no newline of its own: the output stays whole.
+        let (text, _, ended) = pumped(&["mark-1 9\nlast", " words", "mark-1 e", "nd\n"]).await;
+        assert_eq!((text.as_str(), ended), ("last words", true));
+        // Something that only starts like the end line is output.
+        let (text, _, ended) = pumped(&["mark-1 9\n", "mark-1 e", "xtra\n"]).await;
+        assert_eq!((text.as_str(), ended), ("mark-1 extra\n", false));
+        // The client closed its output without the end line.
+        let (text, _, ended) = pumped(&["mark-1 9\nhalf"]).await;
+        assert_eq!((text.as_str(), ended), ("half", false));
+        assert_eq!(held_back(b"abc mark-1 e", b"mark-1 end"), "mark-1 e".len());
+        assert_eq!(held_back(b"abc", b"mark-1 end"), 0);
     }
 
     #[test]

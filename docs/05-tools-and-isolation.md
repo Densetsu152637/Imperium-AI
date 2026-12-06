@@ -402,17 +402,27 @@ Both are read-only, so they never ask (an ask rule still asks, a deny rule still
 
 **In a remote runtime** (Docker, WSL, SSH) the runtime lists the files and the matching is done
 here: one call lists the folder's files, NUL-separated (inside a git work tree with `git`
-present, `git ls-files -z -co --exclude-standard`, so `.gitignore` is honoured the way git
-honours it; otherwise `find`, with `.git` left out, and the result says ignore files were not
+present, git's tracked entries with their modes, `git ls-files -z -s`, then its untracked ones,
+`git ls-files -z -o --exclude-standard`, so `.gitignore` is honoured the way git honours it;
+otherwise `find -type f`, with `.git` left out, and the result says ignore files were not
 applied; `include_ignored` always uses `find`), and `glob` matches, sorts, pages and applies
-permission rules exactly as it does on a local folder. `grep` runs `rg --json` over the listed,
+permission rules exactly as it does on a local folder. Only files are listed: a submodule
+(git lists its gitlink, mode 160000) and a nested repository (git lists it as `dir/`) are left
+out, so neither `glob` nor `grep` sees inside them in git mode (`find` lists a nested
+repository's files one by one, each under the rules). A tracked symbolic link is listed under
+its own name, and the rules are checked against that name, not its target, though `rg` and
+`grep` handed that name read the file it points to. `grep` runs `rg --json` over the listed,
 filtered files when the runtime has `rg`, else `grep -E`; with `grep -E` the first line of the
-result says so, because its pattern syntax is the runtime's, not Rust's, and files over 10 MiB
-are not skipped (`rg` skips them). Which programs the runtime has is asked once and kept. Two
-differences from a local search: a tracked file deleted from the work tree is still listed by
-git, and `rg` searches an explicitly named file even if it looks binary. Every command sent to
-the runtime is one quoted `sh -c` string; the pattern follows `-e` and the file names follow
-`--` or arrive on standard input, never inside the script.
+result says so, because its pattern syntax is the runtime's, not Rust's, and files over 10 MiB are not skipped (`rg` skips them).
+`rg` gets `--max-depth 0`, so a name that has become a folder is not walked, and any line it
+prints for a path that was not on the filtered list is dropped. Each file prints at most
+`offset + max_results` matching lines (`-m`), the runtime's output is cut at 1.6 MB (with
+`head -c` when it has it, and here in any case), and a cut result says so. Which programs the
+runtime has is asked once and kept. Two differences from a local search: a tracked file deleted
+from the work tree is still listed by git, and `rg` searches an explicitly named file even if
+it looks binary. Every command sent to the runtime is one quoted `sh -c` string; the pattern
+follows `-e` and the file names follow `--` or arrive on standard input, never inside the
+script.
 
 ### Background commands (implemented)
 
@@ -442,14 +452,23 @@ is dropped, and when the daemon shuts down (which waits up to 5 s for the kills)
 
 **In a remote runtime** the runtime's client (`docker exec`, `wsl.exe`, `ssh`) runs here as a
 capped local child, its output fills the same buffer, and `command_output`, completion notices and
-the limits above are unchanged. The command is started as `echo "<marker> $$"; exec sh -c
-'<command>'`, under `setsid` when the runtime has it (so it leads a process group), and the first
-line, which carries the runtime's process id for it, is taken and never shown. Stopping it (or the
-session) is a second, short call to the runtime that sends TERM to that group, gives it up to 3 s,
-then KILL, and only then ends the local client: ending the client alone would leave the command
+the limits above are unchanged. The command is started in the background of a shell as `sh -c
+'echo "<marker> $$"; exec sh -c <command>'` (under `setsid` when the runtime has it, so the
+command leads a process group of its own); that shell waits for it and then prints
+`<marker> end`. The first line, which carries the runtime's process id for the command, and the
+end line are taken and never shown. Stopping it (or the session) is a second, short call to the
+runtime, run from `/`, that sends TERM, gives it up to 3 s, sends KILL only if it is still
+there, and only then ends the local client: ending the client alone would leave the command
 running (`ssh` without a terminal passes no hangup, and `docker exec` leaves the process
-running). Without `setsid` only the shell is signalled. A runtime that cannot be reached when
-the command is stopped keeps the command, and `command_stop` says so.
+running). With `setsid` the whole group is signalled; without it only the command's own process
+is, so a child it started in the background can outlive `command_stop`. A process id of 1 or
+less is never signalled. A stop asked for before the id line has arrived waits up to 2 s for
+it and, if the id comes later, is made then. The stop script ends by printing a sentinel word,
+and only that word in its output counts as reaching the runtime (not the client's exit code);
+without it `command_stop` says the command may still be running there. When the local client
+ends first (a dropped connection) without the end line, the command is stopped in the runtime by
+its id, and how the command ended says whether that worked. Stops made when a session's table
+is dropped run off the async threads.
 
 **Completion notices.** The agent need not poll: when a background command ends on its own
 (an exit with any code, or a signal), the agent that started it is told once, at the same safe

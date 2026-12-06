@@ -27,7 +27,7 @@ const MAX_LINE_CHARS: usize = 300;
 /// Most context lines around each match.
 pub(crate) const MAX_CONTEXT: usize = 10;
 /// Largest text returned from one call, in characters.
-const MAX_OUTPUT_CHARS: usize = 100_000;
+pub(crate) const MAX_OUTPUT_CHARS: usize = 100_000;
 
 /// What a search looks at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -497,8 +497,10 @@ type FileLines = BTreeMap<usize, (String, bool)>;
 type Printed = Vec<(String, usize, String, bool)>;
 
 /// The lines of `rg --json` output: one `match` or `context` message for each. Paths and lines
-/// that are not UTF-8 text are skipped.
-fn parse_rg(stdout: &str) -> Printed {
+/// that are not UTF-8 text are skipped, and so is any path that is not one of `known` (the
+/// listed files the rules let through): `rg` handed a name that is a folder by now walks into
+/// it, and nothing found there was asked about.
+fn parse_rg(stdout: &str, known: &HashSet<&str>) -> Printed {
     let mut printed = Vec::new();
     for line in stdout.lines() {
         let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -517,6 +519,9 @@ fn parse_rg(stdout: &str) -> Printed {
         ) else {
             continue;
         };
+        if !known.contains(path) {
+            continue;
+        }
         let Ok(number) = usize::try_from(number) else {
             continue;
         };
@@ -688,19 +693,21 @@ pub(crate) async fn grep_remote(
     let found = if walked.files.is_empty() {
         remote_files::SearchOutput::default()
     } else {
+        // No page shows more than this many matches, so no file needs to print more.
+        let max_count = scope.offset.saturating_add(scope.max_results);
         remote_files::search_files(
             workspace,
             &walked.dir,
             engine,
             query,
-            context,
+            (context, max_count),
             &walked.files,
         )
         .await?
     };
     let known: HashSet<&str> = walked.files.iter().map(String::as_str).collect();
     let printed = match engine {
-        Engine::Rg => parse_rg(&found.stdout),
+        Engine::Rg => parse_rg(&found.stdout, &known),
         Engine::Grep => parse_grep(&found.stdout, &known),
     };
     if printed.is_empty()
@@ -736,6 +743,13 @@ pub(crate) async fn grep_remote(
         rendered.more,
         rendered.truncated,
     );
+    if found.truncated {
+        text.push_str(&format!(
+            "\n[the runtime's search output was cut at {} bytes, so matches past that are \
+             missing and the counts are low: narrow the path or glob, or lower context]",
+            remote_files::SEARCH_BYTES
+        ));
+    }
     text.push_str(&walked.notes());
     if engine == Engine::Grep {
         text = format!(
@@ -978,8 +992,9 @@ mod tests {
             r#"{"type":"summary","data":{}}"#,
             "\nnot json\n",
         );
+        let known: HashSet<&str> = ["src/a b.rs"].into();
         assert_eq!(
-            parse_rg(stdout),
+            parse_rg(stdout, &known),
             [
                 ("src/a b.rs".to_string(), 1, "// before".to_string(), false),
                 (
@@ -989,6 +1004,25 @@ mod tests {
                     true
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn rg_lines_from_a_path_that_was_not_listed_are_dropped() {
+        // `vendor/sub` was a submodule folder handed over as a name; rg walked into it and
+        // printed a file no rule was asked about. Only the listed name's lines are kept.
+        let stdout = concat!(
+            r#"{"type":"match","data":{"path":{"text":"vendor/sub/.env"},"lines":{"text":"KEY=secret\n"},"line_number":1}}"#,
+            "\n",
+            r#"{"type":"match","data":{"path":{"text":"./src/lib.rs"},"lines":{"text":"KEY\n"},"line_number":3}}"#,
+            "\n",
+            r#"{"type":"match","data":{"path":{"text":"src/lib.rs"},"lines":{"text":"KEY\n"},"line_number":4}}"#,
+            "\n",
+        );
+        let known: HashSet<&str> = ["vendor/sub", "src/lib.rs"].into();
+        assert_eq!(
+            parse_rg(stdout, &known),
+            [("src/lib.rs".to_string(), 4, "KEY".to_string(), true)]
         );
     }
 

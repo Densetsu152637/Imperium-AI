@@ -362,7 +362,8 @@ impl Runner for Scripted {
     }
 }
 
-const ALL_TOOLS: &str = "has rg\nhas grep\nhas git\nhas setsid\nhas xargs0\nhas head_z\n";
+const ALL_TOOLS: &str =
+    "has rg\nhas grep\nhas git\nhas setsid\nhas xargs0\nhas head_z\nhas head_c\n";
 
 fn docker(fake: &Arc<Scripted>) -> Workspace {
     Workspace::remote(
@@ -379,7 +380,9 @@ fn docker(fake: &Arc<Scripted>) -> Workspace {
 async fn glob_lists_in_the_runtime_and_matches_here() {
     let fake = Arc::new(Scripted::default());
     fake.tools(ALL_TOOLS);
-    fake.listing(b"git\0src/nested/deep.rs\0README.md\0src/lib.rs\0docs/a b.md\0src/notes.md\0");
+    fake.listing(
+        b"git\0others\0src/nested/deep.rs\0README.md\0src/lib.rs\0docs/a b.md\0src/notes.md\0",
+    );
     let workspace = docker(&fake);
     let found = call(&workspace, "glob", r#"{"pattern":"*.rs"}"#)
         .await
@@ -393,7 +396,10 @@ async fn glob_lists_in_the_runtime_and_matches_here() {
     let script = fake.listings().remove(0);
     assert!(script.contains("cd -- '/app' || exit 3"), "{script}");
     assert!(
-        script.contains("git ls-files -z -co --exclude-standard | head -z -n 200001"),
+        script.contains(
+            "{ git ls-files -z -s; printf 'others\\0'; git ls-files -z -o --exclude-standard; } \
+             | head -z -n 200002"
+        ),
         "{script}"
     );
     assert!(script.contains("printf 'find"), "{script}");
@@ -535,7 +541,7 @@ async fn a_denied_file_is_withheld_and_counted() {
 async fn grep_runs_rg_in_the_runtime_and_prints_the_local_form() {
     let fake = Arc::new(Scripted::default());
     fake.tools(ALL_TOOLS);
-    fake.listing(b"git\0src/lib.rs\0src/more.rs\0");
+    fake.listing(b"git\0others\0src/lib.rs\0src/more.rs\0");
     // Recorded `rg --json` output, the files in the order rg's threads finished.
     fake.search(concat!(
         r#"{"type":"begin","data":{"path":{"text":"src/more.rs"}}}"#,
@@ -569,7 +575,8 @@ async fn grep_runs_rg_in_the_runtime_and_prints_the_local_form() {
     let (script, stdin) = fake.searches().pop().unwrap();
     assert!(
         script.contains(
-            "&& xargs -0 rg --json --no-config --max-filesize 10485760 -i -C 1 -e 'beta' --"
+            "&& xargs -0 rg --json --no-config --max-depth 0 --max-filesize 10485760 -m 100 \
+             -i -C 1 -e 'beta' -- | head -c 1600001"
         ),
         "{script}"
     );
@@ -580,6 +587,66 @@ async fn grep_runs_rg_in_the_runtime_and_prints_the_local_form() {
         .unwrap();
     assert!(one.starts_with("src/lib.rs:2:fn beta() {}\n"), "{one}");
     assert!(one.contains("offset=1"), "{one}");
+}
+
+#[tokio::test]
+async fn grep_never_reaches_into_submodules_nested_repositories_or_unlisted_paths() {
+    let fake = Arc::new(Scripted::default());
+    fake.tools(ALL_TOOLS);
+    // Git lists a submodule's gitlink (tracked) and a nested repository as `nested/`
+    // (untracked); neither is a file to search.
+    fake.listing(
+        b"git\0\
+          100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\tsrc/lib.rs\0\
+          160000 4b825dc642cb6eb9a060e54bf8d69288fbee4904 0\tvendor/sub\0\
+          others\0nested/\0notes.md\0",
+    );
+    // Whatever rg prints for a path it was not given (a folder it walked into) is dropped.
+    fake.search(concat!(
+        r#"{"type":"match","data":{"path":{"text":"vendor/sub/.env"},"lines":{"text":"KEY=1\n"},"line_number":1}}"#,
+        "\n",
+        r#"{"type":"match","data":{"path":{"text":"nested/secret.txt"},"lines":{"text":"KEY=2\n"},"line_number":1}}"#,
+        "\n",
+        r#"{"type":"match","data":{"path":{"text":"src/lib.rs"},"lines":{"text":"KEY\n"},"line_number":3}}"#,
+        "\n",
+    ));
+    let workspace = docker(&fake);
+    let found = call(&workspace, "grep", r#"{"pattern":"KEY"}"#)
+        .await
+        .unwrap();
+    assert_eq!(found, "src/lib.rs:3:KEY");
+    let (_, stdin) = fake.searches().pop().unwrap();
+    assert_eq!(stdin.as_deref(), Some(&b"notes.md\0src/lib.rs\0"[..]));
+}
+
+#[tokio::test]
+async fn grep_output_from_the_runtime_is_capped_and_the_result_says_so() {
+    let fake = Arc::new(Scripted::default());
+    fake.tools(ALL_TOOLS);
+    fake.listing(b"find\0./big.log\0");
+    // More output than one call reads (as if the runtime had no `head -c`).
+    let line = r#"{"type":"match","data":{"path":{"text":"big.log"},"lines":{"text":"hit\n"},"line_number":LINE}}"#;
+    let mut output = String::new();
+    let mut number = 0;
+    while output.len() < 2_000_000 {
+        number += 1;
+        output.push_str(&line.replace("LINE", &number.to_string()));
+        output.push('\n');
+    }
+    fake.search(&output);
+    let workspace = docker(&fake);
+    let found = call(&workspace, "grep", r#"{"pattern":"hit","max_results":5}"#)
+        .await
+        .unwrap();
+    assert!(found.starts_with("big.log:1:hit\n"), "{found}");
+    assert!(
+        found.contains("the runtime's search output was cut at 1600000 bytes"),
+        "{found}"
+    );
+    // The runtime is asked to stop early too: per file, and in bytes.
+    let (script, _) = fake.searches().pop().unwrap();
+    assert!(script.contains(" -m 5 "), "{script}");
+    assert!(script.ends_with(" | head -c 1600001"), "{script}");
 }
 
 #[tokio::test]
@@ -610,7 +677,7 @@ async fn grep_falls_back_to_grep_e_and_says_which_dialect_ran() {
     );
     let (script, _) = fake.searches().pop().unwrap();
     assert!(
-        script.contains("xargs -0 grep -n -H -I -E -C 1 -e 'be(ta|ll)' --"),
+        script.contains("xargs -0 grep -n -H -I -E -m 100 -C 1 -e 'be(ta|ll)' --"),
         "{script}"
     );
     // Neither program there: grep says so and runs nothing.

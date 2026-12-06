@@ -76,36 +76,61 @@ impl Remote {
 
     /// The script that runs `command` in the background inside the runtime: it prints
     /// `<marker> <pid>` first (the harness takes that line as the command's remote process id
-    /// and never shows it), then becomes `sh -c <command>`. With `setsid` the command leads a
-    /// process group of its own (the id is the group's), so [`Remote::stop_script`] reaches
-    /// everything it started; without it the id is the shell's only. The command is one quoted
-    /// word at each level, so nothing in it is read by the shells around it. `marker` keeps
-    /// only letters, digits and `-`.
+    /// and never shows it), then becomes `sh -c <command>`, and once that has ended the shell
+    /// around it prints `<marker> end` (also taken), so a client that ends without that line is
+    /// known to have left the command behind. With `setsid` the command leads a process group
+    /// of its own (the id is the group's), so [`Remote::stop_script`] reaches everything it
+    /// started; without it the id is the command's own process, and only that is signalled.
+    /// The command is one quoted word at each level, so nothing in it is read by the shells
+    /// around it. `marker` keeps only letters, digits and `-`.
     pub fn background_script(command: &str, marker: &str, setsid: bool) -> String {
         let marker: String = marker
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
             .collect();
         let inner = format!("echo \"{marker} $$\"; exec sh -c {}", sh_quote(command));
-        if setsid {
-            // Started in the background, so it is not a group leader and `setsid` does not fork:
-            // the shell that prints `$$` is the group's leader.
-            format!("setsid sh -c {} & wait $!", sh_quote(&inner))
-        } else {
-            inner
-        }
-    }
-
-    /// The script that stops the process group `pid` leads in the runtime (`pid` alone when it
-    /// leads none): TERM, up to three seconds for it to end, then KILL for whatever is left.
-    pub fn stop_script(pid: u32) -> String {
+        // Started in the background, so it is not a group leader and `setsid` does not fork:
+        // the shell that prints `$$` (and then becomes the command) is the group's leader.
+        let leader = if setsid { "setsid " } else { "" };
         format!(
-            "kill -TERM -- -{pid} 2>/dev/null || kill -TERM {pid} 2>/dev/null; i=0; \
-             while [ \"$i\" -lt 3 ] && {{ kill -0 -- -{pid} 2>/dev/null || kill -0 {pid} 2>/dev/null; }}; \
-             do sleep 1; i=$((i+1)); done; \
-             kill -KILL -- -{pid} 2>/dev/null || kill -KILL {pid} 2>/dev/null"
+            "{leader}sh -c {} & wait $!; echo \"{marker} end\"",
+            sh_quote(&inner)
         )
     }
+
+    /// The script that stops `pid` in the runtime: the process group it leads when `group`
+    /// (the command was started under `setsid`), else that process alone. TERM, up to three
+    /// seconds for it to end, then KILL only if it is still there; last it prints
+    /// [`STOP_SENTINEL`], which is how the caller knows the runtime ran the script (a client
+    /// that fails, or exits without that word, did not reach it). `None` for a pid of 1 or
+    /// less, which names no command of ours (`kill -- -1` would signal everything).
+    pub fn stop_script(pid: u32, group: bool) -> Option<String> {
+        if pid <= 1 {
+            return None;
+        }
+        let target = if group {
+            format!("-- -{pid}")
+        } else {
+            pid.to_string()
+        };
+        Some(format!(
+            "kill -TERM {target} 2>/dev/null; i=0; \
+             while [ \"$i\" -lt 3 ] && kill -0 {target} 2>/dev/null; do sleep 1; i=$((i+1)); done; \
+             if kill -0 {target} 2>/dev/null; then kill -KILL {target} 2>/dev/null; fi; \
+             echo {STOP_SENTINEL}"
+        ))
+    }
+}
+
+/// The word a stop script prints last: its presence in the call's output, not the client's exit
+/// code, says the runtime was reached.
+pub const STOP_SENTINEL: &str = "imperium-stop-done";
+
+/// Whether a stop call's output shows the runtime ran the whole stop script.
+pub fn stop_reached(stdout: &[u8]) -> bool {
+    decode(stdout)
+        .lines()
+        .any(|line| line.trim() == STOP_SENTINEL)
 }
 
 /// A started process: what it writes, and the controls to wait for it and end it.
@@ -247,7 +272,7 @@ pub trait Runner: Send + Sync + fmt::Debug {
 
     /// Runs `spec` to its end without async support and gives up after `timeout`: the short
     /// call that stops a background command's remote process group, made where nothing can be
-    /// awaited (a table dropped with its session).
+    /// awaited. Only standard output is kept, and it is waited for no longer than `timeout`.
     ///
     /// # Errors
     /// When the program cannot start, times out, or this runner cannot make such a call (the
@@ -262,6 +287,9 @@ pub trait Runner: Send + Sync + fmt::Debug {
         ))
     }
 }
+
+/// Most bytes of standard output a [`Runner::run_blocking`] call keeps.
+const BLOCKING_OUTPUT: u64 = 64 * 1024;
 
 /// Starts real processes.
 #[derive(Debug, Default, Clone, Copy)]
@@ -340,14 +368,26 @@ impl Runner for ProcessRunner {
         let failed = |error: std::io::Error| ToolError::Io(format!("{}: {error}", spec.program));
         let mut command = client_command(spec);
         let plain = command.as_std_mut();
+        // Standard error is not read (a client's banners and warnings say nothing the caller
+        // uses), so it cannot fill a pipe and hold the call up.
         plain
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+            .stderr(std::process::Stdio::null());
         // A stop call acts only on a command that already started, so it is not under a cap
         // (as `caps::quietly` is not).
         let mut child = plain.spawn().map_err(failed)?;
         let deadline = std::time::Instant::now() + timeout;
+        // Standard output is read on a thread of its own while the call runs, and waited for
+        // only until the deadline: a process the client left behind can hold the pipe open.
+        let (sender, read) = std::sync::mpsc::channel();
+        if let Some(pipe) = child.stdout.take() {
+            std::thread::spawn(move || {
+                let mut stdout = Vec::new();
+                let _ = pipe.take(BLOCKING_OUTPUT).read_to_end(&mut stdout);
+                let _ = sender.send(stdout);
+            });
+        }
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
@@ -360,18 +400,14 @@ impl Runner for ProcessRunner {
                 Err(error) => return Err(failed(error)),
             }
         };
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        if let Some(mut pipe) = child.stdout.take() {
-            let _ = pipe.read_to_end(&mut stdout);
-        }
-        if let Some(mut pipe) = child.stderr.take() {
-            let _ = pipe.read_to_end(&mut stderr);
-        }
+        let left = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .max(Duration::from_millis(500));
+        let stdout = read.recv_timeout(left).unwrap_or_default();
         Ok(RunOutput {
             code: status.code(),
             stdout,
-            stderr,
+            stderr: Vec::new(),
         })
     }
 
@@ -597,26 +633,35 @@ mod tests {
     #[test]
     fn a_background_script_prints_its_marker_and_quotes_the_command_at_each_level() {
         let command = "x'; touch /tmp/pwn; echo '$(id)`id`";
-        let plain = Remote::background_script(command, "imperium-pid-1", false);
-        assert_eq!(
-            plain,
-            format!(
-                "echo \"imperium-pid-1 $$\"; exec sh -c {}",
-                sh_quote(command)
-            )
-        );
-        let leader = Remote::background_script(command, "imperium-pid-1", true);
         let inner = format!(
             "echo \"imperium-pid-1 $$\"; exec sh -c {}",
             sh_quote(command)
         );
+        let plain = Remote::background_script(command, "imperium-pid-1", false);
+        assert_eq!(
+            plain,
+            format!(
+                "sh -c {} & wait $!; echo \"imperium-pid-1 end\"",
+                sh_quote(&inner)
+            )
+        );
+        let leader = Remote::background_script(command, "imperium-pid-1", true);
         assert_eq!(
             leader,
-            format!("setsid sh -c {} & wait $!", sh_quote(&inner))
+            format!(
+                "setsid sh -c {} & wait $!; echo \"imperium-pid-1 end\"",
+                sh_quote(&inner)
+            )
         );
         // Whatever the marker holds, only letters, digits and `-` get into the script.
         let odd = Remote::background_script("true", "a b';c\"$(x)", false);
-        assert_eq!(odd, "echo \"abcx $$\"; exec sh -c 'true'");
+        assert_eq!(
+            odd,
+            format!(
+                "sh -c {} & wait $!; echo \"abcx end\"",
+                sh_quote("echo \"abcx $$\"; exec sh -c 'true'")
+            )
+        );
         // Through the runtime's client the script stays one argument or one quoted word.
         let spec = Remote::Docker {
             container: "web".into(),
@@ -635,13 +680,46 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_script_signals_the_group_then_the_process_and_ends_with_kill() {
-        let script = Remote::stop_script(4242);
-        assert!(script.starts_with("kill -TERM -- -4242 2>/dev/null || kill -TERM 4242"));
-        assert!(script.ends_with("kill -KILL -- -4242 2>/dev/null || kill -KILL 4242 2>/dev/null"));
-        let term = script.find("-TERM").unwrap();
-        let kill = script.find("-KILL").unwrap();
-        assert!(term < kill, "{script}");
+    fn a_stop_script_signals_the_group_or_the_process_and_ends_with_its_sentinel() {
+        let group = Remote::stop_script(4242, true).unwrap();
+        assert!(
+            group.starts_with("kill -TERM -- -4242 2>/dev/null;"),
+            "{group}"
+        );
+        assert!(
+            group.contains(
+                "if kill -0 -- -4242 2>/dev/null; then kill -KILL -- -4242 2>/dev/null; fi"
+            ),
+            "KILL only while the group is still there: {group}"
+        );
+        assert!(group.ends_with(&format!("echo {STOP_SENTINEL}")), "{group}");
+        // A group stop never falls back to the lone process, and the reverse.
+        assert!(!group.contains("kill -TERM 4242"), "{group}");
+        let lone = Remote::stop_script(4242, false).unwrap();
+        assert!(lone.starts_with("kill -TERM 4242 2>/dev/null;"), "{lone}");
+        assert!(!lone.contains("-4242"), "{lone}");
+        assert!(
+            lone.contains("then kill -KILL 4242 2>/dev/null; fi"),
+            "{lone}"
+        );
+        let term = lone.find("-TERM").unwrap();
+        let kill = lone.find("-KILL").unwrap();
+        assert!(term < kill, "{lone}");
+        // 1 and 0 name no command of ours (`kill -- -1` would reach every process).
+        assert_eq!(Remote::stop_script(1, true), None);
+        assert_eq!(Remote::stop_script(0, false), None);
+    }
+
+    #[test]
+    fn only_the_sentinel_says_a_stop_call_reached_the_runtime() {
+        assert!(stop_reached(format!("{STOP_SENTINEL}\n").as_bytes()));
+        assert!(stop_reached(
+            format!("motd\r\n{STOP_SENTINEL}\r\n").as_bytes()
+        ));
+        assert!(!stop_reached(b""));
+        assert!(!stop_reached(
+            b"ssh: connect to host devbox: No route to host\n"
+        ));
     }
 
     #[test]
