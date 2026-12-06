@@ -1,0 +1,415 @@
+//! `session.merge`: a branch's file changes, applied to the session it was branched from.
+//!
+//! The branch (made with its own worktree) recorded the files of its branch point as a commit
+//! on a private ref. For each repository, the source's files now (`ours`) and the branch's
+//! files now (`theirs`) are snapshotted and merged three ways against that base in git objects
+//! ([`crate::merge`]); the source's index, HEAD and branches are never touched. Every repository
+//! is merged in memory first, and nothing is written when any file conflicts, a file the safety
+//! floor guards (`.env`, keys) would change, or a repository could not be merged. Otherwise a
+//! checkpoint of the source comes first, so `session.rewind` undoes the merge, then the changed
+//! files are written. Conversations are not merged: the source's journal gets a notice, and its
+//! agent a short report at its next turn.
+
+use std::path::{Path, PathBuf};
+
+use imperium_policy::permissions::{CallKind, Target, safety_floor};
+use imperium_protocol::methods::{MergeRepo, SessionMergeParams, SessionMergeResult};
+use imperium_protocol::session::{AgentEvent, ROOT_AGENT, SessionEvent, SessionStatus};
+
+use super::{DaemonState, Placement};
+use crate::checkpoints::Files;
+use crate::merge::{self, BranchBase, Outcome};
+use crate::safe_git;
+
+/// How much of the branch's last reply the source's agent is told.
+const REPLY_CHARS: usize = 2_000;
+
+/// How many changed files the report to the source's agent names.
+const NAMED_FILES: usize = 40;
+
+/// One repository's merge, worked out and not yet written.
+struct Plan {
+    top: PathBuf,
+    ours: Files,
+    tree: String,
+}
+
+impl DaemonState {
+    /// `session.merge`.
+    pub(crate) fn merge_branch(
+        &self,
+        params: &SessionMergeParams,
+    ) -> Result<SessionMergeResult, String> {
+        let branch = params.session_id.as_str();
+        if self.is_archived(branch) {
+            return Err("the branch is archived; unarchive it first".into());
+        }
+        let branch_session = self
+            .session(branch)
+            .ok_or_else(|| format!("no running session {branch}"))?;
+        let branch_placement = self.placement(branch);
+        let source = branch_placement
+            .branched_from
+            .as_ref()
+            .map(|origin| origin.session_id.clone())
+            .ok_or(
+                "this session was not branched from another, so there is nothing to merge into",
+            )?;
+        if self.is_archived(&source) {
+            return Err("the session it was branched from is archived; unarchive it first".into());
+        }
+        let source_session = self
+            .session(&source)
+            .ok_or_else(|| format!("the session it was branched from ({source}) is gone"))?;
+        let source_placement = self.placement(&source);
+        for (id, session) in [
+            (branch, &branch_session),
+            (source.as_str(), &source_session),
+        ] {
+            if self.turn_running(id, session) {
+                return Err(format!(
+                    "a turn is running in session {id}; wait for it to finish or stop it first"
+                ));
+            }
+        }
+        // Worktrees of its own: a branch on its source's folders shares every file with it.
+        let own = branch_placement.worktrees.iter().any(|tree| {
+            !source_placement
+                .worktrees
+                .iter()
+                .any(|other| other.path == tree.path)
+        });
+        if !own {
+            return Ok(nothing(
+                "the branch works in the same folders as its source, so there is nothing to merge",
+            ));
+        }
+        if branch_placement.branch_base.is_empty() {
+            return Err(
+                "this branch was made before merging was possible; compare the files in \
+                        the review pane"
+                    .into(),
+            );
+        }
+
+        // Each repository, merged in memory.
+        let (repos, plans) = self.work_out_merges(
+            branch,
+            &branch_placement,
+            &source_placement,
+            &branch_placement.branch_base,
+        );
+        let blocked = repos.iter().any(|repo| {
+            !repo.conflicts.is_empty() || !repo.skipped_secrets.is_empty() || repo.error.is_some()
+        });
+        let changed: usize = repos.iter().map(|repo| repo.changed.len()).sum();
+        let mut result = SessionMergeResult {
+            merged: false,
+            nothing_to_merge: None,
+            repos,
+            checkpoint: None,
+            archived: false,
+        };
+        if blocked {
+            return Ok(result);
+        }
+        if changed == 0 {
+            result.nothing_to_merge =
+                Some("the branch changed no file its source does not already have".into());
+            return Ok(result);
+        }
+        if params.dry_run {
+            return Ok(result);
+        }
+
+        // A checkpoint of the source first, so a rewind undoes the merge.
+        let title = self.summary(&branch_session).title;
+        let title = if title.trim().is_empty() {
+            "(untitled branch)".to_string()
+        } else {
+            title.lines().next().unwrap_or_default().trim().to_string()
+        };
+        let checkpoints = self.checkpoints_of(&source).ok_or(
+            "the session it was branched from keeps no checkpoints (sessions.checkpoints), so a \
+             merge into it could not be undone and was not made",
+        )?;
+        let tops: Vec<PathBuf> = plans.iter().map(|plan| plan.top.clone()).collect();
+        let checkpoint =
+            checkpoints.keep_before_merge(&tops, &format!("Merge of branch {title}"))?;
+        result.checkpoint = Some(checkpoint.number);
+        for plan in &plans {
+            if let Err(error) = merge::apply(&plan.top, &plan.ours, &plan.tree) {
+                return Err(format!(
+                    "{error}; the files before the merge are in checkpoint {}, and rewinding the \
+                     files to it undoes whatever was written",
+                    checkpoint.number
+                ));
+            }
+        }
+        result.merged = true;
+
+        // Tell the source: its journal, and its agent at its next turn.
+        let files: Vec<&str> = result
+            .repos
+            .iter()
+            .flat_map(|repo| repo.changed.iter().map(String::as_str))
+            .collect();
+        source_session.notify(SessionEvent::Notice {
+            message: format!("Merged branch {title}: {} files", files.len()),
+        });
+        let reply = last_reply(&branch_session.subscribe_with_history().0);
+        source_session.report(&report(&title, &files, reply.as_deref()));
+        if params.archive_branch {
+            result.archived = self.archive(branch).is_ok();
+        }
+        Ok(result)
+    }
+
+    /// Whether a turn runs in the session: by its checkpoints when it keeps them, else by its
+    /// status.
+    fn turn_running(&self, id: &str, session: &imperium_engine::Session) -> bool {
+        match self.checkpoints_of(id) {
+            Some(checkpoints) => checkpoints.turn_running(),
+            None => matches!(session.status().0, SessionStatus::Working),
+        }
+    }
+
+    /// Merges each repository the branch recorded a base for, in memory: what would change,
+    /// what conflicts, which secret files would change, and the plan to write the clean ones.
+    /// A repository that could not be merged carries its error. The plans are only usable when
+    /// every repository is clean.
+    fn work_out_merges(
+        &self,
+        branch: &str,
+        branch_placement: &Placement,
+        source_placement: &Placement,
+        bases: &[BranchBase],
+    ) -> (Vec<MergeRepo>, Vec<Plan>) {
+        let mut repos = Vec::new();
+        let mut plans = Vec::new();
+        for (k, base) in bases.iter().enumerate() {
+            let index = self
+                .paths
+                .data_dir()
+                .join("sessions")
+                .join(format!("{branch}.merge-index-{k}.tmp"));
+            let source_dir = source_placement
+                .worktrees
+                .iter()
+                .find(|tree| tree.folder == base.folder)
+                .map_or(base.folder.as_str(), |tree| tree.path.as_str());
+            let branch_dir = branch_placement
+                .worktrees
+                .iter()
+                .find(|tree| tree.folder == base.folder)
+                .map(|tree| tree.path.as_str());
+            let named = safe_git::toplevel(Path::new(source_dir))
+                .map_or_else(|| source_dir.to_string(), |top| top.display().to_string());
+            let mut repo = MergeRepo {
+                repo: named,
+                changed: Vec::new(),
+                conflicts: Vec::new(),
+                skipped_secrets: Vec::new(),
+                error: None,
+            };
+            match merge_one(base, source_dir, branch_dir, &index) {
+                Ok((top, ours, outcome)) => match outcome {
+                    Outcome::Conflicts(files) => repo.conflicts = files,
+                    Outcome::Clean { tree, changed } => {
+                        let (secrets, plain): (Vec<String>, Vec<String>) =
+                            changed.into_iter().partition(|path| is_secret(path));
+                        repo.skipped_secrets = secrets;
+                        repo.changed = plain;
+                        plans.push(Plan { top, ours, tree });
+                    }
+                },
+                Err(error) => repo.error = Some(error),
+            }
+            let _ = std::fs::remove_file(&index);
+            repos.push(repo);
+        }
+        (repos, plans)
+    }
+
+    /// Deletes the branch point refs a deleted session kept, in every repository its record,
+    /// its worktrees, and the `recorded` meta file name.
+    pub(super) fn forget_branch_base(
+        &self,
+        id: &str,
+        placement: &Placement,
+        recorded: &[BranchBase],
+    ) {
+        let mut tops: Vec<PathBuf> = recorded
+            .iter()
+            .chain(&placement.branch_base)
+            .map(|base| PathBuf::from(&base.repo))
+            .collect();
+        tops.extend(
+            placement
+                .worktrees
+                .iter()
+                .filter_map(|tree| safe_git::toplevel(Path::new(&tree.path))),
+        );
+        tops.sort();
+        tops.dedup();
+        for top in tops {
+            merge::forget_base(&top, id);
+        }
+    }
+}
+
+/// A result for a branch with nothing to merge.
+fn nothing(reason: &str) -> SessionMergeResult {
+    SessionMergeResult {
+        merged: false,
+        nothing_to_merge: Some(reason.to_string()),
+        repos: Vec::new(),
+        checkpoint: None,
+        archived: false,
+    }
+}
+
+/// Snapshots both sides of one repository and merges them against the branch point.
+fn merge_one(
+    base: &BranchBase,
+    source_dir: &str,
+    branch_dir: Option<&str>,
+    index: &Path,
+) -> Result<(PathBuf, Files, Outcome), String> {
+    let branch_dir = branch_dir.ok_or("the branch has no worktree for this folder")?;
+    let source_top = safe_git::toplevel(Path::new(source_dir))
+        .ok_or_else(|| format!("{source_dir} is not in a git repository on this machine"))?;
+    let branch_top = safe_git::toplevel(Path::new(branch_dir))
+        .ok_or_else(|| format!("{branch_dir} is not in a git repository on this machine"))?;
+    if source_top == branch_top {
+        return Err("the branch and its source work in the same folder".into());
+    }
+    merge::require_git(&source_top)?;
+    let ours = merge::snapshot(&source_top, index)?;
+    // The branch's files are hashed into the repository's shared object store, so the merge
+    // run in the source's folder sees them.
+    let theirs = merge::snapshot(&branch_top, index)?;
+    let outcome = merge::three_way(&source_top, &base.commit, &ours.commit, &theirs.commit)?;
+    Ok((source_top, ours.files, outcome))
+}
+
+/// Whether the safety floor guards writing this repository file (`.env`, keys, a path in `.git`).
+fn is_secret(path: &str) -> bool {
+    safety_floor(
+        CallKind::Edit,
+        &Target::Path {
+            absolute: format!("/{path}"),
+            relative: None,
+        },
+    )
+}
+
+/// What the branch's root agent last said (its latest turn's text), if anything.
+fn last_reply(history: &[AgentEvent]) -> Option<String> {
+    let mut said = String::new();
+    let mut last = None;
+    for event in history.iter().filter(|event| event.agent_id == ROOT_AGENT) {
+        match &event.event {
+            SessionEvent::TurnStarted { .. } => {
+                if !said.trim().is_empty() {
+                    last = Some(std::mem::take(&mut said));
+                }
+                said.clear();
+            }
+            SessionEvent::TextDelta { text } => said.push_str(text),
+            _ => {}
+        }
+    }
+    if !said.trim().is_empty() {
+        last = Some(said);
+    }
+    last.map(|text| clip(text.trim(), REPLY_CHARS))
+}
+
+/// `text` cut to `limit` characters, with an ellipsis when it was cut.
+fn clip(text: &str, limit: usize) -> String {
+    let mut cut: String = text.chars().take(limit).collect();
+    if text.chars().count() > limit {
+        cut.push_str("...");
+    }
+    cut
+}
+
+/// What the source's agent is told: the branch, the files, the branch's last reply.
+fn report(title: &str, files: &[&str], reply: Option<&str>) -> String {
+    let mut text = format!(
+        "The user merged the branch \"{}\" into this session's files: {} file{} changed on disk.",
+        clip(title, 120),
+        files.len(),
+        if files.len() == 1 { "" } else { "s" }
+    );
+    for file in files.iter().take(NAMED_FILES) {
+        text.push_str(&format!("\n- {file}"));
+    }
+    if files.len() > NAMED_FILES {
+        text.push_str(&format!("\n- and {} more", files.len() - NAMED_FILES));
+    }
+    text.push_str(
+        "\nRead a file again before you edit it. The branch's conversation was not merged.",
+    );
+    match reply {
+        Some(reply) => text.push_str(&format!("\nThe branch's last reply:\n{reply}")),
+        None => text.push_str("\nThe branch has said nothing."),
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_report_names_files_and_clips_the_reply() {
+        let files: Vec<String> = (0..45).map(|n| format!("f{n}.txt")).collect();
+        let named: Vec<&str> = files.iter().map(String::as_str).collect();
+        let text = report("Try B", &named, Some(&"x".repeat(10)));
+        assert!(text.contains("45 files changed"), "{text}");
+        assert!(
+            text.contains("- f39.txt") && !text.contains("- f40.txt"),
+            "{text}"
+        );
+        assert!(text.contains("- and 5 more"), "{text}");
+        assert_eq!(
+            clip(&"y".repeat(3000), REPLY_CHARS).chars().count(),
+            REPLY_CHARS + 3
+        );
+        assert_eq!(clip("short", REPLY_CHARS), "short");
+    }
+
+    #[test]
+    fn secrets_are_the_files_the_floor_guards() {
+        assert!(is_secret(".env"));
+        assert!(is_secret("config/server.pem"));
+        assert!(!is_secret("src/main.rs"));
+    }
+
+    #[test]
+    fn the_last_reply_is_the_latest_turns_text() {
+        let event = |event: SessionEvent| AgentEvent {
+            agent_id: ROOT_AGENT.to_string(),
+            event,
+        };
+        let history = vec![
+            event(SessionEvent::TurnStarted {
+                text: "one".into(),
+                attachments: Vec::new(),
+            }),
+            event(SessionEvent::TextDelta {
+                text: "first".into(),
+            }),
+            event(SessionEvent::TurnStarted {
+                text: "two".into(),
+                attachments: Vec::new(),
+            }),
+            event(SessionEvent::TextDelta { text: "sec".into() }),
+            event(SessionEvent::TextDelta { text: "ond".into() }),
+        ];
+        assert_eq!(last_reply(&history).as_deref(), Some("second"));
+        assert_eq!(last_reply(&[]), None);
+    }
+}

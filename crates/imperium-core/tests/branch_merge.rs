@@ -1,0 +1,505 @@
+//! Merging a branch back (`session.merge`): a branch made with a worktree of its own is merged
+//! three ways into the files of the session it was branched from. Nothing is written when any
+//! file conflicts or a secret file would change, a checkpoint of the source comes first so a
+//! rewind undoes the merge, and the source is told.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::routing::post;
+use imperium_core::{Connection, DaemonState};
+use imperium_protocol::jsonrpc::{Outcome, Response};
+use imperium_protocol::methods::{SessionBranchResult, SessionMergeResult};
+use imperium_protocol::session::{AgentEvent, ROOT_AGENT, SessionEvent, SessionStatus};
+use serde_json::{Value, json};
+
+/// A model that answers `seen:<user messages in the conversation>:<model>`; a message that
+/// holds `slow` is answered after three seconds.
+async fn serve() -> String {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|axum::Json(body): axum::Json<Value>| async move {
+            let messages = body["messages"].as_array().cloned().unwrap_or_default();
+            let users = messages.iter().filter(|m| m["role"] == "user").count();
+            let slow = messages
+                .iter()
+                .any(|m| m["role"] == "user" && m["content"].to_string().contains("slow"));
+            if slow {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            let model = body["model"].as_str().unwrap_or_default();
+            let chunk =
+                json!({"choices": [{"delta": {"content": format!("seen:{users}:{model}")}}]});
+            (
+                [("content-type", "text/event-stream")],
+                format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    url
+}
+
+fn daemon(home: &Path, url: &str) -> Arc<DaemonState> {
+    let config = format!(
+        "[models]\ndefault = \"fake:m\"\n[endpoints.fake]\nbase_url = \"{url}\"\n\
+         [workflow]\nenabled = false\n[memory]\nenabled = false\n"
+    );
+    let settings = imperium_config::Config::from_layers([
+        imperium_config::Layer::defaults(),
+        imperium_config::Layer::new(
+            imperium_config::Source::User("test".into()),
+            config.parse().unwrap(),
+        ),
+    ])
+    .settings()
+    .unwrap();
+    DaemonState::new(imperium_config::Paths::under(home), settings, None)
+}
+
+async fn call(connection: &mut Connection, method: &str, params: Value) -> Result<Value, String> {
+    let frame = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let handled = connection.handle_text(&frame.to_string());
+    let response: Response = match (handled.response, handled.deferred) {
+        (Some(response), _) => response,
+        (None, Some(deferred)) => tokio::time::timeout(Duration::from_secs(60), deferred)
+            .await
+            .expect("a reply within 60 s"),
+        (None, None) => panic!("no reply to {method}"),
+    };
+    match response.outcome {
+        Outcome::Result(value) => Ok(value),
+        Outcome::Error(error) => Err(error.message),
+    }
+}
+
+async fn connect(state: &Arc<DaemonState>) -> Connection {
+    let mut connection = Connection::new(Arc::clone(state)).as_desktop_app_for_tests();
+    call(
+        &mut connection,
+        "system.handshake",
+        json!({"client": {"name": "test", "version": "0"}, "protocol": {"major": 0, "minor": 13}}),
+    )
+    .await
+    .unwrap();
+    connection
+}
+
+/// The session's events once it has finished `turns` root turns.
+async fn after_turns(state: &Arc<DaemonState>, id: &str, turns: usize) -> Vec<AgentEvent> {
+    for _ in 0..600 {
+        if let Some(session) = state.session(id) {
+            let (history, _) = session.subscribe_with_history();
+            let done = history
+                .iter()
+                .filter(|event| {
+                    event.agent_id == ROOT_AGENT
+                        && matches!(
+                            event.event,
+                            SessionEvent::TurnCompleted { .. } | SessionEvent::TurnFailed { .. }
+                        )
+                })
+                .count();
+            if done >= turns {
+                return history;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("session {id} did not finish {turns} turns");
+}
+
+/// What the root said, turn by turn.
+fn replies(history: &[AgentEvent]) -> Vec<String> {
+    let mut said = Vec::new();
+    for event in history.iter().filter(|event| event.agent_id == ROOT_AGENT) {
+        match &event.event {
+            SessionEvent::TurnStarted { .. } => said.push(String::new()),
+            SessionEvent::TextDelta { text } => {
+                if let Some(last) = said.last_mut() {
+                    last.push_str(text);
+                }
+            }
+            _ => {}
+        }
+    }
+    said
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "user.name=t",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// Every file under `dir` but git's own, by path.
+fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.file_name().is_some_and(|name| name == ".git") {
+                continue;
+            }
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let relative = path.strip_prefix(root).unwrap();
+                out.insert(
+                    relative.to_string_lossy().replace('\\', "/"),
+                    std::fs::read(&path).unwrap(),
+                );
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+fn text(dir: &Path, name: &str) -> String {
+    std::fs::read_to_string(dir.join(name)).unwrap()
+}
+
+/// A repository with `a.txt`, `b.txt`, `c.txt` and a tracked `.env`, a session on it that has
+/// finished one turn, and a branch of that session with a worktree of its own.
+struct World {
+    state: Arc<DaemonState>,
+    connection: Connection,
+    home: tempfile::TempDir,
+    _repo: tempfile::TempDir,
+    source_dir: PathBuf,
+    source: String,
+    branch: String,
+    branch_dir: PathBuf,
+}
+
+async fn world() -> World {
+    let url = serve().await;
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let dir = repo.path().to_path_buf();
+    git(&dir, &["init", "-q", "-b", "main"]);
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(dir.join(name), format!("{name} base\n")).unwrap();
+    }
+    std::fs::write(dir.join(".env"), "TOKEN=base\n").unwrap();
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-q", "-m", "init"]);
+    let state = daemon(home.path(), &url);
+    let mut connection = connect(&state).await;
+    let (session, _) = state
+        .create_session(&dir.display().to_string(), None)
+        .unwrap();
+    let source = session.id().to_string();
+    session.send("hello".into()).unwrap();
+    after_turns(&state, &source, 1).await;
+    let branched: SessionBranchResult = serde_json::from_value(
+        call(
+            &mut connection,
+            "session.branch",
+            json!({"session_id": source, "worktree": true, "title": "Try B"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(branched.worktree);
+    let summary = state.summary(&state.session(&branched.session_id).unwrap());
+    let branch_dir = PathBuf::from(&summary.worktrees[0].path);
+    World {
+        state,
+        connection,
+        home,
+        _repo: repo,
+        source_dir: dir,
+        source,
+        branch: branched.session_id,
+        branch_dir,
+    }
+}
+
+impl World {
+    async fn merge(&mut self, params: Value) -> Result<SessionMergeResult, String> {
+        call(&mut self.connection, "session.merge", params)
+            .await
+            .map(|value| serde_json::from_value(value).unwrap())
+    }
+
+    async fn merge_branch(&mut self, extra: Value) -> Result<SessionMergeResult, String> {
+        let mut params = json!({"session_id": self.branch});
+        for (key, value) in extra.as_object().cloned().unwrap_or_default() {
+            params[key] = value;
+        }
+        self.merge(params).await
+    }
+}
+
+#[tokio::test]
+async fn a_clean_merge_writes_the_branchs_changes_keeps_the_sources_own_and_a_rewind_undoes_it() {
+    let mut world = world().await;
+    let (source_dir, branch_dir) = (world.source_dir.clone(), world.branch_dir.clone());
+    // The source has uncommitted work of its own; the branch edits, adds and deletes.
+    std::fs::write(source_dir.join("b.txt"), "b source\n").unwrap();
+    std::fs::write(branch_dir.join("a.txt"), "a branch\n").unwrap();
+    std::fs::write(branch_dir.join("new.txt"), "new in the branch\n").unwrap();
+    std::fs::remove_file(branch_dir.join("c.txt")).unwrap();
+    let before = files(&source_dir);
+
+    // A dry run says what would happen and writes nothing.
+    let dry = world.merge_branch(json!({"dry_run": true})).await.unwrap();
+    assert!(!dry.merged && dry.checkpoint.is_none() && dry.nothing_to_merge.is_none());
+    assert_eq!(dry.repos.len(), 1);
+    assert_eq!(dry.repos[0].changed, ["a.txt", "c.txt", "new.txt"]);
+    assert!(dry.repos[0].conflicts.is_empty() && dry.repos[0].skipped_secrets.is_empty());
+    assert_eq!(files(&source_dir), before, "a dry run writes nothing");
+
+    let merged = world.merge_branch(json!({})).await.unwrap();
+    assert!(merged.merged, "{merged:?}");
+    let checkpoint = merged.checkpoint.expect("a checkpoint was taken first");
+    assert!(!merged.archived);
+    assert_eq!(text(&source_dir, "a.txt"), "a branch\n");
+    assert_eq!(text(&source_dir, "new.txt"), "new in the branch\n");
+    assert!(!source_dir.join("c.txt").exists());
+    assert_eq!(
+        text(&source_dir, "b.txt"),
+        "b source\n",
+        "the source's own uncommitted edit stays"
+    );
+    assert_eq!(
+        text(&branch_dir, "a.txt"),
+        "a branch\n",
+        "the branch is left as it was"
+    );
+    // HEAD, the index and the branches of the source are untouched.
+    assert_eq!(
+        git(&source_dir, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "main"
+    );
+    assert!(
+        git(&source_dir, &["diff", "--cached", "--name-only"]).is_empty(),
+        "nothing was staged"
+    );
+
+    // The source was told: a notice in its journal, and a report its next turn starts with.
+    let session = world.state.session(&world.source).unwrap();
+    let (history, _) = session.subscribe_with_history();
+    let notice = history.iter().find_map(|event| match &event.event {
+        SessionEvent::Notice { message } if message.starts_with("Merged branch") => {
+            Some(message.clone())
+        }
+        _ => None,
+    });
+    assert_eq!(notice.as_deref(), Some("Merged branch Try B: 3 files"));
+    session.send("what changed".into()).unwrap();
+    let history = after_turns(&world.state, &world.source, 2).await;
+    assert_eq!(
+        replies(&history).last().map(String::as_str),
+        Some("seen:3:m"),
+        "the report is a third user message in the conversation"
+    );
+
+    // Rewinding the files to the merge's checkpoint puts the source back.
+    call(
+        &mut world.connection,
+        "session.rewind",
+        json!({"session_id": world.source, "checkpoint": checkpoint, "mode": "files"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(files(&source_dir), before);
+}
+
+#[tokio::test]
+async fn a_conflict_writes_nothing_and_leaves_every_source_file_as_it_was() {
+    let mut world = world().await;
+    let (source_dir, branch_dir) = (world.source_dir.clone(), world.branch_dir.clone());
+    std::fs::write(source_dir.join("a.txt"), "a source\n").unwrap();
+    std::fs::write(branch_dir.join("a.txt"), "a branch\n").unwrap();
+    // A change that would merge cleanly, which must not be written either.
+    std::fs::write(branch_dir.join("c.txt"), "c branch\n").unwrap();
+    let before = files(&source_dir);
+    let checkpoints_before = call(
+        &mut world.connection,
+        "session.checkpoints",
+        json!({"session_id": world.source}),
+    )
+    .await
+    .unwrap();
+
+    let result = world.merge_branch(json!({})).await.unwrap();
+    assert!(!result.merged && result.checkpoint.is_none());
+    assert_eq!(result.repos[0].conflicts, ["a.txt"]);
+    assert_eq!(files(&source_dir), before, "every file is byte-identical");
+    assert_eq!(
+        call(
+            &mut world.connection,
+            "session.checkpoints",
+            json!({"session_id": world.source}),
+        )
+        .await
+        .unwrap(),
+        checkpoints_before,
+        "no checkpoint was taken"
+    );
+}
+
+#[tokio::test]
+async fn a_changed_secret_file_stops_the_merge_and_is_listed() {
+    let mut world = world().await;
+    let (source_dir, branch_dir) = (world.source_dir.clone(), world.branch_dir.clone());
+    std::fs::write(branch_dir.join(".env"), "TOKEN=changed\n").unwrap();
+    std::fs::write(branch_dir.join("a.txt"), "a branch\n").unwrap();
+    let before = files(&source_dir);
+
+    let result = world.merge_branch(json!({})).await.unwrap();
+    assert!(!result.merged);
+    assert_eq!(result.repos[0].skipped_secrets, [".env"]);
+    assert_eq!(result.repos[0].changed, ["a.txt"]);
+    assert_eq!(files(&source_dir), before, "nothing was written");
+}
+
+#[tokio::test]
+async fn a_branch_that_changed_nothing_has_nothing_to_merge() {
+    let mut world = world().await;
+    let before = files(&world.source_dir);
+    let result = world.merge_branch(json!({})).await.unwrap();
+    assert!(!result.merged && result.nothing_to_merge.is_some());
+    assert!(result.checkpoint.is_none());
+    assert_eq!(files(&world.source_dir), before);
+}
+
+#[tokio::test]
+async fn a_branch_on_its_sources_folders_has_nothing_to_merge() {
+    let mut world = world().await;
+    let shared: SessionBranchResult = serde_json::from_value(
+        call(
+            &mut world.connection,
+            "session.branch",
+            json!({"session_id": world.source}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!shared.worktree);
+    let result = world
+        .merge(json!({"session_id": shared.session_id}))
+        .await
+        .unwrap();
+    assert!(!result.merged && result.repos.is_empty());
+    let reason = result.nothing_to_merge.expect("it says why");
+    assert!(reason.contains("same folders"), "{reason}");
+}
+
+#[tokio::test]
+async fn a_merge_is_refused_while_a_turn_runs_in_either_session() {
+    let mut world = world().await;
+    std::fs::write(world.branch_dir.join("a.txt"), "a branch\n").unwrap();
+    let before = files(&world.source_dir);
+    for running in [world.branch.clone(), world.source.clone()] {
+        let session = world.state.session(&running).unwrap();
+        session.send("slow".into()).unwrap();
+        for _ in 0..100 {
+            if session.status().0 == SessionStatus::Working {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let refused = world.merge_branch(json!({})).await.unwrap_err();
+        assert!(refused.contains("a turn is running"), "{refused}");
+        assert_eq!(files(&world.source_dir), before);
+        // Let it end before the next try.
+        after_turns(&world.state, &running, 2).await;
+    }
+}
+
+#[tokio::test]
+async fn a_merge_is_refused_for_an_archived_source_and_for_a_session_that_is_no_branch() {
+    let mut world = world().await;
+    let plain = world
+        .merge(json!({"session_id": world.source}))
+        .await
+        .unwrap_err();
+    assert!(plain.contains("not branched"), "{plain}");
+    let missing = world
+        .merge(json!({"session_id": "nope"}))
+        .await
+        .unwrap_err();
+    assert!(missing.contains("no running session"), "{missing}");
+
+    world.state.archive(&world.source).unwrap();
+    let refused = world.merge_branch(json!({})).await.unwrap_err();
+    assert!(refused.contains("archived"), "{refused}");
+}
+
+#[tokio::test]
+async fn the_branch_point_survives_an_archive_and_a_branch_without_one_is_refused() {
+    let mut world = world().await;
+    std::fs::write(world.branch_dir.join("a.txt"), "a branch\n").unwrap();
+    world.state.archive(&world.branch).unwrap();
+    world.state.unarchive(&world.branch).unwrap();
+    let dry = world.merge_branch(json!({"dry_run": true})).await.unwrap();
+    assert_eq!(dry.repos[0].changed, ["a.txt"], "the base was kept");
+
+    // A branch recorded before merging was possible has no base.
+    world.state.archive(&world.branch).unwrap();
+    let meta = imperium_config::Paths::under(world.home.path())
+        .data_dir()
+        .join("sessions")
+        .join(format!("{}.meta.json", world.branch));
+    let mut record: Value = serde_json::from_str(&std::fs::read_to_string(&meta).unwrap()).unwrap();
+    assert!(record["base"].is_array(), "the base is in the record");
+    record.as_object_mut().unwrap().remove("base");
+    std::fs::write(&meta, record.to_string()).unwrap();
+    world.state.unarchive(&world.branch).unwrap();
+    let refused = world.merge_branch(json!({})).await.unwrap_err();
+    assert!(refused.contains("before merging was possible"), "{refused}");
+}
+
+#[tokio::test]
+async fn archiving_the_branch_after_a_merge_and_deleting_it_removes_its_branch_point() {
+    let mut world = world().await;
+    std::fs::write(world.branch_dir.join("a.txt"), "a branch\n").unwrap();
+    let refs = |dir: &Path| git(dir, &["for-each-ref", "refs/imperium/branches"]);
+    assert!(
+        refs(&world.source_dir).contains(&world.branch),
+        "the base is kept on a ref"
+    );
+
+    let merged = world
+        .merge_branch(json!({"archive_branch": true}))
+        .await
+        .unwrap();
+    assert!(merged.merged && merged.archived, "{merged:?}");
+    assert!(world.state.session(&world.branch).is_none());
+    assert_eq!(text(&world.source_dir, "a.txt"), "a branch\n");
+
+    world.state.delete_session(&world.branch, true).unwrap();
+    assert!(
+        refs(&world.source_dir).is_empty(),
+        "the ref went with the branch"
+    );
+}

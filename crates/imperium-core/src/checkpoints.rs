@@ -793,6 +793,33 @@ impl SessionCheckpoints {
         self.keep("rewind", taken, BTreeMap::new())
     }
 
+    /// Records the files of `repos` as they are now as a `merge` checkpoint (`prompt` says which
+    /// branch is about to be merged in), so rewinding the files to it undoes the merge. Refused
+    /// while a turn is running.
+    pub(crate) fn keep_before_merge(
+        &self,
+        repos: &[PathBuf],
+        prompt: &str,
+    ) -> Result<SessionCheckpoint, String> {
+        let mut inner = self.lock();
+        if inner.pending.is_some() || self.turn_running() {
+            return Err("a turn is running; wait for it to finish or stop it first".into());
+        }
+        let mut snapshots = Vec::new();
+        for top in repos {
+            snapshots.push(self.snapshot(&mut inner, top)?);
+        }
+        let taken = Pending {
+            prompt: prompt.to_string(),
+            at_unix_ms: unix_ms(),
+            journal_offset: std::fs::metadata(&self.journal).map_or(0, |meta| meta.len()),
+            messages: None,
+            snapshots,
+            unwatched: 0,
+        };
+        self.keep("merge", taken, BTreeMap::new())
+    }
+
     /// The files the session's turns changed from checkpoint `since` on, by repository root.
     pub(crate) fn touched_since(&self, since: u32) -> HashMap<String, BTreeSet<String>> {
         let mut touched: HashMap<String, BTreeSet<String>> = HashMap::new();

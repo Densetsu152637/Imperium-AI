@@ -36,6 +36,7 @@ mod llama_runtime;
 mod load;
 mod local;
 mod marketplaces;
+mod merge;
 mod mcp;
 mod mod_install;
 mod model_config;
