@@ -95,11 +95,25 @@ impl From<TlsError> for std::io::Error {
     }
 }
 
+/// What [`TlsServer::open`] did with the certificate and key on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opened {
+    /// The certificate on disk is served as it was.
+    Kept,
+    /// A certificate was made again with the key on disk, so what clients pin still holds:
+    /// for new names (`names_changed`), or because the old one was too old or did not load.
+    Renewed { names_changed: bool },
+    /// A new key was made, so every client that pinned the old one must pin this one. `replaced`
+    /// is `false` when there was no key file (a first start) and `true` when the key file there
+    /// was no longer a key.
+    NewKey { replaced: bool },
+}
+
 /// A certificate and key kept under one folder, and the acceptor built from them.
 pub struct TlsServer {
     dir: PathBuf,
     names: Vec<String>,
-    names_changed: bool,
+    opened: Opened,
     current: RwLock<Current>,
 }
 
@@ -123,29 +137,54 @@ impl TlsServer {
     /// Opens the certificate under `dir`, making one when there is none, when it is old, when
     /// `names` (host names and IP addresses, `localhost` and the like) differ from what it
     /// covers, or when it does not load. A certificate made here keeps the key already on disk
-    /// when that key loads, so its [`TlsServer::spki_sha256`] does not change.
+    /// when that key loads, so its [`TlsServer::spki_sha256`] does not change; a new key is made
+    /// only when there is no key file or it holds no key, and [`TlsServer::opened`] says which.
+    ///
+    /// A key file that is there but cannot be read (permission denied, a sharing violation) is
+    /// an error, and nothing is written: a passing fault must not replace the pinned key.
     pub fn open(dir: impl Into<PathBuf>, names: Vec<String>) -> Result<Self, TlsError> {
         let dir = dir.into();
         let mut names = names;
         names.sort();
         names.dedup();
-        let (current, names_changed) = match load(&dir) {
-            Some((current, covered)) if covered == names => (current, false),
-            Some(_) => (generate(&dir, &names, kept_key(&dir))?, true),
-            None => (generate(&dir, &names, kept_key(&dir))?, false),
+        let (current, opened) = match load(&dir) {
+            Some((current, covered)) if covered == names => (current, Opened::Kept),
+            loaded => {
+                let names_changed = loaded.is_some();
+                match kept_key(&dir)? {
+                    Some(key) => (
+                        generate(&dir, &names, Some(key))?,
+                        Opened::Renewed { names_changed },
+                    ),
+                    None => {
+                        // `kept_key` read the file when it is there, so this is "not a key".
+                        let replaced = std::fs::symlink_metadata(dir.join(KEY_FILE)).is_ok();
+                        (generate(&dir, &names, None)?, Opened::NewKey { replaced })
+                    }
+                }
+            }
         };
         Ok(TlsServer {
             dir,
             names,
-            names_changed,
+            opened,
             current: RwLock::new(current),
         })
+    }
+
+    /// What [`TlsServer::open`] did: kept the certificate, made it again with the same key, or
+    /// made a new key.
+    pub fn opened(&self) -> Opened {
+        self.opened
     }
 
     /// Whether the certificate kept from an earlier run covered other names than the ones this
     /// server was opened with, so a new one was made for them with the same key.
     pub fn names_changed(&self) -> bool {
-        self.names_changed
+        self.opened
+            == Opened::Renewed {
+                names_changed: true,
+            }
     }
 
     /// The certificate's SHA-256 fingerprint as a browser shows it: uppercase hex pairs joined by
@@ -157,7 +196,8 @@ impl TlsServer {
 
     /// The SHA-256 of the certificate's SubjectPublicKeyInfo, as uppercase hex pairs joined by
     /// colons: what a client pins. It stays the same while the key does, across a certificate
-    /// made again for age, names or a damaged file; only [`TlsServer::regenerate`] changes it.
+    /// made again for age, names or a damaged file; only [`TlsServer::regenerate`] changes it,
+    /// or a key file that no longer holds a key ([`Opened::NewKey`]).
     pub fn spki_sha256(&self) -> String {
         self.current().spki_sha256
     }
@@ -281,11 +321,19 @@ fn acceptor_for(
     })
 }
 
-/// The key on disk, when it loads: a certificate made again keeps it, so what clients pin stays
-/// valid. A key that does not load is replaced by a new one.
-fn kept_key(dir: &Path) -> Option<rcgen::KeyPair> {
-    let pem = std::fs::read_to_string(dir.join(KEY_FILE)).ok()?;
-    rcgen::KeyPair::from_pem(&pem).ok()
+/// The key on disk, which a certificate made again keeps so what clients pin stays valid:
+/// `None` when there is no key file or it holds no key (a new one is then made), and an error
+/// when the file could not be read for any other reason, so a passing fault never rotates it.
+fn kept_key(dir: &Path) -> Result<Option<rcgen::KeyPair>, TlsError> {
+    let path = dir.join(KEY_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(TlsError::Io { path, source }),
+    };
+    Ok(std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|pem| rcgen::KeyPair::from_pem(pem).ok()))
 }
 
 /// The certificate on disk and the names it was made for, when it is young enough and loads.
@@ -316,6 +364,7 @@ fn generate(
         let path = path.to_path_buf();
         move |source| TlsError::Io { path, source }
     };
+    let new_key = key.is_none();
     let key_pair = match key {
         Some(key) => key,
         None => rcgen::KeyPair::generate()?,
@@ -338,10 +387,30 @@ fn generate(
 
     std::fs::create_dir_all(dir).map_err(io(dir))?;
     restrict_folder(dir).map_err(io(dir))?;
-    // The key first and the names last, so a partial write is made again on the next open.
-    write_private(&dir.join(KEY_FILE), key_pair.serialize_pem().as_bytes())
-        .map_err(io(&dir.join(KEY_FILE)))?;
-    std::fs::write(dir.join(CERT_FILE), cert.pem()).map_err(io(&dir.join(CERT_FILE)))?;
+    // A kept key is not written again. A new one is written under a temporary name first and
+    // renamed into place only after the certificate, and the names go last: a write cut short
+    // before the rename leaves the old key in place (the certificate then does not match it and
+    // is made again around it on the next open, so the pin holds), and one cut short later is
+    // made again with the new key.
+    let key_path = dir.join(KEY_FILE);
+    let staged = if new_key {
+        let pem = key_pair.serialize_pem();
+        Some(stage_private(&key_path, pem.as_bytes()).map_err(io(&key_path))?)
+    } else {
+        None
+    };
+    let written = std::fs::write(dir.join(CERT_FILE), cert.pem())
+        .map_err(io(&dir.join(CERT_FILE)))
+        .and_then(|()| match &staged {
+            Some(staged) => std::fs::rename(staged, &key_path).map_err(io(&key_path)),
+            None => Ok(()),
+        });
+    if let Err(error) = written {
+        if let Some(staged) = &staged {
+            let _ = std::fs::remove_file(staged);
+        }
+        return Err(error);
+    }
     std::fs::write(dir.join(NAMES_FILE), names.join("\n")).map_err(io(&dir.join(NAMES_FILE)))?;
 
     let key = PrivateKeyDer::try_from(key_pair.serialize_der())
@@ -367,11 +436,11 @@ fn restrict_folder(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Writes `bytes` to `path` through a sibling file with a random name, readable by the owner
-/// only (mode 0600 on Unix; a protected DACL for the current user on Windows, applied while the
-/// file is still empty), so the key is never visible with wider access and a crash never leaves
-/// half a key.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Writes `bytes` to a sibling of `path` with a random name, readable by the owner only (mode
+/// 0600 on Unix; a protected DACL for the current user on Windows, applied while the file is
+/// still empty), and returns that file's path for the caller to rename onto `path`: the key is
+/// never visible with wider access and a crash never leaves half a key.
+fn stage_private(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
     let mut suffix = [0u8; 8];
     getrandom::fill(&mut suffix).map_err(std::io::Error::other)?;
     let temporary = path.with_extension(format!("{}.tmp", imperium_api::encoding::hex(&suffix)));
@@ -390,8 +459,8 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         file.sync_all()
     })();
     drop(file);
-    match written.and_then(|()| std::fs::rename(&temporary, path)) {
-        Ok(()) => Ok(()),
+    match written {
+        Ok(()) => Ok(temporary),
         Err(error) => {
             let _ = std::fs::remove_file(&temporary);
             Err(error)
@@ -670,10 +739,77 @@ mod tests {
         let swapped = TlsServer::open(&path, names()).unwrap();
         assert_eq!(swapped.spki_sha256(), other.spki_sha256());
         assert_ne!(swapped.spki_sha256(), first.spki_sha256());
-        // A key file that does not load cannot be kept.
+        assert_eq!(
+            swapped.opened(),
+            Opened::Renewed {
+                names_changed: false
+            }
+        );
+        // A key file that does not load cannot be kept, and the replacement is reported.
         std::fs::write(path.join(KEY_FILE), "not a key").unwrap();
         let fresh = TlsServer::open(&path, names()).unwrap();
         assert_ne!(fresh.spki_sha256(), swapped.spki_sha256());
+        assert_eq!(fresh.opened(), Opened::NewKey { replaced: true });
+        // No staged key file is left beside it.
+        let leftovers = std::fs::read_dir(&path)
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().ends_with(".tmp")
+            })
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn open_reports_what_it_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tls");
+        let first = TlsServer::open(&path, names()).unwrap();
+        assert_eq!(first.opened(), Opened::NewKey { replaced: false });
+        assert!(!first.names_changed());
+        let again = TlsServer::open(&path, names()).unwrap();
+        assert_eq!(again.opened(), Opened::Kept);
+        let mut more = names();
+        more.push("192.168.1.20".into());
+        let wider = TlsServer::open(&path, more).unwrap();
+        assert_eq!(
+            wider.opened(),
+            Opened::Renewed {
+                names_changed: true
+            }
+        );
+        assert!(wider.names_changed());
+    }
+
+    /// A key file that is there but cannot be read is an error, not a reason for a new key: the
+    /// open fails, nothing is written, and the key is the same once the file can be read again.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_key_fails_the_open_and_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tls");
+        let first = TlsServer::open(&path, names()).unwrap();
+        let key_path = path.join(KEY_FILE);
+        let key_before = std::fs::read(&key_path).unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&key_path).is_ok() {
+            // Running as root, which reads any file: there is nothing to test.
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            return;
+        }
+        // The certificate is made again for new names, which needs the key.
+        let mut more = names();
+        more.push("192.168.1.20".into());
+        let cert_before = std::fs::read(path.join(CERT_FILE)).unwrap();
+        let refused = TlsServer::open(&path, more.clone());
+        assert!(matches!(refused, Err(TlsError::Io { .. })), "{refused:?}");
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&key_path).unwrap(), key_before);
+        assert_eq!(std::fs::read(path.join(CERT_FILE)).unwrap(), cert_before);
+        let reopened = TlsServer::open(&path, more).unwrap();
+        assert_eq!(reopened.spki_sha256(), first.spki_sha256());
     }
 
     #[test]

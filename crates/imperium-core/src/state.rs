@@ -868,15 +868,25 @@ impl DaemonState {
         let tls = if settings.phone.allow_lan {
             let dir = self.paths.data_dir().join("phone-tls");
             let tls = crate::phone::open_tls(dir, address).map_err(std::io::Error::from)?;
-            if tls.names_changed() {
-                tracing::info!(
+            let spki = crate::tls_listener::normalise_fingerprint(&tls.spki_sha256());
+            match tls.opened() {
+                crate::tls_listener::Opened::Renewed {
+                    names_changed: true,
+                } => tracing::info!(
                     address = %address,
                     fingerprint = %tls.fingerprint(),
                     "this computer's host name or the phone bind address changed, so the phone \
                      listener's certificate was made again for the new names with the same key: \
                      paired phones, which pin the key, still connect; a browser that accepted \
                      the old certificate's warning asks again"
-                );
+                ),
+                crate::tls_listener::Opened::NewKey { replaced: true } => tracing::warn!(
+                    spki_sha256 = %spki,
+                    "the phone listener's key file could no longer be read as a key, so a new \
+                     key and certificate were made: every paired phone must pair again \
+                     (`imperium phone pair`)"
+                ),
+                _ => {}
             }
             Some(Arc::new(tls))
         } else {
@@ -887,7 +897,7 @@ impl DaemonState {
             tracing::info!(
                 address = %bound,
                 fingerprint = %tls.fingerprint(),
-                spki_sha256 = %tls.spki_sha256(),
+                spki_sha256 = %crate::tls_listener::normalise_fingerprint(&tls.spki_sha256()),
                 "the phone listener serves HTTPS with a self-signed certificate \
                  (phone.allow_lan): a phone compares this fingerprint with the browser's \
                  certificate details before accepting the warning"
