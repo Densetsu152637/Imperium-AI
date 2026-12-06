@@ -126,6 +126,46 @@ fn the_final_diff_gate_decides_as_designed() {
     assert!(ran.systems.is_empty(), "the diff gate's decisions make no model call");
 }
 
+#[test]
+fn the_final_diff_gate_reads_the_hosts_change_list() {
+    let names = [
+        "a change list is read",
+        "the files that are not the root's own edits are pending",
+        "they keep the host's order",
+        "a file the root's edit tools wrote is left to its diff",
+        "a command's new file is pending",
+        "a subagent's deletion is pending",
+        "a file the host cannot attribute is pending",
+        "a reviewed version is not pending again",
+        "the same file with new content is pending again",
+        "a rewritten file is reviewed once per version",
+        "no change list leaves nothing pending",
+        "text that is not JSON is no change list",
+        "a change list that is not a list is none",
+        "an entry with a field the host does not send is not read",
+        "the review reads the root's diffs, then the other changes with their writers",
+        "deletions and unattributed files are named with who made them",
+        "with no root edits the review reads the other changes alone; with none pending it is the diffs",
+        "a long list is cut at the listing limit",
+        "the cut says how many files are not listed",
+        "the files not listed stay pending, and a short list has no cut note",
+        "pending counts edits and listed files",
+        "no edits and no files is nothing pending",
+        "reviewed files are no longer pending",
+        "a whole change list means commands are not named as unseen",
+        "without a change list the unseen calls are named as before",
+        "without a change list and no unseen calls there is no risk",
+        "pending changes are risks with a change list too",
+        "a truncated change list is an open risk",
+        "a change list that leaves out a folder is an open risk",
+        "a truncated list still replaces the unseen-call names with its own risk",
+        "listed files hold the end of the turn for a review",
+        "reviewed files let the turn end",
+    ];
+    let ran = cases("changes_cases", &names);
+    assert!(ran.systems.is_empty(), "reading the change list makes no model call");
+}
+
 /// The method each call belongs to, from a phrase of its frozen system prompt (the diff methods
 /// and delta review; `tests/consul.rs` has the whole table).
 fn method_of(system: &str) -> &'static str {

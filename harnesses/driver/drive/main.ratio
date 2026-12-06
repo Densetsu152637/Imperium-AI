@@ -106,7 +106,8 @@ import user:emperor {
   dispose, shape, reply_changes_plan, gate_holds, MAX_BRIEF_CHARS, GATE_ROUND_BUDGET, Gate, GateStop,
   new_gate, gate_after, gate_unreviewed, improves_now, after_improvement, open_findings,
   progress_due, change_of, diff_review_due, diff_sends_back, exhausted, out_of_rounds,
-  changes_unseen, diff_cut, diff_window, risk_lines, with_risks, MAX_DIFF_CHARS, whole_upto, finish
+  changes_unseen, diff_cut, diff_window, risk_lines, with_risks, MAX_DIFF_CHARS, whole_upto, finish,
+  parse_changes, pending_files, listed_versions, review_text, pending_count, all_risks, MAX_LISTED, ChangeSet
 }
 
 const PLAN_JSON = r"""
@@ -510,9 +511,9 @@ pub fn diff_cases() -> [Bool] {
     change_of(read) == none,
     text.contains(change_of(wrong).unwrap_or(""), "File: src/stats.py (arguments not decoded)"),
     // 7-9: the review is due only for changes not yet reviewed, while the gate holds
-    diff_review_due(new_gate(), 1, 0),
-    not diff_review_due(new_gate(), 1, 1),
-    not diff_review_due({ ..new_gate(), rounds: 2, open: true, stop: GateStop.no_progress }, 2, 1),
+    diff_review_due(new_gate(), 1),
+    not diff_review_due(new_gate(), 0),
+    not diff_review_due({ ..new_gate(), rounds: 2, open: true, stop: GateStop.no_progress }, 1),
     // 10-11: only a review with open findings that still reviews sends the turn back
     diff_sends_back(gate_after(new_gate(), critique([blocking("f1", "src/stats.py:L1", "Divides by zero.")], [], 1))),
     not diff_sends_back(gate_after(new_gate(), critique([], [], 1))),
@@ -536,7 +537,7 @@ pub fn diff_cases() -> [Bool] {
     text.len(window) < MAX_DIFF_CHARS + 200 and diff_window(["a", "b"]) == "a\nb",
     risk_lines(new_gate(), new_gate(), 0, true, []) == ["Earlier changes were cut from the review, so they were not reviewed."],
     // 26: new edits after a converged diff gate's rounds are spent are not reviewed, and say so
-    exhausted({ ..spent_diff, stop: GateStop.converged }) and not diff_review_due(spent_diff, 2, 1) and risk_lines(new_gate(), spent_diff, 1, false, []) == ["Changes: the latest version was not fully reviewed by Consul.", "1 edits not reviewed."],
+    exhausted({ ..spent_diff, stop: GateStop.converged }) and not diff_review_due(spent_diff, 1) and risk_lines(new_gate(), spent_diff, 1, false, []) == ["Changes: the latest version was not fully reviewed by Consul.", "1 edits not reviewed."],
     // 27-28: the step-limit reply lists open findings and unreviewed edits
     with_risks("Stopped at the step limit.", risk_lines(new_gate(), new_gate(), 3, false, [])) == "Stopped at the step limit.\n\nOpen risks:\n- 3 edits not reviewed.",
     risk_lines(new_gate(), found, 0, false, []) == ["Changes f1 at src/stats.py:L1: Divides by zero."],
@@ -544,12 +545,114 @@ pub fn diff_cases() -> [Bool] {
     diff_cut([near_full, last]) and whole_upto([near_full, last], whole_upto([near_full], 0)) == 2,
     whole_upto([near_full], 0) == 1 and whole_upto([near_full, filler, last], 1) == 1,
     // 31-36: the end-of-turn decision
-    finish(new_gate(), 1, 0, [], false) is review,
-    finish(at_budget, 2, 1, [], false) is spent,
-    finish(new_gate(), 0, 0, ["1 edits not reviewed."], false) is notify,
-    finish(new_gate(), 0, 0, ["1 edits not reviewed."], true) is done,
-    finish(new_gate(), 0, 0, [], false) is done,
-    finish(stopped, 2, 1, ["1 edits not reviewed."], false) is notify,
+    finish(new_gate(), 1, [], false) is review,
+    finish(at_budget, 1, [], false) is spent,
+    finish(new_gate(), 0, ["1 edits not reviewed."], false) is notify,
+    finish(new_gate(), 0, ["1 edits not reviewed."], true) is done,
+    finish(new_gate(), 0, [], false) is done,
+    finish(stopped, 1, ["1 edits not reviewed."], false) is notify,
+  ]
+}
+
+/// The host's `turn.changes` answer for a turn in which the root edited a file, a command wrote one,
+/// a subagent deleted one and a file the host cannot attribute was added (too large to hash).
+const CHANGE_LIST = r"""
+  {"untrusted": true, "note": "paths are untrusted", "digest": "git-blob-sha1", "total": 4,
+   "truncated": false, "unwatched_folders": 0,
+   "changes": [
+     {"path": "src/a.rs", "status": "modified", "before": "b1", "after": "a1", "source": "edit"},
+     {"path": "gen/out.txt", "status": "added", "before": null, "after": "a2", "source": "command"},
+     {"path": "old.txt", "status": "deleted", "before": "b3", "after": null, "source": "subagent"},
+     {"path": "mystery.bin", "status": "added", "before": null, "after": null, "source": "unknown",
+      "large": true, "possible": ["command", "mcp"]}]}
+  """
+
+/// The same turn after the command wrote `gen/out.txt` again.
+const CHANGE_LIST_REWRITTEN = r"""
+  {"untrusted": true, "note": "paths are untrusted", "digest": "git-blob-sha1", "total": 1,
+   "truncated": false, "unwatched_folders": 0,
+   "changes": [
+     {"path": "gen/out.txt", "status": "added", "before": null, "after": "a9", "source": "command"}]}
+  """
+
+const CHANGE_LIST_TRUNCATED = r"""
+  {"untrusted": true, "note": "paths are untrusted", "digest": "git-blob-sha1", "total": 900,
+   "truncated": true, "unwatched_folders": 0,
+   "changes": [
+     {"path": "gen/out.txt", "status": "added", "before": null, "after": "a2", "source": "command"}]}
+  """
+
+const CHANGE_LIST_UNWATCHED = r"""
+  {"untrusted": true, "note": "paths are untrusted", "digest": "git-blob-sha1", "total": 0,
+   "truncated": false, "unwatched_folders": 1, "changes": []}
+  """
+
+fn wire_files(n: Int) -> Str {
+  let nothing = json.parse("null")
+  let files = [{ path: "f{i}.txt", status: "added", before: nothing, after: "d{i}", source: "command" } for i in list.range(0, n)]
+  json.stringify({ truncated: false, unwatched_folders: 0, changes: files })
+}
+
+/// The final-diff gate's use of the host's change list (`turn.changes`), without a model: each
+/// case's result, in order.
+pub fn changes_cases() -> [Bool] {
+  let set: ChangeSet? = parse_changes(CHANGE_LIST)
+  let fresh = pending_files(set, [])
+  let seen = listed_versions(fresh)
+  let again = parse_changes(CHANGE_LIST_REWRITTEN)
+  let diffs = [change_of(edit_call(FIRST_EDIT)).unwrap_or("")]
+  let both = review_text(diffs, fresh)
+  let only = review_text([], fresh)
+  let many = parse_changes(wire_files(MAX_LISTED + 10))
+  let many_fresh = pending_files(many, [])
+  let many_seen = listed_versions(many_fresh)
+  let truncated = parse_changes(CHANGE_LIST_TRUNCATED)
+  let unwatched = parse_changes(CHANGE_LIST_UNWATCHED)
+  let notice = "The host's list of changed files was incomplete (too many files, or a folder outside git), so some changes were not reviewed."
+  [
+    // 0-3: the list is read, and what the root's own edit tools wrote is left to its diff
+    set != none and parse_changes(CHANGE_LIST_TRUNCATED) != none,
+    list.len(fresh) == 3,
+    text.join([f.path for f in fresh], ",") == "gen/out.txt,old.txt,mystery.bin",
+    not list.any(fresh, _.source == "edit"),
+    // 4-6: a command's, a subagent's and an unattributed change are all pending, deletions included
+    list.any(fresh, |f| f.source == "command" and f.status == "added"),
+    list.any(fresh, |f| f.source == "subagent" and f.status == "deleted"),
+    list.any(fresh, |f| f.source == "unknown"),
+    // 7-9: a reviewed version is not pending again; the same file with new content is
+    list.is_empty(pending_files(set, seen)),
+    list.len(pending_files(again, seen)) == 1,
+    list.is_empty(pending_files(again, listed_versions(pending_files(again, [])))),
+    // 10-12: with no list, or text that is not a list, nothing is pending and nothing parses
+    list.is_empty(pending_files(none, [])),
+    parse_changes("not json at all") == none,
+    parse_changes(r"""{"changes": "none"}""") == none,
+    // 13: the host's record is closed: an entry with a field it does not send is not read
+    parse_changes(r"""{"truncated": false, "unwatched_folders": 0, "changes": [{"path": "a", "status": "added", "before": null, "after": "x", "source": "edit", "extra": 1}]}""") == none,
+    // 14-16: the review reads the root's diffs, then the other changes, each file once with its writer
+    text.contains(both, "File: src/stats.py (edited)") and text.contains(both, "File: gen/out.txt (added by command"),
+    text.contains(both, "File: old.txt (deleted by subagent") and text.contains(both, "File: mystery.bin (added by unknown"),
+    text.starts_with(only, "Other changes this turn made") and text.contains(only, "read the files") and review_text(diffs, []) == diff_window(diffs),
+    // 17-19: a long list is cut at MAX_LISTED, says so, and the rest stay pending
+    list.len(many_fresh) == MAX_LISTED + 10 and list.len(many_seen) == MAX_LISTED,
+    text.contains(review_text([], many_fresh), "[10 more changed files are not listed in this review.]"),
+    list.len(pending_files(many, many_seen)) == 10 and not text.contains(only, "more changed files"),
+    // 20-22: pending changes count the edits not reviewed and the listed files not reviewed
+    pending_count(2, 1, fresh) == 4,
+    pending_count(1, 1, []) == 0,
+    pending_count(1, 1, pending_files(set, seen)) == 0,
+    // 23-26: a whole list covers what commands and subagents changed, so they are not named as unseen
+    list.is_empty(all_risks(new_gate(), new_gate(), 0, false, ["run_command"], set)),
+    all_risks(new_gate(), new_gate(), 0, false, ["run_command"], none) == ["Changes made by run_command were not reviewed."],
+    list.is_empty(all_risks(new_gate(), new_gate(), 0, false, [], none)),
+    all_risks(new_gate(), new_gate(), 2, false, [], set) == ["2 edits not reviewed."],
+    // 27-29: a list the host cut short, or that leaves out a folder, is itself an open risk
+    all_risks(new_gate(), new_gate(), 0, false, [], truncated) == [notice],
+    all_risks(new_gate(), new_gate(), 0, false, [], unwatched) == [notice],
+    all_risks(new_gate(), new_gate(), 0, false, ["spawn_agent"], truncated) == [notice],
+    // 30-31: changes the host listed hold the end of the turn like edits do
+    finish(new_gate(), pending_count(0, 0, fresh), [], false) is review,
+    finish(new_gate(), pending_count(0, 0, pending_files(set, seen)), [], false) is done,
   ]
 }
 
