@@ -85,29 +85,6 @@ pub fn split_repo(repo: &str) -> Result<(&str, &str), String> {
     }
 }
 
-#[cfg(test)]
-mod split_tests {
-    use super::split_repo;
-
-    #[test]
-    fn dot_parts_cannot_climb_out_of_a_url_path() {
-        for bad in [
-            "./x",
-            "../x",
-            ".hidden/x",
-            "o/.",
-            "o/..",
-            "o/",
-            "/x",
-            "o/a/b",
-        ] {
-            assert!(split_repo(bad).is_err(), "{bad}");
-        }
-        assert_eq!(split_repo("o/.github").unwrap(), ("o", ".github"));
-        assert_eq!(split_repo("a-b/c_d.e").unwrap(), ("a-b", "c_d.e"));
-    }
-}
-
 #[cfg(feature = "test-host")]
 fn is_loopback_http(base: &str) -> bool {
     ["http://127.0.0.1", "http://localhost", "http://[::1]"]
@@ -823,5 +800,28 @@ impl GitHub for HttpGitHub {
         change: &'a AutoMerge,
     ) -> GhFuture<'a, ()> {
         Box::pin(self.auto_merge(repo, number, change))
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::split_repo;
+
+    #[test]
+    fn dot_parts_cannot_climb_out_of_a_url_path() {
+        for bad in [
+            "./x",
+            "../x",
+            ".hidden/x",
+            "o/.",
+            "o/..",
+            "o/",
+            "/x",
+            "o/a/b",
+        ] {
+            assert!(split_repo(bad).is_err(), "{bad}");
+        }
+        assert_eq!(split_repo("o/.github").unwrap(), ("o", ".github"));
+        assert_eq!(split_repo("a-b/c_d.e").unwrap(), ("a-b", "c_d.e"));
     }
 }
