@@ -36,8 +36,12 @@ const FINDING_RULES = """
   stands, your confidence, its basis and the smallest fix or check. basis "check" is reasoned from
   the artifact, "source" is backed by one of the given sources (cite its URL exactly), and
   "judgement" is opinion with neither. acceptance_changing means the artifact would fail its own
-  goal or acceptance criteria, or a claim in it is false; improvements never block. If your
-  question finds nothing, return no findings. Never pad.
+  goal or acceptance criteria, or a claim in it is false; improvements never block. Every
+  finding quotes the words of the artifact the defect is in: copy them exactly, character for
+  character, into "quote". A finding whose quote is not in the artifact is thrown away. A defect
+  that is something the artifact lacks (a missing step, a missing criterion, a missing check) has
+  nothing to quote: set "absent" to true instead and name where it should be. If your question
+  finds nothing, return no findings. Never pad.
   """
 
 const CRITICAL_QUESTIONS_SYSTEM = """
@@ -136,8 +140,51 @@ fn ask(m: Method, system: Str, b: Brief) -> [Finding] {
     data b.artifact as "artifact"
     data b.sources as "sources you may cite"
     format MethodFindings
-  })
-  tag(m, out, source_urls(b.sources))
+  }, { quote: { ground: ["artifact"], repair: false } })
+  settle(m, out, b, source_urls(b.sources))
+}
+
+/// The most findings of one method that get a `think.verify` pass (each costs a model call).
+const MAX_VERIFIED = 3
+
+/// A method's raw findings as findings of that method. Each finding that quotes the artifact is
+/// checked against its own quote with `think.verify`, and one the quote refutes is dropped; one the
+/// quote neither supports nor refutes stays, since a defect is often an inference from the words,
+/// not what they say. An absence defect goes to the deterministic granularity check instead.
+fn settle(m: Method, raw: Untrusted<MethodFindings>, b: Brief, given: [Untrusted<Str>]) -> [Finding] {
+  let kept = verified([x for x in raw.findings if not x.absent.unwrap_or(false)])
+  let found = tag(m, { findings: kept }, given)
+  if m is granularity {
+    found
+  } else {
+    list.concat(found, route_absence(b, [x for x in raw.findings if x.absent.unwrap_or(false)]))
+  }
+}
+
+/// The findings whose quote the claim they make survives: the finding's impact against its quote
+/// alone (`think.verify`). Findings with no quote are dropped here too, before any model call.
+fn verified(raw: [Untrusted<RawFinding>]) -> [Untrusted<RawFinding>] {
+  var out: [Untrusted<RawFinding>] = []
+  for r in list.take([x for x in raw if x.quote != none], MAX_VERIFIED) {
+    if let q = r.quote {
+      let v = think.verify(r.impact, [q.text])
+      if not (v.status is refuted) {
+        out = list.push(out, r)
+      }
+    }
+  }
+  out
+}
+
+/// Absence defects (a missing step, criterion or check) cannot be quoted, so a model's word is not
+/// enough: they are confirmed only by the deterministic granularity check (`plan_structure`) of a
+/// plan. A model's absence finding is replaced by the structural finding of that check at the same
+/// place; one the check does not confirm, and any absence finding on a diff or a report, is dropped.
+fn route_absence(b: Brief, absent: [Untrusted<RawFinding>]) -> [Finding] {
+  if list.is_empty(absent) or not (b.kind is plan) {
+    return []
+  }
+  [s for s in plan_structure(b.artifact) if list.any(absent, |a| text.lower(text.trim(a.location)) == text.lower(s.location))]
 }
 
 pub harness critical_questions(b: Brief) -> [Finding]
@@ -582,8 +629,8 @@ pub harness precedent(b: Brief) -> [Finding]
     data b.artifact as "artifact"
     data text.show(hits) as "search results"
     format MethodFindings
-  })
-  tag(Method.precedent, out, list.concat(source_urls(b.sources), cited_urls(text.show(hits))))
+  }, { quote: { ground: ["artifact"], repair: false } })
+  settle(Method.precedent, out, b, list.concat(source_urls(b.sources), cited_urls(text.show(hits))))
 }
 
 /// Precedent's search results are live web pages: they are kept out of headless runs, whose
@@ -607,8 +654,8 @@ pub harness delta(b: Brief, prior: ConsulCritique) -> ([Finding], [Untrusted<Str
     data b.artifact as "the revision"
     data b.sources as "sources you may cite"
     format DeltaOut
-  })
-  (tag(Method.delta, { findings: out.findings }, source_urls(b.sources)), out.resolved)
+  }, { quote: { ground: ["the revision"], repair: false } })
+  (settle(Method.delta, { findings: out.findings }, b, source_urls(b.sources)), out.resolved)
 }
 
 /// The improvement pass (workflow: improvement pass): one model pass over an artifact whose review
@@ -742,4 +789,23 @@ test "claims_in drops, and never guesses at, the claims the doc comment of repro
   // The same bullets under a heading that ends in `:` are kept, blank lines or not.
   assert_eq(list.len(claims_in("Totals:\n\n- 900 - 500 = 400")), 1)
   assert_eq(list.len(claims_in("Totals:\n\n\n* 900 - 500 = 400")), 1)
+}
+
+test "an absence defect is replaced by the deterministic check's finding at the same place, or dropped" {
+  let no_acceptance = "Goal: Move it.\nSteps:\n1. Back up.\n2. Copy."
+  let b: Brief = { artifact: no_acceptance, kind: ArtifactKind.plan, goals: "Goal: Move it.", sources: "", persona: false }
+  let raw: RawFinding = {
+    severity: Severity.acceptance_changing,
+    location: "acceptance",
+    impact: "No acceptance criteria are stated.",
+    confidence: Confidence.high,
+    basis: Basis.check,
+    fix_or_check: "Add some.",
+  }
+  let routed = route_absence(b, [raw])
+  assert_eq(list.len(routed), 1)
+  assert(routed[0].method is granularity and routed[0].basis is check, "the check's own finding")
+  assert_eq(route_absence(b, [{ ..raw, location: "Step 3" }]), [])
+  assert_eq(route_absence({ ..b, kind: ArtifactKind.report }, [raw]), [])
+  assert_eq(route_absence({ ..b, artifact: "Acceptance:\n- Rows match\nSteps:\n1. Back up." }, [raw]), [])
 }

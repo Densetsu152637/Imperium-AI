@@ -3,7 +3,7 @@
 //! Model calls are answered in call order. Each test first asserts that order through each call's
 //! system prompt, then gives the replies in that order.
 
-use harness_driver::{Ran, run};
+use harness_driver::{Ran, run, run_when};
 use serde_json::Value;
 
 const EMPTY: &str = r#"{"findings": []}"#;
@@ -53,6 +53,41 @@ fn clean_plan_replies() -> Vec<&'static str> {
     vec![EMPTY, EMPTY, EMPTY, EMPTY, EMPTY, NO_CLAIMS, "none"]
 }
 
+/// A phrase of the verify pass's frozen system prompt (`think.verify`).
+const VERIFY: &str = "careful assistant called by a program";
+const SUPPORTED: &str = r#"{"status": "supported", "citations": [1], "reasons": "The quote says so."}"#;
+const REFUTED: &str = r#"{"status": "refuted", "citations": [1], "reasons": "The quote says the opposite."}"#;
+const UNKNOWN: &str = r#"{"status": "unknown", "citations": [], "reasons": "The quote does not say."}"#;
+
+/// The replies of a clean plan review, each named by the phrase of its method's prompt, after
+/// `first`. A reply that names its call does not depend on the order the methods run in, which
+/// matters once a method makes a verify call of its own.
+fn plan_replies<'a>(first: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    let mut all = first.to_vec();
+    all.extend([
+        ("small enough to check", EMPTY),
+        ("what kind of", EMPTY),
+        ("does a rule actually license", EMPTY),
+        ("what defeats", EMPTY),
+        ("in what concrete situation", EMPTY),
+        ("Copy out each claim", NO_CLAIMS),
+        ("Name the strongest alternative", "none"),
+    ]);
+    all
+}
+
+/// One finding of a model-pass method, with the extra fields `extra` (a quote, or `absent`).
+fn finding_json(location: &str, impact: &str, extra: &str) -> String {
+    format!(
+        r#"{{"findings": [{{"severity": "acceptance_changing", "location": "{location}", "impact": "{impact}",
+            "confidence": "high", "basis": "check", "fix_or_check": "Fix it.", {extra}}}]}}"#
+    )
+}
+
+fn verify_calls(ran: &Ran) -> usize {
+    order(ran).iter().filter(|m| **m == "think").count()
+}
+
 #[test]
 fn a_clean_plan_is_accepted_by_seven_separate_methods() {
     let ran = run("clean_plan", &clean_plan_replies());
@@ -88,11 +123,10 @@ fn the_persona_slot_reaches_the_model_pass_methods_only_when_on() {
 fn a_planted_finding_reaches_the_critique_with_its_method() {
     let planted = r#"{"findings": [{"severity": "acceptance_changing", "location": "Step 2",
         "impact": "Copying while writes continue loses rows.", "confidence": "high",
-        "basis": "check", "fix_or_check": "Freeze writes or dual-write first."}]}"#;
-    let mut replies = clean_plan_replies();
-    replies[2] = planted; // warrant
-    let ran = run("clean_plan", &replies);
-    assert_eq!(order(&ran), PLAN_ORDER);
+        "basis": "check", "fix_or_check": "Freeze writes or dual-write first.",
+        "quote": "Copy the rows to MySQL."}]}"#;
+    let ran = run_when("clean_plan", &plan_replies(&[("does a rule actually license", planted), (VERIFY, SUPPORTED)]));
+    assert_eq!(verify_calls(&ran), 1, "{:?}", order(&ran));
     let c = ran.json();
     assert_eq!(c["verdict"], "revise");
     let f = &findings(&c)[0];
@@ -103,11 +137,9 @@ fn a_planted_finding_reaches_the_critique_with_its_method() {
 fn a_citation_the_model_invents_is_dropped_and_its_finding_becomes_judgement() {
     let invented = r#"{"findings": [{"severity": "improvement", "location": "Step 1",
         "impact": "The restore test is not timed.", "confidence": "medium", "basis": "source",
-        "fix_or_check": "Time the restore.", "sources": ["https://invented.example/x"]}]}"#;
-    let mut replies = clean_plan_replies();
-    replies[3] = invented; // defeaters
-    let ran = run("clean_plan", &replies);
-    assert_eq!(order(&ran), PLAN_ORDER);
+        "fix_or_check": "Time the restore.", "sources": ["https://invented.example/x"],
+        "quote": "Back up PostgreSQL and test a restore."}]}"#;
+    let ran = run_when("clean_plan", &plan_replies(&[("what defeats", invented), (VERIFY, UNKNOWN)]));
     let c = ran.json();
     let f = &findings(&c)[0];
     assert_eq!(f["method"], "defeaters");
@@ -119,11 +151,9 @@ fn a_citation_the_model_invents_is_dropped_and_its_finding_becomes_judgement() {
 #[test]
 fn a_blank_finding_is_dropped() {
     let blank = r#"{"findings": [{"severity": "acceptance_changing", "location": " ",
-        "impact": "Something.", "confidence": "high", "basis": "check", "fix_or_check": "x"}]}"#;
-    let mut replies = clean_plan_replies();
-    replies[0] = blank;
-    let ran = run("clean_plan", &replies);
-    assert_eq!(order(&ran), PLAN_ORDER);
+        "impact": "Something.", "confidence": "high", "basis": "check", "fix_or_check": "x",
+        "quote": "Copy the rows to MySQL."}]}"#;
+    let ran = run_when("clean_plan", &plan_replies(&[("small enough to check", blank), (VERIFY, UNKNOWN)]));
     let c = ran.json();
     assert!(findings(&c).is_empty());
     assert_eq!(c["verdict"], "accept");
@@ -327,10 +357,9 @@ fn the_critic_adapter_passes_a_clean_plan() {
 fn the_critic_adapter_fails_on_a_high_confidence_finding_as_a_blocker() {
     let planted = r#"{"findings": [{"severity": "acceptance_changing", "location": "Step 2",
         "impact": "Copying while writes continue loses rows.", "confidence": "high",
-        "basis": "check", "fix_or_check": "Freeze writes or dual-write first."}]}"#;
-    let mut replies = clean_plan_replies();
-    replies[2] = planted; // warrant
-    let c = run("critic_plan", &replies).json();
+        "basis": "check", "fix_or_check": "Freeze writes or dual-write first.",
+        "quote": "Copy the rows to MySQL."}]}"#;
+    let c = run_when("critic_plan", &plan_replies(&[("does a rule actually license", planted), (VERIFY, SUPPORTED)])).json();
     assert_eq!(c["pass"], false);
     assert_eq!(c["issues"][0]["severity"], "blocker");
     assert_eq!(c["issues"][0]["location"], "Step 2");
@@ -403,4 +432,88 @@ fn a_review_carries_no_improvements() {
     let c = run("clean_plan", &clean_plan_replies()).json();
     assert_eq!(c["improvements"], serde_json::json!([]));
     assert_eq!(c["out_of_scope"], serde_json::json!([]));
+}
+
+// Quote-anchored findings: every finding quotes the artifact, and the quote is checked.
+
+const DEFEAT: &str = "what defeats";
+const WARRANT: &str = "does a rule actually license";
+const REAL_QUOTE: &str = r#""quote": "Copy the rows to MySQL.""#;
+
+#[test]
+fn a_finding_whose_quote_is_not_in_the_artifact_is_dropped_without_a_verify_call() {
+    let fabricated = finding_json("Step 2", "The copy loses rows.", r#""quote": "Delete the old tables right away.""#);
+    let ran = run_when("clean_plan", &plan_replies(&[(WARRANT, &fabricated), (VERIFY, SUPPORTED)]));
+    assert_eq!(verify_calls(&ran), 0, "{:?}", order(&ran));
+    let c = ran.json();
+    assert!(findings(&c).is_empty(), "{c}");
+    assert_eq!(c["failed"], serde_json::json!([]), "a missed quote is dropped, the method does not fail");
+    assert_eq!(c["verdict"], "accept");
+}
+
+#[test]
+fn a_finding_with_no_quote_and_no_absence_is_dropped() {
+    let bare = finding_json("Step 2", "The copy loses rows.", r#""sources": []"#);
+    let ran = run_when("clean_plan", &plan_replies(&[(WARRANT, &bare), (VERIFY, SUPPORTED)]));
+    assert_eq!(verify_calls(&ran), 0);
+    assert!(findings(&ran.json()).is_empty());
+}
+
+#[test]
+fn a_verified_finding_is_kept() {
+    let real = finding_json("Step 2", "The copy loses rows.", REAL_QUOTE);
+    let ran = run_when("clean_plan", &plan_replies(&[(WARRANT, &real), (VERIFY, SUPPORTED)]));
+    assert_eq!(verify_calls(&ran), 1, "{:?}", order(&ran));
+    let c = ran.json();
+    assert_eq!(findings(&c).len(), 1, "{c}");
+    assert_eq!(findings(&c)[0]["method"], "warrant");
+    assert_eq!(c["verdict"], "revise");
+}
+
+#[test]
+fn a_finding_the_quote_neither_supports_nor_refutes_is_kept() {
+    let real = finding_json("Step 2", "The copy loses rows.", REAL_QUOTE);
+    let ran = run_when("clean_plan", &plan_replies(&[(WARRANT, &real), (VERIFY, UNKNOWN)]));
+    assert_eq!(findings(&ran.json()).len(), 1);
+}
+
+#[test]
+fn a_finding_its_own_quote_refutes_is_dropped() {
+    let real = finding_json("Step 2", "The copy loses rows.", REAL_QUOTE);
+    let ran = run_when("clean_plan", &plan_replies(&[(WARRANT, &real), (VERIFY, REFUTED)]));
+    assert_eq!(verify_calls(&ran), 1, "{:?}", order(&ran));
+    let c = ran.json();
+    assert!(findings(&c).is_empty(), "{c}");
+    assert_eq!(c["failed"], serde_json::json!([]));
+    assert_eq!(c["verdict"], "accept");
+}
+
+#[test]
+fn an_absence_defect_takes_the_deterministic_granularity_path() {
+    // The plan has no acceptance criteria: the model's absence finding is confirmed by the
+    // structural check, and is reported as that check's own finding, not on the model's word.
+    let absent = finding_json("Acceptance", "No acceptance criteria are stated.", r#""absent": true"#);
+    let ran = run_when("plan_no_acceptance", &plan_replies(&[(DEFEAT, &absent), (VERIFY, SUPPORTED)]));
+    assert_eq!(verify_calls(&ran), 0, "an absence defect is not verified against a quote");
+    let c = ran.json();
+    let fs = findings(&c);
+    assert_eq!(fs.len(), 1, "the check's finding and the model's are one: {c}");
+    assert_eq!(fs[0]["method"], "granularity");
+    assert_eq!(fs[0]["basis"], "check");
+    assert_eq!(fs[0]["location"], "Acceptance");
+    assert!(!fs[0]["impact"].as_str().unwrap().contains("No acceptance criteria are stated"), "{c}");
+}
+
+#[test]
+fn an_absence_defect_the_check_does_not_confirm_is_dropped() {
+    // The plan states its acceptance criteria, so the structural check finds nothing missing.
+    let absent = finding_json("Acceptance", "No acceptance criteria are stated.", r#""absent": true"#);
+    let ran = run_when("clean_plan", &plan_replies(&[(WARRANT, &absent)]));
+    let c = ran.json();
+    assert!(findings(&c).is_empty(), "{c}");
+    assert_eq!(c["verdict"], "accept");
+    // Nor is one at a place the check does not look at.
+    let elsewhere = finding_json("Step 4", "A step to verify the copy is missing.", r#""absent": true"#);
+    let c = run_when("plan_no_acceptance", &plan_replies(&[(WARRANT, &elsewhere)])).json();
+    assert!(findings(&c).iter().all(|f| f["method"] == "granularity"), "{c}");
 }

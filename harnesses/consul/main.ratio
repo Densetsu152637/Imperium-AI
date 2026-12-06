@@ -41,9 +41,10 @@ const METHOD_WIDTH = 4
 /// Consul's budget for one review, set by every caller in a call override because reading the
 /// window is an engine effect and a declaration must be effect-free (design.md, settings). Up to
 /// eight method frames each read the artifact and write findings, so the token cap is a few
-/// windows, not one.
+/// windows, not one. Each model-pass method also verifies up to three findings against their quotes
+/// (`think.verify`, one or two calls each), which the call cap leaves room for.
 pub fn review_budget(window: Int) -> Budget {
-  { tokens: window * 6, model_calls: 30 }
+  { tokens: window * 6, model_calls: 60 }
 }
 
 /// Consul reviews `artifact` against `goals`. `sources` are the only sources a finding may cite.
@@ -330,6 +331,9 @@ test "parse_request reads the H2 runner's message" {
 // Imperium's). Every model call is answered from the queue below, by the first reply whose `when`
 // occurs in the rendered request.
 
+/// What the verify pass answers for a finding whose quote neither supports nor refutes it.
+const UNKNOWN = r"""{"status": "unknown", "citations": [], "reasons": "The quote does not say."}"""
+
 /// Empty answers for every method, so a test can plant one finding and see it come through. The
 /// specific replies come first: the scripted host takes the first reply whose `when` occurs in the
 /// request, and every model-pass method's prompt also holds "one of Consul's reviewers".
@@ -374,9 +378,11 @@ test "a planted defect found by one method reaches the critique" {
       json: json.parse(r"""
         {"findings": [{"severity": "acceptance_changing", "location": "Step 5",
           "impact": "Step 5 is out of scope: it is not part of the goal.", "confidence": "high",
-          "basis": "check", "fix_or_check": "Drop step 5 or move it to its own plan."}]}
+          "basis": "check", "fix_or_check": "Drop step 5 or move it to its own plan.",
+          "quote": "While there, also rewrite the CI cache layout for consistency."}]}
         """),
     },
+    { when: "careful assistant called by a program", json: json.parse(UNKNOWN) },
   ])
   script_quiet()
   let req = fixture_request("h2-plan")
@@ -412,9 +418,11 @@ test "a citation the model invents is dropped from its finding" {
       json: json.parse(r"""
         {"findings": [{"severity": "improvement", "location": "Step 2", "impact": "The restore test is not timed.",
           "confidence": "medium", "basis": "source", "fix_or_check": "Time the restore.",
-          "sources": ["https://invented.example/x"]}]}
+          "sources": ["https://invented.example/x"],
+          "quote": "Record the current store's metrics for a baseline."}]}
         """),
     },
+    { when: "careful assistant called by a program", json: json.parse(UNKNOWN) },
   ])
   script_quiet()
   let req = fixture_request("h2-plan-clean")
@@ -431,9 +439,11 @@ test "the persona slot reaches every model-pass method's prompt" {
       when: "after Machiavelli",
       json: json.parse(r"""
         {"findings": [{"severity": "improvement", "location": "Step 1", "impact": "Marker.",
-          "confidence": "low", "basis": "judgement", "fix_or_check": "None."}]}
+          "confidence": "low", "basis": "judgement", "fix_or_check": "None.",
+          "quote": "return sum(values) / len(values)"}]}
         """),
     },
+    { when: "careful assistant called by a program", json: json.parse(UNKNOWN) },
   ])
   script_quiet()
   let req = fixture_request("h2-diff")

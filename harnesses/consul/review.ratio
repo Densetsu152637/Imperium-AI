@@ -43,6 +43,8 @@ pub type RawFinding = {
   basis: Basis,
   fix_or_check: Str "The smallest fix or check that would settle it",
   sources?: [Str] "URLs from the provided sources that support the finding",
+  quote?: Quote "The words of the artifact the defect is in, copied exactly; leave out for a defect that is something the artifact lacks",
+  absent?: Bool "true when the defect is something the artifact lacks (a missing step, criterion or check), so there is nothing to quote",
 }
 
 /// What a model-pass method returns.
@@ -321,13 +323,19 @@ pub fn summary(kind: ArtifactKind, findings: [Finding], methods: [Method]) -> St
   }
 }
 
-/// Converts a method's raw findings into findings of that method. A finding with a blank location,
-/// impact or fix is dropped (schema.py refuses blank fields); cited URLs are kept only when they
-/// are exactly one of the `given` sources, so a model can never introduce a citation. Ids are set
-/// by `merge`.
+/// Converts a method's raw findings into findings of that method. A finding is kept only when it
+/// quotes the artifact: Ratio checked the `quote` against the artifact when it read the reply, and
+/// replaced one it did not find with nothing, so a finding with no quote is one the artifact does
+/// not contain, and it is dropped. An absence defect (`absent`) has nothing to quote and is
+/// settled by the deterministic granularity check instead (`methods.ratio`, `route_absence`). A
+/// finding with a blank location, impact or fix is dropped (schema.py refuses blank fields); cited
+/// URLs are kept only when they are exactly one of the `given` sources, so a model can never
+/// introduce a citation. Ids are set by `merge`.
 pub fn tag(m: Method, raw: Untrusted<MethodFindings>, given: [Untrusted<Str>]) -> [Finding] {
   let whole = list.filter(raw.findings, |r| {
-    not text.is_empty(text.trim(r.location))
+    r.quote != none
+      and not r.absent.unwrap_or(false)
+      and not text.is_empty(text.trim(r.location))
       and not text.is_empty(text.trim(r.impact))
       and not text.is_empty(text.trim(r.fix_or_check))
   })
