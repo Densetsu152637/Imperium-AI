@@ -8,7 +8,9 @@ use imperium_api::{
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::seam::{Enforced, RequestSeam, SeamCompletion, SeamSupport, TokenLogprob};
+use crate::seam::{
+    Applied, Enforced, RequestSeam, SeamCompletion, SeamSupport, TokenLogprob, takes_temperature,
+};
 use crate::sse::DataLines;
 
 /// An OpenAI-compatible endpoint, such as `https://openrouter.ai/api/v1` or
@@ -414,21 +416,23 @@ pub async fn stream_chat_seam(
         endpoint.base_url.trim_end_matches('/')
     );
     let has_tools = !request.tools.is_empty();
+    let model = request.model;
     let mut body = request_body(request, ReasoningStyle::for_base_url(&endpoint.base_url));
-    let mut enforced = None;
-    if let Some(SeamWire {
-        seam: Some(seam),
-        support,
-    }) = wire
-    {
-        if seam.schema.is_some() {
-            enforced = support.schema;
-        }
-        seam.apply(&mut body, support.schema, support.logprobs, has_tools);
-    }
-    let asked_logprobs = body.get("logprobs").is_some();
+    let applied = match wire {
+        Some(SeamWire {
+            seam: Some(seam),
+            support,
+        }) => seam.apply(&mut body, support, model, has_tools),
+        _ => Applied::default(),
+    };
+    // Claimed only when the schema was written.
+    let enforced = applied.schema;
+    let asked_logprobs = applied.logprobs;
     if let Some(extra) = extra_body {
         merge_extra(&mut body, extra);
+    }
+    if enforced.is_some() {
+        require_parameters(&mut body, &endpoint.base_url);
     }
     let mut builder = http.post(url).json(&body);
     if let Some(key) = &endpoint.api_key {
@@ -495,7 +499,10 @@ pub async fn stream_completion(
     if let Some(max_tokens) = max_tokens {
         body["max_tokens"] = json!(max_tokens);
     }
-    if let Some(temperature) = seam.temperature {
+    if support.temperature
+        && takes_temperature(model)
+        && let Some(temperature) = seam.temperature
+    {
         body["temperature"] = json!(temperature);
     }
     let asked_logprobs = support.logprobs && seam.logprobs.is_some();
@@ -534,6 +541,30 @@ pub async fn stream_completion(
         }
     }
     Ok(assembler.finish_seam(None, asked_logprobs))
+}
+
+/// On OpenRouter, a request whose schema is enforced is routed only to a provider that takes
+/// every parameter sent: one that would drop the schema is never chosen. Set after the
+/// configured extra body, which cannot undo it.
+fn require_parameters(body: &mut serde_json::Value, base_url: &str) {
+    if on_host(base_url, "openrouter.ai") {
+        if !body["provider"].is_object() {
+            body["provider"] = json!({});
+        }
+        body["provider"]["require_parameters"] = json!(true);
+    }
+}
+
+/// Whether `base_url` is served by `domain` or a subdomain of it.
+pub(crate) fn on_host(base_url: &str, domain: &str) -> bool {
+    let host = base_url
+        .split_once("://")
+        .map_or(base_url, |(_, rest)| rest)
+        .split(['/', ':'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    host == domain || host.ends_with(&format!(".{domain}"))
 }
 
 /// Adds the fields of the object `extra` to `body`, replacing a field of the same name, except
@@ -1064,6 +1095,7 @@ mod tests {
                     schema: Some(Enforced::Native),
                     logprobs: true,
                     raw: false,
+                    temperature: true,
                 },
             }),
             |_| {},
@@ -1107,6 +1139,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn openrouter_is_told_to_require_the_parameters_sent() {
+        let mut body = json!({ "provider": { "order": ["a"], "require_parameters": false } });
+        require_parameters(&mut body, "https://openrouter.ai/api/v1");
+        assert_eq!(body["provider"]["require_parameters"], true);
+        assert_eq!(
+            body["provider"]["order"][0], "a",
+            "the configured routing is kept"
+        );
+        let mut body = json!({});
+        require_parameters(&mut body, "https://api.openai.com/v1");
+        assert!(body.get("provider").is_none());
+        assert!(on_host("https://eu.openrouter.ai/api/v1", "openrouter.ai"));
+        assert!(!on_host("https://notopenrouter.ai/v1", "openrouter.ai"));
+    }
+
     #[tokio::test]
     async fn a_raw_completion_goes_to_the_completions_route_without_a_template() {
         let (endpoint, seen) = recording_endpoint(
@@ -1143,6 +1191,7 @@ mod tests {
                 schema: None,
                 logprobs: true,
                 raw: true,
+                temperature: true,
             },
             |t| streamed.push_str(t),
         )

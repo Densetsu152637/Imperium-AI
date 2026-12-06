@@ -375,6 +375,11 @@ impl RatioHost {
         lock(&self.record).clone()
     }
 
+    /// The labels the main conversation holds now.
+    pub fn main_labels(&self) -> Labels {
+        self.convs.labels(MAIN_CONVERSATION).unwrap_or(Labels::NONE)
+    }
+
     /// The main conversation as the program appended to it.
     pub fn main_conversation(&self) -> Vec<MainMessage> {
         self.convs
@@ -495,10 +500,22 @@ impl RatioHost {
             )));
         }
         let opts = options_of(&req.options);
-        let mut seam = self.seam_for(frame, &entry, opts.as_ref(), req.temperature)?;
+        let (mut seam, temperature_dropped) =
+            self.seam_for(frame, &entry, opts.as_ref(), req.temperature)?;
         if req.require_schema && req.schema.is_none() {
             return Err(HostError::Invalid {
                 message: "a schema is required and none was given".to_owned(),
+            });
+        }
+        // A schema that is not JSON is never written to a request, so it cannot be enforced.
+        if req.require_schema
+            && req
+                .schema
+                .as_deref()
+                .is_some_and(|s| serde_json::from_str::<serde_json::Value>(s).is_err())
+        {
+            return Err(HostError::Invalid {
+                message: "the required schema is not valid JSON".to_owned(),
             });
         }
         // A schema is sent only where the backend can enforce it; a call that requires the
@@ -514,6 +531,7 @@ impl RatioHost {
         if can_enforce {
             seam.schema = req.schema.as_deref().map(str::to_owned);
         }
+        let logprobs_dropped = req.logprobs && !entry.card.logprobs;
         if req.logprobs && entry.card.logprobs {
             seam.logprobs = Some(sampling_u8(frame, opts.as_ref(), "logprobs").unwrap_or(0));
         }
@@ -531,6 +549,12 @@ impl RatioHost {
         };
         self.admit(frame, &entry)?;
         self.notice_dropped(frame, req);
+        if temperature_dropped {
+            self.notice_unapplied("a temperature", &entry);
+        }
+        if logprobs_dropped {
+            self.notice_unapplied("log probabilities", &entry);
+        }
         let messages = if raw.is_some() {
             Vec::new()
         } else {
@@ -579,13 +603,17 @@ impl RatioHost {
     /// The seam a request sets from the program's sampling (the call's `opts`, else the
     /// frame's): the temperature (`temperature`, then the built-in's own default). The schema
     /// and log probabilities are added by the caller, which knows what the call asked for.
+    ///
+    /// A temperature goes only where the client sends one and the model takes it (never to a
+    /// reasoning model); otherwise it is left out and the second value says it was dropped, for
+    /// the caller's notice.
     fn seam_for(
         &self,
         frame: &FrameCtx,
-        _entry: &ModelEntry,
+        entry: &ModelEntry,
         opts: Option<&Value>,
         default_temperature: Option<f64>,
-    ) -> Result<RequestSeam, HostError> {
+    ) -> Result<(RequestSeam, bool), HostError> {
         let temperature = sampling_value(frame, opts, "temperature")
             .and_then(|v| v.as_float().or_else(|| v.as_int().map(|i| i as f64)))
             .or(default_temperature);
@@ -596,10 +624,27 @@ impl RatioHost {
                 message: format!("a temperature of {t} is outside 0 to 2"),
             });
         }
-        Ok(RequestSeam {
-            temperature,
-            ..RequestSeam::default()
-        })
+        let takes = entry.client.seam_support().temperature
+            && imperium_models::takes_temperature(&entry.model_id);
+        Ok((
+            RequestSeam {
+                temperature: temperature.filter(|_| takes),
+                ..RequestSeam::default()
+            },
+            temperature.is_some() && !takes,
+        ))
+    }
+
+    /// A notice, once per session and kind, for an option a call asked for that the model's
+    /// client does not apply: the call went without it.
+    fn notice_unapplied(&self, what: &'static str, entry: &ModelEntry) {
+        if lock(&self.dropped).insert(what) {
+            self.notice(format!(
+                "a Ratio program asked for {what} on a call to the model `{}`, whose endpoint \
+                 does not apply it; the call went without it",
+                entry.name
+            ));
+        }
     }
 
     /// A notice, once per session and kind, for what a program asked of a model call that
@@ -752,6 +797,8 @@ impl Host for RatioHost {
         };
         // The same path as `stream`, collected: a cancelled `generate` spends what it reports.
         let schema_asked = req.schema.is_some();
+        let required = req.require_schema;
+        let builtin = req.builtin.clone();
         Box::pin(async move {
             let got = collect(&mut stream, None).await?;
             if got.end.finish == ::ratio::host::Finish::Cancelled {
@@ -760,6 +807,14 @@ impl Host for RatioHost {
                 } else {
                     ::ratio::host::CancelOutcome::Aborted
                 }));
+            }
+            // Enforced only when the client wrote the schema to the request: a call that
+            // required it gets no unconstrained reply in its place.
+            if required && got.enforced.is_none() {
+                return Err(HostError::unsupported(format!(
+                    "`{builtin}` requires the reply schema to be enforced, and the request went \
+                     without it"
+                )));
             }
             Ok(got.into_response(labels, schema_asked))
         })
@@ -899,7 +954,22 @@ impl Host for RatioHost {
         req: RatioChatRequest,
     ) -> HostFuture<Result<ModelResponse, HostError>> {
         match self.begin_chat(&frame, cx, conv, &req) {
-            Ok(call) => self.spawn(call.run()),
+            Ok(call) => {
+                let host = Arc::clone(&self);
+                let (owner, id, labels) = (call.owner.clone(), call.conv, call.labels);
+                let collected = self.spawn(call.run());
+                // The reply joins the conversation in the poll that hands it to the program:
+                // a call dropped or cancelled before then adds nothing.
+                Box::pin(async move {
+                    let got = collected.await?;
+                    // Labelled as the conversation is: the model read it.
+                    let labels = host
+                        .convs
+                        .append_reply(&owner, id, got.text.clone(), labels)?;
+                    host.note_labelled(id);
+                    Ok(got.into_response(labels, false))
+                })
+            }
             Err(e) => ready(Err(e)),
         }
     }
@@ -924,6 +994,12 @@ impl Host for RatioHost {
                 });
             }
         }
+        // The parent's context from Imperium's own record, read before the child's record goes
+        // on (an entry's sits at its parent's path).
+        let parent_context = self
+            .frames
+            .scope_of(&parent.path)
+            .map_or(::ratio::frame::Context::None, |s| s.context);
         self.frames.open(parent, child)?;
         if child.kind == FrameKind::Entry
             && let Some(system) = &child.main_system
@@ -938,13 +1014,13 @@ impl Host for RatioHost {
                 }
             });
         }
-        if child.scope.context == ::ratio::frame::Context::Fork {
-            let from = self
-                .convs
-                .current_of(&parent.path)
-                .map_or(MAIN_CONVERSATION, |c| c.0 as i64);
-            self.convs.open_fork(&child.path, from);
-        }
+        self.convs.open_frame(
+            &parent.path,
+            parent_context,
+            &child.path,
+            child.kind == FrameKind::Block,
+            child.scope.context,
+        );
         Ok(())
     }
 
@@ -1131,7 +1207,8 @@ struct ChatCall {
 }
 
 impl ChatCall {
-    async fn run(mut self) -> Result<ModelResponse, HostError> {
+    /// Reads the reply to its end; the caller appends it once it is delivered.
+    async fn run(mut self) -> Result<Collected, HostError> {
         let sink = self.main.then(|| self.host.text.clone()).flatten();
         let got = collect(&mut self.stream, sink.as_ref()).await?;
         if got.end.finish == ::ratio::host::Finish::Cancelled {
@@ -1142,30 +1219,21 @@ impl ChatCall {
                 ::ratio::host::CancelOutcome::Aborted
             }));
         }
-        // The reply joins the conversation labelled as the conversation is: the model read it.
-        let labels =
-            self.host
-                .convs
-                .append_reply(&self.owner, self.conv, got.text.clone(), self.labels)?;
-        self.host.note_labelled(self.conv);
-        Ok(got.into_response(labels, false))
+        Ok(got)
     }
 }
 
 impl RatioHost {
-    /// `context.current()`: the frame's conversation by its `context` setting.
+    /// `context.current()`: the frame's conversation by its `context` setting (a block's is
+    /// its nearest non-block ancestor's).
     fn current_conversation(&self, frame: &FrameCtx) -> Result<ConvId, HostError> {
-        use ::ratio::frame::Context;
-        match frame.scope.context {
-            Context::None => Err(HostError::Invalid {
-                message: "this frame has `context: none`: it has no conversation".to_owned(),
-            }),
-            Context::Main => Ok(self.convs.main()),
-            Context::Fresh | Context::Fork => Ok(self
-                .convs
-                .current_of(&frame.path)
-                .unwrap_or_else(|| self.convs.current_fresh(&frame.path, ""))),
-        }
+        // A frame that never opened through `open_frame` (the session's own) by Imperium's
+        // record of it, never by the context passed in.
+        let context = self
+            .frames
+            .scope_of(&frame.path)
+            .map_or(::ratio::frame::Context::None, |s| s.context);
+        self.convs.current(&frame.path, context)
     }
 
     /// The checks of a `model.chat` and the start of its request.
@@ -1194,7 +1262,11 @@ impl RatioHost {
                     .to_owned(),
             });
         }
-        let owner = if main { "" } else { &*frame.path };
+        let owner = if main {
+            String::new()
+        } else {
+            self.convs.owner(&frame.path)
+        };
         let name = req
             .model
             .as_ref()
@@ -1204,10 +1276,7 @@ impl RatioHost {
                 message: "no model in this session".to_owned(),
             })?;
         let entry = self.model(&name)?.clone();
-        if main {
-            self.take_safe_point();
-        }
-        let view = self.convs.view(owner, id)?;
+        let view = self.convs.view(&owner, id)?;
         let labels = view.labels
             | req
                 .options
@@ -1219,8 +1288,19 @@ impl RatioHost {
             )));
         }
         let opts = options_of(&req.options);
-        let seam = self.seam_for(frame, &entry, opts.as_ref(), None)?;
+        let (seam, temperature_dropped) = self.seam_for(frame, &entry, opts.as_ref(), None)?;
         self.admit(frame, &entry)?;
+        if temperature_dropped {
+            self.notice_unapplied("a temperature", &entry);
+        }
+        // The safe point only once every check passed: a refused call takes nothing in. What
+        // it takes in is unlabelled, so the labels checked above still hold.
+        let view = if main {
+            self.take_safe_point();
+            self.convs.view(&owner, id)?
+        } else {
+            view
+        };
         let mut messages = Vec::with_capacity(view.messages.len() + 1);
         if !view.system.is_empty() {
             messages.push(ChatMessage::System {
@@ -1264,7 +1344,7 @@ impl RatioHost {
         Ok(ChatCall {
             host: Arc::clone(self),
             stream,
-            owner: owner.to_owned(),
+            owner,
             conv: id,
             labels,
             main,

@@ -1245,7 +1245,11 @@ journal as Markdown or JSON, running or archived (`session.export`,
 A Ratio harness (`--harness`, behind `ratio.enabled`) reaches the engine's conversations through
 handles. The session's main conversation is handle 1 and starts with what earlier turns left in it;
 a harness frame can make more (`context.new`, `fork`, `fork_at`, or its own with `context: fresh`
-or `fork`), and a conversation a frame made is discarded when the frame closes.
+or `fork`), and a conversation a frame made is discarded when the frame closes. A `fork` frame
+starts with a copy of its parent's current conversation: the main one only when the parent is an
+entry with `context: main`, an empty one when the parent's own has no messages yet or the parent has
+`context: none`. A `with` block is its nearest harness's: its `context.current()` is that frame's,
+and what it writes and makes belongs to that frame.
 
 - **One writer.** Only the frame that made a conversation appends to it, rolls it back or runs a
   model on it. On the main conversation a rollback goes back only to a mark of the current turn.
@@ -1256,10 +1260,15 @@ or `fork`), and a conversation a frame made is discarded when the frame closes.
 - **Labels.** A conversation holding a labelled message is labelled, and every reply produced on it
   is labelled too. A labelled conversation never reaches a hosted model. The first labelled
   message of a conversation is reported once as a `conversation_labelled` event (the
-  conversation, the message's index and the label bits, never the text).
+  conversation, the message's index and the label bits, never the text). The labels outlive the
+  turn: a reply is stored with its value's labels and the main conversation's, the agent's
+  conversation stays labelled (kept across restarts by those events), the next turn's
+  conversation starts labelled, and a turn on a hosted model is refused while it is.
 - **`model.chat`.** Sends the engine's system prompt for the conversation and its messages, streams
   the reply text of the main conversation to the client as `text_delta`, and adds the reply to
-  the conversation. A call that is cut (cancelled, past its deadline, failed) adds nothing.
+  the conversation when it is handed to the program. A call that is cut (cancelled, dropped, past
+  its deadline, failed) adds nothing. On the main conversation, steering and background notices
+  that waited are taken in only once the call's checks have passed.
   Deadlines are request timeouts: a call past its deadline is cut at the deadline.
 - **The main system prompt.** An entry's `system_append` puts the engine's assembled prompt
   first, then the section, joined with a blank line. Its `system` replaces the prompt, and only a

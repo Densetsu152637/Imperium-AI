@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, PoisonError};
 
+use ::ratio::frame::Context;
 use ::ratio::host::{ConvId, Digest, HostError};
 use ::ratio::{Labels, Value};
 
@@ -114,12 +115,68 @@ impl Conversation {
     }
 }
 
+/// What a frame's `context.current()` is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Anchor {
+    /// The main conversation (an entry with `context: main`, or a block under one).
+    Main,
+    /// No conversation (`context: none`).
+    None,
+    /// The conversation of the frame that owns it (`fresh` or `fork`), made on first use.
+    Own,
+}
+
+impl Anchor {
+    fn of(context: Context) -> Anchor {
+        match context {
+            Context::Main => Anchor::Main,
+            Context::None => Anchor::None,
+            Context::Fresh | Context::Fork => Anchor::Own,
+        }
+    }
+}
+
+/// A frame's place among the conversations: the frame that owns what it writes (a block's
+/// nearest non-block ancestor) and what its `context.current()` is.
+#[derive(Clone, Debug)]
+struct FrameConv {
+    owner: String,
+    current: Anchor,
+}
+
 #[derive(Default)]
 struct Table {
     next: i64,
     convs: BTreeMap<i64, Conversation>,
-    /// The conversation a frame's `context.current()` is, by frame path.
+    /// A frame's own conversation (`context: fresh` or `fork`), by the owning frame's path.
     current: HashMap<String, i64>,
+    /// Each open frame's place, by path (a frame not here, the session's own, owns itself).
+    frames: HashMap<String, FrameConv>,
+}
+
+impl Table {
+    fn place(&self, frame: &str, context: Context) -> FrameConv {
+        self.frames
+            .get(frame)
+            .cloned()
+            .unwrap_or_else(|| FrameConv {
+                owner: frame.to_owned(),
+                current: Anchor::of(context),
+            })
+    }
+
+    /// The conversation `owner` owns as its own, made empty on first use.
+    fn own(&mut self, owner: &str) -> i64 {
+        if let Some(id) = self.current.get(owner) {
+            return *id;
+        }
+        let id = self.next;
+        self.next += 1;
+        self.convs
+            .insert(id, Conversation::new(Some(owner.to_owned()), String::new()));
+        self.current.insert(owner.to_owned(), id);
+        id
+    }
 }
 
 /// What a request on a conversation sends: its system prompt and messages, and the labels it
@@ -223,39 +280,79 @@ impl Conversations {
             .unwrap_or_default()
     }
 
-    /// The conversation `context.current()` is for `frame`: its own, made on first use
-    /// (`fresh`, with `system`).
-    pub fn current_fresh(&self, frame: &str, system: &str) -> ConvId {
+    /// A frame opened under `parent`: where its conversation comes from. A block (one that
+    /// keeps its parent's `context`) is its nearest non-block ancestor's, for `current` and for
+    /// what it owns; a block with `context: none` has none. Any other frame owns what it makes:
+    /// `fresh` starts empty on first use, `fork` copies the parent's current conversation now
+    /// (the parent's own, made empty if it has none yet; nothing from `context: none`), `main`
+    /// is the main conversation (Ratio allows it to an entry under `main` only). Never the main
+    /// conversation by default.
+    pub fn open_frame(
+        &self,
+        parent: &str,
+        parent_context: Context,
+        child: &str,
+        block: bool,
+        context: Context,
+    ) {
         let mut table = self.table();
-        if let Some(id) = table.current.get(frame) {
-            return ConvId(*id as u64);
-        }
-        let id = table.next;
-        table.next += 1;
-        table.convs.insert(
-            id,
-            Conversation::new(Some(frame.to_owned()), system.to_owned()),
-        );
-        table.current.insert(frame.to_owned(), id);
-        ConvId(id as u64)
-    }
-
-    /// A frame's conversation made as a copy of `from` when the frame opened (`context: fork`).
-    pub fn open_fork(&self, frame: &str, from: i64) {
-        let mut table = self.table();
-        let Some(source) = table.convs.get(&from) else {
-            return;
+        let up = table.place(parent, parent_context);
+        let place = if block && context == parent_context {
+            up
+        } else if block && context == Context::None {
+            FrameConv {
+                owner: up.owner,
+                current: Anchor::None,
+            }
+        } else {
+            if context == Context::Fork {
+                let source = match up.current {
+                    Anchor::Main => Some(MAIN_CONVERSATION),
+                    Anchor::None => None,
+                    Anchor::Own => Some(table.own(&up.owner)),
+                };
+                let copy = match source.and_then(|id| table.convs.get(&id)) {
+                    Some(from) => from.copy_for(child, from.messages.len()),
+                    None => Conversation::new(Some(child.to_owned()), String::new()),
+                };
+                let id = table.next;
+                table.next += 1;
+                table.convs.insert(id, copy);
+                table.current.insert(child.to_owned(), id);
+            }
+            FrameConv {
+                owner: child.to_owned(),
+                current: Anchor::of(context),
+            }
         };
-        let copy = source.copy_for(frame, source.messages.len());
-        let id = table.next;
-        table.next += 1;
-        table.convs.insert(id, copy);
-        table.current.insert(frame.to_owned(), id);
+        table.frames.insert(child.to_owned(), place);
     }
 
-    /// The conversation `frame` was given when it opened, if it has one.
-    pub fn current_of(&self, frame: &str) -> Option<ConvId> {
-        self.table().current.get(frame).map(|id| ConvId(*id as u64))
+    /// `context.current()` for `frame` (whose own setting is `context`, for a frame that was
+    /// never opened).
+    ///
+    /// # Errors
+    ///
+    /// A frame with no conversation (`context: none`).
+    pub fn current(&self, frame: &str, context: Context) -> Result<ConvId, HostError> {
+        let mut table = self.table();
+        let place = table.place(frame, context);
+        match place.current {
+            Anchor::Main => Ok(self.main()),
+            Anchor::None => Err(invalid(
+                "this frame has `context: none`: it has no conversation",
+            )),
+            Anchor::Own => Ok(ConvId(table.own(&place.owner) as u64)),
+        }
+    }
+
+    /// The frame that owns what `frame` writes and makes: a block's nearest non-block
+    /// ancestor, any other frame itself.
+    pub fn owner(&self, frame: &str) -> String {
+        self.table()
+            .frames
+            .get(frame)
+            .map_or_else(|| frame.to_owned(), |p| p.owner.clone())
     }
 
     /// A frame closed: every conversation it made is discarded.
@@ -263,6 +360,7 @@ impl Conversations {
         let mut table = self.table();
         table.convs.retain(|_, c| c.owner.as_deref() != Some(frame));
         table.current.remove(frame);
+        table.frames.remove(frame);
     }
 
     /// `context.new`.

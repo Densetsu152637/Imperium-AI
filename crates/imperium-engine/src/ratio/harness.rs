@@ -80,6 +80,9 @@ pub struct HarnessTurn {
     pub record: RunRecord,
     /// The turn's tape, when it was recorded.
     pub tape: Option<String>,
+    /// The labels the conversation holds after the turn: the reply's (its value's and the main
+    /// conversation's), or the main conversation's when the turn raised.
+    pub labels: ::ratio::Labels,
 }
 
 /// Told how each turn of a session's harness ended.
@@ -253,12 +256,17 @@ pub(crate) async fn run(
     .await;
     let mut turn = match outcome {
         Ok(outcome) => HarnessTurn {
+            labels: match &outcome.reply {
+                Ok(reply) => reply.labels | host.main_labels(),
+                Err(_) => host.main_labels(),
+            },
             reply: outcome.reply,
             notices: outcome.notices,
             record: host.run_record(),
             tape: outcome.tape,
         },
         Err(message) => HarnessTurn {
+            labels: host.main_labels(),
             reply: Err(("Invalid".to_owned(), message)),
             notices: host.take_notices(),
             record: host.run_record(),

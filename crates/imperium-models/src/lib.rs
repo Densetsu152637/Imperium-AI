@@ -22,5 +22,8 @@ pub use client::{
     OpenAiCompatible, SeamFuture, TokenFuture, Tokenizer,
 };
 pub use imperium::{ImperiumClient, ImperiumOptions, new_request_id};
-pub use seam::{Enforced, RequestSeam, SeamCompletion, SeamSupport, TokenLogprob, ToolChoice};
+pub use seam::{
+    Applied, Enforced, RequestSeam, SeamCompletion, SeamSupport, TokenLogprob, ToolChoice,
+    takes_temperature,
+};
 pub use sse::DataLines;

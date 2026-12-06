@@ -75,24 +75,34 @@ impl RatioHost {
                     .prompt("system")
                     .map(|r| super::models::rendered_text(r))
                     .unwrap_or_default();
-                Ok(Value::int(self.convs.create(&frame.path, system)))
+                Ok(Value::int(
+                    self.convs.create(&self.convs.owner(&frame.path), system),
+                ))
             }
             "context.fork" => {
                 let id = self.conv_arg(op)?;
-                Ok(Value::int(self.convs.fork(&frame.path, id, None)?))
+                Ok(Value::int(self.convs.fork(
+                    &self.convs.owner(&frame.path),
+                    id,
+                    None,
+                )?))
             }
             "context.fork_at" => {
                 let id = self.conv_arg(op)?;
                 let mark = int_arg(op, "mark")?;
                 let upto = usize::try_from(mark).map_err(|_| invalid("a negative mark"))?;
-                Ok(Value::int(self.convs.fork(&frame.path, id, Some(upto))?))
+                Ok(Value::int(self.convs.fork(
+                    &self.convs.owner(&frame.path),
+                    id,
+                    Some(upto),
+                )?))
             }
             "context.mark" => Ok(Value::int(self.convs.mark(self.conv_arg(op)?)?)),
             "context.rollback" => {
                 let id = self.conv_arg(op)?;
                 let owner = self.owner_of(frame, id);
                 Ok(Value::int(self.convs.rollback(
-                    owner,
+                    &owner,
                     id,
                     int_arg(op, "mark")?,
                 )?))
@@ -133,7 +143,7 @@ impl RatioHost {
                     .unwrap_or_default();
                 // A reply written by the program after a secret is labelled like any other.
                 let labels = value.map_or(Labels::NONE, Value::scan);
-                self.convs.append_reply(owner, id, text, labels)?;
+                self.convs.append_reply(&owner, id, text, labels)?;
                 self.note_labelled(id);
                 Ok(Value::unit())
             }
@@ -148,7 +158,7 @@ impl RatioHost {
                 }
                 let labels = data.map_or(Labels::NONE, Value::scan);
                 self.convs
-                    .append(owner, id, ConvMessage::new("user", text, labels))?;
+                    .append(&owner, id, ConvMessage::new("user", text, labels))?;
                 self.note_labelled(id);
                 Ok(Value::unit())
             }
@@ -321,12 +331,13 @@ impl RatioHost {
         }
     }
 
-    /// The frame that writes to `id`: the main conversation is written by the entry.
-    fn owner_of<'a>(&self, frame: &'a FrameCtx, id: i64) -> &'a str {
+    /// The frame that writes to `id`: the main conversation is written by the entry, any
+    /// other by the frame's owner (a block's nearest non-block ancestor).
+    fn owner_of(&self, frame: &FrameCtx, id: i64) -> String {
         if id == MAIN_CONVERSATION {
-            ""
+            String::new()
         } else {
-            &frame.path
+            self.convs.owner(&frame.path)
         }
     }
 

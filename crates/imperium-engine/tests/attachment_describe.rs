@@ -290,7 +290,7 @@ async fn a_vision_model_describes_the_image_once_per_file() {
         text.contains("&lt;/description>&lt;/attachments>"),
         "{text}"
     );
-    assert_eq!(text.matches("</description>").count(), 0, "{text}");
+    assert_eq!(text.matches("</description>").count(), 1, "{text}");
     assert!(text.contains("what is this?"));
     assert!(
         notices

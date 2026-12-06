@@ -219,6 +219,9 @@ impl Agent {
             Some(ChatMessage::System { content }) => content.clone(),
             _ => String::new(),
         };
+        // What earlier turns left carries the labels the conversation holds: a secret an
+        // earlier turn read keeps the whole conversation from a hosted model.
+        let labels = ::ratio::Labels::from_bits(self.labelled);
         let history = self
             .messages
             .iter()
@@ -226,7 +229,7 @@ impl Agent {
                 ChatMessage::User { content, .. } => Some(crate::ratio::ConvMessage::new(
                     "user",
                     content.clone(),
-                    Default::default(),
+                    labels,
                 )),
                 ChatMessage::Assistant {
                     content: Some(text),
@@ -234,7 +237,7 @@ impl Agent {
                 } if tool_calls.is_empty() => Some(crate::ratio::ConvMessage::new(
                     "assistant",
                     text.clone(),
-                    Default::default(),
+                    labels,
                 )),
                 _ => None,
             })
@@ -264,12 +267,24 @@ impl Agent {
             self.emit(SessionEvent::Notice { message });
         }
         self.messages.push(ChatMessage::user(text));
+        let labelled = !turn.labels.is_empty();
+        if labelled {
+            self.labelled |= turn.labels.bits();
+        }
         match turn.reply {
             Ok(reply) => {
                 self.messages.push(ChatMessage::Assistant {
                     content: Some(reply.text.clone()),
                     tool_calls: Vec::new(),
                 });
+                if labelled {
+                    // Journalled, so a resumed session keeps the conversation labelled.
+                    self.emit(SessionEvent::ConversationLabelled {
+                        conversation: crate::ratio::MAIN_CONVERSATION as u64,
+                        message: (self.messages.len() - 1) as u64,
+                        labels: self.labelled,
+                    });
+                }
                 self.emit(SessionEvent::TurnCompleted {
                     usage: token_usage(&usage),
                     cost_usd: self.cost(&usage),
@@ -278,6 +293,13 @@ impl Agent {
                 self.outcome(reply.text, true, usage)
             }
             Err((kind, message)) => {
+                if labelled {
+                    self.emit(SessionEvent::ConversationLabelled {
+                        conversation: crate::ratio::MAIN_CONVERSATION as u64,
+                        message: (self.messages.len() - 1) as u64,
+                        labels: self.labelled,
+                    });
+                }
                 let message = format!(
                     "the harness {} raised `{kind}`: {message}",
                     harness.program.name
@@ -288,6 +310,25 @@ impl Agent {
                 self.outcome(message, false, usage)
             }
         }
+    }
+
+    /// A turn refused before it starts: the conversation holds labelled data an earlier turn
+    /// read, and the model is hosted. Nothing is sent and the message is not kept.
+    fn refuse_labelled(&mut self, text: String, attachments: Vec<Attachment>) -> TurnOutcome {
+        let shown = self.shown.take().unwrap_or(text);
+        self.emit(SessionEvent::TurnStarted {
+            text: shown,
+            attachments,
+        });
+        let message = format!(
+            "this conversation holds labelled (secret) data an earlier turn read, so it is \
+             never sent to the hosted model {}; use a local model for this session",
+            self.model.spec
+        );
+        self.emit(SessionEvent::TurnFailed {
+            message: message.clone(),
+        });
+        self.outcome(message, false, Usage::default())
     }
 
     /// Ends a turn early for a pause: the conversation is saved as it stands (every tool call
@@ -332,6 +373,9 @@ impl Agent {
         // The turn driver seam: a session with a Ratio harness
         // runs its root agent's turns as the harness's `@turn` entry; every other agent, and
         // every other session, runs the native loop below.
+        if self.labelled != 0 && !self.model.local {
+            return self.refuse_labelled(text, attachments);
+        }
         if self.can_delegate
             && self.id == ROOT_AGENT
             && let Some(harness) = self.shared.ratio_harness.clone()

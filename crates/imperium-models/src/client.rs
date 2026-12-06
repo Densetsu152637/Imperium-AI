@@ -154,21 +154,15 @@ impl OpenAiCompatible {
     /// strict `json_schema` response format and log probabilities; any other endpoint is sent
     /// neither (its reply is validated by the caller), and has no raw completions route.
     fn support(&self) -> SeamSupport {
-        let host = self
-            .endpoint
-            .base_url
-            .split_once("://")
-            .map_or(self.endpoint.base_url.as_str(), |(_, rest)| rest)
-            .split(['/', ':'])
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let on = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
+        let on = |domain: &str| crate::chat::on_host(&self.endpoint.base_url, domain);
         let known = on("openai.com") || on("openrouter.ai");
         SeamSupport {
             schema: known.then_some(Enforced::Native),
             logprobs: known,
             raw: false,
+            // Any OpenAI-compatible endpoint takes a temperature (a reasoning model is sent
+            // none, by its id).
+            temperature: true,
         }
     }
 
@@ -262,6 +256,7 @@ impl ChatClient for LlamaCpp {
             schema: Some(Enforced::Grammar),
             logprobs: true,
             raw: true,
+            temperature: true,
         }
     }
 

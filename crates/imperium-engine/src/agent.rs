@@ -300,6 +300,11 @@ pub(crate) struct Agent {
     /// `with_schema_advice`.
     call_started: std::sync::atomic::AtomicBool,
     call_args_failed: std::sync::atomic::AtomicBool,
+    /// The labels (Ratio's label bits) the conversation holds: set when a Ratio turn's reply or
+    /// main conversation was labelled, and never cleared while the conversation keeps it. While
+    /// set, no hosted model is given the conversation. Kept across restarts by the journal's
+    /// `conversation_labelled` events on the main conversation.
+    labelled: u32,
 }
 
 impl Agent {
@@ -534,6 +539,7 @@ impl Agent {
             reported_tools: Mutex::new(HashSet::new()),
             call_started: std::sync::atomic::AtomicBool::new(false),
             call_args_failed: std::sync::atomic::AtomicBool::new(false),
+            labelled: 0,
         }
     }
 
@@ -710,6 +716,22 @@ impl Agent {
     /// The conversation so far.
     pub(crate) fn messages(&self) -> &[ChatMessage] {
         &self.messages
+    }
+
+    /// The labels a resumed conversation holds, from the journal: every
+    /// `conversation_labelled` event on this agent's main conversation.
+    pub(crate) fn restore_labels(&mut self, history: &[AgentEvent]) {
+        self.labelled = history
+            .iter()
+            .filter(|event| event.agent_id == self.id)
+            .fold(self.labelled, |acc, event| match &event.event {
+                SessionEvent::ConversationLabelled {
+                    conversation,
+                    labels,
+                    ..
+                } if *conversation == crate::ratio::MAIN_CONVERSATION as u64 => acc | *labels,
+                _ => acc,
+            });
     }
 
     /// Continues an earlier conversation: its messages after the instructions, which stay

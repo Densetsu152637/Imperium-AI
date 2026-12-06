@@ -31,6 +31,31 @@ pub struct SeamSupport {
     pub logprobs: bool,
     /// Whether it has a raw completions route ([`crate::ChatClient::stream_raw`]).
     pub raw: bool,
+    /// Whether it sends a temperature (never to a reasoning model, see [`takes_temperature`]).
+    pub temperature: bool,
+}
+
+/// Whether `model` takes a temperature other than its default: OpenAI's reasoning models (the
+/// o-series and gpt-5, under any provider prefix) refuse one, so none is sent to them.
+pub fn takes_temperature(model: &str) -> bool {
+    let id = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    let o_series = id
+        .strip_prefix('o')
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+    !(o_series || id.starts_with("gpt-5"))
+}
+
+/// What [`RequestSeam::apply`] wrote to a request body.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Applied {
+    /// The schema, in the form the endpoint enforces (`None` when none was written).
+    pub schema: Option<Enforced>,
+    pub logprobs: bool,
+    pub temperature: bool,
 }
 
 /// Which tool the model may or must call.
@@ -81,28 +106,32 @@ impl RequestSeam {
         *self == RequestSeam::default()
     }
 
-    /// Adds the fields this seam sets to a request body, in the form `enforce` says the
-    /// endpoint takes a schema in; a field the endpoint has no form for is left out.
-    /// `has_tools` says whether the request offers tools, which `tool_choice` needs.
+    /// Adds the fields this seam sets to a request body for `model`, in the forms `support`
+    /// says the endpoint takes; a field the endpoint has no form for is left out. `has_tools`
+    /// says whether the request offers tools, which `tool_choice` needs. Returns what it
+    /// wrote, so a caller never takes a dropped option for an applied one.
     pub(crate) fn apply(
         &self,
         body: &mut Value,
-        enforce: Option<Enforced>,
-        logprobs: bool,
+        support: SeamSupport,
+        model: &str,
         has_tools: bool,
-    ) {
+    ) -> Applied {
+        let mut applied = Applied::default();
         if let Some(schema) = &self.schema
             && let Ok(schema) = serde_json::from_str::<Value>(schema)
         {
-            match enforce {
+            match support.schema {
                 Some(Enforced::Native) => {
                     body["response_format"] = json!({
                         "type": "json_schema",
                         "json_schema": { "name": "reply", "strict": true, "schema": schema },
                     });
+                    applied.schema = Some(Enforced::Native);
                 }
                 Some(Enforced::Grammar) => {
                     body["json_schema"] = schema;
+                    applied.schema = Some(Enforced::Grammar);
                 }
                 None => {}
             }
@@ -110,16 +139,24 @@ impl RequestSeam {
         if has_tools && let Some(choice) = &self.tool_choice {
             body["tool_choice"] = choice.to_wire();
         }
-        if logprobs && let Some(top) = self.logprobs {
+        if support.logprobs
+            && let Some(top) = self.logprobs
+        {
             body["logprobs"] = json!(true);
             if top > 0 {
                 body["top_logprobs"] = json!(top);
             }
+            applied.logprobs = true;
         }
-        if let Some(temperature) = self.temperature {
+        if support.temperature
+            && takes_temperature(model)
+            && let Some(temperature) = self.temperature
+        {
             body["temperature"] = json!(temperature);
+            applied.temperature = true;
         }
         // `thinking_cap` is reserved: nothing is sent for it.
+        applied
     }
 }
 
@@ -154,8 +191,22 @@ mod tests {
             temperature: Some(0.5),
             thinking_cap: Some(2000),
         };
+        let all = |schema| SeamSupport {
+            schema,
+            logprobs: true,
+            raw: false,
+            temperature: true,
+        };
         let mut native = json!({});
-        seam.apply(&mut native, Some(Enforced::Native), true, true);
+        let applied = seam.apply(&mut native, all(Some(Enforced::Native)), "gpt-4.1", true);
+        assert_eq!(
+            applied,
+            Applied {
+                schema: Some(Enforced::Native),
+                logprobs: true,
+                temperature: true,
+            }
+        );
         assert_eq!(native["response_format"]["type"], "json_schema");
         assert_eq!(native["response_format"]["json_schema"]["strict"], true);
         assert_eq!(native["tool_choice"]["function"]["name"], "read_file");
@@ -167,7 +218,17 @@ mod tests {
         assert!(native.to_string().find("2000").is_none());
 
         let mut grammar = json!({});
-        seam.apply(&mut grammar, Some(Enforced::Grammar), false, false);
+        let applied = seam.apply(
+            &mut grammar,
+            SeamSupport {
+                logprobs: false,
+                ..all(Some(Enforced::Grammar))
+            },
+            "qwen",
+            false,
+        );
+        assert_eq!(applied.schema, Some(Enforced::Grammar));
+        assert!(!applied.logprobs);
         assert_eq!(grammar["json_schema"]["type"], "string");
         assert!(grammar.get("response_format").is_none());
         // No tools offered: no `tool_choice`. No log probabilities on this endpoint: none asked.
@@ -175,9 +236,67 @@ mod tests {
         assert!(grammar.get("logprobs").is_none());
 
         let mut none = json!({});
-        seam.apply(&mut none, None, false, false);
+        let applied = seam.apply(&mut none, SeamSupport::default(), "m", false);
         assert!(none.get("response_format").is_none() && none.get("json_schema").is_none());
+        assert_eq!(
+            applied,
+            Applied::default(),
+            "nothing written, nothing claimed"
+        );
+        assert!(none.get("temperature").is_none());
+
+        // A schema that is not JSON is not written, so it is not claimed as enforced.
+        let mut bad = json!({});
+        let broken = RequestSeam {
+            schema: Some("{not json".into()),
+            ..RequestSeam::default()
+        };
+        let applied = broken.apply(&mut bad, all(Some(Enforced::Native)), "m", false);
+        assert_eq!(applied.schema, None);
+        assert!(bad.get("response_format").is_none());
         assert!(RequestSeam::default().is_empty() && !seam.is_empty());
+    }
+
+    #[test]
+    fn a_reasoning_model_is_sent_no_temperature() {
+        for model in [
+            "o1",
+            "o3-mini",
+            "o4-mini",
+            "openai/o3",
+            "gpt-5",
+            "openai/gpt-5-mini",
+        ] {
+            assert!(!takes_temperature(model), "{model}");
+        }
+        for model in [
+            "gpt-4.1",
+            "gpt-4o",
+            "qwen3-4b",
+            "openrouter/auto",
+            "omni",
+            "llama",
+        ] {
+            assert!(takes_temperature(model), "{model}");
+        }
+        let seam = RequestSeam {
+            temperature: Some(0.2),
+            ..RequestSeam::default()
+        };
+        let support = SeamSupport {
+            temperature: true,
+            ..SeamSupport::default()
+        };
+        let mut body = json!({});
+        assert!(
+            !seam
+                .apply(&mut body, support, "openai/o3", false)
+                .temperature
+        );
+        assert!(body.get("temperature").is_none());
+        let mut body = json!({});
+        assert!(seam.apply(&mut body, support, "gpt-4.1", false).temperature);
+        assert_eq!(body["temperature"], 0.2);
     }
 
     #[test]
