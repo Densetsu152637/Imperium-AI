@@ -108,17 +108,27 @@ pub(crate) fn bwrap_args(
 
 /// The arguments that run a trivial program in a sandbox, to find out whether `bwrap` can create
 /// its namespaces here.
-fn probe_args(system: &[SystemEntry]) -> Vec<OsString> {
+fn probe_args(system: &[SystemEntry], program: &Path) -> Vec<OsString> {
     let mut args = base_args(system);
-    args.extend([os("--"), os("/usr/bin/true")]);
+    args.extend([os("--"), program.into()]);
     args
+}
+
+/// A `true` the probe can run: `/usr/bin/true`, else `/bin/true` (whichever is present; on a
+/// merged `/usr` they are the same file).
+pub(crate) fn probe_program(is_file: impl Fn(&Path) -> bool) -> PathBuf {
+    ["/usr/bin/true", "/bin/true"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|candidate| is_file(candidate))
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/true"))
 }
 
 /// Runs the probe with `bwrap`; the reason on failure.
 pub(crate) fn run_probe(bwrap: &Path, system: &[SystemEntry]) -> Result<(), String> {
     let output = std::process::Command::new(bwrap)
         .env_clear()
-        .args(probe_args(system))
+        .args(probe_args(system, &probe_program(Path::is_file)))
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|error| format!("{} could not be started: {error}", bwrap.display()))?;
@@ -294,6 +304,21 @@ mod tests {
     }
 
     #[test]
+    fn the_probe_program_falls_back_to_bin_true() {
+        assert_eq!(
+            probe_program(|path| path == Path::new("/bin/true")),
+            PathBuf::from("/bin/true")
+        );
+        assert_eq!(
+            probe_program(|_| true),
+            PathBuf::from("/usr/bin/true"),
+            "the first present one wins"
+        );
+        let args = probe_args(&[], Path::new("/bin/true"));
+        assert_eq!(args.last().unwrap(), "/bin/true");
+    }
+
+    #[test]
     fn bwrap_is_found_by_absolute_path_only() {
         assert_eq!(
             locate(|path| path == Path::new("/bin/bwrap")),
@@ -305,7 +330,7 @@ mod tests {
             "the first location wins"
         );
         assert_eq!(locate(|_| false), None);
-        assert!(BWRAP.iter().all(|path| Path::new(path).is_absolute()));
+        assert!(BWRAP.iter().all(|path| path.starts_with('/')));
     }
 
     #[test]

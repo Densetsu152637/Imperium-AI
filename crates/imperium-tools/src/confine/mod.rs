@@ -30,10 +30,11 @@ pub struct Profile {
 impl Profile {
     /// A profile over the environment folder `root`, with `temp` as the private temporary folder
     /// on macOS (on Linux the sandbox's own empty `/tmp` is used and `temp` is not mounted). Both
-    /// are resolved through links when they exist, so a rule written for one matches the other.
+    /// are resolved through links when they exist, so a rule written for one matches the other
+    /// (a folder that does not exist yet is resolved through its nearest existing parent: on
+    /// macOS `/var` is a link to `/private/var` and Seatbelt matches the resolved path).
     /// The environment is `PATH` (the environment's own `bin` folder only) and `LANG`.
     pub fn new(root: impl AsRef<Path>, temp: impl AsRef<Path>) -> Self {
-        let resolve = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
         let root = resolve(root.as_ref());
         let env = vec![
             ("PATH".to_owned(), root.join("bin").display().to_string()),
@@ -60,6 +61,30 @@ impl Profile {
     pub fn env(&self) -> &[(String, String)] {
         &self.env
     }
+}
+
+/// `path` with links resolved: the whole path if it exists, else its nearest existing parent
+/// resolved and the rest appended as written. Only on Unix, where the sandboxes run.
+fn resolve(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        let mut missing: Vec<&std::ffi::OsStr> = Vec::new();
+        let mut at = path;
+        loop {
+            if let Ok(real) = std::fs::canonicalize(at) {
+                return missing.iter().rev().fold(real, |acc, part| acc.join(part));
+            }
+            match (at.parent(), at.file_name()) {
+                (Some(parent), Some(name)) => {
+                    missing.push(name);
+                    at = parent;
+                }
+                _ => return path.to_path_buf(),
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    path.to_path_buf()
 }
 
 /// Why the sandbox cannot run here.
@@ -135,7 +160,11 @@ pub fn launch(
     args: impl IntoIterator<Item = impl Into<OsString>>,
 ) -> Result<Launch, Unavailable> {
     let program = program.as_ref();
-    if !program.is_absolute() || !program.starts_with(profile.root()) {
+    // `starts_with` compares components lexically, so `<root>/../bin/sh` would pass it.
+    let escapes = program
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir));
+    if !program.is_absolute() || escapes || !program.starts_with(profile.root()) {
         return Err(Unavailable::new(format!(
             "{} is not inside the environment root {}",
             program.display(),
@@ -168,6 +197,13 @@ mod tests {
     fn launch_refuses_a_program_outside_the_root() {
         let profile = Profile::new("/opt/imperium/cas/env", "/opt/imperium/cas/tmp");
         let error = launch(&profile, "/usr/bin/env", ["x"]).unwrap_err();
+        assert!(error.reason.contains("not inside"), "{error}");
+    }
+
+    #[test]
+    fn launch_refuses_a_program_that_climbs_out_of_the_root() {
+        let profile = Profile::new("/opt/imperium/cas/env", "/opt/imperium/cas/tmp");
+        let error = launch(&profile, "/opt/imperium/cas/env/../../bin/sh", ["x"]).unwrap_err();
         assert!(error.reason.contains("not inside"), "{error}");
     }
 

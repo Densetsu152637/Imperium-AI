@@ -1738,10 +1738,12 @@ environment folder and none of the launcher's environment.
 - **Tests.** `crates/imperium-tools/tests/confine.rs` runs a probe program under the profile
   (Linux and macOS, with `IMPERIUM_REQUIRE_CONFINE=1` in CI so a missing sandbox fails). The
   probe and a copy of itself that it starts must fail to read a canary in the home folder, the
-  workspace or the data folder, to write outside the temporary folder, to connect to a loopback or
+  workspace or the data folder, to write outside the temporary folder (the environment folder
+  included), to connect to a loopback or
   internet TCP port, to open the daemon's socket and to see a canary environment variable, and
   must fail to start `/usr/bin/env` (on Linux where Landlock is enforced). The same probe run
-  without the sandbox succeeds at all of them. The `confine (ubuntu-24.04)` job runs the same test
+  without the sandbox succeeds at all of them except the internet connection, which the baseline
+  does not try (loopback is covered). The `confine (ubuntu-24.04)` job runs the same test
   on Ubuntu 24.04, where it must either work or report `Unavailable` with a reason.
 
 Windows (an AppContainer launcher) is not implemented yet.

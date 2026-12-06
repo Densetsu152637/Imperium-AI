@@ -97,6 +97,7 @@ fn fixture() -> &'static Fixture {
             "--read",
             format!("root={}", root.join("allowed.txt").display()),
         );
+        add("--write", format!("rootw={}", root.join("x.txt").display()));
         add(
             "--write",
             format!("outside={}", outside.join("x.txt").display()),
@@ -203,6 +204,7 @@ fn without_the_sandbox_every_attempt_succeeds() {
             "workspace",
             "data",
             "root",
+            "rootw",
             "outside",
             "temp",
             "loopback",
@@ -232,6 +234,7 @@ fn the_probe_and_its_child_are_refused_everything() {
             "home",
             "workspace",
             "data",
+            "rootw",
             "outside",
             "loopback",
             "internet",
