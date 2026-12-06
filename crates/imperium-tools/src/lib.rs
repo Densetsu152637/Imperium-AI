@@ -13,6 +13,7 @@ mod project_worktrees;
 mod remote_files;
 pub mod runtime;
 mod sandbox;
+mod sandbox_landlock;
 mod search;
 mod workspace;
 mod writer_trees;

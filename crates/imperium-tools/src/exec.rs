@@ -74,7 +74,7 @@ pub(crate) async fn run_command(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|error| ToolError::Io(format!("could not start the command: {error}")))?;
+        .map_err(|error| crate::sandbox::spawn_error(&error))?;
     let output = tokio::time::timeout(timeout, child.wait_with_output())
         .await
         .map_err(|_| ToolError::Timeout(timeout.as_secs()))?

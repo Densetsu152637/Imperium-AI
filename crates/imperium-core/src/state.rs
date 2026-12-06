@@ -1375,6 +1375,9 @@ impl DaemonState {
 /// The isolation tier commands run under, from `[isolation]`.
 fn sandbox_for(isolation: &IsolationSettings) -> Sandbox {
     match isolation.tier.as_str() {
+        "os" if isolation.os_backend == "landlock" => Sandbox::OsLandlock {
+            network: isolation.network,
+        },
         "os" => Sandbox::Os {
             network: isolation.network,
         },

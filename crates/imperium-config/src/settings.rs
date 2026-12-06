@@ -561,6 +561,9 @@ impl Settings {
         if !matches!(self.isolation.tier.as_str(), "policy" | "os" | "container") {
             return Err("isolation.tier must be policy, os, or container".into());
         }
+        if !matches!(self.isolation.os_backend.as_str(), "bwrap" | "landlock") {
+            return Err("isolation.os_backend must be bwrap or landlock".into());
+        }
         if self.daemon.server && self.isolation.tier == "container" {
             return Err(CONTAINER_TIER_ON_SERVER.into());
         }
@@ -1309,6 +1312,11 @@ impl Default for WebSettings {
 pub struct IsolationSettings {
     /// `policy` (tier 0), `os` (tier 1), or `container` (tier 2).
     pub tier: String,
+    /// What the OS tier (`os`) uses on Linux: `bwrap` (bubblewrap, the default) or `landlock`
+    /// (the process restricts its own file and TCP access; works inside a container under
+    /// Docker's default profiles, where bubblewrap does not). Ignored on macOS and by the other
+    /// tiers.
+    pub os_backend: String,
     pub container_runtime: String,
     pub container_image: String,
     /// Whether sandboxed and container commands may use the network.
@@ -1319,6 +1327,7 @@ impl Default for IsolationSettings {
     fn default() -> Self {
         IsolationSettings {
             tier: "policy".into(),
+            os_backend: "bwrap".into(),
             container_runtime: "docker".into(),
             container_image: "ubuntu:24.04".into(),
             network: true,

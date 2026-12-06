@@ -240,6 +240,7 @@ pub static SETTINGS: &[SettingDef] = &[
     live(def("permissions.auto.max_fallbacks", "Auto-mode fallbacks before resting", Integer, "Consecutive classifications that ended in an ask or an error after which the classifier rests and every call asks you; 0 never rests.")),
     live(def("permissions.auto.cooldown_s", "Auto-mode rest (seconds)", Integer, "Seconds the classifier rests after the fallbacks in a row above.")),
     choice("isolation.tier", "Isolation tier", &["policy", "os", "container"], "Where agents' commands run."),
+    choice("isolation.os_backend", "OS tier backend", &["bwrap", "landlock"], "What the OS tier uses on Linux: bwrap (bubblewrap) or landlock (the command restricts its own file and TCP access; needs Linux 5.13 or later, and 6.7 or later with the network off). A host without it refuses commands rather than running them unconfined."),
     def("isolation.container_runtime", "Container runtime", STRING, "Container runtime for the container tier, such as docker."),
     def("isolation.container_image", "Container image", STRING, "Image commands run in for the container tier."),
     def("isolation.network", "Network in sandbox", Bool, "Whether sandboxed and container commands may use the network."),
