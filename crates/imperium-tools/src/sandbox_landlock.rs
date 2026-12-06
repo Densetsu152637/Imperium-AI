@@ -334,8 +334,10 @@ fn enforceable_ruleset(
     Ok(created)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
+    #![cfg(target_os = "linux")]
+
     use super::*;
 
     /// Whether a kernel without Landlock fails the tests (CI on Linux sets the variable to 1).
