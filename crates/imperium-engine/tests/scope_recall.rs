@@ -115,6 +115,16 @@ fn start_with(
     task_scope: HarnessMode,
     tools: Vec<Arc<dyn ToolProvider>>,
 ) -> Session {
+    spawn(url, dir, task_scope, tools, false)
+}
+
+fn spawn(
+    url: &str,
+    dir: &std::path::Path,
+    task_scope: HarnessMode,
+    tools: Vec<Arc<dyn ToolProvider>>,
+    resume: bool,
+) -> Session {
     Session::spawn(SessionConfig {
         id: "s".into(),
         workspace: Workspace::new(dir).unwrap(),
@@ -143,7 +153,7 @@ fn start_with(
         enforce: imperium_config::Enforce::Warn,
         pre_approved: Vec::new(),
         launcher: None,
-        resume: false,
+        resume,
         resume_policy: imperium_engine::default_resume_policy(),
         instructions: None,
         personality: None,
@@ -432,5 +442,70 @@ async fn an_outside_tool_named_recall_scope_is_ordinary_with_the_setting_off_and
             );
             assert!(!last.to_string().contains("impostor-line"));
         }
+    }
+}
+
+/// The content of the newest tool message answering `id` (call ids repeat across turns).
+fn newest_result_of(body: &Value, id: &str) -> String {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == id)
+        .and_then(|message| message["content"].as_str())
+        .unwrap_or_else(|| panic!("no result for {id}"))
+        .to_string()
+}
+
+/// The number after `prefix` at the start of `text`.
+fn number_after(text: &str, prefix: &str) -> u32 {
+    let rest = text
+        .strip_prefix(prefix)
+        .unwrap_or_else(|| panic!("{text:?} does not start with {prefix:?}"));
+    rest.chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_resumed_session_without_its_store_never_gives_an_ejected_id_out_again() {
+    let fake = Arc::new(Fake::default());
+    let url = serve(Arc::clone(&fake)).await;
+    let dir = tempfile::tempdir().unwrap();
+    for (file, tag) in [("a.txt", "alpha"), ("b.txt", "beta"), ("c.txt", "gamma")] {
+        std::fs::write(dir.path().join(file), filler(tag)).unwrap();
+    }
+    // The first run ejects scope 1 (the plan step) and scope 3 (the explicit task), and the
+    // journal records both.
+    let first = spawn(&url, dir.path(), HarnessMode::On, Vec::new(), false);
+    turn(&first, "make a plan, then read the files").await;
+    drop(first);
+    let journal = std::fs::read_to_string(dir.path().join(".sessions/s.jsonl")).unwrap();
+    assert!(journal.contains("scope_ejected"), "{journal}");
+    assert!(
+        newest_result_of(fake.requests.lock().unwrap().last().unwrap(), "read-c")
+            .starts_with("<scope-summary id=\"3\"")
+    );
+
+    // The store is lost; the journal and the conversation are kept.
+    std::fs::remove_dir_all(dir.path().join(".sessions/s.scopes")).unwrap();
+    let resumed = spawn(&url, dir.path(), HarnessMode::On, Vec::new(), true);
+    turn(&resumed, "do it all again").await;
+    let requests = fake.requests.lock().unwrap().clone();
+    let last = requests.last().unwrap();
+
+    // New scopes start above every id the journal names, never at 1 again.
+    let step = number_after(&newest_result_of(last, "read-a"), "<scope-summary id=\"");
+    assert!(step > 3, "the step's new scope is {step}");
+    let task = number_after(&newest_result_of(last, "begin"), "task ");
+    assert!(task > step, "the task's new scope is {task}");
+    // Recalling the old id is refused: its stored copy is gone, and nothing reads as it.
+    for id in ["recall-all", "recall-b", "recall-summary", "recall-files"] {
+        let recalled = newest_result_of(last, id);
+        assert!(recalled.starts_with("error:"), "{id}: {recalled}");
+        assert!(!recalled.contains("<recalled-scope"), "{id}: {recalled}");
     }
 }
