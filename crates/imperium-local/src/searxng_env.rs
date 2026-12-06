@@ -721,17 +721,13 @@ pub fn offer(plan: &Plan, data_dir: &Path, ignored: Vec<String>) -> Offer {
             sha256: None,
         },
     ];
-    let uv_name = plan
-        .uv_asset
-        .as_ref()
-        .map_or("uv", |asset| asset.name.as_str());
     downloads.insert(
         0,
         Download {
             what: format!(
                 "uv {} (runs the install; unpacked to {})",
                 plan.uv_version,
-                uv_dir(data_dir, plan).join(uv_name).display()
+                uv_dir(data_dir, plan).display()
             ),
             from: "github.com/astral-sh/uv".into(),
             approx_mib: 20,
@@ -1391,8 +1387,7 @@ fn build(
     let venv_args = [
         "--no-config",
         "venv",
-        "--python-preference",
-        "only-managed",
+        "--managed-python",
         "--python",
         plan.python.as_str(),
         venv_text.as_str(),
@@ -1823,8 +1818,7 @@ mod tests {
             [
                 "--no-config",
                 "venv",
-                "--python-preference",
-                "only-managed",
+                "--managed-python",
                 "--python",
                 "3.12",
                 venv.as_str(),

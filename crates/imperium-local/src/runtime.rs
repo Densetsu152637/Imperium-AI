@@ -1139,15 +1139,6 @@ fn check_tar_entry<R: std::io::Read>(entry: &tar::Entry<'_, R>) -> std::io::Resu
     if kind.is_pax_global_extensions() {
         return Ok(());
     }
-    if let Ok(path) = entry.path() {
-        for part in path.components() {
-            if let Component::Normal(name) = part
-                && windows_unsafe_name(&name.to_string_lossy())
-            {
-                return Err(refuse("a name Windows reads as a device or a data stream"));
-            }
-        }
-    }
     if kind.is_symlink() || kind.is_hard_link() {
         let target = entry
             .link_name()?
@@ -1190,6 +1181,19 @@ fn extract_tar(reader: impl std::io::Read, into: &Path, limits: Limits) -> std::
             }
             let mut entry = entry?;
             check_tar_entry(&entry)?;
+            // The archive is checked against a digest the caller pinned, so an entry whose name
+            // Windows would read as a device or a data stream is skipped, not a reason to refuse
+            // the whole archive (SearXNG ships files named `...searxng.conf:socket`). Traversal,
+            // links and the other refusals above are decided before this.
+            if let Ok(path) = entry.path()
+                && path.components().any(|part| {
+                    matches!(part, std::path::Component::Normal(name)
+                        if windows_unsafe_name(&name.to_string_lossy()))
+                })
+            {
+                tracing::debug!(entry = %path.display(), "skipped a tar entry with a Windows-reserved name");
+                continue;
+            }
             if !entry.unpack_in(into)? {
                 let name = entry.path_bytes().into_owned();
                 return Err(over_limit(format!(
@@ -2605,37 +2609,35 @@ echo 'version: 6000 (abc)'
     }
 
     #[test]
-    fn tar_extraction_refuses_windows_device_and_stream_names() {
-        for name in [
-            "top/NUL",
-            "top/nul.txt",
-            "top/COM1",
-            "top/file.txt:stream",
-            "top/dot.",
-            "top/lpt9.log",
+    fn tar_extraction_skips_windows_device_and_stream_names() {
+        let root = tempfile::tempdir().unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, body) in [
+            ("top/x.conf:socket", &b"odd"[..]),
+            ("top/NUL", b"dev"),
+            ("top/lpt9.log", b"dev"),
+            ("top/dot.", b"dot"),
+            ("top/normal.conf", b"fine"),
+            ("top/lib.so.1", b"lib"),
         ] {
-            let root = tempfile::tempdir().unwrap();
-            let mut builder = tar::Builder::new(Vec::new());
             let mut header = tar::Header::new_gnu();
-            header.set_size(1);
+            header.set_size(body.len() as u64);
             header.set_mode(0o644);
             header.set_cksum();
-            builder.append_data(&mut header, name, &b"x"[..]).unwrap();
-            let bytes = builder.into_inner().unwrap();
-            std::fs::create_dir_all(root.path().join("out")).unwrap();
-            let error = extract_tar(
-                std::io::Cursor::new(bytes),
-                &root.path().join("out"),
-                LIMITS,
-            )
-            .unwrap_err();
-            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{name}");
+            builder.append_data(&mut header, name, body).unwrap();
         }
-        assert!(
-            !windows_unsafe_name("console.txt")
-                && !windows_unsafe_name("com10")
-                && !windows_unsafe_name("lib.so.1")
-        );
+        let bytes = builder.into_inner().unwrap();
+        let out = root.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        extract_tar(std::io::Cursor::new(bytes), &out, LIMITS).unwrap();
+        assert_eq!(std::fs::read(out.join("top/normal.conf")).unwrap(), b"fine");
+        assert_eq!(std::fs::read(out.join("top/lib.so.1")).unwrap(), b"lib");
+        let names: Vec<String> = std::fs::read_dir(out.join("top"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(!windows_unsafe_name("console.txt") && !windows_unsafe_name("com10"));
     }
 
     #[test]

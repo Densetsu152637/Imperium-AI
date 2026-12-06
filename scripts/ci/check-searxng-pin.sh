@@ -52,6 +52,9 @@ if [ -n "$base" ] && [ "$base" != 0000000000000000000000000000000000000000 ]; th
     fail "cannot fetch the base commit $base to check the change"
   if git diff "$base" HEAD -- runtimes/searxng.env | grep -qE '^[+-]SEARXNG_COMMIT='; then
     git diff --quiet "$base" HEAD -- "$lock" && fail "SEARXNG_COMMIT changed without a change to $lock"
+    # A new commit must be an ancestor of upstream master as it is now. Asked of GitHub here (needs
+    # GH_TOKEN), never read from seen.txt, which a pull request could edit.
+    bash scripts/searxng-pin.sh ancestry "$SEARXNG_COMMIT" || fail "SEARXNG_COMMIT is not an ancestor of upstream master"
   fi
 fi
 echo "SearXNG pin: ok"
