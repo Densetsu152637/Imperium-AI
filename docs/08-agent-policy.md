@@ -4,14 +4,14 @@
 
 **Status:** packs load from folders listed in `workflow.packs` through the
 [workflow contract](18-workflow-contract.md). With no packs listed, the bundled snapshot of
-Agent-Custom-Workflow in `policy/agent-custom-workflow` (pinned commit in its `PINNED` file,
+Imperium Doctrine in `policy/agent-custom-workflow` (pinned commit in its `PINNED` file,
 MIT, shipped beside the daemon) is used; `workflow.default_pack = false` turns that off, and
 `workflow.enabled = false` turns off packs and project instruction files entirely. Root
 personality selection is implemented ([Personalities](#personalities)), with Marcus Aurelius as
 the default. Fetching updates and the diff-and-accept flow are implemented ([Pack updates](#pack-updates));
 the policy crate that layers packs and decides permissions is implemented (see *The policy crate* below).
 
-Imperium ships with [Agent-Custom-Workflow](https://github.com/Densetsu152637/Agent-Custom-Workflow)
+Imperium ships with [Imperium Doctrine](https://github.com/Densetsu152637/Imperium-Doctrine)
 as its default **policy pack**: the root/manager/leaf roles, delegation defaults, validation,
 git, research, debugging, and other workflows, plus personalities.
 
@@ -210,7 +210,7 @@ is later work; until then, put Markdown files in `<config>/personalities/` by ha
 
 ## Local paths come from app settings
 
-Agent-Custom-Workflow reads per-user machine values from its gitignored `local-paths/` files.
+Imperium Doctrine reads per-user machine values from its gitignored `local-paths/` files.
 Under Imperium those values come from **Imperium's configuration instead**, so there is one
 place to set them:
 
