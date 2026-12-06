@@ -188,6 +188,7 @@ pub(super) async fn usage_bad_query(ctx: &Ctx) -> CaseResult {
         [("group_by", "bogus")],
         [("from", "yesterday")],
         [("to", "2026-13-45")],
+        [("to", "2026-02-30")],
     ] {
         let reply = ctx.send(ctx.get(routes::USAGE).query(&query)).await?;
         reply.expect_error(400, &[ErrorCode::InvalidRequest])?;
@@ -201,6 +202,17 @@ pub(super) async fn usage_window_cap(ctx: &Ctx) -> CaseResult {
         .send(
             ctx.get(routes::USAGE)
                 .query(&[("from", "2025-01-01"), ("to", "2026-12-31")]),
+        )
+        .await?;
+    reply.expect_error(400, &[ErrorCode::InvalidRequest])?;
+    pass()
+}
+
+pub(super) async fn usage_inverted_range(ctx: &Ctx) -> CaseResult {
+    let reply = ctx
+        .send(
+            ctx.get(routes::USAGE)
+                .query(&[("from", "2026-02-10"), ("to", "2026-02-01")]),
         )
         .await?;
     reply.expect_error(400, &[ErrorCode::InvalidRequest])?;

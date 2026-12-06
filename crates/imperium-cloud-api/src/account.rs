@@ -64,7 +64,7 @@ pub struct UsageQuery {
     pub group_by: Option<UsageGroupBy>,
 }
 
-/// Whether `text` is a `YYYY-MM-DD` date shape (month 01-12, day 01-31).
+/// Whether `text` is a real `YYYY-MM-DD` calendar date (02-30 is not one).
 pub fn is_date(text: &str) -> bool {
     let bytes = text.as_bytes();
     let digits = |range: std::ops::Range<usize>| bytes[range].iter().all(u8::is_ascii_digit);
@@ -76,7 +76,18 @@ pub fn is_date(text: &str) -> bool {
     }
     let month: u32 = text[5..7].parse().unwrap_or(0);
     let day: u32 = text[8..10].parse().unwrap_or(0);
-    (1..=12).contains(&month) && (1..=31).contains(&day)
+    if !(1..=12).contains(&month) {
+        return false;
+    }
+    let year: u32 = text[0..4].parse().unwrap_or(0);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let last = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    (1..=last).contains(&day)
 }
 
 /// The longest window, in days, that `GET /v1/account/usage` answers; a longer one is refused
@@ -251,6 +262,10 @@ mod tests {
         assert!(is_date("2026-11-29"));
         assert!(!is_date("2026-13-01"));
         assert!(!is_date("2026-11-00"));
+        assert!(!is_date("2026-02-30"));
+        assert!(!is_date("2026-02-29"));
+        assert!(is_date("2024-02-29"));
+        assert!(!is_date("2026-04-31"));
         assert!(!is_date("26-11-29"));
         assert!(!is_date("yesterday"));
         assert!(!is_date("2026/11/29"));

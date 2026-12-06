@@ -95,15 +95,22 @@ pub async fn usage(
     }
     if let (Some(from), Some(to)) = (&query.from, &query.to)
         && let (Some(from), Some(to)) = (day_number(from), day_number(to))
-        && to - from > MAX_USAGE_WINDOW_DAYS
     {
-        return api_error(
-            &ErrorBody::new(
-                ErrorCode::InvalidRequest,
-                "a usage window is at most 366 days",
-            ),
-            None,
-        );
+        if to < from {
+            return api_error(
+                &ErrorBody::new(ErrorCode::InvalidRequest, "from must not be after to"),
+                None,
+            );
+        }
+        if to - from > MAX_USAGE_WINDOW_DAYS {
+            return api_error(
+                &ErrorBody::new(
+                    ErrorCode::InvalidRequest,
+                    "a usage window is at most 366 days",
+                ),
+                None,
+            );
+        }
     }
     let group_by = query.group_by.unwrap_or(UsageGroupBy::Model);
     let currency = w.currency();
