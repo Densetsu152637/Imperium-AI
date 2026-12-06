@@ -1263,6 +1263,14 @@ fn extract_zip(file: std::fs::File, into: &Path, limits: Limits) -> std::io::Res
         if name.starts_with(['/', '\\']) || (bytes.len() > 1 && bytes[1] == b':') {
             return Err(refuse(&name, "path is absolute"));
         }
+        // `..` and absolute paths are refused above. A name Windows reads as a device or a data
+        // stream is skipped, as in a tar. This is checked on the raw name, before `enclosed_name`,
+        // which on Windows rejects a `:` component as if it escaped the destination.
+        if name.split(['/', '\\']).any(windows_unsafe_name) {
+            tracing::info!(entry = %name, "skipped a zip entry with a Windows-reserved name");
+            skipped += 1;
+            continue;
+        }
         let relative = entry
             .enclosed_name()
             .ok_or_else(|| refuse(&name, "path escapes the destination"))?;
@@ -1282,13 +1290,6 @@ fn extract_zip(file: std::fs::File, into: &Path, limits: Limits) -> std::io::Res
             if !allowed {
                 return Err(refuse(&name, "not a regular file or folder"));
             }
-        }
-        // Traversal and the other refusals are decided above; a name Windows reads as a device or
-        // a data stream is skipped, as in a tar.
-        if has_windows_unsafe_component(&relative) {
-            tracing::info!(entry = %name, "skipped a zip entry with a Windows-reserved name");
-            skipped += 1;
-            continue;
         }
         let target = into.join(&relative);
         if entry.is_dir() {
