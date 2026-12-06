@@ -521,6 +521,39 @@ You review code. Report only problems you can point to ...
   for the user's and enabled plugins' agents (protocol 0.42); a project's are loaded per session, for
   trusted projects only. `imperium agents list` prints them. The desktop shows none yet.
 
+### Skill front matter and bundled files
+
+A skill's `SKILL.md` front matter is read as the YAML subset skills use (plain, quoted and block
+scalars such as `description: >-`, block and inline lists); if a skill's front matter is not that
+subset the loader falls back to reading flat `key: value` lines, so one odd line never drops a
+skill. Claude Code is the reference for what each field means. A field Imperium does not act on is
+reported once per skill (`front matter field(s) ... are not supported and ignored`).
+
+| Field | Status |
+| ----- | ------ |
+| `name` (defaults to the folder name), `description` (required), `when_to_use` | Supported: shown in the skill index |
+| `license`, `compatibility`, `metadata`, `version` | Read and ignored without a report: they only describe the skill |
+| `allowed-tools` (string or list) | Reported and not enforced: the tools of an agent do not change while a skill is active |
+| `disable-model-invocation`, `user-invocable`, `argument-hint` | Reported and not honoured: the skill stays listed for the model, and `/<skill>` invocation by the user is not available |
+| `model`, `context`, `agent`, `hooks` | Reported and not honoured |
+
+Other behaviour, each covered by the conformance tests in `crates/imperium-extensions/tests`
+(`skill_conformance.rs`, over the Imperium Doctrine plugin's skills and synthetic skills that use
+the layout of public skills):
+
+- A plugin's skill is `<plugin>:<skill>` and its bare name works while no other skill has it; a
+  clash by full name keeps the first and reports the folder and origin that won. This applies to
+  user, project and plugin skills alike.
+- `${CLAUDE_PLUGIN_ROOT}` (plugin and pack skills only) and `${CLAUDE_SKILL_DIR}` expand in the
+  body and in every text resource file.
+- Bundled files are listed after the instructions up to three folders deep (hidden entries and
+  symbolic links left out, at most 60 entries and then a count of the rest) and every file inside
+  the skill folder loads with `load_skill`'s `file`; a file that is not text says so and gives
+  its path, so a script can use it.
+- Public skills whose licence does not allow copying are not stored in the repository: the
+  `Skill corpus (network)` workflow clones the public skills repository and runs the same loader
+  checks over it.
+
 ### Lazy skills and plugins (implemented)
 
 Only each skill's and plugin's name and short description are loaded up front; the rest loads

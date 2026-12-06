@@ -6,12 +6,18 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use imperium_api::markdown::front_matter;
+use imperium_api::markdown;
+
+use crate::agents::text_front_matter;
 
 /// Longest description shown in the skill index.
 const DESCRIPTION_CHARS: usize = 300;
 /// Longest trigger hint shown in the skill index.
 const HINT_CHARS: usize = 150;
+/// Most resource entries listed after a skill's instructions; the rest load by path all the same.
+const RESOURCES_LISTED: usize = 60;
+/// Folders below the skill folder that resource listing descends into.
+const RESOURCE_DEPTH: usize = 3;
 /// `SKILL.md` front matter fields Imperium reads (`name`, `description`, `when_to_use`) or that
 /// only describe the skill (`license`, `compatibility`, `metadata`, `version`). Any other field
 /// Claude Code or the Agent Skills format defines (`allowed-tools`, `model`, `context`, `hooks`,
@@ -191,6 +197,14 @@ pub fn discover_sources(
     (skills, problems)
 }
 
+/// A `SKILL.md`'s front matter fields and body. The YAML subset skills use is read as agents'
+/// files are (block scalars such as `description: >-`, block and inline lists such as
+/// `allowed-tools`, quoted text with escapes); a front matter that is not that subset is read
+/// line by line as flat `key: value` pairs instead, so one odd line never drops a skill.
+fn read_front_matter(text: &str) -> (std::collections::BTreeMap<String, String>, &str) {
+    text_front_matter(text).unwrap_or_else(|_| markdown::front_matter(text))
+}
+
 /// Reads the skill in `dir` into `skills`, unless its name is taken.
 fn read_skill(
     dir: PathBuf,
@@ -207,7 +221,7 @@ fn read_skill(
             return;
         }
     };
-    let (fields, _) = front_matter(&text);
+    let (fields, _) = read_front_matter(&text);
     let name = fields.get("name").cloned().unwrap_or_else(|| {
         dir.file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -244,16 +258,21 @@ fn read_skill(
         other.full_name() == skill.full_name() || (yields_to_bare && other.name == skill.name)
     });
     if taken {
-        if skill.prefix.is_some()
-            && let Some(first) = skills
-                .iter()
-                .find(|other| other.full_name() == skill.full_name())
-        {
+        let winner = skills
+            .iter()
+            .find(|other| other.full_name() == skill.full_name())
+            .or_else(|| {
+                skills
+                    .iter()
+                    .find(|other| yields_to_bare && other.name == skill.name)
+            });
+        if let Some(first) = winner {
             problems.push(format!(
-                "{}: the skill {} is shadowed by {} and is not loaded",
+                "{}: the skill {} is shadowed by {} ({}) and is not loaded",
                 file.display(),
                 skill.full_name(),
-                first.dir.display()
+                first.dir.display(),
+                first.origin
             ));
         }
         return;
@@ -343,7 +362,7 @@ pub fn load(skill: &Skill, file: Option<&str>) -> Result<String, String> {
     let Some(file) = file.filter(|file| !file.is_empty()) else {
         let text = std::fs::read_to_string(skill.dir.join("SKILL.md"))
             .map_err(|error| error.to_string())?;
-        let (_, body) = front_matter(&text);
+        let (_, body) = read_front_matter(&text);
         let resources = resources(&skill.dir);
         let mut out = format!("# Skill: {}\n\n{}", skill.full_name(), expand(skill, body));
         if !resources.is_empty() {
@@ -361,30 +380,49 @@ pub fn load(skill: &Skill, file: Option<&str>) -> Result<String, String> {
     {
         return Err(format!("{file} must be a path inside the skill folder"));
     }
-    std::fs::read_to_string(skill.dir.join(relative))
-        .map(|text| expand(skill, &text))
-        .map_err(|error| format!("{file}: {error}"))
+    let path = skill.dir.join(relative);
+    let bytes = std::fs::read(&path).map_err(|error| format!("{file}: {error}"))?;
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(expand(skill, &text)),
+        Err(_) => Err(format!(
+            "{file} is not a text file, so it cannot be loaded; a script or tool can use it at {}",
+            path.display()
+        )),
+    }
 }
 
-/// Files in the skill folder other than `SKILL.md`, relative, two levels deep.
+/// Files in the skill folder other than `SKILL.md`, relative, up to [`RESOURCE_DEPTH`] folders
+/// deep and [`RESOURCES_LISTED`] entries (a last entry says how many more there are). Hidden
+/// entries and symbolic links are left out.
 fn resources(dir: &Path) -> Vec<String> {
     fn walk(dir: &Path, prefix: &str, depth: usize, found: &mut Vec<String>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
-            let path = entry.path();
-            let relative = format!("{prefix}{}", entry.file_name().to_string_lossy());
-            if path.is_dir() && depth > 0 {
-                walk(&path, &format!("{relative}/"), depth - 1, found);
-            } else if path.is_file() && relative != "SKILL.md" {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let relative = format!("{prefix}{name}");
+            if kind.is_dir() && depth > 0 {
+                walk(&entry.path(), &format!("{relative}/"), depth - 1, found);
+            } else if kind.is_file() && relative != "SKILL.md" {
                 found.push(relative);
             }
         }
     }
     let mut found = Vec::new();
-    walk(dir, "", 1, &mut found);
+    walk(dir, "", RESOURCE_DEPTH, &mut found);
     found.sort();
+    if found.len() > RESOURCES_LISTED {
+        let more = found.len() - RESOURCES_LISTED;
+        found.truncate(RESOURCES_LISTED);
+        found.push(format!("... and {more} more"));
+    }
     found
 }
 
@@ -420,7 +458,14 @@ mod tests {
             .map(|s| (s.name.as_str(), s.origin.as_str()))
             .collect();
         assert_eq!(names, [("pdf", "user"), ("notes", "project")]);
-        assert_eq!(problems.len(), 1);
+        // The skill with no description, and the project's pdf that the user's pdf shadowed.
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("the skill pdf is shadowed by") && p.contains("(user)")),
+            "{problems:?}"
+        );
         assert!(index_lines(&skills).contains("- pdf: Fill PDF forms\n"));
 
         let loaded = load(&skills[0], None).unwrap();
@@ -533,5 +578,99 @@ description: Second",
                 .any(|p| p.contains("tools:lint is shadowed by")),
             "{problems:?}"
         );
+    }
+
+    fn skill_text(root: &Path, dir: &str, text: &str) -> Skill {
+        let folder = root.join(dir);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("SKILL.md"), text).unwrap();
+        let (mut skills, problems) = discover(&[(root.to_path_buf(), "user".into())]);
+        assert!(problems.iter().all(|p| !p.contains("no description")));
+        skills.retain(|skill| skill.dir == folder);
+        skills.remove(0)
+    }
+
+    #[test]
+    fn a_block_scalar_description_and_a_list_field_are_read_like_claude_code_reads_them() {
+        let root = tempfile::tempdir().unwrap();
+        let folded = skill_text(
+            root.path(),
+            "folded",
+            "---\nname: folded\ndescription: >-\n  Use when a form needs filling,\n  or a PDF needs reading.\nwhen_to_use: |\n  A PDF is open.\nallowed-tools:\n  - Read\n  - Bash(git:*)\n---\n\nBody.\n",
+        );
+        assert_eq!(
+            folded.description,
+            "Use when a form needs filling, or a PDF needs reading."
+        );
+        assert_eq!(folded.hint.as_deref(), Some("A PDF is open."));
+        assert_eq!(
+            load(&folded, None).unwrap().trim_end(),
+            "# Skill: folded\n\nBody."
+        );
+        let quoted = skill_text(
+            root.path(),
+            "quoted",
+            "---\r\ndescription: \"Say \\\"hi\\\" politely\"\r\n---\r\nBody.\r\n",
+        );
+        assert_eq!(quoted.description, "Say \"hi\" politely");
+    }
+
+    #[test]
+    fn front_matter_that_is_not_the_yaml_subset_still_yields_the_skill() {
+        let root = tempfile::tempdir().unwrap();
+        // An unclosed inline list is not valid for the strict reader; the flat reader keeps the
+        // skill and its description.
+        let odd = skill_text(
+            root.path(),
+            "odd",
+            "---\nname: odd\ndescription: [Draft] Do the thing\nallowed-tools: [Read\n---\nBody.\n",
+        );
+        assert_eq!(odd.name, "odd");
+        assert_eq!(odd.description, "[Draft] Do the thing");
+    }
+
+    #[test]
+    fn a_shadowed_skill_names_the_origin_that_won() {
+        let user = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        write_skill(user.path(), "pdf", "name: pdf\ndescription: Mine");
+        write_skill(project.path(), "pdf", "name: pdf\ndescription: Theirs");
+        let (skills, problems) = discover(&[
+            (user.path().to_path_buf(), "user".into()),
+            (project.path().to_path_buf(), "project".into()),
+        ]);
+        assert_eq!(skills.len(), 1);
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("pdf is shadowed by"), "{problems:?}");
+        assert!(problems[0].contains("(user)"), "{problems:?}");
+    }
+
+    #[test]
+    fn nested_resources_are_listed_with_a_cap_and_a_binary_file_says_why_it_is_not_loaded() {
+        let root = tempfile::tempdir().unwrap();
+        let skill = skill_text(root.path(), "deep", "---\ndescription: Deep\n---\nBody.\n");
+        let nested = skill.dir.join("ooxml/scripts/validation");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("check.py"), "pass").unwrap();
+        std::fs::create_dir_all(skill.dir.join(".git")).unwrap();
+        std::fs::write(skill.dir.join(".git/config"), "x").unwrap();
+        std::fs::write(skill.dir.join("logo.png"), [0x89, b'P', 0xff, 0xfe]).unwrap();
+        let text = load(&skill, None).unwrap();
+        assert!(text.contains("ooxml/scripts/validation/check.py"), "{text}");
+        assert!(!text.contains(".git"), "{text}");
+        assert_eq!(
+            load(&skill, Some("ooxml/scripts/validation/check.py")).unwrap(),
+            "pass"
+        );
+        let error = load(&skill, Some("logo.png")).unwrap_err();
+        assert!(error.contains("not a text file"), "{error}");
+        assert!(error.contains("logo.png"), "{error}");
+
+        for index in 0..70 {
+            std::fs::write(skill.dir.join(format!("ref-{index:02}.md")), "r").unwrap();
+        }
+        let listed = resources(&skill.dir);
+        assert_eq!(listed.len(), RESOURCES_LISTED + 1, "{listed:?}");
+        assert!(listed.last().unwrap().starts_with("... and "), "{listed:?}");
     }
 }
