@@ -133,7 +133,9 @@ mod imp {
         })?;
         // Windows: a symbolic link or a junction (the reparse tags that stand for another
         // name: std's `is_symlink`, the same classification as `IsReparseTagNameSurrogate`) is
-        // not a plain folder. Other reparse points, such as a cloud-files placeholder, are.
+        // not a plain folder. Other reparse points, such as a cloud-files placeholder, are. A
+        // reparse point whose tag cannot be read fails closed: std's `metadata` reports the
+        // failed query as an error, which is refused here (never read as "not a link").
         #[cfg(windows)]
         if child
             .metadata()
@@ -211,16 +213,20 @@ mod tests {
 /// The test hook that makes a Linux root open answer as a host without `openat2` would.
 #[cfg(feature = "testing")]
 pub(super) mod testing {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::cell::Cell;
 
-    static REFUSED: AtomicBool = AtomicBool::new(false);
+    // Per thread, so a test that sets it does not change what other tests running in the same
+    // process see. A synchronous test sets it, opens on its own thread, and clears it.
+    thread_local! {
+        static REFUSED: Cell<bool> = const { Cell::new(false) };
+    }
 
     pub(in crate::files) fn set(refused: bool) {
-        REFUSED.store(refused, Ordering::SeqCst);
+        REFUSED.with(|flag| flag.set(refused));
     }
 
     #[cfg(target_os = "linux")]
     pub(in crate::files) fn openat2_refused() -> bool {
-        REFUSED.load(Ordering::SeqCst)
+        REFUSED.with(Cell::get)
     }
 }

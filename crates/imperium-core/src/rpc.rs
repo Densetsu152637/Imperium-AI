@@ -2005,6 +2005,26 @@ mod tests {
         let _ = agent.kill();
         let _ = agent.wait();
 
+        // On a server nobody can be told from a person, so the calls stay open to token holders
+        // as `session.run_tool` does: they pass the gate and find no such session.
+        let mut server_settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        server_settings.daemon.server = true;
+        let home = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Paths::under(home.path()), server_settings, None);
+        let mut server = Connection::new(state);
+        server.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        for (method, params) in calls() {
+            assert_eq!(
+                code(&mut server, method, params).await,
+                codes::SESSION_NOT_FOUND,
+                "server: {method}"
+            );
+        }
+
         // The user's own process passes the gate (and finds no such session).
         let mut user = handshaken().as_desktop_app_for_tests();
         for (method, params) in calls() {

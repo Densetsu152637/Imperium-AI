@@ -44,6 +44,21 @@ use open::OpenError;
 
 pub use read::{MAX_IMAGE, MAX_TEXT};
 
+/// Holds the file roots of some sessions shut (see [`FileService::pause`]) until dropped.
+#[derive(Debug)]
+pub struct FilesPause {
+    paused: Vec<Arc<SessionFiles>>,
+}
+
+impl Drop for FilesPause {
+    /// Reads open their directories again on demand.
+    fn drop(&mut self) {
+        for files in &self.paused {
+            files.paused.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Directory handles held open at once, across every session.
 pub const MAX_HANDLES: usize = 64;
 /// The longest a session's close waits for the reads in progress.
@@ -60,6 +75,8 @@ pub enum FilesError {
         "this session runs in a remote runtime; the file pane is only for sessions on this computer"
     )]
     Remote,
+    #[error("the working folders are being moved; try again in a moment")]
+    Moving,
     #[error("the session has no root {0}")]
     NoRoot(u32),
     #[error("{0}")]
@@ -173,6 +190,9 @@ struct SessionFiles {
     remote: bool,
     roots: Vec<Root>,
     closed: AtomicBool,
+    /// Set while the working folders are being moved: nothing opens, so no handle holds the
+    /// old place open (see [`FileService::pause`]).
+    paused: AtomicBool,
     running: RwLock<()>,
 }
 
@@ -265,6 +285,7 @@ impl FileService {
             remote,
             roots,
             closed: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             running: RwLock::new(()),
         });
         let records = files.records();
@@ -292,7 +313,7 @@ impl FileService {
                         if Instant::now() >= deadline {
                             tracing::warn!(
                                 session = session_id,
-                                "a file read was still running when the session's file handles                                  were closed"
+                                "a file read was still running when the session's file handles were closed"
                             );
                             break;
                         }
@@ -305,16 +326,35 @@ impl FileService {
     }
 
     /// Closes a session's open directory handles; its roots stay known and reopen on the next
-    /// read (a move of the working folders closes them so Windows can move what they hold open).
+    /// read.
     pub fn close_handles(&self, session_id: &str) {
         locked(&self.handles)
             .open
             .retain(|((held, _), _)| held != session_id);
     }
 
+    /// Stops the sessions' roots from opening and closes their handles, until the returned guard
+    /// is dropped: a move of the working folders holds it while it stages the data, because on
+    /// Windows a handle open on the old place blocks the move, and a read must not open one
+    /// again in between. Reads meanwhile answer [`FilesError::Moving`].
+    pub fn pause(&self, session_ids: &[String]) -> FilesPause {
+        let paused: Vec<Arc<SessionFiles>> = session_ids
+            .iter()
+            .filter_map(|id| self.session(id))
+            .collect();
+        for files in &paused {
+            files.paused.store(true, Ordering::SeqCst);
+            self.close_handles(&files.id);
+        }
+        FilesPause { paused }
+    }
+
     /// The directory handle of root `index`, opened now when it is not held.
     fn dir(&self, files: &SessionFiles, index: u32) -> Result<(Arc<Dir>, bool), FilesError> {
         let key = (files.id.clone(), index);
+        if files.paused.load(Ordering::SeqCst) {
+            return Err(FilesError::Moving);
+        }
         if let Some(dir) = locked(&self.handles).get(&key) {
             return Ok((dir, false));
         }
@@ -362,7 +402,18 @@ impl FileService {
         }
         drop(state);
         let dir = Arc::new(dir);
-        locked(&self.handles).insert(key, Arc::clone(&dir));
+        {
+            // Checked again under the handles' lock: a close or a pause that began while this
+            // open ran has already swept the handles, so nothing may be added after it.
+            let mut handles = locked(&self.handles);
+            if files.closed.load(Ordering::SeqCst) {
+                return Err(FilesError::Archived(files.id.clone()));
+            }
+            if files.paused.load(Ordering::SeqCst) {
+                return Err(FilesError::Moving);
+            }
+            handles.insert(key, Arc::clone(&dir));
+        }
         Ok((dir, rerecorded))
     }
 
@@ -498,8 +549,8 @@ impl DaemonState {
 /// Hooks for tests; only the `testing` feature has them.
 #[cfg(feature = "testing")]
 pub mod testing {
-    /// Makes every Linux root open answer as a host without `openat2` would (and stop doing
-    /// so). A test that sets it runs alone in its process.
+    /// Makes every Linux root open on the calling thread answer as a host without `openat2`
+    /// would (and stop doing so). It is per thread, so a test sets it and opens on its own thread.
     pub fn refuse_openat2(refused: bool) {
         super::open::testing::set(refused);
     }

@@ -164,14 +164,13 @@ impl DaemonState {
                     busy.join(", ")
                 ));
             }
-            // Open directory handles of the file pane would block the move on Windows (and keep
-            // the old place open elsewhere): they close first, and reopen on the next read. The
-            // sessions that are restarted below register their folders again.
-            if new != old {
-                for (id, _) in &affected {
-                    self.files.close_handles(id);
-                }
-            }
+            // Open directory handles of the file pane would block the move on Windows: they
+            // close, and nothing reopens until the move is over (the guard drops at the end of
+            // this block). The sessions restarted below register their folders again.
+            let _files_paused = (new != old).then(|| {
+                let ids: Vec<String> = affected.iter().map(|(id, _)| id.clone()).collect();
+                self.files.pause(&ids)
+            });
             // Code mode: no worker starts from here until the new place is labelled (Windows);
             // dropped if the move fails.
             let labelling = crate::code_mode::move_starting();

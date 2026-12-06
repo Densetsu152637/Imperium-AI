@@ -25,6 +25,7 @@ fn files_error(error: FilesError) -> ErrorObject {
             codes::INTERNAL_ERROR
         }
         FilesError::Remote
+        | FilesError::Moving
         | FilesError::NoRoot(_)
         | FilesError::BadPath(_)
         | FilesError::Replaced(_)
