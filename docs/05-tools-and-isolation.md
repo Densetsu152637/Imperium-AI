@@ -1541,6 +1541,34 @@ folder writable (one
 `--bind` per folder for bubblewrap, one `subpath` per folder for Seatbelt); the container tier
 mounts the first folder at `/workspace` and the others at `/folders/2`, `/folders/3`, … in order.
 
+<a id="the-landlock-backend"></a>**The Landlock backend (`isolation.os_backend = "landlock"`, Linux only).** Tier 1 normally runs
+commands in bubblewrap, which needs namespaces and mounts that Docker's default seccomp and
+AppArmor profiles refuse. With `os_backend = "landlock"` the command's own process restricts
+itself, just before it runs its program, with no namespace and no mount. The ruleset is an
+allow-list: read and execute in `/usr`, `/bin`, `/sbin`, `/lib*`, `/etc`, `/opt` and `/proc`;
+read, write and `ioctl` of device files in `/dev`; from `HOME` only `.gitconfig` and
+`.ssh/known_hosts`, read only (so `~/.ssh/id_*`, `~/.config/gh/hosts.yml` and
+`~/.git-credentials` cannot be read, and nothing can be written in `HOME`); read and write in the
+session's folders and writable grants (read only in a read-only mount and for read-only grants);
+and a per-command folder under `/tmp`, set as `TMPDIR` (and `XDG_CACHE_HOME`, in its `cache`
+folder), which the daemon removes a week after its last use. Nothing else is reachable, so the
+daemon's configuration, data, TLS key, `/run/secrets` and socket folder are hidden by being left
+out, and the command cannot trace or read the memory of the daemon (a process outside its
+Landlock domain), `/proc/<pid>/environ` included. `no_new_privs` is set, so `sudo` and other
+setuid programs do not gain rights. With `isolation.network = false` TCP `connect` and `bind`
+are denied (Landlock ABI 4, Linux 6.7 or later); UDP is not covered, so DNS and other UDP traffic
+still work, and the session label says "TCP blocked", not "no network".
+
+Landlock only allows, so it cannot hide a path inside a folder it allows: a session folder or
+grant that contains something the daemon hides or guards (a workspace of `~` that holds the
+daemon's data folder) refuses the command, where bubblewrap would mask the path. It does not
+mediate `connect()` to a pathname Unix socket, so a command can connect to the daemon's socket;
+the token that every connection needs lives in files the ruleset hides. Before ABI 6 (Linux 6.12)
+signals and abstract Unix sockets are not scoped either. A kernel without Landlock (or without
+the ABI a setting needs) **fails closed**: the command is not run, and the message names the two
+choices, a host with Landlock or `isolation.tier = "policy"` set knowingly, which gives agents'
+commands every secret. On macOS the setting is refused the same way; use the default backend.
+
 **Implemented (phase 7):** `isolation.tier` chooses where `run_command` (and auto-fix and
 scheduled sessions' commands) run, and each session reports its tier (`session.list`,
 `session.create`, and the session header). `policy` is tier 0. `os` runs commands under

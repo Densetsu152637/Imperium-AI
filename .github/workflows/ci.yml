@@ -84,10 +84,16 @@ jobs:
       - if: runner.os == 'Linux'
         run: bash scripts/ci/install-linux-deps.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The server image confines commands with Landlock inside a container: Docker's default
+      # seccomp profile must let it through (see scripts/ci/landlock-docker-probe.sh).
+      - if: runner.os == 'Linux'
+        run: bash scripts/ci/landlock-docker-probe.sh
       - shell: bash
         env:
           # The OS isolation tier's tests must run here (bubblewrap, Seatbelt), not skip.
           IMPERIUM_REQUIRE_OS_SANDBOX: ${{ runner.os == 'Windows' && '0' || '1' }}
+          # The Landlock backend's tests must run on the Linux runner, not skip.
+          IMPERIUM_REQUIRE_LANDLOCK: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: bash scripts/check-rust.sh
 
   web:
