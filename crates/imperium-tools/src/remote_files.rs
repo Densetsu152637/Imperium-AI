@@ -320,7 +320,9 @@ fn parse_listing(dir: &str, stdout: &[u8], limit: usize) -> Result<RemoteListing
 }
 
 /// The name of one `git ls-files -s` entry (`<mode> <object> <stage>\t<name>`), or `None` for
-/// a submodule's gitlink (mode 160000: a folder of another repository) or a malformed entry.
+/// a submodule's gitlink (mode 160000: a folder of another repository), a symbolic link (mode
+/// 120000: a search handed its name reads its target, which no rule was asked about), or a
+/// malformed entry.
 fn git_tracked(entry: &str) -> Option<String> {
     let (info, name) = entry.split_once('\t')?;
     let mut fields = info.split(' ');
@@ -332,7 +334,8 @@ fn git_tracked(entry: &str) -> Option<String> {
         })
         && fields.next().is_some_and(|stage| stage.len() == 1)
         && fields.next().is_none();
-    (well_formed && mode != "160000" && !name.is_empty()).then(|| name.to_string())
+    let file = mode != "160000" && mode != "120000";
+    (well_formed && file && !name.is_empty()).then(|| name.to_string())
 }
 
 /// `files` cut at `limit` and sorted the way a walk sorts them, as `listing`'s names.
@@ -616,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn git_listings_leave_out_submodules_and_nested_repositories() {
+    fn git_listings_leave_out_submodules_symlinks_and_nested_repositories() {
         let listed = b"git\0\
             100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\tsrc/lib.rs\0\
             160000 4b825dc642cb6eb9a060e54bf8d69288fbee4904 0\tvendor/sub\0\
@@ -626,14 +629,14 @@ mod tests {
             others\0\
             nested/\0new.rs\0others\0";
         let listing = parse_listing("/app", listed, 100).unwrap();
-        // The gitlink and the nested repository's folder are gone; a symlink is a name like
-        // any other; a name in conflict is listed once; a later `others` is a file's name.
-        assert_eq!(
-            listing.files,
-            ["both.rs", "link", "new.rs", "others", "src/lib.rs"]
-        );
+        // The gitlink, the symlink (which could point at a denied file) and the nested
+        // repository's folder are gone; a name in conflict is listed once; a later `others`
+        // is a file's name.
+        assert_eq!(listing.files, ["both.rs", "new.rs", "others", "src/lib.rs"]);
         assert_eq!(git_tracked("100644 abc 0\ta\tb"), Some("a\tb".into()));
+        assert_eq!(git_tracked("100755 abc 0\trun.sh"), Some("run.sh".into()));
         assert_eq!(git_tracked("160000 abc 0\tsub"), None);
+        assert_eq!(git_tracked("120000 abc 0\tlink-to-env"), None);
         assert_eq!(git_tracked("others"), None);
         assert_eq!(git_tracked("100644 xyz 0\tname"), None);
         assert_eq!(git_tracked("100644 abc 0 extra\tname"), None);

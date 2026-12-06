@@ -409,9 +409,11 @@ applied; `include_ignored` always uses `find`), and `glob` matches, sorts, pages
 permission rules exactly as it does on a local folder. Only files are listed: a submodule
 (git lists its gitlink, mode 160000) and a nested repository (git lists it as `dir/`) are left
 out, so neither `glob` nor `grep` sees inside them in git mode (`find` lists a nested
-repository's files one by one, each under the rules). A tracked symbolic link is listed under
-its own name, and the rules are checked against that name, not its target, though `rg` and
-`grep` handed that name read the file it points to. `grep` runs `rg --json` over the listed,
+repository's files one by one, each under the rules). A tracked symbolic link (mode 120000) is
+left out too, since `rg` and `grep` handed its name would read the file it points to, which the
+rules were never asked about; `find -type f` lists no symbolic links. An untracked symbolic
+link is still listed by git under its own name (`ls-files -o` does not say what it is).
+`grep` runs `rg --json` over the listed,
 filtered files when the runtime has `rg`, else `grep -E`; with `grep -E` the first line of the
 result says so, because its pattern syntax is the runtime's, not Rust's, and files over 10 MiB are not skipped (`rg` skips them).
 `rg` gets `--max-depth 0`, so a name that has become a folder is not walked, and any line it
