@@ -104,42 +104,47 @@ fn limit(method: &str) -> Duration {
     }
 }
 
-/// Whether `key` is a setting the daemon lets only the user change: the phone listener, the
+/// Whether `key` is a setting the daemon lets only the user change: every key of the user-only
+/// class (`USER_ONLY_ROOTS` in imperium-policy's `settings.rs`), the phone listener, the
 /// OpenAI-compatible API and the widening settings (`ACCESS_SETTINGS` and `WIDENING_SETTINGS` in
 /// imperium-core's `rpc/access.rs`), the terminal settings (`is_terminal_setting` in its
-/// `rpc/config.rs`), the runtime settings (`runtime_binary_key` in imperium-policy decides which
-/// of them) and `mcp.trusted_projects` (or the whole `mcp` table).
+/// `rpc/config.rs`), the runtime settings and `mcp.trusted_projects`.
 fn user_only_setting(key: &str) -> bool {
-    key == "mcp"
-        || [
-            "phone",
-            "api",
-            "terminal",
-            "runtime",
-            "permissions",
-            "isolation",
-            "mcp.trusted_projects",
-            "extensions.plugin_dirs",
-            "extensions.disabled_plugins",
-            "web.allow_domains",
-            "github.autofix.push",
-            "github.autofix.comment",
-            "github.automerge.allowed",
-            "github.session_gh",
-            "ratio",
-            "harness.select",
-            "harness.offered",
-            "harness.settings",
-            "limits",
-            "hardware.ram_mb",
-        ]
-        .iter()
-        .any(|group| {
-            key == *group
-                || key
-                    .strip_prefix(group)
-                    .is_some_and(|rest| rest.starts_with('.'))
-        })
+    [
+        "phone",
+        "api",
+        "terminal",
+        "runtime",
+        "permissions",
+        "isolation",
+        "hooks",
+        "mcp",
+        "extensions",
+        "web",
+        "browser",
+        "models.local",
+        "github.session_gh",
+        "github.autofix.push",
+        "github.autofix.comment",
+        "github.automerge.allowed",
+        "github.token_source",
+        "daemon",
+        "ratio",
+        "harness",
+        "limits",
+        "hardware",
+        "secrets",
+        "trust",
+        "voice.local.binary",
+        "voice.local.extra_args",
+    ]
+    .iter()
+    .any(|group| {
+        key == *group
+            || key
+                .strip_prefix(group)
+                .is_some_and(|rest| rest.starts_with('.'))
+    })
 }
 
 /// Whether `method` with `params` is a call this command may make.
@@ -346,6 +351,13 @@ mod tests {
             "permissions.mode",
             "isolation.tier",
             "extensions.plugin_dirs",
+            "mcp.servers",
+            "hooks",
+            "web.search",
+            "browser.cookies",
+            "models.local.enabled",
+            "daemon.port",
+            "voice.local.binary",
         ] {
             let params = serde_json::json!({"key": key, "value": null});
             assert!(allowed("config.set", &params), "{key}");
@@ -355,7 +367,6 @@ mod tests {
             serde_json::json!({"key": "pets.fidget", "value": false}),
             serde_json::json!({"key": "phonebook", "value": 1}),
             serde_json::json!({"key": "runtimes.x", "value": 1}),
-            serde_json::json!({"key": "mcp.servers", "value": 1}),
             serde_json::json!(["phone.bind", "0.0.0.0:1"]),
             serde_json::json!({}),
         ] {

@@ -5,7 +5,7 @@
 // switch at the top turns them on, and until then everything stays listed, shown as off, and
 // nothing downloads, installs or starts (models/localModels.ts).
 
-import { userCaller } from "../daemon/userCall";
+import { callAsUser, userCaller } from "../daemon/userCall";
 import { Check, Download, FlaskConical, RefreshCw, Search, SlidersHorizontal, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent, type RefObject } from "react";
 import type {
@@ -218,7 +218,9 @@ function LocalSwitchCard({
     setBusy(true);
     setError(null);
     try {
-      await setLocalEnabled(callOf(client), next);
+      // `models.local.enabled` is the user's own setting: made through the app's own connection.
+      const own = client;
+      await setLocalEnabled(<T,>(method: string, params?: unknown) => callAsUser<T>(own, method, params), next);
       onChanged();
     } catch (failure) {
       setError(message(failure));

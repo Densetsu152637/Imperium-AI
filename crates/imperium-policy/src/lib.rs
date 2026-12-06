@@ -9,5 +9,6 @@ pub mod packs;
 pub mod permissions;
 pub mod profile;
 pub mod rules;
+pub mod settings;
 
 pub use profile::{AgentProfile, Allowlist, ProfileRules, SHELL_TOOLS, ToolSource};

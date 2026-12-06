@@ -1178,8 +1178,7 @@ checks are and are not):
   the Local models panel's downloads, its *Update* of a package manager's install and "Use this
   llama-server", and the model dialog's save make these calls through the app's own
   `runtime_user_call` command, which sends them over the local socket (only the user-only calls,
-  these included, and `config.set` only of the runtime, phone, API and terminal settings and the
-  trusted projects; only from the app's own windows). `runtime.check_update` only
+  these included, and `config.set` only of the user-only settings; only from the app's own windows). `runtime.check_update` only
   reads the latest release and stays open; `imperium runtime status` runs its daily, cached
   check.
 - `imperium env set-runtime …`, which changes an environment's isolation and pulls images.
@@ -1243,6 +1242,39 @@ Under the `policy` tier the command-text part of the floor (the command lines it
 The floor is a **best-effort guard against an agent's mistakes, not a security boundary**: it
 reads the command line, so a script, an alias, or a program that deletes files itself passes
 it. The folder sandbox and the isolation tiers are what confine commands.
+
+#### User-only settings
+
+No agent changes a setting that widens what agents may do. The daemon's settings have a
+`user_only` class, and a key is `user_only` **unless it is named** in the list of settings an
+agent may set (`AGENT_SETTABLE` in `imperium-policy`'s `settings.rs`), so a setting added later
+and not yet classified fails closed. The list is matched exactly (case and spelling are not
+normalised), and a test in `imperium-core` fails when a key of the settings table is in neither
+the class nor that list.
+
+- **The class:** every key under `permissions.*`, `isolation.*`, `hooks`, `mcp.*`, `extensions.*`,
+  `web.*`, `browser.*`, `runtime.*`, `models.local.*`, `daemon.*`, `phone.*`, `api.*`,
+  `terminal.*`, `harness.*`, `ratio.*`, `limits.*`, `hardware.*`, `secrets.*` and the repository
+  trust records, plus `github.session_gh`, `github.autofix.push`, `github.autofix.comment`,
+  `github.automerge.allowed`, `github.token_source`, `voice.local.binary` and
+  `voice.local.extra_args`.
+- **`config.set` and `config.unset`** (a `null` value) of a `user_only` key are answered only to
+  the user's own process on the local socket: the desktop app through its own connection, or
+  `imperium config set` run by the user. From the MCP bridge, a harness client, an agent's
+  command, a paired phone or a client over TCP the daemon answers `-32013`
+  (`USER_ONLY_SETTING`). The older gates (permissions, isolation, phone, API, runtime) keep their
+  codes (`-32005`, `-32602`). On a server the callers cannot be told apart (see
+  [server mode](02-architecture.md#server-mode-implemented)).
+- **An agent's shell:** the floor refuses (it does not ask, in any mode, `bypassPermissions`
+  included) an `imperium config set|unset` of a key of the class, and asks every time for the
+  same of any other key. It reads the line as the rest of the floor does (quotes and escapes
+  removed, `{a,b}` lists and globs expanded, `--remote x` between the words, a quoted program
+  path with spaces as one word), and a line whose `imperium` arguments it cannot read, or
+  `xargs imperium`, asks.
+- **The limit:** in the `policy` tier a command runs with the user's rights, so it can write
+  `config.toml` from the shell or call the daemon with the token in the endpoint file; the floor
+  is a best effort there. The `os` tier hides the endpoint file and socket and makes the
+  configuration folder read-only, which is what makes this hold.
 
 ### Auto mode (implemented)
 

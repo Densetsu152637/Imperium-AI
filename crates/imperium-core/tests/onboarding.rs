@@ -19,6 +19,10 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// Held by every test that depends on whether a TCP caller counts as the user: the switch that
+/// makes it one is process-wide, and one test turns it on for a moment.
+static USER_SWITCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The smallest GGUF the scanner accepts: a version 3 header with no tensors or keys.
 fn gguf() -> Vec<u8> {
     let mut bytes = b"GGUF".to_vec();
@@ -319,6 +323,7 @@ async fn test_reports_the_reply_and_speed_or_why_it_failed() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn runtime_status_explains_a_missing_server_and_set_server_saves_the_path() {
+    let _serial = USER_SWITCH.lock().await;
     let home = tempfile::tempdir().unwrap();
     let (mut socket, daemon) = start_daemon(home.path(), "").await;
 
@@ -403,6 +408,7 @@ async fn runtime_status_explains_a_chosen_server_that_is_not_a_program() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn local_models_are_off_by_default_but_listed_and_a_rescan_finds_new_files() {
+    let _serial = USER_SWITCH.lock().await;
     let home = tempfile::tempdir().unwrap();
     let models = tempfile::tempdir().unwrap();
     std::fs::write(models.path().join("tiny.gguf"), gguf()).unwrap();
@@ -462,14 +468,25 @@ async fn local_models_are_off_by_default_but_listed_and_a_rescan_finds_new_files
     }
     assert!(daemon.settings().models.is_disabled("llamacpp:tiny"));
 
-    // Turning the switch on makes the models eligible at once, with no restart.
-    call(
+    // Turning the switch on makes the models eligible at once, with no restart. Only the user's
+    // own process may turn it on (a TCP caller stands in for it here), never any other caller.
+    let refused = call(
         &mut socket,
         "config.set",
         json!({"key": "models.local.enabled", "value": true}),
     )
     .await
-    .unwrap();
+    .unwrap_err();
+    assert_eq!(refused["code"], -32013, "{refused}");
+    imperium_core::treat_every_caller_as_the_user_for_tests(true);
+    let turned_on = call(
+        &mut socket,
+        "config.set",
+        json!({"key": "models.local.enabled", "value": true}),
+    )
+    .await;
+    imperium_core::treat_every_caller_as_the_user_for_tests(false);
+    turned_on.unwrap();
     assert!(!daemon.settings().models.is_disabled("llamacpp:tiny"));
     let on = call(&mut socket, "models.local", json!({})).await.unwrap();
     assert_eq!(on["local_enabled"], true);
@@ -597,6 +614,7 @@ async fn adopt(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn downloads_and_the_choice_of_binary_are_a_persons_own_call() {
+    let _serial = USER_SWITCH.lock().await;
     let home = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
     // Local models are on and a llama-server of the user's is in use.

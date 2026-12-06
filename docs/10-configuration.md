@@ -75,6 +75,13 @@ The desktop app's Settings page reads and changes settings through the daemon:
   `models.add_endpoint`, and `runtime.set_server` write these keys the same way
   ([setting up models](04-models-and-routing.md#setting-up-models-from-the-app)).
 
+**User-only settings.** `config.set` of a setting that widens what agents may do (`permissions`,
+`isolation`, `hooks`, `mcp`, `extensions`, `web`, `browser`, `runtime`, `models.local`, `daemon`,
+`phone`, `api`, `terminal`, `harness`, `limits`, `hardware` and a few `github.*` and `voice.local.*`
+keys; the full class is in [05](05-tools-and-isolation.md#user-only-settings)) is answered only
+to the user's own process, with `-32013` (`USER_ONLY_SETTING`) to anyone else. A new setting is
+user-only until it is named as one an agent may set.
+
 Structured lists and maps (`endpoints`, `models.catalog`, `routing.rules`, `mcp.servers`,
 `projects`, `schedules`, `hooks`, `github.watch`, `media.speech`, `media.transcription`) are not
 listed; edit them in the file.

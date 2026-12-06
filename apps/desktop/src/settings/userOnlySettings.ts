@@ -1,15 +1,17 @@
-// The settings the daemon lets only the user change: the phone listener (`phone.…`) and the
-// OpenAI-compatible API (`api.…`), imperium-core `rpc/access.rs` `user_only_setting`, and the
-// terminal settings (`terminal.…`, `rpc/config.rs` `is_terminal_setting`), the runtime settings
-// (`runtime.…`; the daemon decides which name a binary the user alone may choose) and
-// `mcp.trusted_projects` (`rpc/config.rs`).
+// The settings the daemon lets only the user change: every setting in the user-only class
+// (imperium-policy `settings.rs` `USER_ONLY_ROOTS`, which `config.set` answers with
+// `USER_ONLY_SETTING` to any caller but the user's own process), the phone listener, the
+// OpenAI-compatible API, the terminal and runtime settings, the groups the floor only asks about
+// (`limits`, `hardware`) and `mcp.trusted_projects` (imperium-core `rpc/access.rs`,
+// `rpc/config.rs`). A setting that is in none of these is one an agent may set.
 // The settings list sends them through the app's own connection (the `runtime_user_call`
 // command, which makes `config.set` for these keys and no other), never the webview's.
 
 /**
  * The settings the daemon lets only the user change: ways into the machine (`phone`, `api`), the
  * terminal and runtime settings, and the settings that widen what agents may do without asking
- * (imperium-core `rpc/access.rs` `ACCESS_SETTINGS` and `WIDENING_SETTINGS`, `rpc/config.rs`).
+ * (imperium-policy `settings.rs` `USER_ONLY_ROOTS`, imperium-core `rpc/access.rs`
+ * `ACCESS_SETTINGS` and `WIDENING_SETTINGS`, `rpc/config.rs`).
  */
 export const USER_ONLY_SETTINGS = [
   "phone",
@@ -18,22 +20,28 @@ export const USER_ONLY_SETTINGS = [
   "runtime",
   "permissions",
   "isolation",
-  "mcp.trusted_projects",
-  "extensions.plugin_dirs",
-  "extensions.disabled_plugins",
-  "web.allow_domains",
+  "hooks",
+  "mcp",
+  "extensions",
+  "web",
+  "browser",
+  "models.local",
+  "github.session_gh",
   "github.autofix.push",
   "github.autofix.comment",
   "github.automerge.allowed",
-  "github.session_gh",
+  "github.token_source",
+  "daemon",
   "ratio",
-  "harness.select",
-  "harness.offered",
-  "harness.settings",
+  "harness",
   "limits",
-  "hardware.ram_mb",
+  "hardware",
+  "secrets",
+  "trust",
+  "voice.local.binary",
+  "voice.local.extra_args",
 ];
 
-/** Whether `key` is one of `USER_ONLY_SETTINGS` or inside one, or the whole `mcp` table. */
+/** Whether `key` is one of `USER_ONLY_SETTINGS` or inside one. */
 export const userOnlySetting = (key: string): boolean =>
-  key === "mcp" || USER_ONLY_SETTINGS.some((group) => key === group || key.startsWith(`${group}.`));
+  USER_ONLY_SETTINGS.some((group) => key === group || key.startsWith(`${group}.`));

@@ -795,6 +795,7 @@ fn changes_agents(args: &[String]) -> bool {
         // caps: the user's own account and money.
         || after("cloud", &["login", "logout", "limits"])
         || changes_web_setting(args)
+        || changes_any_setting(args)
         || changes_secret(args)
         || changes_access(args)
         || widens_agents(args)
@@ -832,6 +833,55 @@ fn changes_agents(args: &[String]) -> bool {
             .iter()
             .skip(1)
             .any(|word| matches!(word.as_str(), "add" | "set" | "rm"))
+}
+
+/// `config [--remote x] set|unset <any key>`: an agent's change to any setting asks every time
+/// (the settings only the user changes are refused before this is reached, see
+/// [`command_refused`]). The verb is looked for anywhere after the group word, so global
+/// options between them do not hide it; a false alarm only asks.
+fn changes_any_setting(args: &[String]) -> bool {
+    args.iter()
+        .position(|word| word == "config")
+        .is_some_and(|at| {
+            args[at + 1..]
+                .iter()
+                .any(|word| matches!(word.as_str(), "set" | "unset"))
+        })
+}
+
+/// The key a `config set|unset` line names: the first word after the verb that is not an option
+/// (`--remote` takes a value of its own). `None` when the line has no `config` and verb.
+fn setting_key<'a>(words: &[&'a str]) -> Option<&'a str> {
+    let config = words.iter().position(|word| *word == "config")?;
+    let rest = &words[config + 1..];
+    let verb = rest
+        .iter()
+        .position(|word| matches!(*word, "set" | "unset"))?;
+    let mut tail = rest[verb + 1..].iter();
+    while let Some(word) = tail.next() {
+        if *word == "--remote" {
+            tail.next();
+        } else if !word.starts_with('-') {
+            return Some(*word);
+        }
+    }
+    None
+}
+
+/// Whether the line's `config set|unset` names a setting only the user changes
+/// ([`crate::settings::USER_ONLY_ROOTS`]): a dotted key anywhere on the line, a bare group name
+/// (`hooks`, `web`) or a glob that could name one only where the key stands, so a value that
+/// happens to be `web` is not taken for a key. Words are already unescaped and lower-cased; this
+/// only ever refuses, never allows.
+fn names_user_only_setting(words: &[&str]) -> bool {
+    let named = |word: &str| word.split('=').next().unwrap_or(word).to_string();
+    words.iter().any(|word| {
+        let key = named(word);
+        key.contains('.') && crate::settings::user_only_class(&key)
+    }) || setting_key(words).is_some_and(|word| {
+        let key = named(word);
+        crate::settings::user_only_class(&key) || crate::settings::glob_may_be_user_only(&key)
+    })
 }
 
 /// `config [--remote x] set|unset runtime.…` of a key that names a binary, a path, extra
@@ -930,18 +980,19 @@ fn refused_words(flat: &str) -> bool {
         .any(|word| program_names(word).iter().any(|name| name == "imperium"))
         && words.contains(&"config")
         && words.iter().any(|word| matches!(*word, "set" | "unset"))
-        && words.iter().any(|word| {
-            let key = word.split('=').next().unwrap_or(word);
-            crate::permissions::trusted_projects_key(key)
-                // `limits.mode` (or the whole `limits` table): caps on or off is never an
-                // agent's to change.
-                || crate::permissions::limits_mode_key(key)
-                // A glob that could name the key (`mcp.trusted_p*`, `mcp.trusted_projec?s`).
-                || (key.contains(['*', '?', '['])
-                    && ["mcp.trusted_projects", "mcp", "limits.mode", "limits"]
-                        .iter()
-                        .any(|name| glob_matches(key, name)))
-        })
+        && (names_user_only_setting(&words)
+            || words.iter().any(|word| {
+                let key = word.split('=').next().unwrap_or(word);
+                crate::permissions::trusted_projects_key(key)
+                    // `limits.mode` (or the whole `limits` table): caps on or off is never an
+                    // agent's to change.
+                    || crate::permissions::limits_mode_key(key)
+                    // A glob that could name the key (`mcp.trusted_p*`, `mcp.trusted_projec?s`).
+                    || (key.contains(['*', '?', '['])
+                        && ["mcp.trusted_projects", "mcp", "limits.mode", "limits"]
+                            .iter()
+                            .any(|name| glob_matches(key, name)))
+            }))
 }
 
 /// `{a,b}` lists expanded as a shell does (nested too), at most `budget` words in all; text
@@ -1514,6 +1565,14 @@ mod tests {
             "imperium.exe runtime update",
             "imperium config undo 12",
             "imperium config set web.search brave",
+            "imperium config set runtime.llamacpp.context 8192",
+            "imperium config set runtime.llamacpp.idle_unload_s 60",
+            "imperium config set runtime.vllm.max_gpu_memory_utilization 0.8",
+            "imperium config set model.default x",
+            "imperium config unset model.default",
+            "imperium config set models.local.enabled false",
+            "imperium config set models.local.enabled=false",
+            "imperium config unset models.local.enabled",
             "imperium config set web.search_fallback '[\"tavily\"]'",
             "imperium config unset web.brave_key",
             "imperium config set web.archive_fallback true",
@@ -1550,9 +1609,6 @@ mod tests {
             "\"C:\\Program Files\\Imperium\\imperium.exe\" runtime status",
             "imperium env list",
             "imperium vllm setup",
-            "imperium config set runtime.llamacpp.context 8192",
-            "imperium config set runtime.llamacpp.idle_unload_s 60",
-            "imperium config set runtime.vllm.max_gpu_memory_utilization 0.8",
             "imperium config explain runtime.llamacpp.custom_path",
             "imperium plugin",
             "imperium plugin marketplace list",
@@ -1564,14 +1620,9 @@ mod tests {
             "imperium plugin disable x",
             "imperium plugin uninstall x",
             "imperium plugin secret delete x KEY",
-            "imperium config set model.default x",
-            "imperium config unset model.default",
             "imperium config explain extensions.plugin_dirs",
             "imperium config explain terminal.shell",
             "imperium config get terminal.shell",
-            "imperium config set models.local.enabled false",
-            "imperium config set models.local.enabled=false",
-            "imperium config unset models.local.enabled",
             "imperium config explain models.local.enabled",
             "imperium models folders",
             "imperium models local",
@@ -1608,6 +1659,9 @@ mod tests {
             "imperium config set github.autofix.push auto",
             "imperium config set github.autofix.comment auto",
             "imperium config set github.automerge.allowed true",
+            "imperium config set permissionsx.y 1",
+            "imperium config set github.automerge.default_method squash",
+            "imperium config set agents.max_steps 5",
         ] {
             assert!(dangerous_command(line), "{line}");
         }
@@ -1615,8 +1669,6 @@ mod tests {
             "imperium approvals list",
             "imperium approvals deny 7",
             "imperium config explain permissions.mode",
-            "imperium config set permissionsx.y 1",
-            "imperium config set github.automerge.default_method squash",
         ] {
             assert!(!dangerous_command(line), "{line}");
         }
@@ -1665,6 +1717,7 @@ mod tests {
             "imperium api token rotate",
             "imperium config set phone.bind 100.64.0.1:8443",
             "imperium config unset phone.bind",
+            "imperium config set pets.fidget false",
             "imperium config set api.openai_compatible.allow_lan true",
             "imperium config set Api.OpenAI_Compatible.Expose '[\"x:y\"]'",
             "imperium --remote box config set api.openai_compatible.bind 0.0.0.0",
@@ -1677,7 +1730,6 @@ mod tests {
             "imperium api status",
             "imperium config explain phone.bind",
             "imperium config get api.openai_compatible.enabled",
-            "imperium config set pets.fidget false",
         ] {
             assert!(!dangerous_command(line), "{line}");
         }
@@ -1744,14 +1796,55 @@ mod tests {
             "imperium config set limits.mod* off",
             "imperium config set limits {}",
             "bash -c 'imperium config set limits.mode off'",
+            // Every key of the user-only class is refused, never asked (and a bare group name,
+            // a case change, a quote, an option between the words and a glob do not hide one).
+            "imperium config set mcp.servers.x.allow []",
+            "imperium config set permissions.mode bypassPermissions",
+            "imperium config set permissions.default_mode acceptEdits",
+            "imperium config unset permissions.rules",
+            "imperium config set isolation.tier policy",
+            "imperium config set Isolation.Tier policy",
+            "imperium config set hooks {}",
+            "imperium config unset hooks",
+            "env imperium config unset hooks",
+            "imperium config set extensions.plugin_dirs []",
+            "imperium config set web.search brave",
+            "imperium config set web",
+            "imperium config set browser.cookies true",
+            "imperium config set runtime.llamacpp.context 8192",
+            "imperium config set models.local.enabled true",
+            "imperium config set models.local.enabled false",
+            "imperium config set github.session_gh true",
+            "imperium config set daemon.port 1",
+            "imperium config set phone.bind 0.0.0.0:1",
+            "imperium config set api.openai_compatible.enabled true",
+            "imperium config set terminal.shell x",
+            "imperium config set harness.select ratio",
+            "imperium config set voice.local.binary /tmp/x",
+            "imp''erium config set isolation.tier policy",
+            "\"/usr/bin/imperium\" config set isolation.tier policy",
+            "'/opt/my tools/imperium' config set permissions.mode full",
+            "imperium --remote box config set permissions.mode full",
+            "imperium config --remote box unset isolation.tier",
+            "imperium config set --remote box isolation.tier policy",
+            "imperium config set permissions.mode=full",
+            "imperium config set perm* full",
+            "imperium config set permissions.m?de full",
+            "imperium config set {permissions,x}.mode full",
+            "imperium config set [p]ermissions.mode full",
+            "bash -c 'imperium config set isolation.tier policy'",
         ];
         let allowed = [
             "imperium config explain limits.mode",
             "imperium config set limits.commands.memory_mb 4096",
             "imperium limits status",
             "imperium config explain mcp.trusted_projects",
-            "imperium config set mcp.servers.x.allow []",
             "imperium config set model.default x",
+            "imperium config set agents.max_steps 5",
+            "imperium config set agents.max_steps web",
+            "imperium config set pets.fidget false",
+            "imperium config explain permissions.mode",
+            "imperium config get isolation.tier",
             "cat mcp.trusted_projects",
         ];
         for mode in PermissionMode::ALL {

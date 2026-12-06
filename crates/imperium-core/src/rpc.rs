@@ -1262,7 +1262,7 @@ mod tests {
             assert!(
                 matches!(
                     error_code(&handled),
-                    Some(codes::INVALID_PARAMS | codes::FORBIDDEN)
+                    Some(codes::USER_ONLY_SETTING | codes::FORBIDDEN)
                 ),
                 "{who}: {:?}",
                 handled.response
@@ -2179,14 +2179,45 @@ mod tests {
                 ConfigSet::NAME,
                 json!({"key": key, "value": value}),
             ));
-            assert_eq!(error_code(&refused), Some(codes::INVALID_PARAMS), "{key}");
+            assert_eq!(
+                error_code(&refused),
+                Some(codes::USER_ONLY_SETTING),
+                "{key}"
+            );
         }
         assert!(!paths.user_config_file().exists());
-        // An ordinary runtime setting is not held back.
+        // Every other runtime setting is the user's too, and so is a key nobody has classified.
+        for (id, key) in [
+            (13, "runtime.llamacpp.idle_unload_s"),
+            (14, "web.search"),
+            (15, "hooks"),
+            (16, "mcp.servers"),
+            (17, "browser.cookies"),
+            (18, "extensions.lazy"),
+            (19, "models.local.enabled"),
+            (20, "daemon.port"),
+            (21, "something.new"),
+            // Spelt another way, a key is not the one an agent may set.
+            (22, "Agents.max_steps"),
+            (23, "agents.max_steps "),
+        ] {
+            let refused = connection.handle_text(&request(
+                id,
+                ConfigSet::NAME,
+                json!({"key": key, "value": null}),
+            ));
+            assert_eq!(
+                error_code(&refused),
+                Some(codes::USER_ONLY_SETTING),
+                "{key}"
+            );
+        }
+        assert!(!paths.user_config_file().exists());
+        // A setting named as one an agent may set is not held back.
         let set = result(connection.handle_text(&request(
             8,
             ConfigSet::NAME,
-            json!({"key": "runtime.llamacpp.idle_unload_s", "value": 60}),
+            json!({"key": "agents.max_steps", "value": 60}),
         )));
         assert_eq!(set["entry"]["value"], 60);
     }
