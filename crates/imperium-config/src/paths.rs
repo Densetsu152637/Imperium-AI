@@ -1,5 +1,10 @@
 use std::path::{Path, PathBuf};
 
+/// The endpoint file in a chosen socket folder (`daemon.socket_dir`).
+pub const SOCKET_DIR_ENDPOINT: &str = "endpoint.json";
+/// The socket's name in its folder.
+pub const SOCKET_FILE: &str = "daemon.sock";
+
 /// Where Imperium keeps configuration, data, and caches for the current user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
@@ -88,6 +93,17 @@ impl Paths {
     /// The local socket's folder (`imperium-ipc` binds `daemon.sock` inside it).
     pub fn daemon_socket_dir(&self) -> PathBuf {
         self.data_dir.join("ipc")
+    }
+
+    /// The socket folder in use: the one `daemon.socket_dir` names, else
+    /// [`Self::daemon_socket_dir`].
+    pub fn socket_dir_for(&self, configured: Option<&Path>) -> PathBuf {
+        configured.map_or_else(|| self.daemon_socket_dir(), Path::to_path_buf)
+    }
+
+    /// The endpoint file in a chosen socket folder, for `imperium remote connect --server-dir`.
+    pub fn socket_dir_endpoint_file(socket_dir: &Path) -> PathBuf {
+        socket_dir.join(SOCKET_DIR_ENDPOINT)
     }
 
     /// The profile of the browser agents drive (`<data>/browser`): it holds whatever the user
