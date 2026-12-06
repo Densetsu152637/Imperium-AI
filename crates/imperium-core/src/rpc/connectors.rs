@@ -20,10 +20,17 @@ impl Connection {
                 Ok(crate::connectors::catalog(&self.state))
             }),
             McpSave::NAME => call::<McpSave>(c.params.take(), |params| {
-                self.user_only("save a connector")?;
+                self.secret_write_gate(!params.secrets.is_empty(), "save a connector")?;
                 crate::connectors::save(&self.state, params)
             }),
             McpInstall::NAME => call::<McpInstall>(c.params.take(), |params| {
+                if self.state.secrets().read_only() {
+                    // A catalogue entry that needs a secret is refused by the store with -32010;
+                    // one that needs none is still the user's own call.
+                    let save = crate::connectors::plan_install(&self.state, params)?;
+                    self.secret_write_gate(!save.secrets.is_empty(), "install a connector")?;
+                    return crate::connectors::save(&self.state, save);
+                }
                 self.user_only("install a connector")?;
                 crate::connectors::install(&self.state, params)
             }),
@@ -44,7 +51,9 @@ impl Connection {
                 }
             }),
             McpLogin::NAME => call_later::<McpLogin, _>(c.params.take(), c.later, |params| {
-                let admitted = self.user_only("sign in to a connector");
+                let admitted = self
+                    .refuse_mcp_login()
+                    .and_then(|()| self.user_only("sign in to a connector"));
                 let state = Arc::clone(&self.state);
                 async move {
                     admitted?;

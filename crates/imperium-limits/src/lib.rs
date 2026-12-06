@@ -25,6 +25,8 @@
 
 #[cfg(target_os = "linux")]
 pub mod cgroup;
+pub mod cli;
+pub mod delegation;
 #[cfg(target_os = "linux")]
 pub mod launcher;
 #[cfg(target_os = "linux")]

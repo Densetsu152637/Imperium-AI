@@ -170,9 +170,9 @@ const MERGE_NOTES: Record<string, string> = {
 };
 
 const AUTO_FIX_OFF =
-  "When on, new reviews and comments from people with write access wake this session. It works on them with every edit and command asking you first, Imperium commits the result, and nothing is pushed until you approve it.";
+  "When on, new reviews and comments from people with write access, a failing check and a merge conflict with the base branch wake this session. It works on them with every edit and command asking you first, Imperium commits the result, and nothing is pushed until you approve it.";
 const AUTO_FIX_ON =
-  "New reviews and comments from people with write access wake this session. Every edit and command it makes then asks you first, and a push always waits for your approval.";
+  "New reviews and comments from people with write access, a failing check and a merge conflict with the base branch wake this session. Every edit and command it makes then asks you first, and a push always waits for your approval.";
 const UNTRUSTED_NOTICE =
   "This session handled review text written by other people. It stays in the session's history, and your own messages are not limited the way the wake was.";
 
@@ -185,7 +185,7 @@ function autoFixView(status: PrStatus): SwitchView {
   const ended = status.state === "merged" || status.state === "closed";
   const on = status.auto_fix;
   return {
-    label: "Fix CI and review comments",
+    label: "Fix CI, review comments and conflicts",
     on,
     reason: on ? AUTO_FIX_ON : AUTO_FIX_OFF,
     hint: ended ? "This pull request is over, so nothing more is handled." : null,

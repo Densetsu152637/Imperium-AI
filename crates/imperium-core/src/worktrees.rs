@@ -155,8 +155,34 @@ fn make(repo: &Path, branch: &str, worktree_dir: Option<&Path>) -> Result<String
     }
     let shown = plain(&path);
     check_filters(repo)?;
-    git(repo, &["worktree", "add", "-b", branch, "--", &shown])?;
+    // Nothing is checked out by `worktree add` itself: the git it starts for the checkout reads
+    // the config under the new worktree's own folder and branch (`includeIf "gitdir:"` and
+    // `"onbranch:"`), which the check and the driver listing here, in `repo`, do not see.
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "--no-checkout",
+            "-b",
+            branch,
+            "--",
+            &shown,
+        ],
+    )?;
+    if let Err(error) = check_out(Path::new(&shown)) {
+        // The branch is kept, as removing a session's worktrees keeps it.
+        let _ = git(repo, &["worktree", "remove", "--force", "--", &shown]);
+        return Err(error);
+    }
     Ok(shown)
+}
+
+/// Checks out the new worktree `tree`'s branch, after checking its config as git sees it there
+/// ([`check_filters`]), with the drivers it names neutralised there ([`crate::safe_git::command`]).
+fn check_out(tree: &Path) -> Result<(), String> {
+    check_filters(tree)?;
+    git(tree, &["reset", "-q", "--hard", "HEAD"]).map(|_| ())
 }
 
 /// The folders a resumed session uses: each folder recorded with a worktree is replaced by it.

@@ -30,6 +30,8 @@ export const USER_ONLY_SETTINGS = [
   "harness.select",
   "harness.offered",
   "harness.settings",
+  "limits",
+  "hardware.ram_mb",
 ];
 
 /** Whether `key` is one of `USER_ONLY_SETTINGS` or inside one, or the whole `mcp` table. */

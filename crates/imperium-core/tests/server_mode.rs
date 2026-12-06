@@ -546,3 +546,29 @@ async fn a_docker_container_environment_does_not_start_on_a_server() {
     );
     assert!(state.sessions().is_empty());
 }
+
+/// On a server nobody can be told from a person, so the caps follow the rule of every widening
+/// setting: the token holder is the user there, and the daemon changes the setting for it, in
+/// the same way `limits.*` and `hardware.ram_mb` are changed off a server by the user.
+#[tokio::test]
+async fn on_a_server_the_caps_are_the_token_holders_to_change() {
+    let (state, _home) = daemon(true);
+    let (mut connection, _) = connect(&state).await;
+    for (key, value) in [
+        ("limits.commands.memory_mb", json!(4096)),
+        ("limits.watchdog.enabled", json!(false)),
+        ("hardware.ram_mb", json!(32768)),
+    ] {
+        let response = call(
+            &mut connection,
+            "config.set",
+            json!({"key": key, "value": value}),
+        )
+        .await;
+        assert!(
+            matches!(response.outcome, Outcome::Result(_)),
+            "{key}: {:?}",
+            response.outcome
+        );
+    }
+}
