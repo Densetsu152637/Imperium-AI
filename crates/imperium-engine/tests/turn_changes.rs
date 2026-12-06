@@ -341,7 +341,7 @@ async fn a_command_and_a_subagent_edit_appear_beside_the_roots_own_edit() {
     assert!(changes["cmd.txt"]["after"].is_string());
     assert!(changes["cmd.txt"]["before"].is_null());
     assert!(
-        changes.get("old.txt").is_none(),
+        !changes.contains_key("old.txt"),
         "an untouched file is not listed"
     );
     assert_eq!(json["total"], 3);
@@ -387,7 +387,7 @@ async fn a_file_a_denied_read_covers_is_not_in_the_report() {
 
     let source = session.turn_changes().unwrap();
     let (json, changes) = read(&source).await;
-    assert!(changes.get("cmd.txt").is_none(), "{json}");
+    assert!(!changes.contains_key("cmd.txt"), "{json}");
     assert!(
         !json.to_string().contains("cmd.txt"),
         "nothing names it: {json}"
