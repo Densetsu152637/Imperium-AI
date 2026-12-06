@@ -1305,6 +1305,20 @@ mod tests {
         );
     }
 
+    /// The session's notices, read again until one names the refused file or 15 s pass: the
+    /// browser reports a frame's download when it gets to it, which on a loaded machine is late.
+    async fn notices_until_file(browser: &mut Browser) -> Vec<String> {
+        let mut told = Vec::new();
+        for _ in 0..100 {
+            told.extend(browser.notices().await);
+            if told.iter().any(|line| line.contains("file.bin")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        told
+    }
+
     /// Runs where Chrome, Chromium, or Edge is installed; skipped elsewhere.
     #[tokio::test]
     async fn a_download_of_a_cross_site_frame_or_of_a_tab_in_the_background_is_the_sessions_own() {
@@ -1322,12 +1336,11 @@ mod tests {
         // B's page holds a frame of the other site, which downloads a file.
         let framed = format!("{base}/cross?to={other}");
         b.open(&framed, false).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        let told = notices_until_file(&mut b).await;
         assert!(
             a.notices().await.is_empty(),
             "A was told of B's frame's download"
         );
-        let told = b.notices().await;
         assert!(
             told.iter()
                 .any(|line| line.contains("refused it") && line.contains("file.bin")),
@@ -1335,9 +1348,9 @@ mod tests {
         );
         // A same-site frame of a tab that is not the active one is B's as well.
         b.open(&format!("{base}/frame"), false).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(800)).await;
         b.open(&format!("{base}/b"), true).await.unwrap();
-        let told = b.notices().await;
+        // The frame's tab is in the background now, however late the browser reports its download.
+        let told = notices_until_file(&mut b).await;
         assert!(
             told.iter()
                 .any(|line| line.contains("refused it") && line.contains("file.bin")),
