@@ -732,6 +732,9 @@ fn listing(marketplace: &str, root: &Path, entry: &Entry) -> PluginListing {
         ),
         PluginSource::Github { repo, .. } => ("github", repo.clone(), None),
         PluginSource::Url { url, .. } => ("url", url.clone(), None),
+        PluginSource::GitSubdir { url, path, .. } => {
+            ("git-subdir", format!("{url} ({path})"), None)
+        }
         PluginSource::Unsupported(kind) => ("unsupported", kind.clone(), None),
     };
     PluginListing {

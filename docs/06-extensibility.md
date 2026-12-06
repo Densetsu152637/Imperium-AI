@@ -138,10 +138,13 @@ a git hook, and a plugin's own files are not fetched at all.
   ever cloned (no commit, no count). `built_in` is true for the official name and its pinned
   source only; the pinned source under another name is an ordinary marketplace. A folder is
   read where it lies, so its count and problems are current.
-- Source types: `path` (a folder of the marketplace), `github` and `url` (a whole repository) install;
-  anything else is listed as unsupported and cannot be installed: `git-subdir`, `command`, `npm`, and a
-  `url` with a `path`. In the official marketplace on 2026-11-24 that is 98 `git-subdir`, 4 `url` with
-  `path` and 1 `command` of 317 entries ([plan](plans/plugin-marketplace.md#remaining-gaps)).
+- Source types: `path` (a folder of the marketplace), `github` and `url` (a whole repository) and
+  `git-subdir` (one folder of another repository, from an `https://` Git URL or `owner/name`, at an
+  optional `ref` and pinned `sha`) install. A `git-subdir` clone keeps only that folder: the path is
+  reached without following a link and a missing folder refuses the install. Anything else is listed
+  as unsupported and cannot be installed: `command`, `npm`, and a `url` with a `path`. In the
+  official marketplace on 2026-11-24 that was 98 `git-subdir` (now installable), 4 `url` with `path`
+  and 1 `command` of 317 entries ([plan](plans/plugin-marketplace.md#remaining-gaps)).
 - `plugins.marketplace_refresh {name?}` fetches again (every enabled marketplace without a
   name) and reports the commit before and after and the plugins **added, removed and changed**
   (an entry changed when its canonical JSON did). One that cannot be fetched keeps its last
