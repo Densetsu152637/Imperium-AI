@@ -207,30 +207,57 @@ fn feature_kit() -> (PathBuf, Vec<Skill>, Vec<String>) {
 }
 
 /// Every front matter field that is not honoured is reported, by skill, and every one that is
-/// honoured is not. `allowed-tools` and the invocation fields are acted on by the engine and the
-/// CLI, not by the loader; their reports are the record of that gap.
+/// honoured is not. `allowed-tools` (enforced by the engine while the skill is active) and the
+/// invocation fields (`disable-model-invocation`, `user-invocable`, `argument-hint`) are read;
+/// `model`, `context`, `agent` and `hooks` are reported.
 #[test]
 fn conformance_front_matter_fields_are_honoured_or_reported() {
     let (_, found, problems) = feature_kit();
     assert_eq!(found.len(), 3, "{problems:?}");
     let ignored = ignored_fields(&problems);
-    assert_eq!(ignored["pdf-forms"], ["allowed-tools"], "{problems:?}");
-    assert_eq!(ignored["inline-tools"], ["allowed-tools"], "{problems:?}");
     assert_eq!(
         ignored["manual-only"],
-        [
-            "agent",
-            "argument-hint",
-            "context",
-            "disable-model-invocation",
-            "hooks",
-            "model",
-            "user-invocable"
-        ],
+        ["agent", "context", "hooks", "model"],
         "{problems:?}"
     );
-    assert_eq!(ignored.len(), 3, "{problems:?}");
-    assert_eq!(problems.len(), 3, "{problems:?}");
+    assert_eq!(ignored.len(), 1, "{problems:?}");
+    assert_eq!(problems.len(), 1, "{problems:?}");
+}
+
+/// The fields Claude Code uses to decide who may invoke a skill, and which tools it leaves an
+/// agent, are read as it reads them.
+#[test]
+fn conformance_invocation_fields_and_allowed_tools_are_read() {
+    let (_, found, _) = feature_kit();
+    let manual = skills::find(&found, "feature-kit:manual-only").unwrap();
+    // `disable-model-invocation: true`: the user's alone, and out of the model's index.
+    assert!(!manual.model_invocable);
+    assert!(manual.user_invocable);
+    assert_eq!(manual.argument_hint.as_deref(), Some("[environment]"));
+    let inline = skills::find(&found, "feature-kit:inline-tools").unwrap();
+    assert!(inline.model_invocable && inline.user_invocable);
+    let tools: Vec<(&str, Option<&str>)> = inline
+        .allowed_tools
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|tool| (tool.tool.as_str(), tool.specifier.as_deref()))
+        .collect();
+    assert_eq!(
+        tools,
+        [("Read", None), ("Grep", None), ("Bash", Some("git diff:*"))]
+    );
+    let pdf = skills::find(&found, "feature-kit:pdf-forms").unwrap();
+    assert!(
+        pdf.allowed_tools
+            .as_ref()
+            .is_some_and(|tools| !tools.is_empty())
+    );
+    // Doctrine's own skills set none of these: every one is invocable by both, unlimited.
+    let (_, doctrine, _) = doctrine_skills();
+    assert!(doctrine.iter().all(|skill| skill.model_invocable
+        && skill.user_invocable
+        && skill.allowed_tools.is_none()));
 }
 
 #[test]
@@ -362,7 +389,7 @@ fn conformance_network_corpus() {
     // Only a skill with no description, or one a same-named skill shadowed, may be dropped.
     let dropped: Vec<_> = problems
         .iter()
-        .filter(|p| !p.contains("not supported and ignored"))
+        .filter(|p| !p.contains("not supported and ignored") && !p.contains("not true or false"))
         .collect();
     assert_eq!(found.len() + dropped.len(), expected, "{problems:?}");
     assert!(

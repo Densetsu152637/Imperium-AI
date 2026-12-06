@@ -118,10 +118,9 @@ fn the_plugin_reports_what_imperium_does_not_support() {
     );
     assert!(notices.contains("additionalContext"), "{notices}");
     assert!(notices.contains("session-start.mjs"), "{notices}");
-    assert!(
-        notices.contains("front matter field(s) allowed-tools"),
-        "{notices}"
-    );
+    // `allowed-tools` is honoured (the engine limits the agent's tools while the skill is
+    // active), so it is not reported.
+    assert!(!notices.contains("front matter field"), "{notices}");
 }
 
 #[test]

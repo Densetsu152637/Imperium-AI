@@ -2,7 +2,9 @@
 //! in the body) and optional resource files. Agents see only each skill's name, description,
 //! and trigger hint (front matter `when_to_use`) up front, and load the instructions of the ones
 //! they need with the `load_skill` tool; an eager skill's instructions are in the prompt from
-//! the start.
+//! the start. The user invokes a skill by name with `/<skill>` (the engine expands it, filling
+//! in [`substitute_arguments`]); `disable-model-invocation`, `user-invocable` and
+//! `allowed-tools` decide who may invoke it and which tools it leaves an agent.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -18,14 +20,19 @@ const HINT_CHARS: usize = 150;
 const RESOURCES_LISTED: usize = 60;
 /// Folders below the skill folder that resource listing descends into.
 const RESOURCE_DEPTH: usize = 3;
-/// `SKILL.md` front matter fields Imperium reads (`name`, `description`, `when_to_use`) or that
-/// only describe the skill (`license`, `compatibility`, `metadata`, `version`). Any other field
-/// Claude Code or the Agent Skills format defines (`allowed-tools`, `model`, `context`, `hooks`,
-/// `disable-model-invocation`, ...) changes nothing here and is reported.
+/// `SKILL.md` front matter fields Imperium reads (`name`, `description`, `when_to_use`,
+/// `allowed-tools`, `disable-model-invocation`, `user-invocable`, `argument-hint`) or that only
+/// describe the skill (`license`, `compatibility`, `metadata`, `version`). Any other field Claude
+/// Code or the Agent Skills format defines (`model`, `context`, `agent`, `hooks`, ...) changes
+/// nothing here and is reported.
 const SUPPORTED_FIELDS: &[&str] = &[
     "name",
     "description",
     "when_to_use",
+    "allowed-tools",
+    "disable-model-invocation",
+    "user-invocable",
+    "argument-hint",
     "license",
     "compatibility",
     "metadata",
@@ -50,6 +57,91 @@ pub struct Skill {
     pub hint: Option<String>,
     /// Its instructions are in the prompt from the start rather than loaded on use.
     pub eager: bool,
+    /// The tools front matter `allowed-tools` leaves an agent while the skill is active (the
+    /// engine refuses every other one); `None` when the field is absent or lists nothing. It
+    /// only ever narrows what the agent may use.
+    pub allowed_tools: Option<Vec<AllowedTool>>,
+    /// The model may load it (`load_skill`) and it is in the skill index; front matter
+    /// `disable-model-invocation: true` makes it the user's alone (`/<skill>`).
+    pub model_invocable: bool,
+    /// The user may invoke it as `/<skill>`; front matter `user-invocable: false` hides it from
+    /// slash commands, leaving it to the model.
+    pub user_invocable: bool,
+    /// What may follow `/<skill>` (front matter `argument-hint`), shown when completing it.
+    pub argument_hint: Option<String>,
+}
+
+/// One entry of a skill's `allowed-tools`: a tool name, as Claude Code writes it (`Read`,
+/// `Bash`) or as Imperium does (`read_file`, `mcp__<plugin>_<server>__<tool>`, with `*`
+/// wildcards), and what is in its parentheses (`Bash(git diff *)`), if anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowedTool {
+    pub tool: String,
+    /// A command pattern or a path pattern; `None` for the whole tool (`Bash`, `Bash()`,
+    /// `Bash(*)`).
+    pub specifier: Option<String>,
+}
+
+impl AllowedTool {
+    fn parse(entry: &str) -> Option<AllowedTool> {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return None;
+        }
+        let (tool, specifier) = match entry.split_once('(') {
+            Some((tool, rest)) => {
+                let inner = rest.strip_suffix(')').unwrap_or(rest).trim();
+                let specifier = (!matches!(inner, "" | "*" | "**")).then(|| inner.to_string());
+                (tool.trim(), specifier)
+            }
+            None => (entry, None),
+        };
+        (!tool.is_empty()).then(|| AllowedTool {
+            tool: tool.to_string(),
+            specifier,
+        })
+    }
+}
+
+/// The entries of an `allowed-tools` value, as Claude Code reads them: a YAML list (which the
+/// front matter reader joins with `, `), or a string separated by commas or, when it has no
+/// comma outside parentheses, by spaces. Spaces and commas inside parentheses belong to the
+/// entry (`Bash(git add *)`).
+pub fn parse_allowed_tools(text: &str) -> Vec<AllowedTool> {
+    let mut depth = 0usize;
+    let has_comma = text.chars().any(|c| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        c == ',' && depth == 0
+    });
+    let mut entries = Vec::new();
+    let mut current = String::new();
+    depth = 0;
+    for c in text.chars() {
+        match c {
+            '(' => {
+                depth += 1;
+                current.push(c);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                current.push(c);
+            }
+            ',' if depth == 0 && has_comma => entries.push(std::mem::take(&mut current)),
+            c if c.is_whitespace() && depth == 0 && !has_comma => {
+                entries.push(std::mem::take(&mut current));
+            }
+            c => current.push(c),
+        }
+    }
+    entries.push(current);
+    entries
+        .into_iter()
+        .filter_map(|entry| AllowedTool::parse(&entry))
+        .collect()
 }
 
 impl Skill {
@@ -241,7 +333,36 @@ fn read_skill(
         ));
         return;
     }
+    // Reported only for a skill that is loaded, after the name check below.
+    let mut flag_problems = Vec::new();
+    let mut flag = |key: &str, default: bool| match fields.get(key).map(|v| v.trim()) {
+        None | Some("") => default,
+        Some(value) if value.eq_ignore_ascii_case("true") => true,
+        Some(value) if value.eq_ignore_ascii_case("false") => false,
+        Some(value) => {
+            flag_problems.push(format!(
+                "{}: {key} is {value:?}, not true or false; {default} is used",
+                file.display()
+            ));
+            default
+        }
+    };
+    let model_invocable = !flag("disable-model-invocation", false);
+    let user_invocable = flag("user-invocable", true);
+    let allowed_tools = fields
+        .get("allowed-tools")
+        .map(String::as_str)
+        .map(parse_allowed_tools)
+        .filter(|tools| !tools.is_empty());
     let skill = Skill {
+        allowed_tools,
+        model_invocable,
+        user_invocable,
+        argument_hint: fields
+            .get("argument-hint")
+            .map(|hint| hint.trim().to_string())
+            .filter(|hint| !hint.is_empty())
+            .map(|hint| hint.chars().take(HINT_CHARS).collect()),
         description: description.chars().take(DESCRIPTION_CHARS).collect(),
         hint: fields
             .get("when_to_use")
@@ -277,6 +398,7 @@ fn read_skill(
         }
         return;
     }
+    problems.append(&mut flag_problems);
     let unsupported: Vec<&str> = fields
         .keys()
         .map(String::as_str)
@@ -323,10 +445,15 @@ fn expand(skill: &Skill, text: &str) -> String {
     }
 }
 
-/// The index lines for the skills loaded on use: name, description, and trigger hint.
+/// The index lines for the skills loaded on use: name, description, and trigger hint. A skill
+/// only the user may invoke (`disable-model-invocation`) is left out, as Claude Code keeps its
+/// description out of the model's context.
 pub(crate) fn index_lines(skills: &[Skill]) -> String {
     let mut text = String::new();
-    for skill in skills.iter().filter(|skill| !skill.eager) {
+    for skill in skills
+        .iter()
+        .filter(|skill| !skill.eager && skill.model_invocable)
+    {
         text.push_str(&format!("- {}: {}", skill.full_name(), skill.description));
         if let Some(hint) = &skill.hint {
             text.push_str(&format!(" (use when: {hint})"));
@@ -389,6 +516,102 @@ pub fn load(skill: &Skill, file: Option<&str>) -> Result<String, String> {
             path.display()
         )),
     }
+}
+
+/// `text` with the arguments of `/<skill> <arguments>` filled in, as Claude Code fills them:
+/// `$ARGUMENTS` is everything after the name, `$ARGUMENTS[N]` and its shorthand `$N` the N-th
+/// argument (from 0; quotes group words, as in a shell). An indexed placeholder with no argument
+/// stays as written. When arguments were given and no placeholder took them,
+/// `ARGUMENTS: <arguments>` is appended.
+pub fn substitute_arguments(text: &str, arguments: &str) -> String {
+    const NAME: &str = "ARGUMENTS";
+    let arguments = arguments.trim();
+    let words = split_arguments(arguments);
+    let indexed = |digits: &str| digits.parse::<usize>().ok().and_then(|n| words.get(n));
+    let mut out = String::with_capacity(text.len() + arguments.len());
+    let mut used = false;
+    let mut rest = text;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        if let Some(tail) = after.strip_prefix(NAME) {
+            let index = tail.strip_prefix('[').and_then(|inner| {
+                let close = inner.find(']')?;
+                let digits = &inner[..close];
+                (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
+                    .then_some((digits, close))
+            });
+            if let Some((digits, close)) = index {
+                // `$` + `ARGUMENTS` + `[` + digits + `]`.
+                let length = 1 + NAME.len() + 1 + close + 1;
+                match indexed(digits) {
+                    Some(word) => {
+                        out.push_str(word);
+                        used = true;
+                    }
+                    None => out.push_str(&rest[at..at + length]),
+                }
+                rest = &rest[at + length..];
+                continue;
+            }
+            out.push_str(arguments);
+            used = true;
+            rest = tail;
+            continue;
+        }
+        let digits = after.chars().take_while(char::is_ascii_digit).count();
+        if digits > 0 {
+            match indexed(&after[..digits]) {
+                Some(word) => {
+                    out.push_str(word);
+                    used = true;
+                }
+                None => out.push_str(&rest[at..at + 1 + digits]),
+            }
+            rest = &after[digits..];
+            continue;
+        }
+        out.push('$');
+        rest = after;
+    }
+    out.push_str(rest);
+    if !arguments.is_empty() && !used {
+        out.push_str(&format!("\n\nARGUMENTS: {arguments}"));
+    }
+    out
+}
+
+/// `arguments` split into words as a shell would: on whitespace, with single or double quotes
+/// grouping words (the quotes are dropped).
+fn split_arguments(arguments: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut started = false;
+    for c in arguments.chars() {
+        match (quote, c) {
+            (Some(open), c) if c == open => quote = None,
+            (Some(_), c) => current.push(c),
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                started = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            (None, c) => {
+                current.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        words.push(current);
+    }
+    words
 }
 
 /// Files in the skill folder other than `SKILL.md`, relative, up to [`RESOURCE_DEPTH`] folders
@@ -672,5 +895,118 @@ description: Second",
         let listed = resources(&skill.dir);
         assert_eq!(listed.len(), RESOURCES_LISTED + 1, "{listed:?}");
         assert!(listed.last().unwrap().starts_with("... and "), "{listed:?}");
+    }
+
+    fn tool(tool: &str, specifier: Option<&str>) -> AllowedTool {
+        AllowedTool {
+            tool: tool.into(),
+            specifier: specifier.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn allowed_tools_split_like_claude_code_with_parentheses_kept_whole() {
+        assert_eq!(
+            parse_allowed_tools("Read, Grep, Bash(git diff:*)"),
+            [
+                tool("Read", None),
+                tool("Grep", None),
+                tool("Bash", Some("git diff:*"))
+            ]
+        );
+        // With no comma outside parentheses, spaces separate; spaces inside stay.
+        assert_eq!(
+            parse_allowed_tools("Bash(git add *) Bash(git commit *)  Read"),
+            [
+                tool("Bash", Some("git add *")),
+                tool("Bash", Some("git commit *")),
+                tool("Read", None)
+            ]
+        );
+        assert_eq!(
+            parse_allowed_tools("Bash(a, b), Read"),
+            [tool("Bash", Some("a, b")), tool("Read", None)]
+        );
+        // An empty or match-everything specifier is the whole tool.
+        assert_eq!(
+            parse_allowed_tools("Bash(), Bash(*), mcp__x_y__*"),
+            [
+                tool("Bash", None),
+                tool("Bash", None),
+                tool("mcp__x_y__*", None)
+            ]
+        );
+        assert!(parse_allowed_tools("  ,  ").is_empty());
+    }
+
+    #[test]
+    fn invocation_fields_are_read_and_a_user_only_skill_leaves_the_index() {
+        let root = tempfile::tempdir().unwrap();
+        let manual = skill_text(
+            root.path(),
+            "deploy",
+            "---\ndescription: Deploy\ndisable-model-invocation: true\nargument-hint: \"[env]\"\nallowed-tools:\n  - Read\n  - Bash(git status)\n---\nDeploy $0.\n",
+        );
+        assert!(!manual.model_invocable);
+        assert!(manual.user_invocable);
+        assert_eq!(manual.argument_hint.as_deref(), Some("[env]"));
+        assert_eq!(
+            manual.allowed_tools,
+            Some(vec![tool("Read", None), tool("Bash", Some("git status"))])
+        );
+        let background = skill_text(
+            root.path(),
+            "style",
+            "---\ndescription: House style\nuser-invocable: false\nallowed-tools: \"\"\n---\nBe brief.\n",
+        );
+        assert!(background.model_invocable);
+        assert!(!background.user_invocable);
+        assert_eq!(background.allowed_tools, None);
+        let index = index_lines(&[manual, background]);
+        assert!(!index.contains("deploy"), "{index}");
+        assert!(index.contains("- style: House style"), "{index}");
+
+        // A flag that is neither true nor false keeps its default and is reported.
+        let folder = root.path().join("odd");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("SKILL.md"),
+            "---\ndescription: Odd\nuser-invocable: maybe\n---\nBody.\n",
+        )
+        .unwrap();
+        let (found, problems) = discover(&[(root.path().to_path_buf(), "user".into())]);
+        let odd = found.iter().find(|skill| skill.name == "odd").unwrap();
+        assert!(odd.user_invocable);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("user-invocable is \"maybe\"")),
+            "{problems:?}"
+        );
+        assert!(
+            problems.iter().all(|p| !p.contains("not supported")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn arguments_are_substituted_like_claude_code() {
+        let text = "Migrate $0 from $1 to $2. All: $ARGUMENTS. First: $ARGUMENTS[0]. Missing: $5. Cost: $ $x";
+        assert_eq!(
+            substitute_arguments(text, r#" "Search Bar" JavaScript TypeScript "#),
+            "Migrate Search Bar from JavaScript to TypeScript. All: \"Search Bar\" JavaScript TypeScript. First: Search Bar. Missing: $5. Cost: $ $x"
+        );
+        // No placeholder took them: they are appended.
+        assert_eq!(
+            substitute_arguments("Fix the bug.", "login fails"),
+            "Fix the bug.\n\nARGUMENTS: login fails"
+        );
+        // No arguments: `$ARGUMENTS` is empty, indexed ones stay, nothing is appended.
+        assert_eq!(
+            substitute_arguments("[$ARGUMENTS] $0 $ARGUMENTS[1]", ""),
+            "[] $0 $ARGUMENTS[1]"
+        );
+        // `$10` is the eleventh argument, not `$1` and a zero.
+        assert_eq!(substitute_arguments("$10", "a b"), "$10\n\nARGUMENTS: a b");
     }
 }
