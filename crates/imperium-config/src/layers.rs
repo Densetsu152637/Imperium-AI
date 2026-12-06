@@ -1009,6 +1009,26 @@ max_wait_s = 9",
     }
 
     #[test]
+    fn the_cost_score_weights_must_be_zero_or_more() {
+        for (key, value) in [
+            ("score_mtok", "-0.5"),
+            ("wait_usd_per_min", "-1.0"),
+            ("score_mtok", "nan"),
+            ("wait_usd_per_min", "inf"),
+        ] {
+            let table = format!("[routing]\n{key} = {value}\n");
+            let error =
+                Config::from_layers([Layer::defaults(), layer(Source::User("u".into()), &table)])
+                    .settings()
+                    .unwrap_err();
+            assert!(
+                error.to_string().contains(&format!("routing.{key}")),
+                "{key} = {value}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn local_model_settings_have_defaults() {
         let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
         let llamacpp = &settings.runtime.llamacpp;

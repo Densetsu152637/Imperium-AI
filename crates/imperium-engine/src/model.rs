@@ -193,7 +193,8 @@ pub struct TaskRequest<'a> {
     pub needs_tools: bool,
     /// The longest, in seconds, the delegator can wait for the report: a local row whose load,
     /// queue wait and expected run (`routing.deadline_tokens` at its measured speed) exceed it
-    /// is skipped. A model named in the call is never skipped for it.
+    /// is skipped. A model named in the call is never skipped for it (an agent file's model is
+    /// not named here: the caller warns about it instead).
     pub deadline_s: Option<u32>,
 }
 
@@ -353,45 +354,19 @@ pub(crate) fn route_noted_floor(
     };
     let backed_up =
         |c: &CatalogModel| routing.max_queue_wait_s > 0 && queue_wait(c) > routing.max_queue_wait_s;
-    // Seconds before a local row could start generating: loading it (nothing when it is loaded)
-    // and the queue for a slot. Hosted rows have no delay.
-    let delay_s = |c: &CatalogModel| -> u32 {
-        let Some(local) = local.filter(|_| c.model.local) else {
-            return 0;
-        };
-        let load = match availability(c) {
-            Availability::Loaded | Availability::Unavailable => 0,
-            Availability::Fits => local.load_s(&c.model.model),
-            Availability::Swap { seconds } => seconds,
-        };
-        load.saturating_add(queue_wait(c))
-    };
-    // Why a row cannot make the task's deadline, from its measured speed. A row with no
-    // measurement, a hosted row and a model named in the call are never judged by it.
+    // Seconds before a local row could start generating, and why a row cannot make the task's
+    // deadline (see `local_delay_s` and `deadline_miss_reason`). A model named in the call is
+    // never judged by the deadline.
+    let delay_s = |c: &CatalogModel| local_delay_s(c, request.session, local);
     let misses_deadline = |c: &CatalogModel| -> Option<String> {
         let limit = request.deadline_s?;
-        let local = local.filter(|_| c.model.local)?;
         if request
             .named
             .is_some_and(|named| c.id == named || c.model.spec == named)
         {
             return None;
         }
-        let speed = local
-            .tokens_per_s(&c.model.model)
-            .filter(|speed| speed.is_finite() && *speed > 0.0)?;
-        let start = delay_s(c);
-        let run = (f64::from(routing.deadline_tokens) / speed).ceil();
-        let run = if run >= f64::from(u32::MAX) {
-            u32::MAX
-        } else {
-            run as u32
-        };
-        (start.saturating_add(run) > limit).then(|| {
-            format!(
-                "it would start after {start} s and run about {run} s, past the task's {limit} s deadline"
-            )
-        })
+        deadline_miss_reason(c, routing, limit, request.session, local)
     };
     // Why the router passes over a row that could otherwise take the task. Rows reached only
     // by a rule or a name (the CPU lane) are slow on purpose and never skipped for their queue.
@@ -428,9 +403,11 @@ pub(crate) fn route_noted_floor(
         .or_else(|| user_rule.and_then(|rule| rule.location));
     let preferred_location = builtin_rule.as_ref().and_then(|rule| rule.location);
     let in_location = |c: &CatalogModel| location.is_none_or(|wanted| c.location == wanted);
-    // The models passed over that were in the running, for the user to read.
-    let skipped = || -> Option<String> {
-        let passed_over: Vec<String> = catalog
+    // The models passed over that were in the running, for the user to read, and whether the
+    // deadline alone passed over a local row (not its capabilities or its queue).
+    let passed_over = || -> (Vec<String>, bool) {
+        let mut by_deadline = false;
+        let listed = catalog
             .iter()
             .filter(|c| availability(c) != Availability::Unavailable)
             .filter_map(|c| {
@@ -451,15 +428,36 @@ pub(crate) fn route_noted_floor(
                 } else {
                     None
                 };
+                if reason.is_some()
+                    && missing(c).is_none()
+                    && !(!c.named_only && backed_up(c))
+                    && misses_deadline(c).is_some()
+                {
+                    by_deadline = true;
+                }
                 reason.map(|reason| format!("{} ({reason})", c.id))
             })
             .collect();
-        (!passed_over.is_empty()).then(|| format!("routing skipped {}", passed_over.join("; ")))
+        (listed, by_deadline)
     };
-    let finish = |model: ResolvedModel, note: Option<String>, fell_back: bool| Routed {
-        model,
-        notes: note.into_iter().chain(skipped()).collect(),
-        fell_back,
+    let finish = |model: ResolvedModel, note: Option<String>, fell_back: bool| {
+        let (listed, by_deadline) = passed_over();
+        let mut notes: Vec<String> = note.into_iter().collect();
+        if !listed.is_empty() {
+            notes.push(format!("routing skipped {}", listed.join("; ")));
+        }
+        // The deadline cost the user the free local rows: the task now runs on a hosted model.
+        if by_deadline && !model.local {
+            notes.push(format!(
+                "the deadline moved this task to a paid hosted model: {}",
+                model.model
+            ));
+        }
+        Routed {
+            model,
+            notes,
+            fell_back,
+        }
     };
     if let Some(named) = request.named
         && let Some(chosen) = catalog
@@ -582,9 +580,16 @@ pub(crate) fn route_noted_floor(
             })
             .min_by(|a, b| {
                 let (a_rank, b_rank) = (rank(a), rank(b));
-                let by_score = if routing.cost_score && (a_rank.1 - b_rank.1).abs() < 0.01 {
-                    // Within a cent is a tie, and a tie goes to the local row.
-                    (a.location != Location::Local).cmp(&(b.location != Location::Local))
+                // Within a cent is a tie, and a tie goes to the local row. Only rows in different
+                // places can tie: within one place the scores decide exactly, which keeps the
+                // order transitive.
+                let (a_local, b_local) =
+                    (a.location == Location::Local, b.location == Location::Local);
+                let by_score = if routing.cost_score
+                    && a_local != b_local
+                    && (a_rank.1 - b_rank.1).abs() < 0.01
+                {
+                    b_local.cmp(&a_local)
                 } else {
                     a_rank.1.total_cmp(&b_rank.1)
                 };
@@ -649,6 +654,65 @@ pub(crate) fn route_noted_floor(
         }
     }
     finish(fallback.clone(), note, true)
+}
+
+/// Seconds before a local row could start generating: loading it (nothing when it is loaded)
+/// and the queue for a slot. Hosted rows have no delay.
+fn local_delay_s(c: &CatalogModel, session: Option<&str>, local: Option<&dyn LocalModels>) -> u32 {
+    let Some(local) = local.filter(|_| c.model.local) else {
+        return 0;
+    };
+    let availability = match session {
+        Some(session) => local.availability_for(&c.model.model, session),
+        None => local.availability(&c.model.model),
+    };
+    let load = match availability {
+        Availability::Loaded | Availability::Unavailable => 0,
+        Availability::Fits => local.load_s(&c.model.model),
+        Availability::Swap { seconds } => seconds,
+    };
+    load.saturating_add(local.queue_wait_s(&c.model.model))
+}
+
+/// Why a local row cannot make a `limit`-second deadline, from its measured speed. A hosted row
+/// and a row with no measurement are never judged by it.
+fn deadline_miss_reason(
+    c: &CatalogModel,
+    routing: &RoutingSettings,
+    limit: u32,
+    session: Option<&str>,
+    local: Option<&dyn LocalModels>,
+) -> Option<String> {
+    let local = local.filter(|_| c.model.local)?;
+    let speed = local
+        .tokens_per_s(&c.model.model)
+        .filter(|speed| speed.is_finite() && *speed > 0.0)?;
+    let start = local_delay_s(c, session, Some(local));
+    let run = (f64::from(routing.deadline_tokens) / speed).ceil();
+    let run = if run >= f64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        run as u32
+    };
+    (start.saturating_add(run) > limit).then(|| {
+        format!(
+            "it would start after {start} s and run about {run} s, past the task's {limit} s deadline"
+        )
+    })
+}
+
+/// Why the model with this `spec` cannot make a `limit`-second deadline, for a model the user
+/// chose (an agent file's `model:`), which keeps its place and is only warned about.
+pub(crate) fn deadline_miss(
+    catalog: &[CatalogModel],
+    routing: &RoutingSettings,
+    spec: &str,
+    limit: u32,
+    session: Option<&str>,
+    local: Option<&dyn LocalModels>,
+) -> Option<String> {
+    let row = catalog.iter().find(|c| c.model.spec == spec)?;
+    deadline_miss_reason(row, routing, limit, session, local)
 }
 
 /// The location a task is confined to: the call's, else the first matching rule of the user's.
@@ -2011,6 +2075,143 @@ tier = "basic"
         // deadline (2000 tokens at 10 a second), when the hosted row is.
         assert_eq!(go(None).model.model, "large");
         assert_eq!(go(Some(30)).model.model, "mid");
+    }
+
+    #[test]
+    fn a_cost_score_tie_ends_a_cent_apart() {
+        let rows = local_catalog();
+        // The local row waits 60 s: 0.05 dollars. The hosted row costs 2.0 x score_mtok.
+        let local = ScoredLocal(vec![
+            ("small", Availability::Fits, 60, 0, None),
+            ("large", Availability::Unavailable, 0, 0, None),
+        ]);
+        let pick = |score_mtok: f64| {
+            route(
+                &rows,
+                &RoutingSettings {
+                    cost_score: true,
+                    score_mtok,
+                    ..RoutingSettings::default()
+                },
+                &fallback(),
+                TaskRequest::default(),
+                Some(&local),
+            )
+            .model
+        };
+        // 0.045 against 0.05: within a cent, so local wins although hosted scores lower.
+        assert_eq!(pick(0.0225), "small");
+        // 0.039 against 0.05: 0.011 apart, so the lower score wins.
+        assert_eq!(pick(0.0195), "mid");
+    }
+
+    #[test]
+    fn two_hosted_rows_within_a_cent_are_ranked_by_score_not_catalog_order() {
+        let routing = RoutingSettings {
+            cost_score: true,
+            score_mtok: 0.002,
+            ..RoutingSettings::default()
+        };
+        // Scores 0.004 (mid) and 0.0004 (cheap): both under a cent apart, and both hosted.
+        let mut rows = catalog();
+        rows.retain(|c| c.id == "cheap" || c.id == "mid");
+        for order in [false, true] {
+            if order {
+                rows.reverse();
+            }
+            let request = TaskRequest {
+                tier: Tier::Basic,
+                ..TaskRequest::default()
+            };
+            let picked = route(&rows, &routing, &fallback(), request, None);
+            assert_eq!(picked.model, "cheap", "reversed: {order}");
+        }
+    }
+
+    #[test]
+    fn a_deadline_that_moves_a_task_to_a_hosted_model_says_so() {
+        let rows = local_catalog();
+        let swapping = ScoredLocal(vec![
+            (
+                "small",
+                Availability::Swap { seconds: 50 },
+                0,
+                0,
+                Some(1000.0),
+            ),
+            ("large", Availability::Unavailable, 0, 0, None),
+        ]);
+        let go = |deadline_s| {
+            route_noted(
+                &rows,
+                &RoutingSettings::default(),
+                &fallback(),
+                TaskRequest {
+                    deadline_s,
+                    ..TaskRequest::default()
+                },
+                Some(&swapping),
+            )
+        };
+        let hurried = go(Some(40));
+        assert_eq!(hurried.model.model, "mid");
+        let notes = hurried.notes.join(" | ");
+        assert!(
+            notes.contains("the deadline moved this task to a paid hosted model: mid"),
+            "{notes}"
+        );
+        // Made in time, or no deadline: the task stays local and nothing is said.
+        for relaxed in [go(Some(60)), go(None)] {
+            assert_eq!(relaxed.model.model, "small");
+            assert!(
+                !relaxed.notes.join(" | ").contains("paid hosted"),
+                "{:?}",
+                relaxed.notes
+            );
+        }
+        // Hosted for another reason (no local row loaded or fitting): no deadline notice.
+        let none = ScoredLocal(vec![
+            ("small", Availability::Unavailable, 0, 0, Some(1.0)),
+            ("large", Availability::Unavailable, 0, 0, None),
+        ]);
+        let routed = route_noted(
+            &rows,
+            &RoutingSettings::default(),
+            &fallback(),
+            TaskRequest {
+                deadline_s: Some(40),
+                ..TaskRequest::default()
+            },
+            Some(&none),
+        );
+        assert_eq!(routed.model.model, "mid");
+        assert!(!routed.notes.join(" | ").contains("paid hosted"));
+    }
+
+    #[test]
+    fn an_agent_files_model_is_checked_against_the_deadline_by_name() {
+        let mut rows = local_catalog();
+        for id in ["small", "large"] {
+            rows.iter_mut().find(|c| c.id == id).unwrap().model.spec = format!("local:{id}");
+        }
+        let local = ScoredLocal(vec![
+            ("small", Availability::Loaded, 0, 0, Some(10.0)),
+            ("large", Availability::Loaded, 0, 0, None),
+        ]);
+        let routing = RoutingSettings::default();
+        let check =
+            |spec: &str, limit| deadline_miss(&rows, &routing, spec, limit, None, Some(&local));
+        // 2000 tokens at 10 a second is 200 s.
+        let why = check("local:small", 30).expect("it would miss 30 s");
+        assert!(
+            why.contains("30 s deadline") && why.contains("200 s"),
+            "{why}"
+        );
+        assert_eq!(check("local:small", 300), None);
+        // No measurement, a hosted row and an unknown spec are never judged.
+        assert_eq!(check("local:large", 30), None);
+        assert_eq!(check("endpoint:mid", 30), None);
+        assert_eq!(check("local:nope", 30), None);
     }
 
     fn lane_catalog() -> Vec<CatalogModel> {

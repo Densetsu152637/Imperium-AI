@@ -14,6 +14,7 @@ use imperium_tools::Workspace;
 /// answered.
 #[derive(Debug, Default)]
 struct Recorder {
+    arguments: &'static str,
     results: Mutex<Vec<String>>,
     calls: Mutex<usize>,
 }
@@ -44,7 +45,7 @@ impl ChatClient for Recorder {
                     kind: "function".into(),
                     function: FunctionCall {
                         name: "spawn_agent".into(),
-                        arguments: r#"{"brief":"look","deadline_s":5}"#.into(),
+                        arguments: self.arguments.into(),
                     },
                 }],
             };
@@ -64,10 +65,14 @@ impl ChatClient for Recorder {
     }
 }
 
-#[tokio::test]
-async fn a_deadline_under_ten_seconds_is_refused_with_a_message() {
+/// Runs one turn whose model calls `spawn_agent` with `arguments`, and returns what the tool
+/// answered. Fails unless only the root called a model (no subagent was started).
+async fn refused(arguments: &'static str) -> String {
     let dir = tempfile::tempdir().unwrap();
-    let recorder = Arc::new(Recorder::default());
+    let recorder = Arc::new(Recorder {
+        arguments,
+        ..Recorder::default()
+    });
     let mut clients = ChatClients::default();
     let shared = Arc::clone(&recorder);
     clients.register("recorder", move |_http, _endpoint| {
@@ -139,11 +144,31 @@ async fn a_deadline_under_ten_seconds_is_refused_with_a_message() {
     }
     let results = recorder.results.lock().unwrap().clone();
     assert_eq!(results.len(), 1, "{results:?}");
-    assert!(
-        results[0].contains("deadline_s must be between 10 and 86400") && results[0].contains('5'),
-        "{}",
-        results[0]
-    );
     // Only the root called a model: no subagent was started.
     assert_eq!(*recorder.calls.lock().unwrap(), 2);
+    results[0].clone()
+}
+
+#[tokio::test]
+async fn a_deadline_under_ten_seconds_is_refused_with_a_message() {
+    let result = refused(r#"{"brief":"look","deadline_s":5}"#).await;
+    assert!(
+        result.contains("deadline_s must be between 10 and 86400") && result.contains('5'),
+        "{result}"
+    );
+}
+
+#[tokio::test]
+async fn a_deadline_over_a_day_is_refused_with_a_message() {
+    let result = refused(r#"{"brief":"look","deadline_s":86401}"#).await;
+    assert!(
+        result.contains("deadline_s must be between 10 and 86400") && result.contains("86401"),
+        "{result}"
+    );
+}
+
+#[tokio::test]
+async fn a_deadline_that_is_not_a_whole_number_is_refused() {
+    let result = refused(r#"{"brief":"look","deadline_s":30.5}"#).await;
+    assert!(result.contains("30.5"), "{result}");
 }

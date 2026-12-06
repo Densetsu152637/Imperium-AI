@@ -433,6 +433,16 @@ impl Settings {
                 ));
             }
         }
+        for (key, value) in [
+            ("routing.score_mtok", self.routing.score_mtok),
+            ("routing.wait_usd_per_min", self.routing.wait_usd_per_min),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(format!(
+                    "{key} must be zero or more (a finite number), not {value}"
+                ));
+            }
+        }
         for (index, rule) in self.routing.rules.iter().enumerate() {
             if let Some(unknown) = rule
                 .use_models

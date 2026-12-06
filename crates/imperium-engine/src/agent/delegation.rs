@@ -181,7 +181,7 @@ impl Agent {
         let inherit_model = file_model == Some("inherit");
         let file_model = file_model.filter(|_| !inherit_model);
         let session_id = self.shared.session_id.clone();
-        let request = |named| {
+        let request_by = |named, deadline_s| {
             task_request(
                 named,
                 tier,
@@ -192,12 +192,19 @@ impl Agent {
                 deadline_s,
             )
         };
+        let request = |named| request_by(named, deadline_s);
         let mut routed = route_noted(
             &self.shared.catalog,
             &self.shared.routing,
             // Only the root delegates, so this is the session's current model.
             &self.model,
-            request(args.model.as_deref().or(file_model)),
+            // Only a model named in the call is exempt from the deadline. The agent file's model
+            // is the user's choice too, but a preference: it is routed to without the deadline,
+            // then warned about when it would miss it (below), and kept.
+            match (args.model.as_deref(), file_model) {
+                (None, Some(file)) => request_by(Some(file), None),
+                (call, _) => request(call),
+            },
             self.shared.local.as_deref(),
         );
         // The file's model is a preference: it never overrides what the call or the user's
@@ -215,14 +222,33 @@ impl Agent {
             Tier::Basic
         };
         let mut file_notes = Vec::new();
+        // The agent file's model (or the session's, for `inherit`) is kept when it would miss
+        // the deadline, since the user chose it; the delegator is told.
+        let deadline_note = |spec: &str, agent: &str, notes: &mut Vec<String>| {
+            let Some(limit) = deadline_s else { return };
+            if let Some(why) = crate::model::deadline_miss(
+                &self.shared.catalog,
+                &self.shared.routing,
+                spec,
+                limit,
+                Some(&session_id),
+                self.shared.local.as_deref(),
+            ) {
+                notes.push(format!(
+                    "the model of the agent {agent} would miss the task's deadline ({why}); it \
+                     was kept because the agent file chose it"
+                ));
+            }
+        };
         if let Some(def) = &named_def {
             if inherit_model {
                 let fits = location_ok(self.model.local)
                     && self
-                        .row_fits(&self.model.spec, request(None), floor)
+                        .row_fits(&self.model.spec, request_by(None, None), floor)
                         .unwrap_or(true);
                 if fits {
                     routed.model = self.model.clone();
+                    deadline_note(&routed.model.spec, &def.name, &mut file_notes);
                 } else {
                     file_notes.push(format!(
                         "the agent {} inherits the session's model, which does not meet what \
@@ -243,11 +269,21 @@ impl Agent {
                          the task was routed normally",
                         def.name
                     ));
-                } else if !(location_ok(routed.model.local)
+                    // That route ran without the deadline: run it again with the deadline.
+                    routed = route_noted(
+                        &self.shared.catalog,
+                        &self.shared.routing,
+                        &self.model,
+                        request(None),
+                        self.shared.local.as_deref(),
+                    );
+                } else if location_ok(routed.model.local)
                     && self
-                        .row_fits(&routed.model.spec, request(None), floor)
-                        .unwrap_or(true))
+                        .row_fits(&routed.model.spec, request_by(None, None), floor)
+                        .unwrap_or(true)
                 {
+                    deadline_note(&routed.model.spec, &def.name, &mut file_notes);
+                } else {
                     file_notes.push(format!(
                         "the agent {} asks for the model {wanted}, which does not meet what \
                          this task requires (its tier, location or capabilities), so the task \

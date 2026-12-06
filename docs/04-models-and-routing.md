@@ -1620,8 +1620,9 @@ needs a swap carries the expected seconds (the model's last measured load, or it
 then a local row that can swap wins on price like any local row.
 A session's own model can also be `llamacpp:<id>`. Queue-delay handling, capability filters,
 escalation and the built-in CPU-lane rules are [routing extras](#routing-extras-implemented);
-the cost score with load latency and a task's `deadline_s` are described there too, and the
-scoring list below is what they implement.
+the cost score with load latency and a task's `deadline_s` are described there too. The scoring
+list below is what the load-latency and queue-delay part of the score implements; its quality
+margin penalty is later work.
 
 For each task, the router builds the candidate set and scores it:
 
@@ -1725,7 +1726,13 @@ permissions as before.
   CPU-lane choice. A row with no throughput measurement yet is not skipped, hosted rows are not
   estimated, and a model named in the call is never skipped for it. When that leaves nothing in a
   task's confined location, the deadline is dropped there, with a notice. Escalation applies the
-  same deadline.
+  same deadline. A deadline can cost money: when it passes local rows over and the task runs on a
+  hosted row (or the session's model, when nothing fits), the notice says "the deadline moved
+  this task to a paid hosted model" and names it; the task is not refused. An agent file's
+  `model:` (and `inherit`) is the user's choice, so it is kept when it would miss the deadline,
+  with a notice; only a model named in the call is exempt without one. The weights
+  `routing.score_mtok` and `routing.wait_usd_per_min` must be zero or more; a negative or
+  non-finite value is refused when the settings load.
 
 Notices appear where the task starts, in the same place as other session notices (the desktop
 app's session view, `imperium chat`); there is no protocol change.
