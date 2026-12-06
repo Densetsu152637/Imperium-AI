@@ -224,6 +224,31 @@ fn a_flipped_operation_on_a_genuine_claim_is_dropped() {
 }
 
 #[test]
+fn the_middle_of_a_chain_is_not_read_as_a_claim() {
+    // `500 - 100 = 300` is the tail of `900 - 500 - 100 = 300`: quoting it gives no finding.
+    let arithmetic = copy("500", "sub", "100", "300");
+    let ran = run("numbers_chain", &[NO_CLAIMS, &arithmetic, EMPTY, EMPTY, EMPTY]);
+    assert_eq!(order(&ran), REPORT_ORDER);
+    let c = ran.json();
+    assert_eq!(c["failed"], serde_json::json!([]));
+    assert!(findings(&c).is_empty(), "{c}");
+}
+
+#[test]
+fn an_unspaced_claim_is_still_read() {
+    let ok = copy("900", "sub", "500", "400");
+    let ran = run("numbers_unspaced", &[NO_CLAIMS, &ok, EMPTY, EMPTY, EMPTY]);
+    assert_eq!(order(&ran), REPORT_ORDER);
+    let c = ran.json();
+    assert_eq!(c["failed"], serde_json::json!([]));
+    assert!(findings(&c).is_empty(), "{c}");
+    // The same text with a wrong figure is a finding: the claim was found and recomputed.
+    let wrong = copy("900", "sub", "500", "400");
+    let ran = run("numbers", &[NO_CLAIMS, &wrong.replace("400", "300"), EMPTY, EMPTY, EMPTY]);
+    assert_eq!(findings(&ran.json())[0]["method"], "reproduce");
+}
+
+#[test]
 fn a_quote_that_is_only_part_of_a_number_is_dropped() {
     // "90" occurs inside "900" but is not a number the artifact writes.
     let arithmetic = copied("90", "300");
