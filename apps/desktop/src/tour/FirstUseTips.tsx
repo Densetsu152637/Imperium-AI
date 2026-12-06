@@ -26,6 +26,8 @@ const visible = (selector: string): boolean => {
 
 export function FirstUseTips({ settings, changeSettings }: { settings: AppSettings; changeSettings: ChangeSettings }) {
   const [tip, setTip] = useState<Tip | null>(null);
+  // A dialog is open: the tip is hidden (not dropped) until it closes.
+  const [covered, setCovered] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   const seen = seenTips(settings);
   const seenRef = useRef(seen);
@@ -37,6 +39,7 @@ export function FirstUseTips({ settings, changeSettings }: { settings: AppSettin
     let pendingId = "";
     let timer = 0;
     const check = () => {
+      setCovered(anyModalOpen());
       if (showing.current) return;
       const due = dueTip(FIRST_USE_TIPS, seenRef.current, visible, anyModalOpen());
       if (!due) {
@@ -73,15 +76,20 @@ export function FirstUseTips({ settings, changeSettings }: { settings: AppSettin
     const onKey = (event: KeyboardEvent) => {
       const active = document.activeElement;
       const focus = { inTip: !!active && !!box.current?.contains(active), onBody: !active || active === document.body };
-      if (escDismisses(event, focus) && !anyModalOpen()) setTip(null);
+      if (escDismisses(event, focus) && !anyModalOpen()) {
+        // Consumed, so the app's own Esc handling does not also act on it.
+        event.preventDefault();
+        event.stopPropagation();
+        setTip(null);
+      }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [tip]);
 
   if (!tip) return null;
   return createPortal(
-    <div className="first-use-tip card" role="status" aria-live="polite" ref={box}>
+    <div className="first-use-tip card" role="status" aria-live="polite" ref={box} hidden={covered}>
       <div className="first-use-tip-head">
         <strong>{tip.title}</strong>
         <button className="first-use-tip-close" aria-label={`Dismiss tip: ${tip.title}`} onClick={() => setTip(null)}>
