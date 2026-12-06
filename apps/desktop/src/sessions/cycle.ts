@@ -3,7 +3,7 @@
 
 import type { SessionSummary } from "@imperium/protocol";
 
-import { nestBranches } from "./branches";
+import { nestBranches } from "./branches.ts";
 
 /**
  * The open sessions' ids in the order the Sessions panel draws them: group by group, each branch

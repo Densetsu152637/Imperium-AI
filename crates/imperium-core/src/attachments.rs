@@ -287,14 +287,15 @@ mod describe_tests {
             None
         );
         // Other kinds are never flagged, and the describer is not asked.
-        for kind in [AttachmentKind::Pdf, AttachmentKind::Text, AttachmentKind::File] {
+        for kind in [
+            AttachmentKind::Pdf,
+            AttachmentKind::Text,
+            AttachmentKind::File,
+        ] {
             assert_eq!(describe_flag(kind, false, || panic!("asked")), None);
         }
         // Nothing to describe with.
-        assert_eq!(
-            describe_flag(AttachmentKind::Image, false, || false),
-            None
-        );
+        assert_eq!(describe_flag(AttachmentKind::Image, false, || false), None);
     }
 
     #[test]

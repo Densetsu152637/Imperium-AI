@@ -808,15 +808,21 @@ async fn the_chip_agrees_with_what_the_agent_does_on_send() {
     let (eyes, _) = fake("a description").await;
     let hosted_eyes = row("eyes", "cloud:eyes", &eyes, &["vision"]);
     let hosted_blind = row("blind", "main:blind", &main, &[]);
-    let local_runtime = || -> Option<Arc<dyn LocalModels>> {
-        Some(Arc::new(BlindAndEyes { url: main.clone() }))
-    };
+    let local_runtime =
+        || -> Option<Arc<dyn LocalModels>> { Some(Arc::new(BlindAndEyes { url: main.clone() })) };
     let local_session = |spec: &str| {
         let mut model = resolved(spec, "");
         model.local = true;
         model
     };
-    let cases: Vec<(&str, ResolvedModel, Option<Arc<dyn LocalModels>>, Vec<CatalogModel>, AttachmentSettings, bool)> = vec![
+    let cases: Vec<(
+        &str,
+        ResolvedModel,
+        Option<Arc<dyn LocalModels>>,
+        Vec<CatalogModel>,
+        AttachmentSettings,
+        bool,
+    )> = vec![
         (
             "a hosted session with a vision row",
             resolved("main:blind", &main),
@@ -922,6 +928,10 @@ async fn the_chip_agrees_with_what_the_agent_does_on_send() {
             .0
             .contains("Machine-generated description");
         assert_eq!(described, expected, "the agent, for {name}");
-        assert_eq!(session.describer_available(), described, "the chip, for {name}");
+        assert_eq!(
+            session.describer_available(),
+            described,
+            "the chip, for {name}"
+        );
     }
 }
