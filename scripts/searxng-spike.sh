@@ -350,8 +350,11 @@ try:
         status, body = req("/imperium/suspensions")
         susp = json.loads(body) if status == 200 else {}
         check("suspensions", status == 200 and "imperiumfake429" in susp and susp["imperiumfake429"]["remaining_s"] > 0, f"status={status} body={body[:300]!r}")
-        status, _ = req("/config")
+        status, body = req("/config")
+        cfg = json.loads(body) if status == 200 else {}
+        names = sorted(e["name"] for e in cfg.get("engines", []))
         check("config", status == 200, f"status={status}")
+        check("only-fake-engines-loaded", names == ["imperiumfake", "imperiumfake403", "imperiumfake429"], f"engines={names}")
         check("image-404", req("/image/x")[0] == 404 and req("/preferences")[0] == 404 and req("/stats")[0] == 404)
         check("wrong-token-401", req("/search?q=a&format=json", tok="wrong")[0] == 401)
         check("no-token-401", req("/search?q=a&format=json", tok=False)[0] == 401)
