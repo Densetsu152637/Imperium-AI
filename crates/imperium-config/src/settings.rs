@@ -21,6 +21,12 @@ socket = true
 # config.toml overrides): the desktop-only features (plugin approvals, turning auto-merge on,
 # trust and prompt grants of mods) and the container tier are refused, and clients are told.
 server = false
+# Where the local socket's folder is, on Unix (unset: `<data>/ipc`). A folder you choose must
+# already be yours, a real folder (not a link) and mode 0700, or the daemon refuses to start; it
+# then also holds `endpoint.json`, which `imperium remote connect --server-dir` reads. The server
+# image sets it (IMPERIUM_DAEMON__SOCKET_DIR). Read only from your own config.toml and the
+# environment.
+# socket_dir = "/run/imperium"
 
 [secrets]
 # Where secrets are kept: "auto" (the OS keychain, or the encrypted file where there is none) or
@@ -1901,6 +1907,13 @@ pub struct DaemonSettings {
     /// capabilities.
     #[serde(default)]
     pub server: bool,
+    /// The folder of the local socket (`daemon.sock`), on Unix; unset means `<data>/ipc`. The
+    /// server image sets it to a folder bind-mounted from the host, which the daemon accepts
+    /// only if it is its own, a real folder and mode 0700, and where it also writes
+    /// `endpoint.json` for `imperium remote connect --server-dir`. Read only from the user's own
+    /// `config.toml` and the environment.
+    #[serde(default)]
+    pub socket_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

@@ -155,16 +155,29 @@ async fn requests_with(harness: HarnessSettings) -> Vec<String> {
     std::fs::write(dir.path().join("a.txt"), "word ".repeat(200)).unwrap();
     let session = start(&url, dir.path(), 100_000, None, harness);
     turn(&session, "make a plan, then read the file").await;
-    let escaped = serde_json::to_string(&dir.path().to_string_lossy().to_string()).unwrap();
-    let escaped = escaped.trim_matches('"').to_string();
-    let plain = dir.path().to_string_lossy().to_string();
+    // The folder can reach the prompt under another spelling than `tempdir` gave: on
+    // Windows runners the temp folder is an 8.3 short name (`RUNNER~1`) that the session
+    // canonicalises to the long one. Replace every spelling.
+    let mut spellings = vec![dir.path().to_string_lossy().to_string()];
+    if let Ok(canonical) = std::fs::canonicalize(dir.path()) {
+        let canonical = canonical.to_string_lossy().to_string();
+        // The verbatim `\\?\` form first, so the bare form never leaves its prefix behind.
+        let bare = canonical.trim_start_matches(r"\\?\").to_string();
+        spellings.push(canonical);
+        spellings.push(bare);
+    }
     let requests = fake.requests.lock().unwrap().clone();
     requests
         .iter()
         .map(|body| {
-            body.to_string()
-                .replace(&escaped, "<dir>")
-                .replace(&plain, "<dir>")
+            let mut text = body.to_string();
+            for plain in &spellings {
+                let escaped = serde_json::to_string(plain).unwrap();
+                text = text
+                    .replace(escaped.trim_matches('"'), "<dir>")
+                    .replace(plain.as_str(), "<dir>");
+            }
+            text
         })
         .collect()
 }

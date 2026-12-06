@@ -345,6 +345,11 @@ fn hide_credentials_from_os_tier(paths: &Paths, settings: &Settings) {
     {
         hidden.push(file.into());
     }
+    // A socket folder the operator chose (`daemon.socket_dir`) holds the socket and `endpoint.json`
+    // (with the token) just as `<data>/ipc` does.
+    if let Some(folder) = &settings.daemon.socket_dir {
+        hidden.push(folder.clone());
+    }
     imperium_tools::hide_from_os_sandbox(hidden);
     // The endpoint file exists while the daemon runs: while it is missing (a folder around it was
     // renamed away), no command runs in the OS or container tier.
@@ -425,6 +430,9 @@ pub struct DaemonState {
     announcements: broadcast::Sender<Notification>,
     scheduler: OnceLock<Arc<Scheduler>>,
     approvals: Approvals,
+    /// The OS confirmation behind a mod's main-window trust: `None` is the operating system's
+    /// own (a debug build raises none); tests inject a stub.
+    trust_presence: RwLock<Option<Arc<dyn crate::app_identity::presence::PresenceProvider>>>,
     project_agents: ProjectAgents,
     /// Suggestions and sessions started on persistent agents' initiative.
     initiative: crate::initiative::InitiativeBook,
@@ -579,6 +587,7 @@ impl DaemonState {
             announcements: broadcast::channel(256).0,
             scheduler: OnceLock::new(),
             approvals: Approvals::default(),
+            trust_presence: RwLock::new(None),
             project_agents: ProjectAgents::default(),
             initiative,
             pets: OnceLock::new(),
@@ -615,6 +624,8 @@ impl DaemonState {
             terminals: crate::terminal::TerminalService::default(),
         });
         state.apply_load_view();
+        // A cap that stops a command is told to every client (`resource.limited`).
+        crate::limits::connect(state.announcements.clone());
         // After a restart the folders environments add are guarded from the start, not only once
         // a session in each has loaded.
         state.guard_environment_plugin_folders();
@@ -943,6 +954,28 @@ impl DaemonState {
 
     pub fn approvals(&self) -> &Approvals {
         &self.approvals
+    }
+
+    /// The injected presence provider for mod trust, if any.
+    pub(crate) fn trust_presence(
+        &self,
+    ) -> Option<Arc<dyn crate::app_identity::presence::PresenceProvider>> {
+        self.trust_presence
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replaces the presence provider of mod trust (tests).
+    #[cfg(test)]
+    pub(crate) fn set_trust_presence(
+        &self,
+        provider: Arc<dyn crate::app_identity::presence::PresenceProvider>,
+    ) {
+        *self
+            .trust_presence
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(provider);
     }
 
     /// Starts GitHub auto-fix when it is enabled and repositories are watched, and the monitor

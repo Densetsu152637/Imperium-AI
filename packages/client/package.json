@@ -1,0 +1,19 @@
+{
+  "name": "@imperium/client",
+  "version": "0.1.0",
+  "description": "The Imperium daemon RPC client and its transports, shared by the desktop and phone apps",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"test/*.test.ts\""
+  },
+  "devDependencies": {
+    "@imperium/protocol": "workspace:*",
+    "typescript": "^7.0.2"
+  }
+}
