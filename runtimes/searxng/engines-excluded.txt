@@ -1,0 +1,8 @@
+# Engines that upstream enables in the general category but that are not web search: unit and
+# currency conversion, translators, and an engine that needs its own search-engine id. They are
+# left out of engines.txt; the user can still turn any of them on. A reviewer owns this list.
+currency
+dictzone
+google cse
+lingva
+mymemory translated

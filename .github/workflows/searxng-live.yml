@@ -13,6 +13,9 @@ on:
       - "runtimes/searxng.env"
       - "runtimes/searxng/**"
       - "scripts/searxng-spike.sh"
+      - "scripts/searxng-pin.sh"
+      - "crates/imperium-local/src/searxng_env.rs"
+      - "crates/imperium-local/tests/searxng_live.rs"
 
 permissions:
   contents: read
@@ -76,3 +79,32 @@ jobs:
       - name: Install, serve and probe
         shell: bash
         run: bash scripts/searxng-spike.sh run "${{ matrix.serve }}"
+
+  # The real install: the code the daemon runs (crates/imperium-local/src/searxng_env.rs), with the
+  # real uv, the digest-checked source, the hashed wheels-only sync and a start under Granian, then
+  # waitress when Granian fails. It reaches only GitHub and PyPI and never a search engine.
+  install:
+    name: real install / ${{ matrix.os }}
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    # Informational until it has been stable for two weeks.
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.13"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install the pinned SearXNG and start it
+        shell: bash
+        run: cargo test -p imperium-local --test searxng_live --locked -- --ignored --nocapture

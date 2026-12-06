@@ -15,7 +15,7 @@ updates.
 | `presence-e2e.yml`  | Called by `ci.yml` when plugin approval changes, manual run | Plugin approval end to end with the OS presence check |
 | `advisories.yml`    | Weekly, manual run, pull requests that change it | `cargo deny check advisories` over the whole lock file, and an issue for each new GitHub security advisory on a Monty crate |
 | `github-live.yml`   | Pushes to `experimental`, weekly, manual run, same-repository pull requests that change it | Read-only check of the GitHub client against the real API (informational) |
-| `searxng-live.yml`  | Manual run, same-repository pull requests that change the spike | Spike of the managed local SearXNG on three operating systems against a fake engine (informational) |
+| `searxng-live.yml`  | Manual run, same-repository pull requests that change the SearXNG pin, launcher, install code or scripts | The managed local SearXNG on three operating systems: the spike against a fake engine, and the real install (informational) |
 
 ### Checks (`ci.yml`)
 
@@ -400,8 +400,10 @@ loopback-only listener, and `/imperium/suspensions` after the fake answers 429. 
 summary record install size and time and start time per cell. It never contacts a real search
 engine, is informational, and is replaced by the real workflow when the install lands.
 
-- **The pin is the commit.** GitHub's archive of that commit is what is installed; its digest is
-  logged for information and is not pinned. Changing `SEARXNG_COMMIT` needs a change to the lock
+- **The pin is the commit and its archive digest.** GitHub's archive of that commit is what is
+  installed, and the install refuses it unless its SHA-256 is `SEARXNG_ARCHIVE_SHA256` (if GitHub
+  ever changes how it generates archives, the install fails closed until a pin bump). Changing
+  `SEARXNG_COMMIT` needs a change to the lock
   in the same pull request (`scripts/ci/check-searxng-pin.sh`, in the `deny` job, like the Monty
   pin), and the `deny` job (so the merge gate) fails when the lock does not pin every requirement of
   that commit's `requirements.txt`, which it fetches at the pinned commit. The lock is compiled with `--exclude-newer`, so a fresh compile
@@ -418,5 +420,19 @@ engine, is informational, and is replaced by the real workflow when the install 
   settings of the real install must do the same.
 - **Review.** The repository has no `CODEOWNERS` file, so `runtimes/` has no automatic reviewer;
   a change there (a new pin, a new lock) needs the same review as any dependency change.
-- **Before the real install lands:** remove `IMPERIUM_SPIKE_NO_WORKING_DIR` from the launcher and
-  drop the `pwd` stub once the pinned commit no longer imports `pwd` at module level.
+- **The real install (`install` job).** On the three operating systems it runs the ignored
+  `searxng_live` test of `imperium-local`, which calls the daemon's own install code
+  (`crates/imperium-local/src/searxng_env.rs`): uv from `PATH` (or the pinned download), the
+  digest-checked source, the hashed wheels-only sync under the install environment allowlist, and a
+  start under Granian, then waitress when Granian fails, that checks `/healthz` and that `/config`
+  lists exactly the chosen engines and no plugin. It sends no query. It is informational until it
+  has been stable for two weeks. Its unit tests (fake runner, fetch and start) run in the `rust` job.
+- **The pin script.** `scripts/searxng-pin.sh pin <commit>` checks that the commit is an ancestor of
+  upstream `master` and has been on it for three days (counted from the merge of its pull request,
+  or from the first time the script saw a direct push, kept in `runtimes/searxng/seen.txt`;
+  `--security` skips only the wait), then regenerates the archive digest, the lock, the uv digests
+  and the engine lists (`engines.txt` and `engines-refused.txt`; `engines-extra.txt` and
+  `engines-excluded.txt` are kept by hand), runs `pip-audit`, and writes the review section for the
+  pin pull request. The `deny` job runs `scripts/ci/test-searxng-pin.sh` on recorded API answers.
+- **Still to remove:** `IMPERIUM_SPIKE_NO_WORKING_DIR` from the launcher (the spike's second Granian
+  run uses it), and the `pwd` stub once the pinned commit no longer imports `pwd` at module level.

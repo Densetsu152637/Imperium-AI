@@ -1070,7 +1070,7 @@ fn too_many_bytes(limits: Limits) -> std::io::Error {
 
 /// Unpacks a `.zip` or `.tar.gz`; both refuse entries that would land outside `into` and
 /// archives that go past [`LIMITS`].
-fn extract(archive: &Path, into: &Path) -> Result<(), InstallError> {
+pub(crate) fn extract(archive: &Path, into: &Path) -> Result<(), InstallError> {
     let context = || format!("unpacking {}", archive.display());
     let file = std::fs::File::open(archive).map_err(io(archive.display().to_string()))?;
     std::fs::create_dir_all(into).map_err(io(into.display().to_string()))?;
