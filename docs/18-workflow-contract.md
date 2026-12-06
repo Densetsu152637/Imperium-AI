@@ -138,6 +138,64 @@ behavior or incidents: Debugging" → intent `debugging`). Anchored links (`path
 only that section. Headings become sections. `imperium workflow inspect` shows the triggers it
 inferred so authors can confirm or add front matter.
 
+### IWC 1.1: the Imperium Doctrine layout
+
+**Implemented (`imperium-workflow`).** IWC 1.1 adds, without changing anything 1.0 reads, the
+layout Imperium Doctrine uses: trigger tables, skills, stubs and root-only text. A pack written
+for Claude Code in this layout is read as it is; its files are never edited for Imperium.
+
+- **Trigger tables.** A table in the entry index or in a role file whose header has a `Load`
+  column is an index. Each row's first cell is its trigger; the Load cell's links and skill
+  names are the candidates. The candidate's **label** is the trigger cell plus the Load cell's
+  link texts and skill names, and it is matched against the request as list-item labels are.
+  Links resolve against the folder of the file they are in and are normalised
+  (`workflows/../guides/x.md` becomes `guides/x.md`); a link that leaves the pack is dropped. A
+  Load cell that starts with `Never` names nothing to load. Other columns (`Also load`,
+  `Skip unless`) are not loaded; they are read only for root-only notes (below).
+- **Skills.** Each `skills/<name>/SKILL.md` folder of a pack is one of its skills, named
+  `<prefix>:<name>`; the prefix is the manifest's `skills_prefix`, else the `name` in the pack's
+  `.claude-plugin/plugin.json`. A Load cell naming `` skill `<prefix>:<name>` `` (or the
+  `<prefix>:<name>` code span) becomes the manifest item `skill:<prefix>:<name>`. A
+  parenthesised qualifier right after the name picks sections by heading (`(Pickup)`, or
+  `(CI-first checks; Parallel CI with parallel workers)`, where a piece that starts with a
+  heading's words picks that heading), giving `skill:<prefix>:<name>#<anchor>`, or a supporting
+  file by name (`(dispatch)` is `skill:<prefix>:<name>/dispatch.md`). `context_load` serves
+  skill items through the same skill loader as every other skill ([06](06-extensibility.md)),
+  with the pack's `skills/` folder registered as a source of origin `pack:<name>`. These skills
+  are reached through `context_load` only, not `load_skill`, so the role rules below hold for
+  them. `skill` is therefore a reserved source name: a pack source cannot be called `skill`.
+- **Placeholders.** `${CLAUDE_PLUGIN_ROOT}/` in served pack text (and the folder the skill
+  loader expands it to) becomes `<pack>:`, so links in pack and skill text are references.
+- **Stubs.** A file whose only content is ``Moved to skill `<name>` `` is served as that skill; a
+  section whose only content is that line is served as the skill's section with the same
+  heading (`guides/validation.md#shared-hardware-tests` serves the `ci-and-hardware` skill's
+  "Shared hardware tests" section), or as the whole skill when it has no such section.
+  ``(supporting file `x.md`)`` after the name serves that file. The rest of a partly stubbed file
+  is served as written.
+- **Roles.** A candidate inherits the role of the index it comes from: rows of the root role's
+  files are the root's; rows of the entry index and of other roles' files serve every role, and
+  a reference both kinds list serves every role. A role other than `root` (a `leaf`, or a
+  profile role such as `critic`) is not offered, and `context_load` refuses with a reason, a
+  file whose role line (the line after its title) says `Role: root` or starts with `Root only`,
+  the root role's own files, a section whose first line says `Root only` or whose heading says
+  `(root only)`, a section a row's cell says is root only (`The ceiling section is root only`),
+  and a reference only the root's index lists. A section of a root file that a non-root index
+  lists is served (the leaf index's `doctrine:recovery` "Stalls and recovery"). A whole file or
+  skill served to another role leaves its root-only sections out, saying so. The root is
+  served everything.
+- **Roles without files.** A role the pack has no files for, other than `root`, gets the
+  `leaf` role's files: a profile role is a dispatched agent.
+- **Lost triggers.** A pack that looks like this layout (a `skills/` folder, trigger tables, or
+  stubs) but yields only role files gets a session notice and a daemon warning when it loads,
+  since nothing in it would be matched to tasks. `imperium pack diff` lists the items an update
+  stops and starts offering, and says plainly when it drops every task-triggered item; a
+  dropped item needs the separate yes that loosening changes need.
+- **Bundled adapter pack.** When the bundled default pack has an `imperium-adapter` folder
+  beside it (its own `AGENTS.md` and `imperium-workflow.toml`, roles root and leaf), the adapter
+  loads as a second bundled pack. Both stand in together when nothing is listed or pinned, and
+  `workflow.default_pack = false` turns both off; `imperium workflow resolve` names each one it
+  uses.
+
 ## Context retrieval
 
 ### Inputs

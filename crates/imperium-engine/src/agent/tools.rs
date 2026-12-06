@@ -363,7 +363,9 @@ impl Agent {
         let mut out = String::new();
         let mut loaded = Vec::new();
         for reference in &args.references {
-            match index.load(reference) {
+            // Served as this agent's role is: what is for the root agent only is refused to
+            // any other role.
+            match index.load_as(&self.role, reference) {
                 Ok(text) => {
                     out.push_str(&format!(
                         "<loaded reference=\"{reference}\">\n{text}\n</loaded>\n"

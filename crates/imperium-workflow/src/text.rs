@@ -65,9 +65,9 @@ pub(crate) struct Section {
     pub text: String,
 }
 
-/// Every heading section of a document (fenced code is not mistaken for headings).
-pub(crate) fn sections(document: &str) -> Vec<Section> {
-    let lines: Vec<&str> = document.lines().collect();
+/// Where each heading section of a document's lines starts and ends: `(start, end, level,
+/// heading)`, `end` exclusive (fenced code is not mistaken for headings).
+fn spans(lines: &[&str]) -> Vec<(usize, usize, usize, String)> {
     let mut headings = Vec::new();
     let mut in_fence = false;
     for (index, line) in lines.iter().enumerate() {
@@ -91,14 +91,231 @@ pub(crate) fn sections(document: &str) -> Vec<Section> {
                 .iter()
                 .find(|(_, other, _)| other <= level)
                 .map_or(lines.len(), |(index, _, _)| *index);
-            Section {
-                heading: heading.clone(),
-                anchor: anchor(heading),
-                level: *level,
-                text: lines[*start..end].join("\n"),
-            }
+            (*start, end, *level, heading.clone())
         })
         .collect()
+}
+
+/// Every heading section of a document (fenced code is not mistaken for headings).
+pub(crate) fn sections(document: &str) -> Vec<Section> {
+    let lines: Vec<&str> = document.lines().collect();
+    spans(&lines)
+        .into_iter()
+        .map(|(start, end, level, heading)| Section {
+            anchor: anchor(&heading),
+            heading,
+            level,
+            text: lines[start..end].join("\n"),
+        })
+        .collect()
+}
+
+/// `document` without the sections `drop` picks (below the title), each replaced by a line
+/// saying it was left out. A dropped section takes its subsections with it.
+pub(crate) fn redact(document: &str, drop: impl Fn(&Section) -> bool) -> String {
+    let lines: Vec<&str> = document.lines().collect();
+    let mut cut: Vec<(usize, usize, String)> = Vec::new();
+    for (start, end, level, heading) in spans(&lines) {
+        if level < 2 || cut.iter().any(|(s, e, _)| *s <= start && start < *e) {
+            continue;
+        }
+        let section = Section {
+            anchor: anchor(&heading),
+            text: lines[start..end].join("\n"),
+            heading,
+            level,
+        };
+        if drop(&section) {
+            cut.push((start, end, section.heading));
+        }
+    }
+    if cut.is_empty() {
+        return document.to_string();
+    }
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        if let Some((_, end, heading)) = cut.iter().find(|(start, _, _)| *start == index) {
+            out.push(format!(
+                "(The section \"{heading}\" is for the root agent only and is left out.)"
+            ));
+            out.push(String::new());
+            index = *end;
+        } else {
+            out.push(lines[index].to_string());
+            index += 1;
+        }
+    }
+    out.join("\n")
+}
+
+/// The lines of `text` that carry content: not blank, not a heading, not a `Role:` line, and
+/// outside front matter.
+fn body_lines(text: &str) -> impl Iterator<Item = &str> {
+    let (_, body) = imperium_api::markdown::front_matter(text);
+    body.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with("Role:"))
+}
+
+/// Where a stub sends its reader: `Moved to skill \`<name>\`` (optionally followed by
+/// `(supporting file \`<file>\`)`) as the only content of `text`, every such line naming the
+/// same skill. Returns the skill's name and the supporting file, if one is named.
+pub(crate) fn moved_to(text: &str) -> Option<(String, Option<String>)> {
+    let mut found: Option<(String, Option<String>)> = None;
+    for line in body_lines(text) {
+        let rest = line.strip_prefix("Moved to skill `")?;
+        let (name, after) = rest.split_once('`')?;
+        let file = after
+            .trim_start()
+            .strip_prefix("(supporting file `")
+            .and_then(|rest| rest.split_once('`'))
+            .map(|(file, _)| file.to_string());
+        let this = (name.to_string(), file);
+        match &found {
+            Some(first) if *first != this => return None,
+            _ => found = Some(this),
+        }
+    }
+    found
+}
+
+/// Whether a file is for the root agent only: the first line after its title is a role line
+/// that says `root` (`Role: root.`), or starts with `Root only`.
+pub(crate) fn root_file(text: &str) -> bool {
+    let (_, body) = imperium_api::markdown::front_matter(text);
+    let mut lines = body.lines().map(str::trim).filter(|line| !line.is_empty());
+    if !lines.next().is_some_and(|line| line.starts_with("# ")) {
+        return false;
+    }
+    lines.next().is_some_and(root_marker)
+}
+
+/// Whether a section (its text, heading first) is marked for the root agent only: its heading
+/// says `(root only)`, or its first line of content starts with `Root only`.
+pub(crate) fn root_section(section: &Section) -> bool {
+    section.heading.to_lowercase().contains("(root only)")
+        || section
+            .text
+            .lines()
+            .skip(1)
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .is_some_and(|line| !line.starts_with('#') && root_marker(line))
+}
+
+fn root_marker(line: &str) -> bool {
+    let low = line.to_lowercase();
+    low.starts_with("root only")
+        || low
+            .strip_prefix("role: root")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', ',', ';', ' ']))
+}
+
+/// The cells of a Markdown table row, trimmed; `None` for a line that is not a row.
+pub(crate) fn cells(line: &str) -> Option<Vec<String>> {
+    let inner = line.trim().strip_prefix('|')?;
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    Some(
+        inner
+            .split('|')
+            .map(|cell| cell.trim().to_string())
+            .collect(),
+    )
+}
+
+/// Whether a row is a table's header separator (`| --- | :-: |`).
+pub(crate) fn separator(cells: &[String]) -> bool {
+    !cells.is_empty()
+        && cells.iter().all(|cell| {
+            let cell = cell.trim_matches(':');
+            !cell.is_empty() && cell.chars().all(|c| c == '-')
+        })
+}
+
+/// A skill named in a table cell: `` skill `<prefix>:<name>` `` or a code span holding
+/// `<prefix>:<name>`, with the parenthesised text right after it, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SkillMention {
+    pub name: String,
+    pub qualifier: Option<String>,
+}
+
+/// The skills a cell names. Only namespaced names count, so other code spans are not skills.
+pub(crate) fn skill_mentions(cell: &str) -> Vec<SkillMention> {
+    let mut found = Vec::new();
+    let mut rest = cell;
+    while let Some(open) = rest.find('`') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('`') else { break };
+        let span = &after[..close];
+        rest = &after[close + 1..];
+        let named = span.split_once(':').is_some_and(|(prefix, name)| {
+            let ok = |part: &str| {
+                !part.is_empty()
+                    && part
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            };
+            ok(prefix) && ok(name)
+        });
+        if !named {
+            continue;
+        }
+        let qualifier = rest
+            .trim_start()
+            .strip_prefix('(')
+            .and_then(|inner| inner.split_once(')'))
+            .map(|(inner, _)| inner.trim().to_string())
+            .filter(|inner| !inner.is_empty());
+        found.push(SkillMention {
+            name: span.to_string(),
+            qualifier,
+        });
+    }
+    found
+}
+
+/// A link target resolved against the folder of the file it is in (`base`, relative to the
+/// pack root, `""` for the root) and normalised: `workflows/../guides/x.md#a` becomes
+/// `guides/x.md#a`, and `${CLAUDE_PLUGIN_ROOT}/x.md` is `x.md`. A target that only names a
+/// section (`#a`) stays in `file`. `None` when the target leaves the pack, is external, or is
+/// empty.
+pub(crate) fn resolve_link(base: &str, file: &str, target: &str) -> Option<String> {
+    if target.contains("://") || target.starts_with("mailto:") {
+        return None;
+    }
+    let (path, anchor) = target.split_once('#').unwrap_or((target, ""));
+    let joined = if path.is_empty() {
+        file.to_string()
+    } else if let Some(rooted) = path.strip_prefix("${CLAUDE_PLUGIN_ROOT}/") {
+        rooted.to_string()
+    } else if path.starts_with('/') || path.contains(':') {
+        return None;
+    } else if base.is_empty() {
+        path.to_string()
+    } else {
+        format!("{base}/{path}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in joined.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let path = parts.join("/");
+    Some(if anchor.is_empty() {
+        path
+    } else {
+        format!("{path}#{anchor}")
+    })
 }
 
 const STOPWORDS: [&str; 30] = [
@@ -166,6 +383,129 @@ mod tests {
             anchor("Success criteria for 1.0"),
             "success-criteria-for-10"
         );
+    }
+
+    #[test]
+    fn links_resolve_against_their_file_and_are_normalised() {
+        let leaf = "workflows/AGENTS.leaf.md";
+        assert_eq!(
+            resolve_link(
+                "workflows",
+                leaf,
+                "../guides/validation.md#shared-validation-rules"
+            )
+            .as_deref(),
+            Some("guides/validation.md#shared-validation-rules")
+        );
+        assert_eq!(
+            resolve_link("workflows", leaf, "./root-dispatch.md").as_deref(),
+            Some("workflows/root-dispatch.md")
+        );
+        assert_eq!(
+            resolve_link("workflows", leaf, "#leaf-index").as_deref(),
+            Some("workflows/AGENTS.leaf.md#leaf-index")
+        );
+        assert_eq!(
+            resolve_link(
+                "skills/x",
+                "skills/x/SKILL.md",
+                "${CLAUDE_PLUGIN_ROOT}/guides/a.md"
+            )
+            .as_deref(),
+            Some("guides/a.md")
+        );
+        assert_eq!(resolve_link("", "AGENTS.md", "../outside.md"), None);
+        assert_eq!(resolve_link("workflows", leaf, "../../outside.md"), None);
+        assert_eq!(
+            resolve_link("", "AGENTS.md", "https://example.com/a.md"),
+            None
+        );
+        assert_eq!(resolve_link("", "AGENTS.md", "/etc/passwd"), None);
+    }
+
+    #[test]
+    fn stubs_name_their_skill_only_when_that_is_all_they_say() {
+        assert_eq!(
+            moved_to(
+                "# Old\n\nRole: shared. Load when: a link points here.\n\nMoved to skill `doctrine:debugging`.\n"
+            ),
+            Some(("doctrine:debugging".to_string(), None))
+        );
+        assert_eq!(
+            moved_to("# Old\n\n## A\n\nMoved to skill `d:x`.\n\n### B\n\nMoved to skill `d:x`.\n"),
+            Some(("d:x".to_string(), None))
+        );
+        assert_eq!(
+            moved_to("Moved to skill `d:gha` (supporting file `local-rehearsal.md`).\n"),
+            Some(("d:gha".to_string(), Some("local-rehearsal.md".to_string())))
+        );
+        assert_eq!(
+            moved_to("## A\n\nMoved to skill `d:x`.\n\n## B\n\nMoved to skill `d:y`.\n"),
+            None
+        );
+        assert_eq!(moved_to("## A\n\nMoved to skill `d:x`.\nAnd more.\n"), None);
+        assert_eq!(moved_to("# Empty\n"), None);
+    }
+
+    #[test]
+    fn root_marks_are_read_from_role_lines_and_sections() {
+        assert!(root_file(
+            "---\nname: x\n---\n\n# Title\n\nRole: root. Load when: always.\n"
+        ));
+        assert!(root_file("# Title\n\nRoot only: load before closing.\n"));
+        assert!(!root_file(
+            "# Title\n\nRole: shared. Load when: root asks.\n"
+        ));
+        assert!(!root_file("# Title\n\nRole: rootish.\n"));
+        assert!(!root_file("Intro.\n\n# Title\n\nRole: root.\n"));
+        let found = sections(
+            "# T\n\n## Ceiling\n\nRoot only; leaves skip.\n\n## Scope (root only)\n\nx\n\n## Other\n\nThe root only reads.\n",
+        );
+        let marked: Vec<bool> = found.iter().map(root_section).collect();
+        assert_eq!(marked, [false, true, true, false]);
+    }
+
+    #[test]
+    fn skill_mentions_and_table_cells_are_read() {
+        let found = skill_mentions(
+            "skill `doctrine:ci-and-hardware` (CI-first checks; Parallel CI), then `doctrine:debugging`, not `docs/plans/` or `a b`",
+        );
+        assert_eq!(
+            found,
+            [
+                SkillMention {
+                    name: "doctrine:ci-and-hardware".into(),
+                    qualifier: Some("CI-first checks; Parallel CI".into()),
+                },
+                SkillMention {
+                    name: "doctrine:debugging".into(),
+                    qualifier: None,
+                },
+            ]
+        );
+        assert_eq!(
+            cells("| Trigger | Load |").unwrap(),
+            ["Trigger".to_string(), "Load".to_string()]
+        );
+        assert!(separator(&cells("| ------- | :--: |").unwrap()));
+        assert!(!separator(&cells("| a | --- |").unwrap()));
+        assert!(cells("not a row").is_none());
+    }
+
+    #[test]
+    fn redaction_drops_marked_sections_with_their_subsections() {
+        let doc = "# T\n\nintro\n\n## Ceiling\n\nRoot only.\n\n### Detail\n\nsecret\n\n## Scope\n\nkept\n";
+        let out = redact(doc, root_section);
+        assert!(out.contains("intro") && out.contains("kept"), "{out}");
+        assert!(
+            !out.contains("secret") && !out.contains("### Detail"),
+            "{out}"
+        );
+        assert!(
+            out.contains("\"Ceiling\" is for the root agent only"),
+            "{out}"
+        );
+        assert_eq!(redact(doc, |_| false), doc);
     }
 
     #[test]
