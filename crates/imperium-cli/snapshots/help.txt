@@ -4128,6 +4128,9 @@ Options:
       --journal <FILE>
           Write the session's events, one JSON object per line, to this file
 
+      --plugin-dir <DIR>
+          Give the run the skills of this plugin folder (a plugin, or a folder of plugins); only its skills, none of its hooks, commands, agents or servers. Repeatable. The task can invoke one by name, `/<plugin>:<skill> [arguments]`, as a user would
+
   -h, --help
           Print help
 

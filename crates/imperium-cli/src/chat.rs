@@ -1978,6 +1978,16 @@ mod tests {
         assert_eq!(command("/initialise"), None);
     }
 
+    /// A skill is invoked by sending `/<skill>` as an ordinary message (the daemon expands it);
+    /// a built-in command keeps its name, so `/init` stays the built-in.
+    #[test]
+    fn a_skill_name_is_sent_as_a_message_and_a_built_in_keeps_its_name() {
+        assert_eq!(command("/doctrine:debugging the parser fails"), None);
+        assert_eq!(command("/deploy staging"), None);
+        assert_eq!(control_command("/doctrine:debugging"), None);
+        assert_eq!(command("/init"), Some(Command::Init(None)));
+    }
+
     #[test]
     fn review_commands_take_their_arguments() {
         assert_eq!(

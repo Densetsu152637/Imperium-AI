@@ -646,6 +646,16 @@ impl Session {
             .map_err(|_| SessionClosed)
     }
 
+    /// The skills the user may invoke here as `/<skill>` (or `/<plugin>:<skill>`), for
+    /// completion; empty until the session's task has started.
+    pub fn slash_skills(&self) -> Vec<imperium_extensions::Skill> {
+        self.shared
+            .0
+            .get()
+            .map(|shared| crate::skill_invocation::slash_skills(&shared.extensions.skills))
+            .unwrap_or_default()
+    }
+
     /// The id of the message (as [`send_message`](Self::send_message) returned it) the root
     /// agent is handling now, from when it leaves the queue until its turn ends; `None` between
     /// turns.
@@ -952,6 +962,8 @@ pub(crate) struct Shared {
     pub extensions: Extensions,
     /// Skills whose instructions are in an agent's conversation, as (agent id, skill name).
     pub loaded_skills: Mutex<HashSet<(String, String)>>,
+    /// The tool limits of the skills active in each agent's turn (`allowed-tools`).
+    pub skill_limits: crate::skill_invocation::SkillLimits,
     pub memory: Option<SessionMemory>,
     pub context: Option<Arc<ContextIndex>>,
     pub enforce: Enforce,
@@ -1218,6 +1230,7 @@ async fn run(
         tools: config.tools,
         extensions: config.extensions,
         loaded_skills: Mutex::new(loaded_skills),
+        skill_limits: Default::default(),
         memory: config.memory,
         context: config.context,
         enforce: config.enforce,
@@ -2139,13 +2152,26 @@ impl Shared {
             self.emitter
                 .emit(ROOT_AGENT, SessionEvent::Notice { message });
         };
-        let text = match imperium_extensions::commands::expand(&self.extensions.commands, &text) {
-            Some(Ok(expanded)) => expanded,
+        // A skill the user invokes by name (`/<skill>`) comes before a command file of the
+        // same name, as in Claude Code.
+        let invoked = match crate::skill_invocation::invoked(&self.extensions.skills, &text) {
+            Some(Ok(invoked)) => Some(invoked),
             Some(Err(error)) => {
                 notice(error);
                 return None;
             }
-            None => text,
+            None => None,
+        };
+        let text = match &invoked {
+            Some(invoked) => invoked.prompt.clone(),
+            None => match imperium_extensions::commands::expand(&self.extensions.commands, &text) {
+                Some(Ok(expanded)) => expanded,
+                Some(Err(error)) => {
+                    notice(error);
+                    return None;
+                }
+                None => text,
+            },
         };
         let outcome = self
             .hook_rewriting_in(
@@ -2155,7 +2181,7 @@ impl Shared {
                 json!({"prompt": text}),
             )
             .await;
-        match outcome.verdict {
+        let prompt = match outcome.verdict {
             Verdict::Allow => match outcome.updated_prompt {
                 Some(new) if new != text => {
                     // The user sees both: what they wrote, and what the model will read.
@@ -2172,7 +2198,13 @@ impl Shared {
                 notice(format!("A hook blocked this message: {reason}"));
                 None
             }
+        };
+        if prompt.is_some()
+            && let Some(invoked) = invoked
+        {
+            self.apply_invocation(invoked);
         }
+        prompt
     }
 }
 

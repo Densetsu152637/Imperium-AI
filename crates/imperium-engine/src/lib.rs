@@ -32,6 +32,7 @@ mod replay;
 mod review;
 mod sampling_summary;
 mod session;
+mod skill_invocation;
 mod spill;
 mod status;
 mod title;
@@ -62,6 +63,7 @@ pub use session::{
     BridgeError, Session, SessionClosed, SessionConfig, SessionMemory, SessionOptions,
     new_session_id,
 };
+pub use skill_invocation::BUILTIN_SLASH_COMMANDS;
 pub use spill::{SAVED_TO, SPILL_MARKER, results_dir};
 pub use status::next_attempt;
 pub use title::task_title;

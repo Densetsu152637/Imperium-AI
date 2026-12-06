@@ -21,11 +21,11 @@ use imperium_config::Paths;
 use imperium_protocol::PROTOCOL_VERSION;
 use imperium_protocol::jsonrpc::ErrorObject;
 use imperium_protocol::methods::{
-    EVAL_HARNESS_PROTOCOL, EVAL_SANDBOX_PROTOCOL, EVAL_TAPE_PROTOCOL, EvalModel, EvalModelAlias,
-    EvalOptions, EvalRatioTape, EvalReply, EvalResult, EvalSandboxMode, EvalTapeMode, EvalVariant,
-    SANDBOX_UNAVAILABLE, SessionDelete, SessionDeleteParams, SessionEvalCreate,
-    SessionEvalCreateParams, SessionEvalResult, SessionEvalResultParams, SessionPromptPreview,
-    SessionSend, SessionSendParams,
+    EVAL_HARNESS_PROTOCOL, EVAL_PLUGIN_DIRS_PROTOCOL, EVAL_SANDBOX_PROTOCOL, EVAL_TAPE_PROTOCOL,
+    EvalModel, EvalModelAlias, EvalOptions, EvalRatioTape, EvalReply, EvalResult, EvalSandboxMode,
+    EvalTapeMode, EvalVariant, SANDBOX_UNAVAILABLE, SessionDelete, SessionDeleteParams,
+    SessionEvalCreate, SessionEvalCreateParams, SessionEvalResult, SessionEvalResultParams,
+    SessionPromptPreview, SessionSend, SessionSendParams,
 };
 use imperium_protocol::session::{
     AgentEvent, Plan, ROOT_AGENT, SESSION_EVENT, SessionEvent, SessionEventParams,
@@ -301,6 +301,11 @@ pub struct RunArgs {
     /// Write the session's events, one JSON object per line, to this file.
     #[arg(long, value_name = "FILE")]
     pub journal: Option<PathBuf>,
+    /// Give the run the skills of this plugin folder (a plugin, or a folder of plugins); only
+    /// its skills, none of its hooks, commands, agents or servers. Repeatable. The task can
+    /// invoke one by name, `/<plugin>:<skill> [arguments]`, as a user would.
+    #[arg(long = "plugin-dir", value_name = "DIR")]
+    pub plugin_dirs: Vec<PathBuf>,
 }
 
 /// What a run came to: the JSON to print and the process exit code.
@@ -393,6 +398,20 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
             protocol.minor,
             EVAL_TAPE_PROTOCOL.major,
             EVAL_TAPE_PROTOCOL.minor
+        );
+    }
+    // A daemon older than `plugin_dirs` drops them unread, and the task's `/<skill>` would reach
+    // the model as plain text.
+    if !setup.options.plugin_dirs.is_empty()
+        && !imperium_protocol::methods::reads_eval_plugin_dirs(protocol)
+    {
+        bail!(
+            "the daemon speaks protocol {}.{}, older than {}.{}, and would ignore --plugin-dir: \
+             restart or upgrade the daemon",
+            protocol.major,
+            protocol.minor,
+            EVAL_PLUGIN_DIRS_PROTOCOL.major,
+            EVAL_PLUGIN_DIRS_PROTOCOL.minor
         );
     }
     let wants_harness = setup.options.harness.is_some() || !setup.options.model_aliases.is_empty();
@@ -839,6 +858,20 @@ impl Task {
     }
 }
 
+/// `--plugin-dir` folders as absolute paths; each must be a folder.
+fn plugin_dirs(dirs: &[PathBuf]) -> anyhow::Result<Vec<String>> {
+    dirs.iter()
+        .map(|dir| {
+            let absolute = std::path::absolute(dir)
+                .with_context(|| format!("the plugin folder {}", dir.display()))?;
+            if !absolute.is_dir() {
+                bail!("the plugin folder {} is not a folder", absolute.display());
+            }
+            Ok(absolute.to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
 /// Everything resolved from the command line before the session starts.
 struct Setup {
     task: Task,
@@ -966,6 +999,7 @@ impl Setup {
                         tape: Some(read_tape(path)?),
                     }),
                 },
+                plugin_dirs: plugin_dirs(&args.plugin_dirs)?,
             },
         })
     }

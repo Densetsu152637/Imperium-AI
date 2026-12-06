@@ -139,6 +139,8 @@ pub(crate) struct Prepared {
     pub permission_mode: PermissionMode,
     pub effort: Option<Effort>,
     pub agent: Option<String>,
+    /// `--plugin-dir`: the plugin folders whose skills (and nothing else) the session has.
+    pub plugin_dirs: Vec<std::path::PathBuf>,
     pub timeout_s: Option<u64>,
     pub subagent_replay: Option<Arc<dyn SubagentReplay>>,
     /// Answer every model call with a fixed reply (a prompt preview).
@@ -210,6 +212,20 @@ impl Prepared {
                     .into(),
             );
         }
+        let plugin_dirs = options
+            .plugin_dirs
+            .iter()
+            .map(|dir| {
+                let path = std::path::PathBuf::from(dir);
+                if path.is_absolute() && path.is_dir() {
+                    Ok(path)
+                } else {
+                    Err(format!(
+                        "the plugin folder {dir} is not the absolute path of a folder"
+                    ))
+                }
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         let pricing = match (options.model.price_in, options.model.price_out) {
             (None, None) => None,
             (input, output) => Some(Pricing {
@@ -346,6 +362,7 @@ impl Prepared {
             permission_mode,
             effort,
             agent: options.agent.clone(),
+            plugin_dirs,
             timeout_s: options.timeout_s,
             subagent_replay,
             preview,
