@@ -10,12 +10,14 @@
 //! Exit status: 0 when the approval was approved, 1 when it was denied, 2 when nothing answered
 //! it within the timeout, 3 when the harness itself failed (bad arguments, the listener did not
 //! start). The pairing code expires two minutes after it is issued, so a client must pair within
-//! that time even when the timeout is longer.
+//! that time even when the timeout is longer. The temporary data folder holds the listener's
+//! private key; it is removed on exit, but a killed run can leave it behind.
 
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use imperium_phone_link::{PairingUri, SpkiPin};
@@ -44,7 +46,9 @@ Starts a daemon with a TLS phone listener in a temporary data folder, prints a p
   --timeout SECONDS  how long to wait for the answer (default 300)
 
 Exit status: 0 approved, 1 denied, 2 timed out, 3 the harness failed.
-The pairing code expires two minutes after it is printed.";
+The pairing code expires two minutes after it is printed.
+The temporary data folder, which holds the listener's private key, is removed on exit; a run
+that is killed can leave it behind in the system's temporary folder.";
 
 #[derive(Debug, PartialEq, Eq)]
 struct Options {
@@ -176,10 +180,13 @@ impl Outcome {
 async fn run(options: Options) -> Result<Outcome, String> {
     let home = tempfile::tempdir()
         .map_err(|error| format!("could not make a temporary data folder: {error}"))?;
-    let daemon = imperium_core::DaemonState::new(
+    // Secrets in memory only: a paired phone may call `cloud.status` and `cloud.usage`, which
+    // must not reach the user's real Imperium Cloud key in the OS keychain.
+    let daemon = imperium_core::DaemonState::with_secrets(
         imperium_config::Paths::under(home.path()),
         settings(&options.bind)?,
         None,
+        Arc::new(imperium_config::MemorySecrets::default()),
     );
     let bound = daemon
         .start_phone()

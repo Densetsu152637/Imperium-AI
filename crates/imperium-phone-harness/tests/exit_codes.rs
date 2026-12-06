@@ -55,12 +55,11 @@ async fn exit_code(mut child: Child) -> i32 {
         .expect("an exit code")
 }
 
-/// The scripted phone: pairs with the URI, connects over WSS with the token, finds the queued
-/// approval and answers it.
-async fn phone_answers(uri: &PairingUri, approve: bool) {
+/// The scripted phone's first steps: pairs with the URI and connects over WSS with the token.
+async fn phone_connects(uri: &PairingUri) -> Connection {
     let transport = uri.transport().unwrap();
     let paired = transport.pair(&uri.code, "Scripted phone").await.unwrap();
-    let mut connection = Connection::open(
+    Connection::open(
         &transport,
         &paired.token,
         Peer {
@@ -69,7 +68,17 @@ async fn phone_answers(uri: &PairingUri, approve: bool) {
         },
     )
     .await
-    .unwrap();
+    .unwrap()
+}
+
+/// The scripted phone: pairs and connects, finds the queued approval and answers it.
+async fn phone_answers(uri: &PairingUri, approve: bool) {
+    let mut connection = phone_connects(uri).await;
+    answer(&mut connection, approve).await;
+}
+
+/// Finds the queued approval on `connection` and answers it.
+async fn answer(connection: &mut Connection, approve: bool) {
     // Connected first, so an approval queued after this list is announced to this connection.
     let listed = connection
         .call_value("approvals.list", json!({}))
@@ -114,6 +123,21 @@ async fn a_denial_from_the_phone_exits_1() {
     let harness = start(&["--timeout", "120"]).await;
     phone_answers(&harness.uri, false).await;
     assert_eq!(exit_code(harness.child).await, 1);
+}
+
+/// The harness keeps its secrets in memory, so the cloud state a paired phone may read is never
+/// the user's real Imperium Cloud account.
+#[tokio::test]
+async fn the_phone_sees_no_cloud_account() {
+    let harness = start(&["--timeout", "120"]).await;
+    let mut connection = phone_connects(&harness.uri).await;
+    let status = connection
+        .call_value("cloud.status", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(status["signed_in"], false, "{status}");
+    answer(&mut connection, true).await;
+    assert_eq!(exit_code(harness.child).await, 0);
 }
 
 #[tokio::test]

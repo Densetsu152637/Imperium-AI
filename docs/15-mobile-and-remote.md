@@ -59,9 +59,11 @@ certificate details from the browser's warning, compare the fingerprint, and acc
 match. A different fingerprint means something else is answering.
 
 **Pairing URI.** A native phone client pairs from one line of text (later a QR code), version 1:
-`imperium-pair:v1?host=<host>&port=<port>&code=<code>&spki=<spki>`. `host` is the listener's IP
-address (IPv6 unbracketed) or host name, `port` its port, `code` the one-time pairing code and
-`spki` the `spki_sha256` above (64 lowercase hexadecimal characters). Parameters may come in any
+`imperium-pair:v1?host=<host>&port=<port>&code=<code>&spki=<spki>`. `host` is a name the
+listener answers to: an IP address (IPv6 unbracketed), `localhost`, the daemon's own host name or
+a `*.ts.net` name (any other is refused with 421). `port` is its port, `code` the one-time pairing
+code and `spki` the `spki_sha256` above (64 hexadecimal characters, written lowercase; read in
+either case). Parameters may come in any
 order, a reader ignores ones it does not know and refuses a known one given twice, and no value
 needs percent-encoding. The client (`imperium-phone-link`) connects with TLS 1.3 pinned to `spki`,
 sends `POST /pair` with the code only after the handshake has verified the key, and then opens

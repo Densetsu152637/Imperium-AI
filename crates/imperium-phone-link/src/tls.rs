@@ -433,9 +433,16 @@ async fn post_pair(
         .await
         .map_err(|error| LinkError::Io(error.to_string()))?;
     let (status, body) = read_response(&mut tls).await?;
+    pair_outcome(status, &body)
+}
+
+/// What a `/pair` answer means: the token on 200, [`LinkError::PairingRefused`] on 403 (the
+/// code), [`LinkError::Refused`] on another 4xx that asking again will not change, a retryable
+/// [`LinkError::Io`] on 408 or 429, and a protocol error otherwise.
+fn pair_outcome(status: u16, body: &[u8]) -> Result<Paired, LinkError> {
     match status {
         200 => {
-            let value: Value = serde_json::from_slice(&body)
+            let value: Value = serde_json::from_slice(body)
                 .map_err(|_| LinkError::Protocol("the pairing answer is not JSON".into()))?;
             let field = |name: &str| {
                 value
@@ -451,12 +458,18 @@ async fn post_pair(
             })
         }
         403 => Err(LinkError::PairingRefused(
-            String::from_utf8_lossy(&body)
+            String::from_utf8_lossy(body)
                 .trim()
                 .chars()
                 .take(MAX_REFUSAL_CHARS)
                 .collect(),
         )),
+        // Worth another try: the server timed out waiting, or asked to slow down.
+        408 | 429 => Err(LinkError::Io(format!(
+            "the computer answered the pairing with HTTP {status}; try again"
+        ))),
+        // 421 misdirected, 404, 400 ...: repeating the request cannot change the answer.
+        400..=499 => Err(LinkError::Refused(status)),
         other => Err(LinkError::Protocol(format!(
             "the computer answered the pairing with HTTP {other}"
         ))),
@@ -554,9 +567,13 @@ where
     }
 }
 
-/// Whether a chunked body has reached its last (empty) chunk.
+/// Whether a chunked body has reached its last (empty) chunk. A complete body ends in CRLF, so
+/// the body is decoded only then, not after every read.
 fn chunked_complete(body: &[u8]) -> bool {
-    decode_chunked(body).is_some()
+    body.ends_with(
+        b"
+",
+    ) && decode_chunked(body).is_some()
 }
 
 /// A chunked body's content, or `None` while it is incomplete or malformed. Chunk extensions
@@ -601,7 +618,8 @@ impl PinnedTls {
     /// the device token the computer issued. The code is written only after the TLS handshake
     /// has verified the pinned key, the same rule as the token on [`Transport::connect`].
     ///
-    /// A refused code is [`LinkError::PairingRefused`]; a server without the pinned key is
+    /// A refused code is [`LinkError::PairingRefused`]; another 4xx that asking again will not
+    /// change is [`LinkError::Refused`]; a server without the pinned key is
     /// [`LinkError::PinMismatch`].
     pub async fn pair(&self, code: &str, name: &str) -> Result<Paired, LinkError> {
         tokio::time::timeout(
@@ -749,6 +767,57 @@ mod tests {
         assert!(matches!(
             response(huge.as_bytes()).await,
             Err(LinkError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn pairing_statuses_map_to_their_reasons() {
+        let paired = pair_outcome(200, br#"{"device_id": "d1", "token": "t1"}"#).unwrap();
+        assert_eq!(paired.device_id, "d1");
+        assert_eq!(paired.token.expose(), "t1");
+        assert!(matches!(
+            pair_outcome(200, br#"{"device_id": "d1"}"#),
+            Err(LinkError::Protocol(_))
+        ));
+        assert!(matches!(
+            pair_outcome(403, b"the code is wrong or has expired"),
+            Err(LinkError::PairingRefused(reason)) if reason == "the code is wrong or has expired"
+        ));
+        for status in [400, 404, 421] {
+            let refused = pair_outcome(status, b"");
+            assert!(
+                matches!(refused, Err(LinkError::Refused(code)) if code == status),
+                "{status}"
+            );
+        }
+        for status in [408, 429] {
+            let error = pair_outcome(status, b"").unwrap_err();
+            assert!(error.is_retryable(), "{status}: {error:?}");
+        }
+        assert!(matches!(
+            pair_outcome(500, b""),
+            Err(LinkError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn a_chunked_body_is_complete_only_at_its_final_crlf() {
+        assert!(!chunked_complete(
+            b"3
+abc
+"
+        ));
+        assert!(!chunked_complete(
+            b"3
+abc
+0"
+        ));
+        assert!(chunked_complete(
+            b"3
+abc
+0
+
+"
         ));
     }
 

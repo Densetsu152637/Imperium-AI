@@ -1,9 +1,11 @@
 //! The pairing URI: what a computer shows (as text or a QR code) for a phone to pair with it.
 //!
 //! Version 1 is `imperium-pair:v1?host=<host>&port=<port>&code=<code>&spki=<pin>`: the address
-//! of the phone listener (an IP address or a host name; an IPv6 address unbracketed), the
-//! one-time pairing code, and the SHA-256 of the listener's SubjectPublicKeyInfo as 64 lowercase
-//! hexadecimal characters. Parameters may come in any order; a reader ignores parameters it does
+//! of the phone listener, the one-time pairing code, and the SHA-256 of the listener's
+//! SubjectPublicKeyInfo as 64 hexadecimal characters (written lowercase; read in either case).
+//! The host must be one the listener answers to: an IP address (IPv6 unbracketed), `localhost`,
+//! the daemon's own host name, or a `*.ts.net` name; the listener refuses any other `Host` with
+//! 421, which the client reports as [`crate::LinkError::Refused`]. Parameters may come in any order; a reader ignores parameters it does
 //! not know (a later version 1 may add some) and refuses a known one given twice. None of the
 //! values needs percent-encoding, and a value that would is refused.
 

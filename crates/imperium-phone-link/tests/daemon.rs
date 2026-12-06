@@ -38,7 +38,13 @@ async fn tls_daemon(
     .settings()
     .unwrap();
     let daemon =
-        imperium_core::DaemonState::new(imperium_config::Paths::under(home), settings, None);
+        // Secrets in memory only, never the OS keychain's real Imperium Cloud key.
+        imperium_core::DaemonState::with_secrets(
+            imperium_config::Paths::under(home),
+            settings,
+            None,
+            Arc::new(imperium_config::MemorySecrets::default()),
+        );
     let address = daemon.start_phone().await.unwrap().unwrap();
     let spki = imperium_core::tls_listener::normalise_fingerprint(
         &daemon

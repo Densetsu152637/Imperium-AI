@@ -24,8 +24,8 @@ pub enum LinkError {
     /// wrong tries), with the computer's reason. Make a new code; trying the same one again fails.
     #[error("the computer refused the pairing code: {0}")]
     PairingRefused(String),
-    /// The computer answered the upgrade request with an HTTP 4xx that asking again will not
-    /// change (for example 421), other than the refusals of this device.
+    /// The computer answered the upgrade request or a pairing with an HTTP 4xx that asking
+    /// again will not change (for example 421), other than the refusals of this device or code.
     #[error("the computer refused the request (HTTP {0})")]
     Refused(u16),
     #[error("the credential store failed: {0}")]
