@@ -10,7 +10,7 @@
 //! Scope ids are `u32`, never reused within a session, and never derived from message indexes
 //! (those shift when a compaction rebuilds the conversation). Scopes nest one level at most.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::plan::{PlanIds, StepId};
 use crate::scope_eject::{self, IndexLine};
@@ -257,6 +257,9 @@ pub(crate) struct ScopeBook {
     held: HashMap<ScopeId, Option<usize>>,
     /// The scope index: a line per ejected scope, oldest first.
     index: Vec<IndexLine>,
+    /// The scopes ejected: by this book, or (restored) those the store holds as ejected. A
+    /// result counts as ejected only when it names one of these.
+    ejected: BTreeSet<ScopeId>,
 }
 
 impl ScopeBook {
@@ -272,22 +275,28 @@ impl ScopeBook {
             policies,
             held: HashMap::new(),
             index: Vec::new(),
+            ejected: BTreeSet::new(),
         }
     }
 
     /// A book for a restored conversation. Scopes that were open are not brought back: there is
     /// no store yet, and an open scope is closed (nothing is ejected) at the restore point. New
-    /// ids start above `floor` (the largest id the store or the conversation's stubs hold) so an
-    /// id is never reused. A plan step that is in progress gets a new scope starting at `at`.
+    /// ids start above `floor` (the largest id the store holds) so an id is never reused.
+    /// `ejected`: the scopes the store holds as ejected. A plan step that is in progress gets a
+    /// new scope starting at `at`.
     pub(crate) fn restore(
         enabled: bool,
         policies: Vec<Box<dyn ScopePolicy>>,
         plan: &PlanIds,
         floor: ScopeId,
+        ejected: BTreeSet<ScopeId>,
         at: usize,
     ) -> ScopeBook {
         let mut book = ScopeBook::new(enabled, policies);
         book.last_id = floor;
+        if enabled {
+            book.ejected = ejected;
+        }
         if enabled {
             book.handle(&ScopeEvent::PlanChanged(PlanStepView::of(plan)), at);
         }
@@ -377,8 +386,9 @@ impl ScopeBook {
             return None;
         }
         let parent = Some(self.current()).filter(|id| *id != UNSCOPED);
-        self.last_id += 1;
-        let id = self.last_id;
+        // A floor at the top of the range means the ids ran out: no scope opens.
+        let id = self.last_id.checked_add(1)?;
+        self.last_id = id;
         self.scopes.push(Scope {
             id,
             kind,
@@ -481,7 +491,15 @@ impl ScopeBook {
     pub(crate) fn set_state(&mut self, id: ScopeId, state: ScopeState) {
         if let Some(scope) = self.scopes.iter_mut().find(|scope| scope.id == id) {
             scope.state = state;
+            if state == ScopeState::Ejected {
+                self.ejected.insert(id);
+            }
         }
+    }
+
+    /// The scopes ejected, by this book or (restored) as the store holds them.
+    pub(crate) fn ejected(&self) -> &BTreeSet<ScopeId> {
+        &self.ejected
     }
 
     /// Keeps closed scope `id` from being ejected: until the conversation is `until` messages
@@ -828,13 +846,33 @@ mod tests {
     }
 
     #[test]
+    fn a_floor_at_the_top_of_the_range_opens_no_scope_and_never_wraps() {
+        let mut ids = PlanIds::default();
+        ids.ingest(&plan(&[("a", StepStatus::InProgress)]));
+        let mut book = ScopeBook::restore(
+            true,
+            default_policies(),
+            &ids,
+            ScopeId::MAX,
+            BTreeSet::new(),
+            3,
+        );
+        assert!(book.scopes().is_empty());
+        assert!(
+            book.handle(&ScopeEvent::BeginTask { title: "t".into() }, 4)
+                .is_empty()
+        );
+        assert_eq!((book.current(), book.last_id()), (UNSCOPED, ScopeId::MAX));
+    }
+
+    #[test]
     fn a_restore_with_no_store_starts_a_new_scope_above_every_known_id() {
         let mut ids = PlanIds::default();
         ids.ingest(&plan(&[
             ("a", StepStatus::Done),
             ("b", StepStatus::InProgress),
         ]));
-        let book = ScopeBook::restore(true, default_policies(), &ids, 41, 12);
+        let book = ScopeBook::restore(true, default_policies(), &ids, 41, BTreeSet::new(), 12);
         let scope = &book.scopes()[0];
         assert_eq!(book.scopes().len(), 1);
         assert_eq!(scope.id, 42);
@@ -846,13 +884,13 @@ mod tests {
         let mut idle = PlanIds::default();
         idle.ingest(&plan(&[("a", StepStatus::Done)]));
         assert!(
-            ScopeBook::restore(true, default_policies(), &idle, 0, 4)
+            ScopeBook::restore(true, default_policies(), &idle, 0, BTreeSet::new(), 4)
                 .scopes()
                 .is_empty()
         );
         // A restored book that is off holds nothing.
         assert!(
-            ScopeBook::restore(false, default_policies(), &ids, 0, 4)
+            ScopeBook::restore(false, default_policies(), &ids, 0, BTreeSet::new(), 4)
                 .scopes()
                 .is_empty()
         );

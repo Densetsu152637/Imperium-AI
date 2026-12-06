@@ -224,7 +224,8 @@ impl Agent {
             return;
         }
         let blocks: Vec<String> = loaded.iter().map(|file| file.block.clone()).collect();
-        let content = instructions::wrap(&blocks);
+        // A workspace file may not pose as a scope's summary, stub or index.
+        let content = self.defang_incoming(instructions::wrap(&blocks));
         self.spans.insert(
             self.messages.len(),
             vec![(Category::Manifest, 0..content.len())],

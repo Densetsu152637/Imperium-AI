@@ -549,9 +549,14 @@ fn stub(name: &str, arguments: &str) -> String {
 /// stub, in order. A result stays when it is recent (the last `keep_turns` turns, a turn being a
 /// user message other than an instruction file or mid-turn steering), pinned workflow context,
 /// an error, from a tool that is not repeatable ([`CLEARABLE_TOOLS`]), short, or already
-/// cleared. Only the content of a result changes, never the calls or their order, so every
-/// tool call keeps its result.
-pub(crate) fn stale_results(messages: &[ChatMessage], keep_turns: usize) -> Vec<StaleResult> {
+/// cleared, or a scope's summary block or stub (`ejected`: whether the agent's scope book
+/// ejected the scope a result names; never true with task scopes off). Only the content of a
+/// result changes, never the calls or their order, so every tool call keeps its result.
+pub(crate) fn stale_results(
+    messages: &[ChatMessage],
+    keep_turns: usize,
+    ejected: &dyn Fn(&str) -> bool,
+) -> Vec<StaleResult> {
     let starts: Vec<usize> = messages
         .iter()
         .enumerate()
@@ -598,7 +603,7 @@ pub(crate) fn stale_results(messages: &[ChatMessage], keep_turns: usize) -> Vec<
                     || content.len() < MIN_CLEAR_CHARS
                     || content.starts_with("error")
                     || content.starts_with(CLEARED_PREFIX)
-                    || crate::scope_eject::is_ejected(content)
+                    || ejected(content)
                     || crate::spill::is_notice(content)
                     || OFFLOAD_MARKERS
                         .iter()
@@ -1286,7 +1291,7 @@ b"
     }
 
     fn cleared_indices(messages: &[ChatMessage], keep: usize) -> Vec<usize> {
-        stale_results(messages, keep)
+        stale_results(messages, keep, &|_| false)
             .into_iter()
             .map(|stale| stale.index)
             .collect()
@@ -1297,7 +1302,7 @@ b"
         let messages = aged();
         // Keeping the last two turns: the read and the search of the first two turns go; the
         // loaded skill, the error and the command output stay.
-        let stale = stale_results(&messages, 2);
+        let stale = stale_results(&messages, 2, &|_| false);
         let at: Vec<usize> = stale.iter().map(|stale| stale.index).collect();
         assert_eq!(at, [3, 13]);
         assert_eq!(
@@ -1346,9 +1351,9 @@ b"
 
     #[test]
     fn a_conversation_with_few_turns_has_nothing_stale() {
-        assert!(stale_results(&aged()[..11], 2).is_empty());
-        assert!(stale_results(&[], 2).is_empty());
-        assert!(stale_results(&aged(), 9).is_empty());
+        assert!(stale_results(&aged()[..11], 2, &|_| false).is_empty());
+        assert!(stale_results(&[], 2, &|_| false).is_empty());
+        assert!(stale_results(&aged(), 9, &|_| false).is_empty());
     }
 
     #[test]
@@ -1359,7 +1364,7 @@ b"
             "r2",
             &format!("{CLEARED_PREFIX}grep x \u{2014} call again if needed]"),
         );
-        assert!(stale_results(&messages, 2).is_empty());
+        assert!(stale_results(&messages, 2, &|_| false).is_empty());
         // A result with no call before it is left alone.
         let orphan = vec![
             ChatMessage::System {
@@ -1370,7 +1375,7 @@ b"
             user("two"),
             user("three"),
         ];
-        assert!(stale_results(&orphan, 2).is_empty());
+        assert!(stale_results(&orphan, 2, &|_| false).is_empty());
     }
 
     #[test]
@@ -1403,7 +1408,7 @@ b"
             user("two"),
             user("three"),
         ];
-        let stale = stale_results(&messages, 2);
+        let stale = stale_results(&messages, 2, &|_| false);
         assert_eq!(stale.len(), 1);
         assert!(stale[0].stub.starts_with("[result cleared: read_file z.rs"));
     }
@@ -1451,7 +1456,7 @@ b"
         let mut messages = aged();
         messages[3] = output_of("r1", &handle);
         messages[13] = output_of("r2", &spill);
-        assert!(stale_results(&messages, 2).is_empty());
+        assert!(stale_results(&messages, 2, &|_| false).is_empty());
     }
 
     #[test]
@@ -1475,7 +1480,7 @@ b"
         let mut messages = aged();
         messages[3] = output_of("r1", &notice);
         messages[13] = output_of("r2", &notice);
-        assert!(stale_results(&messages, 2).is_empty());
+        assert!(stale_results(&messages, 2, &|_| false).is_empty());
     }
 
     #[test]
@@ -1491,7 +1496,7 @@ b"
             "grep",
             r#"{"pattern":"needle","path":"src","glob":"*.rs"}"#,
         );
-        let stale = stale_results(&messages, 2);
+        let stale = stale_results(&messages, 2, &|_| false);
         assert_eq!(
             stale[0].stub,
             "[result cleared: read_file a.rs offset=120 limit=40 \u{2014} call again if needed]"

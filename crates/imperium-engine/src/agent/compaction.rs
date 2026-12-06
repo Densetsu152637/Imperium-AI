@@ -119,7 +119,9 @@ impl Agent {
             return false;
         }
         let keep = self.shared.harness.clear_after_turns.max(1) as usize;
-        let stale = compact::stale_results(&self.messages, keep);
+        let stale = compact::stale_results(&self.messages, keep, &|content| {
+            self.already_ejected(content)
+        });
         let freed: u64 = stale.iter().map(|result| result.freed_tokens).sum();
         let after = tokens.saturating_sub(freed);
         if stale.is_empty() || after >= trigger * compact::BELOW_TRIGGER_PERCENT / 100 {
@@ -369,7 +371,9 @@ impl Agent {
         });
         let (mut summary, mut summary_model) = self.summarise(target, cut, allowance).await?;
         for _ in 0..compact::MAX_ATTEMPTS {
-            let block = compact::summary_block(&summary, &loaded);
+            // The summary is written from the conversation's material: it may not pose as a
+            // scope's summary, stub or index either.
+            let block = compact::summary_block(&self.defang_incoming(summary.clone()), &loaded);
             let pinned = compact::pinned_context(&self.messages, &self.spans, cut);
             let (mut messages, mut spans) =
                 compact::rebuild(&self.messages, &self.spans, cut, &block, &pinned);

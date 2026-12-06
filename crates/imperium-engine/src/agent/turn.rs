@@ -44,9 +44,9 @@ impl Agent {
             });
             let mut parts = Vec::new();
             if !rendered.text.is_empty() {
-                parts.push((Category::Attachments, rendered.text));
+                parts.push((Category::Attachments, self.defang_incoming(rendered.text)));
             }
-            parts.push((Category::User, text));
+            parts.push((Category::User, self.defang_incoming(text)));
             let (content, spans) = join_parts(parts);
             self.spans.insert(self.messages.len(), spans);
             self.messages.push(ChatMessage::User {
@@ -268,6 +268,7 @@ impl Agent {
         for message in turn.notices {
             self.emit(SessionEvent::Notice { message });
         }
+        let text = self.defang_incoming(text);
         self.messages.push(ChatMessage::user(text));
         let labelled = !turn.labels.is_empty();
         if labelled {
@@ -455,11 +456,13 @@ impl Agent {
                 parts.push((Category::Manifest, manifest.render()));
             }
         }
-        parts.extend(context.map(|memories| (Category::Memories, memories)));
+        // What is inlined from outside (recalled memories, attached files) and the user's text
+        // may not pose as a scope's summary, stub or index.
+        parts.extend(context.map(|memories| (Category::Memories, self.defang_incoming(memories))));
         if !rendered.text.is_empty() {
-            parts.push((Category::Attachments, rendered.text));
+            parts.push((Category::Attachments, self.defang_incoming(rendered.text)));
         }
-        parts.push((Category::User, user_text));
+        parts.push((Category::User, self.defang_incoming(user_text)));
         let (content, spans) = join_parts(parts);
         self.spans.insert(self.messages.len(), spans);
         self.messages.push(ChatMessage::User {
@@ -860,6 +863,8 @@ impl Agent {
                 )
                 .unwrap_or(output);
                 let output = self.guard_result(call, output, window);
+                // Nothing a tool returns may pose as a scope's summary, stub or index.
+                let output = self.defang_incoming(output);
                 // Only a call that worked counts as opening the directory: not one that was
                 // denied, refused by a hook, or failed.
                 // The arguments the call ran with: a hook may have rewritten them.

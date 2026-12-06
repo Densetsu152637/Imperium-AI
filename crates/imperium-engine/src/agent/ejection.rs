@@ -1,13 +1,47 @@
 //! The agent's side of ejection (see [`crate::scope_eject`]): before each model call, the tool
 //! results of every closed scope that may go are stored whole, summarised and replaced by the
-//! summary block and stubs. With `harness.task_scope` off nothing here runs.
+//! summary block and stubs. With `harness.task_scope` off nothing here runs. Forks and
+//! single-call agents never eject.
 
 use super::*;
 use crate::scope::{ScopeId, ScopeKind, ScopeState};
-use crate::scope_eject::{self, IndexLine, Summary, Verdict};
-use crate::scope_store::{ScopeStore, StoredScope};
+use crate::scope_eject::{self, IndexLine, Lookup, Summary, Verdict};
+use crate::scope_store::{AgentKey, ScopeRef, ScopeStore, StoredScope};
 
 impl Agent {
+    /// The key this agent's scopes are kept and named under: the root agent's are bare, a
+    /// subagent's carry its task id.
+    pub(super) fn scope_agent(&self) -> AgentKey {
+        if self.id == ROOT_AGENT {
+            AgentKey::Root
+        } else {
+            AgentKey::subagent(&self.id)
+        }
+    }
+
+    /// This agent's part of the session's scope store.
+    pub(super) fn scope_store(&self) -> ScopeStore {
+        ScopeStore::at(self.shared.scopes_dir.clone()).for_agent(self.scope_agent())
+    }
+
+    /// Whether a tool result is one this agent's ejection wrote (a stub or a summary block of a
+    /// scope its book ejected). Always false with task scopes off.
+    pub(super) fn already_ejected(&self, content: &str) -> bool {
+        self.scopes.enabled()
+            && scope_eject::is_ejected(content, &self.scope_agent(), self.scopes.ejected())
+    }
+
+    /// `text` taken in from outside, made safe while task scopes are on ([`scope_eject::defang`]).
+    pub(super) fn defang_incoming(&self, text: String) -> String {
+        if !self.scopes.enabled() {
+            return text;
+        }
+        match scope_eject::defang(&text) {
+            std::borrow::Cow::Borrowed(_) => text,
+            std::borrow::Cow::Owned(defanged) => defanged,
+        }
+    }
+
     /// Ejects every closed scope that may go now. A failed summary leaves its scope whole and is
     /// tried again once the conversation has grown; a scope too small to be worth a summary, or
     /// one no available model may read, stays for good.
@@ -39,7 +73,23 @@ impl Agent {
             return;
         }
         let subagent = matches!(scope.kind, ScopeKind::Subagent { .. });
-        let material = scope_eject::material(&self.messages, &tagged, subagent, self.labelled != 0);
+        // In a block of its own, so nothing borrowed here is held across the summary call.
+        let material = {
+            let agent = self.scope_agent();
+            let ejected =
+                |content: &str| scope_eject::is_ejected(content, &agent, self.scopes.ejected());
+            let provided = |name: &str| self.provider_for(name).is_some();
+            scope_eject::material(
+                &self.messages,
+                &tagged,
+                subagent,
+                self.labelled != 0,
+                &Lookup {
+                    ejected: &ejected,
+                    provided: &provided,
+                },
+            )
+        };
         // The summary is written by the agent's own model, when it may read the material.
         let own = self.model.clone();
         let model = match scope_eject::decide(&material, &scope.title, &[&own]) {
@@ -96,7 +146,7 @@ impl Agent {
     ) {
         let mut stored = scope.clone();
         stored.state = ScopeState::Ejected;
-        let store = ScopeStore::at(self.shared.scopes_dir.clone());
+        let store = self.scope_store();
         if let Err(error) = store.put(&StoredScope::new(&stored, material.parts.clone())) {
             self.scopes.hold(scope.id, None);
             self.emit(SessionEvent::Notice {
@@ -109,8 +159,9 @@ impl Agent {
             return;
         }
         let labels = material.labels();
+        let id = ScopeRef::new(store.agent().clone(), scope.id);
         let block = scope_eject::summary_block(&Summary {
-            id: scope.id,
+            id: &id,
             title: &scope.title,
             outcome,
             ejected_tokens: material.tokens(),
@@ -119,15 +170,17 @@ impl Agent {
             text: summary,
             files: &material.files,
         });
-        scope_eject::apply(&mut self.messages, &material.indices, &block, scope.id);
+        scope_eject::apply(&mut self.messages, &material.indices, &block, &id);
         for index in &material.indices {
             self.spans.remove(index);
         }
         self.scopes.set_state(scope.id, ScopeState::Ejected);
         self.scopes.record_index(IndexLine::new(
-            scope.id,
+            id,
             &scope.title,
             outcome,
+            &labels,
+            material.untrusted(),
             &scope_eject::clean_summary(summary),
         ));
         // The prompt changed from the first replaced result: the reported size no longer holds.
@@ -136,12 +189,9 @@ impl Agent {
         self.checkpoint();
     }
 
-    /// The id a restored conversation's new scopes start above: the largest the store holds
-    /// (an orphan an interrupted ejection left included) or the conversation names.
+    /// The id a restored conversation's new scopes start above: the largest this agent's store
+    /// holds (an orphan an interrupted ejection left included).
     pub(super) fn ejected_floor(&self) -> ScopeId {
-        scope_eject::restored_floor(
-            &self.messages,
-            &ScopeStore::at(self.shared.scopes_dir.clone()),
-        )
+        scope_eject::restored_floor(&self.messages, &self.scope_store())
     }
 }

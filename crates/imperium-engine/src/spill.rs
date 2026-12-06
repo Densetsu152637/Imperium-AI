@@ -135,7 +135,10 @@ pub(crate) fn check_budget(
     Ok(())
 }
 
-/// `dir` and the sibling folders that share its budget (a results folder's scope folder).
+/// `dir` and every folder that shares its budget: the sibling [`RESULT_LIKE_DIRS`] (a results
+/// folder's scope folder) and the folder of each agent inside the scope folder, where the scope
+/// files are. The one list both a saved result and a stored scope are checked against, so
+/// neither can leave a folder out.
 pub(crate) fn budget_dirs(dir: &Path) -> Vec<PathBuf> {
     let mut dirs = vec![dir.to_path_buf()];
     for extension in RESULT_LIKE_DIRS {
@@ -144,7 +147,23 @@ pub(crate) fn budget_dirs(dir: &Path) -> Vec<PathBuf> {
             dirs.push(sibling);
         }
     }
+    dirs.extend(subfolders(&dir.with_extension(SCOPES_EXT)));
     dirs
+}
+
+/// The folders directly in `dir`. A link is not one, and a `dir` that is a link has none.
+pub(crate) fn subfolders(dir: &Path) -> Vec<PathBuf> {
+    if is_link(dir) {
+        return Vec::new();
+    }
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        // `DirEntry::file_type` does not follow a link, so a link (or a junction) is not a folder.
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect()
 }
 
 /// How many characters of a result the conversation keeps whole: a sixteenth of the window in
@@ -246,6 +265,13 @@ fn folder_bytes(dir: &Path) -> u64 {
         .into_iter()
         .flatten()
         .flatten()
+        // A `.tmp` is a write in flight or left by a crash, and the next write replaces it.
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_none_or(|name| !name.ends_with(".tmp"))
+        })
         .filter_map(|entry| entry.metadata().ok())
         .filter(std::fs::Metadata::is_file)
         .map(|metadata| std::fs::Metadata::len(&metadata))
