@@ -9,9 +9,9 @@ import { defineConfig, devices } from "@playwright/test";
 const PORT = 4173;
 /** The desktop package: this file is in `e2e/`, and the build and `vite` are one folder up. */
 const ROOT = resolve(import.meta.dirname, "..");
-// check-web.sh has built `dist` already; a bare `pnpm e2e` builds it first.
+// CI's check-web.sh has built `dist` already; anywhere else it is built first, so a stale `dist` is never served.
 const serve = `pnpm exec vite preview --host 127.0.0.1 --port ${PORT} --strictPort`;
-const command = existsSync(resolve(ROOT, "dist", "index.html")) ? serve : `pnpm exec vite build && ${serve}`;
+const command = process.env.CI && existsSync(resolve(ROOT, "dist", "index.html")) ? serve : `pnpm exec vite build && ${serve}`;
 
 export default defineConfig({
   testDir: ".",
@@ -19,6 +19,8 @@ export default defineConfig({
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: 0,
+  // Long enough for a failing `expect` (15 s) to report itself rather than the test timing out.
+  timeout: 60_000,
   expect: { timeout: 15_000 },
   reporter: process.env.CI ? [["list"]] : "list",
   use: { baseURL: `http://127.0.0.1:${PORT}`, trace: "retain-on-failure" },

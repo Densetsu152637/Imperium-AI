@@ -5,8 +5,10 @@
 // daemon does. Result types come from `@imperium/protocol`, so a renamed field fails the
 // typecheck instead of drifting silently.
 
+import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { fileURLToPath } from "node:url";
 
 import type {
   ApprovalListResult,
@@ -37,11 +39,17 @@ export const HANDSHAKE_REQUIRED = -32002;
 export const INTERNAL_ERROR = -32603;
 
 /**
- * The protocol version the fake daemon reports. Pinned by hand: the generated package carries
- * types only. `fake-daemon.test.ts` reads the Rust crate's `PROTOCOL_VERSION` and fails when this
- * drifts from it.
+ * The protocol version the fake daemon reports, read from the Rust crate's `PROTOCOL_VERSION`
+ * when the module loads (the generated package carries types only), so a protocol bump never
+ * needs an edit here.
  */
-export const PROTOCOL = { major: 0, minor: 82 } as const;
+export function readProtocol(): { major: number; minor: number } {
+  const source = readFileSync(fileURLToPath(new URL("../../../crates/imperium-protocol/src/lib.rs", import.meta.url)), "utf8");
+  const block = source.slice(source.indexOf("pub const PROTOCOL_VERSION"));
+  return { major: Number(/major:\s*(\d+)/.exec(block)?.[1]), minor: Number(/minor:\s*(\d+)/.exec(block)?.[1]) };
+}
+
+export const PROTOCOL = readProtocol();
 
 /** What one connection has done so far. */
 export type Connection = { handshaken: boolean };

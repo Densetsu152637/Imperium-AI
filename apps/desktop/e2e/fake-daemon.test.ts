@@ -2,9 +2,7 @@
 // the browser checks prove nothing.
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 
 import { FakeDaemon, HANDSHAKE_REQUIRED, INTERNAL_ERROR, METHOD_NOT_FOUND, PROTOCOL, RpcFailure } from "./fake-daemon.ts";
 
@@ -101,10 +99,6 @@ test("a scripted method answers, a failure keeps its code and data, and any othe
   assert.equal(daemon.calls.length, 4);
 });
 
-test("the protocol version it reports is the crate's", () => {
-  const source = readFileSync(fileURLToPath(new URL("../../../crates/imperium-protocol/src/lib.rs", import.meta.url)), "utf8");
-  const block = source.slice(source.indexOf("pub const PROTOCOL_VERSION"));
-  const major = Number(/major:\s*(\d+)/.exec(block)?.[1]);
-  const minor = Number(/minor:\s*(\d+)/.exec(block)?.[1]);
-  assert.deepEqual(PROTOCOL, { major, minor }, "update PROTOCOL in fake-daemon.ts");
+test("the protocol version it reports was read from the crate", () => {
+  assert.ok(Number.isInteger(PROTOCOL.major) && Number.isInteger(PROTOCOL.minor), JSON.stringify(PROTOCOL));
 });
