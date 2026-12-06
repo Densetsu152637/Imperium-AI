@@ -14,6 +14,8 @@
 //!   `mcp.test`, `mcp.login`, `mcp.logout`): a connector is a command the daemon runs or a URL it
 //!   sends a keychain secret to;
 //! - a plugin's secrets (`plugins.set_secret`, `plugins.delete_secret`);
+//! - the Mods install dialog's install (`mods.install`), whose approval counts as given at a
+//!   prompt and whose trust raises the operating system's own confirmation in the daemon;
 //! - every answer or change that approves, escalates or widens what agents may do: allowing a
 //!   permission request (`session.respond`), answering an agent's questions (`session.answer`),
 //!   approving a request (`approvals.respond`), a session's permission mode (`session.control`
@@ -44,7 +46,7 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, local_endpoint, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 40] = [
+const METHODS: [&str; 41] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
@@ -61,6 +63,7 @@ const METHODS: [&str; 40] = [
     "mcp.logout",
     "plugins.set_secret",
     "plugins.delete_secret",
+    "mods.install",
     "approvals.respond",
     "session.respond",
     "session.answer",
@@ -89,14 +92,15 @@ const METHODS: [&str; 40] = [
 /// How long the daemon may take to answer (it starts the work and answers at once).
 const LIMIT: Duration = Duration::from_secs(60);
 /// How long a confirmed commit, or a push and `gh pr create`, may take: the daemon answers when
-/// they are done.
+/// they are done. A mod install, which fetches the source and can wait on the operating system's
+/// prompt, gets the same.
 const REVIEW_LIMIT: Duration = Duration::from_secs(600);
 
 /// How long `method` may take to answer.
 fn limit(method: &str) -> Duration {
     if matches!(
         method,
-        "session.review_commit" | "session.review_pull_request"
+        "session.review_commit" | "session.review_pull_request" | "mods.install"
     ) {
         REVIEW_LIMIT
     } else {
@@ -192,8 +196,8 @@ pub async fn runtime_user_call<R: Runtime>(
 /// webview names on each call) is the one on this computer's local socket, the only one the app's
 /// own connection reaches. Every own command that acts on the local daemon for the webview checks
 /// it first (`runtime_user_call`, `session_erase`, `plugin_approve`, `auto_merge_enable`,
-/// `browser_control`, `browser_act`), so a session, plugin or pull request named for another
-/// daemon is never acted on here.
+/// `browser_control`, `browser_act`, `mod_load_trusted`), so a session, plugin, pull request or
+/// mod named for another daemon is never acted on here.
 pub(crate) fn attached_daemon_is_local(daemon: &str) -> Result<(), String> {
     let local = local_endpoint()?;
     attached_to_local(daemon, &local.token)
@@ -244,6 +248,7 @@ mod tests {
             ("session_erase.rs", include_str!("session_erase.rs"), 1),
             ("plugin_approval.rs", include_str!("plugin_approval.rs"), 1),
             ("auto_merge.rs", include_str!("auto_merge.rs"), 1),
+            ("mod_frames.rs", include_str!("mod_frames.rs"), 1),
             (
                 "browser_takeover.rs",
                 include_str!("browser_takeover.rs"),
@@ -334,6 +339,7 @@ mod tests {
             "session.queue",
             "session.review_commit",
             "session.review_pull_request",
+            "mods.install",
         ] {
             assert!(allowed(method, &serde_json::json!({})), "{method}");
         }
@@ -367,6 +373,8 @@ mod tests {
             "models.download",
             "plugins.approve",
             "runtime.check_update",
+            "mods.inspect",
+            "mods.load_trusted",
             "",
         ] {
             assert!(!allowed(method, &serde_json::json!({})), "{method}");

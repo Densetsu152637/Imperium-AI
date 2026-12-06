@@ -1,0 +1,95 @@
+// Commands mods add to the command palette (`contributes.commands` in `mod.json`,
+// docs/06-extensibility.md). The daemon checks and lists them (`ModInfo.commands`); the app offers
+// one only while the mod is on and something of it is running that can answer: one of its panels'
+// sandboxed frames, or the mod itself when it runs in the app's own window. Running a command
+// calls the handlers the mod registered for it (`ctx.commands.onRun(id, handler)`): in a frame the
+// app posts the request to the frame, which runs the mod's handler there, so a sandboxed mod's
+// command runs sandboxed. Pure, so it runs under node's test runner (test/modCommands.test.ts).
+
+import type { ModCommand } from "@imperium/protocol";
+
+type Handler = () => void;
+
+/** What the palette needs of a mod. */
+export type CommandMod = { id: string; name: string; commands?: ModCommand[] };
+
+/** A palette entry for a mod's command (the shape of `Command` in commands/registry.ts). */
+export type ModCommandEntry = { id: string; group: "actions"; title: string; subtitle: string; keywords: string[]; run: () => void };
+
+const key = (modId: string, commandId: string) => `${modId}\n${commandId}`;
+
+/** The handlers mods registered, and which mods have something running that can answer. */
+export class ModCommands {
+  private handlers = new Map<string, Set<Handler>>();
+  private live = new Map<string, number>();
+
+  /** Registers `handler` for mod `modId`'s command `commandId`; returns how to remove it. */
+  on(modId: string, commandId: string, handler: Handler): () => void {
+    const name = key(modId, commandId);
+    const set = this.handlers.get(name) ?? new Set<Handler>();
+    set.add(handler);
+    this.handlers.set(name, set);
+    return () => {
+      set.delete(handler);
+      if (set.size === 0 && this.handlers.get(name) === set) this.handlers.delete(name);
+    };
+  }
+
+  /** Marks something of mod `modId` as running (a frame, or the mod in the main window) until the returned call. */
+  attach(modId: string): () => void {
+    this.live.set(modId, (this.live.get(modId) ?? 0) + 1);
+    let attached = true;
+    return () => {
+      if (!attached) return;
+      attached = false;
+      const left = (this.live.get(modId) ?? 1) - 1;
+      if (left > 0) this.live.set(modId, left);
+      else this.live.delete(modId);
+    };
+  }
+
+  isLive(modId: string): boolean {
+    return (this.live.get(modId) ?? 0) > 0;
+  }
+
+  /** Runs every handler registered for the command; a handler that throws is logged, not fatal. Returns how many ran. */
+  run(modId: string, commandId: string): number {
+    const handlers = [...(this.handlers.get(key(modId, commandId)) ?? [])];
+    for (const handler of handlers) {
+      try {
+        handler();
+      } catch (error) {
+        console.warn(`[mod ${modId}] command ${commandId} failed`, error);
+      }
+    }
+    return handlers.length;
+  }
+}
+
+/** The app's one set (each window runs its own copy of the app, and so its own set). */
+export const modCommands = new ModCommands();
+
+/**
+ * The palette entries of mods that are on (`enabled`) and running: each command as
+ * `mod:<mod>:<command>` under Actions, with the mod's name beside it.
+ */
+export function modCommandEntries<M extends CommandMod>(
+  mods: readonly M[],
+  enabled: (mod: M) => boolean,
+  commands: ModCommands = modCommands,
+): ModCommandEntry[] {
+  return mods
+    .filter((mod) => enabled(mod) && commands.isLive(mod.id))
+    .flatMap((mod) =>
+      (mod.commands ?? []).map((command) => ({
+        id: `mod:${mod.id}:${command.id}`,
+        group: "actions" as const,
+        title: command.title,
+        subtitle: mod.name,
+        keywords: ["mod", mod.id],
+        run: () => {
+          commands.run(mod.id, command.id);
+        },
+      })),
+    );
+}
