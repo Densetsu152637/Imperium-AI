@@ -19,7 +19,7 @@ use imperium_protocol::methods::{SESSION_UPDATED, SessionSummary};
 use imperium_protocol::session::{AgentEvent, ROOT_AGENT, SessionEvent, SessionStatus};
 use serde_json::Value;
 
-use super::{CreateError, DaemonState, write_meta};
+use super::{CreateError, DaemonState, same_path, write_meta};
 
 /// How often the daemon looks for sessions idle long enough to archive.
 const IDLE_CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
@@ -292,6 +292,8 @@ impl DaemonState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(id);
+        // `worktrees.cleanup = "on-archive"`: its and its writers' worktrees go.
+        self.clean_worktrees_on_archive(id, &mut summary);
         self.archived_map().insert(id.to_string(), summary.clone());
         // An archived session keeps its journal, not its scratch folder; unarchiving makes a
         // new, empty one.
@@ -301,6 +303,51 @@ impl DaemonState {
         tracing::info!(session = %id, "archived the session");
         self.announce(SESSION_UPDATED, &summary);
         Ok(summary)
+    }
+
+    /// With `worktrees.cleanup = "on-archive"`, removes the worktrees of the session `id` that
+    /// no other session works in, and of its writers: with `worktrees.keep_unmerged`, not those
+    /// that hold uncommitted changes or commits their start commit lacks. What goes is dropped
+    /// from `summary` and the meta file, so unarchiving starts on the environment's folders
+    /// again; what stays is logged. Branches are kept.
+    fn clean_worktrees_on_archive(&self, id: &str, summary: &mut SessionSummary) {
+        let settings = self.worktree_settings().worktrees;
+        if settings.cleanup != imperium_config::WorktreeCleanup::OnArchive {
+            return;
+        }
+        let others = self.worktree_paths_in_use_except(id);
+        let own: Vec<_> = summary
+            .worktrees
+            .iter()
+            .filter(|tree| !others.iter().any(|path| same_path(path, &tree.path)))
+            .cloned()
+            .collect();
+        let mut cleaned = crate::worktrees::remove_unless_unmerged(&own, settings.keep_unmerged);
+        let writers = crate::writers::GitWriterTrees::remove_recorded_unless_unmerged(
+            &self.journal_path(id),
+            settings.keep_unmerged,
+        );
+        cleaned.removed.extend(writers.removed);
+        cleaned.kept.extend(writers.kept);
+        cleaned.failed.extend(writers.failed);
+        if !cleaned.kept.is_empty() || !cleaned.failed.is_empty() {
+            tracing::info!(
+                session = %id,
+                kept = ?cleaned.kept,
+                failed = ?cleaned.failed,
+                "worktrees kept when archiving the session"
+            );
+        }
+        if cleaned.removed.is_empty() {
+            return;
+        }
+        let gone = |path: &str| cleaned.removed.iter().any(|root| same_path(root, path));
+        summary.worktrees.retain(|tree| !gone(&tree.path));
+        let path = self.meta_path(id);
+        if let Some(mut meta) = read_meta(&path) {
+            meta["worktrees"] = serde_json::to_value(&summary.worktrees).unwrap_or(Value::Null);
+            let _ = write_meta(&path, &meta.to_string());
+        }
     }
 
     /// Resumes an archived session and tells every client. Unarchiving a running session

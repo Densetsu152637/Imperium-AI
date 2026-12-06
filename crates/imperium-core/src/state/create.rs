@@ -835,14 +835,16 @@ impl DaemonState {
         // folders only, and not for a read-only mount). Not in an evaluation session: making one
         // runs `git worktree add` (and later `git add -A`) in the host repository, whose filter
         // drivers git would run; its writers share the session's folder instead.
-        let workspace = if remote || options.read_only || eval.is_some() {
+        // With `worktrees.mode = "off"` they share the session's folder as they do outside git.
+        let worktrees_off =
+            self.worktree_settings().worktrees.mode == imperium_config::WorktreeMode::Off;
+        let workspace = if remote || options.read_only || eval.is_some() || worktrees_off {
             workspace
         } else {
-            workspace.with_writer_trees(Arc::new(crate::writers::GitWriterTrees::new(
-                &id,
-                &journal_path,
-                self.worktree_dir_for(options.environment_id.as_deref()),
-            )))
+            workspace.with_writer_trees(Arc::new(
+                crate::writers::GitWriterTrees::new(&id, &journal_path, None)
+                    .with_layout(self.worktree_layout_for(options.environment_id.as_deref(), &id)),
+            ))
         };
         // Remembered sessions on this machine checkpoint their repositories' files before each
         // turn that changes them.
@@ -1191,6 +1193,15 @@ impl DaemonState {
         if !options.worktrees.is_empty() {
             // A resumed session goes back to its worktrees.
             folders = crate::worktrees::apply(&folders, &options.worktrees);
+        } else if options.worktree
+            && self.worktree_settings().worktrees.mode == imperium_config::WorktreeMode::Off
+        {
+            // `worktrees.mode = "off"`: the session shares the environment's folders, as it
+            // does outside git.
+            tracing::info!(
+                environment = %env.id,
+                "worktrees.mode is off: the session shares the environment's folders"
+            );
         } else if options.worktree {
             if env.runtime.is_remote() {
                 return Err(CreateError::Worktree(
@@ -1205,9 +1216,15 @@ impl DaemonState {
                 .worktree_branch
                 .clone()
                 .filter(|branch| !branch.trim().is_empty())
-                .unwrap_or_else(|| format!("imperium/{}", &id[..id.len().min(8)]));
-            let dir = self.worktree_dir_for(Some(&env.id));
-            let (used, made) = crate::worktrees::create(&folders, branch.trim(), dir.as_deref())
+                .unwrap_or_else(|| {
+                    format!(
+                        "{}{}",
+                        self.worktree_settings().worktrees.branch_prefix,
+                        &id[..id.len().min(8)]
+                    )
+                });
+            let layout = self.worktree_layout_for(Some(&env.id), &id);
+            let (used, made) = crate::worktrees::create(&folders, branch.trim(), &layout)
                 .map_err(CreateError::Worktree)?;
             folders = used;
             options.worktrees = made;

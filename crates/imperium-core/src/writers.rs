@@ -61,8 +61,8 @@ struct Tree {
 #[derive(Debug)]
 pub struct GitWriterTrees {
     session: String,
-    /// `sessions.worktree_dir`, when set.
-    dir: Option<PathBuf>,
+    /// Where and from what the writers' worktrees are made.
+    layout: crate::worktrees::Layout,
     /// Where the writers' worktrees are recorded: beside the session's journal.
     registry: PathBuf,
     entries: Mutex<Vec<Entry>>,
@@ -121,6 +121,7 @@ fn session_worktrees(entries: &[Entry]) -> Vec<SessionWorktree> {
                 path: tree.root.clone(),
                 branch: entry.branch.clone(),
                 repo: tree.repo.clone(),
+                base: Some(tree.base.clone()),
             })
         })
         .collect()
@@ -163,10 +164,18 @@ impl GitWriterTrees {
         let entries = load(&registry);
         GitWriterTrees {
             session: session.to_string(),
-            dir,
+            layout: crate::worktrees::Layout::legacy(dir.as_deref()),
             registry,
             entries: Mutex::new(entries),
         }
+    }
+
+    /// The same writers with worktrees made as `layout` says (`[worktrees]` and the
+    /// environment's own folder), in place of [`Self::new`]'s folder.
+    #[must_use]
+    pub fn with_layout(mut self, layout: crate::worktrees::Layout) -> Self {
+        self.layout = layout;
+        self
     }
 
     fn entries(&self) -> std::sync::MutexGuard<'_, Vec<Entry>> {
@@ -233,6 +242,39 @@ impl GitWriterTrees {
         } else if let Err(error) = save_entries(&registry, &entries) {
             tracing::warn!(path = %registry.display(), %error, "could not cut down the writers' worktree record");
         }
+    }
+
+    /// Removes the worktrees of the writers recorded beside `journal` as automatic cleanup does
+    /// ([`crate::worktrees::remove_unless_unmerged`]) and cuts the record down to the worktrees
+    /// still there. What a finished writer left uncommitted is not committed first: with
+    /// `keep_unmerged` that worktree stays, as it holds work.
+    pub fn remove_recorded_unless_unmerged(
+        journal: &Path,
+        keep_unmerged: bool,
+    ) -> crate::worktrees::Cleaned {
+        let registry = registry_path(journal);
+        let mut entries = load(&registry);
+        let mut total = crate::worktrees::Cleaned::default();
+        for entry in &mut entries {
+            let records: Vec<SessionWorktree> = session_worktrees(std::slice::from_ref(entry));
+            let cleaned = crate::worktrees::remove_unless_unmerged(&records, keep_unmerged);
+            entry.trees.retain(|tree| {
+                !cleaned
+                    .removed
+                    .iter()
+                    .any(|root| failure_names_folder(&format!("{root}: removed"), &tree.root))
+            });
+            total.removed.extend(cleaned.removed);
+            total.kept.extend(cleaned.kept);
+            total.failed.extend(cleaned.failed);
+        }
+        entries.retain(|entry| !entry.trees.is_empty());
+        if entries.is_empty() {
+            Self::forget(journal);
+        } else if let Err(error) = save_entries(&registry, &entries) {
+            tracing::warn!(path = %registry.display(), %error, "could not cut down the writers' worktree record");
+        }
+        total
     }
 
     /// Forgets the record beside `journal` (the session was deleted).
@@ -585,10 +627,12 @@ impl WriterTrees for GitWriterTrees {
             }
         }
         let branch = format!(
-            "imperium/{}-{task}",
+            "{}{}-{task}",
+            self.layout.prefix,
             &self.session[..self.session.len().min(8)]
         );
-        let (used, records) = crate::worktrees::create(&shown, &branch, self.dir.as_deref())?;
+        let (used, records) =
+            crate::worktrees::create(&shown, &branch, &self.layout.for_task(task))?;
         if records.is_empty() {
             return Ok(None);
         }

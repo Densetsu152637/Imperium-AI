@@ -591,6 +591,9 @@ fn drop_invalid_app_entries(layers: Vec<Layer>, warnings: &mut Vec<String>) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::{
+        EffectiveWorktreeLocation, WorktreeCleanup, WorktreeLocation, WorktreeMode,
+    };
 
     fn layer(source: Source, text: &str) -> Layer {
         Layer::new(source, text.parse().unwrap())
@@ -1080,6 +1083,114 @@ max_wait_s = 9",
             let error = with_gain(bad).unwrap_err();
             assert!(error.to_string().contains("swap_gain"), "{bad}: {error}");
         }
+    }
+
+    fn worktree_settings(toml: &str) -> Result<Settings, ConfigError> {
+        Config::from_layers([Layer::defaults(), layer(Source::User("u".into()), toml)]).settings()
+    }
+
+    #[test]
+    fn worktree_defaults_keep_the_behaviour_from_before_the_section() {
+        let settings = worktree_settings("").unwrap();
+        let tree = &settings.worktrees;
+        assert_eq!(tree.mode, WorktreeMode::OnRequest);
+        assert_eq!(tree.location, WorktreeLocation::InRepo);
+        assert_eq!(tree.cleanup, WorktreeCleanup::Manual);
+        assert_eq!(tree.branch_prefix, "imperium/");
+        assert_eq!(tree.base, "head");
+        assert!(tree.keep_unmerged);
+        assert_eq!((tree.max_worktrees, tree.max_disk_gb), (20, 50));
+        assert_eq!(
+            tree.effective_location(&settings.sessions),
+            EffectiveWorktreeLocation {
+                location: WorktreeLocation::InRepo,
+                custom_path: String::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_sessions_worktree_dir_alone_is_the_custom_location_with_todays_layout() {
+        let settings = worktree_settings(
+            "[sessions]
+worktree_dir = '/trees/'",
+        )
+        .unwrap();
+        let effective = settings.worktrees.effective_location(&settings.sessions);
+        assert_eq!(effective.location, WorktreeLocation::Custom);
+        assert_eq!(effective.custom_path, "/trees/{repo}/{branch}");
+        // A location chosen on purpose is not replaced.
+        let settings = worktree_settings(
+            "[sessions]
+worktree_dir = '/trees'
+[worktrees]
+location = 'sibling'",
+        )
+        .unwrap();
+        let effective = settings.worktrees.effective_location(&settings.sessions);
+        assert_eq!(effective.location, WorktreeLocation::Sibling);
+        // An empty worktree_dir is no setting.
+        let settings = worktree_settings(
+            "[sessions]
+worktree_dir = ''",
+        )
+        .unwrap();
+        assert_eq!(
+            settings
+                .worktrees
+                .effective_location(&settings.sessions)
+                .location,
+            WorktreeLocation::InRepo
+        );
+    }
+
+    #[test]
+    fn a_bad_branch_prefix_or_custom_path_is_a_load_error() {
+        for prefix in [
+            "-x/", "a b/", "a..b/", "a~/", "a:/", "/a/", ".a/", "a//", "a.lock/", "a@{/",
+        ] {
+            let toml = format!(
+                "[worktrees]
+branch_prefix = '{prefix}'"
+            );
+            let error = worktree_settings(&toml).unwrap_err().to_string();
+            assert!(error.contains("branch_prefix"), "{prefix}: {error}");
+        }
+        for prefix in ["", "imperium/", "team-a/agents/", "wt-"] {
+            let toml = format!(
+                "[worktrees]
+branch_prefix = '{prefix}'"
+            );
+            assert!(worktree_settings(&toml).is_ok(), "{prefix}");
+        }
+        let error = worktree_settings(
+            "[worktrees]
+custom_path = 'trees/{repo}'",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("custom_path"), "{error}");
+        let error = worktree_settings(
+            "[worktrees]
+location = 'custom'",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("custom_path"), "{error}");
+        assert!(
+            worktree_settings(
+                "[worktrees]
+max_worktrees = 0"
+            )
+            .is_err()
+        );
+        assert!(
+            worktree_settings(
+                "[worktrees]
+mode = 'sometimes'"
+            )
+            .is_err()
+        );
     }
 
     #[test]

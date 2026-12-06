@@ -580,6 +580,33 @@ than checked out with them. Removing a session's worktree looks it up in the rep
 inside the session's folder, whose `.git` the session could have rewritten; when a link stands
 at the recorded folder, or between it and its worktree's top, nothing is removed.
 
+**Implemented: the `[worktrees]` settings.** Where worktrees go, what their branches are called
+and made from, when they are removed and how many may exist are settings of the user's own
+configuration (an environment's `.imperium/config.toml` cannot change them; the environment's
+own `worktree_dir` still wins over `location`). The defaults keep the behaviour described above.
+
+| Key | Default | Values |
+| --- | --- | --- |
+| `mode` | `on-request` | `off`: a request for a worktree shares the environment's folders (a writer subagent shares its delegator's); `on-request`: a session asks (`worktree: true`), a writer has `access: "write"`; `per-session`: every new session in an environment with local folders starts on worktrees unless it says `worktree: false` |
+| `location` | `in-repo` | `in-repo` (`<repo>/.worktrees/<branch>`), `data` (`<data>/worktrees/<repo name>-<8 hex>/<branch>`), `sibling` (`<repo>/../<repo name>.worktrees/<branch>`), `custom` (`custom_path`) |
+| `custom_path` | empty | absolute template with `{repo}`, `{branch}`, `{session}`, `{task}` |
+| `branch_prefix` | `imperium/` | a valid start of a git branch name |
+| `base` | `head` | `head`, `default` (`refs/remotes/origin/HEAD`, else `HEAD`) or a ref name |
+| `cleanup` | `manual` | `manual`, `on-archive`, `on-merge` |
+| `keep_unmerged` | `true` | automatic cleanup keeps a worktree with uncommitted changes or commits its start commit lacks |
+| `max_worktrees`, `max_disk_gb` | `20`, `50` | per repository; a new worktree is refused above either |
+
+A set `sessions.worktree_dir` (deprecated, still live) stands in for a `location` left at
+`in-repo` as `custom` with `<worktree_dir>/{repo}/{branch}`, today's layout; clear it to put
+worktrees in the repository again. Each recorded worktree (`worktrees` in `session.list` and
+`session.create`) now also names the commit it started from (`base`), so ahead and behind need no
+guess; older records lack it, and automatic cleanup then treats every commit on the branch as
+unmerged. The `max_worktrees` and `max_disk_gb` limits count the linked worktrees of the
+repository whose branch starts with `branch_prefix`. With `on-archive`, archiving a session
+removes its worktrees (except any another session also works in) and its writers' worktrees, and
+leaves the ones that hold work when `keep_unmerged` is on. `on-merge` is read but acts only once
+sessions can be merged. The worktrees list and the Worktrees pane are planned.
+
 **Implemented: project worktrees by default.** An environment's sessions can also use the git
 worktrees of the repositories its folders are in, with no folders or grants to add: the main
 checkout and every linked worktree, the ones `git worktree list` shows. A folder below the top

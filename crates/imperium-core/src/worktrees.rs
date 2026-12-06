@@ -2,13 +2,148 @@
 //! replaced by a new worktree of that repository on a new branch, so the session's changes stay
 //! apart from the checkout the user works in. Folders outside a repository are used as they are.
 //!
-//! Worktrees go in `<sessions.worktree_dir>/<repo name>/<branch>` when that setting is set, and
-//! otherwise inside the repository in `.worktrees/<branch>`, which is added to the repository's
-//! `.git/info/exclude` so it is never committed. Removing one keeps its branch.
+//! Where they go is a [`Layout`] built from `[worktrees]` (`location`, `base` and the limits)
+//! and an environment's own worktree folder: `<folder>/<repo name>/<branch>` for the latter,
+//! and otherwise inside the repository in `.worktrees/<branch>` (added to the repository's
+//! `.git/info/exclude` so it is never committed), under the data folder, beside the
+//! repository, or at a custom path. Removing one keeps its branch.
 
 use std::path::{Path, PathBuf};
 
+use imperium_config::{Settings, WorktreeLocation};
 use imperium_protocol::methods::SessionWorktree;
+use sha2::{Digest, Sha256};
+
+/// Where a repository's worktrees go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    /// `<repo>/.worktrees/<branch>`, excluded from git.
+    InRepo,
+    /// `<dir>/<repo name>/<branch>`: an environment's own folder.
+    Under(PathBuf),
+    /// `<data>/worktrees/<repo name>-<8 hex of the repository path's hash>/<branch>`.
+    Data(PathBuf),
+    /// `<repo>/../<repo name>.worktrees/<branch>`.
+    Sibling,
+    /// An absolute template with `{repo}`, `{branch}`, `{session}` and `{task}`.
+    Custom(String),
+}
+
+/// How worktrees are made: where, from what, and how many.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Layout {
+    pub place: Place,
+    /// `worktrees.base`: `head`, `default` or a ref name.
+    pub base: String,
+    /// The branch prefix, which also marks the worktrees the daemon made when counting them.
+    pub prefix: String,
+    pub max_worktrees: u32,
+    pub max_disk_bytes: u64,
+    /// The session and writer task a worktree is for, for a custom path's `{session}`/`{task}`.
+    pub session: String,
+    pub task: String,
+}
+
+impl Layout {
+    /// Today's behaviour with the given folder (an environment's or `sessions.worktree_dir`):
+    /// from `HEAD`, no more limits than the defaults.
+    pub fn legacy(dir: Option<&Path>) -> Layout {
+        Layout {
+            place: dir.map_or(Place::InRepo, |dir| Place::Under(dir.to_path_buf())),
+            base: "head".into(),
+            prefix: "imperium/".into(),
+            max_worktrees: 20,
+            max_disk_bytes: 50 << 30,
+            session: String::new(),
+            task: String::new(),
+        }
+    }
+
+    /// The layout `settings` describe. `env_dir` is the environment's own worktree folder, which
+    /// wins over `[worktrees]`; `data_dir` is the daemon's data folder.
+    pub fn from_settings(
+        settings: &Settings,
+        env_dir: Option<PathBuf>,
+        data_dir: &Path,
+        session: &str,
+    ) -> Layout {
+        let tree = &settings.worktrees;
+        let place = match env_dir {
+            Some(dir) => Place::Under(dir),
+            None => {
+                let effective = tree.effective_location(&settings.sessions);
+                match effective.location {
+                    WorktreeLocation::InRepo => Place::InRepo,
+                    WorktreeLocation::Data => Place::Data(data_dir.to_path_buf()),
+                    WorktreeLocation::Sibling => Place::Sibling,
+                    WorktreeLocation::Custom => Place::Custom(effective.custom_path),
+                }
+            }
+        };
+        Layout {
+            place,
+            base: tree.base.clone(),
+            prefix: tree.branch_prefix.clone(),
+            max_worktrees: tree.max_worktrees,
+            max_disk_bytes: u64::from(tree.max_disk_gb) << 30,
+            session: session.to_string(),
+            task: String::new(),
+        }
+    }
+
+    /// The same layout for a writer's task.
+    pub fn for_task(&self, task: &str) -> Layout {
+        Layout {
+            task: task.to_string(),
+            ..self.clone()
+        }
+    }
+
+    /// The folder for `branch`'s worktree of `repo`. Does not make it.
+    fn target(&self, repo: &Path, branch: &str) -> Result<PathBuf, String> {
+        let name = repo
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "repo".into());
+        let folder = folder_name(branch);
+        match &self.place {
+            Place::InRepo => Ok(repo.join(".worktrees").join(folder)),
+            Place::Under(dir) => Ok(dir.join(&name).join(folder)),
+            Place::Data(data) => {
+                let digest = Sha256::digest(plain(repo).as_bytes());
+                let hash: String = digest
+                    .iter()
+                    .take(4)
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                Ok(data
+                    .join("worktrees")
+                    .join(format!("{name}-{hash}"))
+                    .join(folder))
+            }
+            Place::Sibling => {
+                let parent = repo
+                    .parent()
+                    .ok_or_else(|| format!("{} has no parent folder", repo.display()))?;
+                Ok(parent.join(format!("{name}.worktrees")).join(folder))
+            }
+            Place::Custom(template) => {
+                let path = template
+                    .replace("{repo}", &name)
+                    .replace("{branch}", &folder)
+                    .replace("{session}", &folder_name(&self.session))
+                    .replace("{task}", &folder_name(&self.task));
+                if path.contains('{') || path.contains('}') {
+                    return Err(format!(
+                        "worktrees.custom_path {template:?} has a placeholder other than \
+                         {{repo}}, {{branch}}, {{session}} and {{task}}"
+                    ));
+                }
+                Ok(PathBuf::from(path))
+            }
+        }
+    }
+}
 
 /// Runs git in `dir` with nothing from the repository's config able to run (hooks and
 /// fsmonitor off, no network; [`crate::safe_git`]), returning its trimmed output or its error
@@ -86,10 +221,10 @@ fn exclude_worktrees(repo: &Path) -> Result<(), String> {
 pub(crate) fn create(
     folders: &[String],
     branch: &str,
-    worktree_dir: Option<&Path>,
+    layout: &Layout,
 ) -> Result<(Vec<String>, Vec<SessionWorktree>), String> {
-    // Each repository's worktree root, once made.
-    let mut roots: Vec<(PathBuf, String)> = Vec::new();
+    // Each repository's worktree root and start commit, once made.
+    let mut roots: Vec<(PathBuf, String, Option<String>)> = Vec::new();
     let mut records = Vec::new();
     let mut used = Vec::new();
     for folder in folders {
@@ -107,15 +242,15 @@ pub(crate) fn create(
                     .map(Path::to_path_buf)
             })
             .unwrap_or_default();
-        let root = match roots.iter().find(|(known, _)| *known == repo) {
-            Some((_, root)) => root.clone(),
-            None => match make(&repo, branch, worktree_dir) {
-                Ok(root) => {
-                    roots.push((repo.clone(), root.clone()));
-                    root
+        let (root, base) = match roots.iter().find(|(known, _, _)| *known == repo) {
+            Some((_, root, base)) => (root.clone(), base.clone()),
+            None => match make(&repo, branch, layout) {
+                Ok((root, base)) => {
+                    roots.push((repo.clone(), root.clone(), base.clone()));
+                    (root, base)
                 }
                 Err(error) => {
-                    for (repo, root) in &roots {
+                    for (repo, root, _) in &roots {
                         let _ = git(repo, &["worktree", "remove", "--force", root]);
                     }
                     return Err(format!("{folder}: {error}"));
@@ -133,49 +268,188 @@ pub(crate) fn create(
             path,
             branch: branch.to_string(),
             repo: plain(&repo),
+            base,
         });
     }
     Ok((used, records))
 }
-/// Makes the worktree for `repo`, returning its folder.
-fn make(repo: &Path, branch: &str, worktree_dir: Option<&Path>) -> Result<String, String> {
-    let name = repo
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "repo".into());
-    let path = match worktree_dir {
-        Some(dir) => dir.join(&name).join(folder_name(branch)),
-        None => {
-            exclude_worktrees(repo)?;
-            repo.join(".worktrees").join(folder_name(branch))
-        }
+
+/// Whether `repo` is itself a linked worktree (its git folder is not the common one).
+fn is_linked_worktree(repo: &Path) -> bool {
+    let (Ok(dir), Ok(common)) = (
+        git(repo, &["rev-parse", "--absolute-git-dir"]),
+        git(
+            repo,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        ),
+    ) else {
+        return false;
     };
+    match (
+        Path::new(&dir).canonicalize(),
+        Path::new(&common).canonicalize(),
+    ) {
+        (Ok(dir), Ok(common)) => dir != common,
+        _ => dir != common,
+    }
+}
+
+/// The commit a new worktree starts from, per `worktrees.base`: `None` is the repository's
+/// current `HEAD`. A repository that is itself a linked worktree (a delegator's own) always
+/// gives `None`, so a writer starts from where its delegator is.
+fn start_point(repo: &Path, base: &str) -> Result<Option<String>, String> {
+    if base == "head" || base.is_empty() || is_linked_worktree(repo) {
+        return Ok(None);
+    }
+    if base == "default" {
+        // The remote's default branch, else HEAD.
+        let Ok(reference) = git(repo, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]) else {
+            return Ok(None);
+        };
+        return Ok(git(
+            repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{reference}^{{commit}}"),
+            ],
+        )
+        .ok());
+    }
+    git(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{base}^{{commit}}"),
+        ],
+    )
+    .map(Some)
+    .map_err(|_| format!("worktrees.base {base:?} is not a commit of this repository"))
+}
+
+/// Bytes under `root`, not following links, stopping after `limit` entries.
+fn walk_bytes(root: &Path, limit: usize) -> u64 {
+    let mut total = 0;
+    let mut seen = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > limit {
+                return total;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if kind.is_file()
+                && let Ok(meta) = entry.metadata()
+            {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}
+
+/// The linked worktrees of `repo` the daemon made: those on a branch that starts with the
+/// layout's prefix (every linked one when the prefix is empty), as folders.
+fn made_worktrees(repo: &Path, prefix: &str) -> Vec<PathBuf> {
+    let Ok(listed) = git(repo, &["worktree", "list", "--porcelain"]) else {
+        return Vec::new();
+    };
+    let wanted = format!("refs/heads/{prefix}");
+    let mut found = Vec::new();
+    // Blocks are separated by a blank line; the first is the main checkout.
+    for block in listed.split("\n\n").skip(1) {
+        let mut folder = None;
+        let mut branch = "";
+        for line in block.lines() {
+            if let Some(path) = line.strip_prefix("worktree ") {
+                folder = Some(PathBuf::from(path));
+            } else if let Some(name) = line.strip_prefix("branch ") {
+                branch = name;
+            }
+        }
+        if let Some(folder) = folder
+            && (prefix.is_empty() || branch.starts_with(&wanted))
+        {
+            found.push(folder);
+        }
+    }
+    found
+}
+
+/// Refuses a new worktree of `repo` above the layout's limits.
+fn check_limits(repo: &Path, layout: &Layout) -> Result<(), String> {
+    let made = made_worktrees(repo, &layout.prefix);
+    if made.len() >= layout.max_worktrees as usize {
+        return Err(format!(
+            "{} already has {} worktrees made by Imperium (worktrees.max_worktrees = {}); remove \
+             some or raise the limit",
+            repo.display(),
+            made.len(),
+            layout.max_worktrees
+        ));
+    }
+    if !made.is_empty() {
+        let used: u64 = made.iter().map(|tree| walk_bytes(tree, 200_000)).sum();
+        if used >= layout.max_disk_bytes {
+            return Err(format!(
+                "the worktrees of {} take {} MiB (worktrees.max_disk_gb = {} GB); remove some or \
+                 raise the limit",
+                repo.display(),
+                used >> 20,
+                layout.max_disk_bytes >> 30
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Makes the worktree for `repo`, returning its folder and the commit it started from.
+fn make(repo: &Path, branch: &str, layout: &Layout) -> Result<(String, Option<String>), String> {
+    check_limits(repo, layout)?;
+    let path = layout.target(repo, branch)?;
+    if layout.place == Place::InRepo {
+        exclude_worktrees(repo)?;
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let shown = plain(&path);
     check_filters(repo)?;
+    let start = start_point(repo, &layout.base)?;
     // Nothing is checked out by `worktree add` itself: the git it starts for the checkout reads
     // the config under the new worktree's own folder and branch (`includeIf "gitdir:"` and
     // `"onbranch:"`), which the check and the driver listing here, in `repo`, do not see.
-    git(
-        repo,
-        &[
-            "worktree",
-            "add",
-            "--no-checkout",
-            "-b",
-            branch,
-            "--",
-            &shown,
-        ],
-    )?;
+    let mut add = vec![
+        "worktree",
+        "add",
+        "--no-checkout",
+        "-b",
+        branch,
+        "--",
+        &shown,
+    ];
+    if let Some(start) = &start {
+        add.push(start);
+    }
+    git(repo, &add)?;
     if let Err(error) = check_out(Path::new(&shown)) {
         // The branch is kept, as removing a session's worktrees keeps it.
         let _ = git(repo, &["worktree", "remove", "--force", "--", &shown]);
         return Err(error);
     }
-    Ok(shown)
+    let base = git(Path::new(&shown), &["rev-parse", "HEAD"]).ok();
+    Ok((shown, base))
 }
 
 /// Checks out the new worktree `tree`'s branch, after checking its config as git sees it there
@@ -238,6 +512,53 @@ pub(crate) fn registered_root(repo: &Path, path: &Path) -> Result<String, String
         return Err(moved.into());
     }
     Ok(root)
+}
+
+/// Whether the worktree `record` holds work that removing it would lose: uncommitted changes, or
+/// commits its start commit lacks (all of them, when the start commit was not recorded). A
+/// worktree whose folder is gone holds nothing.
+pub(crate) fn holds_work(record: &SessionWorktree) -> bool {
+    let tree = Path::new(&record.path);
+    if !tree.is_dir() {
+        return false;
+    }
+    let dirty = crate::safe_git::run(&mut crate::safe_git::status(tree))
+        .map_or(true, |status| !crate::safe_git::text(&status).is_empty());
+    if dirty {
+        return true;
+    }
+    match &record.base {
+        Some(base) => git(tree, &["rev-list", "--count", &format!("{base}..HEAD")])
+            .map_or(true, |count| count != "0"),
+        None => true,
+    }
+}
+
+/// What automatic cleanup did with a set of worktrees.
+#[derive(Debug, Default)]
+pub struct Cleaned {
+    pub removed: Vec<String>,
+    /// Worktrees kept because they hold work (`worktrees.keep_unmerged`), as `<folder>`.
+    pub kept: Vec<String>,
+    pub failed: Vec<String>,
+}
+
+/// Removes the worktrees `records` name, except, with `keep_unmerged`, those that hold work
+/// ([`holds_work`]). Branches are kept.
+pub(crate) fn remove_unless_unmerged(records: &[SessionWorktree], keep_unmerged: bool) -> Cleaned {
+    let mut cleaned = Cleaned::default();
+    let mut doomed = Vec::new();
+    for record in records {
+        if keep_unmerged && holds_work(record) {
+            cleaned.kept.push(record.path.clone());
+        } else {
+            doomed.push(record.clone());
+        }
+    }
+    let (removed, failed) = remove(&doomed);
+    cleaned.removed = removed;
+    cleaned.failed = failed;
+    cleaned
 }
 
 /// Removes the worktrees `records` name (one per repository, whatever is in them), keeping

@@ -656,7 +656,10 @@ impl Connection {
                 .flatten(),
             (None, None) => self.state.environments().get(crate::environments::HOME_ID),
         };
-        if target.is_some_and(|env| widening_permissions(&env.permissions)) {
+        if target
+            .as_ref()
+            .is_some_and(|env| widening_permissions(&env.permissions))
+        {
             self.user_only_widening(
                 false,
                 "start a session in an environment whose own permissions allow more",
@@ -671,10 +674,19 @@ impl Connection {
                 .check_selectable(&resolved)
                 .map_err(|error| ErrorObject::new(codes::MODEL_UNAVAILABLE, error))?;
         }
+        // With `worktrees.mode = "per-session"`, a session in an environment with local folders
+        // starts on worktrees unless it says `worktree: false`.
+        let per_session = self.state.worktrees_per_session()
+            && params.subfolder.is_none()
+            && !params.read_only.unwrap_or(false)
+            && match &target {
+                Some(env) => !env.folders.is_empty() && !env.runtime.is_remote(),
+                None => params.project_dir.is_some(),
+            };
         // Without a model (and no models.default) the session still starts; it waits for one.
         let options = || SessionOptions {
             may_wait_for_model: true,
-            worktree: params.worktree.unwrap_or(false),
+            worktree: params.worktree.unwrap_or(per_session),
             worktree_branch: params.worktree_branch.clone(),
             subfolder: params.subfolder.clone(),
             read_only: params.read_only.unwrap_or(false),

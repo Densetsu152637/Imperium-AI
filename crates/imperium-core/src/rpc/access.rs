@@ -9,9 +9,9 @@ pub(super) const ACCESS_SETTINGS: &[&str] = &["phone", "api"];
 /// The settings that widen what agents may do without asking: permission modes and the auto
 /// classifier, the isolation tier, the projects whose `.mcp.json` servers start, plugin folders
 /// and the plugins switched off, domains fetched without asking, and the GitHub auto-fix and
-/// auto-merge switches, and the Ratio harness keys. A token holder that is not the user (an agent's command, a mod's page)
-/// changing one would widen its own work, so `config.set` of one passes
-/// [`Connection::user_only_widening`].
+/// auto-merge switches, the Ratio harness keys, and the worktree keys. A token holder that is
+/// not the user (an agent's command, a mod's page) changing one would widen its own work, so
+/// `config.set` of one passes [`Connection::user_only_widening`].
 ///
 /// Both lists are mirrored in the desktop app's `userOnlySettings.ts` and `runtime_call.rs`.
 pub(super) const WIDENING_SETTINGS: &[&str] = &[
@@ -36,6 +36,9 @@ pub(super) const WIDENING_SETTINGS: &[&str] = &[
     "limits",
     // The memory every `auto` cap is a share of: a larger value raises them all.
     "hardware.ram_mb",
+    // Where worktrees are made (a custom path can be anywhere the daemon may write), what they
+    // start from and when they are removed.
+    "worktrees",
 ];
 
 /// Whether `key` is one of `groups` or inside one. Setting keys are matched exactly by the
