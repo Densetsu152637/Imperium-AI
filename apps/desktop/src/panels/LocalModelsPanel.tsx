@@ -29,7 +29,7 @@ import { Notice } from "../components/Notice";
 import { Select } from "../components/Select";
 import { Spinner } from "../components/LoadingState";
 import { Tooltip } from "../components/Tooltip";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { pickFile } from "../daemon/connection";
 import { ModelSetup } from "./ModelSetup";
 import { HOUSE_MODELS, approxSize } from "../models/houseModels";

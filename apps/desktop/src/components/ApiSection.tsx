@@ -12,7 +12,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import type { ApiSetParams, ApiStatus, ApiTokenResult } from "@imperium/protocol";
 
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { userCaller } from "../daemon/userCall";
 import { LoadingState } from "./LoadingState";
 import { Notice } from "./Notice";
