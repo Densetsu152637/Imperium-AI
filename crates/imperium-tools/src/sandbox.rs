@@ -19,7 +19,7 @@ use crate::GrantedPath;
 
 use crate::ToolError;
 use crate::exec::{SPAWNED_MARK, shell};
-use crate::sandbox_landlock;
+use crate::sandbox_landlock::{self, Confinement};
 
 /// What the daemon keeps out of the OS tier's reach: the files and folders that hold its
 /// credentials or its local socket, and the loopback ports it listens on. A command in the OS
@@ -455,10 +455,14 @@ impl Sandbox {
         session_gh: bool,
     ) -> Result<Command, ToolError> {
         self.capped_command_for(roots, grants, command, name, read_only, session_gh, &[])
+            .map(|(process, _)| process)
     }
 
     /// Like [`Sandbox::named_command_for`], with `container_flags` (the resource caps'
-    /// `--memory`, `--pids-limit` and `--cpus`) added to a container-tier command's `run`.
+    /// `--memory`, `--pids-limit` and `--cpus`, and the run's `--cidfile`) added to a
+    /// container-tier command's `run`. The Landlock tier also returns the confinement its hook
+    /// applies, which a cap unit's launcher must apply instead (the hook does not survive the
+    /// launcher).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn capped_command_for(
         &self,
@@ -469,8 +473,8 @@ impl Sandbox {
         read_only: bool,
         session_gh: bool,
         container_flags: &[String],
-    ) -> Result<Command, ToolError> {
-        let mut process = self.unscoped_command(
+    ) -> Result<(Command, Option<Confinement>), ToolError> {
+        let (mut process, confinement) = self.unscoped_command(
             roots,
             grants,
             command,
@@ -488,7 +492,7 @@ impl Sandbox {
                 process.env_remove(name);
             }
         }
-        Ok(process)
+        Ok((process, confinement))
     }
 
     /// The process that runs `command` for a tool call in `workspace`, under the workspace's
@@ -501,7 +505,7 @@ impl Sandbox {
         command: &str,
         name: Option<&str>,
         container_flags: &[String],
-    ) -> Result<Command, ToolError> {
+    ) -> Result<(Command, Option<Confinement>), ToolError> {
         workspace.check_host_processes()?;
         let roots = workspace.command_roots();
         let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
@@ -526,7 +530,7 @@ impl Sandbox {
         read_only: bool,
         session_gh: bool,
         container_flags: &[String],
-    ) -> Result<Command, ToolError> {
+    ) -> Result<(Command, Option<Confinement>), ToolError> {
         let Some(root) = roots.first() else {
             return Err(ToolError::Io("the workspace has no folder".into()));
         };
@@ -540,7 +544,7 @@ impl Sandbox {
                 }
                 let mut process = shell(command);
                 process.current_dir(root);
-                Ok(process)
+                Ok((process, None))
             }
             Sandbox::Os { network } => {
                 let mut writable: Vec<&Path> = if read_only {
@@ -568,12 +572,12 @@ impl Sandbox {
                     *network,
                     gh_masks(session_gh),
                 )
-                .map(mark_as_spawned)
+                .map(|process| (mark_as_spawned(process), None))
             }
             Sandbox::OsLandlock { network } => landlock_command(
                 root, roots, grants, command, *network, read_only, session_gh,
             )
-            .map(mark_as_spawned),
+            .map(|(process, confinement)| (mark_as_spawned(process), Some(confinement))),
             Sandbox::Container {
                 runtime,
                 image,
@@ -589,7 +593,7 @@ impl Sandbox {
                     args.splice(3..3, ["--name".to_string(), name.to_string()]);
                 }
                 process.args(args).env(SPAWNED_MARK, "1");
-                Ok(process)
+                Ok((process, None))
             }
         }
     }
@@ -622,7 +626,7 @@ fn landlock_command(
     network: bool,
     read_only: bool,
     session_gh: bool,
-) -> Result<Command, ToolError> {
+) -> Result<(Command, Confinement), ToolError> {
     let guards = current_guards();
     let mut writable: Vec<PathBuf> = Vec::new();
     let mut readable: Vec<PathBuf> = Vec::new();
@@ -662,7 +666,7 @@ fn landlock_command(
         home: home.as_deref(),
         network,
     };
-    sandbox_landlock::command(&plan, command)
+    sandbox_landlock::confined_command(&plan, command)
 }
 
 /// Why a read-only session cannot run commands under tier 0.

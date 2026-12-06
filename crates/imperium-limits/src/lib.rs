@@ -26,6 +26,7 @@
 #[cfg(target_os = "linux")]
 pub mod cgroup;
 pub mod cli;
+pub mod confine;
 pub mod delegation;
 #[cfg(target_os = "linux")]
 pub mod launcher;
@@ -352,8 +353,52 @@ impl Limits {
         spec: UnitSpec,
         program: impl AsRef<OsStr>,
     ) -> Result<UnitCommand, LimitError> {
+        #[cfg(target_os = "linux")]
+        let (command, prepared) = self.inner.command(spec, program.as_ref(), None)?;
+        #[cfg(not(target_os = "linux"))]
         let (command, prepared) = self.inner.command(spec, program.as_ref())?;
         Ok(UnitCommand { command, prepared })
+    }
+
+    /// Sets the total's caps again (`limits.mode` changed, or the settings did). Running units
+    /// are held to the new caps at once where the mechanism allows it.
+    ///
+    /// # Errors
+    /// When the total's job or cgroup refuses the caps.
+    pub fn set_total(&self, caps: Caps) -> Result<(), LimitError> {
+        self.inner.set_total(caps)?;
+        self.groups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert("total".to_owned(), caps);
+        Ok(())
+    }
+
+    /// Forgets a session's aggregate once the session has ended: what is left in it is stopped
+    /// and its job or cgroup goes away (a cgroup once its last unit has cleaned up).
+    pub fn remove_session(&self, session: &str) {
+        self.inner.remove_session(session);
+        self.groups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&format!("session:{session}"));
+    }
+
+    /// The memory a session's units use now, where the mechanism measures a session as one
+    /// (a cgroup's charge, a job's committed memory); `None` elsewhere or for an unknown session.
+    #[must_use]
+    pub fn session_memory(&self, session: &str) -> Option<u64> {
+        self.inner.session_memory(session)
+    }
+
+    /// The caps a group (`total` or `session:<id>`) was last given.
+    #[must_use]
+    pub fn group_caps(&self, group: &str) -> Option<Caps> {
+        self.groups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(group)
+            .copied()
     }
 }
 
@@ -364,15 +409,22 @@ impl Limits {
     ///
     /// On Linux the unit starts through the launcher, so the command is rebuilt behind it from
     /// its program, arguments, environment changes and working folder; a hook set on `command`
-    /// with `pre_exec` does not carry over, and the caller sets it again on the result.
+    /// with `pre_exec` does not carry over. A Landlock confinement therefore travels as
+    /// `confinement`, which the launcher applies itself after joining the unit; it is Linux
+    /// only, and elsewhere a confinement is refused rather than dropped.
     ///
     /// # Errors
-    /// When the unit's job or cgroup cannot be created.
-    pub fn wrap(&self, spec: UnitSpec, command: Command) -> Result<UnitCommand, LimitError> {
+    /// When the unit's job or cgroup cannot be created, or a confinement is asked for off Linux.
+    pub fn wrap(
+        &self,
+        spec: UnitSpec,
+        command: Command,
+        confinement: Option<&confine::Confinement>,
+    ) -> Result<UnitCommand, LimitError> {
         #[cfg(target_os = "linux")]
         {
             let std = command.as_std();
-            let mut unit = self.command(spec, std.get_program())?;
+            let (mut unit, prepared) = self.inner.command(spec, std.get_program(), confinement)?;
             unit.args(std.get_args());
             for (name, value) in std.get_envs() {
                 match value {
@@ -383,10 +435,19 @@ impl Limits {
             if let Some(dir) = std.get_current_dir() {
                 unit.current_dir(dir);
             }
-            Ok(unit)
+            Ok(UnitCommand {
+                command: unit,
+                prepared,
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {
+            if confinement.is_some() {
+                return Err(LimitError::new(
+                    "confine",
+                    "a Landlock confinement needs Linux",
+                ));
+            }
             let (_, prepared) = self.inner.command(spec, command.as_std().get_program())?;
             Ok(UnitCommand { command, prepared })
         }
@@ -493,6 +554,12 @@ impl Unit {
     #[must_use]
     pub fn usage(&self) -> Usage {
         self.os.usage()
+    }
+
+    /// The names of the processes in the unit now (for a lingering tree's notice).
+    #[must_use]
+    pub fn process_names(&self) -> Vec<String> {
+        self.os.process_names()
     }
 
     /// Caps this unit was given that this host's mechanism does not enforce (the CPU cap on macOS

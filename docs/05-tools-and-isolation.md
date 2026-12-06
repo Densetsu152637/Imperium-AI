@@ -1931,19 +1931,40 @@ the caps of those classes in `[limits]` are resolved and reported but not yet ap
 those spawn sites follow.
 
 - **Commands.** A foreground or background `run_command`, a scheduled command and an
-  environment runtime's client start inside a unit with the `commands` caps (or the
-  environment's own, `limits.environments."<id>".commands.*`), nested under the session's
-  aggregate and the total. A session's units count together against `limits.session.*`. A
-  command a cap stops, and everything it started, is stopped, and the agent is told which cap,
-  its value, the peak and the setting that raises it ("it cannot be raised from here"); a
-  background command's completion notice says the same, and clients get a `resource.limited`
-  notification (protocol 0.83). A foreground command that times out is stopped with its whole
-  tree. Processes a foreground command leaves running stay in its unit, still capped, until the
-  session ends; start anything meant to outlive a command as a background command. In `warn`
-  mode the unit has no cap and a crossing of the memory cap is only reported; with `off` no unit
-  is made. The container tier adds `--memory`, `--memory-swap` and `--pids-limit` (and `--cpus`
-  with a CPU cap) to `docker run`, and a container whose cap does not fit in what its session
-  has left is refused (`refused_start`). If a unit cannot be made, the command does not run.
+  environment runtime's client (`docker exec`, `wsl.exe`, `ssh`) start inside a unit with the
+  `commands` caps (or the environment's own, `limits.environments."<id>".commands.*`), nested
+  under the session's aggregate and the total. A runtime client counts against the session and
+  environment of the workspace that started it; a scheduled command in an environment gets the
+  environment's caps and no session. A session's units count together against
+  `limits.session.*`. A command a cap stops, and everything it started, is stopped, and the
+  agent is told which cap, its value, the peak and the setting that raises it ("it cannot be
+  raised from here"); a background command's completion notice says the same, and clients get a
+  `resource.limited` notification (protocol 0.83), also `near_limit` once a command reaches 80% of
+  its memory cap. A foreground command that times out is stopped with its whole tree. Processes a
+  foreground command leaves running stay in its unit, still capped, until the session ends, and
+  its result names them; start anything meant to outlive a command as a background command. When
+  a session ends its aggregate is removed.
+- **The OS tier.** A bubblewrap or Seatbelt command runs in its unit as any other; the unit's
+  cgroup files are read-only inside the sandbox, so the command cannot raise its own caps. With
+  the Landlock backend the unit's launcher first joins the unit and then applies the command's
+  Landlock ruleset itself before it runs the command, so the command is both capped and confined;
+  a kernel that cannot enforce the ruleset refuses the command, which never runs unconfined.
+- **Warn mode.** No enforced limit is set anywhere: the unit, the session's aggregate and the
+  total have no cap, and a container gets no cap flags. A command past its memory cap, or a
+  session's commands together past the session's, is only reported (`warned`). Switching
+  `limits.mode` applies to the aggregates at once.
+- **Containers.** The container tier adds `--memory`, `--memory-swap` and `--pids-limit` (and
+  `--cpus` with a CPU cap) to `docker run`. A container counts against its session at its cap
+  while it runs: one whose cap does not fit in what its session has left (its commands' use and
+  its other containers' caps) is refused (`refused_start`), and the session's own memory cap is
+  lowered by as much until it ends. Every run writes `--cidfile`; a container whose command timed
+  out, was stopped or hit a cap is removed by that ID (`docker rm -f`), and its share of the
+  session is given back only once it is gone. A rootless runtime that cannot apply the flags
+  (its `info` reports no memory or pids limit support) runs the container without them, the
+  result says "limits not enforced by the container runtime", and the container is polled with
+  `stats` every 10 s instead, as it is in warn mode.
+- If a unit cannot be made, the command does not run (`refused_start`); a program that cannot
+  start reports its own error.
 
 - **Settings.** A `[limits]` section of the user config ([10](10-configuration.md#implemented-settings)).
   Values are `"auto"` or a number of MiB (processes: a number); below 64 MiB, 8 processes or 5%

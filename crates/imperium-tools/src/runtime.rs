@@ -172,17 +172,13 @@ impl Runner for ProcessRunner {
             // A remote runtime's client (`docker exec`, `ssh`) inherits nothing beyond stdio.
             imperium_ipc::close_inherited_on_exec(command.as_std_mut());
             command.args(&spec.args);
-            // A command cap applies to the client process; the runtime's own limits are its
-            // own (the container's, the remote host's).
-            let scope = crate::caps::CapScope::default();
+            // A command cap applies to the client process, counted against the session and
+            // environment of the workspace that asked ([`crate::caps::with_scope`]); the
+            // runtime's own limits are its own (the container's, the remote host's).
+            let scope = crate::caps::current_scope();
             let label = format!("{} {}", spec.program, spec.args.join(" "));
-            let run = crate::caps::RunSpec {
-                class: crate::caps::CapClass::Command,
-                label: &label,
-                scope: &scope,
-                owner: None,
-                hooked: false,
-            };
+            let run =
+                crate::caps::RunSpec::new(crate::caps::CapClass::Command, &label, &scope, None);
             let output = crate::caps::run_capped(command, run, stdin, timeout)
                 .await
                 .map_err(|error| match error {

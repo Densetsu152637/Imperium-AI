@@ -70,21 +70,26 @@ pub(crate) async fn run_command(
     }
     let scope = workspace.cap_scope();
     // The container tier's memory is the container's own, not the unit's: its caps become
-    // `docker run` flags and are counted against the session while it runs.
-    let (container, reservation) = if matches!(workspace.sandbox(), Sandbox::Container { .. }) {
-        caps::container_caps(scope, workspace.owner(), command)?
-    } else {
-        Default::default()
+    // `run` flags and are counted against the session while it runs, and the run's ID file
+    // lets it be removed whenever its client does not end on its own.
+    let container = match workspace.sandbox() {
+        Sandbox::Container { runtime, .. } => Some(caps::container_run(
+            runtime,
+            scope,
+            workspace.owner(),
+            command,
+        )?),
+        _ => None,
     };
-    let process = Sandbox::workspace_command(workspace, command, None, &container.flags)?;
+    let flags = container.as_ref().map_or(&[][..], |run| &run.flags[..]);
+    let unenforced = container.as_ref().is_some_and(|run| run.unenforced);
+    let (process, confinement) = Sandbox::workspace_command(workspace, command, None, flags)?;
     let spec = caps::RunSpec {
-        class: caps::CapClass::Command,
-        label: command,
-        scope,
-        owner: workspace.owner(),
-        hooked: matches!(workspace.sandbox(), Sandbox::OsLandlock { .. }),
+        confinement: confinement.as_ref(),
+        ..caps::RunSpec::new(caps::CapClass::Command, command, scope, workspace.owner())
     };
-    let output = caps::run_with(process, spec, None, timeout, reservation).await?;
+    let output =
+        caps::run_with(process, spec, None, timeout, container.map(|run| run.guard)).await?;
     if let Some(lingering) = output.lingering {
         workspace.processes().keep(lingering);
     }
@@ -102,14 +107,31 @@ pub(crate) async fn run_command(
         tail(&String::from_utf8_lossy(&output.stdout)),
         tail(&String::from_utf8_lossy(&output.stderr)),
     );
-    if output.leftovers > 0 {
-        text.push_str(&format!(
+    if !output.leftovers.is_empty() {
+        text.push_str(&lingering_text(&output.leftovers));
+    }
+    if unenforced {
+        text.push_str(
             "
-{} process(es) it started are still running, still under the command cap; they              are stopped when the session ends. Start anything meant to outlive a command as a              background command.",
-            output.leftovers
-        ));
+limits not enforced by the container runtime (it cannot apply --memory and              --pids-limit here); the container was watched instead.",
+        );
     }
     Ok(text)
+}
+
+/// The line about what a foreground command left running: how many, and their names.
+fn lingering_text(names: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let mut shown: Vec<&str> = names.iter().take(SHOWN).map(String::as_str).collect();
+    if names.len() > SHOWN {
+        shown.push("...");
+    }
+    format!(
+        "
+{} process(es) it started are still running: {}. They stay under the command cap          and are stopped when the session ends; start anything meant to outlive a command as a          background command.",
+        names.len(),
+        crate::caps::clean_label(&shown.join(", "))
+    )
 }
 
 fn tail(text: &str) -> String {
@@ -130,6 +152,25 @@ fn tail(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lingering_line_counts_and_names_what_is_left() {
+        let names: Vec<String> = ["sccache", "node", "a", "b", "c", "d"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let text = lingering_text(&names);
+        assert!(
+            text.starts_with(
+                "
+6 process(es)"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("sccache, node, a, b, c, ..."), "{text}");
+        assert!(!text.contains("  "), "no runs of spaces: {text}");
+        assert!(text.contains("background command"), "{text}");
+    }
 
     #[tokio::test]
     async fn output_and_exit_code_are_reported() {

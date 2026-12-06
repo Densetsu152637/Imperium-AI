@@ -21,7 +21,8 @@ mod writer_trees;
 
 pub use caps::{
     CapClass, CapScope, CapSource, CappedOutput, LimitNotice, Plan, RunSpec,
-    install as install_cap_source, run_capped,
+    groups_changed as cap_groups_changed, install as install_cap_source, run_capped,
+    session_ended as cap_session_ended,
 };
 pub use exec::{SPAWNED_MARK, shell};
 pub use files::HOSTED_UNKNOWN_WINDOW_TOKENS;

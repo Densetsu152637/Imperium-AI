@@ -547,6 +547,7 @@ impl Workspace {
     /// The same workspace with the session and environment its commands' resource caps count
     /// against: the session's aggregate, and the environment's own command cap.
     pub fn with_cap_scope(self, session: Option<String>, environment: Option<String>) -> Self {
+        self.processes.set_session(session.clone());
         Workspace {
             cap_scope: CapScope {
                 session,

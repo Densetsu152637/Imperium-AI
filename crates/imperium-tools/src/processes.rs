@@ -6,7 +6,6 @@
 //! output.
 
 use std::collections::VecDeque;
-use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -50,6 +49,8 @@ struct Table {
     /// What foreground commands left running in their units (still capped); stopped with the
     /// session.
     lingering: Vec<imperium_limits::UnitHandle>,
+    /// The session whose commands these are: its cap aggregate goes when the table does.
+    session: Option<String>,
 }
 
 #[derive(Debug)]
@@ -109,6 +110,9 @@ impl Drop for Table {
         self.lingering
             .iter()
             .for_each(imperium_limits::UnitHandle::stop);
+        if let Some(session) = &self.session {
+            crate::caps::session_ended(session);
+        }
     }
 }
 
@@ -153,22 +157,22 @@ struct KillerInner {
     /// The job holding the command and its descendants; closing it kills them all.
     #[cfg(windows)]
     job: Mutex<Option<win32job::Job>>,
-    /// A container to remove: its runtime and name.
-    container: Option<(String, String)>,
+    /// A container to remove: its runtime and the file its run wrote its ID to.
+    container: Option<(String, std::path::PathBuf)>,
     /// The cap unit the command runs in, when the daemon has caps for commands: stopping it
     /// stops the whole tree, and it knows whether anything of it still runs.
     unit: Option<imperium_limits::UnitHandle>,
 }
 
-/// Runs a short helper program and waits for it, ignoring its output.
-fn quietly(program: &str, args: &[&str]) -> bool {
-    std::process::Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+use crate::caps::quietly;
+
+/// Removes the container whose ID `cidfile` holds, if its run wrote one.
+fn remove_container(runtime: &str, cidfile: &std::path::Path) {
+    let id = std::fs::read_to_string(cidfile).unwrap_or_default();
+    let id = id.trim();
+    if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        quietly(runtime, &["rm", "-f", id]);
+    }
 }
 
 impl Killer {
@@ -176,7 +180,7 @@ impl Killer {
     fn unit(
         unit: imperium_limits::UnitHandle,
         pid: Option<u32>,
-        container: Option<(String, String)>,
+        container: Option<(String, std::path::PathBuf)>,
     ) -> Self {
         Killer(Arc::new(KillerInner {
             pid,
@@ -187,7 +191,7 @@ impl Killer {
         }))
     }
 
-    fn new(child: &tokio::process::Child, container: Option<(String, String)>) -> Self {
+    fn new(child: &tokio::process::Child, container: Option<(String, std::path::PathBuf)>) -> Self {
         #[cfg(windows)]
         let job = child.raw_handle().and_then(|handle| {
             let mut limits = win32job::ExtendedLimitInfo::new();
@@ -209,8 +213,8 @@ impl Killer {
     fn kill(&self) {
         if let Some(unit) = &self.0.unit {
             unit.stop();
-            if let Some((runtime, name)) = &self.0.container {
-                quietly(runtime, &["rm", "-f", name]);
+            if let Some((runtime, cidfile)) = &self.0.container {
+                remove_container(runtime, cidfile);
             }
             return;
         }
@@ -234,8 +238,8 @@ impl Killer {
         if let Some(pid) = self.0.pid {
             quietly("kill", &["-KILL", "--", &format!("-{pid}")]);
         }
-        if let Some((runtime, name)) = &self.0.container {
-            quietly(runtime, &["rm", "-f", name]);
+        if let Some((runtime, cidfile)) = &self.0.container {
+            remove_container(runtime, cidfile);
         }
     }
 
@@ -347,30 +351,32 @@ impl Processes {
         // Unique across sessions and daemons sharing the container runtime.
         let container = container_name(&id);
         let scope = workspace.cap_scope();
-        let (container_caps, reservation) =
-            if matches!(workspace.sandbox(), Sandbox::Container { .. }) {
-                caps::container_caps(scope, workspace.owner(), command)?
-            } else {
-                Default::default()
-            };
-        let process = Sandbox::workspace_command(
-            workspace,
-            command,
-            Some(&container),
-            &container_caps.flags,
-        )?;
-        let spec = caps::RunSpec {
-            class: caps::CapClass::Command,
-            label: command,
-            scope,
-            owner: workspace.owner(),
-            hooked: matches!(workspace.sandbox(), Sandbox::OsLandlock { .. }),
-        };
-        let mut capped = caps::Capped::spawn(process, spec, false, reservation)?;
-        let container = match workspace.sandbox() {
-            Sandbox::Container { runtime, .. } => Some((runtime.clone(), container)),
+        // The container tier: caps as `run` flags, counted against the session while it runs,
+        // and removed by the ID its run writes.
+        let container_run = match workspace.sandbox() {
+            Sandbox::Container { runtime, .. } => Some(caps::container_run(
+                runtime,
+                scope,
+                workspace.owner(),
+                command,
+            )?),
             _ => None,
         };
+        let flags = container_run.as_ref().map_or(&[][..], |run| &run.flags[..]);
+        let (process, confinement) =
+            Sandbox::workspace_command(workspace, command, Some(&container), flags)?;
+        let spec = caps::RunSpec {
+            confinement: confinement.as_ref(),
+            ..caps::RunSpec::new(caps::CapClass::Command, command, scope, workspace.owner())
+        };
+        let container = match (workspace.sandbox(), &container_run) {
+            (Sandbox::Container { runtime, .. }, Some(run)) => {
+                Some((runtime.clone(), run.guard.cidfile().to_owned()))
+            }
+            _ => None,
+        };
+        let mut capped =
+            caps::Capped::spawn(process, spec, false, container_run.map(|run| run.guard))?;
         let killer = match capped.handle() {
             Some(handle) => Killer::unit(handle, capped.id(), container),
             None => match capped.plain() {
@@ -460,6 +466,12 @@ impl Processes {
             notified: false,
         });
         Ok(id)
+    }
+
+    /// Names the session whose commands these are, so its cap aggregate is removed with the
+    /// table.
+    pub(crate) fn set_session(&self, session: Option<String>) {
+        lock(&self.0).session = session;
     }
 
     /// Keeps what a foreground command left running in its unit, to stop it with the session.

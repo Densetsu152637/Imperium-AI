@@ -240,7 +240,12 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         env:
+          # None of the Linux cap tests may skip here: the cgroup subtree, the Landlock and
+          # bubblewrap tiers in a unit, and the container tier's flags and admission (Docker).
           IMPERIUM_REQUIRE_CGROUP: "1"
+          IMPERIUM_REQUIRE_LANDLOCK: "1"
+          IMPERIUM_REQUIRE_OS_SANDBOX: "1"
+          IMPERIUM_REQUIRE_DOCKER: "1"
         run: bash scripts/ci/limits-cgroup.sh cargo test --locked -p imperium-limits -- --nocapture --test-threads=1 2>&1 | tee limits.log
       - name: Cap tests
         if: runner.os != 'Linux'

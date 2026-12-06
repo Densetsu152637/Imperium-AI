@@ -17,6 +17,8 @@ pub enum ResourceAction {
     Stopped,
     /// The unit was not started: it would not have fit its cap or its session's.
     RefusedStart,
+    /// The unit reached 80% of its cap and still runs.
+    NearLimit,
     /// `limits.mode = "warn"`: the unit crossed its cap and nothing was enforced.
     Warned,
 }

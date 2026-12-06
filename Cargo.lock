@@ -2970,6 +2970,7 @@ version = "0.2.0"
 dependencies = [
  "imperium-limits",
  "imperium-tools",
+ "landlock",
  "libc",
  "rustix",
  "serde_json",

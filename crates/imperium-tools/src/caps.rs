@@ -4,17 +4,26 @@
 //! environment runtime's client) starts inside a cap unit from `imperium-limits`: a memory cap, a
 //! process cap and an optional CPU cap for the whole process tree, enforced by the OS where it
 //! can and by a poll where it cannot. The daemon decides the caps and tells the interface; this
-//! module only asks it (a [`CapSource`], installed at start) and reports what a cap did.
+//! module only asks it (a [`CapSource`], installed at start), keeps each session's aggregate in
+//! step with the mode and its containers, and reports what a cap did.
 //!
 //! Without a source (a library user, a test) commands start as they always did, with no unit.
-//! With `limits.mode = "off"` the source has no plan either. In `warn` mode the unit is made
-//! with no cap (so the tree is still stopped as one) and a crossing is only reported.
+//! With `limits.mode = "off"` the source has no plan either. In `warn` mode nothing is enforced
+//! anywhere: the unit is made with no cap (so the tree is still stopped as one), the session's
+//! aggregate has none either, a container gets no flags, and a crossing is only reported.
+//!
+//! A container's memory is the container runtime's, not the unit's: its caps become `run`
+//! flags, it is counted against its session at its cap while it runs (admission against the
+//! session's units and its other containers, and the session's own cap lowered by as much), and
+//! it is removed by the ID in its `--cidfile` whenever its client did not end on its own.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
+pub(crate) use crate::sandbox_landlock::Confinement;
 use imperium_limits::{Caps, Class, Ending, Limit, Limits, Unit, UnitHandle, UnitSpec};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
@@ -26,10 +35,17 @@ use crate::ToolError;
 const DRAIN: Duration = Duration::from_secs(2);
 /// Longest label a notice carries, in characters.
 const LABEL_CHARS: usize = 200;
-/// How often a `warn`-mode unit's use is compared with its cap.
-const WARN_POLL: Duration = Duration::from_millis(500);
+/// How often a unit's use is compared with its caps (`near_limit`, and `warned` in warn mode).
+const WATCH_POLL: Duration = Duration::from_millis(500);
+/// How often a container whose caps are not enforced is polled with `stats`.
+const STATS_POLL: Duration = Duration::from_secs(10);
 /// Longest wait for a stopped unit's main process to end.
 const STOP_WAIT: Duration = Duration::from_secs(10);
+/// Longest wait for a container runtime's `info`.
+const INFO_WAIT: Duration = Duration::from_secs(10);
+/// The share of a cap, in percent, at which `near_limit` is reported.
+const NEAR_PERCENT: u64 = 80;
+const MIB: u64 = 1 << 20;
 
 /// What a command's caps count against: its session's aggregate and its environment's own
 /// command cap.
@@ -37,6 +53,22 @@ const STOP_WAIT: Duration = Duration::from_secs(10);
 pub struct CapScope {
     pub session: Option<String>,
     pub environment: Option<String>,
+}
+
+tokio::task_local! {
+    /// The scope of the remote-runtime calls made inside it ([`with_scope`]): a
+    /// [`crate::Runner`] has no workspace to ask.
+    static SCOPE: CapScope;
+}
+
+/// Runs `future` with `scope` as the cap scope of the runtime clients it starts.
+pub(crate) async fn with_scope<F: std::future::Future>(scope: CapScope, future: F) -> F::Output {
+    SCOPE.scope(scope, future).await
+}
+
+/// The scope [`with_scope`] set, or none.
+pub(crate) fn current_scope() -> CapScope {
+    SCOPE.try_with(Clone::clone).unwrap_or_default()
 }
 
 /// The class of unit a command runs as.
@@ -47,13 +79,13 @@ pub type CapClass = Class;
 pub struct Plan {
     /// The daemon's units.
     pub limits: Arc<Limits>,
-    /// The unit's caps (the session aggregate is set by the source).
+    /// The unit's caps.
     pub caps: Caps,
     /// `warn` mode: nothing is enforced, a crossing is reported.
     pub warn: bool,
-    /// The memory the session aggregate allows in all, when it has a cap: a container's cap is
-    /// counted against it at start, because the container's memory is not in the unit.
-    pub session_memory_bytes: Option<u64>,
+    /// The caps of the unit's session aggregate, when the scope names a session. Applied here,
+    /// lifted in `warn` mode, and lowered by what the session's containers hold.
+    pub session: Option<Caps>,
 }
 
 impl std::fmt::Debug for Plan {
@@ -61,6 +93,7 @@ impl std::fmt::Debug for Plan {
         f.debug_struct("Plan")
             .field("caps", &self.caps)
             .field("warn", &self.warn)
+            .field("session", &self.session)
             .finish_non_exhaustive()
     }
 }
@@ -75,7 +108,7 @@ pub struct LimitNotice {
     pub limit: &'static str,
     pub value: u64,
     pub peak: u64,
-    /// `stopped`, `refused_start` or `warned`.
+    /// `stopped`, `refused_start`, `near_limit` or `warned`.
     pub action: &'static str,
     pub setting: String,
     pub message: String,
@@ -100,18 +133,100 @@ fn source() -> Option<&'static Arc<dyn CapSource>> {
     SOURCE.get()
 }
 
-/// What a container's flags are (`--memory`, `--pids-limit`, `--cpus`), or none when no cap is
-/// enforced (`off` and `warn`, where nothing is set) or no source is installed.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ContainerCaps {
-    pub(crate) flags: Vec<String>,
-    memory_bytes: Option<u64>,
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Memory the containers of each session have reserved (their caps, while they run).
-fn reserved() -> &'static Mutex<HashMap<String, u64>> {
-    static RESERVED: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
-    RESERVED.get_or_init(Mutex::default)
+/// A session's aggregate as this module keeps it.
+struct Group {
+    limits: Arc<Limits>,
+    /// The caps the settings give it.
+    caps: Caps,
+    warn: bool,
+    /// What the session's job or cgroup carries now (`None`: not set yet, or it failed).
+    applied: Option<Caps>,
+    /// Memory the session's running containers hold (their caps).
+    reserved: u64,
+    /// A warn-mode crossing of the session's memory cap was reported.
+    warned: bool,
+}
+
+impl Group {
+    /// The caps the session's job or cgroup should carry: none in `warn` mode, and the memory
+    /// its containers hold taken off its memory cap (their memory is not in it).
+    fn wanted(&self) -> Caps {
+        if self.warn {
+            return Caps::default();
+        }
+        let mut caps = self.caps;
+        caps.memory_bytes = caps
+            .memory_bytes
+            .map(|bytes| bytes.saturating_sub(self.reserved).max(MIB));
+        caps
+    }
+
+    /// Applies [`Group::wanted`] when it changed. A failure leaves it to the next command.
+    fn sync(&mut self, session: &str) {
+        let wanted = self.wanted();
+        if self.applied == Some(wanted) {
+            return;
+        }
+        self.applied = self
+            .limits
+            .set_session(session, wanted)
+            .ok()
+            .map(|()| wanted);
+    }
+}
+
+/// The sessions whose aggregates commands have used.
+fn groups() -> &'static Mutex<HashMap<String, Group>> {
+    static GROUPS: OnceLock<Mutex<HashMap<String, Group>>> = OnceLock::new();
+    GROUPS.get_or_init(Mutex::default)
+}
+
+/// Brings `session`'s aggregate in line with `plan` (its caps and the mode) before a unit of it
+/// starts.
+fn enter(plan: &Plan, session: &str) {
+    let mut table = lock(groups());
+    let group = table.entry(session.to_owned()).or_insert_with(|| Group {
+        limits: Arc::clone(&plan.limits),
+        caps: Caps::default(),
+        warn: plan.warn,
+        applied: None,
+        reserved: 0,
+        warned: false,
+    });
+    if !Arc::ptr_eq(&group.limits, &plan.limits) {
+        group.limits = Arc::clone(&plan.limits);
+        group.applied = None;
+    }
+    group.caps = plan.session.unwrap_or_default();
+    group.warn = plan.warn;
+    group.sync(session);
+}
+
+/// `limits.mode` or the session caps changed while the daemon ran: every session's aggregate
+/// is set again at once (lifted in `warn` mode, restored when it ends), not only at its next
+/// command.
+pub fn groups_changed(warn: bool, session: Caps) {
+    let mut table = lock(groups());
+    for (name, group) in table.iter_mut() {
+        group.warn = warn;
+        group.caps = session;
+        if !warn {
+            group.warned = false;
+        }
+        group.sync(name);
+    }
+}
+
+/// A session ended: its aggregate is forgotten and its job or cgroup removed.
+pub fn session_ended(session: &str) {
+    let group = lock(groups()).remove(session);
+    if let Some(group) = group {
+        group.limits.remove_session(session);
+    }
 }
 
 /// A running container's share of its session's memory, released when it is dropped.
@@ -123,44 +238,274 @@ pub(crate) struct Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        let mut table = reserved().lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(held) = table.get_mut(&self.session) {
-            *held = held.saturating_sub(self.bytes);
-            if *held == 0 {
-                table.remove(&self.session);
-            }
+        let mut table = lock(groups());
+        if let Some(group) = table.get_mut(&self.session) {
+            group.reserved = group.reserved.saturating_sub(self.bytes);
+            group.sync(&self.session);
         }
     }
 }
 
-/// The container tier's flags for a command in `scope`, and the memory reserved for it.
+/// One container run: its `run` flags (the caps, unless they are not enforced, and the
+/// `--cidfile`) and what removes it afterwards.
+#[derive(Debug)]
+pub(crate) struct ContainerRun {
+    pub(crate) flags: Vec<String>,
+    /// The runtime cannot enforce the caps (a rootless runtime without a delegated cgroup): the
+    /// flags were dropped and the container is polled instead.
+    pub(crate) unenforced: bool,
+    pub(crate) guard: ContainerGuard,
+}
+
+/// Removes a container by the ID its run wrote, unless its client ended on its own (`--rm` then
+/// removed it), and only then gives back its session's memory. Dropping it does both, in the
+/// background.
+#[derive(Debug)]
+pub(crate) struct ContainerGuard {
+    runtime: String,
+    cidfile: PathBuf,
+    /// Its client did not end on its own (a timeout, a cap, a stop): remove the container.
+    remove: bool,
+    reservation: Option<Reservation>,
+    poll: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ContainerGuard {
+    /// The file its run writes the container's ID to.
+    pub(crate) fn cidfile(&self) -> &std::path::Path {
+        &self.cidfile
+    }
+
+    /// The client ended on its own: `--rm` removes the container.
+    pub(crate) fn ended_on_its_own(&mut self) {
+        self.remove = false;
+    }
+
+    /// The container's ID, once its run has written it.
+    fn id(cidfile: &std::path::Path) -> Option<String> {
+        let id = std::fs::read_to_string(cidfile).ok()?;
+        let id = id.trim();
+        (!id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric())).then(|| id.to_owned())
+    }
+}
+
+impl Drop for ContainerGuard {
+    fn drop(&mut self) {
+        if let Some(poll) = self.poll.take() {
+            poll.abort();
+        }
+        let runtime = std::mem::take(&mut self.runtime);
+        let cidfile = std::mem::take(&mut self.cidfile);
+        let remove = self.remove;
+        let reservation = self.reservation.take();
+        let clean = move || {
+            if remove && let Some(id) = Self::id(&cidfile) {
+                quietly(&runtime, &["rm", "-f", &id]);
+            }
+            let _ = std::fs::remove_file(&cidfile);
+            // Held until the container is gone.
+            drop(reservation);
+        };
+        // Without a thread nothing is removed, and the memory is given back now.
+        let _ = std::thread::Builder::new()
+            .name("imperium-container-rm".into())
+            .spawn(clean);
+    }
+}
+
+/// Runs a short helper program and waits for it, ignoring its output.
+pub(crate) fn quietly(program: &str, args: &[&str]) -> bool {
+    std::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// A fresh `--cidfile` path: the runtime refuses one that exists.
+fn cidfile() -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    std::env::temp_dir().join(format!(
+        "imperium-cid-{}-{nanos:x}-{serial}",
+        std::process::id()
+    ))
+}
+
+/// Whether a container runtime's `info` (as JSON) says it enforces memory and process caps:
+/// Docker's `MemoryLimit` and `PidsLimit`, Podman's delegated `cgroupControllers`. An answer it
+/// does not give counts as yes.
+fn info_enforces(info: &serde_json::Value) -> bool {
+    let flag = |key: &str| info.get(key).and_then(serde_json::Value::as_bool);
+    if let (Some(memory), Some(pids)) = (flag("MemoryLimit"), flag("PidsLimit")) {
+        return memory && pids;
+    }
+    if let Some(controllers) = info
+        .pointer("/host/cgroupControllers")
+        .and_then(serde_json::Value::as_array)
+    {
+        let has = |name: &str| controllers.iter().any(|item| item.as_str() == Some(name));
+        return has("memory") && has("pids");
+    }
+    true
+}
+
+/// Whether `runtime` enforces `--memory` and `--pids-limit` (a rootless one may not), asked once
+/// per runtime. A runtime that does not answer in time is assumed to, and asked again next time.
+fn runtime_enforces(runtime: &str) -> bool {
+    static KNOWN: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let known = KNOWN.get_or_init(Mutex::default);
+    if let Some(&answer) = lock(known).get(runtime) {
+        return answer;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let program = runtime.to_owned();
+    let asked = std::thread::Builder::new()
+        .name("imperium-runtime-info".into())
+        .spawn(move || {
+            let output = std::process::Command::new(&program)
+                .args(["info", "--format", "{{json .}}"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output();
+            let _ = tx.send(output);
+        });
+    if asked.is_err() {
+        return true;
+    }
+    let answer = match rx.recv_timeout(INFO_WAIT) {
+        Ok(Ok(output)) if output.status.success() => match serde_json::from_slice(&output.stdout) {
+            Ok(info) => info_enforces(&info),
+            Err(_) => true,
+        },
+        // It ran and failed (no daemon, say): the run fails on its own.
+        Ok(_) => true,
+        Err(_) => return true,
+    };
+    lock(known).insert(runtime.to_owned(), answer);
+    answer
+}
+
+/// The container tier's run for a command in `scope` on `runtime`: its flags and its guard.
 ///
 /// # Errors
-/// `refused_start`: the container's cap does not fit in what its session has left.
-pub(crate) fn container_caps(
+/// `refused_start`: the container's cap does not fit in what its session has left (its units'
+/// use and its other containers' caps).
+pub(crate) fn container_run(
+    runtime: &str,
     scope: &CapScope,
     owner: Option<&str>,
     label: &str,
-) -> Result<(ContainerCaps, Option<Reservation>), ToolError> {
+) -> Result<ContainerRun, ToolError> {
+    let cidfile = cidfile();
+    let mut run = ContainerRun {
+        flags: vec![format!("--cidfile={}", cidfile.display())],
+        unenforced: false,
+        guard: ContainerGuard {
+            runtime: runtime.to_owned(),
+            cidfile,
+            remove: true,
+            reservation: None,
+            poll: None,
+        },
+    };
     let Some(source) = source() else {
-        return Ok((ContainerCaps::default(), None));
+        return Ok(run);
     };
     let Some(plan) = source.plan(Class::Command, scope) else {
-        return Ok((ContainerCaps::default(), None));
+        return Ok(run);
     };
-    if plan.warn {
-        return Ok((ContainerCaps::default(), None));
+    let report = Report {
+        source,
+        session: scope.session.clone(),
+        agent: owner.map(str::to_owned),
+        class: "command",
+        label: clean_label(label),
+    };
+    if let Some(session) = &scope.session {
+        enter(&plan, session);
     }
+    let enforced = !plan.warn && runtime_enforces(runtime);
+    if enforced {
+        run.flags.extend(cap_flags(&plan.caps));
+    } else {
+        run.unenforced = !plan.warn;
+        // Warn mode, or caps the runtime cannot hold: the container is polled instead.
+        if let Some(cap) = plan.caps.memory_bytes {
+            run.guard.poll = Some(tokio::spawn(poll_stats(
+                runtime.to_owned(),
+                run.guard.cidfile.clone(),
+                cap,
+                plan.warn,
+                report.clone(),
+            )));
+        }
+    }
+    // Admission (enforced caps only: warn mode refuses nothing).
+    let (Some(session), Some(bytes), true) = (&scope.session, plan.caps.memory_bytes, !plan.warn)
+    else {
+        return Ok(run);
+    };
+    let Some(allowed) = plan.session.and_then(|caps| caps.memory_bytes) else {
+        return Ok(run);
+    };
+    let mut table = lock(groups());
+    let Some(group) = table.get_mut(session) else {
+        return Ok(run);
+    };
+    let used = group.limits.session_memory(session).unwrap_or(0);
+    let held = group.reserved;
+    if used.saturating_add(held).saturating_add(bytes) > allowed {
+        drop(table);
+        let message = format!(
+            "refused_start: the container's memory cap ({}) does not fit in what this session's \
+             memory cap ({}) has left ({} used by its commands, {} held by its other \
+             containers). The caps are the user's settings (limits.commands.memory_mb, \
+             limits.session.memory_mb); they cannot be raised from here.",
+            gib(bytes),
+            gib(allowed),
+            gib(used),
+            gib(held)
+        );
+        report.notice(
+            Limit::SessionMemory,
+            allowed,
+            used.saturating_add(held).saturating_add(bytes),
+            "refused_start",
+            message.clone(),
+        );
+        // Nothing ran: there is no container to remove.
+        run.guard.remove = false;
+        return Err(ToolError::Io(message));
+    }
+    group.reserved = held.saturating_add(bytes);
+    // Its memory is not in the session's units: what they may use shrinks by as much.
+    group.sync(session);
+    drop(table);
+    run.guard.reservation = Some(Reservation {
+        session: session.clone(),
+        bytes,
+    });
+    Ok(run)
+}
+
+/// The `run` flags for `caps`: `--memory` with no swap, `--pids-limit`, `--cpus`.
+fn cap_flags(caps: &Caps) -> Vec<String> {
     let mut flags = Vec::new();
-    if let Some(bytes) = plan.caps.memory_bytes {
+    if let Some(bytes) = caps.memory_bytes {
         // A swap limit equal to the memory limit means no swap.
         flags.push(format!("--memory={bytes}"));
         flags.push(format!("--memory-swap={bytes}"));
     }
-    if let Some(tasks) = plan.caps.tasks.or(plan.caps.processes) {
+    if let Some(tasks) = caps.tasks.or(caps.processes) {
         flags.push(format!("--pids-limit={tasks}"));
     }
-    if let Some(percent) = plan.caps.cpu_percent {
+    if let Some(percent) = caps.cpu_percent {
         // The percentage is of the whole machine; `--cpus` counts cores.
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         flags.push(format!(
@@ -168,52 +513,88 @@ pub(crate) fn container_caps(
             cores as f64 * f64::from(percent) / 100.0
         ));
     }
-    let caps = ContainerCaps {
-        flags,
-        memory_bytes: plan.caps.memory_bytes,
+    flags
+}
+
+/// Bytes from a `stats` memory figure (`12.5MiB`, `1.2GB`, `512kB`).
+fn parse_size(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let split = text
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let number: f64 = number.parse().ok()?;
+    let scale: f64 = match unit.trim() {
+        "B" | "" => 1.0,
+        "KiB" => 1024.0,
+        "MiB" => 1024.0 * 1024.0,
+        "GiB" => 1024.0 * 1024.0 * 1024.0,
+        "TiB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "kB" | "KB" => 1e3,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        "TB" => 1e12,
+        _ => return None,
     };
-    let (Some(session), Some(bytes)) = (&scope.session, caps.memory_bytes) else {
-        return Ok((caps, None));
-    };
-    let Some(allowed) = plan.session_memory_bytes else {
-        return Ok((caps, None));
-    };
-    let mut table = reserved().lock().unwrap_or_else(PoisonError::into_inner);
-    let held = table.get(session).copied().unwrap_or(0);
-    if held.saturating_add(bytes) > allowed {
-        drop(table);
-        let message = format!(
-            "refused_start: the container's memory cap ({}) does not fit in what this session's \
-             memory cap ({}) has left ({} held by its other containers). The caps are the \
-             user's settings (limits.commands.memory_mb, limits.session.memory_mb); they \
-             cannot be raised from here.",
-            gib(bytes),
-            gib(allowed),
-            gib(held)
-        );
-        source.notice(LimitNotice {
-            session_id: Some(session.clone()),
-            agent_id: owner.map(str::to_owned),
-            class: "command",
-            unit: clean_label(label),
-            limit: "session_memory",
-            value: allowed,
-            peak: held.saturating_add(bytes),
-            action: "refused_start",
-            setting: "limits.session.memory_mb".into(),
-            message: message.clone(),
-        });
-        return Err(ToolError::Io(message));
+    Some((number * scale) as u64)
+}
+
+/// Polls a container whose caps are not enforced (`warn` mode, or a runtime that cannot) with
+/// `stats` every 10 s: `near_limit` at 80% of its memory cap and, past it, `warned`.
+async fn poll_stats(runtime: String, cidfile: PathBuf, cap: u64, warn: bool, report: Report) {
+    let mut near = false;
+    loop {
+        tokio::time::sleep(STATS_POLL).await;
+        let Some(id) = ContainerGuard::id(&cidfile) else {
+            continue;
+        };
+        let output = tokio::time::timeout(
+            STATS_POLL,
+            Command::new(&runtime)
+                .args(["stats", "--no-stream", "--format", "{{.MemUsage}}", &id])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        let Ok(Ok(output)) = output else { continue };
+        let text = String::from_utf8_lossy(&output.stdout);
+        let Some(used) = text.split('/').next().and_then(parse_size) else {
+            continue;
+        };
+        if used > cap {
+            let why = if warn {
+                "limits.mode is \"warn\""
+            } else {
+                "the container runtime does not enforce limits"
+            };
+            report.notice(
+                Limit::Memory,
+                cap,
+                used,
+                "warned",
+                format!(
+                    "{}; {why}, so nothing was stopped.",
+                    what(Limit::Memory, cap, used)
+                ),
+            );
+            return;
+        }
+        if !near && used.saturating_mul(100) >= cap.saturating_mul(NEAR_PERCENT) {
+            near = true;
+            report.notice(Limit::Memory, cap, used, "near_limit", near_text(cap, used));
+        }
     }
-    table.insert(session.clone(), held.saturating_add(bytes));
-    drop(table);
-    Ok((
-        caps,
-        Some(Reservation {
-            session: session.clone(),
-            bytes,
-        }),
-    ))
+}
+
+/// The `near_limit` text.
+fn near_text(cap: u64, used: u64) -> String {
+    format!(
+        "near its memory limit: {} of {} in use ({NEAR_PERCENT}% or more)",
+        gib(used),
+        gib(cap)
+    )
 }
 
 /// Memory as `16 GiB` or `512 MiB`.
@@ -221,7 +602,7 @@ fn gib(bytes: u64) -> String {
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
     if bytes >= GIB {
-        if bytes % GIB == 0 {
+        if bytes.is_multiple_of(GIB) {
             format!("{} GiB", bytes / GIB)
         } else {
             format!("{:.1} GiB", bytes as f64 / GIB as f64)
@@ -291,7 +672,7 @@ fn stopped_text(limit: Limit, value: u64, peak: u64, setting: &str) -> String {
 }
 
 /// A label from outside, cleaned and cut for a notice.
-fn clean_label(label: &str) -> String {
+pub(crate) fn clean_label(label: &str) -> String {
     let cleaned = crate::processes::strip_controls(&label.replace(['\n', '\r'], " "));
     let cleaned = imperium_api::mask_keys(&cleaned);
     let cut: String = cleaned.chars().take(LABEL_CHARS).collect();
@@ -307,11 +688,29 @@ pub struct RunSpec<'a> {
     pub scope: &'a CapScope,
     /// The agent whose command it is.
     pub owner: Option<&'a str>,
-    /// The command carries a `pre_exec` hook that must run in the process that becomes the
-    /// command (the Landlock tier restricts itself there). On Linux a unit starts through a
-    /// launcher that cannot carry such a hook, so the command starts with no unit rather than
-    /// unconfined; elsewhere a unit keeps the hook.
-    pub hooked: bool,
+    /// The Landlock tier's confinement. The command carries it as a `pre_exec` hook, which a
+    /// Linux unit's launcher cannot carry: the launcher applies it instead, after joining the
+    /// unit, so the command is both capped and confined.
+    pub(crate) confinement: Option<&'a Confinement>,
+}
+
+impl<'a> RunSpec<'a> {
+    /// A command of `class` with no confinement.
+    #[must_use]
+    pub fn new(
+        class: CapClass,
+        label: &'a str,
+        scope: &'a CapScope,
+        owner: Option<&'a str>,
+    ) -> Self {
+        Self {
+            class,
+            label,
+            scope,
+            owner,
+            confinement: None,
+        }
+    }
 }
 
 /// How a command's main process ended.
@@ -332,8 +731,9 @@ pub(crate) struct Capped {
     pub(crate) stderr: Option<ChildStderr>,
     kind: Kind,
     report: Option<Report>,
-    /// A container's share of its session's memory, held until the command is gone.
-    reservation: Option<Reservation>,
+    /// A container run's guard: it removes the container unless its client ended on its own,
+    /// and holds its share of the session's memory until then.
+    container: Option<ContainerGuard>,
 }
 
 enum Kind {
@@ -373,12 +773,13 @@ impl Capped {
     /// stderr piped) in a unit when the daemon has a plan, else as a plain child.
     ///
     /// # Errors
-    /// When it cannot start, or the unit refuses it (`refused_start`, nothing of it ran).
+    /// When it cannot start (the program's own error, or the Landlock tier's fail-closed one),
+    /// or its unit could not be made (`refused_start`, reported; nothing of it ran).
     pub(crate) fn spawn(
         mut command: Command,
         spec: RunSpec<'_>,
         stdin: bool,
-        reservation: Option<Reservation>,
+        container: Option<ContainerGuard>,
     ) -> Result<Self, ToolError> {
         let plan =
             source().and_then(|source| source.plan(spec.class, spec.scope).map(|p| (source, p)));
@@ -391,6 +792,7 @@ impl Capped {
             // Its own process group, so a stop reaches what it started.
             #[cfg(unix)]
             command.process_group(0);
+            // The Landlock tier's hook is still on the command here.
             let mut child = command
                 .spawn()
                 .map_err(|error| crate::sandbox::spawn_error(&error))?;
@@ -400,7 +802,7 @@ impl Capped {
                 stderr: child.stderr.take(),
                 kind: Kind::Plain(child),
                 report: None,
-                reservation,
+                container,
             });
         };
         let class = spec.class.as_str();
@@ -411,6 +813,9 @@ impl Capped {
             class,
             label: clean_label(spec.label),
         };
+        if let Some(session) = &spec.scope.session {
+            enter(&plan, session);
+        }
         // Warn mode sets no enforced cap anywhere.
         let caps = if plan.warn {
             Caps::default()
@@ -423,7 +828,12 @@ impl Capped {
             session: spec.scope.session.clone(),
             label: report.label.clone(),
         };
+        // Only the unit's own setup is `refused_start`; the program not starting is its own
+        // error.
         let refused = |error: &imperium_limits::LimitError| {
+            if error.stage == "spawn" {
+                return ToolError::Io(format!("could not start the command: {}", error.message));
+            }
             let message =
                 format!("{error}. The command did not run: its resource unit could not be made.");
             report.notice(Limit::Unmeasured, 0, 0, "refused_start", message.clone());
@@ -431,7 +841,7 @@ impl Capped {
         };
         let mut wrapped = plan
             .limits
-            .wrap(unit_spec, command)
+            .wrap(unit_spec, command, spec.confinement)
             .map_err(|error| refused(&error))?;
         // Rebuilt behind the launcher on Linux, which drops this hook: set it again.
         #[cfg(target_os = "linux")]
@@ -441,10 +851,14 @@ impl Capped {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut unit = wrapped.spawn().map_err(|error| refused(&error))?;
-        if plan.warn
-            && let Some(bytes) = plan.caps.memory_bytes
-        {
-            tokio::spawn(warn_when_past(unit.handle(), bytes, report.clone()));
+        // The watcher ends with the unit.
+        if plan.caps.memory_bytes.is_some() || (plan.warn && plan.session.is_some()) {
+            tokio::spawn(watch_unit(
+                unit.handle(),
+                plan.caps.memory_bytes,
+                plan.warn,
+                report.clone(),
+            ));
         }
         Ok(Self {
             stdin: unit.stdin.take(),
@@ -452,7 +866,7 @@ impl Capped {
             stderr: unit.stderr.take(),
             kind: Kind::Unit(unit),
             report: Some(report),
-            reservation,
+            container,
         })
     }
 
@@ -491,7 +905,7 @@ impl Capped {
     /// Waits for the main process to end. A cap that stopped it is reported to the interface
     /// here.
     pub(crate) async fn wait(&mut self) -> Outcome {
-        match &mut self.kind {
+        let outcome = match &mut self.kind {
             Kind::Plain(child) => match child.wait().await {
                 Ok(status) => Outcome::Exited(status.code()),
                 Err(_) => Outcome::Stopped,
@@ -511,7 +925,13 @@ impl Capped {
                     Outcome::Limited(text)
                 }
             },
+        };
+        // A container client that exited with a code ended on its own, and `--rm` removed its
+        // container; one stopped or killed leaves it to the guard.
+        if let (Outcome::Exited(Some(_)), Some(guard)) = (&outcome, &mut self.container) {
+            guard.ended_on_its_own();
         }
+        outcome
     }
 
     /// Stops the command and everything it started, and waits for the main process to end.
@@ -527,45 +947,100 @@ impl Capped {
         }
     }
 
-    /// Processes the main one started that still run (a unit counts them while it lives).
-    pub(crate) fn leftovers(&self) -> u32 {
+    /// The names of the processes the main one started that still run (a unit counts them
+    /// while it lives), at most a few.
+    pub(crate) fn leftovers(&self) -> Vec<String> {
         match &self.kind {
-            Kind::Unit(unit) => unit.usage().processes,
-            Kind::Plain(_) => 0,
+            Kind::Unit(unit) => {
+                let count = unit.usage().processes;
+                if count == 0 {
+                    return Vec::new();
+                }
+                let mut names = unit.process_names();
+                names.truncate(usize::try_from(count).unwrap_or(usize::MAX));
+                // A host that cannot name them still counts them.
+                names.resize_with(usize::try_from(count).unwrap_or(0), || "?".to_owned());
+                names
+            }
+            Kind::Plain(_) => Vec::new(),
         }
     }
 
     /// Lets what the command left running go on in its unit, still capped, until none is left
-    /// or the returned handle stops it.
+    /// or the returned handle stops it. A container's guard waits with it.
     pub(crate) fn linger(self) -> Option<UnitHandle> {
         let Kind::Unit(mut unit) = self.kind else {
             return None;
         };
+        let container = self.container;
         let handle = unit.handle();
-        let reservation = self.reservation;
         tokio::spawn(async move {
             let _ = unit.finished().await;
-            drop(reservation);
+            drop(container);
         });
         Some(handle)
     }
 }
 
-/// Reports once, in `warn` mode, when the unit's memory passes `cap`.
-async fn warn_when_past(handle: UnitHandle, cap: u64, report: Report) {
+/// Watches a unit while it lives: `near_limit` once at 80% of its memory cap; in `warn` mode
+/// also `warned` once past the cap, and once per session past the session's memory cap.
+async fn watch_unit(handle: UnitHandle, cap: Option<u64>, warn: bool, report: Report) {
+    let mut near = false;
+    let mut crossed = false;
     while handle.alive() {
-        tokio::time::sleep(WARN_POLL).await;
+        tokio::time::sleep(WATCH_POLL).await;
         let usage = handle.usage();
-        if usage.memory_bytes > cap || usage.peak_memory_bytes > cap {
+        if let Some(cap) = cap {
             let peak = usage.peak_memory_bytes.max(usage.memory_bytes);
-            let message = format!(
-                "{}; limits.mode is \"warn\", so nothing was stopped.",
-                what(Limit::Memory, cap, peak)
-            );
-            report.notice(Limit::Memory, cap, peak, "warned", message);
-            return;
+            if warn && !crossed && peak > cap {
+                crossed = true;
+                let message = format!(
+                    "{}; limits.mode is \"warn\", so nothing was stopped.",
+                    what(Limit::Memory, cap, peak)
+                );
+                report.notice(Limit::Memory, cap, peak, "warned", message);
+            } else if !near
+                && !crossed
+                && usage.memory_bytes.saturating_mul(100) >= cap.saturating_mul(NEAR_PERCENT)
+            {
+                near = true;
+                report.notice(
+                    Limit::Memory,
+                    cap,
+                    usage.memory_bytes,
+                    "near_limit",
+                    near_text(cap, usage.memory_bytes),
+                );
+            }
+        }
+        if warn && let Some(session) = &report.session {
+            warn_session(session, &report);
         }
     }
+}
+
+/// In `warn` mode, reports once when a session's units together pass its memory cap.
+fn warn_session(session: &str, report: &Report) {
+    let mut table = lock(groups());
+    let Some(group) = table.get_mut(session) else {
+        return;
+    };
+    let (Some(cap), false, true) = (group.caps.memory_bytes, group.warned, group.warn) else {
+        return;
+    };
+    let Some(used) = group.limits.session_memory(session) else {
+        return;
+    };
+    if used <= cap {
+        return;
+    }
+    group.warned = true;
+    drop(table);
+    let message = format!(
+        "{}; limits.mode is \"warn\", so nothing was stopped.",
+        what(Limit::SessionMemory, cap, used)
+    );
+    report.notice(Limit::SessionMemory, cap, used, "warned", message);
 }
 
 /// What a finished command wrote and how it ended.
@@ -577,8 +1052,8 @@ pub struct CappedOutput {
     pub stderr: Vec<u8>,
     /// Set when a cap stopped it: the text for the agent.
     pub limited: Option<String>,
-    /// Processes it started that were still running when it returned.
-    pub leftovers: u32,
+    /// The names of the processes it started that were still running when it returned.
+    pub leftovers: Vec<String>,
     /// The controls of what was left running (it is still in its unit, still capped).
     pub lingering: Option<UnitHandle>,
 }
@@ -640,9 +1115,9 @@ pub(crate) async fn run_with(
     spec: RunSpec<'_>,
     stdin: Option<&[u8]>,
     timeout: Duration,
-    reservation: Option<Reservation>,
+    container: Option<ContainerGuard>,
 ) -> Result<CappedOutput, ToolError> {
-    let mut capped = Capped::spawn(command, spec, stdin.is_some(), reservation)?;
+    let mut capped = Capped::spawn(command, spec, stdin.is_some(), container)?;
     if let (Some(bytes), Some(mut pipe)) = (stdin, capped.stdin.take()) {
         // A command that exits without reading its input is not an error.
         let _ = pipe.write_all(bytes).await;
@@ -653,6 +1128,7 @@ pub(crate) async fn run_with(
     let outcome = match tokio::time::timeout(timeout, capped.wait()).await {
         Ok(outcome) => outcome,
         Err(_) => {
+            // The whole tree, and a container's guard then removes the container.
             capped.kill().await;
             out.task.abort();
             err.task.abort();
@@ -668,7 +1144,11 @@ pub(crate) async fn run_with(
         Outcome::Stopped => (None, None),
     };
     let leftovers = capped.leftovers();
-    let lingering = if leftovers > 0 { capped.linger() } else { None };
+    let lingering = if leftovers.is_empty() {
+        None
+    } else {
+        capped.linger()
+    };
     Ok(CappedOutput {
         code,
         stdout,
@@ -682,6 +1162,84 @@ pub(crate) async fn run_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stats_sizes_read_in_both_unit_systems() {
+        assert_eq!(parse_size("512B"), Some(512));
+        assert_eq!(parse_size("1.5KiB"), Some(1536));
+        assert_eq!(parse_size(" 12MiB "), Some(12 << 20));
+        assert_eq!(parse_size("2GiB"), Some(2 << 30));
+        assert_eq!(parse_size("1.2GB"), Some(1_200_000_000));
+        assert_eq!(parse_size("300kB"), Some(300_000));
+        assert_eq!(parse_size("--"), None);
+        assert_eq!(parse_size("3 parsecs"), None);
+    }
+
+    #[test]
+    fn a_runtime_without_memory_or_pids_limits_does_not_enforce_the_caps() {
+        let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        assert!(info_enforces(&json(
+            r#"{"MemoryLimit":true,"PidsLimit":true}"#
+        )));
+        // Rootless Docker on cgroup v1, or without delegated controllers.
+        assert!(!info_enforces(&json(
+            r#"{"MemoryLimit":false,"PidsLimit":true}"#
+        )));
+        assert!(info_enforces(&json(
+            r#"{"host":{"cgroupControllers":["cpu","memory","pids"]}}"#
+        )));
+        // Rootless Podman with only `cpu` delegated.
+        assert!(!info_enforces(&json(
+            r#"{"host":{"cgroupControllers":["cpu"]}}"#
+        )));
+        assert!(info_enforces(&json("{}")));
+    }
+
+    fn test_limits() -> Arc<Limits> {
+        let config = imperium_limits::Config {
+            #[cfg(target_os = "linux")]
+            launcher: Some(imperium_limits::Launcher {
+                program: "/bin/true".into(),
+                args: Vec::new(),
+            }),
+            ..imperium_limits::Config::default()
+        };
+        Arc::new(Limits::new(config).unwrap())
+    }
+
+    #[test]
+    fn a_session_aggregate_is_lifted_in_warn_mode_and_lowered_by_its_containers() {
+        let mut group = Group {
+            limits: test_limits(),
+            caps: Caps {
+                memory_bytes: Some(1 << 30),
+                tasks: Some(100),
+                ..Caps::default()
+            },
+            warn: false,
+            applied: None,
+            reserved: 256 << 20,
+            warned: false,
+        };
+        assert_eq!(group.wanted().memory_bytes, Some(768 << 20));
+        assert_eq!(group.wanted().tasks, Some(100));
+        group.sync("lowered");
+        assert_eq!(group.applied, Some(group.wanted()));
+        assert_eq!(
+            group.limits.group_caps("session:lowered"),
+            Some(group.wanted())
+        );
+        group.reserved = 2 << 30;
+        assert_eq!(group.wanted().memory_bytes, Some(MIB), "never zero");
+        group.warn = true;
+        assert_eq!(group.wanted(), Caps::default());
+        group.sync("lowered");
+        assert_eq!(
+            group.limits.group_caps("session:lowered"),
+            Some(Caps::default()),
+            "warn mode leaves the session no enforced cap"
+        );
+    }
 
     #[test]
     fn memory_reads_in_gib_and_mib() {
@@ -751,13 +1309,7 @@ mod tests {
     async fn without_a_source_a_command_runs_plain_and_its_output_is_collected() {
         // No source is installed in this crate's tests: the plain path.
         let scope = CapScope::default();
-        let spec = RunSpec {
-            class: CapClass::Command,
-            label: "echo",
-            scope: &scope,
-            owner: None,
-            hooked: false,
-        };
+        let spec = RunSpec::new(CapClass::Command, "echo", &scope, None);
         let command = crate::shell("echo hi");
         let output = run_with(command, spec, None, Duration::from_secs(30), None)
             .await
@@ -765,6 +1317,6 @@ mod tests {
         assert_eq!(output.code, Some(0));
         assert!(String::from_utf8_lossy(&output.stdout).contains("hi"));
         assert!(output.limited.is_none());
-        assert_eq!(output.leftovers, 0);
+        assert!(output.leftovers.is_empty());
     }
 }

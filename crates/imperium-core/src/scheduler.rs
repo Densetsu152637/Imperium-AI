@@ -419,7 +419,8 @@ async fn run(
             },
             None => action.project.clone(),
         };
-        return match run_command(command, &dir, timeout).await {
+        let environment = environment.as_ref().map(|env| env.id.clone());
+        return match run_command(command, &dir, environment, timeout).await {
             Ok((ok, output)) => (ok, output, None),
             Err(error) => (false, error, None),
         };
@@ -454,19 +455,19 @@ async fn run(
 async fn run_command(
     command: &str,
     project: &Path,
+    environment: Option<String>,
     timeout: Duration,
 ) -> Result<(bool, String), String> {
     let mut process = imperium_tools::shell(command);
     process.current_dir(project);
-    // A scheduled command runs under the command caps like an agent's, with no session.
-    let scope = imperium_tools::CapScope::default();
-    let spec = imperium_tools::RunSpec {
-        class: imperium_tools::CapClass::Command,
-        label: command,
-        scope: &scope,
-        owner: None,
-        hooked: false,
+    // A scheduled command runs under the command caps like an agent's, with no session; in an
+    // environment, under the environment's own command cap.
+    let scope = imperium_tools::CapScope {
+        session: None,
+        environment,
     };
+    let spec =
+        imperium_tools::RunSpec::new(imperium_tools::CapClass::Command, command, &scope, None);
     let output = imperium_tools::run_capped(process, spec, None, timeout)
         .await
         .map_err(|error| match error {

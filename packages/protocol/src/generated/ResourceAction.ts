@@ -3,4 +3,4 @@
 /**
  * What happened to the unit.
  */
-export type ResourceAction = "stopped" | "refused_start" | "warned";
+export type ResourceAction = "stopped" | "refused_start" | "near_limit" | "warned";

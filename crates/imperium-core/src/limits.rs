@@ -60,8 +60,6 @@ pub struct LimitsState {
     /// The units' host: every command starts in one of its cap units. `None` when it could not
     /// be set up (then commands start with no unit, as before).
     limits: Option<Arc<Limits>>,
-    /// The sessions whose aggregate caps are set, with the caps they were given.
-    sessions: Mutex<std::collections::HashMap<String, imperium_config::GroupCaps>>,
 }
 
 struct Inner {
@@ -78,6 +76,16 @@ static ANNOUNCE: OnceLock<broadcast::Sender<Notification>> = OnceLock::new();
 /// Connects the notices to the daemon's clients.
 pub(crate) fn connect(announcements: broadcast::Sender<Notification>) {
     let _ = ANNOUNCE.set(announcements);
+}
+
+/// The caps a group (a session's aggregate, the total) carries: none in `warn` mode, which sets
+/// no enforced limit anywhere.
+fn enforced_group_caps(effective: &Effective, caps: &imperium_config::GroupCaps) -> Caps {
+    if effective.mode == LimitMode::Warn {
+        Caps::default()
+    } else {
+        group_caps(caps)
+    }
 }
 
 fn group_caps(caps: &imperium_config::GroupCaps) -> Caps {
@@ -97,7 +105,7 @@ fn make_limits(outcome: &Outcome, effective: &Effective) -> Option<Arc<Limits>> 
         args: vec![std::ffi::OsString::from("limit")],
     });
     let config = Config {
-        total: group_caps(&effective.total),
+        total: enforced_group_caps(effective, &effective.total),
         cgroup_root: match outcome.mechanism {
             Mechanism::Cgroup => outcome.root.clone(),
             _ => None,
@@ -315,7 +323,6 @@ impl LimitsState {
                 files: Self::file_stamps(paths),
             }),
             limits: make_limits(&outcome, &effective),
-            sessions: Mutex::default(),
         });
         let mechanism = state.outcome.mechanism.as_str().to_owned();
         let root = state
@@ -392,6 +399,9 @@ impl LimitsState {
             return;
         }
         let raised = effective.raised_over(&inner.effective);
+        let groups_changed = effective.mode != inner.effective.mode
+            || effective.session != inner.effective.session
+            || effective.total != inner.effective.total;
         inner.effective = effective.clone();
         inner.ram_bytes = ram_bytes;
         write_or_log(
@@ -403,14 +413,32 @@ impl LimitsState {
                     .root
                     .as_ref()
                     .map(|root| root.display().to_string()),
-                effective,
+                effective: effective.clone(),
             },
         );
         self.write_status(&inner);
         drop(inner);
+        if groups_changed {
+            self.apply_groups(&effective);
+        }
         if !raised.is_empty() {
             self.journal("raised", source, raised.join("; "));
         }
+    }
+
+    /// Sets the total and every session's aggregate again: `limits.mode` or their caps
+    /// changed. In `warn` mode they carry no cap; leaving it restores them.
+    fn apply_groups(&self, effective: &Effective) {
+        let Some(limits) = &self.limits else {
+            return;
+        };
+        if let Err(error) = limits.set_total(enforced_group_caps(effective, &effective.total)) {
+            tracing::warn!(%error, "resource caps: the total could not be set");
+        }
+        imperium_tools::cap_groups_changed(
+            effective.mode == LimitMode::Warn,
+            group_caps(&effective.session),
+        );
     }
 
     /// Whether `config.toml` or the app settings file changed since they were last read.
@@ -467,19 +495,6 @@ impl imperium_tools::CapSource for LimitsState {
             // Other classes get their units in later stages.
             _ => return None,
         };
-        if let Some(session) = &scope.session {
-            let mut known = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-            if known.get(session) != Some(&effective.session) {
-                match limits.set_session(session, group_caps(&effective.session)) {
-                    Ok(()) => {
-                        known.insert(session.clone(), effective.session);
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, session, "resource caps: the session's aggregate could not be set");
-                    }
-                }
-            }
-        }
         Some(Plan {
             limits: Arc::clone(limits),
             caps: Caps {
@@ -489,7 +504,12 @@ impl imperium_tools::CapSource for LimitsState {
                 cpu_percent: caps.cpu_percent,
             },
             warn: effective.mode == LimitMode::Warn,
-            session_memory_bytes: Some(effective.session.memory_bytes),
+            // Applied (and lifted in warn mode) by the tools, which also take its containers'
+            // memory off it.
+            session: scope
+                .session
+                .as_ref()
+                .map(|_| group_caps(&effective.session)),
         })
     }
 
@@ -508,6 +528,7 @@ impl imperium_tools::CapSource for LimitsState {
         let action = match notice.action {
             "stopped" => ResourceAction::Stopped,
             "refused_start" => ResourceAction::RefusedStart,
+            "near_limit" => ResourceAction::NearLimit,
             _ => ResourceAction::Warned,
         };
         let params = ResourceLimited {
