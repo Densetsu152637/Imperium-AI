@@ -672,8 +672,20 @@ layout outside it. It also adds, on the same pure rules (`layout/placement.ts`,
   *Project layout* marker, and *Use global layout* removes it. Overrides are stored in the local
   `layout` document as `overrides`, keyed by environment id; an environment without one, or
   whose id is gone, uses the global layout. Sizes, folded panels and detached windows are about
-  the screen and stay global. Settings → *Reset layout* resets the layout that applies. A
-  project layout file in the repository (`.imperium/layout.json`) is not built.
+  the screen and stay global. Settings → *Reset layout* resets the layout that applies.
+- **Repository layout file.** A repository may carry `.imperium/layout.json`, a layout preset in
+  the same format as an export (below: version 1, strict, at most 64 KiB), so everyone who opens
+  the project gets the same arrangement. The desktop reads it through `files.read` from the first
+  folder of a session of the environment (the open session when it belongs to the environment,
+  else its latest), when the connection, the environment or that session changes; it is not
+  watched, and nothing is written to it. A layout applies in this order: the environment's own
+  project layout, then the repository's file, then the global layout. While the file is in use
+  the title bar shows a *Repo layout* marker; changing the panels then makes a project layout of
+  your own from the file's (which then wins), and *Use global layout* removes it. A file that is
+  missing, unreadable or from a session-less environment changes nothing; one that is not a valid
+  preset is ignored, with a *Repo layout ignored* marker whose tooltip gives the reason. Panels
+  of mods that are not installed stay out of sight, as for an import, and nothing is installed or
+  run (`layout/projectFile.ts`, `layout/useRepoLayout.ts`, tested in `test/projectLayoutFile.test.ts`).
 - **Layout presets.** Settings → Panels has *Export…* (the layout that applies now, saved as
   `imperium-layout-<name>.json` through the save dialog) and *Import…* (a file picker). A preset
   is data only:

@@ -27,6 +27,8 @@
 //!   `session.compare`, `session.queue`), confirming a commit or a pull request the rules do not
 //!   already allow (`session.review_commit`, `session.review_pull_request` with `confirmed`), and the
 //!   triggers that run agents' work (`initiative.start`, `schedules.run`, `projects.message`);
+//! - the project layout file, read from the session's folder (`files.roots`, `files.read`: the file
+//!   pane's reads, which the daemon answers only to the user's own process);
 //! - `config.set` of a `phone.…`, `api.…`, `terminal.…` or `runtime.…` setting or of
 //!   `mcp.trusted_projects`, or of one that widens what agents may do (`permissions.…`,
 //!   `isolation.…`, plugin folders and switched-off plugins, `web.allow_domains`, the GitHub
@@ -44,7 +46,7 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, local_endpoint, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 40] = [
+const METHODS: [&str; 42] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
@@ -85,6 +87,8 @@ const METHODS: [&str; 40] = [
     "initiative.start",
     "schedules.run",
     "projects.message",
+    "files.roots",
+    "files.read",
 ];
 /// How long the daemon may take to answer (it starts the work and answers at once).
 const LIMIT: Duration = Duration::from_secs(60);
