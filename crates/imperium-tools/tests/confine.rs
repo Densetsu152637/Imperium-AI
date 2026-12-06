@@ -273,8 +273,9 @@ fn the_launchers_environment_does_not_reach_the_probe_or_its_child() {
         );
         let names = value(report, &format!("{prefix}env.names"));
         for name in names.split(',').filter(|name| !name.is_empty()) {
+            // `PWD` is what bubblewrap itself sets for `--chdir`; nothing from the launcher.
             assert!(
-                ["PATH", "LANG", "TMPDIR"].contains(&name),
+                ["PATH", "LANG", "TMPDIR", "PWD"].contains(&name),
                 "unexpected variable {name} in {names}"
             );
         }
