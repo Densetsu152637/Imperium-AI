@@ -1,0 +1,235 @@
+//! The debugger connection of one browser process, shared by every session in it: Chrome
+//! DevTools Protocol commands go out on the pipe from any task, a reader task hands each answer
+//! to the call that is waiting for it (by command id) and keeps the downloads the browser
+//! reports, and nothing else of what the browser sends is kept.
+//!
+//! A tab is a flattened session on this one connection (`Target.attachToTarget` with
+//! `flatten`), so a command for a tab carries its session id and every session in the process
+//! speaks over the same pipe.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+
+use super::log_tail;
+use crate::cdp::{Pipe, PipeSender};
+
+/// Downloads the browser reported and nobody has taken yet; the oldest go first when a page
+/// floods the connection with them.
+const DOWNLOAD_EVENTS: usize = 200;
+
+/// A call waiting for its answer.
+struct Waiter {
+    method: String,
+    reply: oneshot::Sender<Result<Value, String>>,
+}
+
+#[derive(Default)]
+struct Shared {
+    pending: Mutex<HashMap<u64, Waiter>>,
+    /// `Browser.downloadWillBegin` events, oldest first.
+    downloads: Mutex<Vec<Value>>,
+    /// The browser closed the pipe: nothing it is asked is answered any more, and it can no
+    /// longer be held to refusing downloads.
+    closed: AtomicBool,
+    /// How many sessions (contexts) are using this connection.
+    live: AtomicUsize,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The browser's one debugger connection, over its pipe.
+pub(crate) struct Conn {
+    sender: PipeSender,
+    next_id: AtomicU64,
+    shared: Arc<Shared>,
+    log_path: PathBuf,
+    /// Dropped with the connection, which ends the reader task.
+    _stop: oneshot::Sender<()>,
+}
+
+impl std::fmt::Debug for Conn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Conn").finish_non_exhaustive()
+    }
+}
+
+impl Conn {
+    /// A connection over `pipe`; `log_path` is the browser's output, quoted in errors. Must be
+    /// called inside a Tokio runtime, which runs its reader.
+    pub(crate) fn new(pipe: Pipe, log_path: PathBuf) -> Arc<Self> {
+        let shared = Arc::new(Shared::default());
+        let (stop, stopped) = oneshot::channel();
+        let sender = pipe.sender();
+        tokio::spawn(read_loop(pipe, Arc::clone(&shared), stopped));
+        Arc::new(Conn {
+            sender,
+            next_id: AtomicU64::new(1),
+            shared,
+            log_path,
+            _stop: stop,
+        })
+    }
+
+    pub(crate) fn log_path(&self) -> &Path {
+        &self.log_path
+    }
+
+    /// Whether the browser closed the pipe.
+    pub(crate) fn closed(&self) -> bool {
+        self.shared.closed.load(Ordering::SeqCst)
+    }
+
+    /// The sessions using this connection now.
+    pub(crate) fn live(&self) -> usize {
+        self.shared.live.load(Ordering::SeqCst)
+    }
+
+    /// Counts a session as using this connection until the guard is dropped.
+    pub(crate) fn enter(self: &Arc<Self>) -> LiveGuard {
+        self.shared.live.fetch_add(1, Ordering::SeqCst);
+        LiveGuard {
+            conn: Arc::clone(self),
+        }
+    }
+
+    /// Sends a CDP command, to the page `session` names or to the browser itself, and waits for
+    /// its result for at most `limit`.
+    pub(crate) async fn call(
+        &self,
+        limit: Duration,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        let (id, reply) = self.send(session, method, params, true)?;
+        let Some(reply) = reply else {
+            return Err("the browser closed".into());
+        };
+        match tokio::time::timeout(limit, reply).await {
+            Err(_) => {
+                locked(&self.shared.pending).remove(&id);
+                Err(format!(
+                    "{method} timed out; browser output: {}",
+                    log_tail(&self.log_path)
+                ))
+            }
+            Ok(Err(_)) => Err("the browser closed".into()),
+            Ok(Ok(answer)) => answer,
+        }
+    }
+
+    /// Sends a command whose answer is not wanted (closing a page, ending a context).
+    pub(crate) fn fire(&self, session: Option<&str>, method: &str, params: Value) {
+        let _ = self.send(session, method, params, false);
+    }
+
+    fn send(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        wait: bool,
+    ) -> Result<(u64, Option<oneshot::Receiver<Result<Value, String>>>), String> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let mut message = json!({"id": id, "method": method, "params": params});
+        if let Some(session) = session {
+            message["sessionId"] = json!(session);
+        }
+        let receiver = wait.then(|| {
+            let (reply, receiver) = oneshot::channel();
+            locked(&self.shared.pending).insert(
+                id,
+                Waiter {
+                    method: method.to_string(),
+                    reply,
+                },
+            );
+            receiver
+        });
+        if let Err(error) = self.sender.send(&message) {
+            self.shared.closed.store(true, Ordering::SeqCst);
+            locked(&self.shared.pending).remove(&id);
+            return Err(error);
+        }
+        // A browser that closed after the pipe took the message answers no one.
+        if self.closed() {
+            locked(&self.shared.pending).remove(&id);
+            return Ok((id, None));
+        }
+        Ok((id, receiver))
+    }
+
+    /// The downloads the browser refused since the last look that `mine` accepts; the others
+    /// stay for the session they belong to.
+    pub(crate) fn take_downloads(&self, mine: impl Fn(&Value) -> bool) -> Vec<Value> {
+        let mut downloads = locked(&self.shared.downloads);
+        let (taken, kept): (Vec<Value>, Vec<Value>) = std::mem::take(&mut *downloads)
+            .into_iter()
+            .partition(|params| mine(params));
+        *downloads = kept;
+        taken
+    }
+}
+
+/// A session counted as using a connection.
+#[derive(Debug)]
+pub(crate) struct LiveGuard {
+    conn: Arc<Conn>,
+}
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        self.conn.shared.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Reads the browser's messages: answers go to their callers, downloads are kept. Ends when the
+/// browser closes the pipe or the connection is dropped.
+async fn read_loop(mut pipe: Pipe, shared: Arc<Shared>, mut stopped: oneshot::Receiver<()>) {
+    loop {
+        let frame = tokio::select! {
+            frame = pipe.next() => frame,
+            _ = &mut stopped => break,
+        };
+        let Some(frame) = frame else {
+            tracing::debug!("the browser's debugging pipe closed");
+            break;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&frame) else {
+            continue;
+        };
+        if let Some(id) = value["id"].as_u64() {
+            let waiter = locked(&shared.pending).remove(&id);
+            if let Some(waiter) = waiter {
+                let answer = match value.get("error") {
+                    Some(error) => Err(format!(
+                        "{}: {}",
+                        waiter.method,
+                        error["message"].as_str().unwrap_or("failed")
+                    )),
+                    None => Ok(value["result"].clone()),
+                };
+                let _ = waiter.reply.send(answer);
+            }
+        } else if value["method"] == "Browser.downloadWillBegin" {
+            let mut downloads = locked(&shared.downloads);
+            downloads.push(value["params"].clone());
+            if downloads.len() > DOWNLOAD_EVENTS {
+                downloads.remove(0);
+            }
+        }
+    }
+    shared.closed.store(true, Ordering::SeqCst);
+    let waiting: Vec<Waiter> = locked(&shared.pending).drain().map(|(_, w)| w).collect();
+    for waiter in waiting {
+        let _ = waiter.reply.send(Err("the browser closed".into()));
+    }
+}

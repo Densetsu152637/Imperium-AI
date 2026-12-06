@@ -1,0 +1,860 @@
+//! One session's browser: a browser context of a process (its own cookie jar, or the profile's
+//! default one) and the tabs the session has in it, driven over the process's debugger
+//! connection. After each action a screenshot is taken so the desktop app can mirror the page.
+//!
+//! The debugger is reached only through the pipe the browser inherits (`--remote-debugging-pipe`,
+//! [`crate::launch`]): the browser opens no TCP port, so no other process on the machine can
+//! attach to the signed-in profile and read its cookies. Tabs are listed, opened and closed with
+//! `Target.*` commands, and the active tab is driven through a session of its own on the
+//! connection (`Target.attachToTarget` with `flatten`). Other sessions' tabs in the same
+//! process are never listed, switched to or closed.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use imperium_protocol::methods::BrowserAction;
+use serde_json::{Value, json};
+
+use super::conn::{Conn, LiveGuard};
+use super::host::{ProcessHost, refuse_downloads_in};
+use super::{
+    DOWNLOAD_POLL, LOAD_TIMEOUT, MAX_PENDING_DOWNLOADS, MAX_TABS, MAX_TEXT, PendingDownload,
+    REQUEST_TIMEOUT, TabInfo, View,
+};
+use crate::tabs::{self, Listed, TabRec};
+
+/// A session's browser.
+pub struct Browser {
+    host: Arc<ProcessHost>,
+    conn: Arc<Conn>,
+    /// The browser context this session's tabs are in.
+    context: String,
+    /// The context was made for this session (a cookie jar of its own, ended with it); false
+    /// for the profile's default context, shared with other sessions.
+    isolated: bool,
+    /// The debugger session of the active tab, on the process's connection.
+    session: String,
+    /// Open tabs in the order they were opened; `session` talks to the one labelled `active`.
+    tabs: Vec<TabRec>,
+    active: u32,
+    next_tab: u32,
+    /// Tabs the pages opened themselves, not yet reported to the agent.
+    opened_by_pages: Vec<String>,
+    /// The last URL the browser listed for each open tab (by label), for the approval rules.
+    tab_urls: Vec<(u32, String)>,
+    pending_downloads: Vec<PendingDownload>,
+    /// When a tool last used this browser, for closing it when idle.
+    last_used: Instant,
+    /// The tabs and context are already closed.
+    closed: bool,
+    _live: LiveGuard,
+}
+
+impl std::fmt::Debug for Browser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Browser").finish_non_exhaustive()
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        self.close_now();
+    }
+}
+
+impl Browser {
+    /// A session's browser in `host`: a context of its own when `isolated` (nothing of it is
+    /// kept when it ends), else the profile's default one; with a first blank tab.
+    pub(crate) async fn start(
+        host: Arc<ProcessHost>,
+        isolated: bool,
+        live: LiveGuard,
+    ) -> Result<Self, String> {
+        let conn = Arc::clone(&host.conn);
+        let context = if isolated {
+            let made = conn
+                .call(LOAD_TIMEOUT, None, "Target.createBrowserContext", json!({}))
+                .await
+                .map_err(|error| format!("could not open a browser context: {error}"))?;
+            let id = made["browserContextId"]
+                .as_str()
+                .filter(|id| tabs::is_target_id(id))
+                .ok_or("the browser made a context without a usable id")?
+                .to_string();
+            // A context of its own refuses downloads on its own account.
+            if let Err(error) = refuse_downloads_in(&conn, Some(&id)).await {
+                conn.fire(
+                    None,
+                    "Target.disposeBrowserContext",
+                    json!({"browserContextId": id}),
+                );
+                return Err(error);
+            }
+            id
+        } else {
+            host.default_context.clone()
+        };
+        // Dropped, and so closed, if the first tab cannot be made.
+        let mut browser = Browser::assemble(host, context, isolated, live);
+        browser.create_tab().await?;
+        Ok(browser)
+    }
+
+    /// A browser with no tab yet.
+    pub(crate) fn assemble(
+        host: Arc<ProcessHost>,
+        context: String,
+        isolated: bool,
+        live: LiveGuard,
+    ) -> Self {
+        Browser {
+            conn: Arc::clone(&host.conn),
+            host,
+            context,
+            isolated,
+            session: String::new(),
+            tabs: Vec::new(),
+            active: 0,
+            next_tab: 1,
+            opened_by_pages: Vec::new(),
+            tab_urls: Vec::new(),
+            pending_downloads: Vec::new(),
+            last_used: Instant::now(),
+            closed: false,
+            _live: live,
+        }
+    }
+
+    /// Closes this session's tabs, and its context if it has one of its own; nothing is
+    /// awaited. A context that is ended takes its cookies, storage and cache with it.
+    pub(crate) fn close_now(&mut self) {
+        if std::mem::replace(&mut self.closed, true) || self.conn.closed() {
+            return;
+        }
+        if self.isolated {
+            self.conn.fire(
+                None,
+                "Target.disposeBrowserContext",
+                json!({"browserContextId": self.context}),
+            );
+        } else {
+            for tab in &self.tabs {
+                self.conn
+                    .fire(None, "Target.closeTarget", json!({"targetId": tab.target}));
+            }
+        }
+        self.tabs.clear();
+    }
+
+    /// Whether the start-up warm-up ran: the browser opened its throwaway page.
+    pub fn warmed(&self) -> bool {
+        self.host.warmed
+    }
+
+    /// Notes that a tool is using this browser now.
+    pub fn touch(&mut self) {
+        self.last_used = Instant::now();
+    }
+
+    /// When a tool last used this browser.
+    pub fn last_used(&self) -> Instant {
+        self.last_used
+    }
+
+    /// Whether this browser's cookies are its own (a context made for the session).
+    pub fn isolated(&self) -> bool {
+        self.isolated
+    }
+
+    /// The process's id, for the tests that look at what the operating system sees.
+    #[doc(hidden)]
+    pub fn process_id(&self) -> Option<u32> {
+        self.host.process_id()
+    }
+
+    async fn bring_to_front(&mut self, limit: Duration) -> Result<(), String> {
+        match self
+            .call_within(limit, "Page.bringToFront", json!({}))
+            .await
+        {
+            Err(error) if !error.starts_with("Page.bringToFront: ") => Err(error),
+            Err(error) => {
+                tracing::debug!(%error, "the browser refused to bring its page to the front");
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+        }
+    }
+
+    /// Sends a CDP command to the active tab and waits for its result, skipping events in
+    /// between.
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.call_within(LOAD_TIMEOUT, method, params).await
+    }
+
+    /// `call`, giving up when the browser is silent for `limit`.
+    async fn call_within(
+        &mut self,
+        limit: Duration,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        self.conn
+            .call(limit, Some(self.session.as_str()), method, params)
+            .await
+    }
+
+    /// Evaluates a JavaScript expression and returns its value.
+    async fn evaluate(&mut self, expression: &str) -> Result<Value, String> {
+        self.evaluate_as(expression, false).await
+    }
+
+    /// `evaluate`, where `gesture` makes the script count as something the user did, as a click
+    /// does: a link that opens a new window is then allowed to, where a script alone would be
+    /// blocked as a pop-up. The number of tabs stays bounded either way.
+    async fn evaluate_as(&mut self, expression: &str, gesture: bool) -> Result<Value, String> {
+        let result = self
+            .call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": expression,
+                    "returnByValue": true,
+                    "awaitPromise": true,
+                    "userGesture": gesture,
+                }),
+            )
+            .await?;
+        if let Some(exception) = result.get("exceptionDetails") {
+            return Err(format!(
+                "the page script failed: {}",
+                exception["exception"]["description"]
+                    .as_str()
+                    .unwrap_or("error")
+            ));
+        }
+        Ok(result["result"]["value"].clone())
+    }
+
+    async fn wait_until_loaded(&mut self) -> Result<(), String> {
+        let deadline = Instant::now() + LOAD_TIMEOUT;
+        while Instant::now() < deadline {
+            if self.evaluate("document.readyState").await?.as_str() == Some("complete") {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        Err("the page did not finish loading".into())
+    }
+
+    /// The current URL, title, and a screenshot.
+    pub async fn view(&mut self) -> Result<View, String> {
+        let info = self
+            .evaluate("JSON.stringify([location.href, document.title])")
+            .await?;
+        let [url, title]: [String; 2] =
+            serde_json::from_str(info.as_str().unwrap_or("[\"\",\"\"]"))
+                .map_err(|error| error.to_string())?;
+        let shot = self
+            .call(
+                "Page.captureScreenshot",
+                json!({"format": "jpeg", "quality": 60}),
+            )
+            .await?;
+        // Best effort: the tab list is a courtesy next to the page itself.
+        let listed = self.sync_tabs().await.unwrap_or_default();
+        let tabs = self.tab_infos(&listed, &url, &title);
+        Ok(View {
+            url,
+            title,
+            screenshot: shot["data"].as_str().unwrap_or_default().to_string(),
+            tab: self.active.to_string(),
+            tabs,
+        })
+    }
+
+    /// Opens `url` in the active tab, or in a new tab (which becomes the active one) with
+    /// `new_tab`; returns the page's text.
+    pub async fn open(&mut self, url: &str, new_tab: bool) -> Result<String, String> {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(format!("{url} is not an http or https URL"));
+        }
+        if new_tab {
+            // Pages that opened tabs of their own count towards the limit.
+            self.sync_tabs().await?;
+            self.create_tab().await?;
+        }
+        self.navigate(url).await?;
+        self.wait_until_loaded().await?;
+        self.read().await
+    }
+
+    async fn navigate(&mut self, url: &str) -> Result<(), String> {
+        let result = self.call("Page.navigate", json!({"url": url})).await?;
+        if let Some(error) = result["errorText"].as_str() {
+            return Err(format!("could not open {url}: {error}"));
+        }
+        Ok(())
+    }
+
+    // ---- Tabs ----
+
+    /// The pages of `infos` (a `Target.getTargets` list) that belong to this session. A context
+    /// of its own holds only the session's pages, popups included. In the profile's default
+    /// context, which other sessions use too, a page is the session's if it is one of its tabs
+    /// or was opened, directly or through other such pages, by one; the pages the browser
+    /// opened by itself are nobody's.
+    fn mine(&self, infos: &Value) -> Value {
+        let all = infos.as_array().cloned().unwrap_or_default();
+        let in_context = |info: &Value| {
+            self.context.is_empty()
+                || info["browserContextId"]
+                    .as_str()
+                    .is_none_or(|context| context == self.context)
+        };
+        let id = |info: &Value| info["targetId"].as_str().map(str::to_string);
+        let mut kept: Vec<Value> = Vec::new();
+        if self.isolated {
+            kept = all.into_iter().filter(|info| in_context(info)).collect();
+        } else {
+            let mut own: Vec<String> = self.tabs.iter().map(|tab| tab.target.clone()).collect();
+            // A page opened by a page of ours is ours; its own popups, found next, too.
+            loop {
+                let before = own.len();
+                for info in &all {
+                    let Some(page) = id(info) else { continue };
+                    let opener = info["openerId"].as_str().unwrap_or_default();
+                    if in_context(info) && !own.contains(&page) && own.iter().any(|o| o == opener) {
+                        own.push(page);
+                    }
+                }
+                if own.len() == before {
+                    break;
+                }
+            }
+            for info in all {
+                if in_context(&info) && id(&info).is_some_and(|page| own.contains(&page)) {
+                    kept.push(info);
+                }
+            }
+        }
+        Value::Array(kept)
+    }
+
+    /// The page targets the browser lists, in its order.
+    async fn list_targets(&mut self) -> Result<Vec<Listed>, String> {
+        let reply = self
+            .conn
+            .call(REQUEST_TIMEOUT, None, "Target.getTargets", json!({}))
+            .await?;
+        Ok(tabs::listed(&self.mine(&reply["targetInfos"])))
+    }
+
+    /// Brings the tab list in line with what the browser has: tabs a page closed are dropped,
+    /// tabs a page opened (a link to a new window) are added up to [`MAX_TABS`] and the rest
+    /// closed, and if the active tab is gone another becomes the active one (a blank one if
+    /// none is left). Returns what the browser listed.
+    async fn sync_tabs(&mut self) -> Result<Vec<Listed>, String> {
+        let listed = self.list_targets().await?;
+        let changes = tabs::reconcile(&mut self.tabs, &mut self.next_tab, &listed, MAX_TABS);
+        self.tab_urls = self
+            .tabs
+            .iter()
+            .filter_map(|rec| {
+                let page = listed.iter().find(|page| page.id == rec.target)?;
+                Some((rec.label, page.url.clone()))
+            })
+            .collect();
+        for target in &changes.excess {
+            self.close_target(target).await;
+        }
+        for (label, target) in &changes.opened {
+            let url = listed
+                .iter()
+                .find(|tab| tab.id == *target)
+                .map(|tab| tab.url.as_str())
+                .unwrap_or_default();
+            self.opened_by_pages.push(format!(
+                "a page opened tab {label} ({}); switch to it with browser_switch to see it",
+                tabs::one_line(url, 120)
+            ));
+            if self.opened_by_pages.len() > 10 {
+                self.opened_by_pages.remove(0);
+            }
+        }
+        if !self.tabs.iter().any(|tab| tab.label == self.active) {
+            match self.tabs.first().map(|tab| tab.label) {
+                Some(label) => self.attach(label).await?,
+                None => {
+                    self.create_tab().await?;
+                }
+            }
+        }
+        Ok(listed)
+    }
+
+    fn tab_infos(&self, listed: &[Listed], url: &str, title: &str) -> Vec<TabInfo> {
+        self.tabs
+            .iter()
+            .map(|rec| {
+                let active = rec.label == self.active;
+                let found = listed.iter().find(|tab| tab.id == rec.target);
+                TabInfo {
+                    id: rec.label.to_string(),
+                    url: if active {
+                        url.to_string()
+                    } else {
+                        found.map(|tab| tab.url.clone()).unwrap_or_default()
+                    },
+                    title: if active {
+                        title.to_string()
+                    } else {
+                        found.map(|tab| tab.title.clone()).unwrap_or_default()
+                    },
+                    active,
+                }
+            })
+            .collect()
+    }
+
+    /// Every open tab with its URL and title.
+    pub async fn tabs(&mut self) -> Result<Vec<TabInfo>, String> {
+        let listed = self.sync_tabs().await?;
+        let (url, title) = listed
+            .iter()
+            .find(|tab| {
+                self.tabs
+                    .iter()
+                    .any(|rec| rec.label == self.active && rec.target == tab.id)
+            })
+            .map(|tab| (tab.url.clone(), tab.title.clone()))
+            .unwrap_or_default();
+        Ok(self.tab_infos(&listed, &url, &title))
+    }
+
+    /// The label a tab id names, if such a tab is open.
+    fn label_of(&self, id: &str) -> Result<u32, String> {
+        id.trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|label| self.tabs.iter().any(|tab| tab.label == *label))
+            .ok_or_else(|| {
+                let open: Vec<String> = self.tabs.iter().map(|tab| tab.label.to_string()).collect();
+                format!(
+                    "there is no tab {id:?}; the open tabs are {}",
+                    open.join(", ")
+                )
+            })
+    }
+
+    /// Opens a blank tab and makes it the active one.
+    async fn create_tab(&mut self) -> Result<u32, String> {
+        if self.tabs.len() >= MAX_TABS {
+            return Err(format!(
+                "{MAX_TABS} tabs are open, the most allowed; close one first"
+            ));
+        }
+        let mut params = json!({"url": "about:blank"});
+        if self.isolated {
+            params["browserContextId"] = json!(self.context);
+        }
+        let created = self
+            .conn
+            .call(LOAD_TIMEOUT, None, "Target.createTarget", params)
+            .await?;
+        let id = created["targetId"]
+            .as_str()
+            .filter(|id| tabs::is_target_id(id))
+            .ok_or("the browser opened a tab without a usable id")?
+            .to_string();
+        let label = self.next_tab;
+        self.next_tab += 1;
+        self.tabs.push(TabRec { label, target: id });
+        self.attach(label).await?;
+        Ok(label)
+    }
+
+    /// Attaches to a tab and makes it the active one.
+    async fn attach(&mut self, label: u32) -> Result<(), String> {
+        self.attach_within(label, LOAD_TIMEOUT, true).await
+    }
+
+    /// `attach`, with `limit` for each answer, bringing the tab to the front with `front`.
+    async fn attach_within(
+        &mut self,
+        label: u32,
+        limit: Duration,
+        front: bool,
+    ) -> Result<(), String> {
+        let target = self
+            .tabs
+            .iter()
+            .find(|tab| tab.label == label)
+            .map(|tab| tab.target.clone())
+            .ok_or("that tab is not open")?;
+        let attached = self
+            .conn
+            .call(
+                limit,
+                None,
+                "Target.attachToTarget",
+                json!({"targetId": target, "flatten": true}),
+            )
+            .await
+            .map_err(|error| format!("could not connect to the tab: {error}"))?;
+        let session = attached["sessionId"]
+            .as_str()
+            .filter(|session| !session.is_empty())
+            .ok_or("the browser attached to the tab without a session")?
+            .to_string();
+        let previous = std::mem::replace(&mut self.session, session);
+        self.active = label;
+        if !previous.is_empty() && previous != self.session {
+            // Its events are of no use any more; a tab already closed has no session to end.
+            let _ = self
+                .conn
+                .call(
+                    REQUEST_TIMEOUT,
+                    None,
+                    "Target.detachFromTarget",
+                    json!({"sessionId": previous}),
+                )
+                .await;
+        }
+        self.call_within(limit, "Page.enable", json!({})).await?;
+        if front {
+            // A tab in the background draws no frames, so a screenshot of it would wait forever.
+            self.bring_to_front(Duration::from_secs(5)).await?;
+        }
+        Ok(())
+    }
+
+    /// Makes an open tab the active one.
+    pub async fn switch_tab(&mut self, id: &str) -> Result<(), String> {
+        self.sync_tabs().await?;
+        let label = self.label_of(id)?;
+        if label != self.active {
+            self.attach(label).await?;
+            // A page still loading (a window a page just opened) is waited for, within limits.
+            let _ = self.wait_until_loaded().await;
+        }
+        Ok(())
+    }
+
+    /// Closes a tab; the last one cannot be closed. If it was the active one, the tab before it
+    /// (or the first) becomes the active one.
+    pub async fn close_tab(&mut self, id: &str) -> Result<(), String> {
+        self.sync_tabs().await?;
+        let label = self.label_of(id)?;
+        if self.tabs.len() == 1 {
+            return Err("the last tab cannot be closed; open another page in it instead".into());
+        }
+        let position = self
+            .tabs
+            .iter()
+            .position(|tab| tab.label == label)
+            .ok_or("that tab is not open")?;
+        let rec = self.tabs.remove(position);
+        self.close_target(&rec.target).await;
+        if label == self.active {
+            let next = self.tabs[position.saturating_sub(1).min(self.tabs.len() - 1)].label;
+            self.attach(next).await?;
+        }
+        // Wait until the browser has let go of it, so a list right after does not show it.
+        for _ in 0..30 {
+            let gone = self
+                .list_targets()
+                .await
+                .map(|listed| listed.iter().all(|tab| tab.id != rec.target))
+                .unwrap_or(true);
+            if gone {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    }
+
+    /// Asks the browser to close a page (failing to is harmless).
+    async fn close_target(&mut self, target: &str) {
+        if tabs::is_target_id(target) {
+            let _ = self
+                .conn
+                .call(
+                    REQUEST_TIMEOUT,
+                    None,
+                    "Target.closeTarget",
+                    json!({"targetId": target}),
+                )
+                .await;
+        }
+    }
+
+    /// Reads the downloads the browser refused since the last look, and returns this session's
+    /// new ones: a download belongs to the session whose tab started it, and where one session
+    /// is all the process has, every download is its own (a frame of a page has no tab id).
+    /// A pipe that closes is remembered ([`Browser::refusal_lost`]): the browser is no longer
+    /// made to refuse downloads.
+    async fn collect_downloads(&mut self) -> Vec<PendingDownload> {
+        // What the browser sent unasked is read by the connection; give the last of it a moment.
+        tokio::time::sleep(DOWNLOAD_POLL).await;
+        let targets: Vec<&str> = self.tabs.iter().map(|tab| tab.target.as_str()).collect();
+        let alone = self.conn.live() <= 1;
+        let taken = self.conn.take_downloads(|params| {
+            alone
+                || params["frameId"]
+                    .as_str()
+                    .is_some_and(|frame| targets.contains(&frame))
+        });
+        let mut fresh = Vec::new();
+        for params in taken {
+            let url = params["url"].as_str().unwrap_or_default().to_string();
+            if url.is_empty() {
+                continue;
+            }
+            let download = PendingDownload {
+                url,
+                filename: params["suggestedFilename"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            };
+            fresh.push(download.clone());
+            self.pending_downloads.push(download);
+            if self.pending_downloads.len() > MAX_PENDING_DOWNLOADS {
+                self.pending_downloads.remove(0);
+            }
+        }
+        fresh
+    }
+
+    /// Whether the browser may no longer be trusted not to save files by itself: its debugging
+    /// pipe, on which it was told to refuse downloads, closed. The owner drops it and starts a
+    /// new browser.
+    pub fn refusal_lost(&self) -> bool {
+        self.conn.closed()
+    }
+
+    /// The last URL the browser listed for tab `id`, if that tab is known.
+    pub fn tab_url(&self, id: &str) -> Option<String> {
+        let label = id.trim().parse::<u32>().ok()?;
+        self.tab_urls
+            .iter()
+            .find(|(known, _)| *known == label)
+            .map(|(_, url)| url.clone())
+    }
+
+    /// What happened in the browser that the agent did not ask for since the last look, as
+    /// lines for the agent: downloads the browser refused and tabs pages opened. Page-controlled
+    /// text in them is flattened to one line and capped.
+    pub async fn notices(&mut self) -> Vec<String> {
+        let fresh = self.collect_downloads().await;
+        // Pages may have opened tabs since the last look.
+        let _ = self.sync_tabs().await;
+        let mut lines = std::mem::take(&mut self.opened_by_pages);
+        for download in &fresh {
+            lines.push(format!(
+                "the page tried to download a file and the browser refused it: {} (suggested name {:?}); \
+                 save it with browser_download if the user wants it",
+                tabs::one_line(&download.url, 200),
+                tabs::one_line(&download.filename, 80)
+            ));
+        }
+        lines
+    }
+
+    /// The download the page started most recently, if any is waiting.
+    pub fn last_download(&self) -> Option<PendingDownload> {
+        self.pending_downloads.last().cloned()
+    }
+
+    /// Takes a download off the waiting list once it is saved.
+    pub fn forget_download(&mut self, url: &str) {
+        self.pending_downloads
+            .retain(|download| download.url != url);
+    }
+
+    /// The name the page suggested for a download of `url`, if it started one.
+    pub fn suggested_name(&self, url: &str) -> Option<String> {
+        self.pending_downloads
+            .iter()
+            .rev()
+            .find(|download| download.url == url)
+            .map(|download| download.filename.clone())
+            .filter(|name| !name.is_empty())
+    }
+
+    /// The page's title, URL, and visible text.
+    pub async fn read(&mut self) -> Result<String, String> {
+        let text = self
+            .evaluate("document.title + '\\nURL: ' + location.href + '\\n\\n' + (document.body ? document.body.innerText : '')")
+            .await?;
+        Ok(text
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .take(MAX_TEXT)
+            .collect())
+    }
+
+    /// Clicks the first element matching a CSS selector.
+    pub async fn click(&mut self, selector: &str) -> Result<String, String> {
+        let selector = serde_json::to_string(selector).map_err(|error| error.to_string())?;
+        let outcome = self
+            .evaluate_as(
+                &format!(
+                    "(() => {{ const el = document.querySelector({selector}); if (!el) return 'no element matches'; \
+                     el.scrollIntoView({{block: 'center'}}); el.click(); return 'clicked'; }})()"
+                ),
+                true,
+            )
+            .await?;
+        let outcome = outcome.as_str().unwrap_or_default().to_string();
+        if outcome != "clicked" {
+            return Err(format!("{outcome} {selector}"));
+        }
+        self.wait_until_loaded().await?;
+        Ok(outcome)
+    }
+
+    /// Types into the first element matching a CSS selector, optionally submitting its form.
+    pub async fn type_text(
+        &mut self,
+        selector: &str,
+        text: &str,
+        submit: bool,
+    ) -> Result<String, String> {
+        let selector = serde_json::to_string(selector).map_err(|error| error.to_string())?;
+        let value = serde_json::to_string(text).map_err(|error| error.to_string())?;
+        let outcome = self
+            .evaluate(&format!(
+                "(() => {{ const el = document.querySelector({selector}); if (!el) return 'no element matches'; \
+                 el.focus(); el.value = {value}; \
+                 el.dispatchEvent(new Event('input', {{bubbles: true}})); \
+                 el.dispatchEvent(new Event('change', {{bubbles: true}})); \
+                 if ({submit} && el.form) {{ el.form.requestSubmit ? el.form.requestSubmit() : el.form.submit(); }} \
+                 return 'typed'; }})()"
+            ))
+            .await?;
+        let outcome = outcome.as_str().unwrap_or_default().to_string();
+        if outcome != "typed" {
+            return Err(format!("{outcome} {selector}"));
+        }
+        self.wait_until_loaded().await?;
+        Ok(outcome)
+    }
+
+    /// Does what the user did (`session.browser_act`): navigates, goes back or forward, reloads,
+    /// clicks at a fraction of the visible page, types into the focused element, presses a key,
+    /// or scrolls; then waits for the page to settle.
+    pub async fn act(&mut self, action: &BrowserAction) -> Result<(), String> {
+        match action {
+            BrowserAction::Navigate { url } => {
+                let url = http_url(url)?;
+                self.navigate(&url).await?;
+            }
+            BrowserAction::NewTab { url } => {
+                let url = url
+                    .as_deref()
+                    .filter(|url| !url.trim().is_empty())
+                    .map(http_url)
+                    .transpose()?;
+                self.sync_tabs().await?;
+                self.create_tab().await?;
+                if let Some(url) = url {
+                    self.navigate(&url).await?;
+                }
+            }
+            BrowserAction::SwitchTab { tab } => self.switch_tab(tab).await?,
+            BrowserAction::CloseTab { tab } => self.close_tab(tab).await?,
+            BrowserAction::Back => self.go_in_history(-1).await?,
+            BrowserAction::Forward => self.go_in_history(1).await?,
+            BrowserAction::Reload => {
+                self.call("Page.reload", json!({})).await?;
+            }
+            BrowserAction::Click { x, y } => {
+                let size = self
+                    .evaluate("JSON.stringify([innerWidth, innerHeight])")
+                    .await?;
+                let [width, height]: [f64; 2] =
+                    serde_json::from_str(size.as_str().unwrap_or("[0,0]"))
+                        .map_err(|error| error.to_string())?;
+                let (x, y) = (x.clamp(0.0, 1.0) * width, y.clamp(0.0, 1.0) * height);
+                for kind in ["mousePressed", "mouseReleased"] {
+                    self.call(
+                        "Input.dispatchMouseEvent",
+                        json!({"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}),
+                    )
+                    .await?;
+                }
+            }
+            BrowserAction::Type { text } => {
+                self.call("Input.insertText", json!({"text": text})).await?;
+            }
+            BrowserAction::Key { key } => {
+                let (code, virtual_key, text) = key_parts(key)
+                    .ok_or_else(|| format!("{key} is not a key the browser can press"))?;
+                for kind in ["keyDown", "keyUp"] {
+                    let mut params = json!({
+                        "type": kind, "key": key, "code": code,
+                        "windowsVirtualKeyCode": virtual_key,
+                    });
+                    if kind == "keyDown" && !text.is_empty() {
+                        params["text"] = json!(text);
+                    }
+                    self.call("Input.dispatchKeyEvent", params).await?;
+                }
+            }
+            BrowserAction::Scroll { dy } => {
+                let dy = if dy.is_finite() { *dy } else { 0.0 };
+                self.evaluate(&format!("window.scrollBy(0, {dy})")).await?;
+            }
+        }
+        // A navigation the action started may not have replaced the old document yet.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        self.wait_until_loaded().await
+    }
+
+    /// Moves `step` entries through the page's history; a page at the end of it stays put.
+    async fn go_in_history(&mut self, step: i64) -> Result<(), String> {
+        let history = self.call("Page.getNavigationHistory", json!({})).await?;
+        let current = history["currentIndex"].as_i64().unwrap_or(0);
+        let entry = history["entries"]
+            .as_array()
+            .and_then(|entries| entries.get(usize::try_from(current + step).ok()?))
+            .and_then(|entry| entry["id"].as_i64());
+        if let Some(id) = entry {
+            self.call("Page.navigateToHistoryEntry", json!({"entryId": id}))
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+/// `url` when it is an http or https URL the browser can open.
+fn http_url(url: &str) -> Result<String, String> {
+    let url = url.trim();
+    match reqwest::Url::parse(url) {
+        Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => Ok(parsed.to_string()),
+        _ => Err(format!("{url} is not an http or https URL")),
+    }
+}
+
+/// The DOM `code`, Windows virtual key code, and typed text of the keys a user can press.
+fn key_parts(key: &str) -> Option<(&'static str, u32, &'static str)> {
+    Some(match key {
+        "Enter" => ("Enter", 13, "\r"),
+        "Tab" => ("Tab", 9, ""),
+        "Backspace" => ("Backspace", 8, ""),
+        "Delete" => ("Delete", 46, ""),
+        "Escape" => ("Escape", 27, ""),
+        "ArrowUp" => ("ArrowUp", 38, ""),
+        "ArrowDown" => ("ArrowDown", 40, ""),
+        "ArrowLeft" => ("ArrowLeft", 37, ""),
+        "ArrowRight" => ("ArrowRight", 39, ""),
+        "Home" => ("Home", 36, ""),
+        "End" => ("End", 35, ""),
+        "PageUp" => ("PageUp", 33, ""),
+        "PageDown" => ("PageDown", 34, ""),
+        _ => return None,
+    })
+}

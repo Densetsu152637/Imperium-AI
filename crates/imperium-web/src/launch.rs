@@ -65,7 +65,6 @@ mod platform {
             }
         }
 
-        #[cfg(test)]
         pub(crate) fn id(&self) -> Option<u32> {
             self.0.id()
         }
@@ -149,7 +148,6 @@ mod platform {
     /// The browser's process; dropping it ends it.
     pub(crate) struct Process {
         handle: OwnedHandle,
-        #[cfg_attr(not(test), allow(dead_code))]
         pid: u32,
     }
 
@@ -169,7 +167,6 @@ mod platform {
             Some(format!("exit code {code:#x}"))
         }
 
-        #[cfg(test)]
         pub(crate) fn id(&self) -> Option<u32> {
             Some(self.pid)
         }
