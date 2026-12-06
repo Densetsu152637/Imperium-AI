@@ -217,7 +217,10 @@ impl BrowserService {
         for entry in removed {
             entry.host.kill();
             if delete_profile {
-                let _ = std::fs::remove_dir_all(entry.host.profile_dir());
+                // The process ends after it is told to, and its helpers keep writing into the
+                // folder until they do, so the folder goes when nothing is left to refill it.
+                let folder = entry.host.profile_dir().to_path_buf();
+                std::thread::spawn(move || remove_when_unused(&folder));
             }
         }
     }
@@ -236,6 +239,18 @@ impl BrowserService {
             .filter_map(|entry| entry.host.process_id())
             .collect()
     }
+}
+
+/// Removes `folder`, trying again for up to 20 s while a browser that was just ended still has
+/// files in it open or is still writing.
+fn remove_when_unused(folder: &std::path::Path) {
+    for _ in 0..200 {
+        if std::fs::remove_dir_all(folder).is_ok() || !folder.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    tracing::warn!(folder = %folder.display(), "could not remove a session's browser profile");
 }
 
 impl Inner {
@@ -685,7 +700,7 @@ mod tests {
         drop((mine, theirs));
         service.end_session("mine", true);
         assert_eq!(service.process_ids().len(), 1);
-        for _ in 0..50 {
+        for _ in 0..250 {
             if !folder.exists() {
                 break;
             }

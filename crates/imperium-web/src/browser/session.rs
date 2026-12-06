@@ -985,10 +985,17 @@ mod tests {
     async fn a_lost_download_refusal_is_remembered_so_the_browser_is_replaced() {
         let (mut browser, _dir, _) = mock_browser("", false, |_| Reply::AnswerThenClose(json!({})));
         browser.host.refuse_downloads().await.unwrap();
-        assert!(!browser.refusal_lost());
-        // The stand-in closed the pipe after its one answer.
-        browser.collect_downloads().await;
-        assert!(browser.refusal_lost());
+        // The stand-in closed the pipe right after its one answer; when the reader notices
+        // is up to the scheduler, so wait for the fact, within a bound.
+        let mut lost = false;
+        for _ in 0..100 {
+            browser.collect_downloads().await;
+            if browser.refusal_lost() {
+                lost = true;
+                break;
+            }
+        }
+        assert!(lost, "a closed pipe was never noticed");
     }
 
     #[tokio::test]
