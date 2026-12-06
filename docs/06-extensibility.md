@@ -16,6 +16,9 @@ or registries, and all declared through manifests with explicit permissions.
 | MCP servers                    | Native                                                                  |
 | Agent Skills (`SKILL.md` + resources) | Native; skills are listed by description and loaded on demand    |
 | Claude Code plugins (`.claude-plugin/plugin.json`, `commands/`, `agents/`, `skills/`, `hooks/hooks.json`, `.mcp.json`) | Loaded through a compatibility layer; vendor-specific tool names are mapped where an equivalent exists and reported otherwise |
+| Plugin skills | Reachable as `<plugin>:<skill>` (a bare name works while only one skill has it); `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_SKILL_DIR}` expand in the body and in resource files. Front matter other than `name`, `description`, `when_to_use` and the descriptive `license`, `compatibility`, `metadata` and `version` (for example `allowed-tools`, `model`, `context`, `disable-model-invocation`) is reported and ignored |
+| Plugin hooks (`hooks.json`) | A `command` with `args` runs that program with exactly those arguments and no shell, `${CLAUDE_PLUGIN_ROOT}` expanded in each; without `args` the command goes through the shell. A hook answering `hookSpecificOutput.permissionDecision: "deny"` blocks like `{"decision": "block"}`. Reported and not supported: hook fields other than `type`, `command`, `args`, `timeout`, `shell` and `statusMessage` (`if`, `async`, `once`, ...), `hookSpecificOutput.additionalContext` (the text is not added to the conversation; the loader reports a hook script that mentions it), `permissionDecision` `ask` and `defer`, and matchers naming `SubagentHandback`, a Claude Code tool Imperium does not have |
+| Plugin `userConfig` | Not supported: its options are reported, never asked for, and `${user_config.*}` references are not filled in |
 | `AGENTS.md` / `CLAUDE.md` instruction files | Read as project instructions                             |
 
 Plugins written natively for Imperium use `imperium-plugin.toml`, a superset that adds
@@ -25,7 +28,11 @@ permissions, UI mod entry points, and router hints.
 
 - **Skills:** folders with a `SKILL.md` (front matter `name` and `description`) in
   `<config>/skills/`, the project's `.imperium/skills/` and `.claude/skills/`, and plugins'
-  `skills/`; the first of a name wins. Every agent's instructions index each skill's name and
+  `skills/`; the first of a name wins. A plugin's skill is listed and loaded as
+  `<plugin>:<skill>` (for example `doctrine:debugging`), and its bare name also works while no
+  other skill has it; a pack's skills folder (origin `pack:<name>`) is read by the same loader
+  with the pack manifest's `skills_prefix`, or the `name` in its `.claude-plugin/plugin.json`,
+  as the prefix. Every agent's instructions index each skill's name and
   description (and front matter `when_to_use`, when present), and agents call `load_skill`
   (`name`, optional `file` for a resource inside the skill folder) to load one; see
   [lazy skills and plugins](#lazy-skills-and-plugins-implemented).
@@ -54,7 +61,8 @@ permissions, UI mod entry points, and router hints.
   marketplace install records) is a plugin whose manifest is that entry; with both files
   `plugin.json` wins for name and metadata and the entry's components add to its own.
   `imperium_extensions::plugins::runs` summarises what a plugin would run (each hook's event,
-  matcher and expanded command or URL; each server's command, arguments, URL, header and
+  matcher and expanded command or URL, with its `args` when it has them, so a plugin that
+  changes to or from `args` has a new digest and stays withheld until approved again; each server's command, arguments, URL, header and
   environment names and `${VAR}` references), flags launchers that fetch code at start (`npx`,
   `uvx`, `bunx`, `pipx run`, `docker run` without a digest, `@latest`), and digests the summary
   so an approval can be bound to it. It reads the declared text only, never the daemon's
@@ -806,11 +814,15 @@ tool events also get `tool_name`, and a hook's `matcher` filters tool events and
 | `prompt.submit` | `prompt` (can block) |
 | `turn.start` | `session_id`, `prompt` (after commands and `prompt.submit` hooks) |
 | `turn.end` | `session_id` (after the turn's messages are saved) |
-| `tool.before` | `agent_id`, `tool_input` (can block) |
-| `tool.after` | `agent_id`, `tool_input`, `ok`, `tool_output` (cut to 8,000 characters; can replace the result) |
+| `tool.before` | `tool_input` (can block); `agent_id` and `agent_type` when a subagent makes the call, neither for the main agent, as in Claude Code |
+| `tool.after` | `tool_input`, `ok`, `tool_output` (cut to 8,000 characters; can replace the result); `agent_id` and `agent_type` as for `tool.before` |
 | `permission.requested` | `agent_id`, `tool`, `summary` (the request is shown to the user at the same time) |
-| `agent.spawn` | the new subagent's task details |
-| `agent.complete` | `task_id`, `ok`, `report` |
+| `agent.spawn` | the new subagent's task details, with `agent_id` and `agent_type` |
+| `agent.complete` | `SubagentStop` in Claude Code: `session_id`, `agent_id` (the task), `agent_type` (the named agent, else `general-purpose`), `stop_hook_active` (always `false`), `last_assistant_message` (the report), and Imperium's `task_id`, `ok` and `report`. It only observes: a block does not hold the subagent back. Claude Code also sends `transcript_path`, `agent_transcript_path`, `permission_mode`, `prompt_id`, `effort` and `scratchpad_dir`, which Imperium does not (a plugin with a `SubagentStop` hook is told so) |
+
+Every command hook's payload also holds `hook_event` (Imperium's event name), `hook_event_name`
+(Claude Code's, where the event has one), `tool_name` for tool events, and `cwd` (the project
+folder the hook runs in).
 | `github.pr.review` | `session_id`, `repo`, `pull_request`, `comments`: a list of `{id, kind, author, write_access}` for the reviews and comments that arrived on the session's bound pull request while its auto-fix switch is on and `address_review` is a responder, once each per daemon run (`kind` is `review`, `review_comment` or `conversation_comment`; `author` is the login GitHub gave; no text of the comment is sent) |
 
 `session.end`, `turn.start`, `turn.end`, `permission.requested`, and `github.pr.review` only observe, and a block

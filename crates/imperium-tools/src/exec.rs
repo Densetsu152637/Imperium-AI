@@ -36,6 +36,16 @@ pub fn shell(command: &str) -> Command {
     }
 }
 
+/// A program started directly with its arguments, with no shell between: each argument reaches
+/// it as one argument, whatever characters it holds. Marked and descriptor-limited like
+/// [`shell`].
+pub fn program(program: &str, args: &[String]) -> Command {
+    let mut process = Command::new(program);
+    process.args(args).env(SPAWNED_MARK, "1");
+    imperium_ipc::close_inherited_on_exec(process.as_std_mut());
+    process
+}
+
 /// Runs a shell command in the workspace root under the workspace's isolation tier (`cmd /C`
 /// on Windows, `sh -c` elsewhere, or inside the OS sandbox or container).
 ///

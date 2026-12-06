@@ -24,7 +24,7 @@ pub use activation::{Activation, LazyPlugin, PluginTools};
 pub use agents::{AgentDef, AgentFolder};
 pub use commands::SlashCommand;
 pub use hooks::{ConfiguredHook, Hook, HookEvent, Hooks, Rewriting, Verdict};
-pub use skills::Skill;
+pub use skills::{Skill, SkillSource};
 
 /// Where a session's extensions come from.
 #[derive(Debug, Clone)]
@@ -285,12 +285,15 @@ pub fn load_with_secrets(
         }
         Some(dir)
     };
-    let mut skill_dirs = vec![(sources.config_dir.join("skills"), "user".to_string())];
+    let mut skill_dirs = vec![skills::SkillSource::new(
+        sources.config_dir.join("skills"),
+        "user".to_string(),
+    )];
     skill_dirs.extend(
         [".imperium/skills", ".claude/skills"]
             .into_iter()
             .filter_map(&mut project_folder)
-            .map(|dir| (dir, "project".to_string())),
+            .map(|dir| skills::SkillSource::new(dir, "project".to_string())),
     );
     let mut command_dirs = vec![(
         sources.config_dir.join("commands"),
@@ -318,7 +321,10 @@ pub fn load_with_secrets(
         for dir in &plugin.extra_agents {
             agent_folders.push(AgentFolder::new(dir.clone(), plugin.origin()));
         }
-        skill_dirs.push((plugin.skills_dir(), plugin.origin()));
+        skill_dirs.push(skills::SkillSource::new(
+            plugin.skills_dir(),
+            plugin.origin(),
+        ));
         for dir in
             std::iter::once(plugin.commands_dir()).chain(plugin.extra_commands.iter().cloned())
         {
@@ -337,13 +343,13 @@ pub fn load_with_secrets(
             });
         }
     }
-    let (mut skills, mut skill_problems) = skills::discover_gated(
+    let (mut skills, mut skill_problems) = skills::discover_sources(
         &skill_dirs,
         &sources.skill_gate.withheld,
         &sources.skill_gate.agent,
     );
     for skill in &mut skills {
-        skill.eager = eager(&skill.name);
+        skill.eager = eager(&skill.name) || eager(&skill.full_name());
     }
     notices.append(&mut skill_problems);
     agent_folders.push(AgentFolder::new(sources.config_dir.join("agents"), "user"));

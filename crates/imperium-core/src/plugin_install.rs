@@ -293,7 +293,7 @@ fn contents(plugin: &Plugin, installed_at: &Path) -> Contents {
             .map(|hook| PluginHookRun {
                 event: hook.event.clone(),
                 matcher: hook.matcher.clone(),
-                command: show(&hook.command),
+                command: show(&hook.command_line()),
                 url: hook.url.as_deref().map(show),
                 launcher: hook.launcher,
             })
