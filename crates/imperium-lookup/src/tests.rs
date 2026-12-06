@@ -751,6 +751,7 @@ fn ids_must_be_canonical() {
         "p:v:%2a#0",
         "p:v:%+f#0",
         "p:v:%-1#0",
+        "p:v:%+1#0",
         "p:v:%4#0",
         "p:v:a%#0",
         "p:v:a b#0",
@@ -842,4 +843,64 @@ fn adversarial_queries_stay_inside_the_budget() {
         assert!(took < Duration::from_secs(2), "{q}: {took:?}");
         let _ = r;
     }
+}
+
+#[test]
+fn a_row_with_the_wrong_column_type_is_skipped_with_a_notice() {
+    let (_d, dict, api) = both();
+    Connection::open(&dict)
+        .unwrap()
+        .execute_batch("UPDATE entry SET ordinal = 'x' WHERE headword = 'ephemeral'")
+        .unwrap();
+    let lookup = open(&[&dict, &api]);
+    let r = lookup.search(&req("ephemeral")).unwrap();
+    assert!(r.passages.is_empty());
+    assert_eq!(r.notices, ["fixture-dict was skipped after a read error"]);
+    assert!(!lookup.search(&req("push")).unwrap().passages.is_empty());
+}
+
+#[test]
+fn the_pinned_hash_is_case_insensitive_and_trimmed() {
+    let (_d, dict, _api) = both();
+    let good = hash::sha256_file(&dict).unwrap();
+    for pinned in [
+        good.to_uppercase(),
+        format!(
+            " {good}
+"
+        ),
+        good.clone(),
+    ] {
+        Pack::open(
+            &dict,
+            &OpenOptions {
+                verify_sha256: Some(pinned),
+            },
+        )
+        .unwrap();
+    }
+    assert!(
+        Pack::open(
+            &dict,
+            &OpenOptions {
+                verify_sha256: Some(good[..63].to_owned()),
+            },
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_file_swapped_after_hashing_is_not_the_one_opened() {
+    // The identity of a path before and after replacing the file differs.
+    let (d, dict, api) = both();
+    let before = std::fs::File::open(&dict).unwrap();
+    let h1 = same_file::Handle::from_file(before).unwrap();
+    let h2 = same_file::Handle::from_path(&api).unwrap();
+    assert_ne!(h1, h2);
+    assert_eq!(
+        same_file::Handle::from_path(&dict).unwrap(),
+        same_file::Handle::from_path(&dict).unwrap()
+    );
+    drop(d);
 }

@@ -147,34 +147,39 @@ pub struct OpenOptions {
     /// was not verified.
     ///
     /// The pack directory must be owned by the daemon: no other principal may write to it.
-    /// Symlinks are refused, and a change of size or modification time between hashing and
-    /// opening is refused, but a writer that can replace the file atomically inside that window
-    /// and restore its metadata is outside what the reader can detect.
+    /// Symlinks are refused, and the file SQLite opens must have the same file identity (device
+    /// and inode, or volume serial and file index), size and modification time as the file that
+    /// was hashed. A writer that rewrites the same file in place inside that window and restores
+    /// its modification time is outside what the reader can detect.
     pub verify_sha256: Option<String>,
 }
 
-/// What the reader compares to know the file it opened is the file it hashed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What the reader compares to know the file it opened is the file it hashed: the real file
+/// identity (device and inode, or volume serial and file index) plus size and modification time.
+#[derive(Debug, PartialEq, Eq)]
 struct Identity {
+    handle: same_file::Handle,
     len: u64,
     modified: Option<std::time::SystemTime>,
-    #[cfg(unix)]
-    dev_ino: (u64, u64),
 }
 
 impl Identity {
-    fn of(meta: &std::fs::Metadata) -> Self {
-        #[cfg(unix)]
-        let dev_ino = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.dev(), meta.ino())
-        };
-        Self {
+    fn of_file(file: &std::fs::File) -> std::io::Result<Self> {
+        let meta = file.metadata()?;
+        Ok(Self {
+            handle: same_file::Handle::from_file(file.try_clone()?)?,
             len: meta.len(),
             modified: meta.modified().ok(),
-            #[cfg(unix)]
-            dev_ino,
-        }
+        })
+    }
+
+    fn of_path(path: &Path) -> std::io::Result<Self> {
+        let meta = std::fs::metadata(path)?;
+        Ok(Self {
+            handle: same_file::Handle::from_path(path)?,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
     }
 }
 
@@ -311,10 +316,10 @@ impl Pack {
             path: path.to_owned(),
             source,
         })?;
-        let hashed = Identity::of(&file.metadata().map_err(|source| Error::Io {
+        let hashed = Identity::of_file(&file).map_err(|source| Error::Io {
             path: path.to_owned(),
             source,
-        })?);
+        })?;
         if let Some(expected) = &options.verify_sha256 {
             hash::verify_handle(path, &mut file, expected)?;
         }
@@ -329,11 +334,11 @@ impl Pack {
              PRAGMA cache_size=-2048; PRAGMA temp_store=MEMORY;",
         )?;
         // The file SQLite opened must be the file that was hashed.
-        let opened = std::fs::metadata(path).map_err(|source| Error::Io {
+        let opened = Identity::of_path(path).map_err(|source| Error::Io {
             path: path.to_owned(),
             source,
         })?;
-        if Identity::of(&opened) != hashed {
+        if opened != hashed {
             return Err(Error::Unsafe(
                 "the pack file changed while it was opened".into(),
             ));
