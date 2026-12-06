@@ -1198,6 +1198,7 @@ async fn a_run_leaves_no_environment_and_no_listed_session_behind() {
             agent_id: None,
             confirm_budget: None,
             attachments: Vec::new(),
+            typed: false,
         })
         .await
         .unwrap();
@@ -1260,6 +1261,7 @@ async fn the_daemon_stops_a_session_at_its_deadline() {
             agent_id: None,
             confirm_budget: None,
             attachments: Vec::new(),
+            typed: false,
         })
         .await
         .unwrap();

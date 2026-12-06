@@ -1000,6 +1000,8 @@ impl Connection {
             agent_id: None,
             confirm_budget,
             attachments: Vec::new(),
+            // A built-in prompt, not one the user wrote: nothing in it is expanded.
+            typed: false,
         })
     }
 
@@ -1032,6 +1034,10 @@ impl Connection {
                 attachments,
                 params.mode.unwrap_or_default(),
                 params.agent_id.as_deref(),
+                // The client says a person typed it (the chat, the desktop composer, a paired
+                // phone, a headless run's task); left out (`mcp-serve`, a mod, any other
+                // caller) the text reaches the model as written.
+                params.typed,
             )
             .map_err(queue_error)?;
         Ok(SessionSendResult { id })

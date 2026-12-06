@@ -986,15 +986,18 @@ fn ends_word(after: &str) -> bool {
         .is_none_or(|next| next.is_whitespace() || matches!(next, ';' | '&' | '|'))
 }
 
-/// Whether the line substitutes commands or redirects output into a file.
-fn risky(line: &str) -> bool {
+/// Whether the line substitutes commands or redirects output into a file. Only a harmless
+/// redirect standing as a whole token (`2>&1`, `>/dev/null`, `>nul`) is not counted:
+/// `>nul.txt` or `>/dev/null/../x` writes a file and is.
+pub fn risky(line: &str) -> bool {
     let line = without_harmless_redirects(line);
     ["`", "$(", "<(", ">("].iter().any(|s| line.contains(s)) || line.contains('>')
 }
 
 /// The line's commands, split at `;`, `&&`, `||`, `|`, `&`, and newlines. Quotes are not
-/// parsed: a separator inside quotes still splits, which only makes rules stricter.
-pub(crate) fn split_command(line: &str) -> Vec<String> {
+/// parsed: a separator inside quotes still splits, which only makes rules stricter. Harmless
+/// redirects (as [`risky`] judges them) are removed first.
+pub fn split_command(line: &str) -> Vec<String> {
     without_harmless_redirects(line)
         .split([';', '&', '|', '\n', '\r'])
         .map(str::trim)

@@ -633,15 +633,29 @@ impl Session {
         (history.clone(), self.events.subscribe())
     }
 
-    /// Sends a user message to the root agent: it starts a turn now when the agent is idle,
-    /// and otherwise waits in the queue and runs when the current turn finishes.
+    /// Sends a message the daemon or an agent wrote (a brief, a suggestion, a wake-up) to the
+    /// root agent: it starts a turn now when the agent is idle, and otherwise waits in the
+    /// queue and runs when the current turn finishes. It reaches the model as written: a
+    /// leading `/<skill>` or `/<command>` is not expanded, which only a message the user typed
+    /// gets ([`send_typed`](Self::send_typed)).
     pub fn send(&self, text: String) -> Result<(), SessionClosed> {
+        self.send_root(text, false)
+    }
+
+    /// Like [`send`](Self::send), for text the user typed: a leading `/<skill>` or
+    /// `/<command>` is expanded when its turn starts.
+    pub fn send_typed(&self, text: String) -> Result<(), SessionClosed> {
+        self.send_root(text, true)
+    }
+
+    fn send_root(&self, text: String, user_typed: bool) -> Result<(), SessionClosed> {
         self.commands
             .send(Command::Message(QueuedMessage {
                 id: self.inboxes.next_id(),
                 text,
                 steer: false,
                 attachments: Vec::new(),
+                user_typed,
             }))
             .map_err(|_| SessionClosed)
     }
@@ -682,7 +696,8 @@ impl Session {
         self.inboxes.next_id()
     }
 
-    /// Like [`send`](Self::send), under an id from [`reserve_message_id`](Self::reserve_message_id).
+    /// Like [`send`](Self::send) (not expanded), under an id from
+    /// [`reserve_message_id`](Self::reserve_message_id).
     pub fn send_as(&self, id: String, text: String) -> Result<(), QueueError> {
         if text.trim().is_empty() {
             return Err(QueueError::Empty);
@@ -693,6 +708,7 @@ impl Session {
                 text,
                 steer: false,
                 attachments: Vec::new(),
+                user_typed: false,
             }))
             .map_err(|_| QueueError::Closed)
     }
@@ -701,24 +717,27 @@ impl Session {
     /// subagent. `Queue` runs it as a new turn once the agent's current turn ends (at once when
     /// it is idle); `Steer` joins the running turn after its current model response and tool
     /// calls, before the next model call. Returns the message's id, which `message_queued`
-    /// carries when the message waits.
+    /// carries when the message waits. Like [`send`](Self::send), the text is not expanded.
     pub fn send_message(
         &self,
         text: String,
         mode: SendMode,
         agent_id: Option<&str>,
     ) -> Result<String, QueueError> {
-        self.send_with_attachments(text, Vec::new(), mode, agent_id)
+        self.send_with_attachments(text, Vec::new(), mode, agent_id, false)
     }
 
     /// [`send_message`](Self::send_message) with files attached (checked by the caller). A
-    /// message with attachments may have empty text.
+    /// message with attachments may have empty text. `user_typed`: the user typed the text in
+    /// one of their own clients, so a leading `/<skill>` or `/<command>` in a message to the
+    /// root agent is expanded when its turn starts; the caller vouches for it.
     pub fn send_with_attachments(
         &self,
         text: String,
         attachments: Vec<Attachment>,
         mode: SendMode,
         agent_id: Option<&str>,
+        user_typed: bool,
     ) -> Result<String, QueueError> {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err(QueueError::Empty);
@@ -738,6 +757,7 @@ impl Session {
                         text,
                         steer,
                         attachments,
+                        user_typed,
                     }))
                     .map_err(|_| QueueError::Closed)?;
                 Ok(id)
@@ -1357,8 +1377,13 @@ async fn run(
         // session stopped they keep waiting, and new ones join them.
         let stopped = *stop.borrow_and_update();
         let next = if stopped { None } else { queue.pop() };
-        let (message_id, text, attachments) = match next {
-            Some(message) => (message.id, message.text, message.attachments),
+        let (message_id, text, attachments, user_typed) = match next {
+            Some(message) => (
+                message.id,
+                message.text,
+                message.attachments,
+                message.user_typed,
+            ),
             None => match tokio::select! {
                 // Stopped or resumed while waiting here: look again, so a message that arrives
                 // after a stop waits for the resume instead of starting a turn.
@@ -1371,7 +1396,12 @@ async fn run(
                     shared.inboxes.queue_for_root(message);
                     continue;
                 }
-                Some(Command::Message(message)) => (message.id, message.text, message.attachments),
+                Some(Command::Message(message)) => (
+                    message.id,
+                    message.text,
+                    message.attachments,
+                    message.user_typed,
+                ),
                 // Subagents still running after their parent's turn may be waiting for this.
                 Some(Command::Respond {
                     request_id,
@@ -1442,7 +1472,7 @@ async fn run(
         // await (hooks, loading the model, compacting for it) must not leave commands unanswered.
         let mut handles_open = true;
         let Ok(prepared) = busy_wait(
-            shared.prepare_prompt(text),
+            shared.prepare_prompt(text, user_typed),
             &shared,
             &bridge,
             &mut commands,
@@ -2158,15 +2188,23 @@ impl Shared {
         });
     }
 
-    /// Expands a slash command and runs `prompt.submit` hooks. `None` when the message should
-    /// not start a turn; the user is told why.
-    async fn prepare_prompt(&self, text: String) -> Option<String> {
+    /// Expands a slash command the user typed and runs `prompt.submit` hooks. `None` when the
+    /// message should not start a turn; the user is told why.
+    async fn prepare_prompt(&self, text: String, user_typed: bool) -> Option<String> {
         let notice = |message: String| {
             self.emitter
                 .emit(ROOT_AGENT, SessionEvent::Notice { message });
         };
-        // A skill the user invokes by name (`/<skill>`) comes before a command file of the
-        // same name, as in Claude Code.
+        // Only the user's own message is expanded: a brief or suggestion an agent wrote that
+        // starts with `/` reaches the model as written, so it can neither invoke a user-only
+        // skill, narrow the session's tools, nor have an MCP server's prompt fetched and framed
+        // as the task the user chose.
+        if !user_typed {
+            return self.submit_prompt(text, None).await;
+        }
+        // A skill the user invokes by name (`/<skill>`) comes before an MCP server's prompt
+        // (`/mcp__<server>__<prompt>`), and both before a command file of the same name, as in
+        // Claude Code.
         let invoked = match crate::skill_invocation::invoked(&self.extensions.skills, &text) {
             Some(Ok(invoked)) => Some(invoked),
             Some(Err(error)) => {
@@ -2175,7 +2213,6 @@ impl Shared {
             }
             None => None,
         };
-        // An MCP server's prompt (`/mcp__<server>__<prompt>`) follows: a skill keeps its name.
         let prompted = if invoked.is_none() {
             match crate::skill_invocation::invoked_prompt(
                 &self.tools,
@@ -2207,6 +2244,20 @@ impl Shared {
                     None => text,
                 }
             }
+        };
+        self.submit_prompt(text, invoked).await
+    }
+
+    /// Runs `prompt.submit` hooks on the (expanded) message, and applies the skill the user
+    /// invoked when the message goes on. `None` when a hook blocked it; the user is told why.
+    async fn submit_prompt(
+        &self,
+        text: String,
+        invoked: Option<crate::skill_invocation::Invoked>,
+    ) -> Option<String> {
+        let notice = |message: String| {
+            self.emitter
+                .emit(ROOT_AGENT, SessionEvent::Notice { message });
         };
         let outcome = self
             .hook_rewriting_in(

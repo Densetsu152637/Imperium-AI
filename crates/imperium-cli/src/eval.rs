@@ -445,6 +445,8 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
             agent_id: None,
             confirm_budget: None,
             attachments: Vec::new(),
+            // The run's task is the user's own prompt, so `/<skill>` in it is invoked.
+            typed: true,
         })
         .await;
     if let Err(error) = sent {

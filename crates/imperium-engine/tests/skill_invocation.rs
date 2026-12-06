@@ -1,6 +1,8 @@
 //! Skills invoked by name: a skill's `allowed-tools` limits the agent's tools from when it is
 //! invoked until the turn ends; the user invokes one with `/<skill>` (arguments filled in);
 //! `disable-model-invocation` keeps it from the model and `user-invocable: false` from `/`.
+//! Only a message the user typed invokes a skill: one an agent or the daemon wrote reaches the
+//! model as written.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -98,6 +100,11 @@ fn write_skills(config: &Path) {
 }
 
 fn start(config: &Path, project: &Path, model_url: String) -> Session {
+    start_with(config, project, model_url, true)
+}
+
+/// [`start`], with lazy loading on or off (off: every skill is eager).
+fn start_with(config: &Path, project: &Path, model_url: String, lazy: bool) -> Session {
     let extensions = imperium_extensions::load(&Sources {
         config_dir: config.to_path_buf(),
         project_dir: project.to_path_buf(),
@@ -106,7 +113,7 @@ fn start(config: &Path, project: &Path, model_url: String) -> Session {
         disabled_plugins: Vec::new(),
         hooks: Vec::new(),
         server_timeout: Duration::from_secs(5),
-        lazy: true,
+        lazy,
         eager: Vec::new(),
         downloaded: Vec::new(),
         allowed: None,
@@ -163,10 +170,20 @@ fn start(config: &Path, project: &Path, model_url: String) -> Session {
     .unwrap()
 }
 
-/// Sends `text` and collects the turn's events.
+/// Sends `text` as the user typed it and collects the turn's events.
 async fn turn(session: &Session, text: &str) -> Vec<SessionEvent> {
+    turn_from(session, text, true).await
+}
+
+/// Sends `text`, typed by the user or (`typed` false) written by an agent or the daemon, and
+/// collects the turn's events.
+async fn turn_from(session: &Session, text: &str, typed: bool) -> Vec<SessionEvent> {
     let mut events = session.subscribe();
-    session.send(text.into()).unwrap();
+    if typed {
+        session.send_typed(text.into()).unwrap();
+    } else {
+        session.send(text.into()).unwrap();
+    }
     let mut seen = Vec::new();
     loop {
         let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
@@ -325,4 +342,54 @@ async fn the_model_cannot_load_a_skill_only_the_user_may_invoke() {
     assert!(said[1].contains("invoked only by the user"), "{said:?}");
     // Nothing was invoked, so nothing limits the turn.
     assert!(said[2].contains("notes.txt"), "{said:?}");
+}
+
+#[tokio::test]
+async fn a_slash_message_an_agent_wrote_reaches_the_model_as_written() {
+    let config = tempfile::tempdir().unwrap();
+    let project = project();
+    write_skills(config.path());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let script = vec![
+        Some(("list_dir", json!({"path": "."}))),
+        Some(("load_skill", json!({"name": "deploy"}))),
+        None,
+    ];
+    let url = model(script, Arc::clone(&seen)).await;
+    let session = start(config.path(), project.path(), url);
+    // How the brief of a session an agent starts (`start_session`), an initiative suggestion
+    // or a message to a persistent agent arrives: not the user's own message.
+    let events = turn_from(&session, "/deploy staging", false).await;
+    let requests = seen.lock().unwrap().clone();
+    let first = &requests[0].conversation;
+    assert!(
+        first.contains("/deploy staging")
+            && !first.contains("# Skill: deploy")
+            && !first.contains("Deploy to staging."),
+        "{first}"
+    );
+    assert!(!events.iter().any(|event| matches!(event,
+        SessionEvent::ExtensionLoaded { kind: ExtensionKind::Skill, .. })));
+    let said = outputs(&events);
+    // No skill's limit applies to the turn.
+    assert!(said[0].contains("notes.txt"), "{said:?}");
+    // Nothing counts as invoked, so the user-only skill stays out of the model's reach.
+    assert!(said[1].contains("invoked only by the user"), "{said:?}");
+}
+
+#[tokio::test]
+async fn with_lazy_loading_off_a_user_only_skill_is_not_in_the_prompt() {
+    let config = tempfile::tempdir().unwrap();
+    let project = project();
+    write_skills(config.path());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let url = model(vec![None], Arc::clone(&seen)).await;
+    let session = start_with(config.path(), project.path(), url, false);
+    turn(&session, "hello").await;
+    let first = seen.lock().unwrap()[0].clone();
+    let prompt = format!("{} {}", first.system, first.conversation);
+    // Every skill is eager: the model's skills are in the prompt in full, the user's alone are not.
+    assert!(prompt.contains("Write briefly."), "{prompt}");
+    assert!(prompt.contains("Review carefully."), "{prompt}");
+    assert!(!prompt.contains("Deploy to"), "{prompt}");
 }

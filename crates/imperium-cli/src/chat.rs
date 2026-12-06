@@ -759,6 +759,8 @@ impl Chat {
                 agent_id: None,
                 confirm_budget: None,
                 attachments,
+                // The user typed it at the prompt: a leading `/<skill>` is expanded.
+                typed: true,
             })
             .await?;
         if !self.busy {
@@ -2307,12 +2309,14 @@ mod tests {
                 text: "then add tests\nmore".into(),
                 steer: false,
                 attachments: Vec::new(),
+                user_typed: true,
             },
             QueuedMessage {
                 id: "q2".into(),
                 text: "use tabs".into(),
                 steer: true,
                 attachments: Vec::new(),
+                user_typed: true,
             },
         ];
         assert_eq!(

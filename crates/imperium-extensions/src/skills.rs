@@ -463,11 +463,13 @@ pub(crate) fn index_lines(skills: &[Skill]) -> String {
     text
 }
 
-/// The eager skills' instructions, for the prompt; `None` when no skill is eager.
+/// The eager skills' instructions, for the prompt; `None` when no skill is eager. A skill only
+/// the user may invoke (`disable-model-invocation`) is left out even when eager: its text
+/// reaches the model only when the user invokes it.
 pub fn eager_instructions(skills: &[Skill]) -> Option<String> {
     let loaded: Vec<String> = skills
         .iter()
-        .filter(|skill| skill.eager)
+        .filter(|skill| skill.eager && skill.model_invocable)
         .filter_map(|skill| match load(skill, None) {
             Ok(text) => Some(text),
             Err(error) => {
@@ -962,9 +964,21 @@ description: Second",
         assert!(background.model_invocable);
         assert!(!background.user_invocable);
         assert_eq!(background.allowed_tools, None);
-        let index = index_lines(&[manual, background]);
+        let index = index_lines(&[manual.clone(), background.clone()]);
         assert!(!index.contains("deploy"), "{index}");
         assert!(index.contains("- style: House style"), "{index}");
+        // Eager (lazy loading off): a user-only skill's text stays out of the prompt as well.
+        let eager: Vec<Skill> = [manual, background]
+            .into_iter()
+            .map(|mut skill| {
+                skill.eager = true;
+                skill
+            })
+            .collect();
+        let always = eager_instructions(&eager).unwrap();
+        assert!(always.contains("Be brief."), "{always}");
+        assert!(!always.contains("Deploy $0"), "{always}");
+        assert!(index_lines(&eager).is_empty());
 
         // A flag that is neither true nor false keeps its default and is reported.
         let folder = root.path().join("odd");

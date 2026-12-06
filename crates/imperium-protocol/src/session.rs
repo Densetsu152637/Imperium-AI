@@ -498,6 +498,13 @@ pub struct QueuedMessage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<Attachment>>", optional)]
     pub attachments: Vec<Attachment>,
+    /// A person typed it in one of their own clients (`session.send` with `typed`), so a
+    /// leading `/<skill>` or `/<command>` is expanded when it starts a turn. False for text
+    /// the daemon or an agent wrote (a brief for a session an agent starts, an initiative
+    /// suggestion, a message to a persistent agent), which reaches the model as written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub user_typed: bool,
 }
 
 /// A file attached to a user message: staged with `session.attach`, then sent with
@@ -914,7 +921,7 @@ mod tests {
         );
         let old: QueuedMessage =
             serde_json::from_value(json!({"id": "q1", "text": "hi", "steer": false})).unwrap();
-        assert!(old.attachments.is_empty());
+        assert!(old.attachments.is_empty() && !old.user_typed);
         let minimal: Attachment = serde_json::from_value(json!({
             "id": "a2", "name": "notes.txt", "kind": "text", "mime": "text/plain",
             "size": 3, "path": "/p/notes.txt"
@@ -932,6 +939,7 @@ mod tests {
             agent_id: None,
             confirm_budget: None,
             attachments: vec![attachment()],
+            typed: true,
         };
         let wire = serde_json::to_value(&params).unwrap();
         assert_eq!(wire["attachments"][0]["id"], "a1");
@@ -942,6 +950,8 @@ mod tests {
         let bare: crate::methods::SessionSendParams =
             serde_json::from_value(json!({"session_id": "s1", "text": "hi"})).unwrap();
         assert!(bare.attachments.is_empty());
+        // Left out, a message is not one a person typed: no `/` expansion.
+        assert!(!bare.typed);
     }
 
     #[test]
