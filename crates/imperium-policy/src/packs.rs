@@ -65,11 +65,21 @@ pub fn resolve(inputs: &PackInputs<'_>, project_dir: &Path) -> ResolvedPacks {
         .listed
         .iter()
         .filter_map(|root| {
-            if is_builtin_reference(root) {
-                inputs.bundled.clone().map(|bundled| (bundled, false))
-            } else {
-                Some((root.clone(), true))
+            if !is_builtin_reference(root) {
+                return Some((root.clone(), true));
             }
+            if root.to_str() == Some(DEPRECATED_BUILTIN) {
+                notices.push(format!(
+                    "{DEPRECATED_BUILTIN} is deprecated; use builtin:{CURRENT_BUILTIN}"
+                ));
+            }
+            if inputs.bundled.is_none() {
+                notices.push(format!(
+                    "workflow pack skipped: {} names the bundled pack, which is not available",
+                    root.display()
+                ));
+            }
+            inputs.bundled.clone().map(|bundled| (bundled, false))
         })
         .collect();
     let mut packs: Vec<Pack> = listed
@@ -110,16 +120,22 @@ pub fn resolve(inputs: &PackInputs<'_>, project_dir: &Path) -> ResolvedPacks {
     }
 }
 
-/// The names a `builtin:` entry in `workflow.packs` may use for the bundled pack. The old name
-/// stays an alias so existing configuration files keep working.
-const BUILTIN_NAMES: [&str; 2] = ["imperium-doctrine", "agent-custom-workflow"];
+/// The name a `builtin:` entry in `workflow.packs` uses for the bundled pack.
+const CURRENT_BUILTIN: &str = "imperium-doctrine";
+/// The old name, kept as an alias so existing configuration files keep working.
+const DEPRECATED_BUILTIN: &str = "builtin:agent-custom-workflow";
 
 /// Whether `entry` is `builtin:<name>` for the bundled pack.
 fn is_builtin_reference(entry: &Path) -> bool {
-    entry
-        .to_str()
-        .and_then(|text| text.strip_prefix("builtin:"))
-        .is_some_and(|name| BUILTIN_NAMES.contains(&name))
+    builtin_pack_name(entry).is_some()
+}
+
+/// The name of the bundled pack when `entry` is a `builtin:` reference to it (under either the
+/// current or the deprecated spelling), so a caller can tell it from a folder.
+pub fn builtin_pack_name(entry: &Path) -> Option<&'static str> {
+    let text = entry.to_str()?;
+    (text == DEPRECATED_BUILTIN || text.strip_prefix("builtin:") == Some(CURRENT_BUILTIN))
+        .then_some(CURRENT_BUILTIN)
 }
 
 /// Where personalities are looked up: `<config>/personalities/`, the listed folders, the pinned
@@ -215,7 +231,17 @@ mod tests {
                 Some(vec![("bundled".into(), false), ("mine".into(), true)]),
                 "{name}"
             );
-            assert!(notices.is_empty(), "{name}: {notices:?}");
+            if name == "builtin:agent-custom-workflow" {
+                assert_eq!(
+                    notices,
+                    vec![
+                        "builtin:agent-custom-workflow is deprecated; use builtin:imperium-doctrine"
+                            .to_string()
+                    ]
+                );
+            } else {
+                assert!(notices.is_empty(), "{name}: {notices:?}");
+            }
             assert_eq!(personality_sources(&inputs).packs, vec![mine.clone()]);
         }
         // An unknown name is an ordinary folder that cannot be read.
@@ -228,7 +254,35 @@ mod tests {
             config_dir: &base.path().join("config"),
             bundled: Some(pack(base.path(), "bundled")),
         };
-        assert_eq!(layers(&inputs).1.len(), 1);
+        let notices = layers(&inputs).1;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].starts_with("workflow pack skipped: ")
+                && notices[0].contains("builtin:other"),
+            "{notices:?}"
+        );
+    }
+
+    #[test]
+    fn a_builtin_entry_without_a_bundled_pack_is_skipped_with_a_notice() {
+        let base = tempfile::tempdir().unwrap();
+        let mine = pack(base.path(), "mine");
+        let listed = [PathBuf::from("builtin:imperium-doctrine"), mine];
+        let inputs = PackInputs {
+            enabled: true,
+            listed: &listed,
+            default_pack: false,
+            data_dir: &base.path().join("data"),
+            config_dir: &base.path().join("config"),
+            bundled: None,
+        };
+        let (packs, notices) = layers(&inputs);
+        assert_eq!(packs, Some(vec![("mine".into(), true)]));
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].contains("builtin:imperium-doctrine"),
+            "{notices:?}"
+        );
     }
 
     #[test]

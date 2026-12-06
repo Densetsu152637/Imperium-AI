@@ -12,7 +12,7 @@ the default. Fetching updates and the diff-and-accept flow are implemented ([Pac
 the policy crate that layers packs and decides permissions is implemented (see *The policy crate* below).
 
 Imperium ships with [Imperium Doctrine](https://github.com/Densetsu152637/Imperium-Doctrine)
-as its default **policy pack**: the root and leaf roles, delegation defaults, validation,
+as its default **policy pack**: the root/manager/leaf roles, delegation defaults, validation,
 git, research, debugging, and other workflows, plus personalities.
 
 - A snapshot is bundled in `policy/` at a pinned commit so the app works offline.
@@ -133,7 +133,7 @@ stays in `imperium-engine`, where it is tied to the agent's state. The
 | Pack concept                    | Imperium mechanism                                              |
 | ------------------------------- | --------------------------------------------------------------- |
 | `AGENTS.md` index and companions | Loaded on demand like skills: the index is always in context, companions load when their trigger applies |
-| Root and leaf roles             | Agent roles; each spawned agent receives its role's instructions |
+| Root / manager / leaf roles     | Agent roles; each spawned agent receives its role's instructions |
 | Profiles                        | Task templates with default requirements and budgets            |
 | Personalities                   | Root-only persona, selectable in settings                       |
 | Host adapter                    | Tool-name and capability mapping table                          |
@@ -217,7 +217,8 @@ place to set them:
 | `local-paths` file  | Imperium setting                                                 |
 | ------------------- | ---------------------------------------------------------------- |
 | `worktrees.md`      | `worktrees.location` / `worktrees.custom_path` ([14](14-projects-and-automation.md#worktrees)) |
-| `plan.md`           | `agents.max_concurrent` (the subagent cap; not built yet)         |
+| `plan.md`           | `agents.max_concurrent` (the subagent cap)                       |
+| `pool-managers.md`  | `agents.manager_pool` (how managers count toward the agent pool) |
 
 - The pack manifest declares this mapping (`local_paths` below), and the Imperium host adapter
   tells agents to resolve these values through the app rather than reading files.
@@ -239,13 +240,15 @@ A pack is a directory or Git repository with an `imperium-pack.toml`:
 name = "imperium-doctrine"
 version = "git:<commit>"
 entry = "AGENTS.md"                 # always-loaded index
-roles = { root = "workflows/AGENTS.root.md", leaf = "workflows/AGENTS.leaf.md" }
+roles = { root = "workflows/AGENTS.root.md", manager = "workflows/AGENTS.manager.md",
+          leaf = "workflows/AGENTS.leaf.md" }
 personalities = "personalities/"
 adapter = "guides/host-adapters.md#imperium"
 
 [local_paths]                       # pack files whose values come from Imperium settings
 "worktrees.md" = "worktrees.custom_path"
-"plan.md" = "agents.max_concurrent"     # not built yet
+"plan.md" = "agents.max_concurrent"
+"pool-managers.md" = "agents.manager_pool"
 ```
 
 Packs without a manifest are loaded by convention from `AGENTS.md`.
