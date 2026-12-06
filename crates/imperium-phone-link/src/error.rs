@@ -20,6 +20,10 @@ pub enum LinkError {
     Timeout,
     #[error("the computer refused this device")]
     Unauthorized,
+    /// The computer refused the pairing code (wrong, expired, used, or withdrawn after too many
+    /// wrong tries), with the computer's reason. Make a new code; trying the same one again fails.
+    #[error("the computer refused the pairing code: {0}")]
+    PairingRefused(String),
     #[error("the credential store failed: {0}")]
     Credential(String),
     #[error("this device is not paired with that computer")]

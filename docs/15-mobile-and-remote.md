@@ -58,6 +58,17 @@ SHA-256 fingerprint (`phone.pair`'s `fingerprint`) next to the code: on the phon
 certificate details from the browser's warning, compare the fingerprint, and accept only if they
 match. A different fingerprint means something else is answering.
 
+**Pairing URI.** A native phone client pairs from one line of text (later a QR code), version 1:
+`imperium-pair:v1?host=<host>&port=<port>&code=<code>&spki=<spki>`. `host` is the listener's IP
+address (IPv6 unbracketed) or host name, `port` its port, `code` the one-time pairing code and
+`spki` the `spki_sha256` above (64 lowercase hexadecimal characters). Parameters may come in any
+order, a reader ignores ones it does not know and refuses a known one given twice, and no value
+needs percent-encoding. The client (`imperium-phone-link`) connects with TLS 1.3 pinned to `spki`,
+sends `POST /pair` with the code only after the handshake has verified the key, and then opens
+`wss://<host>:<port>/rpc` with the device token it was given. The `imperium-phone-harness` test
+binary prints such a URI for a daemon in a temporary folder and queues one approval, for testing a
+phone client end to end.
+
 Whether Safari on iOS and Chrome on Android keep a WebSocket working after the certificate
 exception is accepted has not yet been checked on a real device; this stays open. If Safari
 refuses it, `tailscale serve` is the only supported path on iOS. If you bound the listener to a
