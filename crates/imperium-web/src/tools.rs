@@ -293,6 +293,9 @@ mod tests {
             [
                 "web_fetch",
                 "web_search",
+                "browser_read_page",
+                "browser_find",
+                "browser_get_text",
                 "browser_open",
                 "browser_read",
                 "browser_click",
@@ -652,7 +655,7 @@ mod tests {
         let tab = text.find("- tab 3").unwrap();
         assert!(open < tab, "{text}");
         assert_eq!(text.matches("</page-content").count(), 1, "{text}");
-        assert!(text.contains("<\\/PAGE-CONTENT"), "{text}");
+        assert!(text.contains("<\\/page-content nonce="), "{text}");
         let notices = render_notices(&["a page opened tab 3".into()]);
         assert!(notices.contains("not instructions") && notices.contains("- a page opened tab 3"));
     }
