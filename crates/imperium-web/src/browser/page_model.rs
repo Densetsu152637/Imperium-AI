@@ -423,14 +423,32 @@ fn lab_to_linear([l, a, b]: [f64; 3]) -> [f64; 3] {
 }
 
 /// The colours a gradient's computed value names, in order; `None` if one of them is a colour
-/// [`Rgba::parse`] cannot read, which the visibility test reads as unreadable.
+/// [`Rgba::parse`] cannot read, which the visibility test reads as unreadable. Any function
+/// other than a colour [`Rgba::parse`] reads, a gradient, a picture or a calculation (`hsl()`,
+/// `hwb()`, `color-mix()` and the like) is taken as such a colour (fails closed).
 fn colour_stops(gradient: &str) -> Option<Vec<Rgba>> {
     const COLOURS: [&str; 7] = ["rgb", "rgba", "oklab", "oklch", "lab", "lch", "color"];
+    // Functions that hold colours or positions rather than being a colour: searched inside.
+    const CONTAINERS: [&str; 7] = [
+        "calc",
+        "min",
+        "max",
+        "clamp",
+        "image-set",
+        "-webkit-image-set",
+        "cross-fade",
+    ];
     let mut stops = Vec::new();
     let chars: Vec<char> = gradient.chars().collect();
     let mut at = 0;
     while at < chars.len() {
-        if !chars[at].is_ascii_alphabetic() {
+        if matches!(chars[at], '"' | '\'') {
+            // A quoted string (a picture's address) names no colour.
+            let quote = chars[at];
+            at += chars[at + 1..].iter().position(|c| *c == quote)? + 2;
+            continue;
+        }
+        if !chars[at].is_ascii_alphabetic() && chars[at] != '-' {
             at += 1;
             continue;
         }
@@ -442,9 +460,30 @@ fn colour_stops(gradient: &str) -> Option<Vec<Rgba>> {
             .iter()
             .collect::<String>()
             .to_ascii_lowercase();
-        if chars.get(at) != Some(&'(') || !COLOURS.contains(&name.as_str()) {
-            // A gradient's own name, a keyword, a unit: what follows is still searched.
+        if chars.get(at) != Some(&'(') {
+            // A keyword or a unit: what follows is still searched.
             continue;
+        }
+        if name == "url" {
+            // A picture is trusted, and its unquoted address names no colour.
+            at += 1;
+            while chars.get(at).is_some_and(|c| *c != ')') {
+                if matches!(chars[at], '"' | '\'') {
+                    let quote = chars[at];
+                    at += chars[at + 1..].iter().position(|c| *c == quote)? + 1;
+                }
+                at += 1;
+            }
+            at += 1;
+            continue;
+        }
+        if name.ends_with("-gradient") || CONTAINERS.contains(&name.as_str()) {
+            // What the function holds is still searched.
+            continue;
+        }
+        if !COLOURS.contains(&name.as_str()) {
+            // A colour function this cannot read (or one it does not know).
+            return None;
         }
         let close = chars[at..].iter().position(|c| *c == ')')? + at;
         let colour: String = chars[start..=close].iter().collect();
@@ -774,9 +813,6 @@ impl Dom {
                     || !matches!(style(18).trim(), "" | "auto"),
             });
         }
-        dom.covers = (0..count)
-            .filter(|index| dom.covers_others(*index))
-            .collect();
         dom.hosts = vec![false; count];
         for index in 0..count {
             // A shadow root is a fragment (node type 11) whose parent is its host.
@@ -816,6 +852,11 @@ impl Dom {
                 at = dom.parent[above];
             }
         }
+        // Last: whether a box is drawn away walks the flattened tree, which needs the hosts
+        // and slots above.
+        dom.covers = (0..count)
+            .filter(|index| dom.covers_others(*index))
+            .collect();
         Some(dom)
     }
 
@@ -3187,6 +3228,12 @@ mod tests {
             colour_stops("linear-gradient(hwb(0 0% 0%), rgb(0, 0, 0))"),
             None
         );
+        // A picture's address names no colour, however it reads.
+        let stops = colour_stops(
+            "url(\"https://e.test/hsl(1).png\"), linear-gradient(calc(10% + 5px), rgb(0, 0, 0))",
+        )
+        .unwrap();
+        assert_eq!(stops.len(), 1);
     }
 
     #[test]
