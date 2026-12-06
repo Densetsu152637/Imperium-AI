@@ -962,9 +962,9 @@ is told instead.
   (recorded when the branch was made, as a commit on the private ref
   `refs/imperium/branches/<branch session id>/<k>` in the repository, so `git gc` keeps it; it
   goes when the branch is deleted), `ours` is the source's files now and `theirs` the branch's
-  files now. Both are snapshotted the way checkpoints are (every file git would see, byte for
-  byte, uncommitted and untracked files included), and `git merge-tree --write-tree
-  --merge-base=<base> <ours> <theirs>` merges them in memory through the daemon's
+  committed state (its worktree's HEAD). `ours` is snapshotted the way checkpoints are (every
+  file git would see, byte for byte, uncommitted and untracked files included), and
+  `git merge-tree --write-tree --merge-base=<base> <ours> <theirs>` merges them in memory through the daemon's
   [safe git](05-tools-and-isolation.md): filters and merge drivers a repository names do not run.
   The source's index, HEAD and branches are never touched. It needs git 2.40 or newer (older
   git is refused with a message).
@@ -995,7 +995,11 @@ is told instead.
 - **Who and when.** The branch and its source must both be loaded (not archived) and idle: no
   running turn in either, and no command the source's agent started in the background still
   running. The source must keep checkpoints (`sessions.checkpoints`); without them the merge
-  could not be undone and is refused, a dry run included, so the merge is never offered. Like
+  could not be undone and is refused, a dry run included, so the merge is never offered. The
+  branch's worktrees must hold nothing uncommitted: a tracked edit, a staged change or an
+  untracked file that is not ignored, in any of its repositories, refuses the merge (a dry run
+  included) with an error that names the files and says to commit them in the branch first, as
+  only the committed state is merged. Like
   `session.compare`, when the branch or its source reaches further than a plain session it is
   the user's own call: a token holder, paired phone, agent command or server connection gets
   `-32005`.

@@ -119,6 +119,29 @@ pub(crate) fn keep_base(
     Ok(commit)
 }
 
+/// The uncommitted changes in the working tree at `top`, by path: tracked files edited or
+/// staged, and untracked files that are not ignored.
+pub(crate) fn uncommitted(top: &Path) -> Result<Vec<String>, String> {
+    let out = run(command(top).args([
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--no-renames",
+    ]))?;
+    Ok(status_paths(&out))
+}
+
+/// The paths of `git status --porcelain=v1 -z --no-renames` output (`XY path`, NUL-separated).
+fn status_paths(out: &[u8]) -> Vec<String> {
+    let paths: BTreeSet<String> = out
+        .split(|byte| *byte == 0)
+        .filter(|record| record.len() > 3)
+        .map(|record| String::from_utf8_lossy(&record[3..]).into_owned())
+        .collect();
+    paths.into_iter().collect()
+}
+
 /// Deletes the base refs of branch session `branch` in the repository at `top`.
 pub(crate) fn forget_base(top: &Path, branch: &str) {
     let prefix = format!("{BRANCH_REFS}/{branch}/");
@@ -837,5 +860,26 @@ mod tests {
         after.insert("a.txt".into(), entry("2"));
         assert_eq!(submodules(&before, &after), ["vendor/lib"]);
         assert_eq!(checkpoints::differing(&before, &after), ["a.txt"]);
+    }
+
+    #[test]
+    fn uncommitted_changes_are_edits_staged_changes_and_untracked_files_never_ignored_ones() {
+        let (_dir, top) = repo();
+        assert!(uncommitted(&top).unwrap().is_empty(), "a clean tree");
+        std::fs::write(top.join("a.txt"), "edited\n").unwrap();
+        std::fs::write(top.join("b.txt"), "staged\n").unwrap();
+        git(&top, &["add", "b.txt"]);
+        std::fs::create_dir_all(top.join("sub")).unwrap();
+        std::fs::write(top.join("sub/new.txt"), "untracked\n").unwrap();
+        std::fs::create_dir_all(top.join(".git/info")).unwrap();
+        std::fs::write(top.join(".git/info/exclude"), "ignored.txt\n").unwrap();
+        std::fs::write(top.join("ignored.txt"), "ignored\n").unwrap();
+        assert_eq!(
+            uncommitted(&top).unwrap(),
+            ["a.txt", "b.txt", "sub/new.txt"]
+        );
+        git(&top, &["add", "-A"]);
+        git(&top, &["commit", "-q", "-m", "work"]);
+        assert!(uncommitted(&top).unwrap().is_empty(), "committed");
     }
 }
