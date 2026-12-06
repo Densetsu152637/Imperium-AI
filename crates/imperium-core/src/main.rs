@@ -218,6 +218,16 @@ async fn run() -> anyhow::Result<()> {
         daemon.stop_background_processes(BACKGROUND_STOP_WAIT),
         daemon.stop_terminals(BACKGROUND_STOP_WAIT),
     );
+    // Containers of stopped commands are removed by ID in the background: let those removals
+    // finish (briefly) so none is left running once the daemon is gone.
+    let left = tokio::task::spawn_blocking(|| {
+        imperium_tools::flush_container_removals(BACKGROUND_STOP_WAIT)
+    })
+    .await
+    .unwrap_or(0);
+    if left > 0 {
+        tracing::warn!(left, "container removals still running at shutdown");
+    }
     if tokio::time::timeout(BACKGROUND_STOP_WAIT, daemon.stop_speech())
         .await
         .is_err()

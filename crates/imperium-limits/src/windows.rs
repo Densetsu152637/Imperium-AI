@@ -179,6 +179,15 @@ impl Job {
             // Hundredths of a percent of the whole machine.
             rate.Anonymous.CpuRate = u32::from(percent.clamp(1, 100)) * 100;
             self.set(JobObjectCpuRateControlInformation, &rate)?;
+        } else if self
+            .query::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>(JobObjectCpuRateControlInformation)
+            .is_ok_and(|rate| rate.ControlFlags != 0)
+        {
+            // A cap set before is lifted (warn mode, a raised setting): no flags disables it.
+            self.set(
+                JobObjectCpuRateControlInformation,
+                &JOBOBJECT_CPU_RATE_CONTROL_INFORMATION::default(),
+            )?;
         }
         Ok(())
     }
@@ -1005,6 +1014,43 @@ mod tests {
             session: Some("s".to_owned()),
             label: "test".to_owned(),
         }
+    }
+
+    /// Setting no caps on a job that had them lifts them all (warn mode on a session's or the
+    /// total's job): the memory and process flags and the CPU rate.
+    #[test]
+    fn empty_caps_lift_the_caps_a_job_had() {
+        let job = Job::new().unwrap();
+        job.limit(
+            &Caps {
+                memory_bytes: Some(256 << 20),
+                processes: Some(8),
+                cpu_percent: Some(25),
+                ..Caps::default()
+            },
+            false,
+        )
+        .unwrap();
+        let flags = |job: &Job| {
+            job.query::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>(JobObjectExtendedLimitInformation)
+                .unwrap()
+                .BasicLimitInformation
+                .LimitFlags
+        };
+        let rate = |job: &Job| {
+            job.query::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>(
+                JobObjectCpuRateControlInformation,
+            )
+            .unwrap()
+            .ControlFlags
+        };
+        assert_ne!(flags(&job) & JOB_OBJECT_LIMIT_JOB_MEMORY, 0);
+        assert_ne!(rate(&job), 0);
+        job.limit(&Caps::default(), false).unwrap();
+        assert_eq!(flags(&job) & JOB_OBJECT_LIMIT_JOB_MEMORY, 0);
+        assert_eq!(flags(&job) & JOB_OBJECT_LIMIT_ACTIVE_PROCESS, 0);
+        assert_ne!(flags(&job) & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 0);
+        assert_eq!(rate(&job), 0);
     }
 
     /// A failed assignment or resume leaves no running process: the suspended process is ended

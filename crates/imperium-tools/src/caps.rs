@@ -221,11 +221,54 @@ pub fn groups_changed(warn: bool, session: Caps) {
     }
 }
 
-/// A session ended: its aggregate is forgotten and its job or cgroup removed.
-pub fn session_ended(session: &str) {
-    let group = lock(groups()).remove(session);
-    if let Some(group) = group {
-        group.limits.remove_session(session);
+/// Which owner (a session's background-process table) holds each session's aggregate. A
+/// session that is unloaded and loaded again gets a new table, which claims the aggregate anew:
+/// the old table going away later must not tear down the group the new one uses.
+fn claims() -> &'static Mutex<HashMap<String, u64>> {
+    static CLAIMS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    CLAIMS.get_or_init(Mutex::default)
+}
+
+/// One owner's hold on a session's aggregate. Dropping it ends the session's aggregate (its
+/// job or cgroup is removed, and what is left in it stopped), unless a newer owner has claimed
+/// the session since.
+#[derive(Debug)]
+pub(crate) struct SessionClaim {
+    session: String,
+    token: u64,
+}
+
+impl SessionClaim {
+    /// Claims `session`'s aggregate for a new owner, superseding any earlier claim.
+    pub(crate) fn new(session: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let token = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        lock(claims()).insert(session.to_owned(), token);
+        Self {
+            session: session.to_owned(),
+            token,
+        }
+    }
+
+    pub(crate) fn session(&self) -> &str {
+        &self.session
+    }
+}
+
+impl Drop for SessionClaim {
+    fn drop(&mut self) {
+        {
+            let mut claims = lock(claims());
+            if claims.get(&self.session) != Some(&self.token) {
+                // A newer owner holds the session: its group stays.
+                return;
+            }
+            claims.remove(&self.session);
+        }
+        let group = lock(groups()).remove(&self.session);
+        if let Some(group) = group {
+            group.limits.remove_session(&self.session);
+        }
     }
 }
 
@@ -276,7 +319,7 @@ impl ContainerGuard {
         &self.cidfile
     }
 
-    /// The client ended on its own: `--rm` removes the container.
+    /// The client exited 0: `--rm` removed the container.
     pub(crate) fn ended_on_its_own(&mut self) {
         self.remove = false;
     }
@@ -307,10 +350,39 @@ impl Drop for ContainerGuard {
             drop(reservation);
         };
         // Without a thread nothing is removed, and the memory is given back now.
-        let _ = std::thread::Builder::new()
+        if let Ok(handle) = std::thread::Builder::new()
             .name("imperium-container-rm".into())
-            .spawn(clean);
+            .spawn(clean)
+        {
+            let mut pending = lock(pending_removals());
+            pending.retain(|handle| !handle.is_finished());
+            pending.push(handle);
+        }
     }
+}
+
+/// Container removals still running in the background.
+fn pending_removals() -> &'static Mutex<Vec<std::thread::JoinHandle<()>>> {
+    static PENDING: OnceLock<Mutex<Vec<std::thread::JoinHandle<()>>>> = OnceLock::new();
+    PENDING.get_or_init(Mutex::default)
+}
+
+/// Waits up to `bound` for the container removals still running (the daemon shutting down), and
+/// then removes this daemon's container ID folder. Returns how many were still running.
+pub fn flush_container_removals(bound: Duration) -> usize {
+    let deadline = std::time::Instant::now() + bound;
+    let mut pending = std::mem::take(&mut *lock(pending_removals()));
+    while !pending.is_empty() && std::time::Instant::now() < deadline {
+        pending.retain(|handle| !handle.is_finished());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    pending.retain(|handle| !handle.is_finished());
+    if pending.is_empty()
+        && let Some(Ok(folder)) = CID_FOLDER.get()
+    {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+    pending.len()
 }
 
 /// Runs a short helper program and waits for it, ignoring its output.
@@ -324,17 +396,46 @@ pub(crate) fn quietly(program: &str, args: &[&str]) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-/// A fresh `--cidfile` path: the runtime refuses one that exists.
-fn cidfile() -> PathBuf {
+/// This daemon's folder for container ID files: private to the user (0700 on Unix), made fresh
+/// so no other user can have placed it or a link at its name.
+static CID_FOLDER: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+
+fn cid_folder() -> Result<&'static PathBuf, ToolError> {
+    CID_FOLDER
+        .get_or_init(|| {
+            let base = std::env::var_os("XDG_RUNTIME_DIR")
+                .filter(|dir| !dir.is_empty())
+                .map_or_else(std::env::temp_dir, PathBuf::from);
+            let mut last = None;
+            for attempt in 0..100u32 {
+                let folder = base.join(format!(
+                    "imperium-cid-{}-{attempt}",
+                    std::process::id()
+                ));
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+                // `create` fails on anything already there, a link included.
+                match builder.create(&folder) {
+                    Ok(()) => return Ok(folder),
+                    Err(error) => last = Some(error),
+                }
+            }
+            Err(format!(
+                "cannot make the container ID folder in {}: {}",
+                base.display(),
+                last.map_or_else(String::new, |error| error.to_string())
+            ))
+        })
+        .as_ref()
+        .map_err(|message| ToolError::Io(message.clone()))
+}
+
+/// A fresh `--cidfile` path in [`cid_folder`]: the runtime refuses one that exists.
+fn cidfile() -> Result<PathBuf, ToolError> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos());
-    std::env::temp_dir().join(format!(
-        "imperium-cid-{}-{nanos:x}-{serial}",
-        std::process::id()
-    ))
+    Ok(cid_folder()?.join(format!("run-{serial}.cid")))
 }
 
 /// Whether a container runtime's `info` (as JSON) says it enforces memory and process caps:
@@ -402,7 +503,7 @@ pub(crate) fn container_run(
     owner: Option<&str>,
     label: &str,
 ) -> Result<ContainerRun, ToolError> {
-    let cidfile = cidfile();
+    let cidfile = cidfile()?;
     let mut run = ContainerRun {
         flags: vec![format!("--cidfile={}", cidfile.display())],
         unenforced: false,
@@ -671,6 +772,26 @@ fn stopped_text(limit: Limit, value: u64, peak: u64, setting: &str) -> String {
     )
 }
 
+/// A session's configured memory cap and the memory its running containers hold of it.
+fn session_held(session: &str) -> Option<(u64, u64)> {
+    let table = lock(groups());
+    let group = table.get(session)?;
+    Some((group.caps.memory_bytes?, group.reserved))
+}
+
+/// `text` with how much of the session's cap running containers hold, after its first clause.
+fn held_text(text: &str, held: u64, cap: u64) -> String {
+    let note = format!(
+        " ({} of {} held by running containers)",
+        gib(held),
+        gib(cap)
+    );
+    match text.split_once(';') {
+        Some((first, rest)) => format!("{first}{note};{rest}"),
+        None => format!("{text}{note}"),
+    }
+}
+
 /// A label from outside, cleaned and cut for a notice.
 pub(crate) fn clean_label(label: &str) -> String {
     let cleaned = crate::processes::strip_controls(&label.replace(['\n', '\r'], " "));
@@ -710,6 +831,33 @@ impl<'a> RunSpec<'a> {
             owner,
             confinement: None,
         }
+    }
+}
+
+impl<'a> RunSpec<'a> {
+    /// A command built by `sandbox`, with the confinement the sandbox returned. A Landlock-tier
+    /// command whose confinement went missing is refused here: in a unit its `pre_exec` hook
+    /// would be dropped by the launcher, and the command would run unconfined.
+    ///
+    /// # Errors
+    /// A Landlock-tier command with no confinement.
+    pub(crate) fn for_sandbox(
+        sandbox: &crate::Sandbox,
+        confinement: Option<&'a Confinement>,
+        label: &'a str,
+        scope: &'a CapScope,
+        owner: Option<&'a str>,
+    ) -> Result<Self, ToolError> {
+        if matches!(sandbox, crate::Sandbox::OsLandlock { .. }) && confinement.is_none() {
+            return Err(ToolError::Io(
+                "the command was not run: its Landlock confinement was lost on the way to its                  resource unit, and a Landlock-tier command never runs unconfined"
+                    .into(),
+            ));
+        }
+        Ok(Self {
+            confinement,
+            ..Self::new(CapClass::Command, label, scope, owner)
+        })
     }
 }
 
@@ -918,7 +1066,17 @@ impl Capped {
                         .report
                         .as_ref()
                         .map_or_else(|| setting("command", limit), |r| setting(r.class, limit));
-                    let text = stopped_text(limit, value, peak, &key);
+                    // The session's cap as configured, and what its containers hold of it
+                    // (the group's own cap was lowered by as much).
+                    let session = self.report.as_ref().and_then(|r| r.session.as_deref());
+                    let (value, held) = match (limit, session.and_then(session_held)) {
+                        (Limit::SessionMemory, Some((configured, held))) => (configured, held),
+                        _ => (value, 0),
+                    };
+                    let mut text = stopped_text(limit, value, peak, &key);
+                    if held > 0 {
+                        text = held_text(&text, held, value);
+                    }
                     if let Some(report) = &self.report {
                         report.notice(limit, value, peak, "stopped", text.clone());
                     }
@@ -926,9 +1084,10 @@ impl Capped {
                 }
             },
         };
-        // A container client that exited with a code ended on its own, and `--rm` removed its
-        // container; one stopped or killed leaves it to the guard.
-        if let (Outcome::Exited(Some(_)), Some(guard)) = (&outcome, &mut self.container) {
+        // Only a client that exited 0 is sure to have run `--rm`: any other ending (a failed
+        // command, a client killed from outside, a stop or a cap) leaves the removal by ID to
+        // the guard, which is harmless when the container is already gone.
+        if let (Outcome::Exited(Some(0)), Some(guard)) = (&outcome, &mut self.container) {
             guard.ended_on_its_own();
         }
         outcome
@@ -1239,6 +1398,64 @@ mod tests {
             Some(Caps::default()),
             "warn mode leaves the session no enforced cap"
         );
+    }
+
+    #[test]
+    fn an_older_owner_going_away_leaves_a_resumed_sessions_aggregate() {
+        let limits = test_limits();
+        let plan = Plan {
+            limits: Arc::clone(&limits),
+            caps: Caps::default(),
+            warn: false,
+            session: Some(Caps {
+                memory_bytes: Some(1 << 30),
+                ..Caps::default()
+            }),
+        };
+        let old = SessionClaim::new("resumed");
+        enter(&plan, "resumed");
+        // The session is loaded again while the old table is still alive.
+        let new = SessionClaim::new("resumed");
+        enter(&plan, "resumed");
+        drop(old);
+        assert!(lock(groups()).contains_key("resumed"), "the new owner's group stays");
+        assert_eq!(
+            limits.group_caps("session:resumed"),
+            plan.session,
+            "its job or cgroup is still there"
+        );
+        drop(new);
+        assert!(!lock(groups()).contains_key("resumed"));
+        assert_eq!(limits.group_caps("session:resumed"), None);
+    }
+
+    #[test]
+    fn a_session_stop_says_what_its_containers_hold() {
+        let text = stopped_text(
+            Limit::SessionMemory,
+            4 << 30,
+            3 << 30,
+            &setting("command", Limit::SessionMemory),
+        );
+        let text = held_text(&text, 1 << 30, 4 << 30);
+        assert!(
+            text.starts_with(
+                "session memory limit 4 GiB reached (peak 3.0 GiB) (1 GiB of 4 GiB held by                  running containers); the command"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("limits.session.memory_mb"), "{text}");
+    }
+
+    #[test]
+    fn a_landlock_command_without_its_confinement_is_refused() {
+        let scope = CapScope::default();
+        let landlock = crate::Sandbox::OsLandlock { network: false };
+        let error = RunSpec::for_sandbox(&landlock, None, "true", &scope, None).unwrap_err();
+        assert!(error.to_string().contains("never runs unconfined"), "{error}");
+        let confinement = Confinement::default();
+        assert!(RunSpec::for_sandbox(&landlock, Some(&confinement), "true", &scope, None).is_ok());
+        assert!(RunSpec::for_sandbox(&crate::Sandbox::Policy, None, "true", &scope, None).is_ok());
     }
 
     #[test]

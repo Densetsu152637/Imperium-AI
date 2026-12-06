@@ -49,8 +49,9 @@ struct Table {
     /// What foreground commands left running in their units (still capped); stopped with the
     /// session.
     lingering: Vec<imperium_limits::UnitHandle>,
-    /// The session whose commands these are: its cap aggregate goes when the table does.
-    session: Option<String>,
+    /// This table's claim on its session's cap aggregate, which goes when the table does
+    /// (unless the session has been loaded again since, with a table of its own).
+    session: Option<crate::caps::SessionClaim>,
 }
 
 #[derive(Debug)]
@@ -110,9 +111,6 @@ impl Drop for Table {
         self.lingering
             .iter()
             .for_each(imperium_limits::UnitHandle::stop);
-        if let Some(session) = &self.session {
-            crate::caps::session_ended(session);
-        }
     }
 }
 
@@ -365,10 +363,13 @@ impl Processes {
         let flags = container_run.as_ref().map_or(&[][..], |run| &run.flags[..]);
         let (process, confinement) =
             Sandbox::workspace_command(workspace, command, Some(&container), flags)?;
-        let spec = caps::RunSpec {
-            confinement: confinement.as_ref(),
-            ..caps::RunSpec::new(caps::CapClass::Command, command, scope, workspace.owner())
-        };
+        let spec = caps::RunSpec::for_sandbox(
+            workspace.sandbox(),
+            confinement.as_ref(),
+            command,
+            scope,
+            workspace.owner(),
+        )?;
         let container = match (workspace.sandbox(), &container_run) {
             (Sandbox::Container { runtime, .. }, Some(run)) => {
                 Some((runtime.clone(), run.guard.cidfile().to_owned()))
@@ -471,7 +472,11 @@ impl Processes {
     /// Names the session whose commands these are, so its cap aggregate is removed with the
     /// table.
     pub(crate) fn set_session(&self, session: Option<String>) {
-        lock(&self.0).session = session;
+        let mut table = lock(&self.0);
+        let same = table.session.as_ref().map(crate::caps::SessionClaim::session) == session.as_deref();
+        if !same {
+            table.session = session.as_deref().map(crate::caps::SessionClaim::new);
+        }
     }
 
     /// Keeps what a foreground command left running in its unit, to stop it with the session.

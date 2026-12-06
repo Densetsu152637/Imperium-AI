@@ -84,10 +84,13 @@ pub(crate) async fn run_command(
     let flags = container.as_ref().map_or(&[][..], |run| &run.flags[..]);
     let unenforced = container.as_ref().is_some_and(|run| run.unenforced);
     let (process, confinement) = Sandbox::workspace_command(workspace, command, None, flags)?;
-    let spec = caps::RunSpec {
-        confinement: confinement.as_ref(),
-        ..caps::RunSpec::new(caps::CapClass::Command, command, scope, workspace.owner())
-    };
+    let spec = caps::RunSpec::for_sandbox(
+        workspace.sandbox(),
+        confinement.as_ref(),
+        command,
+        scope,
+        workspace.owner(),
+    )?;
     let output =
         caps::run_with(process, spec, None, timeout, container.map(|run| run.guard)).await?;
     if let Some(lingering) = output.lingering {

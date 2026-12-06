@@ -1953,13 +1953,21 @@ those spawn sites follow.
   total have no cap, and a container gets no cap flags. A command past its memory cap, or a
   session's commands together past the session's, is only reported (`warned`). Switching
   `limits.mode` applies to the aggregates at once.
+- **A session's aggregate** is removed when the session's last workspace goes away, unless the
+  session was loaded again meanwhile: the newer load owns it then.
+- **Notices.** `resource.limited` goes to the user's own clients, not to a paired phone (it
+  carries the command line).
 - **Containers.** The container tier adds `--memory`, `--memory-swap` and `--pids-limit` (and
   `--cpus` with a CPU cap) to `docker run`. A container counts against its session at its cap
   while it runs: one whose cap does not fit in what its session has left (its commands' use and
   its other containers' caps) is refused (`refused_start`), and the session's own memory cap is
-  lowered by as much until it ends. Every run writes `--cidfile`; a container whose command timed
-  out, was stopped or hit a cap is removed by that ID (`docker rm -f`), and its share of the
-  session is given back only once it is gone. A rootless runtime that cannot apply the flags
+  lowered by as much until it ends; a command a session cap stops is told how much of the cap
+  running containers hold. Every run writes `--cidfile`, in a folder private to the daemon
+  (0700, under `$XDG_RUNTIME_DIR` or the temporary folder); unless the client exited 0 (so
+  `--rm` ran), the container is removed by that ID (`docker rm -f`): a command that failed, timed
+  out, was stopped or hit a cap, or whose client was killed from outside. Its share of the
+  session is given back only once it is gone, and the daemon waits briefly for removals still
+  running when it shuts down. A rootless runtime that cannot apply the flags
   (its `info` reports no memory or pids limit support) runs the container without them, the
   result says "limits not enforced by the container runtime", and the container is polled with
   `stats` every 10 s instead, as it is in warn mode.
