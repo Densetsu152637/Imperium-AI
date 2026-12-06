@@ -189,7 +189,9 @@ for Claude Code in this layout is read as it is; its files are never edited for 
   does not list itself (`skill:doctrine:git-publication#root-session-end-push` when only the root
   lists the skill). A section of a root file that a non-root index lists is served (the leaf
   index's `doctrine:recovery` "Stalls and recovery"). A whole file or skill served to another
-  role leaves its root-only sections out, saying so. The root is served everything.
+  role leaves its root-only sections out, saying so, including a section only the root's index
+  lists (a root row loading `failure-catalog.md#index` keeps "Index" out of the whole file). The
+  root is served everything.
 - **Other spellings.** A reference is judged in the form the index keeps, ignoring case:
   `skill:<name>/SKILL.md` is `skill:<name>`, backslashes are slashes, empty and `.` path parts
   are dropped, and a pack file is named as its folder names it (so another case or a short name
