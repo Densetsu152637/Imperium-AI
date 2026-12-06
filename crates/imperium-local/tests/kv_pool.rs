@@ -16,9 +16,11 @@ use imperium_config::{ContextLimit, LlamaCppSettings, LocalModelSettings, Routin
 use imperium_engine::{ResolvedModel, Session, SessionConfig};
 use imperium_local::gguf::GgufInfo;
 use imperium_local::hardware::{Gpu, Hardware};
+use imperium_local::residency::{Action, Reason};
 use imperium_local::scan::{Format, LocalModel};
 use imperium_local::supervisor::{
-    LaunchFuture, LaunchSpec, Launcher, Runtimes, Server, StopFuture, Supervisor, SwapDirection,
+    KvFillFuture, LaunchFuture, LaunchSpec, Launcher, Runtimes, Server, StopFuture, Supervisor,
+    SwapDirection,
 };
 use imperium_models::Endpoint;
 use imperium_protocol::session::{PermissionDecision, SessionEvent};
@@ -38,6 +40,8 @@ struct Log {
     stopped: Mutex<Vec<String>>,
     /// How long a launch takes, in milliseconds.
     launch_ms: AtomicU32,
+    /// How full the servers report their KV cache, in thousandths.
+    fill_permille: AtomicU32,
 }
 
 impl Log {
@@ -108,6 +112,11 @@ struct Running {
 impl Server for Running {
     fn base_url(&self) -> &str {
         &self.url
+    }
+
+    fn kv_fill(&self) -> KvFillFuture<'_> {
+        let fill = f64::from(self.log.fill_permille.load(Ordering::SeqCst)) / 1000.0;
+        Box::pin(async move { Some(fill) })
     }
 
     fn stop(&self) -> StopFuture<'_> {
@@ -1166,4 +1175,81 @@ async fn the_listed_estimate_is_the_plan_the_model_is_loaded_with() {
     );
     assert!(log.args("small").contains(&format!("--ctx-size {pool} ")));
     drop((busy, lease));
+}
+
+#[tokio::test]
+async fn an_idle_pool_is_measured_and_shrinks_between_calls_but_never_under_one() {
+    let (supervisor, log) = start_auto(64);
+    // A call too big for the 16k pool: the model starts with 32k.
+    let lease = supervisor
+        .acquire_with("a", "s/root", small(20_000))
+        .await
+        .unwrap();
+    assert!(log.args("a").contains("--ctx-size 32768 "));
+    assert!(log.args("a").contains("--metrics"));
+    // A shrink asks nothing of a model in use: it is refused and nothing is held back.
+    let shrink = |tokens| Action::ResizePool {
+        model: "a".into(),
+        tokens,
+    };
+    assert!(
+        supervisor
+            .execute(shrink(16_384), Reason::Shrink)
+            .await
+            .is_err()
+    );
+    assert_eq!(log.launches("a"), 1);
+    drop(lease);
+    // Idle now; the sample says how full the server reports the pool, and its starting pool.
+    log.fill_permille.store(100, Ordering::SeqCst);
+    let samples = supervisor.pool_samples().await;
+    assert_eq!(samples.len(), 1, "{samples:?}");
+    let sample = &samples[0];
+    assert_eq!((sample.pool_tokens, sample.floor), (32_768, 16_384));
+    assert!(sample.idle && !sample.squeezed);
+    assert!((sample.fill - 0.1).abs() < 1e-9, "{}", sample.fill);
+    // The shrink restarts it (nothing was running), and it comes back with the smaller pool.
+    let mut swaps = supervisor.swap_events();
+    supervisor
+        .execute(shrink(16_384), Reason::Shrink)
+        .await
+        .unwrap();
+    assert!(supervisor.loaded().is_empty());
+    let event = tokio::time::timeout(Duration::from_secs(5), swaps.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.reason, "shrink");
+    drop(supervisor.acquire("a", "s/root").await.unwrap());
+    assert!(log.args("a").contains("--ctx-size 16384 "));
+    assert_eq!(supervisor.loaded()[0].pool_tokens, 16_384);
+}
+
+#[tokio::test]
+async fn a_slot_wait_says_how_many_slots_are_in_use() {
+    let mut settings = settings();
+    settings.slots = Some(1);
+    let (supervisor, _) = start_with(
+        vec![model("a", Format::Gguf)],
+        settings,
+        64,
+        Runtimes::default(),
+    );
+    assert_eq!(supervisor.slots_in_use("a"), None, "not loaded yet");
+    let first = supervisor.acquire("a", "s/root").await.unwrap();
+    assert_eq!(supervisor.slots_in_use("a"), Some(1));
+    let second = {
+        let supervisor = Arc::clone(&supervisor);
+        tokio::spawn(async move { supervisor.acquire("a", "t/root").await })
+    };
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!second.is_finished());
+    assert_eq!(
+        supervisor.wait_reason("t/root"),
+        Some(imperium_api::LocalWait::Slot)
+    );
+    assert_eq!(supervisor.slots_in_use("a"), Some(1));
+    drop(first);
+    drop(second.await.unwrap().unwrap());
+    assert_eq!(supervisor.slots_in_use("a"), Some(0));
 }

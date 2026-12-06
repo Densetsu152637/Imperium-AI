@@ -14,8 +14,8 @@ use tokio::process::{Child, Command};
 
 use crate::backend::{LLAMA_CPP, NCM, VLLM};
 use crate::supervisor::{
-    LaunchError, LaunchFuture, LaunchSpec, Launcher, Server, SlotFuture, SlotTransfer,
-    SpeculatingFuture, StopFuture,
+    KvFillFuture, LaunchError, LaunchFuture, LaunchSpec, Launcher, Server, SlotFuture,
+    SlotTransfer, SpeculatingFuture, StopFuture,
 };
 
 /// How long a model may take to load before the launch is abandoned.
@@ -479,6 +479,22 @@ impl ProcessServer {
         speculating_in(&slots)
     }
 
+    /// `GET /metrics` on the server's own loopback port (llama.cpp b12180, started with
+    /// `--metrics`): the share of KV cells in use. `None` when the reply cannot be read.
+    async fn metrics_fill(&self) -> Option<f64> {
+        let response = self
+            .http
+            .get(format!("{}/metrics", self.root))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        kv_fill_in(&response.text().await.ok()?)
+    }
+
     /// `POST /slots/{slot}?action=save|restore` with the file name (llama.cpp b12180); the
     /// reply counts tokens in `n_saved`/`n_restored` and bytes in `n_written`/`n_read`.
     async fn slot_action(
@@ -540,6 +556,10 @@ impl Server for ProcessServer {
 
     fn speculating(&self) -> SpeculatingFuture<'_> {
         Box::pin(self.slots_speculating())
+    }
+
+    fn kv_fill(&self) -> KvFillFuture<'_> {
+        Box::pin(self.metrics_fill())
     }
 
     fn stop(&self) -> StopFuture<'_> {
@@ -890,6 +910,23 @@ fn speculating_in(slots: &serde_json::Value) -> Option<bool> {
     (!flags.is_empty()).then(|| flags.contains(&true))
 }
 
+/// The share of KV cells in use in a Prometheus `/metrics` reply: llama.cpp's
+/// `llamacpp:kv_cache_usage_ratio` (0 to 1), clamped to that range. `None` when the reply has
+/// no such line or it is not a number.
+pub(crate) fn kv_fill_in(metrics: &str) -> Option<f64> {
+    metrics.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("llamacpp:kv_cache_usage_ratio")?;
+        // A sample line is `name value` or `name{labels} value`; a longer name is another metric.
+        let value = match rest.chars().next()? {
+            ' ' | '\t' => rest,
+            '{' => rest.split_once('}')?.1,
+            _ => return None,
+        };
+        let ratio: f64 = value.split_whitespace().next()?.parse().ok()?;
+        ratio.is_finite().then_some(ratio.clamp(0.0, 1.0))
+    })
+}
+
 /// Asks the OS for a free port. Another process could take it before the server binds; the
 /// launch then fails and is reported.
 pub(crate) fn free_port() -> Result<u16, String> {
@@ -957,6 +994,25 @@ mod tests {
         assert_eq!(speculating_in(&json!([{"id": 0}])), None);
         assert_eq!(speculating_in(&json!([])), None);
         assert_eq!(speculating_in(&json!({"error": {"code": 501}})), None);
+    }
+
+    #[test]
+    fn the_metrics_reply_gives_the_kv_cache_fill() {
+        let reply = "# HELP llamacpp:kv_cache_usage_ratio KV-cache usage.\n\
+                     # TYPE llamacpp:kv_cache_usage_ratio gauge\n\
+                     llamacpp:kv_cache_usage_ratio_other 0.9\n\
+                     llamacpp:kv_cache_usage_ratio 0.125\n\
+                     llamacpp:kv_cache_tokens 2048\n";
+        assert_eq!(kv_fill_in(reply), Some(0.125));
+        assert_eq!(
+            kv_fill_in("llamacpp:kv_cache_usage_ratio{model=\"m\"} 0.5"),
+            Some(0.5)
+        );
+        // Out of range is clamped; no line, or no number, says nothing.
+        assert_eq!(kv_fill_in("llamacpp:kv_cache_usage_ratio 1.7"), Some(1.0));
+        assert_eq!(kv_fill_in("llamacpp:kv_cache_tokens 2048\n"), None);
+        assert_eq!(kv_fill_in("llamacpp:kv_cache_usage_ratio NaN"), None);
+        assert_eq!(kv_fill_in(""), None);
     }
 
     #[tokio::test]

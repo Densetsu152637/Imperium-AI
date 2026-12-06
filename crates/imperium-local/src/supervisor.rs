@@ -65,6 +65,7 @@ use crate::arbiter::{self, Decision, Outlook, Policy, Resident, Swaps, Use};
 use crate::backend::{self, RuntimeBackend};
 use crate::calibration::{self, Calibration, Lane};
 use crate::context;
+use crate::elastic::PoolSample;
 use crate::hardware::Hardware;
 use crate::planner::{self, Budget, Footprint, Placement, prompt_cache_mb};
 use crate::residency::{Action, LoadAsk, Move, Reason, ResidencyPolicy, Standard};
@@ -210,6 +211,7 @@ pub struct SlotTransfer {
 pub type SlotFuture<'a> = Pin<Box<dyn Future<Output = Result<SlotTransfer, String>> + Send + 'a>>;
 pub type StopFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 pub type SpeculatingFuture<'a> = Pin<Box<dyn Future<Output = Option<bool>> + Send + 'a>>;
+pub type KvFillFuture<'a> = Pin<Box<dyn Future<Output = Option<f64>> + Send + 'a>>;
 
 /// A running model server; dropping it stops the server.
 pub trait Server: Send + Sync {
@@ -245,6 +247,13 @@ pub trait Server: Send + Sync {
     /// Whether the running server does speculative decoding: `Some(false)` when it started
     /// with a draft model but could not set it up and runs without. `None` when it cannot say.
     fn speculating(&self) -> SpeculatingFuture<'_> {
+        Box::pin(async { None })
+    }
+
+    /// How full the server's KV cache is, from its own metrics: the share (0 to 1) of the pool's
+    /// cells in use. Read from the local loopback port only. `None` when it cannot say (no
+    /// metrics endpoint, an older server, a runtime that sizes its own cache).
+    fn kv_fill(&self) -> KvFillFuture<'_> {
         Box::pin(async { None })
     }
 
@@ -358,6 +367,11 @@ pub struct LoadedStatus {
     pub pool_tokens: u32,
     /// Of those, tokens reserved by calls running now.
     pub pool_reserved_tokens: u32,
+    /// The pool is not fixed by a setting and the runtime shares it between slots, so it can
+    /// grow and shrink ([`crate::elastic`]).
+    pub pool_elastic: bool,
+    /// Started with a pool cut to fit beside the models loaded then.
+    pub squeezed: bool,
     /// Started with settings that have changed since; it restarts once nothing is using it.
     pub stale: bool,
     /// The draft model it was started with for speculative decoding, if any.
@@ -1549,7 +1563,7 @@ impl Supervisor {
             Action::RestoreSlot { model, holder } => self.bring_back(&model, &holder, reason).await,
             Action::Load { model } => self.bring_back(&model, "residency", reason).await,
             Action::ResizePool { model, tokens } => {
-                let busy = {
+                let (busy, shrinking) = {
                     let mut state = lock(&self.state);
                     let Some(entry) = state.loaded.get_mut(&model) else {
                         return Err(format!("{model} is not loaded"));
@@ -1557,11 +1571,24 @@ impl Supervisor {
                     if entry.pool.tokens.is_none() || entry.launch.pool_fixed {
                         return Err(format!("the KV pool of {model} cannot grow"));
                     }
+                    let shrinking = tokens < entry.pool.pool_tokens;
+                    // A shrink is never worth holding calls back for: it happens only while
+                    // nothing runs on the model, and the next look decides afresh.
+                    if shrinking
+                        && (entry.busy() || entry.stale || entry.growing || entry.promoting)
+                    {
+                        return Err(format!("{model} is in use, so its KV pool is not shrunk"));
+                    }
                     entry.stale = true;
                     entry.growing = true;
-                    entry.busy()
+                    (entry.busy(), shrinking)
                 };
-                self.grow_to(&model, tokens);
+                if shrinking {
+                    // The pool it starts with next is the one asked for, not the most it grew to.
+                    lock(&self.grown).insert(model.clone(), tokens);
+                } else {
+                    self.grow_to(&model, tokens);
+                }
                 self.changed.notify_waiters();
                 if !busy {
                     let swapping = Arc::clone(&self.swapping).lock_owned().await;
@@ -2238,6 +2265,8 @@ impl Supervisor {
                     context: loaded.pool.context,
                     pool_tokens: loaded.pool.pool_tokens,
                     pool_reserved_tokens: loaded.pool.reserved_tokens(),
+                    pool_elastic: loaded.pool.tokens.is_some() && !loaded.launch.pool_fixed,
+                    squeezed: loaded.squeezed,
                     stale: loaded.stale,
                     draft: loaded.draft.clone(),
                     draft_notice: loaded.draft_notice.clone(),
@@ -2247,6 +2276,58 @@ impl Supervisor {
             .collect();
         loaded.sort_by(|a, b| a.model_id.cmp(&b.model_id));
         loaded
+    }
+
+    /// The pools of the loaded models that can grow and shrink, as measured now, for
+    /// [`crate::elastic::PoolGovernor`]: each one's fill is read from its server's own metrics
+    /// (on the loopback port), and a squeezed pool also gets the room it would have if it were
+    /// loaded now, beside the other loaded models.
+    pub async fn pool_samples(&self) -> Vec<PoolSample> {
+        let status = self.loaded();
+        let servers: HashMap<String, Arc<dyn Server>> = {
+            let state = lock(&self.state);
+            state
+                .loaded
+                .iter()
+                .map(|(id, loaded)| (id.clone(), Arc::clone(&loaded.server)))
+                .collect()
+        };
+        let mut samples = Vec::new();
+        for model in status {
+            if !model.pool_elastic || model.stale || model.crashed {
+                continue;
+            }
+            let fill = match servers.get(&model.model_id) {
+                Some(server) => server.kv_fill().await,
+                None => None,
+            };
+            let room = if model.squeezed {
+                self.model(&model.model_id)
+                    .and_then(|local| self.estimate(&local))
+                    .map(|(_, pool)| pool)
+            } else {
+                None
+            };
+            let floor = self.pool_floor(&model.model_id, model.pool_tokens);
+            samples.extend(PoolSample::of(&model, floor, fill, room));
+        }
+        samples
+    }
+
+    /// The pool `id` starts with: what its settings ask, within what fits ([`context::size`]);
+    /// a shrink never goes below it. `fallback` when the model is unknown.
+    fn pool_floor(&self, id: &str, fallback: u32) -> u32 {
+        let Some(model) = self.model(id) else {
+            return fallback;
+        };
+        let lane = self.cpu_lane(id).map(CpuLane::row);
+        let configured = self
+            .settings
+            .launch_with(lock(&self.model_settings).get(id), lane);
+        let sized = self.sized(&model, &configured);
+        // `sized` takes the pool the model's calls grew it to; its starting pool is the
+        // configured one within the ceiling that fits.
+        configured.pool_tokens.clamp(1, sized.pool_max.max(1))
     }
 
     /// Unloads `id` now, saving its slots, if nothing is using it: no slot in use, no call
@@ -3337,13 +3418,23 @@ impl Supervisor {
             drop(loaded);
             let seconds = started.elapsed().as_secs_f64();
             tracing::info!(model = %id, reason = reason.name(), made_room_for, slots, bytes, seconds, "swapped out local model");
-            let action = if reason == Reason::Grow {
-                Action::ResizePool {
-                    model: id.clone(),
-                    tokens: lock(&self.grown).get(&id).copied().unwrap_or(pool_tokens),
-                }
+            let (action, reason) = if reason == Reason::Grow {
+                let tokens = lock(&self.grown).get(&id).copied().unwrap_or(pool_tokens);
+                // A restart with a pool smaller than it ran with is a shrink.
+                let reason = if tokens < pool_tokens {
+                    Reason::Shrink
+                } else {
+                    reason
+                };
+                (
+                    Action::ResizePool {
+                        model: id.clone(),
+                        tokens,
+                    },
+                    reason,
+                )
             } else {
-                Action::Unload { model: id.clone() }
+                (Action::Unload { model: id.clone() }, reason)
             };
             let mut moved = Move::done(action, reason).took(seconds, bytes);
             if let Some(newcomer) = made_room_for {
@@ -4074,6 +4165,13 @@ impl LocalModels for Supervisor {
         lock(&self.waits).get(holder).copied()
     }
 
+    fn slots_in_use(&self, model: &str) -> Option<u32> {
+        lock(&self.state)
+            .loaded
+            .get(model)
+            .map(|loaded| loaded.in_use())
+    }
+
     fn acquire<'a>(&'a self, id: &'a str, holder: &'a str) -> AcquireFuture<'a> {
         self.acquire_with(id, holder, LocalRequest::default())
     }
@@ -4768,7 +4866,8 @@ mod tests {
             spec.args().join(" "),
             "--model m.gguf --host 127.0.0.1 --ctx-size 32768 --kv-unified \
              --kv-unified-per-slot 8192 --parallel 4 --no-cache-idle-slots --n-gpu-layers 20 \
-             --cache-type-k q8_0 --cache-type-v q4_0 --flash-attn on --cache-ram 1024 --jinja"
+             --cache-type-k q8_0 --cache-type-v q4_0 --flash-attn on --cache-ram 1024 --jinja \
+             --metrics"
         );
         // With the whole pool as the context the cap cannot bind, so it is left out.
         let whole = LaunchSpec {

@@ -308,6 +308,12 @@ pub enum SessionEvent {
         agent_id: String,
         model: String,
         reason: LocalWaitReason,
+        /// For `slot`: how many of the model's slots calls hold now, so a client can say
+        /// "waiting for a context slot: 3 in use". Sent again when the count changes while the
+        /// call still waits. Absent for any other reason, and from an older daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        slots_in_use: Option<u32>,
     },
     /// The wait ended and the turn continues.
     Resumed {},

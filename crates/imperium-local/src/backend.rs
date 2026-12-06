@@ -243,6 +243,9 @@ impl RuntimeBackend for LlamaCpp {
             "--cache-ram".into(),
             spec.cache_ram_mb.to_string(),
             "--jinja".into(),
+            // The `/metrics` endpoint on the loopback port, which the supervisor reads for how
+            // full the KV pool is ([`crate::supervisor::Server::kv_fill`]).
+            "--metrics".into(),
         ]);
         if spec.cpu_only {
             // `--n-gpu-layers 0` alone still initialises the GPU backend (compute buffers in

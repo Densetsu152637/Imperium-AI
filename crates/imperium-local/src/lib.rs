@@ -9,6 +9,7 @@ pub mod calibration;
 pub mod caller;
 pub mod card;
 pub mod context;
+pub mod elastic;
 pub mod gguf;
 pub mod gpu;
 pub mod gpu_fdinfo;

@@ -37,6 +37,32 @@ test("every local wait reason is one sentence about its model; new reasons are w
   assert.equal(localWaitText(""), "Waiting for the local model…");
 });
 
+test("a wait for a slot says how many slots are in use, and follows the count while it waits", () => {
+  assert.equal(localWaitText("slot", "Qwen", 3), "Waiting for a context slot on Qwen: 3 in use…");
+  // No count (an older daemon): the plain sentence. Other reasons ignore a count.
+  assert.equal(localWaitText("slot", "Qwen"), "Waiting for a free slot on Qwen…");
+  assert.equal(localWaitText("loading", "Qwen", 3), "Loading Qwen…");
+  let waits = run([
+    on("t1", { type: "turn_started", text: "go" }),
+    on("t1", { type: "local_model_waiting", agent_id: "t1", model: "qwen", reason: "slot", slots_in_use: 2 }),
+  ]);
+  assert.deepEqual(waits.t1, { since: 1000, cause: { kind: "local", reason: "slot", model: "qwen", slotsInUse: 2 } });
+  assert.equal(describeWait({ wait: waits.t1 })?.text, "Waiting for a context slot on qwen: 2 in use…");
+  // The daemon sends the event again when the count changes; the wait keeps its start.
+  waits = run([on("t1", { type: "local_model_waiting", agent_id: "t1", model: "qwen", reason: "slot", slots_in_use: 4 })], waits);
+  assert.equal(waits.t1.since, 1000);
+  assert.equal(describeWait({ wait: waits.t1 })?.text, "Waiting for a context slot on qwen: 4 in use…");
+  // A later reason without a count drops it.
+  waits = run([on("t1", { type: "local_model_waiting", agent_id: "t1", model: "qwen", reason: "loading" })], waits);
+  assert.equal(describeWait({ wait: waits.t1 })?.text, "Loading qwen…");
+  assert.equal(waits.t1.cause?.kind === "local" && "slotsInUse" in waits.t1.cause, false);
+});
+
+test("a pool restarted smaller says so while a call waits for it", () => {
+  const shrunk = { model_id: "qwen", action: "resize_pool", reason: "shrink", ok: true, seconds: 0, bytes: 0 } as ModelResidency;
+  assert.equal(residencyText(shrunk, "Qwen"), "Restarting Qwen with a smaller context pool…");
+});
+
 test("an install shows its share once the size is known", () => {
   const job: RuntimeInstallJob = { pack: "cuda-13", state: "running", done_bytes: 42, total_bytes: 100, message: null };
   assert.equal(installText(job), "Installing llama.cpp (42%)…");
