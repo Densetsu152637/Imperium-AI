@@ -30,6 +30,9 @@ pub enum Error {
     /// The manifest is missing, malformed or lacks a required licence field.
     #[error("pack manifest refused: {0}")]
     Manifest(String),
+    /// The pack file is not safe to open (a symlink, or it changed while it was opened).
+    #[error("pack file refused: {0}")]
+    Unsafe(String),
     /// The query cannot be served (empty or too long).
     #[error("invalid query: {0}")]
     Query(String),

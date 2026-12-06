@@ -1,5 +1,5 @@
 //! Several packs behind one call: routing, ranking across packs, passages, `meta`, attribution
-//! and the text rendering (plan D4).
+//! and the text rendering.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use crate::pack::{Hit, OpenOptions, Pack, ScanGuard, Tier};
 use crate::query::{KindFilter, QueryPlan, is_path_like};
 use crate::text::{EntryId, sanitise, strip};
 
-/// A request, as the tool's arguments of plan D4.
+/// A request, as the tool's arguments.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Request {
     /// Plain text, 1 to 256 characters.
@@ -76,6 +76,9 @@ pub struct SearchResult {
     pub truncated: bool,
     /// `name@version` of every pack searched.
     pub packs_searched: Vec<String>,
+    /// Packs skipped because reading them failed; the rest of the call went on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
     /// Up to 3 near headwords when nothing matched.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub did_you_mean: Vec<String>,
@@ -91,6 +94,7 @@ impl SearchResult {
                 out.push_str("\nDid you mean: ");
                 out.push_str(&self.did_you_mean.join(", "));
             }
+            self.push_notices(&mut out);
             return out;
         }
         let mut out = self
@@ -104,7 +108,15 @@ impl SearchResult {
             out.push_str("\n- ");
             out.push_str(line);
         }
+        self.push_notices(&mut out);
         out
+    }
+
+    fn push_notices(&self, out: &mut String) {
+        for notice in &self.notices {
+            out.push_str("\nNote: ");
+            out.push_str(notice);
+        }
     }
 }
 
@@ -195,17 +207,33 @@ impl Lookup {
             .collect();
 
         self.guard.arm();
-        let mut all: Vec<(usize, Hit)> = Vec::new();
+        // (pack index, rank inside the pack's own tier, hit). Scores of different packs are not
+        // comparable, so packs merge by rank, not by `bm25`.
+        let mut all: Vec<(usize, usize, Hit)> = Vec::new();
+        let mut notices: Vec<String> = Vec::new();
         for (idx, pack) in selected.iter().enumerate() {
             if self.guard.tripped() {
                 break;
             }
-            all.extend(pack.search(&plan, want)?.hits.into_iter().map(|h| (idx, h)));
+            match pack.search(&plan, want) {
+                Ok(found) => {
+                    let mut seen = [0usize; 3];
+                    for hit in found.hits {
+                        let rank = seen[hit.tier as usize];
+                        seen[hit.tier as usize] += 1;
+                        all.push((idx, rank, hit));
+                    }
+                }
+                Err(_) => notices.push(format!(
+                    "{} was skipped after a read error",
+                    pack.manifest().name
+                )),
+            }
         }
-        all.sort_by(|(ai, a), (bi, b)| {
+        all.sort_by(|(ai, ar, a), (bi, br, b)| {
             a.tier
                 .cmp(&b.tier)
-                .then(a.score.total_cmp(&b.score))
+                .then(ar.cmp(br))
                 .then(ai.cmp(bi))
                 .then(a.entry.rowid.cmp(&b.entry.rowid))
         });
@@ -221,11 +249,12 @@ impl Lookup {
                 .iter()
                 .map(|p| format!("{}@{}", p.manifest().name, p.manifest().version))
                 .collect(),
+            notices,
             did_you_mean: Vec::new(),
         };
 
         let mut remaining = self.limits.total_chars;
-        for (idx, hit) in &all {
+        for (idx, _, hit) in &all {
             let pack = selected[*idx];
             let Some((passage, meta, cut)) = self.shape(pack, hit, remaining) else {
                 result.truncated = true;
@@ -250,7 +279,10 @@ impl Lookup {
     fn did_you_mean(&self, selected: &[&Pack], plan: &QueryPlan) -> Result<Vec<String>> {
         let mut near: Vec<(usize, String)> = Vec::new();
         for pack in selected {
-            near.extend(pack.near(&plan.exact)?);
+            // A pack that cannot be read adds nothing; the search already noted it.
+            if let Ok(found) = pack.near(&plan.exact) {
+                near.extend(found);
+            }
         }
         near.sort();
         near.dedup_by(|a, b| a.1 == b.1);

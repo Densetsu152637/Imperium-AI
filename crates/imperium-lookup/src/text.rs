@@ -6,7 +6,9 @@ fn is_stripped(c: char) -> bool {
     match c {
         '\n' | '\t' => false,
         c if c.is_control() => true,
-        '\u{061C}' | '\u{180E}' | '\u{FEFF}' => true,
+        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{180E}' | '\u{FEFF}' => true,
+        '\u{FE00}'..='\u{FE0F}' => true,
+        '\u{E0100}'..='\u{E01EF}' => true,
         '\u{200B}'..='\u{200F}' => true,
         '\u{2028}'..='\u{202E}' => true,
         '\u{2060}'..='\u{2064}' => true,
@@ -25,7 +27,39 @@ pub fn strip(text: &str) -> String {
 /// [`strip`] plus a defang of markdown image and link syntax, so a client never renders pack
 /// text as a link or an image under its own rules.
 pub fn sanitise(text: &str) -> String {
-    strip(text).replace("![", "! [").replace("](", "] (")
+    let mut out = strip(text)
+        .replace("![", "! [")
+        .replace("](", "] (")
+        .replace("][", "] [")
+        .replace("]:", "] :");
+    // An autolink: `<` followed by a URI scheme and a colon.
+    let chars: Vec<char> = out.chars().collect();
+    let mut fixed = String::with_capacity(out.len() + 4);
+    for (i, c) in chars.iter().enumerate() {
+        fixed.push(*c);
+        if *c == '<' && starts_scheme(&chars[i + 1..]) {
+            fixed.push(' ');
+        }
+    }
+    out = fixed;
+    out
+}
+
+fn starts_scheme(rest: &[char]) -> bool {
+    for (n, c) in rest.iter().enumerate() {
+        if *c == ':' {
+            return n > 0;
+        }
+        let ok = if n == 0 {
+            c.is_ascii_alphabetic()
+        } else {
+            c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')
+        };
+        if !ok {
+            return false;
+        }
+    }
+    false
 }
 
 /// The normal form of a headword for exact matching: lower case.
@@ -68,6 +102,9 @@ fn decode_key(encoded: &str) -> Option<String> {
     while i < bytes.len() {
         if bytes[i] == b'%' {
             let hex = encoded.get(i + 1..i + 3)?;
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
             out.push(u8::from_str_radix(hex, 16).ok()?);
             i += 3;
         } else {
@@ -108,11 +145,13 @@ impl EntryId {
         let (pack, rest) = id.split_once(':')?;
         let (version, rest) = rest.split_once(':')?;
         let (key, ordinal) = rest.rsplit_once('#')?;
-        Some(Self {
+        let parsed = Self {
             pack: pack.to_owned(),
             version: version.to_owned(),
             key: decode_key(key)?,
             ordinal: ordinal.parse().ok()?,
-        })
+        };
+        // Only the canonical spelling is an id: no `+3`, no lower-case hex, no leading zeros.
+        (parsed.ordinal >= 0 && parsed.format() == id).then_some(parsed)
     }
 }

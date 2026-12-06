@@ -1,4 +1,4 @@
-//! The pack manifest (plan D3 and D5): a pack without its licence fields is refused.
+//! The pack manifest a pack without its licence fields is refused.
 
 use serde::{Deserialize, Serialize};
 

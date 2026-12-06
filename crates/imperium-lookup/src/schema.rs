@@ -1,4 +1,4 @@
-//! The pack's SQLite schema (plan D3) and the load-time schema check (plan D6).
+//! The pack's SQLite schema and the load-time schema check.
 
 use rusqlite::Connection;
 

@@ -1,4 +1,4 @@
-//! Query neutralisation and routing (plan D4). A query is plain text: it is split into
+//! Query neutralisation and routing. A query is plain text: it is split into
 //! alphanumeric tokens and each token is quoted, so an FTS operator in a query is a literal
 //! word. No query text is ever interpolated into SQL.
 

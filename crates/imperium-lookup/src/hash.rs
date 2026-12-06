@@ -1,4 +1,4 @@
-//! Pack hashing (plan D6): SHA-256 of the file, checked against the hash the daemon pinned.
+//! Pack hashing: SHA-256 of the file, checked against the hash the daemon pinned.
 
 use std::io::Read;
 use std::path::Path;
@@ -13,11 +13,20 @@ pub const REHASH_INTERVAL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Lower-case hex SHA-256 of a file.
 pub fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = std::fs::File::open(path).map_err(|source| Error::Io {
+        path: path.to_owned(),
+        source,
+    })?;
+    sha256_handle(path, &mut file)
+}
+
+/// Lower-case hex SHA-256 of an already opened file, so a caller hashes the very file it then
+/// checks and opens. `path` is only used in errors.
+pub fn sha256_handle(path: &Path, file: &mut std::fs::File) -> Result<String> {
     let io = |source| Error::Io {
         path: path.to_owned(),
         source,
     };
-    let mut file = std::fs::File::open(path).map_err(io)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];
     loop {
@@ -36,7 +45,15 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 
 /// Checks the file against the pinned hash.
 pub fn verify(path: &Path, expected: &str) -> Result<()> {
-    let found = sha256_file(path)?;
+    check(sha256_file(path)?, expected)
+}
+
+/// Checks an opened file against the pinned hash.
+pub fn verify_handle(path: &Path, file: &mut std::fs::File, expected: &str) -> Result<()> {
+    check(sha256_handle(path, file)?, expected)
+}
+
+fn check(found: String, expected: &str) -> Result<()> {
     if found.eq_ignore_ascii_case(expected.trim()) {
         Ok(())
     } else {

@@ -1,12 +1,14 @@
-//! One pack, opened read-only as untrusted data (plan D3 and D6).
+//! One pack, opened read-only as untrusted data.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::limits::Limit;
 use rusqlite::{Connection, OpenFlags, params};
 
 use crate::error::{Error, Result};
@@ -94,6 +96,16 @@ impl ScanGuard {
         }
     }
 
+    /// Starts opening a pack: like [`ScanGuard::arm`] with a fixed generous deadline, so the
+    /// schema check and the manifest read are bounded even when a call's budget is tiny.
+    pub(crate) fn arm_open(&self) {
+        self.steps.store(0, Ordering::Relaxed);
+        self.tripped.store(false, Ordering::Relaxed);
+        if let Ok(mut deadline) = self.deadline.lock() {
+            *deadline = Instant::now() + Duration::from_secs(10);
+        }
+    }
+
     /// True once the cap or the deadline stopped a statement in this call.
     pub fn tripped(&self) -> bool {
         self.tripped.load(Ordering::Relaxed)
@@ -126,10 +138,67 @@ impl ScanGuard {
 /// How a pack is opened.
 #[derive(Debug, Clone, Default)]
 pub struct OpenOptions {
-    /// The SHA-256 the daemon pinned. When set, the file is hashed in full before opening. A
-    /// start that has a valid verified marker leaves this unset to stay within the cold-start
-    /// bound; the periodic re-hash is [`hash::rehash_due`].
+    /// The SHA-256 the daemon pinned. When set, the file is hashed in full while it is open and
+    /// the file SQLite then opens must be the one that was hashed.
+    ///
+    /// `None` skips the hash, which keeps a start inside the cold-start bound. It must only come
+    /// from the daemon's verified-marker path (a valid marker for this exact file); the
+    /// periodic re-hash is [`hash::rehash_due`]. Nothing else may pass `None` for a pack that
+    /// was not verified.
+    ///
+    /// The pack directory must be owned by the daemon: no other principal may write to it.
+    /// Symlinks are refused, and a change of size or modification time between hashing and
+    /// opening is refused, but a writer that can replace the file atomically inside that window
+    /// and restore its metadata is outside what the reader can detect.
     pub verify_sha256: Option<String>,
+}
+
+/// What the reader compares to know the file it opened is the file it hashed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Identity {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+}
+
+impl Identity {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let dev_ino = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev_ino,
+        }
+    }
+}
+
+/// Refuses a pack path that is a symlink, or whose directory is one.
+fn refuse_symlinks(path: &Path) -> Result<()> {
+    let io = |source| Error::Io {
+        path: path.to_owned(),
+        source,
+    };
+    let is_link = |p: &Path| -> Result<bool> {
+        Ok(std::fs::symlink_metadata(p)
+            .map_err(io)?
+            .file_type()
+            .is_symlink())
+    };
+    if is_link(path)? {
+        return Err(Error::Unsafe("the pack file is a symlink".into()));
+    }
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty())
+        && is_link(dir)?
+    {
+        return Err(Error::Unsafe("the pack directory is a symlink".into()));
+    }
+    Ok(())
 }
 
 fn file_uri(path: &Path) -> Result<String> {
@@ -137,8 +206,17 @@ fn file_uri(path: &Path) -> Result<String> {
         path: path.to_owned(),
         source,
     })?;
-    let mut text = abs.to_string_lossy().replace('\\', "/");
-    if let Some(stripped) = text.strip_prefix("//?/") {
+    Ok(uri_from_path_text(&abs.to_string_lossy()))
+}
+
+/// The read-only immutable URI for a canonical path, with Windows verbatim and UNC forms mapped
+/// to `file:///C:/...` and `file://server/share/...`.
+pub(crate) fn uri_from_path_text(canonical: &str) -> String {
+    let mut text = canonical.replace('\\', "/");
+    if let Some(unc) = text.strip_prefix("//?/UNC/") {
+        // `\?\UNC\server\share\f` is `//server/share/f`.
+        text = format!("//{unc}");
+    } else if let Some(stripped) = text.strip_prefix("//?/") {
         text = stripped.to_owned();
     }
     let mut enc = String::with_capacity(text.len() + 16);
@@ -154,7 +232,31 @@ fn file_uri(path: &Path) -> Result<String> {
     } else {
         "file:///"
     };
-    Ok(format!("{lead}{enc}?mode=ro&immutable=1"))
+    format!("{lead}{enc}?mode=ro&immutable=1")
+}
+
+/// Longest string or blob SQLite will build for a query (a body is at most 4,000 characters).
+const MAX_VALUE_BYTES: i32 = 1 << 20;
+
+/// Longest manifest JSON the reader parses.
+const MAX_MANIFEST_BYTES: i64 = 64 * 1024;
+
+fn read_manifest(conn: &Connection) -> Result<Manifest> {
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM manifest", [], |r| r.get(0))
+        .map_err(|e| Error::Manifest(e.to_string()))?;
+    if rows != 1 {
+        return Err(Error::Manifest(format!("{rows} manifest rows, expected 1")));
+    }
+    let json: Option<String> = conn
+        .query_row(
+            "SELECT CASE WHEN length(CAST(json AS BLOB)) <= ?1 THEN json END FROM manifest",
+            [MAX_MANIFEST_BYTES],
+            |r| r.get(0),
+        )
+        .map_err(|e| Error::Manifest(e.to_string()))?;
+    let json = json.ok_or_else(|| Error::Manifest("the manifest is too large".into()))?;
+    Manifest::parse(&json)
 }
 
 fn authorize(ctx: AuthContext<'_>) -> Authorization {
@@ -204,8 +306,17 @@ impl Pack {
         guard: Arc<ScanGuard>,
         limits: Limits,
     ) -> Result<Self> {
+        refuse_symlinks(path)?;
+        let mut file = std::fs::File::open(path).map_err(|source| Error::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+        let hashed = Identity::of(&file.metadata().map_err(|source| Error::Io {
+            path: path.to_owned(),
+            source,
+        })?);
         if let Some(expected) = &options.verify_sha256 {
-            hash::verify(path, expected)?;
+            hash::verify_handle(path, &mut file, expected)?;
         }
         let mut conn = Connection::open_with_flags(
             file_uri(path)?,
@@ -217,16 +328,29 @@ impl Pack {
             "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA mmap_size=0; \
              PRAGMA cache_size=-2048; PRAGMA temp_store=MEMORY;",
         )?;
-        conn.db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE)
-            .ok();
-        schema::check(&conn)?;
-        let json: String = conn
-            .query_row("SELECT json FROM manifest", [], |r| r.get(0))
-            .map_err(|e| Error::Manifest(e.to_string()))?;
-        let manifest = Manifest::parse(&json)?;
-        conn.authorizer(Some(authorize))?;
+        // The file SQLite opened must be the file that was hashed.
+        let opened = std::fs::metadata(path).map_err(|source| Error::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+        if Identity::of(&opened) != hashed {
+            return Err(Error::Unsafe(
+                "the pack file changed while it was opened".into(),
+            ));
+        }
+        drop(file);
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+        if !conn.db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE)? {
+            return Err(Error::Unsafe("defensive mode could not be enabled".into()));
+        }
+        conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)?;
+        // The scan guard covers the schema check and the manifest read too.
+        guard.arm_open();
         let handler_guard = Arc::clone(&guard);
         conn.progress_handler(limits.progress_interval, Some(move || handler_guard.tick()))?;
+        schema::check(&conn)?;
+        let manifest = read_manifest(&conn)?;
+        conn.authorizer(Some(authorize))?;
         Ok(Self {
             conn,
             manifest,
@@ -363,7 +487,7 @@ impl Pack {
     }
 
     /// Headwords near the query, by edit distance over headwords with the same first letter and
-    /// a length within two (plan D4). Bounded by `near_scan_rows` and the scan guard.
+    /// a length within two. Bounded by `near_scan_rows` and the scan guard.
     pub fn near(&self, exact: &str) -> Result<Vec<(usize, String)>> {
         let Some(first) = exact.chars().next() else {
             return Ok(Vec::new());

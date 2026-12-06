@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-/// Bounds on one lookup call (plan D4 and D6).
+/// Bounds on one lookup call (result sizes, scan cap and wall clock).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
     /// Wall-clock budget of one call.
@@ -48,7 +48,7 @@ impl Default for Limits {
     }
 }
 
-/// The latency bounds of plan D4, asserted by the tests on the CI runner class.
+/// The latency bounds, asserted by the tests on the CI runner class.
 pub mod latency {
     use std::time::Duration;
 
