@@ -584,12 +584,16 @@ A skill is invoked by name, with Claude Code's semantics as the reference:
   starts a turn (the desktop composer always queues one).
 - **Only the user's own message.** A `/<skill>` or `/<command>` is expanded only in a message
   the user typed: `session.send` with `typed: true`, which `imperium chat`, the desktop composer
-  and a headless run's `--task` set (a paired phone app sets it for what its user types). Text
-  an agent or the daemon wrote reaches the model as written, even when it starts with `/`: the
-  brief of a session an agent starts (`start_session`), an initiative suggestion, a message to a
+  and a headless run's `--task` set; a paired phone client may set it when a person typed the
+  text. `session.compare` takes the same `typed` for the message it sends to every branch
+  (`imperium chat`'s `/compare` and the desktop set it); `session.branch` sends no message (the
+  branch's prompt comes back to the client, which sends it with `session.send`). Text an agent
+  or the daemon wrote reaches the model as written, even when it starts with `/`: the brief of
+  a session an agent starts (`start_session`), an initiative suggestion, a message to a
   persistent or project agent, the prompt of `imperium mcp-serve`'s `start_session` and
-  `send_message`, a `session.compare` message, a built-in command's prompt, and any
-  `session.send` without `typed`. Such a message invokes no skill, marks none loaded and brings
+  `send_message`, a built-in command's prompt, and any `session.send` or `session.compare`
+  without `typed`. Clients older than protocol 0.83 send no `typed`, so their `/<command>` and
+  `/<skill>` messages reach the model as written. Such a message invokes no skill, marks none loaded and brings
   no limit, so an agent cannot reach a user-only skill by writing its name. The flag travels with
   the queued message (`user_typed`), so a message that waits in the queue, or across a restart,
   keeps its origin.

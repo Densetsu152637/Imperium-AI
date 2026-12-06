@@ -1034,9 +1034,9 @@ impl Connection {
                 attachments,
                 params.mode.unwrap_or_default(),
                 params.agent_id.as_deref(),
-                // The client says a person typed it (the chat, the desktop composer, a paired
-                // phone, a headless run's task); left out (`mcp-serve`, a mod, any other
-                // caller) the text reaches the model as written.
+                // The client says a person typed it (the chat, the desktop composer, a headless
+                // run's task, and a paired phone client may); left out (`mcp-serve`, a mod, an
+                // older client, any other caller) the text reaches the model as written.
                 params.typed,
             )
             .map_err(queue_error)?;

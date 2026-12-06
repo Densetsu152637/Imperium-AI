@@ -540,6 +540,8 @@ impl Chat {
                         message,
                         models,
                         worktree: None,
+                        // The user typed it at the prompt.
+                        typed: true,
                     })
                     .await;
                 match result {

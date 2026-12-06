@@ -795,7 +795,8 @@ export function App() {
   const compareModels = async (models: string[], message: string) => {
     const source = selected ? sessionsRef.current[selected] : null;
     if (!client || !source) throw new Error("Not connected to imperium-core.");
-    const params: SessionCompareParams = { session_id: source.summary.session_id, message, models };
+    // `typed`: the user wrote the message, so a leading `/<skill>` is expanded in each branch.
+    const params: SessionCompareParams = { session_id: source.summary.session_id, message, models, typed: true };
     // Every branch copies the session's reach: the daemon answers only the user's own process then.
     const made = await turnCaller(source.summary.session_id, client).call<SessionCompareResult>("session.compare", params);
     const at = Math.max(0, source.eventCount - 1);

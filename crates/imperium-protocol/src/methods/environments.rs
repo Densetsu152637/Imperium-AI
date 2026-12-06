@@ -258,8 +258,9 @@ pub struct SessionSendParams {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<crate::session::Attachment>>", optional)]
     pub attachments: Vec<crate::session::Attachment>,
-    /// A person typed this text in one of their own clients (the chat, the desktop composer,
-    /// a paired phone, a headless run's task). Only such a message to the root agent has a
+    /// A person typed this text in one of their own clients (the chat, the desktop composer and
+    /// a headless run's task set it; a paired phone client may set it when a person typed the
+    /// text). Only such a message to the root agent has a
     /// leading `/<skill>` or `/<command>` expanded; without it (the default) the text reaches
     /// the model as written, as for a message another agent or tool wrote.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
