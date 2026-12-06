@@ -253,7 +253,7 @@ if args.no_working_dir:
 cmd = [args.python, "-I", args.launcher, "--serve", args.serve, "--port", str(port), "--imperium-launch", secrets.token_hex(8)]
 strace_log = os.path.join(run, "strace.txt")
 if args.strace:
-    cmd = ["strace", "-f", "-qq", "-e", "trace=connect,sendto,sendmsg,sendmmsg", "-o", strace_log] + cmd
+    cmd = ["strace", "-f", "-qq", "-tt", "-s", "400", "-e", "trace=connect,sendto,sendmsg,sendmmsg", "-o", strace_log] + cmd
 log_path = os.path.join(run, "searxng.log")
 log = open(log_path, "wb")
 posix = os.name == "posix"
@@ -386,6 +386,7 @@ finally:
         # Egress is any connect or send to a non-loopback address, and any connect to port 53 (a lookup,
         # even through the local 127.0.0.53 stub, names a host and reaches a resolver).
         far = set()
+        evidence = []
         for line in open(strace_log, errors="replace"):
             if "AF_UNIX" in line:
                 continue
@@ -395,7 +396,10 @@ finally:
                 dns = bool(port) and port.group(1) == "53"
                 if dns or not (a.startswith("127.") or a in ("::1", "0.0.0.0", "::")):
                     far.add(f"{a}:{port.group(1) if port else '?'}")
-        check("egress-none", not far, f"connects={sorted(far)}")
+                    evidence.append(line.strip()[:420])
+        check("egress-none", not far, f"destinations={sorted(far)}")
+        for line in evidence[:40]:
+            print("SPIKE_EGRESS", label, line, flush=True)
 
 ok = all(results)
 line = f"SPIKE_RESULT {label} passed={str(ok).lower()}"
