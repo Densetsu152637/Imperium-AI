@@ -253,10 +253,16 @@ impl Connection {
                 c.params.take(),
                 c.later,
                 |params: SessionMergeParams| {
-                    // The merge writes into the source's files and tells its agent: in a session
-                    // that reaches further than a plain one it is the user's own call, like a
-                    // turn there. The branch copies its source's environment and agent.
-                    let admitted = self.steering_gate(&params.session_id, "merge a branch");
+                    // The merge writes into the source's files and tells its agent: when the
+                    // branch or its source reaches further than a plain session it is the user's
+                    // own call, like a turn there. Both are gated, as either may have been
+                    // widened since the branch was made.
+                    let admitted = self
+                        .steering_gate(&params.session_id, "merge a branch")
+                        .and_then(|()| match self.state.branch_source(&params.session_id) {
+                            Some(source) => self.steering_gate(&source, "merge a branch"),
+                            None => Ok(()),
+                        });
                     let state = Arc::clone(&self.state);
                     async move {
                         admitted?;

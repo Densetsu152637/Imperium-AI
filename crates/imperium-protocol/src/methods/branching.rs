@@ -132,9 +132,11 @@ pub struct SessionComparePickResult {
 /// to merge). Files only: the branch's conversation is not spliced into the source's, which is
 /// told in a short note instead. Everything is merged in memory first, and nothing is written
 /// when any file conflicts or a file the safety floor covers (`.env`, keys) would change; a
-/// checkpoint of the source comes first, so `session.rewind` undoes a merge. Refused while
-/// either session runs a turn, for an archived source, and for a branch made before merging was
-/// possible. In a session that reaches further than a plain one it is the user's own call.
+/// checkpoint of the source comes first, so `session.rewind` undoes a merge. Refused (a dry run
+/// too) while either session runs a turn or the source runs a background command, when the
+/// source keeps no checkpoints, for an archived source, and for a branch made before merging was
+/// possible. In a session that reaches further than a plain one (the branch or its source) it is
+/// the user's own call.
 #[derive(Debug)]
 pub struct SessionMerge;
 
@@ -189,12 +191,17 @@ pub struct MergeRepo {
     /// Files written (or that a dry run would write), relative to the repository.
     #[serde(default)]
     pub changed: Vec<String>,
-    /// Files both sessions changed differently: nothing is written when there is any.
+    /// Files both sessions changed differently, or that the merge would write over a file git
+    /// does not see in the source (an ignored file): nothing is written when there is any.
     #[serde(default)]
     pub conflicts: Vec<String>,
     /// Files the safety floor covers that the branch changed: never merged, and they stop it.
     #[serde(default)]
     pub skipped_secrets: Vec<String>,
+    /// Submodules whose pointer the merge would move: never moved, and listed so the user
+    /// updates them by hand. They do not stop the merge.
+    #[serde(default)]
+    pub skipped_submodules: Vec<String>,
     /// Why this repository could not be merged.
     #[serde(default)]
     #[ts(optional)]

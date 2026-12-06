@@ -34,6 +34,7 @@ export function mergeOutcome(result: SessionMergeResult): MergeOutcome {
       ...(repo.error ? [`Could not be merged: ${repo.error}`] : []),
       ...repo.conflicts.map((path) => `Conflict: ${path}`),
       ...repo.skipped_secrets.map((path) => `Secret file, never merged: ${path}`),
+      ...repo.skipped_submodules.map((path) => `Submodule, not moved: ${path}`),
       ...repo.changed.map((path) => `Changed: ${path}`),
     ],
   }));

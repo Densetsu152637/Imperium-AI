@@ -46,10 +46,10 @@ async fn serve() -> String {
     url
 }
 
-fn daemon(home: &Path, url: &str) -> Arc<DaemonState> {
+fn daemon(home: &Path, url: &str, extra: &str) -> Arc<DaemonState> {
     let config = format!(
         "[models]\ndefault = \"fake:m\"\n[endpoints.fake]\nbase_url = \"{url}\"\n\
-         [workflow]\nenabled = false\n[memory]\nenabled = false\n"
+         [workflow]\nenabled = false\n[memory]\nenabled = false\n{extra}"
     );
     let settings = imperium_config::Config::from_layers([
         imperium_config::Layer::defaults(),
@@ -197,6 +197,11 @@ struct World {
 }
 
 async fn world() -> World {
+    world_with("").await
+}
+
+/// [`world`], with `extra` added to the daemon's config.
+async fn world_with(extra: &str) -> World {
     let url = serve().await;
     let home = tempfile::tempdir().unwrap();
     let repo = tempfile::tempdir().unwrap();
@@ -208,7 +213,7 @@ async fn world() -> World {
     std::fs::write(dir.join(".env"), "TOKEN=base\n").unwrap();
     git(&dir, &["add", "."]);
     git(&dir, &["commit", "-q", "-m", "init"]);
-    let state = daemon(home.path(), &url);
+    let state = daemon(home.path(), &url, extra);
     let mut connection = connect(&state).await;
     let (session, _) = state
         .create_session(&dir.display().to_string(), None)
@@ -502,4 +507,72 @@ async fn archiving_the_branch_after_a_merge_and_deleting_it_removes_its_branch_p
         refs(&world.source_dir).is_empty(),
         "the ref went with the branch"
     );
+}
+
+#[tokio::test]
+async fn a_rename_a_binary_file_and_a_crlf_file_merge_byte_for_byte() {
+    let mut world = world().await;
+    let (source_dir, branch_dir) = (world.source_dir.clone(), world.branch_dir.clone());
+    let moved = std::fs::read(branch_dir.join("b.txt")).unwrap();
+    std::fs::rename(branch_dir.join("b.txt"), branch_dir.join("renamed.txt")).unwrap();
+    let binary: Vec<u8> = vec![0, 159, 146, 150, 0xff, 0xfe, b'\r', b'\n', 0, 7];
+    std::fs::write(branch_dir.join("image.bin"), &binary).unwrap();
+    std::fs::write(branch_dir.join("crlf.txt"), "one\r\ntwo\r\n").unwrap();
+    // The source's own edit elsewhere stays.
+    std::fs::write(source_dir.join("a.txt"), "a source\n").unwrap();
+
+    let merged = world.merge_branch(json!({})).await.unwrap();
+    assert!(merged.merged, "{merged:?}");
+    assert_eq!(
+        merged.repos[0].changed,
+        ["b.txt", "crlf.txt", "image.bin", "renamed.txt"]
+    );
+    assert!(!source_dir.join("b.txt").exists());
+    assert_eq!(
+        std::fs::read(source_dir.join("renamed.txt")).unwrap(),
+        moved
+    );
+    assert_eq!(std::fs::read(source_dir.join("image.bin")).unwrap(), binary);
+    assert_eq!(
+        std::fs::read(source_dir.join("crlf.txt")).unwrap(),
+        b"one\r\ntwo\r\n"
+    );
+    assert_eq!(text(&source_dir, "a.txt"), "a source\n");
+}
+
+#[tokio::test]
+async fn an_ignored_file_where_the_branch_adds_one_is_a_conflict_and_is_kept() {
+    let mut world = world().await;
+    let (source_dir, branch_dir) = (world.source_dir.clone(), world.branch_dir.clone());
+    // The source ignores `out/` and has a file there no snapshot sees; the branch adds one.
+    std::fs::write(source_dir.join(".gitignore"), "out/\n").unwrap();
+    std::fs::create_dir_all(source_dir.join("out")).unwrap();
+    std::fs::write(source_dir.join("out/log.txt"), "the source's own\n").unwrap();
+    std::fs::create_dir_all(branch_dir.join("out")).unwrap();
+    std::fs::write(branch_dir.join("out/log.txt"), "the branch's\n").unwrap();
+    std::fs::write(branch_dir.join("a.txt"), "a branch\n").unwrap();
+    let before = files(&source_dir);
+
+    let dry = world.merge_branch(json!({"dry_run": true})).await.unwrap();
+    assert_eq!(dry.repos[0].conflicts, ["out/log.txt"], "{dry:?}");
+    let result = world.merge_branch(json!({})).await.unwrap();
+    assert!(!result.merged && result.checkpoint.is_none(), "{result:?}");
+    assert_eq!(result.repos[0].conflicts, ["out/log.txt"]);
+    assert_eq!(files(&source_dir), before, "nothing was written");
+    assert_eq!(text(&source_dir, "out/log.txt"), "the source's own\n");
+}
+
+#[tokio::test]
+async fn a_source_without_checkpoints_is_refused_even_in_a_dry_run() {
+    let mut world = world_with("[sessions]\ncheckpoints = false\n").await;
+    std::fs::write(world.branch_dir.join("a.txt"), "a branch\n").unwrap();
+    let before = files(&world.source_dir);
+    for dry_run in [true, false] {
+        let refused = world
+            .merge_branch(json!({"dry_run": dry_run}))
+            .await
+            .unwrap_err();
+        assert!(refused.contains("keeps no checkpoints"), "{refused}");
+    }
+    assert_eq!(files(&world.source_dir), before);
 }
