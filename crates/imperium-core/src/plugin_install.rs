@@ -950,7 +950,7 @@ fn place(
                 name: name.clone(),
                 origin,
                 id: Some(id.clone()),
-                source: Some(record_source(&staged)),
+                source: Some(record_source(staged)),
                 commit: staged.commit.clone(),
                 hash: staged.hash.clone(),
                 runs: plugins::runs(&staged.plugin).digest(),
