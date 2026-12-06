@@ -355,8 +355,62 @@ fn read_layers(
         }
         Err(error) => return Err(error),
     }
-    layers.extend(Layer::from_env(env));
+    layers.extend(narrow_limits(&layers, Layer::from_env(env), warnings));
     Ok(layers)
+}
+
+/// `IMPERIUM_LIMITS__*` variables may only lower a cap: an on-demand daemon can inherit the
+/// environment of whatever started it (an `.mcp.json` `env` block, an agent's command), so a
+/// higher value is dropped and named in `warnings`, as `config explain` shows them.
+fn narrow_limits(user_layers: &[Layer], env: Vec<Layer>, warnings: &mut Vec<String>) -> Vec<Layer> {
+    let sets_ram = |layer: &Layer| {
+        section(&layer.table, &["hardware"]).is_some_and(|hardware| hardware.contains_key("ram_mb"))
+    };
+    if !env
+        .iter()
+        .any(|layer| layer.table.contains_key("limits") || sets_ram(layer))
+    {
+        return env;
+    }
+    let merged = Config::from_layers(user_layers.to_vec()).merged;
+    let base: crate::LimitsSettings = merged
+        .get("limits")
+        .and_then(|limits| limits.clone().try_into().ok())
+        .unwrap_or_default();
+    let ram = crate::ram_for(
+        section(&merged, &["hardware"])
+            .and_then(|hardware| hardware.get("ram_mb"))
+            .and_then(Value::as_integer)
+            .and_then(|mb| u64::try_from(mb).ok()),
+    );
+    env.into_iter()
+        .map(|mut layer| {
+            if let Source::Environment(name) = layer.source.clone() {
+                // `hardware.ram_mb` is the memory every `auto` cap is a share of: a variable may
+                // only say there is less of it.
+                if let Some(hardware) = section_mut(&mut layer.table, &["hardware"])
+                    && let Some(value) = hardware.get("ram_mb")
+                {
+                    let lower = value
+                        .as_integer()
+                        .and_then(|mb| u64::try_from(mb).ok())
+                        .is_some_and(|mb| mb.saturating_mul(1 << 20) <= ram);
+                    if !lower {
+                        hardware.remove("ram_mb");
+                        warnings.push(format!(
+                            "environment variable {name}: hardware.ram_mb was ignored: a                              variable may only lower the memory the caps are a share of"
+                        ));
+                    }
+                    if hardware.is_empty() {
+                        layer.table.remove("hardware");
+                    }
+                }
+                crate::limits::narrow_environment(&base, ram, &mut layer.table, &name, warnings);
+            }
+            layer
+        })
+        .filter(|layer| !layer.table.is_empty())
+        .collect()
 }
 
 /// Loads every layer for a user and, optionally, a project directory. Entries of the app

@@ -177,6 +177,30 @@ pub static SETTINGS: &[SettingDef] = &[
     // make every NCM load fail on an unknown argument.
     def("runtime.ncm.context", "NCM context per call", STRING, "Most tokens one call to an NCM model may use: auto (the model's ceiling, capped to what fits) or a number of tokens. Default 32768: prefill, not memory, is what a long context costs."),
     def("runtime.ncm.extra_args", "Extra ncm-server arguments", StringList, "Arguments added to every ncm-server. --host and --port are refused: it always listens on 127.0.0.1."),
+    live(choice("limits.mode", "Resource caps", &["enforce", "warn", "off"], "What happens when a process Imperium started reaches its cap: enforce (the OS stops it and the agent is told), warn (only noted), or off (no caps at all; the low-memory watchdog keeps its own switch). Only you can change it: an agent's `imperium config set limits.mode` is refused, and a project's file or an environment variable can only move it towards enforce.")),
+    live(def("limits.commands.memory_mb", "Commands: memory (MiB)", STRING, "Memory of one unit of an agent's commands (foreground, background, scheduled, environment runtimes, installs): auto (25% of RAM, between 2 and 16 GiB) or a number of MiB (at least 64). A unit that reaches it is stopped whole, with everything it started.")),
+    live(def("limits.commands.processes", "Commands: processes", STRING, "Processes in one unit of an agent's commands (foreground, background, scheduled, environment runtimes, installs): auto (1024) or a number (at least 8). Linux counts tasks, threads included, so its cap is a multiple of this.")),
+    live(def("limits.commands.cpu_percent", "Commands: CPU (%)", Integer, "Share of the whole machine's CPU one unit of an agent's commands (foreground, background, scheduled, environment runtimes, installs) may use, 5 to 100; 0 is no cap. Not enforced on macOS or on Linux without a delegated cgroup.")),
+    live(def("limits.mcp.memory_mb", "MCP servers: memory (MiB)", STRING, "Memory of one unit of stdio MCP servers, plugin servers included: auto (2 GiB) or a number of MiB (at least 64). A unit that reaches it is stopped whole, with everything it started.")),
+    live(def("limits.mcp.processes", "MCP servers: processes", STRING, "Processes in one unit of stdio MCP servers, plugin servers included: auto (256) or a number (at least 8). Linux counts tasks, threads included, so its cap is a multiple of this.")),
+    live(def("limits.mcp.cpu_percent", "MCP servers: CPU (%)", Integer, "Share of the whole machine's CPU one unit of stdio MCP servers, plugin servers included may use, 5 to 100; 0 is no cap. Not enforced on macOS or on Linux without a delegated cgroup.")),
+    live(def("limits.hooks.memory_mb", "Hooks: memory (MiB)", STRING, "Memory of one unit of command hooks: auto (2 GiB) or a number of MiB (at least 64). A unit that reaches it is stopped whole, with everything it started.")),
+    live(def("limits.hooks.processes", "Hooks: processes", STRING, "Processes in one unit of command hooks: auto (64) or a number (at least 8). Linux counts tasks, threads included, so its cap is a multiple of this.")),
+    live(def("limits.hooks.cpu_percent", "Hooks: CPU (%)", Integer, "Share of the whole machine's CPU one unit of command hooks may use, 5 to 100; 0 is no cap. Not enforced on macOS or on Linux without a delegated cgroup.")),
+    live(def("limits.browser.memory_mb", "Browser: memory (MiB)", STRING, "Memory of one unit of the browser an agent drives: auto (4 GiB) or a number of MiB (at least 64). A unit that reaches it is stopped whole, with everything it started.")),
+    live(def("limits.browser.processes", "Browser: processes", STRING, "Processes in one unit of the browser an agent drives: auto (512) or a number (at least 8). Linux counts tasks, threads included, so its cap is a multiple of this.")),
+    live(def("limits.browser.cpu_percent", "Browser: CPU (%)", Integer, "Share of the whole machine's CPU one unit of the browser an agent drives may use, 5 to 100; 0 is no cap. Not enforced on macOS or on Linux without a delegated cgroup.")),
+    live(def("limits.internal.memory_mb", "Daemon tools: memory (MiB)", STRING, "Memory of one unit of git, gh, probes and the updater: auto (2 GiB) or a number of MiB (at least 64). A unit that reaches it is stopped whole, with everything it started.")),
+    live(def("limits.internal.processes", "Daemon tools: processes", STRING, "Processes in one unit of git, gh, probes and the updater: auto (128) or a number (at least 8). Linux counts tasks, threads included, so its cap is a multiple of this.")),
+    live(def("limits.internal.cpu_percent", "Daemon tools: CPU (%)", Integer, "Share of the whole machine's CPU one unit of git, gh, probes and the updater may use, 5 to 100; 0 is no cap. Not enforced on macOS or on Linux without a delegated cgroup.")),
+    live(choice("limits.models.mode", "Model caps", &["enforce", "warn", "off"], "What happens when a local model's server passes its cap (1.5 times the planner's estimate plus the margin): enforce, warn (the default), or off.")),
+    live(def("limits.models.margin_mb", "Model cap margin (MiB)", Integer, "Memory added to a local model's cap above the residency planner's estimate.")),
+    live(def("limits.session.memory_mb", "Session: memory (MiB)", STRING, "Memory of every capped unit of one session together: auto (half of RAM, at most 48 GiB) or a number of MiB. The unit using most is stopped when it is passed.")),
+    live(def("limits.session.processes", "Session: processes", STRING, "Processes of every capped unit of one session together: auto (4096) or a number.")),
+    live(def("limits.total.memory_mb", "Total: memory (MiB)", STRING, "Memory of every capped unit of every session together: auto (75% of RAM less the watchdog's reserve) or a number of MiB.")),
+    live(def("limits.total.processes", "Total: processes", STRING, "Processes of every capped unit together: auto (8192) or a number.")),
+    live(def("limits.watchdog.enabled", "Low-memory watchdog", Bool, "Stop Imperium's own processes, lowest value first, before the machine runs out of memory, whatever is using it. It never touches a program Imperium did not start.")),
+    live(def("limits.watchdog.reserve_mb", "Watchdog reserve (MiB)", STRING, "Free memory the watchdog keeps: auto (8% of RAM, at least 2 GiB) or a number of MiB.")),
     def("hardware.vram_mb", "VRAM override (MB)", Integer, "Overrides the probed GPU memory; empty uses the probe."),
     def("hardware.ram_mb", "RAM override (MB)", Integer, "Overrides the probed system memory; empty uses the probe."),
     def("mcp.trusted_projects", "Trusted MCP projects", PathList, "Project folders whose .mcp.json servers may start."),
@@ -582,6 +606,27 @@ fn to_toml(def: &SettingDef, value: &Json) -> Result<toml_edit::Value, String> {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(toml_edit::Array::from_iter(items).into())
     };
+    if def.key.starts_with("limits.")
+        && (def.key.ends_with(".memory_mb")
+            || def.key.ends_with(".processes")
+            || def.key.ends_with(".reserve_mb"))
+    {
+        // `auto` or a whole number, written as the number.
+        let cap = match value {
+            Json::String(text) => crate::Cap::parse(text)?,
+            _ => crate::Cap::Value(
+                value
+                    .as_u64()
+                    .ok_or_else(|| expected("\"auto\" or a whole number"))?,
+            ),
+        };
+        return Ok(match cap {
+            crate::Cap::Auto => "auto".into(),
+            crate::Cap::Value(value) => i64::try_from(value)
+                .map_err(|_| expected("a smaller number"))?
+                .into(),
+        });
+    }
     if def.key == "runtime.llamacpp.context" || def.key == "runtime.ncm.context" {
         // `auto` or a whole number, written as the number.
         let limit = match value {

@@ -234,6 +234,11 @@ pub struct Settings {
     /// set it.
     #[serde(default)]
     pub terminal: TerminalSettings,
+    /// `[limits]`: caps on every process Imperium starts. Only the user's own layers raise a
+    /// cap; an environment's file and `IMPERIUM_LIMITS__*` variables can only lower one (see
+    /// docs/05-tools-and-isolation.md#resource-caps-implemented-in-part).
+    #[serde(default)]
+    pub limits: crate::LimitsSettings,
 }
 
 impl Settings {
@@ -308,6 +313,7 @@ impl Settings {
     /// that exist in the table.
     pub fn validate(&self) -> Result<(), String> {
         self.budgets.validate()?;
+        self.limits.validate()?;
         if let Some((id, _)) = self
             .endpoints
             .iter()
@@ -1682,8 +1688,8 @@ impl Default for ExtensionSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct HookSettings {
     /// `session.start`, `session.end`, `prompt.submit`, `turn.start`, `turn.end`,
-    /// `tool.before`, `tool.after`, `agent.spawn`, `agent.complete`, or `permission.requested`
-    /// (Claude Code names such as `PreToolUse` also work).
+    /// `tool.before`, `tool.after`, `agent.spawn`, `agent.complete`, `permission.requested`, or
+    /// `github.pr.review` (Claude Code names such as `PreToolUse` also work).
     pub event: String,
     /// Tool names, `|`-separated; empty matches every tool.
     #[serde(default)]

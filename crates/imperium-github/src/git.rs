@@ -166,13 +166,7 @@ async fn drivers(dir: &Path, no_hooks: &Path) -> Result<Vec<(String, String)>, S
 /// credential answers) are refused by the caller before a commit or push; the user's own
 /// credential helper (global config) is left alone, so a push authenticates as usual.
 async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let no_hooks = no_hooks()?;
-    let overrides = drivers(dir, no_hooks).await?;
-    let output = command(dir, no_hooks, &overrides)
-        .args(args)
-        .output()
-        .await
-        .map_err(|error| format!("could not run git: {error}"))?;
+    let output = run(dir, args, &[]).await?;
     if !output.status.success() {
         return Err(format!(
             "git {} failed: {}",
@@ -181,6 +175,22 @@ async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// [`git`] without judging the exit status, with more environment variables set.
+async fn run(
+    dir: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Result<std::process::Output, String> {
+    let no_hooks = no_hooks()?;
+    let overrides = drivers(dir, no_hooks).await?;
+    command(dir, no_hooks, &overrides)
+        .envs(env.iter().copied())
+        .args(args)
+        .output()
+        .await
+        .map_err(|error| format!("could not run git: {error}"))
 }
 
 /// Makes `worktree` a worktree of `origin/<branch>` as of now, on a local branch named
@@ -239,23 +249,203 @@ pub async fn check_out(worktree: &Path, branch: &str) -> Result<(), String> {
 /// Commits every change in the worktree; false when there was nothing to commit.
 pub async fn commit_all(worktree: &Path, message: &str) -> Result<bool, String> {
     git(worktree, &["add", "-A"]).await?;
-    if git(
-        worktree,
-        &[
-            "diff",
-            "--cached",
-            "--quiet",
-            "--no-ext-diff",
-            "--no-textconv",
-        ],
-    )
-    .await
-    .is_ok()
+    // A merge that is still open is concluded even when its result equals the branch (every
+    // conflict resolved to the branch's own side).
+    if !merge_in_progress(worktree).await
+        && git(
+            worktree,
+            &[
+                "diff",
+                "--cached",
+                "--quiet",
+                "--no-ext-diff",
+                "--no-textconv",
+            ],
+        )
+        .await
+        .is_ok()
     {
         return Ok(false);
     }
     git(worktree, &["commit", "--no-verify", "-m", message]).await?;
     Ok(true)
+}
+
+/// Whether a merge is open in the worktree (`MERGE_HEAD` exists): started, not yet committed.
+pub async fn merge_in_progress(worktree: &Path) -> bool {
+    git(worktree, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+        .await
+        .is_ok()
+}
+
+/// Stages every change, untracked files included (what [`commit_all`] starts with).
+pub async fn stage_all(worktree: &Path) -> Result<(), String> {
+    git(worktree, &["add", "-A"]).await.map(|_| ())
+}
+
+/// The paths the index still holds as conflicted (`git ls-files -u`): a merge that has not been
+/// told, with `git add`, that they are resolved.
+pub async fn unmerged_paths(worktree: &Path) -> Result<Vec<String>, String> {
+    let output = run(worktree, &["ls-files", "-u", "-z"], &[]).await?;
+    if !output.status.success() {
+        return Err(format!(
+            "git ls-files -u failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let mut paths: Vec<String> = Vec::new();
+    for entry in String::from_utf8_lossy(&output.stdout).split('\0') {
+        // `<mode> <object> <stage>\t<path>`
+        if let Some((_, path)) = entry.split_once('\t')
+            && !paths.iter().any(|known| known == path)
+        {
+            paths.push(path.to_string());
+        }
+    }
+    Ok(paths)
+}
+
+/// The line (1-based) of the first conflict marker pair in `text`: a line starting with
+/// `<<<<<<< ` (or just those seven characters) followed later by one starting with `>>>>>>> `
+/// (or just those). A lone `=======` (a Markdown or reStructuredText underline) is not a marker;
+/// the middle line counts only between the two. `.gitattributes` has no say in this.
+pub fn first_marker_pair(text: &str) -> Option<usize> {
+    let is = |line: &str, mark: &str| {
+        line.strip_prefix(mark)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+    };
+    let mut open = None;
+    for (at, line) in text.lines().enumerate() {
+        let line = line.trim_end_matches('\r');
+        match open {
+            None if is(line, "<<<<<<<") => open = Some(at + 1),
+            Some(start) if is(line, ">>>>>>>") => return Some(start),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The largest staged file looked into for conflict markers.
+const MARKER_SCAN_BYTES: usize = 8 << 20;
+/// The most changed files looked into.
+const MARKER_SCAN_FILES: usize = 2000;
+
+/// The staged files (changed from `HEAD`) that hold a conflict marker pair, as `path:line`. The
+/// staged blobs are read as they are (`git cat-file`: no filter, no textconv, no attribute), so
+/// `conflict-marker-size`, `binary` and `-diff` cannot hide a marker, and a blob with a NUL byte is scanned too; one over
+/// [`MARKER_SCAN_BYTES`] is skipped.
+pub async fn conflict_markers(worktree: &Path) -> Result<Vec<String>, String> {
+    let names = run(
+        worktree,
+        &[
+            "diff",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            "--no-ext-diff",
+            "-z",
+        ],
+        &[],
+    )
+    .await?;
+    if !names.status.success() {
+        return Err(format!(
+            "git diff --cached failed: {}",
+            String::from_utf8_lossy(&names.stderr).trim()
+        ));
+    }
+    let names = String::from_utf8_lossy(&names.stdout).into_owned();
+    let mut found = Vec::new();
+    for path in names
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .take(MARKER_SCAN_FILES)
+    {
+        let object = format!(":{path}");
+        let blob = run(worktree, &["cat-file", "blob", &object], &[]).await?;
+        // A deleted file has no staged blob.
+        if !blob.status.success() || blob.stdout.len() > MARKER_SCAN_BYTES {
+            continue;
+        }
+        if let Some(line) = first_marker_pair(&String::from_utf8_lossy(&blob.stdout)) {
+            found.push(format!("{path}:{line}"));
+        }
+    }
+    Ok(found)
+}
+
+/// How starting the merge of `origin/<base>` ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeStart {
+    /// `HEAD` already has everything the base has: nothing was started.
+    UpToDate,
+    /// The merge went through without conflicts and waits to be committed.
+    Clean,
+    /// The merge stopped on conflicts: the files hold markers and the index is unmerged.
+    Conflicts,
+}
+
+/// Starts merging `origin/<base>` into the worktree's branch without committing, as the daemon's
+/// own git (no repository hook runs, git's variables from the surroundings are dropped, and the
+/// caller checked the repository's config for programs a merge or its checkout would run).
+pub async fn start_merge(worktree: &Path, base: &str) -> Result<MergeStart, String> {
+    let target = format!("origin/{base}");
+    let output = run(
+        worktree,
+        &["merge", "--no-commit", "--no-ff", "--no-edit", &target],
+        &[("LC_ALL", "C"), ("LANGUAGE", "C")],
+    )
+    .await?;
+    let open = merge_in_progress(worktree).await;
+    if output.status.success() {
+        return Ok(if open {
+            MergeStart::Clean
+        } else {
+            MergeStart::UpToDate
+        });
+    }
+    if open {
+        return Ok(MergeStart::Conflicts);
+    }
+    Err(format!(
+        "git merge failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
+}
+
+/// Gives up an open merge: the worktree goes back to `HEAD`. Nothing happens without one.
+pub async fn abort_merge(worktree: &Path) -> Result<(), String> {
+    if !merge_in_progress(worktree).await {
+        return Ok(());
+    }
+    git(worktree, &["merge", "--abort"]).await.map(|_| ())
+}
+
+/// Whether `origin/<branch>` is `rev` or one of its ancestors: `rev` contains everything the
+/// remote branch has.
+pub async fn contains_origin(worktree: &Path, branch: &str, rev: &str) -> bool {
+    let base = format!("origin/{branch}");
+    git(worktree, &["merge-base", "--is-ancestor", &base, rev])
+        .await
+        .is_ok()
+}
+
+/// How many commits a push of `rev` would add to `origin/<branch>` along first parents: a merge
+/// of the base branch counts as one, not as every commit it brings in.
+pub async fn merge_commits_ahead_of(
+    worktree: &Path,
+    branch: &str,
+    rev: &str,
+) -> Result<u64, String> {
+    let range = format!("origin/{branch}..{rev}");
+    git(
+        worktree,
+        &["rev-list", "--count", "--first-parent", &range, "--"],
+    )
+    .await?
+    .parse()
+    .map_err(|error| format!("unexpected commit count: {error}"))
 }
 
 /// Every address a fetch from `origin` comes from, as git resolves them (`git remote get-url
@@ -441,6 +631,102 @@ mod tests {
         run(dir.path(), &["init", "-q"]);
         run(dir.path(), &["remote", "add", "origin", url]);
         dir
+    }
+
+    #[test]
+    fn a_marker_pair_is_found_and_an_underline_is_not() {
+        let text = "intro\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> origin/main\n";
+        assert_eq!(first_marker_pair(text), Some(2));
+        assert_eq!(first_marker_pair("<<<<<<<\r\na\r\n>>>>>>>\r\n"), Some(1));
+        // A title underline, or a marker that is never closed, is text.
+        assert_eq!(first_marker_pair("Title\n=======\nbody\n"), None);
+        assert_eq!(first_marker_pair("<<<<<<< HEAD\nnever closed\n"), None);
+        assert_eq!(first_marker_pair("====== six\n>>>>>>> a\n"), None);
+        // Longer runs are not git's markers.
+        assert_eq!(first_marker_pair("<<<<<<<< x\n>>>>>>>> y\n"), None);
+    }
+
+    fn committed_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        run(dir.path(), &["init", "-q"]);
+        run(dir.path(), &["config", "user.name", "Test"]);
+        run(dir.path(), &["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        run(dir.path(), &["add", "-A"]);
+        run(dir.path(), &["commit", "-q", "-m", "a"]);
+        dir
+    }
+
+    #[tokio::test]
+    async fn attributes_cannot_hide_markers_and_a_base_underline_is_not_one() {
+        let dir = committed_repo();
+        let marked = "x\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> origin/main\n";
+        std::fs::write(
+            dir.path().join(".gitattributes"),
+            "*.txt conflict-marker-size=3\nb.txt binary\nc.txt -diff -merge\n",
+        )
+        .unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.path().join(name), marked).unwrap();
+        }
+        // What the base added: a Markdown underline (not a marker), and a blob with a NUL byte
+        // that holds a marker pair (scanned like any other).
+        std::fs::write(dir.path().join("d.md"), "Title\n=======\ntext\n").unwrap();
+        std::fs::write(dir.path().join("e.bin"), b"x\0\n<<<<<<< x\n>>>>>>> y\n").unwrap();
+        stage_all(dir.path()).await.unwrap();
+        let found = conflict_markers(dir.path()).await.unwrap();
+        assert_eq!(found, ["a.txt:2", "b.txt:2", "c.txt:2", "e.bin:2"]);
+    }
+
+    #[tokio::test]
+    async fn a_merge_is_started_by_the_daemon_and_unmerged_paths_are_listed() {
+        let dir = committed_repo();
+        let sha = |rev: &str| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["rev-parse", rev])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(dir.path(), &["branch", "-M", "feature"]);
+        run(dir.path(), &["checkout", "-q", "-b", "main"]);
+        std::fs::write(dir.path().join("a.txt"), "main\n").unwrap();
+        run(dir.path(), &["commit", "-q", "-am", "main"]);
+        let main = sha("HEAD");
+        run(dir.path(), &["checkout", "-q", "feature"]);
+        std::fs::write(dir.path().join("a.txt"), "feature\n").unwrap();
+        run(dir.path(), &["commit", "-q", "-am", "feature"]);
+        run(
+            dir.path(),
+            &["update-ref", "refs/remotes/origin/main", &main],
+        );
+        assert_eq!(
+            start_merge(dir.path(), "main").await.unwrap(),
+            MergeStart::Conflicts
+        );
+        assert!(merge_in_progress(dir.path()).await);
+        assert_eq!(unmerged_paths(dir.path()).await.unwrap(), ["a.txt"]);
+        // Marked and unmerged: not yet resolved, and aborting puts the branch back.
+        abort_merge(dir.path()).await.unwrap();
+        assert!(!merge_in_progress(dir.path()).await);
+        assert!(unmerged_paths(dir.path()).await.unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt"))
+                .unwrap()
+                .trim(),
+            "feature"
+        );
+        // A base that is already merged starts nothing.
+        run(
+            dir.path(),
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        );
+        assert_eq!(
+            start_merge(dir.path(), "main").await.unwrap(),
+            MergeStart::UpToDate
+        );
     }
 
     #[tokio::test]
