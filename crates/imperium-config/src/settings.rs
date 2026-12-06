@@ -986,6 +986,16 @@ pub struct SessionSettings {
 }
 
 impl SessionSettings {
+    /// Forgets a `worktree_dir` that [`Self::validate_worktree_dir`] would refuse, so a bad value
+    /// in the user's file costs only that setting. Returns the warning, if any.
+    pub(crate) fn drop_invalid_worktree_dir(&mut self) -> Option<String> {
+        let message = self.validate_worktree_dir().err()?;
+        self.worktree_dir = None;
+        Some(format!(
+            "ignored sessions.worktree_dir: {message}; worktrees go in the repository"
+        ))
+    }
+
     /// Checks the deprecated `worktree_dir`: it stands in for `worktrees.custom_path`
     /// ([`WorktreeSettings::effective_location`]), so it must be absolute and must not hold a
     /// brace, which the template would read as a placeholder.
@@ -1192,6 +1202,30 @@ impl WorktreeSettings {
                 self.branch_prefix
             ));
         }
+        self.validate_custom_path()?;
+        if self.base.trim().is_empty()
+            || self.base.starts_with('-')
+            || self
+                .base
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(format!(
+                "worktrees.base {:?} must be \"head\", \"default\" or a ref name",
+                self.base
+            ));
+        }
+        if self.max_worktrees == 0 {
+            return Err("worktrees.max_worktrees must be at least 1".into());
+        }
+        if self.max_disk_gb == 0 {
+            return Err("worktrees.max_disk_gb must be at least 1".into());
+        }
+        Ok(())
+    }
+
+    /// Checks `location = "custom"` and the `custom_path` template.
+    fn validate_custom_path(&self) -> Result<(), String> {
         let custom = self.custom_path.trim();
         if self.location == WorktreeLocation::Custom && custom.is_empty() {
             return Err("worktrees.location = \"custom\" needs worktrees.custom_path".into());
@@ -1212,25 +1246,31 @@ impl WorktreeSettings {
                  {{task}}, so each worktree gets its own folder"
             ));
         }
-        if self.base.trim().is_empty()
-            || self.base.starts_with('-')
-            || self
-                .base
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace())
-        {
-            return Err(format!(
-                "worktrees.base {:?} must be \"head\", \"default\" or a ref name",
-                self.base
-            ));
-        }
-        if self.max_worktrees == 0 {
-            return Err("worktrees.max_worktrees must be at least 1".into());
-        }
-        if self.max_disk_gb == 0 {
-            return Err("worktrees.max_disk_gb must be at least 1".into());
-        }
         Ok(())
+    }
+
+    /// Puts back the defaults for a branch prefix or a custom path template that
+    /// [`Self::validate`] would refuse, so a bad value in the user's file costs only that
+    /// setting and not the daemon's start. A `custom` location with no usable template goes
+    /// back to `in-repo`. Returns one warning per value ignored, for [`crate::Config::warnings`].
+    pub(crate) fn drop_invalid(&mut self) -> Vec<String> {
+        let defaults = WorktreeSettings::default();
+        let mut warnings = Vec::new();
+        if !Self::valid_branch_prefix(&self.branch_prefix) {
+            warnings.push(format!(
+                "ignored worktrees.branch_prefix {:?}: it is not a valid start for a git branch name; using {:?}",
+                self.branch_prefix, defaults.branch_prefix
+            ));
+            self.branch_prefix = defaults.branch_prefix;
+        }
+        if let Err(message) = self.validate_custom_path() {
+            warnings.push(format!(
+                "ignored worktrees.custom_path and worktrees.location: {message}; worktrees go in the repository"
+            ));
+            self.custom_path = String::new();
+            self.location = WorktreeLocation::InRepo;
+        }
+        warnings
     }
 }
 

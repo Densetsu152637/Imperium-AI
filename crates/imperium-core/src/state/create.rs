@@ -843,7 +843,15 @@ impl DaemonState {
         } else {
             workspace.with_writer_trees(Arc::new(
                 crate::writers::GitWriterTrees::new(&id, &journal_path, None)
-                    .with_layout(self.worktree_layout_for(options.environment_id.as_deref(), &id)),
+                    .with_layout(self.worktree_layout_for(options.environment_id.as_deref(), &id))
+                    .with_recorded(crate::writers::RecordedPaths::new({
+                        let me = self.me.clone();
+                        move || {
+                            me.upgrade()
+                                .map(|state| state.worktree_paths_in_use())
+                                .unwrap_or_default()
+                        }
+                    })),
             ))
         };
         // Remembered sessions on this machine checkpoint their repositories' files before each

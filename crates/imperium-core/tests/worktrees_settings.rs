@@ -572,3 +572,46 @@ async fn a_change_made_to_config_toml_after_start_applies_to_the_next_session() 
     drop(connection);
     let _ = std::fs::remove_dir_all(&beside);
 }
+
+#[tokio::test]
+async fn unarchiving_right_after_archiving_waits_for_the_worktree_cleanup() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = repository();
+    let state = daemon(home.path(), "[worktrees]\ncleanup = \"on-archive\"\n");
+    let mut connection = connect(&state);
+    let created = session(&mut connection, repo.path(), json!({"worktree": true}));
+    let id = created["session_id"].as_str().unwrap().to_string();
+    let tree = first_tree(&created);
+
+    state.archive(&id).unwrap();
+    // While the worktree is being removed the session cannot be resumed onto it.
+    let mut resumed = None;
+    for _ in 0..200 {
+        match state.unarchive(&id) {
+            Ok(summary) => {
+                resumed = Some(summary);
+                break;
+            }
+            Err(error) => {
+                assert!(
+                    error.to_string().contains("worktrees are being removed"),
+                    "{error}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
+    let resumed = resumed.expect("unarchived once the cleanup was done");
+    assert!(!tree.exists(), "the worktree was cleaned first");
+    assert!(resumed.worktrees.is_empty());
+    // A late write of the cleanup must not archive it again.
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    assert!(state.session(&id).is_some(), "still running");
+    assert!(
+        !state
+            .archived_sessions()
+            .iter()
+            .any(|summary| summary.session_id == id),
+        "and not archived"
+    );
+}

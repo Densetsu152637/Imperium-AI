@@ -423,12 +423,26 @@ fn walk_bytes(root: &Path, limit: usize) -> (u64, bool) {
     (total, false)
 }
 
+/// The disk figures measured so far, by normalised folder.
+fn figures() -> &'static Mutex<HashMap<String, (Instant, u64)>> {
+    static FIGURES: OnceLock<Mutex<HashMap<String, (Instant, u64)>>> = OnceLock::new();
+    FIGURES.get_or_init(Mutex::default)
+}
+
+/// Drops the disk figure kept for `tree`: a worktree was made or removed there, so what was
+/// measured is not what is there.
+fn forget_figure(tree: &Path) {
+    figures()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&normalised(tree));
+}
+
 /// The bytes the worktree `tree` takes, reused for [`FIGURE_LIFE`] so a busy repository's
 /// worktrees are not walked for every new one. A walk that stops at its limit is logged: the
 /// figure, and so the disk limit, then undercounts.
 fn tree_bytes(tree: &Path) -> u64 {
-    static FIGURES: OnceLock<Mutex<HashMap<String, (Instant, u64)>>> = OnceLock::new();
-    let figures = FIGURES.get_or_init(Mutex::default);
+    let figures = figures();
     let key = normalised(tree);
     if let Some((at, bytes)) = figures
         .lock()
@@ -583,6 +597,7 @@ fn make(repo: &Path, branch: &str, layout: &Layout) -> Result<(String, Option<St
         add.push(start);
     }
     git(repo, &add)?;
+    forget_figure(&path);
     if let Err(error) = check_out(Path::new(&shown)) {
         // The branch is kept, as removing a session's worktrees keeps it.
         let _ = git(repo, &["worktree", "remove", "--force", "--", &shown]);
@@ -774,7 +789,10 @@ pub(crate) fn remove(records: &[SessionWorktree]) -> (Vec<String>, Vec<String>) 
             Path::new(&record.repo),
             &["worktree", "remove", "--force", "--", &root],
         ) {
-            Ok(_) => removed.push(root),
+            Ok(_) => {
+                forget_figure(Path::new(&root));
+                removed.push(root);
+            }
             Err(error) => failed.push(format!("{root}: {error}")),
         }
     }

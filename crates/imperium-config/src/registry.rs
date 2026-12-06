@@ -585,7 +585,7 @@ pub(crate) fn edit_user_file(
     })?;
     write(&path, &document.to_string())?;
     let checked = load(paths, None, env).and_then(|config| {
-        config.settings()?;
+        config.settings_strict()?;
         Ok(config)
     });
     match checked {

@@ -57,10 +57,28 @@ struct Tree {
     base: String,
 }
 
+/// Where the worktrees every session records are listed, asked afresh for each writer.
+#[derive(Clone)]
+pub struct RecordedPaths(std::sync::Arc<dyn Fn() -> Vec<String> + Send + Sync>);
+
+impl RecordedPaths {
+    pub fn new(list: impl Fn() -> Vec<String> + Send + Sync + 'static) -> Self {
+        RecordedPaths(std::sync::Arc::new(list))
+    }
+}
+
+impl std::fmt::Debug for RecordedPaths {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RecordedPaths")
+    }
+}
+
 /// Makes and finishes the writer subagents' worktrees of one session.
 #[derive(Debug)]
 pub struct GitWriterTrees {
     session: String,
+    /// The worktrees sessions record, counted against the limits; read for each new writer.
+    recorded: Option<RecordedPaths>,
     /// Where and from what the writers' worktrees are made.
     layout: crate::worktrees::Layout,
     /// Where the writers' worktrees are recorded: beside the session's journal.
@@ -168,6 +186,7 @@ impl GitWriterTrees {
         GitWriterTrees {
             session: session.to_string(),
             layout: crate::worktrees::Layout::legacy(dir.as_deref()),
+            recorded: None,
             registry,
             entries: Mutex::new(entries),
         }
@@ -178,6 +197,14 @@ impl GitWriterTrees {
     #[must_use]
     pub fn with_layout(mut self, layout: crate::worktrees::Layout) -> Self {
         self.layout = layout;
+        self
+    }
+
+    /// The same writers, counting the worktrees `recorded` lists (read afresh for each writer)
+    /// as made by Imperium.
+    #[must_use]
+    pub fn with_recorded(mut self, recorded: RecordedPaths) -> Self {
+        self.recorded = Some(recorded);
         self
     }
 
@@ -641,8 +668,18 @@ impl WriterTrees for GitWriterTrees {
             self.layout.prefix,
             &self.session[..self.session.len().min(8)]
         );
-        let (used, records) =
-            crate::worktrees::create(&shown, &branch, &self.layout.for_task(task))?;
+        // The sessions' records as they are now, and this session's other writers: what counts
+        // against the limits is not what it was when the session started.
+        let mut layout = self.layout.for_task(task);
+        if let Some(recorded) = &self.recorded {
+            layout.recorded = (recorded.0)();
+        }
+        layout.recorded.extend(
+            self.entries()
+                .iter()
+                .flat_map(|entry| entry.trees.iter().map(|tree| tree.root.clone())),
+        );
+        let (used, records) = crate::worktrees::create(&shown, &branch, &layout)?;
         if records.is_empty() {
             return Ok(None);
         }
