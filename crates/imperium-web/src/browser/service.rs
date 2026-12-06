@@ -1279,12 +1279,14 @@ mod tests {
         *setup.instance.lock().await = Some(service.open(ProfileMode::Shared, "s").await.unwrap());
         let old = service.process_ids();
         assert_eq!(old.len(), 1);
-        // The settings now spell the program another way, which counts as a change.
-        let respelled = program
-            .parent()
-            .unwrap()
-            .join(".")
+        // The settings now spell the program another way, which counts as a change. (A `.`
+        // segment would not: paths compare by component, and that one is dropped.)
+        let dir = program.parent().unwrap();
+        let respelled = dir
+            .join("..")
+            .join(dir.file_name().unwrap())
             .join(program.file_name().unwrap());
+        assert_ne!(respelled, program);
         let changed = service.reconfigure(respelled, true);
         assert!(changed);
         // The old browser was closed at once; the next call starts a new one, and placing it

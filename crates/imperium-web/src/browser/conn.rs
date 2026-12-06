@@ -371,6 +371,14 @@ mod tests {
             .send(attached_event("S2", "F3"))
             .await
             .unwrap();
+        // Events are read in order: once this one is seen, the ignored ones before it were too.
+        conn.watch("SYNC");
+        remote
+            .replies
+            .send(attached_event("SYNC", "FS"))
+            .await
+            .unwrap();
+        until(|| conn.attached_under("SYNC") == ["FS"]).await;
         conn.watch("S2");
         remote
             .replies
