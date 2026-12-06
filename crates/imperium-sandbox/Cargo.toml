@@ -1,0 +1,26 @@
+[package]
+name = "imperium-sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "The throwaway sandbox's core: run folders, the link-safe copy, the manifest, result extraction, the clean environment and the backend trait"
+
+[dependencies]
+imperium-policy = { version = "0.2.0", path = "../imperium-policy" }
+serde = { version = "1.0.229", features = ["derive"] }
+sha2 = "0.11.1"
+similar = "2.7.0"
+thiserror = "2.0.21"
+
+[target.'cfg(unix)'.dependencies]
+# Directory-relative, link-refusing opens and renames, with no `unsafe` of our own.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true
