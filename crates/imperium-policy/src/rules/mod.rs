@@ -6,11 +6,11 @@
 //! order of the lists (deny, then ask, then allow) and the scopes they come from are the
 //! evaluator's, not this module's.
 //!
-//! - [`syntax`]: tool names, aliases, MCP names and globs, errors.
-//! - [`bash`]: `Bash(...)` patterns and the safe-assignment list.
-//! - [`reader`]: the command-line reader (POSIX and `cmd`), wrappers, launchers, redirects.
-//! - [`paths`]: `Read` and `Edit` patterns, the four anchors, Windows normalisation.
-//! - [`domain`]: `WebFetch(domain:...)`.
+//! - [`syntax`][]: tool names, aliases, MCP names and globs, errors.
+//! - [`bash`][]: `Bash(...)` patterns and the safe-assignment list.
+//! - [`reader`][]: the command-line reader (POSIX and `cmd`), wrappers, launchers, redirects.
+//! - [`paths`][]: `Read` and `Edit` patterns, the four anchors, Windows normalisation.
+//! - [`domain`][]: `WebFetch(domain:...)`.
 //!
 //! The matching tables follow Claude Code's documentation
 //! (<https://code.claude.com/docs/en/permissions>, read 2026-12-06): "Wildcard patterns",
