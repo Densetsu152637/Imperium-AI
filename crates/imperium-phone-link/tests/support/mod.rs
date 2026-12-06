@@ -52,6 +52,14 @@ fn name(common_name: &str) -> Vec<u8> {
 }
 
 /// A P-256 key and a self-signed certificate for it.
+/// A fresh Ed25519 key (PKCS#8): a signing key of another type than the identities' P-256.
+pub fn ed25519_pkcs8() -> Vec<u8> {
+    ring::signature::Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .expect("key generation")
+        .as_ref()
+        .to_vec()
+}
+
 pub struct Identity {
     pub pkcs8: Vec<u8>,
     pub certificate: Vec<u8>,

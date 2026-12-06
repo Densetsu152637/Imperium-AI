@@ -201,6 +201,26 @@ fn the_backoff_doubles_to_the_cap_and_jitter_only_shortens() {
     assert!(backoff.delay(200, 1.0) <= backoff.cap);
 }
 
+#[test]
+fn a_non_finite_jitter_or_random_value_counts_as_none() {
+    let backoff = Backoff {
+        initial: Duration::from_millis(100),
+        cap: Duration::from_secs(1),
+        jitter: 0.5,
+        max_attempts: None,
+    };
+    for unit in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(backoff.delay(2, unit), Duration::from_millis(400));
+    }
+    for jitter in [f64::NAN, f64::INFINITY] {
+        let backoff = Backoff {
+            jitter,
+            ..backoff.clone()
+        };
+        assert_eq!(backoff.delay(2, 0.7), Duration::from_millis(400));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn reconnection_retries_network_failures_with_backoff_then_connects() {
     let (transport, listener) = pair();

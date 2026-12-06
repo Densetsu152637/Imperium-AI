@@ -139,6 +139,19 @@ impl fmt::Display for PinMismatch {
 
 impl std::error::Error for PinMismatch {}
 
+/// The server's handshake signature did not verify under the key in the pinned certificate:
+/// whatever the reason (a wrong key, or a key of another type than the certificate's).
+#[derive(Debug)]
+struct BadHandshakeSignature;
+
+impl fmt::Display for BadHandshakeSignature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the handshake signature is not valid for the pinned key")
+    }
+}
+
+impl std::error::Error for BadHandshakeSignature {}
+
 /// Accepts the end-entity certificate only when the SHA-256 of its SPKI is the pin, ignoring the
 /// chain, the host name and the validity dates (a self-signed listener cannot satisfy them), and
 /// verifies the TLS 1.3 handshake signature, so holding the certificate without its private key
@@ -182,7 +195,12 @@ impl ServerCertVerifier for PinVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+        // Every failure is the same to the caller: the server cannot sign with the pinned key.
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms).map_err(|_| {
+            TlsError::InvalidCertificate(CertificateError::Other(OtherError(Arc::new(
+                BadHandshakeSignature,
+            ))))
+        })
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -270,6 +288,11 @@ fn tls_error(error: &std::io::Error) -> LinkError {
         {
             LinkError::PinMismatch
         }
+        Some(TlsError::InvalidCertificate(CertificateError::Other(other)))
+            if other.0.downcast_ref::<BadHandshakeSignature>().is_some() =>
+        {
+            LinkError::HandshakeSignature
+        }
         Some(TlsError::InvalidCertificate(CertificateError::BadSignature)) => {
             LinkError::HandshakeSignature
         }
@@ -280,9 +303,15 @@ fn tls_error(error: &std::io::Error) -> LinkError {
 
 fn ws_error(error: tungstenite::Error) -> LinkError {
     match error {
-        tungstenite::Error::Http(response) if matches!(response.status().as_u16(), 401 | 403) => {
-            LinkError::Unauthorized
-        }
+        tungstenite::Error::Http(response) => match response.status().as_u16() {
+            401 | 403 => LinkError::Unauthorized,
+            // Worth another try: the server timed out waiting, or asked to slow down.
+            408 | 429 => LinkError::WebSocket(format!("HTTP {}", response.status())),
+            // The request itself was refused (421 misdirected, 404, 400 ...): repeating it
+            // cannot change the answer.
+            status @ 400..=499 => LinkError::Refused(status),
+            _ => LinkError::WebSocket(format!("HTTP {}", response.status())),
+        },
         tungstenite::Error::Io(error) => LinkError::Io(error.to_string()),
         other => LinkError::WebSocket(other.to_string()),
     }
@@ -595,6 +624,9 @@ impl Transport for PinnedTls {
 
 /// TLS 1.3 verified by the platform's certificate verifier, for a publicly trusted certificate
 /// (the one `tailscale serve` obtains). Only `*.ts.net` names are accepted.
+///
+/// On Android, `rustls-platform-verifier` must be initialised through JNI (with the application
+/// context) before the first connect; until it is, connecting fails.
 pub struct SystemTls {
     endpoint: Endpoint,
 }
@@ -760,6 +792,30 @@ mod tests {
                 matches!(SystemTls::new(url), Err(LinkError::InvalidUrl(_))),
                 "{url}"
             );
+        }
+    }
+
+    #[test]
+    fn http_refusals_are_retryable_only_when_waiting_helps() {
+        let refused = |status: u16| {
+            let response = tungstenite::http::Response::builder()
+                .status(status)
+                .body(None)
+                .expect("response");
+            ws_error(tungstenite::Error::Http(response))
+        };
+        assert!(matches!(refused(401), LinkError::Unauthorized));
+        assert!(matches!(refused(403), LinkError::Unauthorized));
+        for status in [400, 404, 421, 426] {
+            let error = refused(status);
+            assert!(
+                matches!(error, LinkError::Refused(code) if code == status),
+                "{error:?}"
+            );
+            assert!(!error.is_retryable(), "{status}");
+        }
+        for status in [408, 429, 500, 503] {
+            assert!(refused(status).is_retryable(), "{status}");
         }
     }
 }

@@ -6,7 +6,7 @@ mod support;
 use imperium_phone_link::{Connection, LinkError, PinnedTls, SpkiPin, Token};
 use imperium_protocol::methods::Peer;
 use rustls::version::{TLS12, TLS13};
-use support::{Identity, Plain, TOKEN, plain_server, server_config, tls_server};
+use support::{Identity, Plain, TOKEN, ed25519_pkcs8, plain_server, server_config, tls_server};
 
 fn client() -> Peer {
     Peer {
@@ -88,6 +88,23 @@ async fn the_pinned_certificate_served_with_the_wrong_private_key_fails() {
 }
 
 #[tokio::test]
+async fn the_pinned_certificate_served_with_a_key_of_another_type_fails() {
+    let paired = Identity::new("computer");
+    let thief = ed25519_pkcs8();
+    let server = tls_server(server_config(&paired.certificate, &thief, &[&TLS13])).await;
+
+    let error = open(&server.url(), paired.pin())
+        .await
+        .err()
+        .expect("refused");
+    assert!(matches!(error, LinkError::HandshakeSignature), "{error:?}");
+    assert!(!error.is_retryable());
+    server.settle().await;
+    assert_eq!(server.seen.completed_handshakes(), 0);
+    server.seen.assert_no_token_or_request();
+}
+
+#[tokio::test]
 async fn tls_1_2_offered_alone_fails() {
     let identity = Identity::new("computer");
     let server = tls_server(server_config(
@@ -101,7 +118,11 @@ async fn tls_1_2_offered_alone_fails() {
         .await
         .err()
         .expect("refused");
-    assert!(matches!(error, LinkError::Tls(_)), "{error:?}");
+    // The server's own protocol_version alert, not just any TLS failure.
+    assert!(
+        matches!(&error, LinkError::Tls(reason) if reason.contains("ProtocolVersion")),
+        "{error:?}"
+    );
     server.settle().await;
     assert_eq!(server.seen.completed_handshakes(), 0);
     server.seen.assert_no_token_or_request();
