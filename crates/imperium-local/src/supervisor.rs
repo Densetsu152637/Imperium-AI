@@ -2384,6 +2384,14 @@ impl Supervisor {
                 None
             };
             let floor = self.pool_floor(&model.model_id, model.pool_tokens);
+            // Where the fill comes from: the server's own `/slots`, or (unreadable) only the
+            // tokens the running calls reserved.
+            let source = if cached.is_some() {
+                "slots"
+            } else {
+                "reservations"
+            };
+            tracing::debug!(model = %model.model_id, source, cached_tokens = ?cached, reserved_tokens = model.pool_reserved_tokens, pool_tokens = model.pool_tokens, "measured a KV pool");
             samples.extend(PoolSample::of(model, floor, cached, room));
         }
         samples

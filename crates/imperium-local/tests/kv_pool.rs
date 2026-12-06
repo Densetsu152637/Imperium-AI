@@ -1242,6 +1242,70 @@ async fn an_idle_pool_is_measured_and_shrinks_between_calls_but_never_under_one(
 }
 
 #[tokio::test]
+async fn a_shrink_is_refused_while_an_agent_is_mid_turn_between_its_calls() {
+    let (supervisor, log) = start_auto(64);
+    drop(
+        supervisor
+            .acquire_with("a", "s/root", small(20_000))
+            .await
+            .unwrap(),
+    );
+    assert!(log.args("a").contains("--ctx-size 32768 "));
+    // The agent's turn goes on between its calls: it claims the model.
+    let turn = supervisor.attach("a", "s/root");
+    let shrink = Action::ResizePool {
+        model: "a".into(),
+        tokens: 16_384,
+    };
+    assert!(
+        supervisor
+            .execute(shrink.clone(), Reason::Shrink)
+            .await
+            .is_err()
+    );
+    let a = supervisor.loaded()[0].clone();
+    assert!(!a.stale && a.pool_tokens == 32_768, "{a:?}");
+    assert_eq!(log.launches("a"), 1);
+    let samples = supervisor.pool_samples().await;
+    assert!(!samples[0].idle, "a claimed model is not idle");
+    // The turn ends: the shrink goes ahead.
+    drop(turn);
+    supervisor.execute(shrink, Reason::Shrink).await.unwrap();
+    assert_eq!(supervisor.loaded()[0].pool_tokens, 16_384);
+}
+
+#[tokio::test]
+async fn a_shrink_does_not_put_off_the_idle_unload() {
+    let (supervisor, log) = start_auto(64);
+    drop(
+        supervisor
+            .acquire_with("a", "s/root", small(20_000))
+            .await
+            .unwrap(),
+    );
+    // Last used now; shrunk (and loaded again) 600 ms later.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    supervisor
+        .execute(
+            Action::ResizePool {
+                model: "a".into(),
+                tokens: 16_384,
+            },
+            Reason::Shrink,
+        )
+        .await
+        .unwrap();
+    assert_eq!(log.launches("a"), 2);
+    // An idle unload after 1 s of disuse: not yet...
+    supervisor.unload_idle_now(Duration::from_secs(1)).await;
+    assert_eq!(supervisor.loaded().len(), 1);
+    // ...but 1 s after the last call, not 1 s after the reload.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    supervisor.unload_idle_now(Duration::from_secs(1)).await;
+    assert!(supervisor.loaded().is_empty());
+}
+
+#[tokio::test]
 async fn a_shrink_while_another_model_loads_is_refused_and_holds_no_call_back() {
     let mut settings = settings();
     settings.context = ContextLimit::Auto;

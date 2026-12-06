@@ -688,10 +688,16 @@ model and the machine allow (`imperium-local/src/context.rs`):
   on its own loopback port (all servers at once, one second at most each; nothing leaves the
   machine) and adds up the tokens its slots hold (`n_prompt_tokens`). The pinned build (b12180)
   has no KV usage metric on `/metrics` (`llamacpp:kv_cache_usage_ratio` is gone; its gauges are
-  throughput, requests and busy slots), so `/slots` is the closest count; cells shared between
+  throughput, requests and busy slots), so `/slots` is the closest count. That field is the
+  slot's cached sequence, which the server clears together with its cells (an erase, a purge
+  when the pool runs short, a failed decode) and keeps while they stay (an idle slot keeps its
+  cache; `--no-cache-idle-slots` keeps idle slots from being moved out). A slot reports it only
+  once it has run a task since the server started, so a slot filled by a restore and not used
+  since counts the tokens that restore read instead, until it is erased. Cells shared between
   slots are counted once per slot, which can only overstate the fill. The fill counted is the
   larger of that and the share of the pool the running calls have reserved, so a server whose
-  `/slots` cannot be read is judged by its reservations alone.
+  `/slots` cannot be read is judged by its reservations alone (the source is logged at debug
+  level).
   - *Shrink* when the pool is above its starting pool, no call runs or waits on the model, no
     agent is mid-turn on it (between its calls), the fill has stayed below a quarter for 5
     minutes without a break, and the pool has had its size for at least 10 minutes (since the
@@ -699,7 +705,10 @@ model and the machine allow (`imperium-local/src/context.rs`):
     saved and restored as for a growth) with at most half the pool, the least that keeps the
     fill at or below half, never below the starting pool, and is loaded again at once with the
     smaller pool: a shrink never unloads the model, and the reload does not count as use (the
-    `idle_unload_s` countdown still runs from the last real call). A model in use, claimed by
+    `idle_unload_s` countdown still runs from the last real call). No shrink while the model is
+    due to idle-unload within 3 minutes: the restart would only put off an unload that is
+    coming anyway (with `idle_unload_s` at 0 a model unloads once idle, so it never shrinks). A
+    model in use, claimed by
     an agent mid-turn, or a shrink asked while another model loads or unloads is refused
     without changing anything, so no call is held back for it: it is looked at again later.
   - *Hysteresis.* The thresholds do not meet: a shrink starts below 25 % and a halving lands

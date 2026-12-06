@@ -9,7 +9,9 @@
 //!   (a load, a growth, a shrink). A shrink at most halves the pool, to the least that holds the
 //!   fill at [`TARGET_FILL`], never below the starting pool. Hysteresis: it starts below
 //!   [`SHRINK_BELOW`] (a quarter) and halving doubles that to about half, well under
-//!   [`GROW_ABOVE`], so a pool at the boundary does not shrink and grow in turn.
+//!   [`GROW_ABOVE`], so a pool at the boundary does not shrink and grow in turn. No shrink
+//!   within [`PoolRules::unload_margin`] of the model's idle unload: it would restart a model
+//!   about to go anyway.
 //! - **Grow** a pool that was cut to fit beside other models once those leave: when the room
 //!   now is larger than the pool, there is demand for it (fill at or above [`GROW_ABOVE`], or a
 //!   call queued), and the pool has been as it is for [`PoolRules::grow_dwell`].
@@ -41,6 +43,8 @@ pub const SHRINK_AFTER: Duration = Duration::from_secs(5 * 60);
 pub const MIN_DWELL: Duration = Duration::from_secs(10 * 60);
 /// The least time a squeezed pool waits, after it was loaded, before it grows again.
 pub const GROW_DWELL: Duration = Duration::from_secs(60);
+/// A pool does not shrink when its model is due to idle-unload within this long.
+pub const UNLOAD_MARGIN: Duration = Duration::from_secs(3 * 60);
 
 /// What time it is, as the time since an arbitrary start; a fake one makes timing testable.
 pub trait Clock: Send + Sync + fmt::Debug {
@@ -100,6 +104,7 @@ pub struct PoolRules {
     pub shrink_after: Duration,
     pub min_dwell: Duration,
     pub grow_dwell: Duration,
+    pub unload_margin: Duration,
 }
 
 impl Default for PoolRules {
@@ -110,6 +115,7 @@ impl Default for PoolRules {
             shrink_after: SHRINK_AFTER,
             min_dwell: MIN_DWELL,
             grow_dwell: GROW_DWELL,
+            unload_margin: UNLOAD_MARGIN,
         }
     }
 }
@@ -129,6 +135,9 @@ pub struct PoolSample {
     pub idle: bool,
     /// Calls waiting for a slot or for tokens.
     pub queued: u32,
+    /// How long until it idle-unloads (`idle_unload_s` after its last call); `None` while it is
+    /// in use.
+    pub unload_in: Option<Duration>,
     /// Started with a pool cut to fit beside other models.
     pub squeezed: bool,
     /// For a squeezed pool: the pool it would get if loaded now, beside the models loaded now.
@@ -161,6 +170,7 @@ impl PoolSample {
             fill,
             idle: status.slots_in_use == 0 && status.queued == 0 && !status.claimed,
             queued: status.queued,
+            unload_in: status.unload_in,
             squeezed: status.squeezed,
             room: room.filter(|_| status.squeezed),
         })
@@ -268,6 +278,14 @@ impl PoolGovernor {
             if now.saturating_sub(low_since) < rules.shrink_after || held < rules.min_dwell {
                 continue;
             }
+            // About to idle-unload: a restart now would only delay that (`idle_unload_s` of 0
+            // unloads at once, so its pools never shrink).
+            if sample
+                .unload_in
+                .is_some_and(|left| left < rules.unload_margin)
+            {
+                continue;
+            }
             if let Some(tokens) = shrink_target(sample.pool_tokens, sample.fill, sample.floor) {
                 moves.push(Resize {
                     model: sample.model.clone(),
@@ -314,6 +332,7 @@ mod tests {
             fill,
             idle: true,
             queued: 0,
+            unload_in: None,
             squeezed: false,
             room: None,
         }
@@ -472,6 +491,24 @@ mod tests {
         assert!(look(&mut governor, &clock, &[idle.clone()]).is_empty());
         clock.advance(secs(1));
         assert_eq!(look(&mut governor, &clock, &[idle]), shrink_to(16_384));
+    }
+
+    #[test]
+    fn a_pool_about_to_idle_unload_is_not_shrunk() {
+        let clock = ManualClock::default();
+        let mut governor = PoolGovernor::default();
+        let due = |left: u64| PoolSample {
+            unload_in: Some(secs(left)),
+            ..sample(32_768, 0.1)
+        };
+        // Low and idle long enough, but the idle unload is under three minutes away.
+        assert!(look(&mut governor, &clock, &[due(900)]).is_empty());
+        clock.advance(secs(600));
+        assert!(look(&mut governor, &clock, &[due(179)]).is_empty());
+        clock.advance(secs(60));
+        assert!(look(&mut governor, &clock, &[due(0)]).is_empty());
+        // At least the margin away: the shrink goes ahead.
+        assert_eq!(look(&mut governor, &clock, &[due(180)]), shrink_to(16_384));
     }
 
     fn squeezed(pool: u32, room: u32, fill: f64) -> PoolSample {
