@@ -94,6 +94,8 @@ jobs:
           IMPERIUM_REQUIRE_OS_SANDBOX: ${{ runner.os == 'Windows' && '0' || '1' }}
           # The Landlock backend's tests must run on the Linux runner, not skip.
           IMPERIUM_REQUIRE_LANDLOCK: ${{ runner.os == 'Linux' && '1' || '0' }}
+          # The throwaway sandbox's escape suite must run on the Linux runner, not skip.
+          IMPERIUM_REQUIRE_THROWAWAY: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: bash scripts/check-rust.sh
 
   web:
@@ -242,6 +244,14 @@ jobs:
         env:
           IMPERIUM_REQUIRE_CGROUP: "1"
         run: bash scripts/ci/limits-cgroup.sh cargo test --locked -p imperium-limits -- --nocapture --test-threads=1 2>&1 | tee limits.log
+      # The throwaway sandbox's caps tests (a fork bomb, a memory hog) need the delegated subtree.
+      - name: Sandbox caps tests (delegated cgroup)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          IMPERIUM_REQUIRE_CGROUP: "1"
+          IMPERIUM_REQUIRE_THROWAWAY: "1"
+        run: bash scripts/ci/limits-cgroup.sh cargo test --locked -p imperium-sandbox --test escape -- --nocapture --test-threads=1
       - name: Cap tests
         if: runner.os != 'Linux'
         shell: bash

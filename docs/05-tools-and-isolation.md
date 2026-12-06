@@ -1917,6 +1917,49 @@ follow the permission mode and the safety floor, not the worktree)
 - Container images are user-selectable; a default dev image ships with common toolchains.
 - GPU access inside containers uses the NVIDIA container toolkit / ROCm devices where available.
 
+## Throwaway sandbox (implemented in part)
+
+The throwaway sandbox runs a command against a private, disposable copy of a folder (crate
+`imperium-sandbox`). Unlike the `os` tier it starts from nothing: the system's program folders
+read-only, a minimal `/dev` and `/proc`, the run's own `workspace/` and `home/`, its `tmp/` as
+`/tmp`, and only the read grants the caller named. The caller's home, `~/.ssh`, Imperium's
+configuration and data folders, other runs' folders and the runtime folder do not exist in it.
+The network is off, the environment is built from nothing (no variable of the parent is
+inherited; secret-shaped names are refused), and the copy leaves out the files the safety floor
+guards as secrets. The run folder is deleted when the run ends; a crash leaves it for the next
+sweep.
+
+**Linux (bubblewrap, implemented).** `bwrap --unshare-all --die-with-parent --new-session
+--cap-drop ALL`, with the allow-list binds above. A bubblewrap older than 0.8 has no
+`--disable-userns`, so a seccomp program fails `clone` and `unshare` that ask for a new user
+namespace (`EPERM`) and `clone3` (`ENOSYS`); 0.8 and later use the option. Bubblewrap is started
+through the host's `/bin/sh`, which sets `RLIMIT_FSIZE` to the disk cap (a write past it fails with
+`EFBIG`), ignores `SIGXFSZ`, and opens the seccomp program on the descriptor bubblewrap reads. The
+memory and process caps come from the cap unit the command starts in (above), the disk cap's
+total is polled every two seconds (`limit: disk`), and a timeout stops the whole tree. The run
+folder must not be under `/tmp`, which the sandbox replaces with the run's own `tmp/`; it defaults
+to `$XDG_CACHE_HOME/imperium-sandbox` (else `~/.cache/imperium-sandbox`). Without a delegated
+cgroup the fallback poll watches the unit's process group, which bubblewrap's new session leaves,
+so the process and task caps are enforced only with a delegated cgroup (the memory cap's
+`RLIMIT_DATA` holds either way). Windows and macOS backends are not written yet.
+
+```text
+imperium sandbox exec [--workspace <dir>] [--network off|on] [--read <path>]... [--env <NAME>]...
+                      [--exclude <glob>]... [--include-secret <path>]... [--max-copy-mb <N>]
+                      [--disk-mb <N>] [--memory-mb <N>] [--processes <N>] [--timeout-s <N>]
+                      [--backend auto|bwrap] [--apply] -- <program> [<arg>...]
+imperium sandbox status [--json]
+```
+
+`exec` runs one argv (no shell) in the current folder's place in a copy of `--workspace`. Standard
+input, output and error pass through; the exit code is the program's, 124 on a timeout, 125 when
+the sandbox could not be made (the reason on stderr, such as `bubblewrap missing`), 137 when a cap
+or the disk limit stopped it. `--apply` writes the copy's changes back, never under `.git/`, never
+a link, never a path the safety floor guards, and a file the host changed meanwhile is left alone
+and listed. The escape suite is `crates/imperium-sandbox/tests/escape.rs`; CI sets
+`IMPERIUM_REQUIRE_THROWAWAY=1` on Linux so a missing backend fails rather than skips. Headless
+runs do not use the sandbox yet.
+
 ## Resource caps (implemented in part)
 
 Imperium puts a **cap unit** around the processes it starts: a process tree with a memory cap, a
