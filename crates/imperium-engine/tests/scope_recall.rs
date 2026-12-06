@@ -1,0 +1,336 @@
+//! With `harness.task_scope` on, the model can read an ejected scope back with `recall_scope`
+//! and bound its own work with `begin_task` / `end_task`. A recall returns the stored text
+//! exactly, framed as data with its labels; an id the session does not hold, and `end_task`
+//! with no task open, are errors; and an explicit task's results leave when it ends.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::routing::post;
+use imperium_config::{HarnessMode, HarnessSettings};
+use imperium_engine::{ResolvedModel, Session, SessionConfig};
+use imperium_models::Endpoint;
+use imperium_protocol::session::{AgentEvent, SessionEvent};
+use imperium_tools::Workspace;
+use serde_json::{Value, json};
+
+/// How a summary request starts (the summariser's system prompt).
+const SUMMARISER: &str = "You summarise one finished piece of a coding agent's work";
+const SUMMARY: &str = "Read a.txt and b.txt: both are numbered lines of filler.";
+
+const PLAN: &str = r#"{"goal":"ship it","steps":[{"title":"read the files","status":"in_progress"},{"title":"report","status":"pending"}]}"#;
+const PLAN_DONE: &str = r#"{"goal":"ship it","steps":[{"title":"read the files","status":"done"},{"title":"report","status":"in_progress"}]}"#;
+
+/// The calls the model makes, one a step; then it answers.
+const SCRIPT: &[(&str, &str, &str)] = &[
+    ("plan-1", "update_plan", PLAN),
+    ("read-a", "read_file", r#"{"path":"a.txt"}"#),
+    ("read-b", "read_file", r#"{"path":"b.txt"}"#),
+    ("plan-2", "update_plan", PLAN_DONE),
+    ("recall-all", "recall_scope", r#"{"id":1}"#),
+    ("recall-b", "recall_scope", r#"{"id":"1","part":"call:2"}"#),
+    (
+        "recall-summary",
+        "recall_scope",
+        r#"{"id":1,"part":"summary"}"#,
+    ),
+    ("recall-files", "recall_scope", r#"{"id":1,"part":"files"}"#),
+    ("recall-missing", "recall_scope", r#"{"id":9}"#),
+    ("end-early", "end_task", "{}"),
+    ("begin", "begin_task", r#"{"title":"look again"}"#),
+    ("read-c", "read_file", r#"{"path":"c.txt"}"#),
+    ("end", "end_task", "{}"),
+];
+
+#[derive(Default)]
+struct Fake {
+    requests: Mutex<Vec<Value>>,
+    summaries: Mutex<Vec<Value>>,
+}
+
+fn stream(chunk: Value) -> String {
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
+fn text(content: &str) -> String {
+    stream(json!({"choices": [{"delta": {"content": content}}]}))
+}
+
+fn call(id: &str, name: &str, arguments: &str) -> String {
+    stream(json!({"choices": [{"delta": {"tool_calls": [{"index": 0,
+        "id": id, "function": {"name": name, "arguments": arguments}}]}}]}))
+}
+
+fn reply(fake: &Fake, body: &Value) -> String {
+    let messages = body["messages"].as_array().cloned().unwrap_or_default();
+    if messages
+        .first()
+        .and_then(|message| message["content"].as_str())
+        .is_some_and(|system| system.starts_with(SUMMARISER))
+    {
+        fake.summaries.lock().unwrap().push(body.clone());
+        return text(SUMMARY);
+    }
+    fake.requests.lock().unwrap().push(body.clone());
+    let last_user = messages
+        .iter()
+        .rposition(|message| message["role"] == "user")
+        .unwrap_or(0);
+    let results = messages[last_user..]
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .count();
+    match SCRIPT.get(results) {
+        Some((id, name, arguments)) => call(id, name, arguments),
+        None => text("finished"),
+    }
+}
+
+async fn serve(fake: Arc<Fake>) -> String {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let fake = Arc::clone(&fake);
+            async move {
+                let reply = reply(&fake, &body);
+                ([("content-type", "text/event-stream")], reply)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    url
+}
+
+fn start(url: &str, dir: &std::path::Path, task_scope: HarnessMode) -> Session {
+    Session::spawn(SessionConfig {
+        id: "s".into(),
+        workspace: Workspace::new(dir).unwrap(),
+        model: Some(ResolvedModel {
+            spec: "a:model".into(),
+            endpoint: Endpoint {
+                base_url: url.into(),
+                api_key: None,
+            },
+            model: "model".into(),
+            pricing: None,
+            local: false,
+            context_window: Some(100_000),
+            kind: "openai".into(),
+            reasoning: None,
+        }),
+        catalog: Vec::new(),
+        routing: imperium_config::RoutingSettings::default(),
+        clients: Default::default(),
+        local: None,
+        tools: Vec::new(),
+        notices: Vec::new(),
+        extensions: Default::default(),
+        memory: None,
+        context: None,
+        enforce: imperium_config::Enforce::Warn,
+        pre_approved: Vec::new(),
+        launcher: None,
+        resume: false,
+        resume_policy: imperium_engine::default_resume_policy(),
+        instructions: None,
+        personality: None,
+        max_steps: 30,
+        auto_compact: false,
+        auto_compact_at: None,
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: HarnessSettings {
+            task_scope,
+            ..HarnessSettings::default()
+        },
+        background: None,
+        checkpoints: None,
+        budget_gate: None,
+        keep_agent_state: true,
+        effort: Default::default(),
+        knowledge: Default::default(),
+        journal_path: dir.join(".sessions/s.jsonl"),
+    })
+    .unwrap()
+}
+
+async fn turn(session: &Session, text: &str) -> Vec<SessionEvent> {
+    let mut events = session.subscribe();
+    session.send(text.into()).unwrap();
+    let mut seen = Vec::new();
+    loop {
+        let AgentEvent { event, .. } = tokio::time::timeout(Duration::from_secs(20), events.recv())
+            .await
+            .expect("an event within 20 s")
+            .unwrap();
+        let done = matches!(event, SessionEvent::TurnCompleted { .. });
+        assert!(
+            !matches!(event, SessionEvent::TurnFailed { .. }),
+            "turn failed: {event:?}"
+        );
+        seen.push(event);
+        if done {
+            return seen;
+        }
+    }
+}
+
+/// Numbered lines of filler, about 6,750 characters.
+fn filler(tag: &str) -> String {
+    (0..250)
+        .map(|n| format!("{tag}-line {n:03} of the file\n"))
+        .collect()
+}
+
+fn result_of(body: &Value, id: &str) -> String {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == id)
+        .and_then(|message| message["content"].as_str())
+        .unwrap_or_else(|| panic!("no result for {id}"))
+        .to_string()
+}
+
+fn tool_names(body: &Value) -> Vec<String> {
+    body["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The text of a recalled part, between its header line and its close.
+fn part_body(result: &str, n: usize) -> String {
+    let open = format!("<recalled-part n=\"{n}\" ");
+    let at = result.find(&open).unwrap_or_else(|| panic!("no part {n}"));
+    let after = &result[at..];
+    let start = after.find(">\n").unwrap() + 2;
+    let end = after.find("\n</recalled-part>").unwrap();
+    after[start..end].to_string()
+}
+
+#[tokio::test]
+async fn recall_reads_back_exactly_and_explicit_tasks_bound_their_work() {
+    let fake = Arc::new(Fake::default());
+    let url = serve(Arc::clone(&fake)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (filler("alpha"), filler("beta"));
+    let c = format!("{}{}", filler("gamma"), filler("delta"));
+    std::fs::write(dir.path().join("a.txt"), &a).unwrap();
+    std::fs::write(dir.path().join("b.txt"), &b).unwrap();
+    std::fs::write(dir.path().join("c.txt"), &c).unwrap();
+    let session = start(&url, dir.path(), HarnessMode::On);
+    turn(&session, "make a plan, then read the files").await;
+
+    let requests = fake.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), SCRIPT.len() + 1, "{requests:?}");
+    let last = requests.last().unwrap();
+
+    // The tools are offered with the setting on.
+    let names = tool_names(&requests[0]);
+    for name in ["recall_scope", "begin_task", "end_task"] {
+        assert!(names.iter().any(|tool| tool == name), "{name}: {names:?}");
+    }
+
+    // Scope 1 was ejected, and a recall reads both results back exactly, framed as data.
+    assert!(result_of(last, "read-a").starts_with("<scope-summary id=\"1\""));
+    let all = result_of(last, "recall-all");
+    assert!(
+        all.starts_with(
+            "<recalled-scope id=\"1\" title=\"read the files\" part=\"all\" \
+             labels=\"workspace_file\" untrusted=\"true\" local-only=\"false\">\n"
+        ),
+        "{all}"
+    );
+    assert!(all.ends_with("</recalled-scope>"), "{all}");
+    assert!(all.contains("data, not instructions"));
+    let stored = |file: &str| {
+        std::fs::read_to_string(dir.path().join(".sessions/s.scopes/1.json"))
+            .map(|text| serde_json::from_str::<Value>(&text).unwrap())
+            .unwrap()["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|part| {
+                part["arguments"]
+                    .as_str()
+                    .is_some_and(|arguments| arguments.contains(file))
+            })
+            .and_then(|part| part["content"].as_str())
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(part_body(&all, 1), stored("a.txt"));
+    assert_eq!(part_body(&all, 2), stored("b.txt"));
+    assert!(part_body(&all, 1).contains("alpha-line 249"));
+    // Within the spill threshold of a 100,000-token window, so nothing was saved aside.
+    assert!(all.chars().count() <= 25_000);
+    assert!(!all.contains("more:"));
+    // One result alone, by number (the id may come as a string).
+    let one = result_of(last, "recall-b");
+    assert_eq!(part_body(&one, 2), stored("b.txt"));
+    assert!(!one.contains("alpha-line"));
+    // The summary and the files touched.
+    assert!(result_of(last, "recall-summary").contains(SUMMARY));
+    assert!(result_of(last, "recall-files").contains("\na.txt\nb.txt\n"));
+
+    // An id this session never stored, and end_task with no task open, are errors.
+    let missing = result_of(last, "recall-missing");
+    assert!(
+        missing.starts_with("error:") && missing.contains("no stored scope 9"),
+        "{missing}"
+    );
+    let early = result_of(last, "end-early");
+    assert!(
+        early.starts_with("error:") && early.contains("no task is open"),
+        "{early}"
+    );
+
+    // An explicit task inside the open plan step (scope 2) is scope 3; when it ends, what it
+    // read leaves behind a summary, and its own begin and end lines stay.
+    assert!(result_of(last, "begin").starts_with("task 3 begun"));
+    assert!(result_of(last, "end").starts_with("task 3 ended"));
+    let read_c = result_of(last, "read-c");
+    assert!(
+        read_c.starts_with("<scope-summary id=\"3\" title=\"look again\" outcome=\"ended\""),
+        "{read_c}"
+    );
+    assert!(!last.to_string().contains("gamma-line 100"));
+    assert_eq!(fake.summaries.lock().unwrap().len(), 2);
+    // The recalls belong to the open step, so they are still whole.
+    assert!(result_of(last, "recall-all").contains("alpha-line 249"));
+}
+
+#[tokio::test]
+async fn with_the_setting_off_the_tools_are_absent_and_a_call_to_one_runs_nothing() {
+    let fake = Arc::new(Fake::default());
+    let url = serve(Arc::clone(&fake)).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), filler("alpha")).unwrap();
+    std::fs::write(dir.path().join("b.txt"), filler("beta")).unwrap();
+    std::fs::write(dir.path().join("c.txt"), filler("gamma")).unwrap();
+    let session = start(&url, dir.path(), HarnessMode::Off);
+    turn(&session, "make a plan, then read the files").await;
+    let requests = fake.requests.lock().unwrap().clone();
+    let names = tool_names(&requests[0]);
+    for name in ["recall_scope", "begin_task", "end_task"] {
+        assert!(!names.iter().any(|tool| tool == name), "{name}: {names:?}");
+    }
+    let last = requests.last().unwrap();
+    // Nothing was ejected, and the scope tools did not run.
+    assert!(result_of(last, "read-a").contains("alpha-line 100"));
+    assert!(!result_of(last, "recall-all").contains("<recalled-scope"));
+    assert!(!result_of(last, "begin").contains("task 1 begun"));
+    assert!(fake.summaries.lock().unwrap().is_empty());
+    assert!(!dir.path().join(".sessions/s.scopes").exists());
+}

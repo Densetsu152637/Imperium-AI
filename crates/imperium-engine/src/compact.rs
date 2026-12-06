@@ -480,16 +480,17 @@ pub(crate) fn shorten(summary: &str, target: u64, current: u64) -> String {
 }
 
 /// Tools whose old results may be replaced by a stub: read-only calls the model can repeat
-/// (`read_file`, `grep`, `glob`, `list_dir`, `web_fetch`, `web_search`). Never a command's
-/// output, a report, a loaded skill or workflow reference ([`PINNED_TOOLS`]), a state or plan
-/// result (the conversation reads them back), or a `tool_search` result (the schemas).
-const CLEARABLE_TOOLS: [&str; 6] = [
+/// (`read_file`, `grep`, `glob`, `list_dir`, `web_fetch`, `web_search`, `recall_scope`). Never a
+/// command's output, a report, a loaded skill or workflow reference ([`PINNED_TOOLS`]), a state
+/// or plan result (the conversation reads them back), or a `tool_search` result (the schemas).
+const CLEARABLE_TOOLS: [&str; 7] = [
     "read_file",
     "grep",
     "glob",
     "list_dir",
     "web_fetch",
     "web_search",
+    "recall_scope",
 ];
 
 /// Text that marks a result as a pointer to the real content (an input stored as an artefact,
@@ -1312,6 +1313,35 @@ b"
         // keeping none still keeps one.
         assert_eq!(cleared_indices(&messages, 1), [3, 13, 16]);
         assert_eq!(cleared_indices(&messages, 0), [3, 13, 16]);
+    }
+
+    #[test]
+    fn repeated_recalls_are_cleared_after_the_keep_window() {
+        let recalled = format!(
+            "<recalled-scope id=\"7\" title=\"t\" part=\"all\" labels=\"web\" \
+             untrusted=\"true\" local-only=\"false\">\n{}</recalled-scope>",
+            long()
+        );
+        let mut messages = aged();
+        for (call, result, id) in [(2, 3, "r1"), (12, 13, "r2"), (15, 16, "r3")] {
+            messages[call] = call_of(id, "recall_scope", r#"{"id":7}"#);
+            messages[result] = output_of(id, &recalled);
+        }
+        // The same scope recalled in three turns: the two older recalls go, the one in the
+        // kept turns stays, and a recall that failed stays as an error does.
+        let stale = stale_results(&messages, 2);
+        assert_eq!(
+            stale.iter().map(|stale| stale.index).collect::<Vec<_>>(),
+            [3, 13]
+        );
+        assert!(
+            stale[0].stub.starts_with("[result cleared: recall_scope "),
+            "{}",
+            stale[0].stub
+        );
+        assert_eq!(cleared_indices(&messages, 1), [3, 13, 16]);
+        messages[3] = output_of("r1", &format!("error: {}", long()));
+        assert_eq!(cleared_indices(&messages, 2), [13]);
     }
 
     #[test]

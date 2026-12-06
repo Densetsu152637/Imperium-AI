@@ -51,6 +51,7 @@ mod fork;
 mod memory;
 mod parallel;
 mod prompts;
+mod recall;
 mod sampling;
 mod scoping;
 mod specs;

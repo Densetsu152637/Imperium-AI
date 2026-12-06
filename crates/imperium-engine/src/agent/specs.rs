@@ -176,3 +176,46 @@ pub(super) fn request_clarification_spec() -> ToolSpec {
 pub(super) fn update_state_spec() -> ToolSpec {
     tool_spec(contract::update_state())
 }
+
+/// `recall_scope`: reads back the tool results of finished work (`harness.task_scope`).
+pub(super) fn recall_scope_spec() -> ToolSpec {
+    ToolSpec {
+        name: crate::scope_recall::RECALL_TOOL.into(),
+        description: "Read back the tool results of finished work that were moved out of the \
+                      conversation; its <scope-summary> or its line in the <scope-index> names \
+                      the id. Returns them as data, each with the label and untrusted flag it \
+                      was stored with; long results come in pages, each saying how to read on."
+            .into(),
+        parameters: json!({"type": "object", "properties": {
+            "id": {"type": "integer", "description": "The scope's id"},
+            "part": {"type": "string", "description": "summary, files, or call:<n> (the nth result, from 1); every result when left out"},
+            "range": {"type": "object", "description": "Where to read from, as a previous page says", "properties": {
+                "offset": {"type": "integer", "description": "Characters into the results"},
+                "limit": {"type": "integer", "description": "Most characters to return"}
+            }}
+        }, "required": ["id"]}),
+    }
+}
+
+/// `begin_task`: opens an explicit task scope, for work without a plan.
+pub(super) fn begin_task_spec() -> ToolSpec {
+    ToolSpec {
+        name: crate::scope_recall::BEGIN_TASK_TOOL.into(),
+        description: "Begin a task when you work without a plan: what you read from now on \
+                      belongs to it. end_task closes it; its tool results are then summarised \
+                      and moved out of the conversation, and recall_scope reads them back."
+            .into(),
+        parameters: json!({"type": "object", "properties": {
+            "title": {"type": "string", "description": "What the task is, in a few words"}
+        }, "required": ["title"]}),
+    }
+}
+
+/// `end_task`: closes the task `begin_task` began.
+pub(super) fn end_task_spec() -> ToolSpec {
+    ToolSpec {
+        name: crate::scope_recall::END_TASK_TOOL.into(),
+        description: "End the task you began with begin_task.".into(),
+        parameters: json!({"type": "object", "properties": {}}),
+    }
+}

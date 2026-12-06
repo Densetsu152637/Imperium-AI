@@ -78,14 +78,16 @@ const DEFAULT_MATERIAL_TOKENS: u64 = 8_000;
 const MAX_MATERIAL_TOKENS: u64 = 16_000;
 
 /// Results that never leave with a scope: workflow context and skills (kept by compaction
-/// today), the plan and state (read back by the conversation), and `tool_search` results (the
-/// schemas the model calls with).
-const KEPT_TOOLS: [&str; 5] = [
+/// today), the plan and state (read back by the conversation), `tool_search` results (the
+/// schemas the model calls with), and the lines that begin and end an explicit task.
+const KEPT_TOOLS: [&str; 7] = [
     "context_load",
     "load_skill",
     UPDATE_PLAN_TOOL,
     UPDATE_STATE_TOOL,
     "tool_search",
+    crate::scope_recall::BEGIN_TASK_TOOL,
+    crate::scope_recall::END_TASK_TOOL,
 ];
 
 /// Tools whose `path` argument names a file or folder the scope touched.
@@ -265,7 +267,7 @@ fn call_of(messages: &[ChatMessage], index: usize, id: &str) -> Option<(String, 
 }
 
 /// The file or folder a call of `name` with `arguments` touched, if it is a file tool.
-fn touched_path(name: &str, arguments: &str) -> Option<String> {
+pub(crate) fn touched_path(name: &str, arguments: &str) -> Option<String> {
     if !FILE_TOOLS.contains(&name) {
         return None;
     }
@@ -308,7 +310,13 @@ pub(crate) fn material(
         {
             out.files.push(path);
         }
-        let label = label_of(&name, subagent);
+        // A recall result keeps the labels of what it read back, never fewer.
+        let recalled = (name == crate::scope_recall::RECALL_TOOL)
+            .then(|| crate::scope_recall::provenance(content))
+            .flatten();
+        let label = recalled.map_or(label_of(&name, subagent), |recalled| {
+            recalled.label.max(label_of(&name, subagent))
+        });
         out.indices.push(index);
         out.parts.push(StoredPart {
             role: "tool".into(),
@@ -317,8 +325,8 @@ pub(crate) fn material(
             content: content.clone(),
             category: Category::ToolResults.key().into(),
             label,
-            untrusted: untrusted(label),
-            local_only,
+            untrusted: untrusted(label) || recalled.is_some_and(|recalled| recalled.untrusted),
+            local_only: local_only || recalled.is_some_and(|recalled| recalled.local_only),
         });
     }
     out

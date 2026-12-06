@@ -178,6 +178,23 @@ that hold what a conversation once held (`results` and `scopes`) are on one list
 a share or a sync must leave out. Each stored result also records whether only a model that runs
 on this machine may read it back.
 
+With the setting on the agent also has three tools (with it off they are not in its list).
+`recall_scope { id, part?, range? }` reads an ejected scope back from the store; it is the only
+way in, takes an id and never a path, and needs no approval (it reads what the session already
+held). `part` is `summary`, `files` or `call:<n>`; every result when left out. The result is a
+`<recalled-scope>` frame marked as reference data, with each result in a `<recalled-part>` that
+repeats its tool, arguments, source label and untrusted flag from the store; the text is the
+stored text exactly, except that an opening of the frame's tags, a scope summary or index, the
+plan or the session state, or a stub, has its first bracket swapped for a look-alike. A result
+that only a model on this machine may read is withheld from any other model, which is told so
+and given the scope's summary in its place. A recall stays within the result-spill threshold:
+longer material comes in pages, each saying which `range` reads on, so nothing is copied out of
+the store. A recall belongs to the scope that asked, leaves with it (keeping the labels and flags
+of what it read back), and an old recall is cleared like an old file read. `begin_task { title }`
+and `end_task` let a model that works without a plan bound a task itself: what it reads between
+them is one scope (inside a plan step at most), ejected when the task ends; `end_task` with no
+task open is an error.
+
 **Following the model.** `auto` follows the root's model, which can change in a session
 (escalating to a hosted model, or switching to a local one): the tools offered are chosen each
 turn, and the harness paragraph of the system prompt is rewritten when the model is switched,

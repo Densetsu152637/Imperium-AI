@@ -1,6 +1,7 @@
-//! With `harness.task_scope` off, absent or on, the requests a session sends are the same bytes:
-//! this stage only tags, and a conversation with the setting off is exactly what it was. Every
-//! later stage of the feature keeps the off case identical to this one.
+//! With `harness.task_scope` off or absent, the requests a session sends are the same bytes, and
+//! with it on they differ only by the task-scope tools in the tool list (nothing in this
+//! conversation is large enough to leave): a conversation with the setting off is exactly what it
+//! was, and the tools are absent from it. Every later stage keeps the off case identical.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,6 +14,9 @@ use imperium_models::Endpoint;
 use imperium_protocol::session::{AgentEvent, SessionEvent};
 use imperium_tools::Workspace;
 use serde_json::{Value, json};
+
+/// The tools only `harness.task_scope` adds.
+const SCOPE_TOOLS: [&str; 3] = ["recall_scope", "begin_task", "end_task"];
 
 const PLAN: &str = r#"{"goal":"ship it","steps":[{"title":"read the file","status":"in_progress"},{"title":"report","status":"pending"}]}"#;
 
@@ -174,6 +178,32 @@ async fn the_setting_defaults_off() {
     assert_eq!(HarnessSettings::default().task_scope, HarnessMode::Off);
 }
 
+/// The names of a request's tools.
+fn tool_names(body: &Value) -> Vec<String> {
+    body["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A request without the task-scope tools.
+fn without_scope_tools(body: &str) -> Value {
+    let mut value: Value = serde_json::from_str(body).unwrap();
+    if let Some(tools) = value.get_mut("tools").and_then(Value::as_array_mut) {
+        tools.retain(|tool| {
+            !tool["function"]["name"]
+                .as_str()
+                .is_some_and(|name| SCOPE_TOOLS.contains(&name))
+        });
+    }
+    value
+}
+
 #[tokio::test]
 async fn requests_are_the_same_with_task_scope_off_default_or_on() {
     let default = requests_with(HarnessSettings::default()).await;
@@ -189,7 +219,19 @@ async fn requests_are_the_same_with_task_scope_off_default_or_on() {
     .await;
     assert!(default.len() >= 4, "{default:?}");
     assert_eq!(default, off);
-    assert_eq!(default, on);
+    // Off, the task-scope tools are absent; on, they are offered, and they are all that differs.
+    assert_eq!(default.len(), on.len());
+    for (plain, scoped) in default.iter().zip(&on) {
+        let plain_names = tool_names(&serde_json::from_str(plain).unwrap());
+        let scoped_names = tool_names(&serde_json::from_str(scoped).unwrap());
+        assert!(!plain_names.is_empty());
+        for name in SCOPE_TOOLS {
+            assert!(!plain_names.iter().any(|tool| tool == name), "{name}");
+            assert!(scoped_names.iter().any(|tool| tool == name), "{name}");
+        }
+        assert_eq!(scoped_names.len(), plain_names.len() + SCOPE_TOOLS.len());
+        assert_eq!(without_scope_tools(plain), without_scope_tools(scoped));
+    }
     // The plan call ran, so the scope bookkeeping had something to read.
     assert!(default.iter().any(|body| body.contains("plan updated")));
 }

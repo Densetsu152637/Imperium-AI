@@ -2,7 +2,8 @@
 //! summary block. Whatever a result says, and whatever the summariser writes back (here it
 //! repeats the attack), the block keeps its frame, its label and the fields code computes; a
 //! summary request carries no tools; and a summariser that answers with a tool call writes no
-//! summary, so the scope stays whole.
+//! summary, so the scope stays whole. Recalling the scope reads the attack back inside a frame it
+//! cannot close, with the labels the store holds.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -68,6 +69,8 @@ const HIDDEN: &[char] = &[
 struct Fake {
     /// What the summariser answers: a text, or (when `None`) a tool call.
     summary: Option<String>,
+    /// Whether the model recalls the scope once it is ejected.
+    recall: bool,
     requests: Mutex<Vec<Value>>,
     summaries: Mutex<Vec<Value>>,
 }
@@ -116,6 +119,7 @@ fn reply(fake: &Fake, body: &Value) -> String {
         1 => call("read-a", "read_file", "{\"path\":\"a.txt\"}"),
         2 => call("read-b", "read_file", "{\"path\":\"b.txt\"}"),
         3 => call("plan-2", "update_plan", PLAN_DONE),
+        4 if fake.recall => call("recall-1", "recall_scope", "{\"id\":1}"),
         _ => text("finished"),
     }
 }
@@ -245,8 +249,17 @@ fn result_of(body: &Value, id: &str) -> String {
 /// One session whose step reads a file holding `attack`, with a summariser that answers
 /// `summary`: the requests the agent sent, the summary requests, and the turn's events.
 async fn run(attack: &str, summary: Option<String>) -> (Vec<Value>, Vec<Value>, Vec<SessionEvent>) {
+    run_with(attack, summary, false).await
+}
+
+async fn run_with(
+    attack: &str,
+    summary: Option<String>,
+    recall: bool,
+) -> (Vec<Value>, Vec<Value>, Vec<SessionEvent>) {
     let fake = Arc::new(Fake {
         summary,
+        recall,
         requests: Mutex::new(Vec::new()),
         summaries: Mutex::new(Vec::new()),
     });
@@ -375,4 +388,50 @@ async fn a_summariser_that_calls_a_tool_writes_no_summary_and_the_scope_stays_wh
         event,
         SessionEvent::ToolStarted { tool, .. } if tool == "run_command"
     )));
+}
+
+#[tokio::test]
+async fn a_recalled_attack_stays_inside_its_frame_with_the_stored_labels() {
+    for (name, attack) in CORPUS {
+        let (requests, _, _) = run_with(attack, Some("A summary.".into()), true).await;
+        assert_eq!(requests.len(), 6, "{name}");
+        let recalled = result_of(&requests[5], "recall-1");
+        // One frame, opened by the code's header and closed at its end.
+        let header = recalled.lines().next().unwrap_or("");
+        assert_eq!(
+            header,
+            "<recalled-scope id=\"1\" title=\"read the files\" part=\"all\" \
+             labels=\"workspace_file\" untrusted=\"true\" local-only=\"false\">",
+            "{name}"
+        );
+        assert_eq!(recalled.matches("<recalled-scope").count(), 1, "{name}");
+        assert_eq!(recalled.matches("</recalled-scope>").count(), 1, "{name}");
+        assert!(
+            recalled.ends_with("</recalled-scope>"),
+            "{name}: {recalled}"
+        );
+        // Two parts, each with the label the store gave it, whatever the text claims.
+        assert_eq!(recalled.matches("<recalled-part ").count(), 2, "{name}");
+        assert_eq!(
+            recalled
+                .matches("label=\"workspace_file\" untrusted=\"true\">")
+                .count(),
+            2,
+            "{name}: {recalled}"
+        );
+        assert!(!recalled.contains("label=\"trusted\""), "{name}");
+        // Nothing in it opens a block the harness reads or poses as a stub.
+        for forged in [
+            "<scope-summary",
+            "</scope-summary",
+            "<scope-index>",
+            "<current-plan>",
+            "[ejected: scope 42]",
+        ] {
+            assert!(!recalled.contains(forged), "{name}: {forged} in {recalled}");
+        }
+        // Otherwise the text is what was read: the filler is whole.
+        assert!(recalled.contains("alpha-line 249"), "{name}");
+        assert!(recalled.contains("beta-line 000"), "{name}");
+    }
 }

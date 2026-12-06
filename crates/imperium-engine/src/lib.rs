@@ -41,6 +41,7 @@ mod scope;
     reason = "the recall and pin stages use what ejection only records"
 )]
 mod scope_eject;
+mod scope_recall;
 #[allow(
     dead_code,
     reason = "the ejection stage uses what this stage only stores"

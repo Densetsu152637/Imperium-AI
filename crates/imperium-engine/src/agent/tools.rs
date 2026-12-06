@@ -164,6 +164,9 @@ impl Agent {
         {
             tools.extend([list_knowledge_agents_spec(), ask_agent_spec()]);
         }
+        // Task scopes' tools: none unless `harness.task_scope` is on, so the list is otherwise
+        // what it was.
+        tools.extend(self.scope_tool_specs());
         let outside_start = tools.len();
         tools.extend(outside);
         // One category per tool, in step with the list.
@@ -996,6 +999,9 @@ impl Agent {
             "memory_forget" if self.shared.memory.is_some() && self.can_delegate => {
                 AgentTool::MemoryForget
             }
+            crate::scope_recall::RECALL_TOOL if self.scopes.enabled() => AgentTool::RecallScope,
+            crate::scope_recall::BEGIN_TASK_TOOL if self.scopes.enabled() => AgentTool::BeginTask,
+            crate::scope_recall::END_TASK_TOOL if self.scopes.enabled() => AgentTool::EndTask,
             _ => {
                 return match self.provider_for(name) {
                     Some(provider) => self.run_provider(provider.as_ref(), call).await,
@@ -1027,6 +1033,9 @@ impl Agent {
             AgentTool::MemoryRemember => "save a memory",
             AgentTool::MemoryEdit => "edit a memory",
             AgentTool::MemoryForget => "forget a memory",
+            AgentTool::RecallScope => "recall finished work",
+            AgentTool::BeginTask => "begin a task",
+            AgentTool::EndTask => "end a task",
         };
         // Plan mode only reads: starting a session (which would not be in plan mode) or saving
         // a memory changes things.
@@ -1124,6 +1133,9 @@ impl Agent {
             AgentTool::MemoryRemember => self.memory_remember(arguments).await,
             AgentTool::MemoryEdit => self.memory_edit(arguments).await,
             AgentTool::MemoryForget => self.memory_forget(arguments).await,
+            AgentTool::RecallScope => self.recall_scope(arguments),
+            AgentTool::BeginTask => self.begin_task(arguments),
+            AgentTool::EndTask => self.end_task(arguments),
         };
         let (ok, output) = match result {
             Ok(output) => (true, output),
@@ -1308,6 +1320,9 @@ pub(super) enum AgentTool {
     KeepAsKnowledge,
     AskAgent,
     ListKnowledgeAgents,
+    RecallScope,
+    BeginTask,
+    EndTask,
 }
 
 /// What a `tool.before` hook decided about a call.

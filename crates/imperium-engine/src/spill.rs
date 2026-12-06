@@ -55,7 +55,9 @@ const MAX_NOTICE_PERCENT: usize = 70;
 /// Tools whose results are never saved: reads that are already bounded to the window (and
 /// would send the agent in a circle on the saved file), workflow context that compaction keeps
 /// verbatim, the tool lookup the next call needs whole, and the agent-protocol tools, whose
-/// results are other agents' reports, the user's answers, or the agent's own notes.
+/// results are other agents' reports, the user's answers, or the agent's own notes. A recall
+/// bounds itself to the threshold (longer material comes in pages), and saving it would copy the
+/// scope store into a folder the file tools read.
 const EXEMPT_TOOLS: &[&str] = &[
     "read_file",
     "list_dir",
@@ -81,6 +83,9 @@ const EXEMPT_TOOLS: &[&str] = &[
     "memory_read",
     "memory_remember",
     "memory_edit",
+    "recall_scope",
+    "begin_task",
+    "end_task",
 ];
 
 /// The extension of the folder a session's saved tool results are kept in, beside its journal.
