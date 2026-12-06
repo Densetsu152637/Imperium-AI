@@ -38,6 +38,10 @@ pub(crate) trait PresenceProvider: Send + Sync {
     /// Asks the user at this machine to prove they are there before `plugin` is approved, and
     /// waits for the answer.
     fn check(&self, plugin: &str) -> Presence;
+
+    /// The same check before a mod is trusted to run in the app's own window; `content` names
+    /// the content hash being confirmed (shown, shortened, where the OS can show a reason).
+    fn check_trust(&self, content: &str) -> Presence;
 }
 
 /// The operating system's own check.
@@ -65,6 +69,57 @@ impl PresenceProvider for System {
             ))
         }
     }
+
+    fn check_trust(&self, content: &str) -> Presence {
+        Self::trust_check(content)
+    }
+}
+
+impl System {
+    fn trust_check(content: &str) -> Presence {
+        let content = shown(content);
+        #[cfg(target_os = "linux")]
+        {
+            // The one polkit action there is; polkit's prompt names nothing (see `linux.rs`).
+            linux::check(&format!("a mod with content {content}"), ANSWER_TIME)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            imperium_ipc::device_owner_check(&trust_reason(&content), ANSWER_TIME)
+        }
+        #[cfg(windows)]
+        {
+            imperium_ipc::hello_check(&trust_reason(&content), ANSWER_TIME)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            Presence::Unavailable(format!(
+                "no presence check is built for this platform (mod {content})"
+            ))
+        }
+    }
+}
+
+/// Whether the answer of the OS presence check lets a mod be trusted to run in the app's own
+/// window. Stricter than a plugin approval: where the OS offers no check, nothing is granted,
+/// since this check is what stands behind the daemon's process check (`crate::peer`) for a grant
+/// that lets a mod's code act as the user.
+pub(crate) fn trust_verdict(presence: Presence) -> Result<(), String> {
+    match presence {
+        Presence::Passed => Ok(()),
+        Presence::Unavailable(why) => Err(format!(
+            "no OS confirmation is offered to back the grant ({why}), so the mod is not trusted"
+        )),
+        Presence::Refused(why) => Err(format!(
+            "the operating-system confirmation did not pass ({why}), so the mod is not trusted"
+        )),
+    }
+}
+
+/// What the prompt says the grant is for.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn trust_reason(content: &str) -> String {
+    format!("trust an Imperium mod (content {content}) to run inside the app's own window")
 }
 
 /// The kind a release build records for `presence`'s answer, or why nothing is recorded.
@@ -120,6 +175,31 @@ mod tests {
         let refused = kind_for(Presence::Refused("cancelled".into())).unwrap_err();
         assert!(refused.contains("cancelled"), "{refused}");
         assert!(refused.contains("nothing was recorded"), "{refused}");
+    }
+
+    #[test]
+    fn only_a_passed_check_lets_a_mod_be_trusted() {
+        assert_eq!(trust_verdict(Presence::Passed), Ok(()));
+        // Unlike a plugin approval, "no check offered" grants nothing.
+        let none = trust_verdict(Presence::Unavailable("no agent".into())).unwrap_err();
+        assert!(
+            none.contains("no agent") && none.contains("not trusted"),
+            "{none}"
+        );
+        let no = trust_verdict(Presence::Refused("cancelled".into())).unwrap_err();
+        assert!(
+            no.contains("cancelled") && no.contains("not trusted"),
+            "{no}"
+        );
+    }
+
+    #[test]
+    fn the_trust_prompt_names_the_content() {
+        let reason = trust_reason("abc123");
+        assert!(
+            reason.contains("abc123") && reason.contains("own window"),
+            "{reason}"
+        );
     }
 
     #[test]

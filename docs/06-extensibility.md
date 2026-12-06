@@ -1215,20 +1215,21 @@ asking**, using what the operating system says about the caller.
   ancestor, and it is caught only if its environment still carries the mark. The check does not
   depend on the agent being unable to read the token. Isolated tool tiers, the safety floor and the per-agent permission profiles remain the
   controls for the rest.
-- **Required before the main-window loader ships.** The loader must not be built on this check
-  alone. It needs a stronger one first: either confinement the daemon can verify, such as a
-  Windows job object with breakaway disallowed (and `IsProcessInJob` on the caller) or, on
-  Linux, `PR_SET_CHILD_SUBREAPER` so detached descendants stay in the tree, or a confirmation
-  that does not pass through the daemon's protocol at all: a **native, non-webview OS dialog
-  shown by the desktop app**. The native dialog answers the objection to a daemon-owned prompt
-  above, that anything holding the token could answer over the same protocol: it is a window of
-  the desktop app's own process, so answering it takes input into that window, not a call to the
-  daemon, and the app can show the content hash it is confirming. It is much harder to answer
-  than a protocol prompt, not impossible: same-user input automation (`SendInput`, UI
-  Automation, `xdotool`) can click a dialog on the user's desktop, unless the dialog runs on a
-  secure desktop (Windows' UAC-style desktop, which other processes cannot reach) or checks that
-  the input is real (for example, that it is not injected). The loader's precondition is one of
-  those, not the dialog alone.
+- **The stronger check (implemented for `trusted`).** The loader must not be built on the process
+  check alone, so a `trusted` grant also needs the operating system's own confirmation, raised by
+  the daemon after the process check passes and before anything is installed: polkit on Linux
+  (the plugin approval's action), Touch ID or the device password on macOS, Windows Hello on
+  Windows. It is a window of the OS, not a call over the daemon's protocol, so whatever holds the
+  daemon's token cannot answer it. Unlike a plugin approval, **an OS that offers no check grants
+  nothing**: no polkit action or agent, no Hello set up, an AppImage or source build, or a
+  platform without one all leave the mod installed in its sandbox, with the reason. A refusal,
+  a cancel and a timeout do the same. Debug builds, as for plugin approvals, skip the prompt. The
+  prompt names the content hash where the OS can show a reason (not on Linux: polkit takes no
+  details). It is not proof against same-user input automation that clicks the prompt; a secure
+  desktop or a native dialog in the desktop app that checks the input is real is the further
+  step, and a Windows job object (breakaway disallowed) or Linux `PR_SET_CHILD_SUBREAPER` would
+  close the detached-process gap above. The loader still waits on the policy work described
+  under [trusted main-context mods](#trusted-main-context-mods-trust-implemented-loader-not-built).
 
 Contribution points: new panels, modules placeable inside any panel
 ([layout](07-desktop-ui.md#modules-inside-panels)), extensions to any panel's slots, panel wrappers and
