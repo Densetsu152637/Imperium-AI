@@ -275,8 +275,10 @@ async fn a_finished_step_leaves_a_summary_and_the_session_goes_on() {
     );
     assert!(summary.to_string().contains("alpha-line 001"));
 
-    // The whole material is in the store, by scope id.
-    let stored = std::fs::read_to_string(dir.path().join(".sessions/s.scopes/1.json")).unwrap();
+    // The whole material is in the root agent's store, by scope id (the root agent's scopes are
+    // named by a bare id, so its block and stubs say `1`).
+    let stored =
+        std::fs::read_to_string(dir.path().join(".sessions/s.scopes/root/1.json")).unwrap();
     let stored: Value = serde_json::from_str(&stored).unwrap();
     assert_eq!(stored["id"], 1);
     assert_eq!(stored["state"], "ejected");

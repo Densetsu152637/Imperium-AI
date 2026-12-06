@@ -139,15 +139,22 @@ keeps, per agent, the scopes opened by a plan step going in progress or a finish
 new step), and tags what each adds to the conversation with the innermost open scope. With the
 setting off the conversation is unchanged.
 
-Before each model call, every closed scope is ejected: its tool results are written whole to the
-scope store (below), then the first is replaced by one `<scope-summary>` block and the others by
-`[ejected: scope 7]`. The calls stay, so every call keeps its result for every provider and chat
-template. The block's summary (about 300 tokens) is written by the agent's own model from the
-results, in a request that offers no tools; it is reference data, cleaned so it cannot open or
-close a block, pose as a stub or hide text (angle and square brackets are replaced, and control,
+When a scope closes, it is ejected at the agent's next model call: its tool results are written
+whole to the agent's part of the scope store (below), then the first is replaced by one
+`<scope-summary>` block and the others by `[ejected: scope 7]` (`[ejected: scope <agent>/7]` in a
+subagent's conversation). The calls stay, so every call keeps its result for every provider and
+chat template. The root agent and ordinary subagents eject; a fork that answers a question and a
+single-call agent never do. The block's summary (about 300 tokens) is written by the agent's own
+model from the results, in a request that offers no tools; in that request every `<` of the
+material (each result and the call's name and arguments above it) is replaced, so nothing in it can
+close the material's fence. The summary is reference data, cleaned so it cannot open or close a
+block, pose as a stub or hide text (angle and square brackets are replaced, and control,
 bidirectional and zero-width characters removed). The block's outcome (from the plan step's
 status), source labels, untrusted flag, the files touched (from the calls' `path` arguments) and
-the size moved out are computed by code. What stays: the plan, state, `context_load`,
+the size moved out are computed by code. A result's source label comes from where its tool is
+registered: the workspace's file and command tools are `workspace_file`, the agent's memory tools
+`memory`, its subagent tools `subagent`, and a tool of an integration, an MCP server or a plugin,
+or one registered nowhere, `web` (untrusted). What stays: the plan, state, `context_load`,
 `load_skill` and `tool_search` results, the assistant's own text, instruction files and the user's
 messages. A scope under 1,500 tokens stays as it is. A subagent's report stays until the parent's
 next reply, so it is read whole once. A conversation that holds labelled (secret) data is only
@@ -155,14 +162,26 @@ summarised by a model that runs on this machine; with none, the scope stays and 
 A failed summary, or a store that refuses the scope (a link, the size cap), leaves the scope as
 it was; a failed summary is tried again once the conversation has grown. The store is written
 before the conversation changes, so a crash between the two leaves both copies, never neither.
+The conversation is rewritten only then, once per closed scope, and never on a call where no
+scope closed, since rewriting it invalidates a provider's or local model's prompt cache from the
+first changed message on.
 
-The agent keeps a scope index, one line per ejected scope (id, title, outcome, the summary's
-first line; the newest 40). A compaction summarises old summary blocks away with their turns; the
-index is put in a `<scope-index>` block in the first kept user message, after the session state
-and the plan, so the scopes can still be found. A restored conversation reads the index back
-from that block and the summary blocks, and gives new scopes ids above every id the store and the
-conversation hold. Ejection runs only when a scope closes, since rewriting the conversation
-invalidates a provider's or local model's prompt cache from the first changed message on.
+Nothing the conversation takes in can pose as one of these blocks: while task scopes are on, the
+openings `<scope-summary`, `[ejected: scope` and `<scope-index` (in any case) are broken in every
+tool result and in what a user message inlines (attached files, recalled memories, instruction
+files, the user's text), their `<` becoming `‹` and their `[` becoming `(`. A result counts as
+already ejected only when it names a scope the agent's scope book ejected, never by its text
+alone; stale-result clearing leaves such results alone only with task scopes on.
+
+The agent keeps a scope index, one line per ejected scope (id, title, outcome, the source labels,
+`trusted` or `untrusted`, and the summary's first line; the newest 40). A compaction summarises old
+summary blocks away with their turns; the index is put in a `<scope-index>` block in the first
+kept user message, after the session state and the plan, so the scopes can still be found, with
+their labels and trust. A restored conversation reads the index back from that block and the
+summary blocks, for the scopes the agent's store holds as ejected only, and gives new scopes ids
+above every id the book and the store hold (a name in the conversation counts only for a scope the
+store holds, so a forged huge id cannot use the ids up). Ids are never reused; an agent whose ids
+ran out opens no more scopes.
 
 The full material of a scope has a place to live before anything uses it: the scope store,
 `<data>/sessions/<session id>.scopes/`, beside the results folder. Each agent of the session has a
