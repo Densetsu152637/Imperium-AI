@@ -72,8 +72,7 @@ pub enum ModelError {
 }
 
 /// A model that runs on this machine (a `llamacpp`, `vllm` or `ncm` spec), which needs no
-/// endpoint entry or key. The runtime reads an unset reasoning
-/// from the model's chat template.
+/// endpoint entry or key. The runtime reads an unset reasoning from the model's chat template.
 pub(crate) fn local_model(
     spec: &str,
     context_window: Option<u64>,
@@ -99,14 +98,6 @@ pub(crate) fn local_model(
         }
         .into(),
     }
-}
-
-/// The resolved model of a session spec that is not a row of the model table: a local model
-/// only (a hosted one needs its endpoint and key, which a session already holds when it runs).
-pub(crate) fn unlisted_local_model(spec: &str) -> Option<ResolvedModel> {
-    let (endpoint_id, model) = spec.split_once(':')?;
-    (!model.is_empty() && imperium_config::is_local_endpoint(endpoint_id))
-        .then(|| local_model(spec, None, None))
 }
 
 /// Resolves a `<endpoint>:<model>` spec (or `models.default`) against the configured

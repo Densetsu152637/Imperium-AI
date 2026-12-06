@@ -826,6 +826,14 @@ async fn the_chip_agrees_with_what_the_agent_does_on_send() {
             true,
         ),
         (
+            "a hosted session that is not a table row (models.default) with a hosted vision row",
+            resolved("main:unlisted", &main),
+            None,
+            vec![hosted_eyes.clone()],
+            AttachmentSettings::default(),
+            true,
+        ),
+        (
             "no vision row",
             resolved("main:blind", &main),
             None,
