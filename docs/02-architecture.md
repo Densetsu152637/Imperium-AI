@@ -196,6 +196,19 @@ volume: whoever can write `plugin-installs.json` or `skill-installs.json` there 
     changing the socket. At start a socket nobody answers on (left by a crash) is replaced; a
     socket another process still answers on, or a file that is not a socket, stops the start
     with an error rather than being removed. The socket is removed on a clean shutdown.
+  - A chosen socket folder: `daemon.socket_dir` (user `config.toml` or environment only; the
+    server image sets it to the folder bind-mounted from the host) moves the folder. The daemon
+    then repairs nothing: an existing folder must be a real folder (not a symbolic link), owned
+    by the daemon's user and mode 0700, or the start stops with a message naming what to fix; a
+    missing one is created 0700. The folder is opened once without following a link and checked
+    through that descriptor, and the path is compared with it again after the bind and after the
+    endpoint file is written, so a folder swapped in between stops the start. On Windows the
+    setting is ignored with a warning (a pipe has no folder). In that folder it also writes `endpoint.json` (mode 0600): the
+    same endpoint as `daemon.json`, with `socket` naming `daemon.sock` relative to the folder,
+    removed at shutdown. The daemon cannot see the host side, so the parent of the host folder
+    must not be writable by other users (whoever can write it can swap the folder before it is
+    mounted). `imperium server info` prints the folder in use from the configuration and this
+    machine's files (it does not take `--remote`) and says whether the endpoint file is stale, and a desktop or plain SSH host keeps `<data>/ipc` unchanged.
   - Windows: a named pipe `\\.\pipe\imperium-core-<random>`, new at every start, created with
     a protected DACL that grants only the current user's SID, local clients only, and as the
     first instance of its name so another process cannot take the name before the daemon. The
@@ -212,6 +225,11 @@ volume: whoever can write `plugin-installs.json` or `skill-installs.json` there 
     command writes holds it. `-R` works the other way, to let a remote machine reach a daemon
     behind your firewall. SSH cannot forward a Windows named pipe, so a Windows host is
     reached through its TCP port as before; the pipe serves clients on the same machine.
+    For a server in a container, `imperium remote connect <host> --socket --server-dir <host
+    folder>` reads `<folder>/endpoint.json` with `cat` over SSH (so `imperium` need not be on the
+    host, and nothing is started there) and forwards `<folder>/daemon.sock`; the folder must be
+    absolute and free of quotes and control characters. The SSH account must be the socket's
+    user, since the socket stays 0600.
 - **Event subscriptions (implemented):** a new connection receives every notification it may,
   as before. `events.subscribe` with `topics` narrows it to those topics (a notification method
   such as `session.event`, a prefix such as `session.*`, or `*` for everything again) and
