@@ -23,8 +23,8 @@ use super::page_model::{
     self, DEFAULT_DEPTH, Filter, MAX_DEPTH, MAX_OUTPUT, Page, RefMap, STYLES, TreeRequest, Viewport,
 };
 use super::{
-    DOWNLOAD_POLL, LOAD_TIMEOUT, MAX_PENDING_DOWNLOADS, MAX_TABS, MAX_TEXT, PendingDownload,
-    REQUEST_TIMEOUT, TabInfo, View,
+    DOWNLOAD_POLL, LOAD_TIMEOUT, MAX_PENDING_DOWNLOADS, MAX_TABS, PendingDownload, REQUEST_TIMEOUT,
+    TabInfo, View,
 };
 use crate::tabs::{self, Listed, TabRec};
 
@@ -51,6 +51,9 @@ pub struct Browser {
     /// The refs each tab has given out (by tab label), while it stays on the document they were
     /// made for.
     refs: HashMap<u32, RefMap>,
+    /// The isolated world scripts run in, for the active tab's current document: its debugger
+    /// session, the main frame's loader id, and the execution context.
+    world: Option<(String, String, i64)>,
     /// When a tool last used this browser, for closing it when idle.
     last_used: Instant,
     /// The tabs and context are already closed.
@@ -123,6 +126,7 @@ impl Browser {
             tab_urls: Vec::new(),
             pending_downloads: Vec::new(),
             refs: HashMap::new(),
+            world: None,
             last_used: Instant::now(),
             closed: false,
             _live: live,
@@ -224,51 +228,118 @@ impl Browser {
         self.evaluate_as(expression, false).await
     }
 
+    /// The isolated world of the active tab's main frame: scripts there share the page's DOM
+    /// but none of its JavaScript, so a page that replaces `JSON.stringify`, a DOM method or a
+    /// getter cannot change what they do or see. Made once per document.
+    async fn world(&mut self) -> Result<i64, String> {
+        let tree = self.call("Page.getFrameTree", json!({})).await?;
+        let frame = &tree["frameTree"]["frame"];
+        let id = frame["id"]
+            .as_str()
+            .ok_or("the browser did not say which frame the tab shows")?
+            .to_string();
+        let loader = frame["loaderId"].as_str().unwrap_or_default().to_string();
+        if let Some((session, known, context)) = &self.world
+            && *session == self.session
+            && *known == loader
+        {
+            return Ok(*context);
+        }
+        let made = self
+            .call(
+                "Page.createIsolatedWorld",
+                json!({"frameId": id, "worldName": "imperium", "grantUniveralAccess": false}),
+            )
+            .await?;
+        let context = made["executionContextId"]
+            .as_i64()
+            .ok_or("the browser made no world to run the script in")?;
+        self.world = Some((self.session.clone(), loader, context));
+        Ok(context)
+    }
+
     /// `evaluate`, where `gesture` makes the script count as something the user did, as a click
     /// does: a link that opens a new window is then allowed to, where a script alone would be
     /// blocked as a pop-up. The number of tabs stays bounded either way.
+    ///
+    /// The script runs in the isolated world ([`Browser::world`]), and when it throws the error
+    /// says only that it failed: an exception's message can carry text the page chose.
     async fn evaluate_as(&mut self, expression: &str, gesture: bool) -> Result<Value, String> {
-        let result = self
-            .call(
-                "Runtime.evaluate",
-                json!({
-                    "expression": expression,
-                    "returnByValue": true,
-                    "awaitPromise": true,
-                    "userGesture": gesture,
-                }),
-            )
-            .await?;
-        if let Some(exception) = result.get("exceptionDetails") {
-            return Err(format!(
-                "the page script failed: {}",
-                exception["exception"]["description"]
-                    .as_str()
-                    .unwrap_or("error")
-            ));
+        let mut retried = false;
+        loop {
+            let context = self.world().await?;
+            let result = self
+                .call(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": expression,
+                        "contextId": context,
+                        "returnByValue": true,
+                        "awaitPromise": true,
+                        "userGesture": gesture,
+                    }),
+                )
+                .await;
+            match result {
+                // The world went with its document (a navigation the loader id did not show
+                // yet): make a new one, once.
+                Err(_) if !retried => {
+                    retried = true;
+                    self.world = None;
+                }
+                Err(error) => return Err(error),
+                Ok(result) if result.get("exceptionDetails").is_some() => {
+                    return Err("the page script failed".into());
+                }
+                Ok(result) => return Ok(result["result"]["value"].clone()),
+            }
         }
-        Ok(result["result"]["value"].clone())
     }
 
+    /// Waits until the active page has loaded. A page that is between documents (a world that
+    /// cannot be made yet) is waited for too, within the limit.
     async fn wait_until_loaded(&mut self) -> Result<(), String> {
         let deadline = Instant::now() + LOAD_TIMEOUT;
         while Instant::now() < deadline {
-            if self.evaluate("document.readyState").await?.as_str() == Some("complete") {
-                return Ok(());
+            match self.evaluate("document.readyState").await {
+                Ok(state) if state.as_str() == Some("complete") => return Ok(()),
+                // A browser that is gone will not load anything.
+                Err(error) if self.conn.closed() => return Err(error),
+                _ => {}
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
         Err("the page did not finish loading".into())
     }
 
+    /// The active tab's URL and title as the browser itself lists them (not as page script
+    /// reports them).
+    async fn target_info(&mut self) -> Result<(String, String), String> {
+        let target = self
+            .tabs
+            .iter()
+            .find(|tab| tab.label == self.active)
+            .map(|tab| tab.target.clone())
+            .ok_or("that tab is not open")?;
+        let reply = self
+            .conn
+            .call(
+                REQUEST_TIMEOUT,
+                None,
+                "Target.getTargetInfo",
+                json!({"targetId": target}),
+            )
+            .await?;
+        let info = &reply["targetInfo"];
+        Ok((
+            info["url"].as_str().unwrap_or_default().to_string(),
+            info["title"].as_str().unwrap_or_default().to_string(),
+        ))
+    }
+
     /// The current URL, title, and a screenshot.
     pub async fn view(&mut self) -> Result<View, String> {
-        let info = self
-            .evaluate("JSON.stringify([location.href, document.title])")
-            .await?;
-        let [url, title]: [String; 2] =
-            serde_json::from_str(info.as_str().unwrap_or("[\"\",\"\"]"))
-                .map_err(|error| error.to_string())?;
+        let (url, title) = self.target_info().await?;
         let shot = self
             .call(
                 "Page.captureScreenshot",
@@ -288,7 +359,9 @@ impl Browser {
     }
 
     /// Opens `url` in the active tab, or in a new tab (which becomes the active one) with
-    /// `new_tab`; returns the page's text.
+    /// `new_tab`; returns the page's text, unframed (the tests' shortcut: the tools read through
+    /// the page model).
+    #[cfg(test)]
     pub async fn open(&mut self, url: &str, new_tab: bool) -> Result<String, String> {
         self.open_page(url, new_tab).await?;
         self.read().await
@@ -795,7 +868,9 @@ impl Browser {
             .filter(|name| !name.is_empty())
     }
 
-    /// The page's title, URL, and visible text.
+    /// The page's title, URL, and visible text, unframed (the tests' shortcut: the tools read
+    /// through the page model).
+    #[cfg(test)]
     pub async fn read(&mut self) -> Result<String, String> {
         let text = self
             .evaluate("document.title + '\\nURL: ' + location.href + '\\n\\n' + (document.body ? document.body.innerText : '')")
@@ -804,7 +879,7 @@ impl Browser {
             .as_str()
             .unwrap_or_default()
             .chars()
-            .take(MAX_TEXT)
+            .take(super::MAX_TEXT)
             .collect())
     }
 

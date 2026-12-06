@@ -99,6 +99,10 @@ mod tests {
                 let target = params["targetId"].as_str().unwrap_or_default();
                 Reply::Answer(json!({"sessionId": target.replacen('T', "S", 1)}))
             }
+            "Page.getFrameTree" => Reply::Answer(json!({"frameTree": {"frame": {
+                "id": "T0", "loaderId": "L0"
+            }}})),
+            "Page.createIsolatedWorld" => Reply::Answer(json!({"executionContextId": 7})),
             "Target.getTargets" => Reply::Answer(json!({"targetInfos": [
                 {"targetId": "T0", "type": "page", "url": "about:blank", "title": ""}
             ]})),

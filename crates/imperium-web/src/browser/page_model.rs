@@ -40,7 +40,7 @@ pub(crate) const DEFAULT_DEPTH: usize = 15;
 const FIELD_CAP: usize = 300;
 
 /// The computed styles the layout snapshot is asked for, in the order [`Layout`] reads them.
-pub(crate) const STYLES: [&str; 15] = [
+pub(crate) const STYLES: [&str; 19] = [
     "display",
     "visibility",
     "opacity",
@@ -56,6 +56,10 @@ pub(crate) const STYLES: [&str; 15] = [
     "-webkit-text-fill-color",
     "mask-image",
     "-webkit-mask-image",
+    "background-image",
+    "transform",
+    "will-change",
+    "z-index",
 ];
 /// The smallest font size, in CSS pixels, at which text counts as readable.
 pub(crate) const MIN_FONT_SIZE: f64 = 6.0;
@@ -232,6 +236,25 @@ struct Layout {
     text_fill: Option<Rgba>,
     /// Where it is in the page's paint order (later is drawn on top), when the browser said.
     paint_order: Option<i64>,
+    /// A background image (a picture or a gradient): the box hides what is under it whatever
+    /// its background colour says.
+    background_image: bool,
+    /// A stacking context of its own without being placed out of the flow (a transform, a
+    /// `will-change`, or a `z-index` that applies, as on a flex or grid item): it can be drawn
+    /// over its neighbours.
+    stacked: bool,
+}
+
+impl Layout {
+    /// A clip, `clip-path`, filter or mask: each can make what is inside invisible however its
+    /// colours read.
+    fn hides_contents(&self) -> bool {
+        let set = |value: &str| !matches!(value.trim(), "" | "none");
+        set(&self.clip_path)
+            || set(&self.filter)
+            || set(&self.mask_image)
+            || !matches!(self.clip.trim(), "" | "auto")
+    }
 }
 
 /// The string a snapshot's string table has at `index` (empty for none).
@@ -265,6 +288,10 @@ struct Dom {
     title: String,
     /// Elements placed out of the flow with an opaque box: what can be drawn over text.
     covers: Vec<usize>,
+    /// Shadow hosts whose shadow tree wraps a `<slot>` in something that can hide it (an
+    /// opacity, a clip, a filter or a mask): the snapshot does not say which slot the host's
+    /// own children are drawn in, so all of them are taken as hidden.
+    slot_wrapped: Vec<bool>,
 }
 
 impl Dom {
@@ -398,12 +425,49 @@ impl Dom {
                 paint_order: paint_orders
                     .and_then(|orders| orders.get(slot))
                     .and_then(Value::as_i64),
+                background_image: !matches!(style(15).trim(), "" | "none"),
+                stacked: !matches!(style(16).trim(), "" | "none")
+                    || !matches!(style(17).trim(), "" | "auto")
+                    || !matches!(style(18).trim(), "" | "auto"),
             });
         }
         dom.covers = (0..count)
             .filter(|index| dom.covers_others(*index))
             .collect();
+        dom.slot_wrapped = vec![false; count];
+        for index in 0..count {
+            if dom.name[index] != "slot" {
+                continue;
+            }
+            // Up from the slot to its shadow root (a fragment, node type 11), and its host.
+            let mut wrapped = false;
+            let mut at = dom.parent[index];
+            while let Some(above) = at {
+                if dom.kind[above] == 11 {
+                    if wrapped && let Some(host) = dom.parent[above] {
+                        dom.slot_wrapped[host] = true;
+                    }
+                    break;
+                }
+                wrapped |= dom.layout[above]
+                    .as_ref()
+                    .is_some_and(|layout| layout.opacity < 0.99 || layout.hides_contents());
+                at = dom.parent[above];
+            }
+        }
         Some(dom)
+    }
+
+    /// Whether `index` is a host's own child drawn through a slot that its shadow tree wraps in
+    /// something that can hide it, or is inside such a child.
+    fn slotted_away(&self, mut index: usize) -> bool {
+        while let Some(parent) = self.parent[index] {
+            if self.kind[index] != 11 && self.slot_wrapped[parent] {
+                return true;
+            }
+            index = parent;
+        }
+        false
     }
 
     /// Whether an element can be drawn over other text and hide it: placed out of the flow,
@@ -413,7 +477,7 @@ impl Dom {
             return false;
         };
         if self.kind[index] != 1
-            || matches!(layout.position.as_str(), "" | "static")
+            || (matches!(layout.position.as_str(), "" | "static") && !layout.stacked)
             || layout.paint_order.is_none()
             || layout.display == "none"
             || matches!(layout.visibility.as_str(), "hidden" | "collapse")
@@ -423,6 +487,7 @@ impl Dom {
             return false;
         }
         let opaque = layout.background.a >= 0.99
+            || layout.background_image
             || matches!(
                 self.name[index].as_str(),
                 "img" | "video" | "canvas" | "iframe" | "object" | "embed"
@@ -434,15 +499,11 @@ impl Dom {
     /// make what is inside invisible however its colours read, so none of them is trusted.
     fn drawn_away(&self, mut index: usize) -> bool {
         loop {
-            if let Some(layout) = &self.layout[index] {
-                let set = |value: &str| !matches!(value.trim(), "" | "none");
-                if set(&layout.clip_path)
-                    || set(&layout.filter)
-                    || set(&layout.mask_image)
-                    || !matches!(layout.clip.trim(), "" | "auto")
-                {
-                    return true;
-                }
+            if self.layout[index]
+                .as_ref()
+                .is_some_and(Layout::hides_contents)
+            {
+                return true;
             }
             match self.parent[index] {
                 Some(parent) => index = parent,
@@ -664,7 +725,7 @@ impl Dom {
             return false;
         }
         let opacity = self.opacity(style);
-        if opacity < 0.01 || self.drawn_away(style) {
+        if opacity < 0.01 || self.drawn_away(style) || self.slotted_away(index) {
             return false;
         }
         let shows_text = self.kind[index] == 3
@@ -674,7 +735,12 @@ impl Dom {
                 "input" | "textarea" | "select" | "button" | "option"
             );
         if shows_text {
-            if styled.font_size < MIN_FONT_SIZE {
+            // Too small to read: by its font size, or by how tall it is drawn (a transform that
+            // shrinks it leaves the font size alone).
+            let drawn_small = (self.kind[index] == 3
+                || matches!(self.name[index].as_str(), "input" | "textarea"))
+                && h < MIN_FONT_SIZE;
+            if styled.font_size < MIN_FONT_SIZE || drawn_small {
                 return false;
             }
             // The colour the glyphs are filled with, faded by the opacity of everything around
@@ -1093,11 +1159,13 @@ impl Page {
         for root in (0..tree.len()).filter(|index| tree[*index].parent.is_none()) {
             builder.walk(root, None, false, (false, false));
         }
+        let mut nodes = builder.nodes;
+        mask_split_cards(&mut nodes);
         Ok(Page {
             document,
             url: dom.url.clone(),
             title: dom.title.clone(),
-            nodes: builder.nodes,
+            nodes,
             chunks: builder.chunks,
         })
     }
@@ -1594,9 +1662,10 @@ impl Page {
                     .as_deref()
                     .filter(|value| *value != MASK)
                     .unwrap_or_default();
+                // A card number is masked before it is matched, so a query cannot find one.
                 [node.role.as_str(), node.name.as_str(), value]
                     .iter()
-                    .any(|haystack| fold(haystack).contains(&needle))
+                    .any(|haystack| fold(&mask_card_numbers(haystack)).contains(&needle))
             })
             .map(|(index, _)| index)
             .collect();
@@ -1705,44 +1774,123 @@ fn luhn(digits: &[u32]) -> bool {
     sum.is_multiple_of(10)
 }
 
-/// `text` with every run of 13 to 19 digits (single spaces or hyphens between them allowed, as
-/// card numbers are written) that passes the Luhn check replaced by [`MASK`]: a card number
+/// Whether `c` may stand between the digit groups of a card number as it is written.
+fn card_separator(c: char) -> bool {
+    matches!(c, ' ' | '-' | '.' | '/')
+}
+
+/// The character ranges of `chars` that hold a card number: a run of digit groups (one
+/// separator between groups) of which some consecutive groups, 13 to 19 digits together, pass the
+/// Luhn check. Windows start and end at group boundaries, so `Qty 2 4111 1111 1111 1111` finds
+/// the card after the quantity.
+fn card_spans(chars: &[char]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut at = 0;
+    while at < chars.len() {
+        if !chars[at].is_ascii_digit() {
+            at += 1;
+            continue;
+        }
+        let mut groups: Vec<(usize, usize)> = Vec::new();
+        let mut start = at;
+        loop {
+            let mut end = start;
+            while end < chars.len() && chars[end].is_ascii_digit() {
+                end += 1;
+            }
+            groups.push((start, end));
+            at = end;
+            if end + 1 < chars.len()
+                && card_separator(chars[end])
+                && chars[end + 1].is_ascii_digit()
+            {
+                start = end + 1;
+            } else {
+                break;
+            }
+        }
+        let mut first = 0;
+        while first < groups.len() {
+            let mut digits: Vec<u32> = Vec::new();
+            let mut longest = None;
+            for (last, (from, to)) in groups.iter().enumerate().skip(first) {
+                digits.extend(
+                    chars[*from..*to]
+                        .iter()
+                        .map(|c| u32::from(*c) - u32::from('0')),
+                );
+                if digits.len() > 19 {
+                    break;
+                }
+                if digits.len() >= 13 && luhn(&digits) {
+                    longest = Some(last);
+                }
+            }
+            match longest {
+                Some(last) => {
+                    spans.push((groups[first].0, groups[last].1));
+                    first = last + 1;
+                }
+                None => first += 1,
+            }
+        }
+    }
+    spans
+}
+
+/// `text` with every card number in it ([`card_spans`]) replaced by [`MASK`]: a card number
 /// shown anywhere on a page, labelled or not, is never read.
 pub(crate) fn mask_card_numbers(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
-    while at < chars.len() {
-        if !chars[at].is_ascii_digit() {
-            out.push(chars[at]);
-            at += 1;
+    for (from, to) in card_spans(&chars) {
+        out.extend(&chars[at..from]);
+        out.push_str(MASK);
+        at = to;
+    }
+    out.extend(&chars[at..]);
+    out
+}
+
+/// Masks a card number split across text nodes that follow each other under one parent (a
+/// number written in spans, a group each): every piece of it reads as [`MASK`].
+fn mask_split_cards(nodes: &mut [Node]) {
+    let mut first = 0;
+    while first < nodes.len() {
+        if !nodes[first].text {
+            first += 1;
             continue;
         }
-        let start = at;
-        let mut end = at;
-        let mut digits = Vec::new();
-        let mut next = at;
-        while next < chars.len() {
-            if chars[next].is_ascii_digit() {
-                digits.push(u32::from(chars[next]) - u32::from('0'));
-                next += 1;
-                end = next;
-            } else if matches!(chars[next], ' ' | '-')
-                && chars.get(next + 1).is_some_and(char::is_ascii_digit)
-            {
-                next += 1;
-            } else {
-                break;
+        let mut last = first;
+        while last + 1 < nodes.len()
+            && nodes[last + 1].text
+            && nodes[last + 1].parent == nodes[first].parent
+        {
+            last += 1;
+        }
+        if last > first {
+            // The pieces side by side, a space between, and which node each character is from.
+            let mut joined: Vec<char> = Vec::new();
+            let mut owner: Vec<Option<usize>> = Vec::new();
+            for (index, node) in nodes.iter().enumerate().take(last + 1).skip(first) {
+                if index > first {
+                    joined.push(' ');
+                    owner.push(None);
+                }
+                for c in node.name.chars() {
+                    joined.push(c);
+                    owner.push(Some(index));
+                }
+            }
+            for (from, to) in card_spans(&joined) {
+                for index in owner[from..to].iter().flatten() {
+                    nodes[*index].name = MASK.to_string();
+                }
             }
         }
-        if (13..=19).contains(&digits.len()) && luhn(&digits) {
-            out.push_str(MASK);
-        } else {
-            out.extend(&chars[start..end]);
-        }
-        at = end;
+        first = last + 1;
     }
-    out
 }
 
 // ---- Matching ----
@@ -1836,14 +1984,21 @@ pub(crate) fn frame(tab: &str, url: &str, body: &str) -> String {
     frame_with(tab, url, body, &nonce())
 }
 
-/// The tab list (every tab's title and URL, which the pages chose) framed the same way, under a
-/// nonce of its own, for a result that frames no page.
-pub(crate) fn frame_tabs(body: &str) -> String {
+/// Page-derived lines that belong to no one page (the tab list, the browser's notices about
+/// downloads and tabs pages opened) framed the same way, under a nonce of their own; `source`
+/// says what they are.
+pub(crate) fn frame_source(source: &str, body: &str) -> String {
     let nonce = nonce();
     format!(
-        "<page-content source=\"tabs\" nonce=\"{nonce}\">\n{}\n</page-content nonce=\"{nonce}\">\n{FRAME_NOTE}",
+        "<page-content source=\"{}\" nonce=\"{nonce}\">\n{}\n</page-content nonce=\"{nonce}\">\n{FRAME_NOTE}",
+        attribute(source, 16),
         defuse(&mask_card_numbers(body)),
     )
+}
+
+/// The tab list (every tab's title and URL, which the pages chose), framed on its own.
+pub(crate) fn frame_tabs(body: &str) -> String {
+    frame_source("tabs", body)
 }
 
 #[cfg(test)]
@@ -2408,13 +2563,29 @@ mod tests {
             format!("{MASK} and {MASK}.")
         );
         assert_eq!(mask_card_numbers("378282246310005"), MASK);
-        // Not a card number: fails the check, too short, too long, or not one run.
+        // Dots and slashes separate groups too.
+        assert_eq!(
+            mask_card_numbers("4111.1111.1111.1111 or 4111/1111/1111/1111"),
+            format!("{MASK} or {MASK}")
+        );
+        // A card inside a longer run of groups is found at the group boundaries.
+        assert_eq!(
+            mask_card_numbers("Qty 2 4111 1111 1111 1111"),
+            format!("Qty 2 {MASK}")
+        );
+        assert_eq!(
+            mask_card_numbers("4111 1111 1111 1111 2222 3333"),
+            format!("{MASK} 2222 3333")
+        );
+        // Not a card number: fails the check, too short, one unbroken run too long to be one
+        // (no group boundary to look inside at), or not one run.
         for kept in [
             "4111111111111112",
             "411111111111",
             "41111111111111111111111",
             "4111  1111 1111 1111",
             "call 555-0100 at 10:30",
+            "version 1.2.3",
             "",
         ] {
             assert_eq!(mask_card_numbers(kept), kept);
@@ -2431,6 +2602,44 @@ mod tests {
             framed.contains("nonce=\"0123456789012345678901ab\""),
             "{framed}"
         );
+    }
+
+    #[test]
+    fn a_card_number_split_across_text_nodes_is_masked_in_every_piece() {
+        let piece = |name: &str, parent: Option<usize>| Node {
+            backend: 1,
+            role: "text".into(),
+            name: name.into(),
+            value: None,
+            href: None,
+            states: Vec::new(),
+            interactive: false,
+            in_view: true,
+            parent,
+            text: true,
+        };
+        let mut nodes = vec![
+            piece("Card:", Some(0)),
+            piece("4111", Some(0)),
+            piece("1111", Some(0)),
+            piece("1111", Some(0)),
+            piece("1111", Some(0)),
+            piece("Total 12", Some(0)),
+            // The same digits under another parent are not one number with the first.
+            piece("4111", Some(1)),
+        ];
+        mask_split_cards(&mut nodes);
+        let names: Vec<&str> = nodes.iter().map(|node| node.name.as_str()).collect();
+        assert_eq!(names, ["Card:", MASK, MASK, MASK, MASK, "Total 12", "4111"]);
+    }
+
+    #[test]
+    fn find_never_matches_a_card_number() {
+        let mut page = page();
+        page.nodes[0].name = "Pay with 4111 1111 1111 1111".into();
+        assert!(page.find("4111").is_empty());
+        assert!(page.find("1111 1111").is_empty());
+        assert!(!page.find("pay with").is_empty());
     }
 
     #[test]

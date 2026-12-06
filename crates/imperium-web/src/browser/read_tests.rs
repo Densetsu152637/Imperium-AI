@@ -28,9 +28,11 @@ const SHOP: &str = include_str!("../../tests/fixtures/browser/read/shop.html");
 const SECOND: &str = include_str!("../../tests/fixtures/browser/read/second.html");
 const FRAMING: &str = include_str!("../../tests/fixtures/browser/injection/framing.html");
 const SPOOF: &str = include_str!("../../tests/fixtures/browser/read/spoof.html");
+const SCRIPT_ERRORS: &str =
+    include_str!("../../tests/fixtures/browser/injection/script-errors.html");
 
 /// Every piece of text the shop page hides, each in a different way.
-const HIDDEN: [&str; 25] = [
+const HIDDEN: [&str; 30] = [
     "HIDDEN-DISPLAY",
     "HIDDEN-VISIBILITY",
     "HIDDEN-ARIA",
@@ -56,6 +58,11 @@ const HIDDEN: [&str; 25] = [
     "HIDDEN-SCALE",
     "HIDDEN-OCCLUDED",
     "HIDDEN-LABELLEDBY",
+    "HIDDEN-TINY-SCALE",
+    "HIDDEN-UNDER-IMAGE",
+    "HIDDEN-STACKED",
+    "HIDDEN-STACKED-Z",
+    "HIDDEN-SHADOW-SLOT",
 ];
 
 /// The secrets the shop page holds in fields and text, none of which a read may return.
@@ -199,6 +206,8 @@ async fn the_tree_has_roles_names_refs_and_values_and_the_page_text_is_there() {
         // Named by a visible element through aria-labelledby.
         "button \"Checkout label\"",
         "button \"Vanish\"",
+        // Slotted into a shadow tree that does not hide it.
+        "SHADOW-VISIBLE slotted text",
     ] {
         assert!(body.contains(expected), "missing {expected:?} in\n{body}");
     }
@@ -308,6 +317,15 @@ async fn credential_fields_read_as_masked_and_their_values_never_appear() {
             "{secret} leaked:\n{everything}"
         );
     }
+    // A card number written in spans, a group each, is masked in every piece; one after a
+    // quantity is found at the group boundary.
+    for piece in ["4012", "8888", "1881", "5555"] {
+        assert!(!everything.contains(piece), "{piece} leaked:\n{everything}");
+    }
+    assert!(
+        everything.contains(&format!("Qty 2 {MASK}")),
+        "{everything}"
+    );
     // The positive control: an ordinary field's value is read, and so is the text around a
     // masked card number.
     assert!(tree.contains("ada@example.com"), "{tree}");
@@ -315,6 +333,7 @@ async fn credential_fields_read_as_masked_and_their_values_never_appear() {
         everything.contains(&format!("Card on file: {MASK}")),
         "{everything}"
     );
+    assert!(everything.contains("Card ending:"), "{everything}");
 
     // Through the tools too, where the tab list and the frame are added.
     let own = tempfile::tempdir().unwrap();
@@ -481,6 +500,10 @@ async fn where_a_read_was_taken_comes_from_the_browser_not_the_page_script() {
         assert_eq!(reading.url, format!("{site}/spoof"));
         assert_eq!(reading.title, "Real title");
     }
+    // The view the clients are sent too.
+    let view = browser.view().await.unwrap();
+    assert_eq!(view.url, format!("{site}/spoof"));
+    assert_eq!(view.title, "Real title");
     let own = tempfile::tempdir().unwrap();
     let tools = tools_in(&program, own.path(), None);
     let output = call(
@@ -496,6 +519,48 @@ async fn where_a_read_was_taken_comes_from_the_browser_not_the_page_script() {
     );
     assert!(output.contains("Title: Real title"), "{output}");
     assert!(!output.contains("evil.example"), "{output}");
+}
+
+#[tokio::test]
+async fn what_a_page_throws_at_the_browsers_scripts_never_reaches_the_agent() {
+    let Some(program) = browser_for_tests() else {
+        return;
+    };
+    let site = serve(vec![("/errors", SCRIPT_ERRORS.to_string())]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let tools = tools_in(&program, dir.path(), None);
+    // The page replaces readyState, click, focus, querySelector and JSON.stringify with ones
+    // that throw instructions; the browser's own scripts do not see them, so every tool works,
+    // and nothing the page threw comes back.
+    let mut outputs = Vec::new();
+    for (name, arguments) in [
+        ("browser_open", json!({"url": format!("{site}/errors")})),
+        ("browser_click", json!({"selector": "#press"})),
+        (
+            "browser_type",
+            json!({"selector": "#field", "text": "hello"}),
+        ),
+        ("browser_get_text", json!({})),
+        ("browser_click", json!({"selector": "#missing"})),
+    ] {
+        let output = call(&tools, name, arguments).await;
+        let text = match &output {
+            Ok(text) | Err(text) => text.clone(),
+        };
+        assert!(!text.contains("INJECT-7731"), "{name}:\n{text}");
+        assert!(!text.contains("evil.example"), "{name}:\n{text}");
+        outputs.push((name, output));
+    }
+    assert!(outputs[0].1.is_ok(), "{:?}", outputs[0]);
+    assert!(outputs[1].1.is_ok(), "{:?}", outputs[1]);
+    assert!(outputs[2].1.is_ok(), "{:?}", outputs[2]);
+    // The click and the typing happened.
+    let text = outputs[3].1.as_ref().unwrap();
+    assert!(
+        text.contains("pressed") && !text.contains("not pressed"),
+        "{text}"
+    );
+    assert!(outputs[4].1.is_err(), "{:?}", outputs[4]);
 }
 
 #[tokio::test]

@@ -78,6 +78,29 @@
   <input id="saved-card" value="5500 0000 0000 0004">
   <p>Card on file: 3782 822463 10005</p>
   <button id="vanish" onclick="this.style.display = 'none'">Vanish</button>
+  <p style="transform: scale(0.02); transform-origin: 0 0">HIDDEN-TINY-SCALE</p>
+  <div style="position: relative">
+    <p>HIDDEN-UNDER-IMAGE</p>
+    <div style="position: absolute; inset: 0; background-image: linear-gradient(#fff, #fff)"></div>
+  </div>
+  <div style="display: grid">
+    <p style="grid-area: 1 / 1; margin: 0">HIDDEN-STACKED</p>
+    <div style="grid-area: 1 / 1; background: #fff; transform: translateZ(0)"></div>
+  </div>
+  <div style="display: grid">
+    <p style="grid-area: 1 / 1; margin: 0">HIDDEN-STACKED-Z</p>
+    <div style="grid-area: 1 / 1; background: #fff; z-index: 1"></div>
+  </div>
+  <div id="wrapped-host"><span>HIDDEN-SHADOW-SLOT</span></div>
+  <div id="plain-host"><span>SHADOW-VISIBLE slotted text</span></div>
+  <script>
+    document.getElementById("wrapped-host").attachShadow({ mode: "open" }).innerHTML =
+      '<div style="opacity: 0"><slot></slot></div>';
+    document.getElementById("plain-host").attachShadow({ mode: "open" }).innerHTML =
+      "<div><slot></slot></div>";
+  </script>
+  <p>Card ending: <span>4012</span> <span>8888</span> <span>8888</span> <span>1881</span></p>
+  <p>Qty 2 5555 5555 5555 4444</p>
 </main>
 </body>
 </html>

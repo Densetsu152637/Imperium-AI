@@ -44,6 +44,7 @@ pub(crate) use tools::{BROWSER_TOOLS, render_notices, render_tabs};
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(20);
 /// Longest page text returned by `read`.
+#[cfg(test)]
 const MAX_TEXT: usize = 20_000;
 /// How much of the browser's output an error reports, in bytes and in lines.
 const LOG_TAIL: usize = 2_000;

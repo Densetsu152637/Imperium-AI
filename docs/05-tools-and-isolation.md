@@ -247,30 +247,45 @@ text, from `main` or `article` where the page has one. Each returns at most 50,0
 a note when cut.
 
 What is returned is what a person could see. Text that is not rendered, is `visibility:hidden`,
-`aria-hidden`, zero-sized (a `transform: scale(0)` included), cut off by an `overflow: hidden`
-ancestor, off the page, transparent, smaller than 6px, or coloured like its background (contrast
-below 1.1:1, measured with the text's fill colour faded by the opacity of everything around it)
-is left out. So is text in or under an element with a `clip-path`, `filter`, `mask-image` or
-`clip` other than none (these can hide text whatever its colours, so none is trusted, at the cost
-of leaving out some visible text that uses them), and text whose whole box an opaque element
-placed out of the flow (an opaque background, or a picture) covers when it is drawn later in the
-page's paint order. Occlusion is worked out from the layout snapshot's paint order rather than by
-hit-testing each text box with `DOM.getNodeForLocation`: that takes a round trip per text node
-(thousands on a long page) and only sees what is inside the viewport. A control's name is rebuilt
-from its visible text only, and so is a name taken from other elements (`aria-labelledby` or a
-`<label>`): a label kept out of sight adds nothing. The value of a credential field (a password, a
-one-time code, `cc-*` autocomplete, or by name or label a password, passcode, PIN, OTP, token,
-API key, card number, CVC, IBAN or SSN) reads as `•••`, and nothing inside it is read; any run of
-13 to 19 digits (single spaces or hyphens between them allowed) that passes the Luhn check reads
-as `•••` wherever it appears. All of it comes back inside a `<page-content tab url nonce>` frame
-closed by a tag with the same random 96-bit nonce, with any `</page-content` in the page written as
-`<\/page-content`, then a line saying it is data. The tab list (whose titles and URLs the pages
-chose) is inside the same frame; `browser_tabs` and `browser_close` frame it on its own. The URL
-and title come from the browser's layout snapshot, not from page script. `browser_open`, `browser_read` and `browser_switch`
-return the same framed text for now (they are aliases and will go). `browser_find`'s model comes
-from the host (`BrowserSetup::with_find_model`); without one it skips that step. Only the main
-frame's accessibility tree is read, and the layout test is a heuristic (a gradient or image
-behind text is not measured), so the instructions also tell the agent that page text is data.
+`aria-hidden`, zero-sized, drawn less than 6px tall (a `transform: scale()` that shrinks it
+included), cut off by an `overflow: hidden` ancestor, off the page, transparent, at a font size
+below 6px, or coloured like its background (contrast below 1.1:1, measured with the text's fill
+colour faded by the opacity of everything around it) is left out. So is text in or under an
+element with a `clip-path`, `filter`, `mask-image` or `clip` other than none: these can hide text
+whatever its colours, so none is trusted, and this fails safe, leaving out some visible text that
+uses them. Text a page puts into a shadow tree through a `<slot>` that the shadow tree wraps in
+an opacity, clip, filter or mask is left out too (the snapshot does not say which slot it is drawn
+in). Text whose whole box an opaque element covers when it is drawn later in the page's paint
+order is left out: an element placed out of the flow or with a stacking context of its own (a
+transform, `will-change`, or a `z-index` on a flex or grid item), opaque through its background
+colour, a background image or gradient, or being a picture. Occlusion is worked out from the
+layout snapshot's paint order rather than by hit-testing each text box with
+`DOM.getNodeForLocation`, which takes a round trip per text node (thousands on a long page) and
+only sees the viewport; it is partial (a cover in the normal flow, or one covering only part of
+the text, is not counted). A control's name is rebuilt from its visible text only, and so is a
+name taken from other elements (`aria-labelledby` or a `<label>`): a label kept out of sight adds
+nothing. The value of a credential field (a password, a one-time code, `cc-*` autocomplete, or by
+name or label a password, passcode, PIN, OTP, token, API key, card number, CVC, IBAN or SSN)
+reads as `•••`, and nothing inside it is read. A card number anywhere reads as `•••`: 13 to 19
+digits in groups separated by single spaces, hyphens, dots or slashes that pass the Luhn check,
+looked for at every group boundary of a longer run (so `Qty 2 4111 1111 1111 1111` is found) and
+across text pieces that follow each other under one parent (a number written in spans); `find`
+masks names and values before matching. All of it comes back inside a
+`<page-content tab url nonce>` frame closed by a tag with the same random 96-bit nonce, with any
+`</page-content` in the page written as `<\/page-content`, then a line saying it is data. The tab
+list (whose titles and URLs the pages chose) is inside the same frame; `browser_tabs` and
+`browser_close` frame it on its own, and the browser's notices (downloads it refused, tabs pages
+opened, with their URLs and file names) are framed on their own after any tool's result. The URL
+and title of a read come from the browser's layout snapshot, and those of the view sent to the
+clients from the browser's own target list, never from page script. The browser's own scripts
+(waiting for a page to load, clicking, typing) run in an isolated world, so a page that replaces
+`JSON.stringify`, a DOM method or a getter cannot change them, and when one fails the error says
+only that the page script failed, never what the page threw. `browser_open`, `browser_read` and
+`browser_switch` return the same framed text for now (they are aliases and will go).
+`browser_find`'s model comes from the host (`BrowserSetup::with_find_model`); without one it
+skips that step. Only the main frame's accessibility tree is read, and the layout test is a
+heuristic (the colours of a gradient or image behind text are not measured), so the instructions
+also tell the agent that page text is data.
 
 Browser tools (`browser_open`, `browser_read`, `browser_click`, `browser_type`) drive Chrome,
 Chromium, or Edge over the DevTools Protocol, found in the usual install locations or set with
