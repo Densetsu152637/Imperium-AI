@@ -28,7 +28,10 @@ fn bundled_files(dir: &Path) -> Vec<String> {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let relative = format!("{prefix}{name}");
-            if entry.file_type().unwrap().is_dir() {
+            let kind = entry.file_type().unwrap();
+            if kind.is_symlink() {
+                continue;
+            } else if kind.is_dir() {
                 walk(&entry.path(), &format!("{relative}/"), found);
             } else if relative != "SKILL.md" {
                 found.push(relative);
@@ -328,18 +331,24 @@ fn conformance_a_skill_name_can_be_qualified_or_bare_and_a_clash_says_who_won() 
     let second = plugin_source(twin.path(), "doctrine");
     let (found, problems) = skills::discover_sources(&[doctrine, second], &[], &[]);
     assert_eq!(found.len(), 15);
+    let winner = corpus("doctrine").join("skills").join("containers");
     assert!(
         problems
             .iter()
             .any(|p| p.contains("doctrine:containers is shadowed by")
+                && p.contains(&winner.display().to_string())
                 && p.contains("plugin:doctrine")),
         "{problems:?}"
     );
+    let kept = found.iter().find(|s| s.name == "containers").unwrap();
+    assert_eq!(kept.dir, winner);
+    assert_ne!(kept.description, "Twin");
 }
 
 /// The skills of a public skills repository checked out at `IMPERIUM_SKILL_CORPUS_DIR` (its
-/// `skills/<name>/SKILL.md` layout): each loads, its fields are read or reported, and every
-/// bundled file is listed and loads as text or says why it does not. Licences that do not allow
+/// `skills/<name>/SKILL.md` layout): each loads (or is reported as dropped), its fields are read
+/// or reported, and every bundled file that is not hidden loads as text or says why it does not.
+/// Whether the bundled files are listed is not checked here. Licences that do not allow
 /// vendoring are why this runs on a fresh checkout instead of on copies.
 #[test]
 #[ignore = "needs a checkout of a public skills repository; run by the skill-corpus CI job"]

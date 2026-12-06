@@ -523,10 +523,14 @@ You review code. Report only problems you can point to ...
 
 ### Skill front matter and bundled files
 
-A skill's `SKILL.md` front matter is read as the YAML subset skills use (plain, quoted and block
-scalars such as `description: >-`, block and inline lists); if a skill's front matter is not that
-subset the loader falls back to reading flat `key: value` lines, so one odd line never drops a
-skill. Claude Code is the reference for what each field means. A field Imperium does not act on is
+A skill's `SKILL.md` front matter is read as the YAML subset skills use: top-level `key: value`
+lines whose value is a plain, quoted (with escapes) or block scalar (`|`, `>`, such as
+`description: >-`), a block list (`- item`) or a one-line inline list (`[a, b]`, split on commas).
+It is not full YAML: an indented mapping under a key is read as one text, and anchors, tags and
+multiple documents are not understood. A list is joined with `, ` as text, and a `name`,
+`description` or `when_to_use` that starts with `[` is kept as written (`description: [WIP] foo`).
+If a skill's front matter is not that subset the loader falls back to reading flat `key: value`
+lines, so one odd line never drops a skill. Claude Code is the reference for what each field means. A field Imperium does not act on is
 reported once per skill (`front matter field(s) ... are not supported and ignored`).
 
 | Field | Status |
@@ -543,13 +547,18 @@ the layout of public skills):
 
 - A plugin's skill is `<plugin>:<skill>` and its bare name works while no other skill has it; a
   clash by full name keeps the first and reports the folder and origin that won. This applies to
-  user, project and plugin skills alike.
+  user, project and plugin skills alike; the same folder reached through two sources is not a
+  clash. A skill an agent carries (its own skill folder) also yields to any skill that has its
+  bare name, whatever that skill's namespace.
 - `${CLAUDE_PLUGIN_ROOT}` (plugin and pack skills only) and `${CLAUDE_SKILL_DIR}` expand in the
   body and in every text resource file.
 - Bundled files are listed after the instructions up to three folders deep (hidden entries and
-  symbolic links left out, at most 60 entries and then a count of the rest) and every file inside
-  the skill folder loads with `load_skill`'s `file`; a file that is not text says so and gives
-  its path, so a script can use it.
+  symbolic links left out, at most 60 entries and then a count of the rest, "or more" once the
+  walk stopped at 600 entries) and every file inside the skill folder loads with `load_skill`'s
+  `file`; a file that is not text says so and gives its path, so a script can use it.
+- A symbolic link is never followed: `SKILL.md` or a bundled file that is a link, or that is
+  reached through a linked folder (a junction on Windows) leading outside the skill folder, is
+  refused, so a project skill cannot read `~/.ssh` or another file on the machine through a link.
 - Public skills whose licence does not allow copying are not stored in the repository: the
   `Skill corpus (network)` workflow clones the public skills repository and runs the same loader
   checks over it.
