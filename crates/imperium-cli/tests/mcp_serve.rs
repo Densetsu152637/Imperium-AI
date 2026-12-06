@@ -1268,15 +1268,18 @@ async fn relay(daemon: &DaemonEndpoint) -> Relay {
                 let (mut from_daemon, mut to_daemon) = outbound.into_split();
                 let withhold = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let hold = Arc::clone(&withhold);
+                let heard = Arc::new(tokio::sync::Notify::new());
+                let heard_by_down = Arc::clone(&heard);
                 let down = async move {
                     let mut chunk = [0u8; 16 * 1024];
                     loop {
                         match from_daemon.read(&mut chunk).await {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
-                                if !hold.load(std::sync::atomic::Ordering::SeqCst)
-                                    && to_client.write_all(&chunk[..n]).await.is_err()
-                                {
+                                if hold.load(std::sync::atomic::Ordering::SeqCst) {
+                                    // The daemon answered the call: it had read it.
+                                    heard_by_down.notify_one();
+                                } else if to_client.write_all(&chunk[..n]).await.is_err() {
                                     break;
                                 }
                             }
@@ -1292,33 +1295,36 @@ async fn relay(daemon: &DaemonEndpoint) -> Relay {
                             Ok(0) | Err(_) => break,
                             Ok(n) => n,
                         };
+                        buffer.extend_from_slice(&chunk[..n]);
+                        let mut hit = false;
+                        if !upgraded {
+                            // The HTTP upgrade request comes first.
+                            if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                                buffer.drain(..end + 4);
+                                upgraded = true;
+                            }
+                        }
+                        if upgraded {
+                            for method in frame_methods(&mut buffer) {
+                                let mut armed = lose.lock().unwrap();
+                                if armed.as_deref() == Some(method.as_str()) {
+                                    *armed = None;
+                                    hit = true;
+                                }
+                            }
+                        }
+                        if hit {
+                            // Replies are withheld from before the call is delivered.
+                            withhold.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
                         if to_daemon.write_all(&chunk[..n]).await.is_err() {
                             break;
                         }
-                        buffer.extend_from_slice(&chunk[..n]);
-                        if !upgraded {
-                            // The HTTP upgrade request comes first.
-                            let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") else {
-                                continue;
-                            };
-                            buffer.drain(..end + 4);
-                            upgraded = true;
-                        }
-                        for method in frame_methods(&mut buffer) {
-                            let hit = {
-                                let mut armed = lose.lock().unwrap();
-                                let hit = armed.as_deref() == Some(method.as_str());
-                                if hit {
-                                    *armed = None;
-                                }
-                                hit
-                            };
-                            if hit {
-                                // The daemon has the call; the client never hears back.
-                                withhold.store(true, std::sync::atomic::Ordering::SeqCst);
-                                tokio::time::sleep(Duration::from_millis(150)).await;
-                                return;
-                            }
+                        if hit {
+                            // Drop once the daemon has answered, so it certainly had the call.
+                            let _ = tokio::time::timeout(Duration::from_secs(10), heard.notified())
+                                .await;
+                            return;
                         }
                     }
                 };
@@ -1744,7 +1750,17 @@ async fn a_cancelled_call_sends_no_progress_and_no_result() {
         .await;
     // The model answers after about 2.5 s: past that, a call that was not cancelled would have
     // streamed the reply and ended.
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    // Wait for the turn to end (a call that was not cancelled would have streamed the reply
+    // and answered by now); only then must the next message be the ping's reply.
+    for _ in 0..300 {
+        let state = harness
+            .ok("get_session", json!({"session_id": started["session_id"]}))
+            .await;
+        if state["latest_turn"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let reply = harness.request("ping", json!({})).await;
     assert_eq!(reply["result"], json!({}));
 }

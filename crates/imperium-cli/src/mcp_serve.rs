@@ -394,6 +394,20 @@ fn repeatable(method: &str) -> bool {
 /// the window ends. `None` when it did not connect, or when the connection was already opened
 /// again [`ReconnectPolicy::max_attaches`] times inside the window.
 async fn reattach(reconnect: &Reconnect, link: &Link) -> Option<Client> {
+    let attached = reattach_inner(reconnect, link).await;
+    let count = link.restarts.load(Ordering::SeqCst);
+    match &attached {
+        Some(_) => {
+            eprintln!("imperium mcp-serve: connected to the daemon again (reconnection {count})")
+        }
+        None => eprintln!(
+            "imperium mcp-serve: giving up on the daemon after {count} reconnection(s); restart the server"
+        ),
+    }
+    attached
+}
+
+async fn reattach_inner(reconnect: &Reconnect, link: &Link) -> Option<Client> {
     let policy = link.policy;
     let started = Instant::now();
     let deadline = started + policy.window;
