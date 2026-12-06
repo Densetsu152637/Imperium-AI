@@ -309,9 +309,13 @@ they run in the daemon and never go through these calls.
   serves on a loopback port for the moment of the warm-up only (the proxy admits that one
   port for that moment).
 - **No direct WebRTC traffic.** The browser is started with
-  `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`, so a page's WebRTC sends no UDP
+  `--webrtc-ip-handling-policy=disable_non_proxied_udp`, so a page's WebRTC sends no UDP
   except through a proxy: it cannot probe the local network or learn the machine's local
-  addresses.
+  addresses. Chrome and Edge read only that switch (it sets the profile's
+  `webrtc.ip_handling_policy` preference); the headless shell's
+  `--force-webrtc-ip-handling-policy` is passed as well, and on its own has no effect on a
+  real browser. A real-browser test checks that a page's WebRTC reaches no UDP listener, with a
+  positive control started without either switch.
 - **No private network (implemented).** Every browser process is started with
   `--proxy-server=http://127.0.0.1:<port>` and `--proxy-bypass-list=<-loopback>`, naming the
   daemon's own proxy (`crates/imperium-web/src/browser/proxy.rs`), which listens on a loopback

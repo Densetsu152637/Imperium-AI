@@ -83,6 +83,11 @@ pub(crate) fn launch_args(profile_dir: &Path, headless: bool, proxy: SocketAddr)
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
         "--window-size=1280,900".into(),
+        // Chrome and Edge read the WebRTC policy from `--webrtc-ip-handling-policy` (into the
+        // profile's `webrtc.ip_handling_policy` preference, for every context of the process);
+        // `--force-webrtc-ip-handling-policy` is read only by the old headless shell and
+        // content shell, so on its own it leaves a real browser's WebRTC free to send UDP.
+        "--webrtc-ip-handling-policy=disable_non_proxied_udp".into(),
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into(),
         format!("--proxy-server=http://{proxy}").into(),
         "--proxy-bypass-list=<-loopback>".into(),
@@ -336,12 +341,14 @@ impl ProcessHost {
                 return Ok(None);
             }
         };
-        // The daemon's own empty page is the one loopback address the browser may reach for
-        // the moment of the warm-up; the grant goes with this future.
-        let _grant = self.preview.grant(port);
         // Stopped however this ends, a warm-up cut off by its time limit included: the guard
         // goes with this future, and the page is served only for the moment of the warm-up.
         let _server = AbortOnDrop(tokio::spawn(serve_blank(listener)));
+        // The daemon's own empty page is the one loopback address the browser may reach for
+        // the moment of the warm-up; the grant goes with this future. Declared after the
+        // server, so it is dropped first: the port is never granted while nothing of the
+        // daemon's serves it.
+        let _grant = self.preview.grant(port);
         self.throwaway(&url, limit).await
     }
 
@@ -632,11 +639,13 @@ mod tests {
                         || arg.starts_with("--remote-debugging-address")),
                 "{args:?}"
             );
-            assert!(
-                args.iter()
-                    .any(|arg| arg == "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"),
-                "{args:?}"
-            );
+            // Both spellings: the browser's own (Chrome, Edge) and the headless shell's.
+            for policy in [
+                "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            ] {
+                assert!(args.iter().any(|arg| arg == policy), "{args:?}");
+            }
             assert_eq!(
                 args.iter().any(|arg| arg == "--headless=new"),
                 headless,

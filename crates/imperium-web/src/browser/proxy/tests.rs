@@ -646,9 +646,47 @@ const KEEP_ALIVE_ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\
     Connection: keep-alive\r\nKeep-Alive: timeout=60, max=100\r\n\
     Proxy-Connection: keep-alive\r\n\r\nok";
 
-/// A server that answers every request it is sent with [`KEEP_ALIVE_ANSWER`] (once what it was
-/// sent ends with a blank line, so a body sent in pieces is in first) and keeps the connection
-/// open, recording every byte it was sent.
+/// How many whole requests `bytes` holds: each a head, then its body (by its `Content-Length`,
+/// or, when chunked, up to the blank line that ends it; these tests' chunk data holds none).
+fn whole_requests(bytes: &[u8]) -> usize {
+    fn blank_line(bytes: &[u8]) -> Option<usize> {
+        bytes
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map(|at| at + 4)
+    }
+    let (mut count, mut at) = (0, 0);
+    while let Some(head) = blank_line(&bytes[at..]) {
+        let head_end = at + head;
+        let text = String::from_utf8_lossy(&bytes[at..head_end]).to_ascii_lowercase();
+        let chunked = text
+            .lines()
+            .any(|line| line.starts_with("transfer-encoding:") && line.contains("chunked"));
+        let end = if chunked {
+            match blank_line(&bytes[head_end..]) {
+                Some(body) => head_end + body,
+                None => break,
+            }
+        } else {
+            let length = text
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            head_end + length
+        };
+        if end > bytes.len() {
+            break;
+        }
+        count += 1;
+        at = end;
+    }
+    count
+}
+
+/// A server that answers every whole request it is sent with [`KEEP_ALIVE_ANSWER`] (once its
+/// body is in, however the proxy's writes were split or joined) and keeps the connection open,
+/// recording every byte it was sent.
 async fn keep_alive_server() -> (
     SocketAddr,
     Arc<Mutex<Vec<u8>>>,
@@ -677,11 +715,8 @@ async fn keep_alive_server() -> (
                         };
                         locked(&received).extend_from_slice(&chunk[..read]);
                         mine.extend_from_slice(&chunk[..read]);
-                        if !mine.ends_with(b"\r\n\r\n") {
-                            continue;
-                        }
-                        let heads = mine.windows(4).filter(|w| *w == b"\r\n\r\n").count();
-                        while answered < heads {
+                        let whole = whole_requests(&mine);
+                        while answered < whole {
                             if stream.write_all(KEEP_ALIVE_ANSWER).await.is_err() {
                                 return;
                             }
@@ -1140,8 +1175,9 @@ async fn dropping_the_proxy_closes_what_it_holds() {
     task.abort();
 }
 
-/// A launcher that starts the browser without the WebRTC policy flag, for the positive control
-/// of the UDP test: without it a page's WebRTC does reach a UDP listener.
+/// A launcher that starts the browser without the WebRTC policy switches (the browser's own
+/// and the headless shell's), for the positive control of the UDP test: without them a page's
+/// WebRTC does reach a UDP listener.
 #[derive(Debug)]
 struct WithoutWebRtcPolicy;
 
@@ -1149,10 +1185,7 @@ impl Launcher for WithoutWebRtcPolicy {
     fn launch(&self, program: &Path, args: &[OsString], log: File) -> io::Result<Launched> {
         let kept: Vec<OsString> = args
             .iter()
-            .filter(|arg| {
-                !arg.to_string_lossy()
-                    .starts_with("--force-webrtc-ip-handling-policy")
-            })
+            .filter(|arg| !arg.to_string_lossy().contains("webrtc-ip-handling-policy"))
             .cloned()
             .collect();
         DirectLauncher.launch(program, &kept, log)
@@ -1223,6 +1256,16 @@ async fn a_page_cannot_reach_a_private_address_by_any_request_type_but_its_previ
     let _theirs = ports.for_session("someone-else").grant(other_port);
     // A context of the session's own, whose proxy admits that session's ports only.
     let mut browser = service.open(ProfileMode::Off, "probe").await.unwrap();
+    // Before any page: the process's start-up warm-up loads the daemon's own empty page from a
+    // loopback port of its own, granted for that moment only. Nothing else is connected to.
+    let at_start = upstream.connected();
+    for address in &at_start {
+        assert!(
+            address.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST)
+                && ![loopback_port, other_port, preview.port()].contains(&address.port()),
+            "the proxy connected to {address} before any page"
+        );
+    }
     browser
         .open("http://public.test/", false)
         .await
@@ -1247,9 +1290,10 @@ async fn a_page_cannot_reach_a_private_address_by_any_request_type_but_its_previ
         SocketAddr::new(PUBLIC, 80),
         SocketAddr::from(([127, 0, 0, 1], preview.port())),
     ];
-    for address in upstream.connected() {
+    // Everything since is the page's: only the public site and the session's own preview.
+    for address in &upstream.connected()[at_start.len()..] {
         assert!(
-            allowed.contains(&address),
+            allowed.contains(address),
             "the proxy connected to {address}"
         );
     }
