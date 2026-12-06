@@ -119,7 +119,7 @@ impl DaemonState {
     pub(crate) fn session_labelled(&self, id: &str) -> bool {
         imperium_engine::journal_events(&self.journal_path(id))
             .iter()
-            .any(|(_, event)| {
+            .any(|event| {
                 event.agent_id == imperium_protocol::session::ROOT_AGENT
                     && matches!(
                         event.event,
