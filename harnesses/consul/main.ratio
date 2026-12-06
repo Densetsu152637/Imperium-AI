@@ -11,7 +11,7 @@ meta {
 
 import "./review.ratio" {
   ArtifactKind, Severity, Confidence, Basis, Verdict, Method, Finding, ConsulCritique, Abilities,
-  Improvement, features, triage, skipped, merge, verdict, summary, method_name, same_finding, cap,
+  Improvement, Reviewed, features, triage, skipped, merge, verdict, summary, method_name, same_finding, cap,
   converged
 }
 import "./methods.ratio" as m
@@ -41,9 +41,10 @@ const METHOD_WIDTH = 4
 /// Consul's budget for one review, set by every caller in a call override because reading the
 /// window is an engine effect and a declaration must be effect-free (design.md, settings). Up to
 /// eight method frames each read the artifact and write findings, so the token cap is a few
-/// windows, not one.
+/// windows, not one. Each model-pass method also verifies up to three findings against their quotes
+/// (`think.verify`, one or two calls each), which the call cap leaves room for.
 pub fn review_budget(window: Int) -> Budget {
-  { tokens: window * 6, model_calls: 30 }
+  { tokens: window * 6, model_calls: 60 }
 }
 
 /// Consul reviews `artifact` against `goals`. `sources` are the only sources a finding may cite.
@@ -84,11 +85,13 @@ pub harness consul(
   let first = [x for x in methods if not (x is delta)]
   let settled = par_map_settled(first, run(_, b), limit: METHOD_WIDTH)
   var found: [Finding] = []
+  var dropped = 0
   var failed: [Method] = []
   for (x, r) in list.zip(first, settled) {
     match r {
       Ok { value } => {
-        found = list.concat(found, value)
+        found = list.concat(found, value.findings)
+        dropped = dropped + value.dropped
       },
       Err { error } => {
         failed = list.push(failed, x)
@@ -108,7 +111,8 @@ pub harness consul(
       Ok { value } => {
         let (new, fixed) = value
         resolved = [id for id in fixed if list.any(p.findings, _.id == id)]
-        found = list.concat(found, new)
+        found = list.concat(found, new.findings)
+        dropped = dropped + new.dropped
       },
       Err { error } => {
         failed = list.push(failed, Method.delta)
@@ -135,7 +139,7 @@ pub harness consul(
     // An incomplete critique never accepts: a review whose methods failed did not happen.
     verdict: if list.is_empty(failed) { verdict(findings) } else { Verdict.revise },
     summary: if list.is_empty(failed) {
-      summary(kind, findings, methods)
+      "{summary(kind, findings, methods)}{audit_note(dropped)}"
     } else {
       "Incomplete: {list.len(failed)} of {list.len(methods)} methods failed; this is not a review."
     },
@@ -147,6 +151,12 @@ pub harness consul(
     improvements: [],
     out_of_scope: [],
   }
+}
+
+/// What the summary says about findings whose own quote refuted them (`think.verify`), so a drop
+/// is never silent.
+fn audit_note(dropped: Int) -> Str {
+  if dropped == 0 { "" } else { " The quote check dropped {dropped} finding(s) their own quote refuted." }
 }
 
 /// Whether a critique converged: complete, with no acceptance-changing finding (the workflow's
@@ -226,20 +236,20 @@ fn issue_of(f: Finding) -> Untrusted<Issue> {
   }
 }
 
-fn run(x: Method, b: m.Brief) -> [Finding] {
+fn run(x: Method, b: m.Brief) -> Reviewed {
   match x {
     critical_questions => m.critical_questions(b),
     warrant => m.warrant(b),
     defeaters => m.defeaters(b),
     counter_model => m.counter_model(b),
-    reproduce => m.reproduce(b),
-    grounding => m.grounding(b),
-    rivals => m.rivals(b),
+    reproduce => m.unchecked(m.reproduce(b)),
+    grounding => m.unchecked(m.grounding(b)),
+    rivals => m.unchecked(m.rivals(b)),
     coherence => m.coherence(b),
     granularity => m.granularity(b),
     precedent => m.precedent(b),
     // Delta review needs the prior and runs after the others.
-    delta => [],
+    delta => m.unchecked([]),
   }
 }
 
@@ -330,6 +340,9 @@ test "parse_request reads the H2 runner's message" {
 // Imperium's). Every model call is answered from the queue below, by the first reply whose `when`
 // occurs in the rendered request.
 
+/// What the verify pass answers for a finding whose quote neither supports nor refutes it.
+const UNKNOWN = r"""{"status": "unknown", "citations": [], "reasons": "The quote does not say."}"""
+
 /// Empty answers for every method, so a test can plant one finding and see it come through. The
 /// specific replies come first: the scripted host takes the first reply whose `when` occurs in the
 /// request, and every model-pass method's prompt also holds "one of Consul's reviewers".
@@ -374,9 +387,11 @@ test "a planted defect found by one method reaches the critique" {
       json: json.parse(r"""
         {"findings": [{"severity": "acceptance_changing", "location": "Step 5",
           "impact": "Step 5 is out of scope: it is not part of the goal.", "confidence": "high",
-          "basis": "check", "fix_or_check": "Drop step 5 or move it to its own plan."}]}
+          "basis": "check", "fix_or_check": "Drop step 5 or move it to its own plan.",
+          "quote": "While there, also rewrite the CI cache layout for consistency."}]}
         """),
     },
+    { when: "careful assistant called by a program", json: json.parse(UNKNOWN) },
   ])
   script_quiet()
   let req = fixture_request("h2-plan")
@@ -412,9 +427,11 @@ test "a citation the model invents is dropped from its finding" {
       json: json.parse(r"""
         {"findings": [{"severity": "improvement", "location": "Step 2", "impact": "The restore test is not timed.",
           "confidence": "medium", "basis": "source", "fix_or_check": "Time the restore.",
-          "sources": ["https://invented.example/x"]}]}
+          "sources": ["https://invented.example/x"],
+          "quote": "Record the current store's metrics for a baseline."}]}
         """),
     },
+    { when: "careful assistant called by a program", json: json.parse(UNKNOWN) },
   ])
   script_quiet()
   let req = fixture_request("h2-plan-clean")
@@ -431,9 +448,11 @@ test "the persona slot reaches every model-pass method's prompt" {
       when: "after Machiavelli",
       json: json.parse(r"""
         {"findings": [{"severity": "improvement", "location": "Step 1", "impact": "Marker.",
-          "confidence": "low", "basis": "judgement", "fix_or_check": "None."}]}
+          "confidence": "low", "basis": "judgement", "fix_or_check": "None.",
+          "quote": "return sum(values) / len(values)"}]}
         """),
     },
+    { when: "careful assistant called by a program", json: json.parse(UNKNOWN) },
   ])
   script_quiet()
   let req = fixture_request("h2-diff")

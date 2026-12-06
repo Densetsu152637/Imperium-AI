@@ -485,6 +485,42 @@ has no code that names `plugins.approve` or `plugins.approval_challenge` (a test
   `imperium-ipc`'s Windows module that already allows it), so a DLL planted in the current directory or on
   `PATH` is not loaded by name. A failure is printed and the app carries on.
 
+### Terminal relay (implemented, panel not built)
+
+The webview never holds a terminal connection. The daemon answers `terminal.*` only to the
+installed desktop app on its local socket, and the webview's own connection is the loopback
+socket with a token any mod's page could also open, so the app's native side
+(`src-tauri/src/terminal.rs`) holds one connection of its own and relays.
+
+- **Commands.** `terminal_open`, `terminal_attach`, `terminal_detach`, `terminal_input`,
+  `terminal_resize`, `terminal_close` and `terminal_list`, permitted in `capabilities/default.json`
+  to `main` and `panel-*` and to the app's own origin only. Each takes `url`, the URL the window is
+  connected to, and is refused unless it is the one `daemon.json` records: a window connected to a
+  remote daemon is told terminals are local only. `terminal_open` and `terminal_attach` take a
+  Tauri `Channel`, which receives `output` (`terminal_id`, `seq`, base64 `data`), `lagged`,
+  `changed`, `closed`, `disconnected` and `refused` events; a window that closes detaches. A chunk
+  that skips ahead of the sequence number a window expects is reported as `lagged`, and the window
+  attaches again with `since`.
+  The access control list treats a page on the app's own `imperium-mod` protocol as local to the window
+  that holds it, so each command also requires the window's recorded address (not anything the page
+  says) to be the app's own, and refuses a request whose `Origin` differs from it, so a window that holds a mod's page (the
+  `imperium-mod` protocol or any other non-app address) is refused. The `url` match is a usability guard that tells a user their window is attached to
+  another daemon; it is not the boundary, which is the daemon's own identity check.
+- **Connection.** One, opened on first use over the daemon's local socket (never loopback TCP; with
+  no local socket the commands say so) and opened again after a daemon restart. It takes no lease:
+  the app's own already holds the daemon. The start-up environment check of
+  [Plugin approval](#plugin-approval-implemented) applies, and the relay also refuses `WEBKIT_INSPECTOR_SERVER` and
+  `WEBKIT_INSPECTOR_HTTP_SERVER` (WebKitGTK's remote inspector, which would let another process drive
+  the window that types into terminals) on its own, not through the shared list; `GTK_MODULES` is not
+  refused. The relay logs terminal ids and sizes, never bytes.
+- **Main-context mods.** A trusted mod that runs in the app's own window could type into a terminal,
+  so the relay calls `mods.list` on its own connection and refuses while any installed mod has
+  `main_context` and `trusted` and is not `modified`, deciding from that install state alone and
+  never from the `enabledMods` setting the window can write. It asks before every open and attach
+  and at most every 5 s otherwise; an answer that names such a mod is latched until the app restarts
+  (turning the mod off or removing it does not lift it, since it may already have run), and every
+  attachment is dropped.
+
 ## Panels
 
 The whole interface is made of **panels**. There is no fixed main screen: the window is a
