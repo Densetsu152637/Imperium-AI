@@ -336,107 +336,107 @@ fn enforceable_ruleset(
 
 #[cfg(test)]
 mod tests {
-    #![cfg(target_os = "linux")]
+    #[cfg(target_os = "linux")]
+    mod linux {
+        use super::super::*;
 
-    use super::*;
+        /// Whether a kernel without Landlock fails the tests (CI on Linux sets the variable to 1).
+        fn landlock_required() -> bool {
+            std::env::var("IMPERIUM_REQUIRE_LANDLOCK").is_ok_and(|value| value == "1")
+        }
 
-    /// Whether a kernel without Landlock fails the tests (CI on Linux sets the variable to 1).
-    fn landlock_required() -> bool {
-        std::env::var("IMPERIUM_REQUIRE_LANDLOCK").is_ok_and(|value| value == "1")
-    }
-
-    /// Whether this machine's kernel can run the test: with `IMPERIUM_REQUIRE_LANDLOCK=1` (CI
-    /// does), a kernel that cannot is a failure, not a skip.
-    fn kernel_can(plan: &Plan<'_>) -> bool {
-        match command(plan, "true") {
-            Ok(_) => true,
-            Err(error) => {
-                assert!(
-                    !landlock_required(),
-                    "Landlock is required here but unavailable: {error}"
-                );
-                eprintln!("skipped: {error}");
-                false
+        /// Whether this machine's kernel can run the test: with `IMPERIUM_REQUIRE_LANDLOCK=1` (CI
+        /// does), a kernel that cannot is a failure, not a skip.
+        fn kernel_can(plan: &Plan<'_>) -> bool {
+            match command(plan, "true") {
+                Ok(_) => true,
+                Err(error) => {
+                    assert!(
+                        !landlock_required(),
+                        "Landlock is required here but unavailable: {error}"
+                    );
+                    eprintln!("skipped: {error}");
+                    false
+                }
             }
         }
-    }
 
-    /// Stand-ins for the daemon's folders and a home folder, in one temporary folder.
-    struct World {
-        _dir: tempfile::TempDir,
-        workspace: PathBuf,
-        secrets: PathBuf,
-        data: PathBuf,
-        socket_folder: PathBuf,
-        home: PathBuf,
-    }
-
-    fn world() -> World {
-        let dir = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(dir.path()).unwrap();
-        let put = |path: &str, text: &str| {
-            let path = base.join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, text).unwrap();
-        };
-        put("workspace/readme", "work");
-        put("run_secrets/token", "secret");
-        put("data/daemon.json", "token");
-        put("socket/endpoint.json", "token");
-        put("home/.gitconfig", "config");
-        put("home/.ssh/known_hosts", "hosts");
-        put("home/.ssh/id_ed25519", "key");
-        put("home/.config/gh/hosts.yml", "login");
-        put("home/.git-credentials", "credentials");
-        World {
-            workspace: base.join("workspace"),
-            secrets: base.join("run_secrets"),
-            data: base.join("data"),
-            socket_folder: base.join("socket"),
-            home: base.join("home"),
-            _dir: dir,
-        }
-    }
-
-    impl World {
-        fn hidden(&self) -> Vec<PathBuf> {
-            vec![
-                self.secrets.clone(),
-                self.data.clone(),
-                self.socket_folder.clone(),
-            ]
+        /// Stand-ins for the daemon's folders and a home folder, in one temporary folder.
+        struct World {
+            _dir: tempfile::TempDir,
+            workspace: PathBuf,
+            secrets: PathBuf,
+            data: PathBuf,
+            socket_folder: PathBuf,
+            home: PathBuf,
         }
 
-        /// Runs `script` confined and returns whether it succeeded, with its output; `None`
-        /// where the kernel cannot run the test.
-        async fn run(&self, network: bool, script: &str) -> Option<(bool, String)> {
-            let writable = [self.workspace.clone()];
-            let hidden = self.hidden();
-            let plan = Plan {
-                cwd: &self.workspace,
-                writable: &writable,
-                readable: &[],
-                hidden: &hidden,
-                home: Some(&self.home),
-                network,
+        fn world() -> World {
+            let dir = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(dir.path()).unwrap();
+            let put = |path: &str, text: &str| {
+                let path = base.join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, text).unwrap();
             };
-            if !kernel_can(&plan) {
-                return None;
+            put("workspace/readme", "work");
+            put("run_secrets/token", "secret");
+            put("data/daemon.json", "token");
+            put("socket/endpoint.json", "token");
+            put("home/.gitconfig", "config");
+            put("home/.ssh/known_hosts", "hosts");
+            put("home/.ssh/id_ed25519", "key");
+            put("home/.config/gh/hosts.yml", "login");
+            put("home/.git-credentials", "credentials");
+            World {
+                workspace: base.join("workspace"),
+                secrets: base.join("run_secrets"),
+                data: base.join("data"),
+                socket_folder: base.join("socket"),
+                home: base.join("home"),
+                _dir: dir,
             }
-            let output = command(&plan, script).unwrap().output().await.unwrap();
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            Some((output.status.success(), text))
         }
-    }
 
-    #[tokio::test]
-    async fn a_command_writes_in_the_workspace_and_its_temporary_folder_only() {
-        let world = world();
-        let Some((ok, text)) = world
+        impl World {
+            fn hidden(&self) -> Vec<PathBuf> {
+                vec![
+                    self.secrets.clone(),
+                    self.data.clone(),
+                    self.socket_folder.clone(),
+                ]
+            }
+
+            /// Runs `script` confined and returns whether it succeeded, with its output; `None`
+            /// where the kernel cannot run the test.
+            async fn run(&self, network: bool, script: &str) -> Option<(bool, String)> {
+                let writable = [self.workspace.clone()];
+                let hidden = self.hidden();
+                let plan = Plan {
+                    cwd: &self.workspace,
+                    writable: &writable,
+                    readable: &[],
+                    hidden: &hidden,
+                    home: Some(&self.home),
+                    network,
+                };
+                if !kernel_can(&plan) {
+                    return None;
+                }
+                let output = command(&plan, script).unwrap().output().await.unwrap();
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                Some((output.status.success(), text))
+            }
+        }
+
+        #[tokio::test]
+        async fn a_command_writes_in_the_workspace_and_its_temporary_folder_only() {
+            let world = world();
+            let Some((ok, text)) = world
             .run(
                 true,
                 "echo hi > new.txt && cat new.txt && echo t > \"$TMPDIR/t\" && cat \"$TMPDIR/t\" \
@@ -446,245 +446,247 @@ mod tests {
         else {
             return;
         };
-        assert!(ok, "{text}");
-        assert!(world.workspace.join("new.txt").exists());
-        let outside = world
-            .run(true, "echo x > /usr/imperium-test-file")
-            .await
-            .unwrap();
-        assert!(!outside.0, "{}", outside.1);
-        let beside = world
-            .run(true, &format!("echo x > {}/beside", world.data.display()))
-            .await
-            .unwrap();
-        assert!(!beside.0, "{}", beside.1);
-    }
+            assert!(ok, "{text}");
+            assert!(world.workspace.join("new.txt").exists());
+            let outside = world
+                .run(true, "echo x > /usr/imperium-test-file")
+                .await
+                .unwrap();
+            assert!(!outside.0, "{}", outside.1);
+            let beside = world
+                .run(true, &format!("echo x > {}/beside", world.data.display()))
+                .await
+                .unwrap();
+            assert!(!beside.0, "{}", beside.1);
+        }
 
-    #[tokio::test]
-    async fn the_daemons_folders_cannot_be_read() {
-        let world = world();
-        for path in [
-            world.secrets.join("token"),
-            world.data.join("daemon.json"),
-            world.socket_folder.join("endpoint.json"),
-        ] {
-            let Some((ok, text)) = world.run(true, &format!("cat {}", path.display())).await else {
+        #[tokio::test]
+        async fn the_daemons_folders_cannot_be_read() {
+            let world = world();
+            for path in [
+                world.secrets.join("token"),
+                world.data.join("daemon.json"),
+                world.socket_folder.join("endpoint.json"),
+            ] {
+                let Some((ok, text)) = world.run(true, &format!("cat {}", path.display())).await
+                else {
+                    return;
+                };
+                assert!(
+                    !ok && text.contains("Permission denied"),
+                    "{path:?}: {text}"
+                );
+            }
+            let listed = world
+                .run(true, &format!("ls {}", world.data.display()))
+                .await
+                .unwrap();
+            assert!(!listed.0, "{}", listed.1);
+        }
+
+        #[tokio::test]
+        async fn only_two_named_files_of_home_can_be_read_and_none_written() {
+            let world = world();
+            let home = world.home.display();
+            let Some((ok, text)) = world
+                .run(
+                    true,
+                    &format!("cat {home}/.gitconfig {home}/.ssh/known_hosts"),
+                )
+                .await
+            else {
                 return;
             };
             assert!(
-                !ok && text.contains("Permission denied"),
-                "{path:?}: {text}"
+                ok && text.contains("config") && text.contains("hosts"),
+                "{text}"
             );
+            for secret in [
+                ".ssh/id_ed25519",
+                ".config/gh/hosts.yml",
+                ".git-credentials",
+            ] {
+                let (ok, text) = world
+                    .run(true, &format!("cat {home}/{secret}"))
+                    .await
+                    .unwrap();
+                assert!(
+                    !ok && text.contains("Permission denied"),
+                    "{secret}: {text}"
+                );
+            }
+            for write in [
+                format!("echo x > {home}/planted"),
+                format!("echo x > {home}/.gitconfig"),
+                format!("echo x >> {home}/.ssh/known_hosts"),
+                format!("rm {home}/.gitconfig"),
+            ] {
+                let (ok, text) = world.run(true, &write).await.unwrap();
+                assert!(!ok, "{write}: {text}");
+            }
+            assert_eq!(
+                std::fs::read_to_string(world.home.join(".gitconfig")).unwrap(),
+                "config"
+            );
+            assert!(!world.home.join("planted").exists());
         }
-        let listed = world
-            .run(true, &format!("ls {}", world.data.display()))
-            .await
-            .unwrap();
-        assert!(!listed.0, "{}", listed.1);
-    }
 
-    #[tokio::test]
-    async fn only_two_named_files_of_home_can_be_read_and_none_written() {
-        let world = world();
-        let home = world.home.display();
-        let Some((ok, text)) = world
-            .run(
-                true,
-                &format!("cat {home}/.gitconfig {home}/.ssh/known_hosts"),
-            )
-            .await
-        else {
-            return;
-        };
-        assert!(
-            ok && text.contains("config") && text.contains("hosts"),
-            "{text}"
-        );
-        for secret in [
-            ".ssh/id_ed25519",
-            ".config/gh/hosts.yml",
-            ".git-credentials",
-        ] {
+        #[tokio::test]
+        async fn the_daemons_process_memory_and_environment_cannot_be_read() {
+            let world = world();
+            let environ = format!("/proc/{}/environ", std::process::id());
+            // The same user can read it from outside the sandbox: the denial is Landlock's.
+            assert!(std::fs::read(&environ).is_ok());
+            let Some((ok, text)) = world.run(true, &format!("cat {environ}")).await else {
+                return;
+            };
+            assert!(!ok, "{text}");
             let (ok, text) = world
-                .run(true, &format!("cat {home}/{secret}"))
+                .run(
+                    true,
+                    &format!("head -c 1 /proc/{}/maps", std::process::id()),
+                )
                 .await
                 .unwrap();
-            assert!(
-                !ok && text.contains("Permission denied"),
-                "{secret}: {text}"
-            );
+            assert!(!ok, "{text}");
         }
-        for write in [
-            format!("echo x > {home}/planted"),
-            format!("echo x > {home}/.gitconfig"),
-            format!("echo x >> {home}/.ssh/known_hosts"),
-            format!("rm {home}/.gitconfig"),
-        ] {
-            let (ok, text) = world.run(true, &write).await.unwrap();
-            assert!(!ok, "{write}: {text}");
+
+        #[tokio::test]
+        async fn a_session_folder_around_a_hidden_path_refuses_the_command() {
+            let world = world();
+            let writable = [world.workspace.parent().unwrap().to_path_buf()];
+            let hidden = world.hidden();
+            let plan = Plan {
+                cwd: &writable[0],
+                writable: &writable,
+                readable: &[],
+                hidden: &hidden,
+                home: None,
+                network: true,
+            };
+            let error = command(&plan, "true").unwrap_err().to_string();
+            assert!(error.contains("cannot hide a path"), "{error}");
+            // A read-only folder inside a writable one cannot stay read-only either.
+            let readable = [world.workspace.clone()];
+            let plan = Plan {
+                cwd: &writable[0],
+                writable: &writable,
+                readable: &readable,
+                hidden: &[],
+                home: None,
+                network: true,
+            };
+            let error = refusal_for(&plan).unwrap();
+            assert!(error.contains("read-only folder"), "{error}");
         }
-        assert_eq!(
-            std::fs::read_to_string(world.home.join(".gitconfig")).unwrap(),
-            "config"
-        );
-        assert!(!world.home.join("planted").exists());
-    }
 
-    #[tokio::test]
-    async fn the_daemons_process_memory_and_environment_cannot_be_read() {
-        let world = world();
-        let environ = format!("/proc/{}/environ", std::process::id());
-        // The same user can read it from outside the sandbox: the denial is Landlock's.
-        assert!(std::fs::read(&environ).is_ok());
-        let Some((ok, text)) = world.run(true, &format!("cat {environ}")).await else {
-            return;
-        };
-        assert!(!ok, "{text}");
-        let (ok, text) = world
-            .run(
-                true,
-                &format!("head -c 1 /proc/{}/maps", std::process::id()),
-            )
-            .await
-            .unwrap();
-        assert!(!ok, "{text}");
-    }
+        #[tokio::test]
+        async fn a_hidden_path_under_a_system_folder_refuses_the_command() {
+            let world = world();
+            let writable = [world.workspace.clone()];
+            for hidden in [
+                PathBuf::from("/etc/imperium-passphrase"),
+                PathBuf::from("/opt/imperium/data"),
+                PathBuf::from("/usr/lib/imperium"),
+                world.home.join(".ssh/known_hosts"),
+            ] {
+                let hidden = [hidden];
+                let plan = Plan {
+                    cwd: &world.workspace,
+                    writable: &writable,
+                    readable: &[],
+                    hidden: &hidden,
+                    home: Some(&world.home),
+                    network: true,
+                };
+                let error = command(&plan, "touch ran").unwrap_err().to_string();
+                assert!(error.contains("cannot hide a path"), "{hidden:?}: {error}");
+            }
+            assert!(!world.workspace.join("ran").exists());
+        }
 
-    #[tokio::test]
-    async fn a_session_folder_around_a_hidden_path_refuses_the_command() {
-        let world = world();
-        let writable = [world.workspace.parent().unwrap().to_path_buf()];
-        let hidden = world.hidden();
-        let plan = Plan {
-            cwd: &writable[0],
-            writable: &writable,
-            readable: &[],
-            hidden: &hidden,
-            home: None,
-            network: true,
-        };
-        let error = command(&plan, "true").unwrap_err().to_string();
-        assert!(error.contains("cannot hide a path"), "{error}");
-        // A read-only folder inside a writable one cannot stay read-only either.
-        let readable = [world.workspace.clone()];
-        let plan = Plan {
-            cwd: &writable[0],
-            writable: &writable,
-            readable: &readable,
-            hidden: &[],
-            home: None,
-            network: true,
-        };
-        let error = refusal_for(&plan).unwrap();
-        assert!(error.contains("read-only folder"), "{error}");
-    }
+        #[tokio::test]
+        async fn a_read_only_session_cannot_write_its_folders() {
+            let world = world();
+            let readable = [world.workspace.clone()];
+            let hidden = world.hidden();
+            let plan = Plan {
+                cwd: &world.workspace,
+                writable: &[],
+                readable: &readable,
+                hidden: &hidden,
+                home: None,
+                network: true,
+            };
+            if !kernel_can(&plan) {
+                return;
+            }
+            let read = command(&plan, "cat readme")
+                .unwrap()
+                .output()
+                .await
+                .unwrap();
+            assert!(read.status.success());
+            let write = command(&plan, "echo x > readme")
+                .unwrap()
+                .output()
+                .await
+                .unwrap();
+            assert!(!write.status.success());
+        }
 
-    #[tokio::test]
-    async fn a_hidden_path_under_a_system_folder_refuses_the_command() {
-        let world = world();
-        let writable = [world.workspace.clone()];
-        for hidden in [
-            PathBuf::from("/etc/imperium-passphrase"),
-            PathBuf::from("/opt/imperium/data"),
-            PathBuf::from("/usr/lib/imperium"),
-            world.home.join(".ssh/known_hosts"),
-        ] {
-            let hidden = [hidden];
+        #[tokio::test]
+        async fn without_landlock_the_command_is_refused_with_the_two_choices() {
+            let world = world();
+            let writable = [world.workspace.clone()];
             let plan = Plan {
                 cwd: &world.workspace,
                 writable: &writable,
                 readable: &[],
-                hidden: &hidden,
-                home: Some(&world.home),
+                hidden: &[],
+                home: None,
                 network: true,
             };
-            let error = command(&plan, "touch ran").unwrap_err().to_string();
-            assert!(error.contains("cannot hide a path"), "{hidden:?}: {error}");
+            let error = command_with(&plan, "touch ran", false)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("a host whose kernel has Landlock"),
+                "{error}"
+            );
+            assert!(error.contains("isolation.tier = \"policy\""), "{error}");
+            assert!(!world.workspace.join("ran").exists());
         }
-        assert!(!world.workspace.join("ran").exists());
-    }
 
-    #[tokio::test]
-    async fn a_read_only_session_cannot_write_its_folders() {
-        let world = world();
-        let readable = [world.workspace.clone()];
-        let hidden = world.hidden();
-        let plan = Plan {
-            cwd: &world.workspace,
-            writable: &[],
-            readable: &readable,
-            hidden: &hidden,
-            home: None,
-            network: true,
-        };
-        if !kernel_can(&plan) {
-            return;
-        }
-        let read = command(&plan, "cat readme")
-            .unwrap()
-            .output()
-            .await
-            .unwrap();
-        assert!(read.status.success());
-        let write = command(&plan, "echo x > readme")
-            .unwrap()
-            .output()
-            .await
-            .unwrap();
-        assert!(!write.status.success());
-    }
-
-    #[tokio::test]
-    async fn without_landlock_the_command_is_refused_with_the_two_choices() {
-        let world = world();
-        let writable = [world.workspace.clone()];
-        let plan = Plan {
-            cwd: &world.workspace,
-            writable: &writable,
-            readable: &[],
-            hidden: &[],
-            home: None,
-            network: true,
-        };
-        let error = command_with(&plan, "touch ran", false)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("a host whose kernel has Landlock"),
-            "{error}"
-        );
-        assert!(error.contains("isolation.tier = \"policy\""), "{error}");
-        assert!(!world.workspace.join("ran").exists());
-    }
-
-    #[tokio::test]
-    async fn tcp_connect_is_denied_without_a_network_where_the_kernel_can() {
-        let world = world();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let connect = format!("bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port}'");
-        let Some((ok, text)) = world.run(true, &connect).await else {
-            return;
-        };
-        assert!(ok, "the control connect should work: {text}");
-        let writable = [world.workspace.clone()];
-        let plan = Plan {
-            cwd: &world.workspace,
-            writable: &writable,
-            readable: &[],
-            hidden: &[],
-            home: None,
-            network: false,
-        };
-        match command(&plan, &connect) {
-            Ok(mut process) => {
-                let output = process.output().await.unwrap();
-                assert!(!output.status.success(), "the connect went through");
-            }
-            Err(error) => {
-                assert!(!landlock_required(), "{error}");
-                eprintln!("skipped (needs Landlock ABI 4): {error}");
-                assert!(error.to_string().contains("ABI 4"));
+        #[tokio::test]
+        async fn tcp_connect_is_denied_without_a_network_where_the_kernel_can() {
+            let world = world();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let connect = format!("bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port}'");
+            let Some((ok, text)) = world.run(true, &connect).await else {
+                return;
+            };
+            assert!(ok, "the control connect should work: {text}");
+            let writable = [world.workspace.clone()];
+            let plan = Plan {
+                cwd: &world.workspace,
+                writable: &writable,
+                readable: &[],
+                hidden: &[],
+                home: None,
+                network: false,
+            };
+            match command(&plan, &connect) {
+                Ok(mut process) => {
+                    let output = process.output().await.unwrap();
+                    assert!(!output.status.success(), "the connect went through");
+                }
+                Err(error) => {
+                    assert!(!landlock_required(), "{error}");
+                    eprintln!("skipped (needs Landlock ABI 4): {error}");
+                    assert!(error.to_string().contains("ABI 4"));
+                }
             }
         }
     }
