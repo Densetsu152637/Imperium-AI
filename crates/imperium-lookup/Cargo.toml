@@ -1,0 +1,25 @@
+[package]
+name = "imperium-lookup"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Offline reference lookup packs: the SQLite pack format, a confined read-only reader and result shaping"
+
+[features]
+# Tiny fixture packs (one dictionary, one API) for the tests of crates built on the reader.
+fixtures = []
+
+[dependencies]
+rusqlite = { version = "0.43.0", features = ["bundled", "hooks"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true
