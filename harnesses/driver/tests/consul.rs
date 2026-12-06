@@ -22,6 +22,7 @@ fn method_of(system: &str) -> &'static str {
         ("Copy out what can be re-checked", "reproduce"),
         ("Name the strongest alternative", "rivals"),
         ("given your earlier critique", "delta"),
+        ("has passed review", "improve"),
         ("careful assistant called by a program", "think"),
     ];
     table
@@ -267,4 +268,66 @@ fn the_critic_adapter_never_passes_an_incomplete_review() {
     let c = run("critic_plan", &[]).json();
     assert_eq!(c["pass"], false);
     assert!(c["summary"].as_str().unwrap().contains("Incomplete"), "{c}");
+}
+
+/// Ideas for the clean plan: four whole in-scope ones and a blank one, and an out-of-scope one and a
+/// blank one.
+const IDEAS: &str = r#"{"in_scope": [
+    {"change": "Time the restore test in step 1.", "benefit": "Shows the backup restores in time.",
+     "cost": "One timer.", "risk": "none", "check": "The restore time is logged."},
+    {"change": "Compare checksums as well as row counts in step 3.", "benefit": "Catches changed rows.",
+     "cost": "One query per table.", "risk": "Slow on large tables.", "check": "Checksums match."},
+    {"change": " ", "benefit": "Blank.", "cost": "", "risk": "", "check": "x"},
+    {"change": "Freeze writes during the copy.", "benefit": "No rows change mid-copy.",
+     "cost": "A short write outage.", "risk": "Users see errors.", "check": "No writes during the copy."},
+    {"change": "A fourth whole idea.", "benefit": "Would rank fourth.", "cost": "Small.",
+     "risk": "none", "check": "None."}],
+  "out_of_scope": ["Move the reports to a data warehouse.", "  "]}"#;
+
+#[test]
+fn the_improvement_pass_ranks_at_most_three_ideas_and_keeps_out_of_scope_ones_apart() {
+    let mut replies = clean_plan_replies();
+    replies.push(IDEAS);
+    let ran = run("improve_clean_plan", &replies);
+    let mut want = PLAN_ORDER.to_vec();
+    want.push("improve");
+    assert_eq!(order(&ran), want, "the defect methods run once, then one improvement pass");
+    let c = ran.json();
+    let ideas = c["improvements"].as_array().expect("improvements");
+    let ranks: Vec<i64> = ideas.iter().map(|i| i["rank"].as_i64().unwrap()).collect();
+    assert_eq!(ranks, [1, 2, 3], "at most three, ranked: {c}");
+    let changes: Vec<&str> = ideas.iter().map(|i| i["change"].as_str().unwrap()).collect();
+    assert_eq!(
+        changes,
+        [
+            "Time the restore test in step 1.",
+            "Compare checksums as well as row counts in step 3.",
+            "Freeze writes during the copy.",
+        ],
+        "a blank idea is dropped, best first"
+    );
+    for key in ["benefit", "cost", "risk", "check"] {
+        assert!(ideas[0][key].is_string(), "each idea has its {key}: {c}");
+    }
+    assert_eq!(c["out_of_scope"], serde_json::json!(["Move the reports to a data warehouse."]));
+    assert_eq!(c["verdict"], "accept", "improvements never change the verdict");
+    assert!(findings(&c).is_empty());
+}
+
+#[test]
+fn the_improvement_pass_runs_nothing_on_a_review_that_has_not_converged() {
+    let ran = run("improve_unconverged", &[]);
+    assert!(ran.systems.is_empty(), "no model call: {:?}", order(&ran));
+    let c = ran.json();
+    assert_eq!(c["verdict"], "revise");
+    assert_eq!(c["improvements"], serde_json::json!([]));
+    assert_eq!(c["out_of_scope"], serde_json::json!([]));
+    assert_eq!(findings(&c).len(), 1, "the review comes back as it was");
+}
+
+#[test]
+fn a_review_carries_no_improvements() {
+    let c = run("clean_plan", &clean_plan_replies()).json();
+    assert_eq!(c["improvements"], serde_json::json!([]));
+    assert_eq!(c["out_of_scope"], serde_json::json!([]));
 }
