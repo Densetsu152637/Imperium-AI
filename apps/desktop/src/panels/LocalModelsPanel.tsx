@@ -115,6 +115,15 @@ const callOf =
   (method, params) =>
     client.call(method, params);
 
+/**
+ * `callOf`, except that a save of model settings (`models.set_config`, the user's own call) goes
+ * through the app's own connection.
+ */
+const savingAsUser =
+  (client: DaemonClient): Call =>
+  <T,>(method: string, params?: unknown) =>
+    method === "models.set_config" ? callAsUser<T>(client, method, params) : client.call<T>(method, params);
+
 export function LocalModelsPanel({
   listing,
   onRefresh,
@@ -640,7 +649,7 @@ function ModelTable({
         globalOff={!localEnabled(listing)}
         onSwitch={(on) => {
           setError(null);
-          if (client) setModelEnabled(callOf(client), localSpec(row), on).then(onChanged, (failure) => setError(message(failure)));
+          if (client) setModelEnabled(savingAsUser(client), localSpec(row), on).then(onChanged, (failure) => setError(message(failure)));
         }}
         hidden={hidden}
         mark={markOf(marks, spec)}

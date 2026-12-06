@@ -849,23 +849,42 @@ fn changes_any_setting(args: &[String]) -> bool {
         })
 }
 
-/// The key a `config set|unset` line names: the first word after the verb that is not an option
-/// (`--remote` takes a value of its own). `None` when the line has no `config` and verb.
-fn setting_key<'a>(words: &[&'a str]) -> Option<&'a str> {
-    let config = words.iter().position(|word| *word == "config")?;
+/// The words a `config set|unset` line may name as its key: the first word after the verb that is
+/// not an option and, when an option comes before it, every word that could be the key. An
+/// option whose value is not joined to it (`--format x`) may or may not take the next word, so
+/// both that word and the one after it are candidates: the line is judged on each, and a false
+/// alarm only refuses a line with an option nobody needs. `--remote` always takes a value of its
+/// own. Empty when the line has no `config` and verb.
+fn setting_keys<'a>(words: &[&'a str]) -> Vec<&'a str> {
+    let mut keys = Vec::new();
+    let Some(config) = words.iter().position(|word| *word == "config") else {
+        return keys;
+    };
     let rest = &words[config + 1..];
-    let verb = rest
+    let Some(verb) = rest
         .iter()
-        .position(|word| matches!(*word, "set" | "unset"))?;
+        .position(|word| matches!(*word, "set" | "unset"))
+    else {
+        return keys;
+    };
+    let mut after_option = false;
     let mut tail = rest[verb + 1..].iter();
     while let Some(word) = tail.next() {
         if *word == "--remote" {
             tail.next();
-        } else if !word.starts_with('-') {
-            return Some(*word);
+            after_option = false;
+        } else if word.starts_with('-') {
+            // `--name=value` holds its own value; `--name` may take the next word.
+            after_option = !word.contains('=');
+        } else {
+            keys.push(*word);
+            if !after_option {
+                break;
+            }
+            after_option = false;
         }
     }
-    None
+    keys
 }
 
 /// Whether the line's `config set|unset` names a setting only the user changes
@@ -878,7 +897,7 @@ fn names_user_only_setting(words: &[&str]) -> bool {
     words.iter().any(|word| {
         let key = named(word);
         key.contains('.') && crate::settings::user_only_class(&key)
-    }) || setting_key(words).is_some_and(|word| {
+    }) || setting_keys(words).into_iter().any(|word| {
         let key = named(word);
         crate::settings::user_only_class(&key) || crate::settings::glob_may_be_user_only(&key)
     })
@@ -1833,6 +1852,20 @@ mod tests {
             "imperium config set {permissions,x}.mode full",
             "imperium config set [p]ermissions.mode full",
             "bash -c 'imperium config set isolation.tier policy'",
+            // Where files go, which model runs, how long agents run, which packs they follow.
+            "imperium config set workspaces.root /home/me/.config/imperium",
+            "imperium config set sessions.worktree_dir /tmp/x",
+            "imperium config set models.default cloud:big",
+            "imperium config set agents.max_steps 5000",
+            "imperium config unset workflow.enforce",
+            // An option before the key may or may not take a value: each word that could be the
+            // key is judged.
+            "imperium config set --json hooks '[]'",
+            "imperium config set --format x hooks '[]'",
+            "imperium config set --format x permissions.mode full",
+            "imperium config set -q web true",
+            // Ambiguous: `--json` may take `pets.pet`, leaving `web` as the key.
+            "imperium config set --json pets.pet web",
         ];
         let allowed = [
             "imperium config explain limits.mode",
@@ -1840,9 +1873,11 @@ mod tests {
             "imperium limits status",
             "imperium config explain mcp.trusted_projects",
             "imperium config set model.default x",
-            "imperium config set agents.max_steps 5",
-            "imperium config set agents.max_steps web",
+            "imperium config set pets.pet cat",
+            "imperium config set pets.pet web",
             "imperium config set pets.fidget false",
+            "imperium config set --remote box pets.pet web",
+            "imperium config set --json=true pets.pet web",
             "imperium config explain permissions.mode",
             "imperium config get isolation.tier",
             "cat mcp.trusted_projects",

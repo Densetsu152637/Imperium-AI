@@ -14,11 +14,10 @@
 /// The setting groups only the user changes. A root names the key itself and everything under
 /// it (`web` is `web` and `web.search`; `models.local` is `models.local.enabled`).
 ///
-/// `limits` and `hardware.ram_mb` are the user's too (they are in no [`AGENT_SETTABLE`] entry), but
-/// the floor only asks about an agent's change to them (it refuses `limits.mode`), so they are
-/// not roots here.
-///
-/// Mirrored in the desktop app's `userOnlySettings.ts` and `runtime_call.rs`.
+/// `limits.*` and `hardware.*` are user-only at the daemon (they are in no [`AGENT_SETTABLE`]
+/// entry, so `config.set` answers them only to the user's own process), but the floor asks about
+/// an agent's `imperium config set` of them rather than refusing it (except `limits.mode`, which
+/// it refuses), so they are not roots here.
 pub const USER_ONLY_ROOTS: &[&str] = &[
     "permissions",
     "isolation",
@@ -30,8 +29,8 @@ pub const USER_ONLY_ROOTS: &[&str] = &[
     "runtime",
     "models.local",
     "github.session_gh",
-    "github.autofix.push",
-    "github.autofix.comment",
+    // Auto-fix runs agents unattended on the user's pull requests, with a model and a budget.
+    "github.autofix",
     "github.automerge.allowed",
     "github.token_source",
     "daemon",
@@ -45,66 +44,69 @@ pub const USER_ONLY_ROOTS: &[&str] = &[
     // A binary the voice service launches, and its arguments.
     "voice.local.binary",
     "voice.local.extra_args",
-];
-
-/// Every setting an agent may change, and no other. Checked by a test in `imperium-core`
-/// against the daemon's settings table, so a key cannot be in neither list.
-pub const AGENT_SETTABLE: &[&str] = &[
-    "agents.max_steps",
-    "agents.resume_days",
-    "sessions.worktree_dir",
+    // What the voice service and the image backend fetch or call.
+    "voice.local.model_repo",
+    "voice.local.model_file",
+    "voice.local.download",
+    "media.image.comfyui_url",
+    "media.image.endpoint",
+    "media.image.workflow",
+    // Where files are kept and moved to: an agent must not point them at the configuration.
     "workspaces.root",
-    "models.default",
+    "sessions.worktree_dir",
+    "sessions.checkpoints",
     "models.folders",
     "models.download_dir",
-    "models.effort",
-    "models.suggest_downloads",
-    "models.list_models",
+    // Which model runs, and so which provider is sent the work and paid.
+    "models.default",
     "routing.prefer",
-    "routing.builtin_cpu_lane",
-    "routing.max_queue_wait_s",
-    "routing.long_context_tokens",
-    "routing.escalation_attempts",
     "routing.knowledge_model",
-    "knowledge.enabled",
+    "attachments.describe_with",
+    "memory.embedding_model",
+    // What agents remember across sessions and environments, and what they search.
+    "memory.write",
+    "memory.session_search_scope",
+    // The workflow packs agents follow, and whether they are enforced.
+    "workflow",
+    // How long and how widely agents run.
+    "agents.max_steps",
     "knowledge.max_per_session",
     "knowledge.parallel_answers",
     "knowledge.answer_max_steps",
     "knowledge.max_questions_per_turn",
     "knowledge.answer_reserve",
-    "knowledge.stale_threshold",
     "knowledge.default_timeout_s",
+    // When a stopped session starts again by itself.
+    "resume",
+];
+
+/// Every setting an agent may change, and no other. Checked by a test in `imperium-core`
+/// against the daemon's settings table, so a key cannot be in neither list.
+///
+/// Mirrored in the desktop app's `userOnlySettings.ts` and `runtime_call.rs`, which treat every
+/// other key as the user's; a test in `runtime_call.rs` keeps the three lists the same.
+pub const AGENT_SETTABLE: &[&str] = &[
+    "agents.resume_days",
+    "models.effort",
+    "models.suggest_downloads",
+    "models.list_models",
+    "routing.builtin_cpu_lane",
+    "routing.max_queue_wait_s",
+    "routing.long_context_tokens",
+    "routing.escalation_attempts",
+    "knowledge.enabled",
+    "knowledge.stale_threshold",
     "memory.enabled",
-    "memory.write.global",
-    "memory.write.environment",
     "memory.recall",
     "memory.max_index_tokens",
     "memory.max_recall_tokens",
     "memory.session_search",
-    "memory.session_search_scope",
-    "memory.embedding_model",
     "policy.personality",
-    "workflow.enabled",
-    "workflow.packs",
-    "workflow.default_pack",
-    "workflow.enforce",
-    "github.autofix.enabled",
-    "github.autofix.max_attempts_per_pr",
     "github.automerge.default_method",
-    "github.autofix.poll_s",
-    "github.autofix.responders",
-    "github.autofix.model",
-    "github.autofix.budget_usd_per_day",
     "media.image.backend",
-    "media.image.endpoint",
     "media.image.model",
-    "media.image.comfyui_url",
-    "media.image.workflow",
     "voice.transcription",
     "voice.local.model",
-    "voice.local.download",
-    "voice.local.model_repo",
-    "voice.local.model_file",
     "voice.local.gpu",
     "voice.local.threads",
     "voice.local.language",
@@ -116,17 +118,11 @@ pub const AGENT_SETTABLE: &[&str] = &[
     "pets.folders",
     "pets.sleep_after_minutes",
     "pets.fidget",
-    "resume.mode",
-    "resume.at_time",
-    "resume.retry_every_minutes",
-    "resume.max_wait_hours",
     "context.auto_compact_at",
     "sessions.auto_archive_after_days",
     "sessions.auto_archive_on_pr_close",
     "sessions.agent_state_keep",
-    "sessions.checkpoints",
     "attachments.describe",
-    "attachments.describe_with",
     "attachments.describe_max_tokens",
     "attachments.describe_timeout_s",
     "attachments.describe_max_images",
@@ -211,13 +207,13 @@ mod tests {
     fn an_unlisted_key_is_the_users() {
         for key in [
             "something.new",
-            "agents.max_steps ",
-            " agents.max_steps",
-            "Agents.max_steps",
-            "AGENTS.MAX_STEPS",
-            "agents.max_steps\u{0}",
-            "agents.max_steps.x",
-            "agents",
+            "pets.fidget ",
+            " pets.fidget",
+            "Pets.fidget",
+            "PETS.FIDGET",
+            "pets.fidget\u{0}",
+            "pets.fidget.x",
+            "pets",
             "",
             ".",
             "models",
@@ -230,16 +226,75 @@ mod tests {
     #[test]
     fn named_keys_are_the_agents() {
         for key in [
-            "agents.max_steps",
-            "models.default",
-            "models.effort",
             "pets.fidget",
+            "models.effort",
             "github.automerge.default_method",
             "policy.personality",
-            "workspaces.root",
+            "context.auto_compact_at",
         ] {
             assert!(agent_settable(key), "{key}");
             assert!(!user_only(key), "{key}");
+        }
+    }
+
+    /// Where files are kept, what the daemon fetches or calls, which model runs, what an agent may
+    /// remember or run unattended, and how long it may run are the user's.
+    #[test]
+    fn places_models_memory_and_unattended_work_are_the_users() {
+        for key in [
+            "workspaces.root",
+            "sessions.worktree_dir",
+            "sessions.checkpoints",
+            "models.default",
+            "models.folders",
+            "models.download_dir",
+            "routing.prefer",
+            "routing.knowledge_model",
+            "attachments.describe_with",
+            "memory.embedding_model",
+            "memory.write.global",
+            "memory.write.environment",
+            "memory.session_search_scope",
+            "workflow.enforce",
+            "workflow.enabled",
+            "workflow.packs",
+            "workflow.default_pack",
+            "github.autofix.enabled",
+            "github.autofix.responders",
+            "github.autofix.max_attempts_per_pr",
+            "github.autofix.poll_s",
+            "github.autofix.budget_usd_per_day",
+            "github.autofix.model",
+            "agents.max_steps",
+            "knowledge.max_per_session",
+            "knowledge.parallel_answers",
+            "knowledge.answer_max_steps",
+            "knowledge.max_questions_per_turn",
+            "knowledge.answer_reserve",
+            "knowledge.default_timeout_s",
+            "media.image.comfyui_url",
+            "media.image.endpoint",
+            "media.image.workflow",
+            "voice.local.model_repo",
+            "voice.local.model_file",
+            "voice.local.download",
+            "resume.mode",
+            "resume.at_time",
+            "resume.retry_every_minutes",
+            "resume.max_wait_hours",
+        ] {
+            assert!(user_only_class(key), "{key}");
+            assert!(user_only(key), "{key}");
+            assert!(!agent_settable(key), "{key}");
+        }
+        // A root is not a prefix of a longer word: the agents' keys beside one stay theirs.
+        for key in [
+            "memory.session_search",
+            "knowledge.enabled",
+            "agents.resume_days",
+        ] {
+            assert!(!user_only_class(key), "{key}");
+            assert!(agent_settable(key), "{key}");
         }
     }
 
@@ -270,10 +325,13 @@ mod tests {
             "mcp.*",
             "Web.*",
             "runtime.llamacpp.*",
+            "agents.*",
+            "work*",
+            "models.d*",
         ] {
             assert!(glob_may_be_user_only(key), "{key}");
         }
-        for key in ["agents.*", "pets.f*", "agents.max_steps", "sessions.auto_*"] {
+        for key in ["pets.*", "pets.f*", "pets.fidget", "sessions.auto_*"] {
             assert!(!glob_may_be_user_only(key), "{key}");
         }
     }

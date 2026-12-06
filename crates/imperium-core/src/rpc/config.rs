@@ -68,6 +68,19 @@ pub(super) fn terminal_setting_verdict(
 }
 
 impl Connection {
+    /// The gate of a setting only the user changes (`imperium_policy::settings::user_only`):
+    /// [`Self::user_only_widening`], refused with `USER_ONLY_SETTING` (`-32013`) so a client can
+    /// tell it from a missing scope. Also the gate of `workspaces.move` and of
+    /// `models.set_config`, which change such settings by other names. `what` finishes "only a
+    /// process of your own on the local socket may ...".
+    pub(super) fn user_only_setting_gate(&self, what: &str) -> Result<(), ErrorObject> {
+        self.user_only_widening(false, what)
+            .map_err(|refused| ErrorObject {
+                code: codes::USER_ONLY_SETTING,
+                ..refused
+            })
+    }
+
     /// Whether this connection may change the `terminal` settings (see
     /// [`terminal_setting_verdict`]).
     fn terminal_setting_admitted(&self) -> Result<(), ErrorObject> {
@@ -123,10 +136,14 @@ impl Connection {
                     Ok(self.state.workspaces_where())
                 })
             }
+            // Moving the working folders is `config.set` of `workspaces.root` by another name:
+            // the user's own call (see [`Connection::user_only_setting_gate`]).
             WorkspacesMove::NAME => {
+                let admitted = self.user_only_setting_gate("move the working folders");
                 call_later::<WorkspacesMove, _>(c.params.take(), c.later, |params| {
                     let state = Arc::clone(&self.state);
                     async move {
+                        admitted?;
                         tokio::task::spawn_blocking(move || state.move_workspaces(&params.path))
                             .await
                             .map_err(|error| refused(error.to_string()))?
@@ -142,7 +159,8 @@ impl Connection {
             }),
             // Changing the working folders' place can move a lot of files: it runs off the
             // connection, so progress notifications go out while it works and other calls are
-            // answered meanwhile.
+            // answered meanwhile. It is a user-only setting like any other (an agent could point
+            // the folders at the configuration), so the gate is the same.
             ConfigSet::NAME
                 if c.params
                     .as_ref()
@@ -150,9 +168,14 @@ impl Connection {
                     .and_then(Value::as_str)
                     == Some(crate::state::WORKSPACES_ROOT_SETTING) =>
             {
+                let admitted = self.user_only_setting_gate(&format!(
+                    "change {}",
+                    crate::state::WORKSPACES_ROOT_SETTING
+                ));
                 call_later::<ConfigSet, _>(c.params.take(), c.later, |params| {
                     let state = Arc::clone(&self.state);
                     async move {
+                        admitted?;
                         tokio::task::spawn_blocking(move || crate::config::set(&state, params))
                             .await
                             .map_err(|error| refused(error.to_string()))?
@@ -207,11 +230,7 @@ impl Connection {
                 // closed): refused with its own error code, for a client to tell it from a
                 // missing scope.
                 if imperium_policy::settings::user_only(&params.key) {
-                    self.user_only_widening(false, &format!("change {}", params.key))
-                        .map_err(|refused| ErrorObject {
-                            code: codes::USER_ONLY_SETTING,
-                            ..refused
-                        })?;
+                    self.user_only_setting_gate(&format!("change {}", params.key))?;
                 }
                 let key = params.key.clone();
                 let done = crate::config::set(&self.state, params)?;

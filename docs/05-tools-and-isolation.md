@@ -1254,23 +1254,63 @@ the class nor that list.
 
 - **The class:** every key under `permissions.*`, `isolation.*`, `hooks`, `mcp.*`, `extensions.*`,
   `web.*`, `browser.*`, `runtime.*`, `models.local.*`, `daemon.*`, `phone.*`, `api.*`,
-  `terminal.*`, `harness.*`, `ratio.*`, `limits.*`, `hardware.*`, `secrets.*` and the repository
-  trust records, plus `github.session_gh`, `github.autofix.push`, `github.autofix.comment`,
-  `github.automerge.allowed`, `github.token_source`, `voice.local.binary` and
-  `voice.local.extra_args`.
+  `terminal.*`, `harness.*`, `ratio.*`, `secrets.*`, `github.autofix.*`, `workflow.*`,
+  `memory.write.*`, `resume.*` and the repository trust records, plus `github.session_gh`,
+  `github.automerge.allowed`, `github.token_source`; where files are kept (`workspaces.root`,
+  `sessions.worktree_dir`, `sessions.checkpoints`, `models.folders`, `models.download_dir`);
+  which model runs (`models.default`, `routing.prefer`, `routing.knowledge_model`,
+  `attachments.describe_with`, `memory.embedding_model`); how long and how widely agents run
+  (`agents.max_steps` and the `knowledge.*` caps: `max_per_session`, `parallel_answers`,
+  `answer_max_steps`, `max_questions_per_turn`, `answer_reserve`, `default_timeout_s`);
+  `memory.session_search_scope`; and what the voice and image services launch, fetch or call
+  (`voice.local.binary`, `extra_args`, `model_repo`, `model_file`, `download`;
+  `media.image.comfyui_url`, `endpoint`, `workflow`).
+- **`limits.*` and `hardware.*`** are user-only at the daemon; the floor asks. `config.set` of
+  them is answered only to the user's own process, as for the class, but an agent's
+  `imperium config set` of one is asked about rather than refused (except `limits.mode`, which is
+  refused), and an `IMPERIUM_LIMITS__*` variable or `IMPERIUM_HARDWARE__RAM_MB` may only lower a
+  cap.
+- **What agents may set** is short: display preferences (`pets.*`), the reasoning effort, the
+  routing and context thresholds, the knowledge and memory switches and their token budgets, the
+  personality, the auto-merge method, the voice and image model choices, the archive and
+  attachment-description limits. The desktop app keeps a copy of the list (`userOnlySettings.ts`
+  and `runtime_call.rs`) and sends every other key through its own connection; a test keeps the
+  three copies the same.
 - **`config.set` and `config.unset`** (a `null` value) of a `user_only` key are answered only to
   the user's own process on the local socket: the desktop app through its own connection, or
   `imperium config set` run by the user. From the MCP bridge, a harness client, an agent's
   command, a paired phone or a client over TCP the daemon answers `-32013`
-  (`USER_ONLY_SETTING`). The older gates (permissions, isolation, phone, API, runtime) keep their
-  codes (`-32005`, `-32602`). On a server the callers cannot be told apart (see
+  (`USER_ONLY_SETTING`), the runtime binary keys and `mcp.trusted_projects` included. The older
+  gates of the permissions, isolation, phone, API and terminal settings answer first with
+  `-32005` (`FORBIDDEN`). On a server the callers cannot be told apart (see
   [server mode](02-architecture.md#server-mode-implemented)).
+- **The same settings by other names:** `workspaces.move` (which is `config.set` of
+  `workspaces.root`) and `models.set_config` (saved model settings: hidden and switched-off
+  models, a row's endpoint, context and launch settings) take the same gate and answer `-32013`;
+  a `models.set_config` dry run saves nothing and stays open. **Model cards are the exception:**
+  an agent writes what a model is good at with its `set_model_card` tool, which asks as the
+  rules say, is recorded, and is undone with `config.undo`; it does not go through
+  `models.set_config`.
+- **The working folders** never go inside, or around, Imperium's configuration or data folder:
+  commands may write in the working folders where the folders around them are guarded, so
+  `workspaces.root` (and `workspaces.move`) refuses such a place for anyone, the default
+  `<data>/workspaces` excepted. Compared as written and as resolved on disk. A root written into
+  `config.toml` by hand that is such a place is not used: the folders stay where they were, with
+  a warning.
+- **Inherited variables:** a daemon (or CLI) started by a command an agent ran carries the spawn
+  mark (`IMPERIUM_SPAWNED_BY_DAEMON`) and so whatever `IMPERIUM_*` variables the agent set. Such a
+  process ignores a variable for a `user_only` key (`IMPERIUM_PERMISSIONS__MODE`,
+  `IMPERIUM_DAEMON__SERVER`, ...) and names it among the configuration warnings; variables for
+  the agents' settings, and the caps a variable can only lower, still apply.
 - **An agent's shell:** the floor refuses (it does not ask, in any mode, `bypassPermissions`
   included) an `imperium config set|unset` of a key of the class, and asks every time for the
   same of any other key. It reads the line as the rest of the floor does (quotes and escapes
   removed, `{a,b}` lists and globs expanded, `--remote x` between the words, a quoted program
   path with spaces as one word), and a line whose `imperium` arguments it cannot read, or
-  `xargs imperium`, asks.
+  `xargs imperium`, asks. An option before the key (`--format x hooks ...`) may or may not take a
+  value, so every word that could be the key is judged, and a false alarm refuses. A command line
+  that names `config.toml` or `models.toml` by its path (a shell redirect into it) asks every
+  time.
 - **The limit:** in the `policy` tier a command runs with the user's rights, so it can write
   `config.toml` from the shell or call the daemon with the token in the endpoint file; the floor
   is a best effort there. The `os` tier hides the endpoint file and socket and makes the

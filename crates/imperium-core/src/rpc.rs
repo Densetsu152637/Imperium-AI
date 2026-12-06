@@ -2198,8 +2198,19 @@ mod tests {
             (20, "daemon.port"),
             (21, "something.new"),
             // Spelt another way, a key is not the one an agent may set.
-            (22, "Agents.max_steps"),
-            (23, "agents.max_steps "),
+            (22, "Pets.fidget"),
+            (23, "pets.fidget "),
+            // Where files go, which model runs, what agents remember and run unattended.
+            (24, "sessions.worktree_dir"),
+            (25, "models.default"),
+            (26, "models.folders"),
+            (27, "routing.prefer"),
+            (28, "memory.write.global"),
+            (29, "workflow.enforce"),
+            (30, "github.autofix.enabled"),
+            (31, "agents.max_steps"),
+            (32, "resume.mode"),
+            (33, "media.image.endpoint"),
         ] {
             let refused = connection.handle_text(&request(
                 id,
@@ -2213,13 +2224,13 @@ mod tests {
             );
         }
         assert!(!paths.user_config_file().exists());
-        // A setting named as one an agent may set is not held back.
+        // A setting named as one an agent may set (a display preference) is not held back.
         let set = result(connection.handle_text(&request(
             8,
             ConfigSet::NAME,
-            json!({"key": "agents.max_steps", "value": 60}),
+            json!({"key": "pets.fidget", "value": false}),
         )));
-        assert_eq!(set["entry"]["value"], 60);
+        assert_eq!(set["entry"]["value"], false);
     }
 
     /// Whether the immediate reply is the refusal of a call only the user's own process may make.
@@ -2280,19 +2291,27 @@ mod tests {
                 }),
             )
         };
-        assert!(refused_as_not_the_users(
-            &connection.handle_text(&save(3, false))
-        ));
-        // A dry run saves nothing, and settings without `extra_args` are not held back.
+        let saved = connection.handle_text(&save(3, false));
+        assert!(refused_as_not_the_users(&saved));
+        assert_eq!(error_code(&saved), Some(codes::USER_ONLY_SETTING));
+        // A dry run saves nothing and is not held back.
         assert!(!refused_as_not_the_users(
             &connection.handle_text(&save(4, true))
         ));
+        // Every other saved model setting is the user's too (the gate of every user-only
+        // setting), dry runs aside.
         let plain = connection.handle_text(&request(
             5,
             ModelSetConfig::NAME,
             json!({"local": [], "table": [], "hidden": ["a:b"]}),
         ));
-        assert!(!refused_as_not_the_users(&plain));
+        assert_eq!(error_code(&plain), Some(codes::USER_ONLY_SETTING));
+        let dry = connection.handle_text(&request(
+            6,
+            ModelSetConfig::NAME,
+            json!({"local": [], "table": [], "hidden": ["a:b"], "dry_run": true}),
+        ));
+        assert_ne!(error_code(&dry), Some(codes::USER_ONLY_SETTING));
     }
 
     #[tokio::test]

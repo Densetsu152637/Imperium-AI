@@ -158,7 +158,7 @@ import { useLaunchFocus, useWindows } from "./shared/useWindows";
 import { Badge } from "./components/Badge";
 import { IconButton } from "./components/IconButton";
 import { Menu } from "./components/Menu";
-import { attachDaemon, turnCallerFor, userCaller, widensRules, withAttachedDaemon } from "./daemon/userCall";
+import { attachDaemon, callAsUser, turnCallerFor, userCaller, widensRules, withAttachedDaemon } from "./daemon/userCall";
 
 let migrating: Promise<EnvironmentInfo[]> | null = null;
 
@@ -593,7 +593,8 @@ export function App() {
       .then((config) => {
         if (!live || [...(config.hidden ?? [])].sort().join("\n") === hiddenKey) return;
         const params: ModelSetConfigParams = { local: [], table: [], hidden, disabled: null, dry_run: false };
-        return client.call("models.set_config", params);
+        // Saved model settings are the user's own: the app's own connection.
+        return callAsUser(client, "models.set_config", params);
       })
       .catch(() => {});
     return () => {

@@ -45,7 +45,7 @@ impl Connection {
                 match self.peer {
                     None => call::<ModelSetConfig>(c.params.take(), |_: ModelSetConfigParams| {
                         Err(ErrorObject::new(
-                            codes::INVALID_PARAMS,
+                            codes::USER_ONLY_SETTING,
                             super::config::USER_ONLY,
                         ))
                     }),
@@ -60,7 +60,7 @@ impl Connection {
                                     .await
                                 {
                                     return Err(ErrorObject::new(
-                                        codes::INVALID_PARAMS,
+                                        codes::USER_ONLY_SETTING,
                                         super::config::USER_ONLY,
                                     ));
                                 }
@@ -78,8 +78,17 @@ impl Connection {
                     ),
                 }
             }
+            // Every other saved model setting is the user's too: the model a session runs on
+            // and what it may use (`hidden`, `disabled`, a row's endpoint, context and launch
+            // settings) are what `models.*` settings say, which only the user changes. A dry run
+            // saves nothing and stays open. Model cards are the exception: an agent writes them
+            // with its `set_model_card` tool (recorded, and undone with `config.undo`), which does
+            // not come through here.
             ModelSetConfig::NAME => {
                 call::<ModelSetConfig>(c.params.take(), |params: ModelSetConfigParams| {
+                    if !params.dry_run {
+                        self.user_only_setting_gate("save model settings")?;
+                    }
                     crate::model_config::set_config(&self.state, params)
                         .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
                 })

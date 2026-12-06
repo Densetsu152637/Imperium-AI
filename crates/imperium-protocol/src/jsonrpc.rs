@@ -161,8 +161,9 @@ pub mod codes {
     pub const UNAVAILABLE_ON_SERVER: i32 = -32010;
     /// `config.set` or `config.unset` of a setting only the user changes (see the settings table's
     /// `user_only` class), from a caller that is not the user's own process: an MCP bridge, a
-    /// harness client, an agent's command, a phone or a client over TCP. `-32011` and `-32012`
-    /// are kept for other changes.
+    /// harness client, an agent's command, a phone or a client over TCP; also `workspaces.move`
+    /// and a `models.set_config` that saves, which change such settings by other names.
+    /// `-32011` and `-32012` are kept for other changes.
     pub const USER_ONLY_SETTING: i32 = -32013;
 }
 

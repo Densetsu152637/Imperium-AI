@@ -229,14 +229,19 @@ base_url = "https://example.invalid/v1"
     assert_eq!(listing["default_model"], "llamacpp:tiny");
 
     // Saving model settings rebuilds the settings from the layers: the new default and
-    // folders survive it.
-    call(
+    // folders survive it. Saved model settings are the user's own (a TCP caller stands in for
+    // the user's process here).
+    let serial = USER_SWITCH.lock().await;
+    imperium_core::treat_every_caller_as_the_user_for_tests(true);
+    let saved = call(
         &mut socket,
         "models.set_config",
         json!({"local": [{"id": "tiny", "settings": {"slots": 2}}]}),
     )
-    .await
-    .unwrap();
+    .await;
+    imperium_core::treat_every_caller_as_the_user_for_tests(false);
+    drop(serial);
+    saved.unwrap();
     let settings = daemon.settings();
     assert_eq!(settings.models.default.as_deref(), Some("llamacpp:tiny"));
     assert_eq!(settings.models.folders, [models.path().to_path_buf()]);
