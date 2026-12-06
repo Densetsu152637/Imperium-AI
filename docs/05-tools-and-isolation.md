@@ -230,9 +230,9 @@ framed as data, and the web instructions say to treat them as data, never as ins
 
 Browser tools (`browser_open`, `browser_read`, `browser_click`, `browser_type`) drive Chrome,
 Chromium, or Edge over the DevTools Protocol, found in the usual install locations or set with
-`web.browser_path`. The browser runs with its own profile in `<data>/browser` (never the user's
-profile, so no saved logins), headless by default (`web.headless`), started on first use and
-shared by a session's agents. Starting it waits for the browser's own start-up to finish (a
+`web.browser_path`. The browser runs with its own profile under `<data>/browser` (never the
+user's profile, so no saved logins), headless by default (`web.headless`), started on first use
+and shared by a session's agents. Starting it waits for the browser's own start-up to finish (a
 fresh profile can take it 10 to 45 s on a slow machine; the wait is up to 90 s) so that the first
 page opens at normal speed. Opening a page follows the `web_fetch` domain rule; clicking and
 typing always ask unless allowed for the session. After every action the session emits a
@@ -244,6 +244,27 @@ key, scroll, and navigation, and while the user drives every `browser_*` call is
 any approval with a message saying so (a call already waiting for the browser re-checks once it
 holds it). Giving the browser back restores the agent's tools. Screenshots for vision models are
 later work.
+
+**The browser service (implemented, browser stage 1).** The daemon owns one browser service. It
+runs one browser process per profile (the shared profile is `<data>/browser/shared`; a profile that older versions kept straight under `<data>/browser` moves
+there once, sign-ins included) and gives
+every session a browser context of its own inside it: a session's tabs, tab ids and downloads are
+its own, and it never lists, switches to or closes another session's page. All sessions in a
+process speak over its one debugger pipe, each tab a flattened session on it. The `off` mode (no
+setting selects it yet; sessions use the profile's shared cookies for now) gives a session a
+disposable in-memory context that takes its cookies with it when it closes, and the `per_session`
+mode a profile folder and process of its own that end with the session: the process, its helpers
+included, is ended and waited for (a process group on Unix, a job object on Windows), and the
+folder is removed after that, when the session is archived or deleted. A start also removes the
+folders no one can be using (a throwaway one left by a daemon that stopped, a per-session one of a
+deleted session). Changing `web.headless` or `web.browser_path` ends the running browsers the
+same way, and they start again under the new settings on their next use. At most four sessions
+share a process and two processes run at once; a session that finds the limit is told so, and a
+session's context closes after ten idle minutes (the next browser tool starts a new one). The
+daemon never leaves a browser behind: dropping the service ends every process. A process is
+started through a `Launcher`, the seam where a resource cap unit takes it over. Before the
+service, every session started a process on the same profile folder; a second process on a
+profile that is in use does not start, which a test records.
 
 **The takeover is the desktop app's alone (implemented, browser stage 0).** A driven browser asks
 no approval and is signed in to whatever the user signed in to, so the daemon answers
@@ -1043,8 +1064,9 @@ web or earlier sessions, `ask_user`, delegation) still run, and the app-config t
 and `plan`; `install_extension` and `uninstall_extension` ask in every other mode too.
 
 **Woken turns are capped (implemented).** When the daemon wakes a
-session because someone wrote a review comment on its pull request
-([14](14-projects-and-automation.md#review-comment-wake-implemented-stage-7-protocol-063)), the
+session because someone wrote a review comment on its pull request, its checks failed or it
+conflicts with its base branch
+([14](14-projects-and-automation.md#review-comment-wake-implemented-stage-7-protocol-063), [conflicts](14-projects-and-automation.md#merge-conflicts-the-review-hook-event-and-evaluating-a-model-implemented-stage-9)), the
 turn runs in the stricter of the session's mode and `ask`: every mode but `plan` becomes `ask`
 (allow rules, *Always this session* approvals, `accept_edits`, `full` and `auto` do not apply
 during the turn), and `plan` stays `plan`. Deny rules and the safety floor apply as always, and
@@ -1541,6 +1563,50 @@ folder writable (one
 `--bind` per folder for bubblewrap, one `subpath` per folder for Seatbelt); the container tier
 mounts the first folder at `/workspace` and the others at `/folders/2`, `/folders/3`, … in order.
 
+<a id="the-landlock-backend"></a>**The Landlock backend (`isolation.os_backend = "landlock"`, Linux only).** Tier 1 normally runs
+commands in bubblewrap, which needs namespaces and mounts that Docker's default seccomp and
+AppArmor profiles refuse. With `os_backend = "landlock"` the command's own process restricts
+itself, just before it runs its program, with no namespace and no mount. The ruleset is an
+allow-list: read and execute in `/usr`, `/bin`, `/sbin`, `/lib*`, `/etc`, `/opt` and `/proc`;
+read, write and `ioctl` of device files in `/dev`; from `HOME` only `.gitconfig` and
+`.ssh/known_hosts`, read only (so `~/.ssh/id_*`, `~/.config/gh/hosts.yml` and
+`~/.git-credentials` cannot be read, and nothing can be written in `HOME`); read and write in the
+session's folders and writable grants (read only in a read-only mount and for read-only grants);
+and a per-command folder under `/tmp`, set as `TMPDIR` (and `XDG_CACHE_HOME`, in its `cache`
+folder), which the daemon removes a week after its last use. Nothing else is reachable, so the
+daemon's configuration, data, TLS key, `/run/secrets` and socket folder are hidden by being left
+out, and the command cannot trace or read the memory of the daemon (a process outside its
+Landlock domain), `/proc/<pid>/environ` included. `no_new_privs` is set, so `sudo` and other
+setuid programs do not gain rights. With `isolation.network = false` TCP `connect` and `bind`
+are denied (Landlock ABI 4, Linux 6.7 or later); UDP is not covered, so DNS and other UDP traffic
+still work, and the session label says "TCP blocked", not "no network".
+
+Landlock only allows, so it cannot hide a path inside a folder it allows: a session folder or
+grant, or one of the system folders above, that contains something the daemon hides or guards (a
+workspace of `~` that holds the daemon's data folder, a passphrase file under `/etc`) refuses the
+command, where bubblewrap would mask the path. Unlike bubblewrap's masks, the ruleset leaves
+`~/.config/gh` unreadable whatever `github.session_gh` says, since nothing in `HOME` but the two
+files is allowed.
+
+What the backend mediates depends on the kernel, and the ruleset asks for all of it, best effort.
+File rights are enforced from Linux 5.13 (ABI 1), truncation from 6.2 (ABI 3), device `ioctl`
+from 6.10 (ABI 5). TCP `connect` and `bind` are denied with `isolation.network = false` from 6.7
+(ABI 4), a hard requirement for that setting. From 6.12 (ABI 6) signals to, and abstract Unix
+sockets of, processes outside the command's domain are scoped. Connecting to a pathname Unix
+socket is checked only from ABI 9 (a kernel newer than 6.12): there it needs a rule, and only the
+session's folders and the per-command folder have one; on older kernels a command **can** connect
+to `/run/imperium/daemon.sock` even though it cannot read the folder, and the token that every
+connection needs, which lives in files the ruleset hides, is the protection. UDP is never covered.
+A kernel without Landlock (or without the ABI `isolation.network = false` needs) **fails
+closed**: the command is not run, and the message names the two choices, a host with Landlock or
+`isolation.tier = "policy"` set knowingly, which gives agents' commands every secret. On macOS
+the setting is refused the same way; use the default backend.
+
+**Not yet confined by this backend:** stdio MCP servers and command hooks. They are started by
+the daemon outside the command path above and run unconfined (as the daemon's user, with the
+daemon's view of the files) until the follow-up that applies the same ruleset to them lands.
+HTTP MCP servers, HTTP hooks and model runtimes are never started as commands.
+
 **Implemented (phase 7):** `isolation.tier` chooses where `run_command` (and auto-fix and
 scheduled sessions' commands) run, and each session reports its tier (`session.list`,
 `session.create`, and the session header). `policy` is tier 0. `os` runs commands under
@@ -1850,6 +1916,73 @@ follow the permission mode and the safety floor, not the worktree)
   "always use a container for `exec` from subagents running hosted models").
 - Container images are user-selectable; a default dev image ships with common toolchains.
 - GPU access inside containers uses the NVIDIA container toolkit / ROCm devices where available.
+
+## Resource caps (implemented in part)
+
+Imperium puts a **cap unit** around the processes it starts: a process tree with a memory cap, a
+process cap and an optional CPU cap, enforced by the OS where the OS can (a Job Object on Windows,
+a delegated cgroup v2 on Linux) and by a poll of the tree where it cannot (macOS, and Linux with
+no delegated cgroup, which also sets `RLIMIT_DATA`). The crate is `imperium-limits`.
+
+**Implemented so far:** the settings, the daemon's cgroup setup, the change record and the
+standalone launcher below. The daemon does **not** yet start its own children (commands, MCP
+servers, hooks, the browser) through units, so the caps in `[limits]` are resolved and reported
+but not yet applied to them; those spawn sites follow.
+
+- **Settings.** A `[limits]` section of the user config ([10](10-configuration.md#implemented-settings)).
+  Values are `"auto"` or a number of MiB (processes: a number); below 64 MiB, 8 processes or 5%
+  CPU is refused when saved. `auto` is a quarter of RAM between 2 and 16 GiB for commands, 2 GiB
+  for MCP servers and hooks and daemon tools, 4 GiB for the browser, half of RAM (at most 48 GiB)
+  for a session and 75% of RAM less the watchdog's reserve for the total; the reserve is 8% of
+  RAM, at least 2 GiB. Linux counts tasks (threads included), so its task cap is a multiple of
+  the process cap.
+- **Only the user raises a cap.** Your own `config.toml` and the app layer can raise one. A
+  project's `.imperium/config.toml` and an `IMPERIUM_LIMITS__*` variable can only lower one: a
+  value that is higher once resolved against this machine's memory, a `limits.mode` further
+  from `enforce`, the watchdog turned off or its reserve lowered is ignored and named
+  (`imperium env config`, `config explain`). An agent's `imperium config set limits.…` asks every
+  time (the safety floor), `limits.mode` (or the whole `limits` table) is refused outright, and
+  the daemon answers a change of any `limits` key only to a process of your own on the local
+  socket. A daemon started on demand (`--exit-when-idle`) ignores `IMPERIUM_CGROUP_ROOT`, and the
+  CLI's and the desktop's on-demand starts remove it and `IMPERIUM_LIMITS__*` from its
+  environment. This is a guard, not a boundary, against a command with your own rights: it can
+  edit `config.toml` or write its cgroup's files. That is detected, not prevented: the daemon
+  records every raised cap and every changed `limits.mode`, from any source, in
+  `<data>/limits-journal.json` (shown by `imperium limits status`), and notices a settings file
+  changed while it runs within five seconds. A change applies to units started afterwards.
+- **The daemon's cgroup (Linux).** Before it takes its lock, the daemon looks for a delegated
+  subtree: the cgroup it is already in, if that is delegated and holds only it; else a transient
+  scope the user's systemd manager moves it into (`busctl --user`, at most 1.5 s, then the scope
+  is stopped and the daemon decides once); else `IMPERIUM_CGROUP_ROOT`, a subtree an administrator
+  delegated. The subtree must be on cgroup2 under `/sys/fs/cgroup`, owned by the daemon's user
+  (never root), list `memory` and `pids`, and be shared with no other process; everything is done
+  on an opened directory and read back. A daemon inside an Imperium unit (an ancestor holds both
+  an `imperium-daemon` and a `total` child) does not move. Otherwise it falls back to rlimits and
+  the poll. The mechanism and root are recorded at every start.
+- **`imperium limits status`** prints the mechanism (`cgroup`, `rlimit + poll`, `job` or `poll`),
+  the cgroup root and how it was found, why earlier steps were not used, what this host cannot
+  enforce, and the effective caps; `--json` prints the same as data.
+- **The launcher.** `imperium-core limit --memory 4G [--processes N] [--tasks N] [--cpu P] --
+  <command>` (and the small `imperium-limit` binary of `imperium-limits`) runs one command in a
+  unit and returns its exit code, 99 when a cap stopped it (not 137, which is a command that was killed), 128 plus the number of a signal that ended the launcher, 125 when it could not start inside
+  its unit. It does not `exec`: it stays as the parent (so the poll has something to run in) and
+  forwards Ctrl+C and termination. `scripts/limited.sh` wraps it for the repository's own checks:
+  the pytest runs of `scripts/check-python.sh` get 4 GiB (`IMPERIUM_TEST_MEMORY_MB`), and
+  `scripts/check-rust.sh` runs in half of RAM, at most 32 GiB, outside CI
+  (`IMPERIUM_RUST_MEMORY_MB`; CI sets none). A unit cannot exceed the unit it runs in, so an
+  agent running a script gets the smaller cap of its command. On Linux the launcher looks for its
+  cgroup the way the daemon does, so it honours `IMPERIUM_CGROUP_ROOT` (it is never started on
+  demand).
+- **Known escapes.** The caps guard against accidents and processes not written to evade them.
+  A command with your own rights can reach your systemd user bus (`systemd-run --user` starts a
+  process outside every unit) and can write the unit's cgroup files, and it can edit
+  `config.toml`; the last is recorded, the others are not prevented. The OS and container tiers
+  hide the bus and mount the cgroup tree read-only, which is what makes the caps a boundary
+  there. On a server (`daemon.server`) nobody can be told from a person, so the token holder
+  changes `limits.*` and `hardware.ram_mb` like any other widening setting.
+- **`hardware.ram_mb`** is the memory every `auto` cap is a share of, so a larger value raises
+  them all: it is user-only like `limits.*`, and an `IMPERIUM_HARDWARE__RAM_MB` variable may only
+  lower it.
 
 ## SSH hosts
 

@@ -664,7 +664,7 @@ pub(crate) const PUSH_REFUSED: &str = r"^(filter\..+\.(clean|smudge|process)|gpg
 /// through a place the repository chose (`http.*`, `remote.<name>.proxy`). The daemon's git
 /// calls override `core.hooksPath` and `core.fsmonitor` themselves, and the remote is the one the
 /// user's checkout names (its `insteadOf` rewrites included), so those are not refused here.
-pub(crate) const AUTOFIX_PUSH_REFUSED: &str = r"^(filter\..+\.(clean|smudge|process)|gpg\..*program|gpg\.ssh\.defaultkeycommand|core\.(sshcommand|gitproxy|askpass|alternaterefscommand)|credential\..*|remote\..+\.(receivepack|uploadpack|vcs|proxy|proxyauthmethod)|protocol\..*|http\..*|includeif\..+)$";
+pub(crate) const AUTOFIX_PUSH_REFUSED: &str = r"^(filter\..+\.(clean|smudge|process)|merge\..+\.driver|gpg\..*program|gpg\.ssh\.defaultkeycommand|core\.(sshcommand|gitproxy|askpass|alternaterefscommand)|credential\..*|remote\..+\.(receivepack|uploadpack|vcs|proxy|proxyauthmethod)|protocol\..*|http\..*|includeif\..+)$";
 
 /// Which list a step checks.
 #[derive(Clone, Copy, PartialEq, Eq)]

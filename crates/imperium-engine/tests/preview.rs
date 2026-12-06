@@ -312,13 +312,11 @@ async fn a_denied_preview_command_is_not_started() {
 #[tokio::test]
 async fn browser_tools_are_refused_while_the_user_drives_and_return_when_given_back() {
     let dir = tempfile::tempdir().unwrap();
-    let setup = BrowserSetup {
-        program: "imperium-no-such-browser".into(),
-        profile_dir: dir.path().join("profile"),
-        headless: true,
-        instance: Arc::default(),
-        takeover: Arc::default(),
-    };
+    let setup = BrowserSetup::private(
+        "imperium-no-such-browser".into(),
+        dir.path().join("profile"),
+        true,
+    );
     let tools: Arc<dyn ToolProvider> = Arc::new(WebTools {
         web: Web::new(None),
         allow_domains: vec!["127.0.0.1".into()],

@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use imperium_api::{Effort, PermissionMode, Pricing, ToolProvider};
 use imperium_config::HarnessMode;
 use imperium_engine::ratio::lang::frame::{Card, Prices};
+use imperium_engine::ratio::lang::host::Structured;
 use imperium_engine::ratio::{
     Harness, HarnessTape, HarnessTurn, HarnessWatch, Keys, MemoryJournal, StoreJournal,
 };
@@ -302,6 +303,9 @@ impl Prepared {
                 output: micros(p.output_usd_per_mtok),
             }),
             local: false,
+            // No constrained decoding or log probabilities yet.
+            structured: Structured::None,
+            logprobs: false,
         };
         let subagent_replay = replay
             .clone()

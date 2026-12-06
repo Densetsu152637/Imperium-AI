@@ -16,6 +16,7 @@ use imperium_protocol::methods::{AUTOFIX_EVENT, AutofixEventParams};
 use crate::DaemonState;
 use crate::review::Step;
 
+pub(crate) mod conflict;
 pub(crate) mod review;
 
 /// Tools the fix session may use without asking: file writes and edits in its own worktree.
@@ -269,6 +270,7 @@ pub async fn fix_ci(
             note: None,
             always_ask: false,
             owner_checkout: false,
+            merge_base: None,
         },
     )
     .await;
@@ -438,6 +440,10 @@ pub(crate) struct Delivery<'a> {
     pub always_ask: bool,
     /// `dir` is a session's own folder, which must still be on `branch`.
     pub owner_checkout: bool,
+    /// The change is a merge of `origin/<this branch>` into the pull request's branch (a
+    /// conflict wake): it is concluded here, refused while paths are unresolved or when the
+    /// result does not contain the base, and counted as one commit.
+    pub merge_base: Option<&'a str>,
 }
 
 /// Commits what the session changed in `dir` and pushes it to the pull request's branch: after
@@ -464,6 +470,7 @@ pub(crate) async fn deliver(
         note,
         always_ask,
         owner_checkout,
+        merge_base,
     } = job;
     let say = |status: &str, text: String| {
         announce_with(
@@ -509,8 +516,20 @@ pub(crate) async fn deliver(
         summary = summary.chars().take(1500).collect::<String>(),
         session = session_id.as_deref().unwrap_or("unknown"),
     );
+    // A merge is concluded only once every conflict is resolved.
+    if merge_base.is_some()
+        && let Some(problem) = conflict::unresolved(dir).await
+    {
+        say("failed", problem);
+        return Delivered::Failed;
+    }
     match git::commit_all(dir, &message).await {
         Ok(true) => {}
+        // The session may have concluded the merge itself (a command the user approved):
+        // what it committed is what is delivered, if it is ahead of the remote branch.
+        Ok(false)
+            if merge_base.is_some()
+                && git::commits_ahead(dir, branch).await.is_ok_and(|n| n > 0) => {}
         Ok(false) => {
             say("nothing", format!("the session changed nothing: {summary}"));
             return Delivered::Nothing;
@@ -529,6 +548,20 @@ pub(crate) async fn deliver(
             return Delivered::Failed;
         }
     };
+    // A merge that does not contain the base branch resolves nothing: the pull request would
+    // stay in conflict.
+    if let Some(base) = merge_base
+        && !git::contains_origin(dir, base, &sha).await
+    {
+        say(
+            "failed",
+            format!(
+                "the commit does not contain origin/{}, so the conflict is not resolved and nothing was pushed",
+                neutralise(base, false)
+            ),
+        );
+        return Delivered::Failed;
+    }
     // Measured up to the commit that is pushed, whatever `HEAD` is by then.
     let mut warnings: Vec<String> = note.into_iter().collect();
     let changes = match git::changes_up_to(dir, branch, &sha).await {
@@ -538,7 +571,12 @@ pub(crate) async fn deliver(
             Vec::new()
         }
     };
-    match git::commits_ahead_of(dir, branch, &sha).await {
+    let counted = if merge_base.is_some() {
+        git::merge_commits_ahead_of(dir, branch, &sha).await
+    } else {
+        git::commits_ahead_of(dir, branch, &sha).await
+    };
+    match counted {
         Ok(1) => {}
         Ok(count) => warnings.push(format!("the push would send {count} commits, not one")),
         Err(error) => warnings.push(format!("the commits to push could not be counted: {error}")),

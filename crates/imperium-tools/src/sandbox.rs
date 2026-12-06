@@ -19,6 +19,7 @@ use crate::GrantedPath;
 
 use crate::ToolError;
 use crate::exec::{SPAWNED_MARK, shell};
+use crate::sandbox_landlock;
 
 /// What the daemon keeps out of the OS tier's reach: the files and folders that hold its
 /// credentials or its local socket, and the loopback ports it listens on. A command in the OS
@@ -381,6 +382,10 @@ pub enum Sandbox {
     Policy,
     /// An OS sandbox: writes only inside the workspace (and temporary files).
     Os { network: bool },
+    /// The OS tier through Landlock (`isolation.os_backend = "landlock"`, Linux only): the
+    /// command restricts itself before it runs, with no namespace and no mount, so it works
+    /// where bubblewrap cannot (inside a container under Docker's default profiles).
+    OsLandlock { network: bool },
     /// A container with the workspace mounted at `/workspace`.
     Container {
         runtime: String,
@@ -397,6 +402,10 @@ impl Sandbox {
             Sandbox::Os { network } => format!(
                 "tier 1 · OS sandbox{}",
                 if *network { "" } else { ", no network" }
+            ),
+            Sandbox::OsLandlock { network } => format!(
+                "tier 1 · OS sandbox (Landlock){}",
+                if *network { "" } else { ", TCP blocked" }
             ),
             Sandbox::Container { image, network, .. } => format!(
                 "tier 2 · container {image}{}",
@@ -532,16 +541,12 @@ impl Sandbox {
                     *network,
                     gh_masks(session_gh),
                 )
-                .map(|mut process| {
-                    // Nothing that names the daemon or its files is inherited; the mark below
-                    // is the one `IMPERIUM_*` variable a command is meant to carry.
-                    for name in daemon_env_names(std::env::vars_os().map(|(name, _)| name)) {
-                        process.env_remove(name);
-                    }
-                    process.env(SPAWNED_MARK, "1");
-                    process
-                })
+                .map(mark_as_spawned)
             }
+            Sandbox::OsLandlock { network } => landlock_command(
+                root, roots, grants, command, *network, read_only, session_gh,
+            )
+            .map(mark_as_spawned),
             Sandbox::Container {
                 runtime,
                 image,
@@ -558,6 +563,76 @@ impl Sandbox {
             }
         }
     }
+}
+
+/// The error for a command that could not be started: a Landlock ruleset the child could not
+/// apply gets the fail-closed message, anything else the system's own.
+pub(crate) fn spawn_error(error: &std::io::Error) -> ToolError {
+    sandbox_landlock::spawn_error(error)
+}
+
+/// Nothing that names the daemon or its files is inherited by an OS-tier command; the mark below
+/// is the one `IMPERIUM_*` variable a command is meant to carry.
+fn mark_as_spawned(mut process: Command) -> Command {
+    for name in daemon_env_names(std::env::vars_os().map(|(name, _)| name)) {
+        process.env_remove(name);
+    }
+    process.env(SPAWNED_MARK, "1");
+    process
+}
+
+/// The Landlock backend's command: the session's folders and writable grants read and write
+/// (read only in a read-only mount, for read-only grants, and inside the daemon's guarded
+/// folders outside their open ones), everything the daemon hides unreachable.
+fn landlock_command(
+    cwd: &Path,
+    roots: &[&Path],
+    grants: &[GrantedPath],
+    command: &str,
+    network: bool,
+    read_only: bool,
+    session_gh: bool,
+) -> Result<Command, ToolError> {
+    let guards = current_guards();
+    let mut writable: Vec<PathBuf> = Vec::new();
+    let mut readable: Vec<PathBuf> = Vec::new();
+    let candidates = roots.iter().map(|root| (*root, !read_only)).chain(
+        grants
+            .iter()
+            .map(|grant| (grant.path.as_path(), grant.writable)),
+    );
+    for (path, may_write) in candidates {
+        for name in names_of(path) {
+            // Inside a guarded folder (the daemon's) only the open folders stay writable.
+            let inside_guard = guards.guards(&name);
+            let target = if may_write && !inside_guard {
+                &mut writable
+            } else {
+                &mut readable
+            };
+            if !target.contains(&name) {
+                target.push(name);
+            }
+        }
+    }
+    let mut hidden: Vec<PathBuf> = hidden_masks()
+        .into_iter()
+        .chain(gh_masks(session_gh))
+        .map(|mask| PathBuf::from(mask.path))
+        .collect();
+    hidden.extend(guards.folders.iter().cloned());
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from);
+    let plan = sandbox_landlock::Plan {
+        cwd,
+        writable: &writable,
+        readable: &readable,
+        hidden: &hidden,
+        home: home.as_deref(),
+        network,
+    };
+    sandbox_landlock::command(&plan, command)
 }
 
 /// Why a read-only session cannot run commands under tier 0.

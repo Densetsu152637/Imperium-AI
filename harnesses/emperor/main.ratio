@@ -286,7 +286,7 @@ fn stopped(s: GateStop) -> Str {
 }
 
 /// Tools whose calls change files and whose own arguments give the change (Imperium's `edit_file`
-/// and `write_file` schemas). Ratio v0.5.2 has no engine read of a turn's changes, so the final-diff
+/// and `write_file` schemas). Ratio v0.6.0 has no engine read of a turn's changes, so the final-diff
 /// gate covers these direct edits only. Other calls that can change files are named in the open
 /// risks as not reviewed (`changes_unseen`).
 pub const EDIT_TOOLS = ["edit_file", "write_file"]

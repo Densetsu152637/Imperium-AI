@@ -31,6 +31,11 @@ pub(super) const WIDENING_SETTINGS: &[&str] = &[
     "harness.select",
     "harness.offered",
     "harness.settings",
+    // Resource caps: a raised cap, `limits.mode` and the watchdog's switch are the user's own
+    // call, never an agent's (its command carries the spawn mark, so it is not the user).
+    "limits",
+    // The memory every `auto` cap is a share of: a larger value raises them all.
+    "hardware.ram_mb",
 ];
 
 /// Whether `key` is one of `groups` or inside one. Setting keys are matched exactly by the

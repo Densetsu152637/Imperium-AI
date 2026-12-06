@@ -1758,6 +1758,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fallible-iterator"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
+
+[[package]]
+name = "fallible-streaming-iterator"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
+
+[[package]]
 name = "fancy-regex"
 version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2368,6 +2380,18 @@ name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+dependencies = [
+ "foldhash",
+]
+
+[[package]]
+name = "hashlink"
+version = "0.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a596f1b20ed2cc5ecac41a164aaebc7258057060f06c0cf7a2ba3991ee7990fb"
+dependencies = [
+ "hashbrown 0.17.1",
+]
 
 [[package]]
 name = "heapless"
@@ -2816,6 +2840,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "sysinfo",
  "tempfile",
  "thiserror 2.0.21",
  "toml 1.2.3+spec-1.1.0",
@@ -2851,6 +2876,7 @@ dependencies = [
  "imperium-github",
  "imperium-github-fake",
  "imperium-ipc",
+ "imperium-limits",
  "imperium-local",
  "imperium-mcp",
  "imperium-media",
@@ -2911,6 +2937,8 @@ dependencies = [
  "tauri-plugin-notification",
  "tauri-plugin-updater",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -2993,6 +3021,7 @@ version = "0.2.0"
 dependencies = [
  "block2",
  "getrandom 0.4.3",
+ "landlock",
  "libc",
  "objc2",
  "objc2-foundation",
@@ -3041,6 +3070,19 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "zip 9.9.0",
+]
+
+[[package]]
+name = "imperium-lookup"
+version = "0.2.0"
+dependencies = [
+ "rusqlite",
+ "same-file",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3118,6 +3160,23 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "imperium-phone-link"
+version = "0.2.0"
+dependencies = [
+ "futures-util",
+ "imperium-protocol",
+ "ring",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
 ]
 
 [[package]]
@@ -3210,6 +3269,7 @@ dependencies = [
  "imperium-ipc",
  "imperium-policy",
  "imperium-tools",
+ "landlock",
  "regex",
  "serde",
  "serde_json",
@@ -3598,9 +3658,9 @@ dependencies = [
 
 [[package]]
 name = "landlock"
-version = "0.4.7"
+version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cca98e95f35b29d469dade6724c6f96cec9236640f745a0e99b0334ec320ab1"
+checksum = "03795bb5dba9d001e861618f7301289e3ad0bb146d0a8192ff5fd8b06d069087"
 dependencies = [
  "enumflags2",
  "libc",
@@ -3700,6 +3760,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "61ff90caf6077a803a240f62fdbe88645a890bbca49ef8174c3cb0404362171d"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "libsqlite3-sys"
+version = "0.40.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215"
+dependencies = [
+ "cc",
+ "pkg-config",
+ "vcpkg",
 ]
 
 [[package]]
@@ -5361,8 +5432,8 @@ checksum = "a611d15b50743feb4c76b7d03edcb0e64f399c26961e4efe6975bc398be6aa3d"
 
 [[package]]
 name = "ratio-check"
-version = "0.5.2"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.5.2#3b4f03322777cb8004723233bb5d916657afdc85"
+version = "0.6.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.6.0#739738f45422291da888d4b85afc8b3a19a6374f"
 dependencies = [
  "ratio-names",
  "ratio-syntax",
@@ -5370,8 +5441,8 @@ dependencies = [
 
 [[package]]
 name = "ratio-eval"
-version = "0.5.2"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.5.2#3b4f03322777cb8004723233bb5d916657afdc85"
+version = "0.6.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.6.0#739738f45422291da888d4b85afc8b3a19a6374f"
 dependencies = [
  "ratio-check",
  "ratio-ir",
@@ -5379,8 +5450,8 @@ dependencies = [
 
 [[package]]
 name = "ratio-ir"
-version = "0.5.2"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.5.2#3b4f03322777cb8004723233bb5d916657afdc85"
+version = "0.6.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.6.0#739738f45422291da888d4b85afc8b3a19a6374f"
 dependencies = [
  "ratio-check",
  "ratio-names",
@@ -5389,8 +5460,8 @@ dependencies = [
 
 [[package]]
 name = "ratio-lang"
-version = "0.5.2"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.5.2#3b4f03322777cb8004723233bb5d916657afdc85"
+version = "0.6.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.6.0#739738f45422291da888d4b85afc8b3a19a6374f"
 dependencies = [
  "ratio-check",
  "ratio-eval",
@@ -5401,16 +5472,16 @@ dependencies = [
 
 [[package]]
 name = "ratio-names"
-version = "0.5.2"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.5.2#3b4f03322777cb8004723233bb5d916657afdc85"
+version = "0.6.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.6.0#739738f45422291da888d4b85afc8b3a19a6374f"
 dependencies = [
  "ratio-syntax",
 ]
 
 [[package]]
 name = "ratio-syntax"
-version = "0.5.2"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.5.2#3b4f03322777cb8004723233bb5d916657afdc85"
+version = "0.6.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.6.0#739738f45422291da888d4b85afc8b3a19a6374f"
 
 [[package]]
 name = "raw-window-handle"
@@ -5606,6 +5677,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsqlite-vfs"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "rtoolbox"
 version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5726,6 +5806,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a4edc941f215495170a1bda0beeeb31db2fdcd67beecfe7f29d94b2663e1965"
 dependencies = [
  "get-size2",
+]
+
+[[package]]
+name = "rusqlite"
+version = "0.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba"
+dependencies = [
+ "bitflags 2.13.2",
+ "fallible-iterator",
+ "fallible-streaming-iterator",
+ "hashlink",
+ "libsqlite3-sys",
+ "smallvec",
+ "sqlite-wasm-rs",
 ]
 
 [[package]]
@@ -6453,6 +6548,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 dependencies = [
  "lock_api",
+]
+
+[[package]]
+name = "sqlite-wasm-rs"
+version = "0.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6cd504cecbfe7eef649988840f9a6cb768d11085efec138f8e99f160632d867"
+dependencies = [
+ "cc",
+ "rsqlite-vfs",
 ]
 
 [[package]]
@@ -7860,6 +7965,12 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+
+[[package]]
+name = "vcpkg"
+version = "0.2.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "version-compare"

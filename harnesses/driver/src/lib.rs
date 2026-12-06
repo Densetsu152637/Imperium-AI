@@ -9,8 +9,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use ratio::frame::{Card, Location, Scope};
+use ratio::frame::{Card, Location, Scope, Structured};
 use ratio::host::{Host, ModelCard};
+use ratio::scripted::Scripted;
 use ratio::{CancelToken, Labels, Limits, Outcome};
 
 /// What a scenario did.
@@ -48,8 +49,24 @@ fn package(name: &str) -> ratio::PackageId {
     ratio::PackageId::new(ratio::Source::User, ratio::names::PackageName::parse(name).unwrap())
 }
 
-/// Runs the scenario `func` of `driver/drive/main.ratio` with these model replies.
+/// Runs the scenario `func` of `driver/drive/main.ratio` with these model replies, in call order.
 pub fn run(func: &str, replies: &[&str]) -> Ran {
+    let scripted = replies.iter().map(|r| Scripted::text(r, Labels::NONE)).collect();
+    run_scripted(func, scripted)
+}
+
+/// Runs the scenario `func` with replies that name their call: each answers the first call whose
+/// request holds its `when` text (a phrase of the method's frozen system prompt), whatever order
+/// the calls are made in.
+pub fn run_when(func: &str, replies: &[(&str, &str)]) -> Ran {
+    let scripted = replies
+        .iter()
+        .map(|(when, r)| Scripted { when: Some((*when).to_string()), ..Scripted::text(r, Labels::NONE) })
+        .collect();
+    run_scripted(func, scripted)
+}
+
+fn run_scripted(func: &str, replies: Vec<Scripted>) -> Ran {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut reg = ratio::MemoryRegistry::new();
     for name in ["consul", "emperor", "aedile", "apparitor", "quaestor"] {
@@ -69,7 +86,14 @@ pub fn run(func: &str, replies: &[&str]) -> Ran {
         host.card(ModelCard {
             name: Arc::from(name),
             location: Location::Local,
-            card: Card { max_output: Some(4000), window: Some(32768), prices: None, local: true },
+            card: Card {
+                max_output: Some(4000),
+                window: Some(32768),
+                prices: None,
+                local: true,
+                structured: Structured::None,
+                logprobs: false,
+            },
         });
     }
     // Engine reads and effects besides model calls, answered as often as asked. No tools, and a
@@ -83,7 +107,7 @@ pub fn run(func: &str, replies: &[&str]) -> Ran {
         }
     }
     for r in replies {
-        host.reply(r, Labels::NONE);
+        host.script(r);
     }
     host.load(&prepared);
     let session = host.session();

@@ -7,7 +7,7 @@
 // override (eval H3) moves every method to that model.
 
 import "./review.ratio" {
-  ArtifactKind, Severity, Confidence, Basis, Method, RawFinding, MethodFindings, Finding,
+  ArtifactKind, Severity, Confidence, Basis, Method, RawFinding, MethodFindings, Finding, Reviewed,
   ConsulCritique, Improvement, ImprovementOut, tag, kind_name, source_urls, cited_urls, location_of,
   ranked, deferred
 }
@@ -36,8 +36,14 @@ const FINDING_RULES = """
   stands, your confidence, its basis and the smallest fix or check. basis "check" is reasoned from
   the artifact, "source" is backed by one of the given sources (cite its URL exactly), and
   "judgement" is opinion with neither. acceptance_changing means the artifact would fail its own
-  goal or acceptance criteria, or a claim in it is false; improvements never block. If your
-  question finds nothing, return no findings. Never pad.
+  goal or acceptance criteria, or a claim in it is false; improvements never block. Every
+  finding quotes the words of the artifact the defect is in: copy them exactly, character for
+  character, into "quote": one sentence, at most 300 characters. A finding whose quote is not in
+  the artifact is thrown away. A defect
+  that is something the artifact lacks (a missing step, a missing criterion, a missing check) has
+  nothing to quote: set "absent" to true instead and name where it should be (it is ignored: a
+  missing step is found by a separate check, never on your word). If your question
+  finds nothing, return no findings. Never pad.
   """
 
 const CRITICAL_QUESTIONS_SYSTEM = """
@@ -120,12 +126,13 @@ const IMPROVE_SYSTEM = """
 
 const REPRODUCE_SYSTEM = """
   You are one of Consul's reviewers. Do not judge anything. Copy out what can be re-checked: each
-  arithmetic statement as its two operands, the operation, the result the artifact claims, and
-  where it is (Step 4, Claim 2). Copy numbers exactly. If there is none, return an empty list.
+  arithmetic statement as one quote, the whole `a op b = c` copied from the artifact character
+  for character, with the operation it uses (add, sub, mul or div) and where it is (Step 4,
+  Claim 2). Never compute or correct a number. If there is none, return an empty list.
   """
 
 /// Runs one model-pass method: the method's system prompt, its question and the brief.
-fn ask(m: Method, system: Str, b: Brief) -> [Finding] {
+fn ask(m: Method, system: Str, b: Brief) -> Reviewed {
   let out = model.generate_as::<MethodFindings>(prompt {
     system system
     system FINDING_RULES
@@ -135,29 +142,70 @@ fn ask(m: Method, system: Str, b: Brief) -> [Finding] {
     data b.artifact as "artifact"
     data b.sources as "sources you may cite"
     format MethodFindings
-  })
-  tag(m, out, source_urls(b.sources))
+  }, { quote: { ground: ["artifact"], repair: false } })
+  settle(m, out, source_urls(b.sources))
 }
 
-pub harness critical_questions(b: Brief) -> [Finding]
+/// The most findings of one method that get a `think.verify` pass (each costs a model call).
+const MAX_VERIFIED = 3
+
+/// A method's raw findings as findings of that method, and how many a verify pass dropped. The
+/// model's absence findings (`absent`) are dropped here: an absence has no quote to check, and a
+/// missing step or criterion is found only by the plan-structure check (`plan_structure`), which
+/// runs on its own in `granularity` and does not read what the model said.
+fn settle(m: Method, raw: Untrusted<MethodFindings>, given: [Untrusted<Str>]) -> Reviewed {
+  let (kept, dropped) = verified([x for x in raw.findings if not x.absent.unwrap_or(false)])
+  { findings: tag(m, { findings: kept }, given), dropped: dropped }
+}
+
+/// The findings whose quote does not refute them, and how many it refuted. Findings with no quote
+/// are dropped without a model call. The quoted ones are ranked, acceptance-changing first, and
+/// the first `MAX_VERIFIED` get a `think.verify` pass of their impact against their own quote
+/// alone; a finding it refutes is dropped and counted. The rest stay, unverified and never
+/// dropped for the cap, so a limit on model calls cannot hide a blocker. A finding the quote
+/// neither supports nor refutes stays too: a defect is often an inference from the words. The
+/// total is bounded by the critique's own cap (`MAX_FINDINGS`, in `merge`).
+fn verified(raw: [Untrusted<RawFinding>]) -> ([Untrusted<RawFinding>], Int) {
+  let quoted = list.sort_by([x for x in raw if x.quote != none], |x| if x.severity is acceptance_changing { 0 } else { 1 })
+  var out: [Untrusted<RawFinding>] = []
+  var dropped = 0
+  for r in list.take(quoted, MAX_VERIFIED) {
+    if let q = r.quote {
+      let v = think.verify(r.impact, [q.text])
+      if v.status is refuted {
+        dropped = dropped + 1
+      } else {
+        out = list.push(out, r)
+      }
+    }
+  }
+  (list.concat(out, list.drop(quoted, MAX_VERIFIED)), dropped)
+}
+
+/// Findings that no verify pass touched.
+pub fn unchecked(found: [Finding]) -> Reviewed {
+  { findings: found, dropped: 0 }
+}
+
+pub harness critical_questions(b: Brief) -> Reviewed
   with { context: none, tools: [], permissions: { mode: plan }, title: "consul: critical questions" }
 {
   ask(Method.critical_questions, CRITICAL_QUESTIONS_SYSTEM, b)
 }
 
-pub harness warrant(b: Brief) -> [Finding]
+pub harness warrant(b: Brief) -> Reviewed
   with { context: none, tools: [], permissions: { mode: plan }, title: "consul: warrant check" }
 {
   ask(Method.warrant, WARRANT_SYSTEM, b)
 }
 
-pub harness defeaters(b: Brief) -> [Finding]
+pub harness defeaters(b: Brief) -> Reviewed
   with { context: none, tools: [], permissions: { mode: plan }, title: "consul: defeater search" }
 {
   ask(Method.defeaters, DEFEATERS_SYSTEM, b)
 }
 
-pub harness coherence(b: Brief) -> [Finding]
+pub harness coherence(b: Brief) -> Reviewed
   with { context: none, tools: [], permissions: { mode: plan }, title: "consul: coherence" }
 {
   ask(Method.coherence, COHERENCE_SYSTEM, b)
@@ -166,18 +214,19 @@ pub harness coherence(b: Brief) -> [Finding]
 /// Counter-model: the model builds the cases in which the artifact fails. Running a case's
 /// command waits for a sandbox: headless runs are plan-only, where Imperium refuses every
 /// command, and an eval workspace is empty, so a failing run there would prove nothing.
-pub harness counter_model(b: Brief) -> [Finding]
+pub harness counter_model(b: Brief) -> Reviewed
   with { context: none, tools: [], permissions: { mode: plan }, title: "consul: counter-model" }
 {
   ask(Method.counter_model, COUNTER_MODEL_SYSTEM, b)
 }
 
 /// Granularity and order: deterministic structure checks on a plan, then one model pass.
-pub harness granularity(b: Brief) -> [Finding]
+pub harness granularity(b: Brief) -> Reviewed
   with { context: none, tools: [], permissions: { mode: plan }, title: "consul: granularity and order" }
 {
   let structural = plan_structure(b.artifact)
-  list.concat(structural, ask(Method.granularity, GRANULARITY_SYSTEM, b))
+  let asked = ask(Method.granularity, GRANULARITY_SYSTEM, b)
+  { findings: list.concat(structural, asked.findings), dropped: asked.dropped }
 }
 
 /// Words that make an acceptance criterion unmeasurable on their own.
@@ -228,11 +277,137 @@ fn structural(location: Untrusted<Str>, impact: Untrusted<Str>, fix: Str) -> Fin
 }
 
 enum Op { add, sub, mul, div }
-type Arithmetic = { left: Float, op: Op, right: Float, claimed: Float, location: Str }
-type Rechecks = { arithmetic: [Arithmetic] }
+/// What the model copies: one whole `a op b = c` statement as a `Quote` (Ratio found it in the
+/// artifact, or the reply has none) with the operation the model says it uses, never numbers. This
+/// is `Quoted<Op>` with the quote optional: in a `Quoted<Op>` a quote Ratio does not find is a
+/// `SchemaMismatch` that fails the whole reply, where a fabricated quote must only drop its item.
+type Recheck = { op: Op, quote?: Quote, location: Untrusted<Str> }
+type Rechecks = { arithmetic: [Recheck] }
+type Arithmetic = { left: Untrusted<Float>, op: Op, right: Untrusted<Float>, claimed: Untrusted<Float>, location: Untrusted<Str> }
 
-/// Reproduce: the model only copies out the arithmetic; Ratio recomputes it, so nothing rests on
-/// the model's word. Re-running the artifact's commands waits for a sandbox (see counter-model).
+/// A number as an artifact writes it: an optional minus sign (`-` or `−`) and `$`, thousands
+/// separators only in groups of three (so the comma in "= 300, so" is not part of the number),
+/// and an optional fraction.
+const NUMBER_TEXT = r"[-−]?\$?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+
+/// An arithmetic claim written as `a op b = c` (groups: a, op, b, c), units allowed after a
+/// number. Limits: `x` as multiply and phrasing such as "900 minus 500 is 400" are not detected,
+/// so such a claim is never rechecked here.
+const ARITHMETIC_CLAIM = r"([-−]?\$?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*[A-Za-z%]*\s*([-+*/×÷−])\s*([-−]?\$?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*[A-Za-z%]*\s*=\s*([-−]?\$?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
+
+/// One claim the artifact makes, as it writes it, and where it is: the characters
+/// `[start, end)` of the artifact, from the left operand to the end of the result.
+type Parts = { left: Untrusted<Str>, op: Untrusted<Str>, right: Untrusted<Str>, claimed: Untrusted<Str>, start: Int, end: Int }
+
+fn squash(s: Untrusted<Str>) -> Untrusted<Str> {
+  re.replace(r"\s+", text.trim(s), " ")
+}
+
+/// A number's text without its `$`, for comparing a quote with the artifact's own text.
+fn plain(s: Untrusted<Str>) -> Untrusted<Str> {
+  re.replace(r"\$", squash(s), "")
+}
+
+/// Whether the text ends in a `-` or `*` list bullet that starts a new item: the bullet is alone
+/// on its line, and the last non-blank line before it is absent, ends in `:` or is a bullet line.
+/// Otherwise the operator continues the sum on the line before.
+fn bullet_start(before: Untrusted<Str>) -> Bool {
+  let bullet = r"(?:^|\n)[ \t]*[-*][ \t]*$"
+  if not re.is_match(bullet, before) {
+    return false
+  }
+  let head = re.replace(r"\s+$", re.replace(bullet, before, ""), "")
+  if text.is_empty(head) {
+    return true
+  }
+  let last = text.trim(re.find(r"[^\n]*$", head).map(|m| m.text).unwrap_or(""))
+  text.ends_with(last, ":") or re.is_match(r"^[-*]\s", last)
+}
+
+/// The arithmetic claims in the artifact, found by Ratio alone. A match is a whole claim only when
+/// nothing joins it to more arithmetic: the regex has no look-around, so the text around each match
+/// is inspected. A match is dropped when an operator comes before it (the middle of a chain such
+/// as `900 - 500 - 100 = 300`; a `-` or `*` list bullet is not an operator, but only when the
+/// line before it is absent, ends in `:` or is a bullet itself, else the line continues the sum), when a digit, letter or `.`
+/// touches it (`1e3 - 1 = 999`), or when more number or another operator follows its result (so a claim with an operator after
+/// its result is not rechecked).
+fn claims_in(artifact: Untrusted<Str>) -> [Parts] {
+  var out: [Parts] = []
+  for m in re.find_all(ARITHMETIC_CLAIM, artifact) {
+    let before = text.slice(artifact, 0, m.start)
+    let after = text.slice(artifact, m.end, m.end + 8)
+    let chained = re.is_match(r"[-+*/×÷−]\s*$", before) and not bullet_start(before)
+    let joined = re.is_match(r"[0-9A-Za-z.]$", before) or re.is_match(r"^(?:[0-9]|[.,][0-9]|[ \t]*[-+*/×÷−])", after)
+    if not chained and not joined {
+      if let c = re.captures(ARITHMETIC_CLAIM, m.text) {
+        out = list.push(out, {
+          left: c.groups[1].unwrap_or(""),
+          op: c.groups[2].unwrap_or(""),
+          right: c.groups[3].unwrap_or(""),
+          claimed: c.groups[4].unwrap_or(""),
+          start: m.start,
+          end: m.end,
+        })
+      }
+    }
+  }
+  out
+}
+
+fn op_of(symbol: Untrusted<Str>) -> Op? {
+  if symbol == "+" { return Op.add }
+  if symbol == "-" or symbol == "−" { return Op.sub }
+  if symbol == "*" or symbol == "×" { return Op.mul }
+  if symbol == "/" or symbol == "÷" { return Op.div }
+  none
+}
+
+/// Ratio's number from text the artifact wrote: the Unicode minus becomes `-`, `$` and thousands
+/// separators go.
+fn number_of(written: Untrusted<Str>) -> Untrusted<Float>? {
+  text.parse_float(re.replace(r"[,$]", re.replace("−", written, "-"), ""))
+}
+
+/// The model's copy as numbers, or nothing. Its quote must hold exactly one claim the artifact
+/// makes (and no other arithmetic, chained or not), and the operation it names must be that
+/// claim's own, so numbers taken from different places, the middle of a chain, or a flipped
+/// operation never reach a finding. The quote only picks a claim; the numbers come from the
+/// artifact text and the parse and the recomputation are Ratio's.
+fn checked(q: Recheck, claims: [Parts]) -> Arithmetic? {
+  if let k = q.quote {
+    let inside = [p for p in claims if k.start <= p.start and p.end <= k.end]
+    if list.len(inside) == 1 and list.len(re.find_all(ARITHMETIC_CLAIM, k.text)) == 1 {
+      let p = inside[0]
+      if op_of(p.op) == q.op {
+        if let l = number_of(p.left) {
+          if let r = number_of(p.right) {
+            if let d = number_of(p.claimed) {
+              return { left: l, op: q.op, right: r, claimed: d, location: q.location }
+            }
+          }
+        }
+      }
+    }
+  }
+  none
+}
+
+/// Reproduce: Ratio finds the arithmetic claims (`a op b = c`) with a regex, so an artifact with
+/// none costs no model call. The model only copies each claim as one `Quote` (a `Quoted<Op>` whose
+/// quote is optional, with the operation it names), Ratio drops a quote it does not find in the artifact, and `checked` drops one
+/// that is not exactly one claim the artifact makes or names another operation. Ratio parses and
+/// recomputes the rest, so the model never produces a number and nothing rests on its word. The
+/// calculator call, when one is configured, only ever receives numbers that passed the quote
+/// check. Re-running the artifact's commands waits for a sandbox (see counter-model).
+///
+/// Fail-safe limits: a claim is rechecked only when it is a whole `a op b = c` that nothing joins to
+/// more arithmetic. So a claim is dropped, never guessed at, when it is the middle of a chain, when a
+/// digit, letter or `.` touches it, when more number or another operator follows its result, when it
+/// is a `-` or `*` bullet item under a heading line that does not end in `:`, when its lead-in is a
+/// sentence without `:` after a blank line (the last non-blank line before the bullet decides, see
+/// `bullet_start`), and when it is written in **bold** or other `*` markup, since the `*` reads as an
+/// operator. `x` as multiply and "900 minus 500 is 400" are not detected at all.
+@allow(model_guard)
 pub harness reproduce(b: Brief) -> [Finding]
   with {
     context: none,
@@ -241,19 +416,25 @@ pub harness reproduce(b: Brief) -> [Finding]
     title: "consul: reproduce",
   }
 {
+  if not re.is_match(ARITHMETIC_CLAIM, b.artifact) {
+    return []
+  }
   let r = model.generate_as::<Rechecks>(prompt {
     system REPRODUCE_SYSTEM
     data b.artifact as "artifact"
     format Rechecks
-  })
+  }, { quote: { ground: ["artifact"], repair: false } })
+  let claims = claims_in(b.artifact)
   var out: [Finding] = []
-  for a in r.arithmetic {
-    // Division by zero cannot equal any claim, so it always differs.
-    let actual = calculated(a.left, a.op, a.right).unwrap_or(a.claimed + 1.0)
-    let tolerance = 0.005 * (if actual < 0.0 { -actual } else { actual }) + 0.000001
-    let off = actual - a.claimed
-    if off > tolerance or off < -tolerance {
-      out = list.push(out, rechecked(a.location, "The arithmetic does not hold: {a.left} {op_text(a.op)} {a.right} is {actual}, not {a.claimed}.", "Recompute and correct the figure."))
+  for q in r.arithmetic {
+    if let a = checked(q, claims) {
+      // Division by zero cannot equal any claim, so it always differs.
+      let actual = calculated(a.left, a.op, a.right).unwrap_or(a.claimed + 1.0)
+      let tolerance = 0.005 * (if actual < 0.0 { -actual } else { actual }) + 0.000001
+      let off = actual - a.claimed
+      if off > tolerance or off < -tolerance {
+        out = list.push(out, rechecked(a.location, "The arithmetic does not hold: {a.left} {op_text(a.op)} {a.right} is {actual}, not {a.claimed}.", "Recompute and correct the figure."))
+      }
     }
   }
   out
@@ -429,7 +610,7 @@ pub harness rivals(b: Brief) -> [Finding]
 }
 
 /// Precedent: one web search on the approach, then a model pass over the results.
-pub harness precedent(b: Brief) -> [Finding]
+pub harness precedent(b: Brief) -> Reviewed
   with {
     context: none,
     tools: { need: [web_search], want: [] },
@@ -449,8 +630,8 @@ pub harness precedent(b: Brief) -> [Finding]
     data b.artifact as "artifact"
     data text.show(hits) as "search results"
     format MethodFindings
-  })
-  tag(Method.precedent, out, list.concat(source_urls(b.sources), cited_urls(text.show(hits))))
+  }, { quote: { ground: ["artifact"], repair: false } })
+  settle(Method.precedent, out, list.concat(source_urls(b.sources), cited_urls(text.show(hits))))
 }
 
 /// Precedent's search results are live web pages: they are kept out of headless runs, whose
@@ -463,7 +644,7 @@ type DeltaOut = { findings: [RawFinding], resolved: [Str] "Ids of earlier findin
 
 /// Delta review: the earlier critique against the revision. Returns new findings and the ids of
 /// the earlier findings the revision resolves.
-pub harness delta(b: Brief, prior: ConsulCritique) -> ([Finding], [Untrusted<Str>])
+pub harness delta(b: Brief, prior: ConsulCritique) -> (Reviewed, [Untrusted<Str>])
   with { context: none, tools: [], permissions: { mode: plan }, title: "consul: delta review" }
 {
   let out = model.generate_as::<DeltaOut>(prompt {
@@ -474,8 +655,8 @@ pub harness delta(b: Brief, prior: ConsulCritique) -> ([Finding], [Untrusted<Str
     data b.artifact as "the revision"
     data b.sources as "sources you may cite"
     format DeltaOut
-  })
-  (tag(Method.delta, { findings: out.findings }, source_urls(b.sources)), out.resolved)
+  }, { quote: { ground: ["the revision"], repair: false } })
+  (settle(Method.delta, { findings: out.findings }, source_urls(b.sources)), out.resolved)
 }
 
 /// The improvement pass (workflow: improvement pass): one model pass over an artifact whose review
@@ -519,4 +700,94 @@ test "plan_structure passes a well-formed plan" {
     2. Copy.
     """
   assert_eq(plan_structure(plan), [])
+}
+
+test "claims_in reads each claim as written and a comma after a number is not part of it" {
+  let art = "Start-up fell 900 ms - 500 ms = 400 ms. Also 2 × $1,300 = 2,600, so we ship; items 900, 500."
+  let cs = claims_in(art)
+  assert_eq(list.len(cs), 2)
+  assert_eq(cs[0].claimed, "400")
+  assert_eq(cs[1].right, "$1,300")
+  assert_eq(cs[1].claimed, "2,600")
+  let tail = list.map(re.find_all(NUMBER_TEXT, "= 300, so, and 900, 500"), |m| m.text)
+  assert_eq(tail, ["300", "900", "500"])
+}
+
+/// A reproduce reply item: `quote` located in `art` (as Ratio does for the model's copy), with `op`.
+fn copied(art: Untrusted<Str>, quote: Untrusted<Str>, op: Op) -> Recheck {
+  if let k = text.locate(art, quote, label: "artifact") {
+    { op: op, quote: k, location: "Claim 1" }
+  } else {
+    { op: op, quote: none, location: "Claim 1" }
+  }
+}
+
+test "checked takes one whole claim and keeps the claim's own operation" {
+  let art = "Claim 1: 900 ms - 500 ms = 400 ms, so we win."
+  let cs = claims_in(art)
+  assert(checked(copied(art, "900 ms - 500 ms = 400 ms", Op.sub), cs) != none, "a faithful copy is checked")
+  assert(checked(copied(art, "900 ms - 500 ms = 400", Op.sub), cs) != none, "a copy without the last unit is checked")
+  assert(checked(copied(art, "900 ms - 500 ms = 400 ms", Op.add), cs) == none, "a flipped operation is dropped")
+  assert(checked(copied(art, "900 ms - 500 ms = 40", Op.sub), cs) == none, "a copy cut inside the result is dropped")
+  assert(checked(copied(art, "00 ms - 500 ms = 400", Op.sub), cs) == none, "a copy cut inside the first operand is dropped")
+  assert(checked(copied(art, "500 ms = 400 ms", Op.sub), cs) == none, "part of a claim is dropped")
+  assert(checked(copied(art, "we win", Op.sub), cs) == none, "a quote that is no claim is dropped")
+  assert(checked(copied(art, "900 ms - 600 ms = 300 ms", Op.sub), cs) == none, "a quote that is not in the artifact has no claim")
+}
+
+test "checked drops a quote that holds two claims or only the tail of a chain" {
+  let two = "900 - 500 = 400 and 800 - 300 = 500"
+  assert(checked(copied(two, "900 - 500 = 400 and 800 - 300 = 500", Op.sub), claims_in(two)) == none, "two claims in one quote")
+  assert(checked(copied(two, "800 - 300 = 500", Op.sub), claims_in(two)) != none, "the second claim alone")
+  let chain = "900 - 500 - 100 = 300"
+  assert(checked(copied(chain, "500 - 100 = 300", Op.sub), claims_in(chain)) == none, "the tail of a chain")
+  assert(checked(copied(chain, "900 - 500 - 100 = 300", Op.sub), claims_in(chain)) == none, "the whole chain")
+  let mixed = "900 - 500 - 100 = 300; 2 * 3 = 6"
+  assert(checked(copied(mixed, "900 - 500 - 100 = 300; 2 * 3 = 6", Op.mul), claims_in(mixed)) == none, "a chain beside a claim")
+  assert(checked(copied(mixed, "2 * 3 = 6", Op.mul), claims_in(mixed)) != none, "the claim beside the chain alone")
+}
+
+test "claims_in keeps the characters of each claim" {
+  let art = "Résumé: 900 - 500 = 400."
+  let cs = claims_in(art)
+  assert_eq(list.len(cs), 1)
+  assert_eq(text.slice(art, cs[0].start, cs[0].end), "900 - 500 = 400")
+}
+
+test "claims_in reads no part of a chain or of a number as a claim and keeps unspaced and bulleted claims" {
+  assert_eq(list.len(claims_in("900 - 500 - 100 = 300")), 0)
+  assert_eq(list.len(claims_in("2 × 3 + 4 = 10")), 0)
+  assert_eq(list.len(claims_in("1e3 - 1 = 999")), 0)
+  assert_eq(list.len(claims_in("900 - 500 = 400 - 50")), 0)
+  let unspaced = claims_in("900-500=400")
+  assert_eq(list.len(unspaced), 1)
+  assert_eq(unspaced[0].left, "900")
+  assert_eq(unspaced[0].op, "-")
+  assert_eq(unspaced[0].right, "500")
+  assert_eq(unspaced[0].claimed, "400")
+  let bullet = claims_in("Notes:\n- 900 ms - 500 ms = 400 ms\n- next")
+  assert_eq(list.len(bullet), 1)
+  assert_eq(bullet[0].claimed, "400")
+}
+
+test "a bullet starts a new item only after a heading line or another bullet" {
+  assert_eq(list.len(claims_in("900\n- 500 - 100 = 300")), 0)
+  assert_eq(list.len(claims_in("2 × 3\n+ 4 = 10")), 0)
+  assert_eq(list.len(claims_in("Totals:\n- 900 - 500 = 400")), 1)
+  assert_eq(list.len(claims_in("- 900 - 500 = 400\n- 800 - 300 = 500")), 2)
+  assert_eq(list.len(claims_in("Résumé − 1: 900 - 500 = 400 ms")), 1)
+}
+
+test "claims_in drops, and never guesses at, the claims the doc comment of reproduce lists as limits" {
+  // A bulleted claim under a heading that does not end in `:`, with or without a blank line.
+  assert_eq(list.len(claims_in("Totals\n- 900 - 500 = 400")), 0)
+  assert_eq(list.len(claims_in("# Totals\n\n- 900 - 500 = 400")), 0)
+  // A bulleted claim after a lead-in sentence without `:` that a blank line separates.
+  assert_eq(list.len(claims_in("Intro text.\n\n- 900 - 500 = 400")), 0)
+  // A **bold** claim, bare or bulleted.
+  assert_eq(list.len(claims_in("**900 - 500 = 400**")), 0)
+  assert_eq(list.len(claims_in("Totals:\n- **900 - 500 = 400**")), 0)
+  // The same bullets under a heading that ends in `:` are kept, blank lines or not.
+  assert_eq(list.len(claims_in("Totals:\n\n- 900 - 500 = 400")), 1)
+  assert_eq(list.len(claims_in("Totals:\n\n\n* 900 - 500 = 400")), 1)
 }

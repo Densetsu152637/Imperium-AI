@@ -31,6 +31,7 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     imperium_core::run_pty_supervisor_if_asked();
+    imperium_core::run_limit_if_asked();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_env("IMPERIUM_LOG").unwrap_or_else(|_| EnvFilter::new("info")),
@@ -70,9 +71,16 @@ async fn run() -> anyhow::Result<()> {
     // Before anything is written: a SIGTERM (`docker stop`) that arrives while the daemon starts
     // is held until the shutdown path below can run.
     let mut terminate = Terminate::listen()?;
+    // Where the units will live (a delegated cgroup on Linux), decided before the lock so a
+    // daemon that fails here has published nothing. A daemon started on demand ignores
+    // `IMPERIUM_CGROUP_ROOT`.
+    let limits_outcome = imperium_core::limits::bootstrap(idle_grace.is_some());
     std::fs::create_dir_all(paths.data_dir())
         .with_context(|| format!("could not create {}", paths.data_dir().display()))?;
     let _lock = acquire_single_instance_lock(&paths)?;
+    if let Some(limits) = imperium_core::limits::LimitsState::start(&paths, limits_outcome) {
+        imperium_core::limits::install(limits);
+    }
     end_children_with_daemon();
     // Code mode's Windows labels are set only when code mode is enabled
     // (`imperium_core::code_mode::enable`), not on every start.

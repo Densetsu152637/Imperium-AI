@@ -15,6 +15,7 @@ updates.
 | `presence-e2e.yml`  | Called by `ci.yml` when plugin approval changes, manual run | Plugin approval end to end with the OS presence check |
 | `advisories.yml`    | Weekly, manual run, pull requests that change it | `cargo deny check advisories` over the whole lock file, and an issue for each new GitHub security advisory on a Monty crate |
 | `github-live.yml`   | Pushes to `experimental`, weekly, manual run, same-repository pull requests that change it | Read-only check of the GitHub client against the real API (informational) |
+| `searxng-live.yml`  | Manual run, same-repository pull requests that change the spike | Spike of the managed local SearXNG on three operating systems against a fake engine (informational) |
 
 ### Checks (`ci.yml`)
 
@@ -25,7 +26,7 @@ always-running `CI gate` job fails if any job failed, so it can be the single re
 request or merge group changes against its base (the same comparison the presence check uses) and
 sets `code=false` when every one is under `docs/`, is a Markdown file in the repository root, is a
 `LICENSE*` file in the root, or is under `.github/ISSUE_TEMPLATE/`. Then `rust`, `deny`,
-`script-worker`, `limits`, `web`, `python`, `python-cas`, `harnesses` and `presence-e2e` do not run; `docs`,
+`script-worker`, `limits`, `limits-dbus`, `web`, `python`, `python-cas`, `harnesses` and `presence-e2e` do not run; `docs`,
 `workflows`, `source branch` and the `CI gate` always do. Other Markdown is code, not
 documentation: `policy/` is compiled into crates (`include_str!`), `crates/*/schemas/prompts/` is
 read by tests, and crate READMEs can be pulled into rustdoc. So are `.github/workflows/**`,
@@ -71,6 +72,12 @@ The presence check's unit tests run in the same job: an injected provider's answ
 `plugins.approve` being dropped, polkit's answers mapped, and on Linux a real polkit query for an
 action that is not installed, which must be unavailable. On macOS and Windows the real provider
 runs only on CI (the `CI` variable), since elsewhere it would prompt whoever runs the tests.
+
+**Resource caps.** The `limits` job runs `imperium-limits`' tests on the three systems (on Linux
+in a delegated cgroup that `sudo` creates). The `limits-dbus` job runs the daemon's cgroup
+setup against a real systemd user manager (`scripts/ci/limits-dbus.sh`): from a root-owned cgroup, from a
+`systemd-run --scope` and with `busctl` failing or slow. The check scripts run their tests in a
+cap unit (`scripts/limited.sh`; see [resource caps](05-tools-and-isolation.md#resource-caps-implemented-in-part)).
 
 ### Presence end-to-end (`presence-e2e.yml`)
 
@@ -381,3 +388,35 @@ merge into it publishes an experimental release. `main` only takes `experimental
 `source branch` job (part of `CI gate`) fails any pull request into `main` from another branch.
 Promoting is a pull request from `experimental` into `main`, then a `vX.Y.Z` tag on `main` for a
 main release.
+
+### SearXNG live check (`searxng-live.yml`)
+
+The spike of the managed local search instance. On `ubuntu`, `macos` and `windows`, under
+Granian and under waitress, `scripts/searxng-spike.sh` installs the SearXNG commit named in
+`runtimes/searxng.env` with uv and the hashed wheels-only `runtimes/searxng/requirements.lock`,
+runs `runtimes/searxng/imperium_searxng.py` against a fake engine on `127.0.0.1`, and checks:
+`/healthz`, a search through the fake, `/image` 404, a wrong token 401, a wrong `Host` 403, a
+loopback-only listener, and `/imperium/suspensions` after the fake answers 429. The job log and
+summary record install size and time and start time per cell. It never contacts a real search
+engine, is informational, and is replaced by the real workflow when the install lands.
+
+- **The pin is the commit.** GitHub's archive of that commit is what is installed; its digest is
+  logged for information and is not pinned. Changing `SEARXNG_COMMIT` needs a change to the lock
+  in the same pull request (`scripts/ci/check-searxng-pin.sh`, in the `deny` job, like the Monty
+  pin), and the `deny` job (so the merge gate) fails when the lock does not pin every requirement of
+  that commit's `requirements.txt`, which it fetches at the pinned commit. The lock is compiled with `--exclude-newer`, so a fresh compile
+  reproduces it.
+- **Egress check, Linux only.** The Linux cells run the launcher under `strace -f` for `connect`.
+  It traces `connect`, `sendto`, `sendmsg` and `sendmmsg`, and the job fails on any
+  destination that is non-loopback or on port 53 (which includes lookups through the local
+  `127.0.0.53` stub), and when the trace log is missing or empty. macOS and Windows have no egress check.
+- **What the egress check found.** With the fake engine only, SearXNG's default
+  `tracker_url_remover` plugin still fetches ClearURLs rules from `cdn.jsdelivr.net` when it
+  initialises (the first start, then cached on disk), so a second start can hide it. The spike's
+  settings therefore set `plugins: {}`, which replaces upstream's default plugin list, and the
+  check asserts that no plugin and no engine other than the fake ones is loaded. The generated
+  settings of the real install must do the same.
+- **Review.** The repository has no `CODEOWNERS` file, so `runtimes/` has no automatic reviewer;
+  a change there (a new pin, a new lock) needs the same review as any dependency change.
+- **Before the real install lands:** remove `IMPERIUM_SPIKE_NO_WORKING_DIR` from the launcher and
+  drop the `pwd` stub once the pinned commit no longer imports `pwd` at module level.

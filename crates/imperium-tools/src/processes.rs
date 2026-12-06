@@ -314,7 +314,7 @@ impl Processes {
         process.process_group(0);
         let mut child = process
             .spawn()
-            .map_err(|error| ToolError::Io(format!("could not start the command: {error}")))?;
+            .map_err(|error| crate::sandbox::spawn_error(&error))?;
         let killer = Killer::new(
             &child,
             match workspace.sandbox() {

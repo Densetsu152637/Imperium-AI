@@ -2,7 +2,7 @@
 //! arrives with RatioHost; the gates' decisions are pure and run now, and the final-diff gate runs
 //! on a real Consul.
 
-use harness_driver::{Ran, run};
+use harness_driver::{Ran, run, run_when};
 
 /// Runs a scenario that returns a list of booleans and names every case that came out wrong.
 fn cases(func: &str, names: &[&str]) -> Ran {
@@ -145,18 +145,28 @@ const NO_CLAIMS: &str = r#"{"claims": []}"#;
 fn the_final_diff_gate_sends_a_revise_back_then_accepts_the_fix() {
     let planted = r#"{"findings": [{"severity": "acceptance_changing", "location": "src/stats.py:L1",
         "impact": "An empty list divides by zero.", "confidence": "high", "basis": "check",
-        "fix_or_check": "Return zero for an empty list."}]}"#;
+        "fix_or_check": "Return zero for an empty list.",
+        "quote": "return sum(values) / len(values)"}]}"#;
     let resolved = r#"{"findings": [], "resolved": ["f1"]}"#;
-    let ran = run(
+    let verified = r#"{"status": "supported", "citations": [1], "reasons": "The quote divides by the length."}"#;
+    // Replies name their call: the planted finding is verified against its quote, and each of the
+    // two reviews makes one call per method.
+    let ran = run_when(
         "diff_gate",
-        &[NO_CLAIMS, planted, EMPTY, NO_CLAIMS, EMPTY, EMPTY, resolved],
+        &[
+            ("in what concrete situation", planted),
+            ("in what concrete situation", EMPTY),
+            ("Copy out each claim", NO_CLAIMS),
+            ("Copy out each claim", NO_CLAIMS),
+            ("what defeats", EMPTY),
+            ("what defeats", EMPTY),
+            ("given your earlier critique", resolved),
+            ("careful assistant called by a program", verified),
+        ],
     );
     let order: Vec<&str> = ran.systems.iter().map(|s| method_of(s)).collect();
-    assert_eq!(
-        order,
-        ["grounding", "counter_model", "defeaters", "grounding", "counter_model", "defeaters", "delta"],
-        "a diff with no numbers or URLs: grounding, counter-model and defeaters, then delta review"
-    );
+    assert_eq!(order.iter().filter(|m| **m == "delta").count(), 1, "{order:?}");
+    assert_eq!(order.iter().filter(|m| **m == "?").count(), 1, "one verify call: {order:?}");
     let r = ran.json();
     assert_eq!(r["first"]["verdict"], "revise");
     assert_eq!(r["first"]["findings"][0]["id"], "f1");

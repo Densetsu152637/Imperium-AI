@@ -110,6 +110,8 @@ test("an error keeps the last good data and shows the reason", () => {
 test("auto-fix is offered and says every edit asks; auto-merge is offered and says it lands code unseen", () => {
   const view = describePr(status({ auto_fix: false }));
   assert.match(view.autoFix.reason, /every edit and command asking you first/);
+  assert.match(view.autoFix.reason, /merge conflict/);
+  assert.equal(view.autoFix.label, "Fix CI, review comments and conflicts");
   assert.equal(view.autoFix.canTurnOn, true);
   assert.equal(view.autoFix.canTurnOff, false);
   assert.equal(view.autoFix.on, false);

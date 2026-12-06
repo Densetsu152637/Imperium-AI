@@ -140,3 +140,47 @@ pub harness task(task: TaskInput) -> Report
     }
   }
 }
+
+// Tests: `ratio test apparitor`. They check the harness's decisions with no model call.
+
+const BRIEF = """
+  Tools: read_file, run_command
+  Output: json
+  1. Read config.toml.
+  2. Run `tool --dump`.
+  """
+
+test "the Tools: line names the only tools, Output: the format, numbered lines the steps" {
+  let orders = orders_of(BRIEF)
+  assert(orders.tools == ["read_file", "run_command"], "the tools")
+  assert(orders.format is json, "the format")
+  assert(orders.steps == 2, "the steps")
+}
+
+test "a brief with no Tools: line allows none" {
+  assert(orders_of("1. Do it.").tools == [], "no tools")
+}
+
+test "a named tool is allowed and any other is refused" {
+  let orders = orders_of(BRIEF)
+  assert(allowed("read_file", orders.tools), "named")
+  assert(not allowed("write_file", orders.tools), "not named")
+}
+
+test "JSON meets a json contract and prose does not" {
+  let format = orders_of(BRIEF).format
+  assert(output_ok(format, r"""{"ok": true}"""), "JSON")
+  assert(not output_ok(format, "Here is the result: ok"), "prose")
+  assert(not output_ok(format, r"""{"ok": true} and that is all"""), "JSON followed by prose")
+  assert(not output_ok(format, r"""{"a": 1} prose {"b": 2}"""), "two JSON values with prose between")
+}
+
+test "a BLOCKED: reply gives its reason and an ordinary reply is not blocked" {
+  assert(blocked_reason("BLOCKED: step 2, config.toml is missing") == "step 2, config.toml is missing", "the reason")
+  assert(blocked_reason("fine") == none, "not blocked")
+}
+
+test "a failure says what was not done, and a format failure keeps the last reply" {
+  assert(failure_text("step 2 failed", "", true) == "Status: blocked\nNot done: step 2 failed", "blocked")
+  assert(failure_text("bad format", "prose", false) == "Status: partial\nNot done: bad format\nLast reply: prose", "partial")
+}

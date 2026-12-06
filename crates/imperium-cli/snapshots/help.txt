@@ -18,6 +18,7 @@ Commands:
   cloud       Imperium Cloud: one key and one prepaid balance for hosted models (optional)
   remote      Remote hosts over SSH
   daemon      The daemon itself
+  limits      Resource caps on every process Imperium starts
   env         Environments: named sets of folders sessions work in
   workspaces  Environments' working folders: each one's `Memory.md` and its sessions' scratch folders
   project     Project agents
@@ -2112,6 +2113,56 @@ Print this message or the help of the given subcommand(s)
 
 Usage: imperium daemon help help
 
+===== imperium limits =====
+Resource caps on every process Imperium starts
+
+Usage: imperium limits [OPTIONS] <COMMAND>
+
+Commands:
+  status  How the caps are enforced here (`cgroup`, `rlimit + poll`, `job` or `poll`), the caps in force, and any cap that was raised since the last start
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium limits status =====
+How the caps are enforced here (`cgroup`, `rlimit + poll`, `job` or `poll`), the caps in force, and any cap that was raised since the last start
+
+Usage: imperium limits status [OPTIONS]
+
+Options:
+      --json
+          Print JSON
+
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium limits help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium limits help [COMMAND]
+
+Commands:
+  status  How the caps are enforced here (`cgroup`, `rlimit + poll`, `job` or `poll`), the caps in force, and any cap that was raised since the last start
+  help    Print this message or the help of the given subcommand(s)
+
+===== imperium limits help status =====
+How the caps are enforced here (`cgroup`, `rlimit + poll`, `job` or `poll`), the caps in force, and any cap that was raised since the last start
+
+Usage: imperium limits help status
+
+===== imperium limits help help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium limits help help
+
 ===== imperium env =====
 Environments: named sets of folders sessions work in
 
@@ -4118,6 +4169,7 @@ Commands:
   cloud       Imperium Cloud: one key and one prepaid balance for hosted models (optional)
   remote      Remote hosts over SSH
   daemon      The daemon itself
+  limits      Resource caps on every process Imperium starts
   env         Environments: named sets of folders sessions work in
   workspaces  Environments' working folders: each one's `Memory.md` and its sessions' scratch folders
   project     Project agents
@@ -4631,6 +4683,19 @@ Usage: imperium help daemon status
 Print the running daemon's endpoint as JSON (used by `imperium remote connect`)
 
 Usage: imperium help daemon endpoint
+
+===== imperium help limits =====
+Resource caps on every process Imperium starts
+
+Usage: imperium help limits [COMMAND]
+
+Commands:
+  status  How the caps are enforced here (`cgroup`, `rlimit + poll`, `job` or `poll`), the caps in force, and any cap that was raised since the last start
+
+===== imperium help limits status =====
+How the caps are enforced here (`cgroup`, `rlimit + poll`, `job` or `poll`), the caps in force, and any cap that was raised since the last start
+
+Usage: imperium help limits status
 
 ===== imperium help env =====
 Environments: named sets of folders sessions work in
