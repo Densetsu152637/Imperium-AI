@@ -193,12 +193,6 @@ pub(crate) fn referenced_ids(texts: &[&str]) -> BTreeSet<ScopeId> {
     ids
 }
 
-/// The highest scope id the texts name: the bound for [`inherit_scopes`] when the texts are the
-/// part of the conversation up to the branch point (`0` when they name none).
-pub fn highest_referenced_scope(texts: &[&str]) -> ScopeId {
-    referenced_ids(texts).into_iter().max().unwrap_or(UNSCOPED)
-}
-
 /// A session's scope store.
 #[derive(Debug, Clone)]
 pub(crate) struct ScopeStore {
@@ -560,8 +554,7 @@ fn write_tmp(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
 /// A scope the prefix does not name (one after the branch point) is not copied. The copies are
 /// rewritten so the parent's results folder, and its scope folder, in any path they hold become
 /// the child's, whose copy of the files the paths now name; a recall in the child therefore
-/// reads the child's own `results/`. Only scopes with an id of at most `max_scope` (the highest
-/// at the branch point) are copied, so a later scope the text happens to name is not. A folder that is a link, on either side, is never followed:
+/// reads the child's own `results/`. A folder that is a link, on either side, is never followed:
 /// a parent's has nothing to copy, a child's is an error.
 pub fn inherit_scopes(
     parent_journal: &Path,
@@ -569,7 +562,6 @@ pub fn inherit_scopes(
     parent: &str,
     child: &str,
     referenced: &[&str],
-    max_scope: ScopeId,
 ) -> std::io::Result<()> {
     let from = ScopeStore::for_journal(parent_journal);
     let to = ScopeStore::for_journal(child_journal);
@@ -581,10 +573,7 @@ pub fn inherit_scopes(
             "the scope folder is a link, which is never followed",
         ));
     }
-    for id in referenced_ids(referenced)
-        .into_iter()
-        .filter(|id| *id <= max_scope)
-    {
+    for id in referenced_ids(referenced) {
         let path = from.file(id);
         if is_link(&path) {
             continue;
@@ -953,8 +942,6 @@ mod tests {
             "the quote is escaped in {json}"
         );
         assert_eq!(referenced_ids(&[&json]), BTreeSet::from([5, 7]));
-        assert_eq!(highest_referenced_scope(&[&json]), 7);
-        assert_eq!(highest_referenced_scope(&["none"]), 0);
     }
 
     #[test]
@@ -1004,7 +991,6 @@ mod tests {
             "aaaa",
             "bbbb",
             &[&prefix, "x"],
-            2,
         )
         .unwrap();
 
@@ -1023,11 +1009,38 @@ mod tests {
                 .contains("aaaa.results")
         );
         let none = dir.path().join("cccc.jsonl");
-        inherit_scopes(&parent_journal, &none, "aaaa", "cccc", &["no stubs"], 9).unwrap();
+        inherit_scopes(&parent_journal, &none, "aaaa", "cccc", &["no stubs"]).unwrap();
         assert!(!scopes_dir(&none).exists());
         // The parent can go: the child's copies stay.
         std::fs::remove_dir_all(parent.dir()).unwrap();
         assert_eq!(child.get(2).unwrap().unwrap().parts[0].content, "kept");
+    }
+
+    #[test]
+    fn a_stub_only_in_the_copied_messages_is_enough_to_copy_its_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent_journal = dir.path().join("aaaa.jsonl");
+        ScopeStore::for_journal(&parent_journal)
+            .put(&stored(4, "kept"))
+            .unwrap();
+        // The journal names no scope; only messages.json (JSON, so quotes are escaped) does.
+        let journal = r#"{"event":"turn_completed"}"#;
+        let messages = serde_json::to_string(&[serde_json::json!({
+            "role": "user",
+            "content": format!("{SUMMARY_OPEN}4\" title=\"t\">x</scope-summary>"),
+        })])
+        .unwrap();
+        let child_journal = dir.path().join("bbbb.jsonl");
+        inherit_scopes(
+            &parent_journal,
+            &child_journal,
+            "aaaa",
+            "bbbb",
+            &[&messages, journal],
+        )
+        .unwrap();
+        let child = ScopeStore::for_journal(&child_journal);
+        assert_eq!(child.get(4).unwrap().unwrap().parts[0].content, "kept");
     }
 
     #[test]
@@ -1051,7 +1064,6 @@ mod tests {
             "aaaa",
             "bbbb",
             &[&prefix],
-            9,
         )
         .unwrap();
         assert!(!scopes_dir(&child).exists());
@@ -1067,7 +1079,6 @@ mod tests {
             "cccc",
             "dddd",
             &[&prefix],
-            9,
         );
         assert!(result.is_err());
         assert!(names(&target).is_empty());

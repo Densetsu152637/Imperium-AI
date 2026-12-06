@@ -133,14 +133,7 @@ impl DaemonState {
             // Only the files the branch's messages and journal name are copied.
             self.inherit_saved_results(source, &new_id, &[messages.as_str(), prefix.as_str()])?;
             // So are the ejected scopes it names, with the paths in them pointing at the copies.
-            // Only scopes up to the highest the journal prefix (the branch point) names are copied.
-            let bound = imperium_engine::highest_referenced_scope(&[prefix.as_str()]);
-            self.inherit_saved_scopes(
-                source,
-                &new_id,
-                &[messages.as_str(), prefix.as_str()],
-                bound,
-            )?;
+            self.inherit_saved_scopes(source, &new_id, &[messages.as_str(), prefix.as_str()])?;
             let messages = rewrite_results_prefix(&messages, source, &new_id);
             std::fs::write(imperium_engine::messages_path(&new_journal), messages)
                 .map_err(|error| error.to_string())?;
