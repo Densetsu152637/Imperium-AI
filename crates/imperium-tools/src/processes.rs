@@ -473,7 +473,11 @@ impl Processes {
     /// table.
     pub(crate) fn set_session(&self, session: Option<String>) {
         let mut table = lock(&self.0);
-        let same = table.session.as_ref().map(crate::caps::SessionClaim::session) == session.as_deref();
+        let same = table
+            .session
+            .as_ref()
+            .map(crate::caps::SessionClaim::session)
+            == session.as_deref();
         if !same {
             table.session = session.as_deref().map(crate::caps::SessionClaim::new);
         }

@@ -1038,11 +1038,9 @@ mod tests {
                 .LimitFlags
         };
         let rate = |job: &Job| {
-            job.query::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>(
-                JobObjectCpuRateControlInformation,
-            )
-            .unwrap()
-            .ControlFlags
+            job.query::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>(JobObjectCpuRateControlInformation)
+                .unwrap()
+                .ControlFlags
         };
         assert_ne!(flags(&job) & JOB_OBJECT_LIMIT_JOB_MEMORY, 0);
         assert_ne!(rate(&job), 0);

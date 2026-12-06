@@ -408,10 +408,7 @@ fn cid_folder() -> Result<&'static PathBuf, ToolError> {
                 .map_or_else(std::env::temp_dir, PathBuf::from);
             let mut last = None;
             for attempt in 0..100u32 {
-                let folder = base.join(format!(
-                    "imperium-cid-{}-{attempt}",
-                    std::process::id()
-                ));
+                let folder = base.join(format!("imperium-cid-{}-{attempt}", std::process::id()));
                 let mut builder = std::fs::DirBuilder::new();
                 #[cfg(unix)]
                 std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -1418,7 +1415,10 @@ mod tests {
         let new = SessionClaim::new("resumed");
         enter(&plan, "resumed");
         drop(old);
-        assert!(lock(groups()).contains_key("resumed"), "the new owner's group stays");
+        assert!(
+            lock(groups()).contains_key("resumed"),
+            "the new owner's group stays"
+        );
         assert_eq!(
             limits.group_caps("session:resumed"),
             plan.session,
@@ -1452,7 +1452,10 @@ mod tests {
         let scope = CapScope::default();
         let landlock = crate::Sandbox::OsLandlock { network: false };
         let error = RunSpec::for_sandbox(&landlock, None, "true", &scope, None).unwrap_err();
-        assert!(error.to_string().contains("never runs unconfined"), "{error}");
+        assert!(
+            error.to_string().contains("never runs unconfined"),
+            "{error}"
+        );
         let confinement = Confinement::default();
         assert!(RunSpec::for_sandbox(&landlock, Some(&confinement), "true", &scope, None).is_ok());
         assert!(RunSpec::for_sandbox(&crate::Sandbox::Policy, None, "true", &scope, None).is_ok());
