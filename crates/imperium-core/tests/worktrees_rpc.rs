@@ -576,10 +576,11 @@ async fn sync_reports_conflicts_and_writes_nothing_then_brings_in_a_clean_change
     assert_eq!(level["synced"], false);
     assert!(level["nothing_to_sync"].is_string(), "{level}");
 
-    // The base line changes a.txt; the worktree changes it differently.
+    // The base line changes a.txt; the worktree commits a different change to it.
     std::fs::write(repo.join("a.txt"), "a moved on\n").unwrap();
     git(&repo, &["commit", "-q", "-am", "moved on"]);
     std::fs::write(tree.join("a.txt"), "a in the worktree\n").unwrap();
+    git(&tree, &["commit", "-q", "-am", "mine"]);
 
     let conflict = world
         .rows("worktrees.sync", json!({"path": tree}))
@@ -593,8 +594,8 @@ async fn sync_reports_conflicts_and_writes_nothing_then_brings_in_a_clean_change
         "nothing was written"
     );
 
-    // Without its own edit the change comes in clean; a dry run only says so.
-    git(&tree, &["checkout", "--", "a.txt"]);
+    // Without its own commit the change comes in clean; a dry run only says so.
+    git(&tree, &["reset", "-q", "--hard", "HEAD~1"]);
     let dry = world
         .rows("worktrees.sync", json!({"path": tree, "dry_run": true}))
         .await
@@ -678,7 +679,7 @@ async fn archiving_cleans_up_in_the_background_and_keeps_a_worktree_that_holds_w
 }
 
 #[tokio::test]
-async fn sync_keeps_the_users_own_uncommitted_edit_and_leaves_head_where_it_was() {
+async fn sync_refuses_a_worktree_with_uncommitted_changes_and_leaves_head_where_it_was() {
     let mut world = world("").await;
     let repo = world.repo.path().to_path_buf();
     let (_, tree, _) = world.on_worktree().await;
@@ -688,6 +689,24 @@ async fn sync_keeps_the_users_own_uncommitted_edit_and_leaves_head_where_it_was(
     let head = git(&tree, &["rev-parse", "HEAD"]);
     assert_eq!(row(&world.list().await, &tree)["behind"], 1);
 
+    // Only committed work is merged: an uncommitted edit stops the sync, dry run included.
+    for params in [
+        json!({"path": tree}),
+        json!({"path": tree, "dry_run": true}),
+    ] {
+        let refused = world.rows("worktrees.sync", params).await.unwrap_err();
+        assert!(
+            refused.contains("uncommitted changes") && refused.contains("b.txt"),
+            "{refused}"
+        );
+    }
+    assert_eq!(text(&tree, "a.txt"), "a.txt base\n", "nothing was written");
+    assert_eq!(text(&tree, "b.txt"), "b, the user's own\n");
+
+    // Committed, it goes through; written uncommitted, HEAD stays, and so does `behind`.
+    git(&tree, &["commit", "-q", "-am", "mine"]);
+    assert_ne!(git(&tree, &["rev-parse", "HEAD"]), head);
+    let head = git(&tree, &["rev-parse", "HEAD"]);
     let synced = world
         .rows("worktrees.sync", json!({"path": tree}))
         .await
@@ -696,16 +715,14 @@ async fn sync_keeps_the_users_own_uncommitted_edit_and_leaves_head_where_it_was(
     assert_eq!(synced["repos"][0]["changed"], json!(["a.txt"]));
     assert_eq!(text(&tree, "a.txt"), "a moved on\n");
     assert_eq!(text(&tree, "b.txt"), "b, the user's own\n");
-    // Written uncommitted: HEAD stays, so `behind` does too, and a second sync finds nothing.
     assert_eq!(git(&tree, &["rev-parse", "HEAD"]), head);
     assert_eq!(row(&world.list().await, &tree)["behind"], 1);
+    // The synced files are uncommitted now: a second sync waits for them to be committed.
     let again = world
         .rows("worktrees.sync", json!({"path": tree}))
         .await
-        .unwrap();
-    assert_eq!(again["synced"], false);
-    assert!(again["nothing_to_sync"].is_string(), "{again}");
-    assert_eq!(text(&tree, "b.txt"), "b, the user's own\n");
+        .unwrap_err();
+    assert!(again.contains("a.txt"), "{again}");
 }
 
 #[tokio::test]

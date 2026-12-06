@@ -1638,8 +1638,8 @@ grouped by repository with the main checkout first and filtered to the selected 
 who made it (a session, a writer, or nothing Imperium recorded), how far ahead of and behind its base
 line, *Uncommitted* or *Clean*, and its size (*at least* when the walk stopped at its limit). *Open*
 starts a session on the folder; *Sync…* is offered when behind (not for a writer's worktree, whose
-branch is merged instead; a sync writes uncommitted files, so the row stays behind until the user
-commits); *Merge…* when the worktree holds work
+branch is merged instead; the daemon refuses a worktree with uncommitted changes, and a sync
+writes uncommitted files, so the row stays behind until the user commits); *Merge…* when the worktree holds work
 (and never for the main checkout or one Imperium did not make), with the merge dialog's dry run first;
 *Remove…* asks first and, for a worktree that holds work, says what is lost and offers *Remove
 anyway*. The calls are the user's own, so the panel makes them on the app's own connection.

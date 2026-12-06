@@ -140,7 +140,9 @@ pub struct WorktreesRemoveResult {
 /// delegator's files (the writer's start commit as base, the branch's tip as theirs) the way
 /// `session.merge` writes: nothing written on any conflict, file in the way or secret file, and,
 /// under the delegator's checkpoint lock, a checkpoint first and every write put back if one
-/// fails. Refused while a turn or a background command runs in the delegator. A worktree
+/// fails. Refused while a turn or a background command runs in the delegator, and for a
+/// worktree with uncommitted changes (only committed work is merged; a writer's with a
+/// checked-out submodule too). A worktree
 /// nothing recorded cannot be merged here. With `worktrees.cleanup = "on-merge"` the merged
 /// worktree is removed afterwards when nothing works in it.
 #[derive(Debug)]
@@ -182,9 +184,10 @@ pub struct WorktreesMergeResult {
 /// session's worktree, three ways (the merge base as base, the worktree's files as ours, the base
 /// line's tip as theirs), the way `session.merge` writes. The files are written uncommitted and
 /// HEAD does not move, so `behind` stays until the user commits; on any conflict, file in the way
-/// or secret file nothing is written and they are reported. Refused for a writer's worktree,
-/// while any session working in the folder runs a turn or a background command, and for a
-/// running session that keeps no checkpoints.
+/// or secret file nothing is written and they are reported. Refused while the worktree has
+/// uncommitted changes, for a writer's worktree, while any session working in the folder runs a
+/// turn or a background command, and for a session that is not running or keeps no
+/// checkpoints.
 #[derive(Debug)]
 pub struct WorktreesSync;
 

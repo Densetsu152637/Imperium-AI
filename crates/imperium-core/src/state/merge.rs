@@ -278,7 +278,8 @@ impl DaemonState {
     /// way on disk or is a secret, and, under the delegator's checkpoint lock, every file checked
     /// again, a checkpoint of the delegator (`session.rewind` undoes it), then the writes, put
     /// back if one fails. Refused while a turn or a background command runs in the delegator
-    /// and while the writer's worktree has changes its branch lacks.
+    /// and while the writer's worktree has changes its branch lacks (uncommitted files, a
+    /// checked-out submodule).
     pub(super) fn merge_writer(
         &self,
         delegator: &str,
@@ -299,10 +300,21 @@ impl DaemonState {
         background_idle(delegator, &session)?;
         let top = safe_git::toplevel(Path::new(&writer.repo))
             .ok_or_else(|| format!("{} is not a git working tree on this machine", writer.repo))?;
-        if crate::worktrees::is_dirty(Path::new(&writer.root)) {
+        // Only the branch's commits are merged: work left uncommitted, or inside a checked-out
+        // submodule, would silently be left out.
+        let root = Path::new(&writer.root);
+        let dirty = merge::uncommitted(root)?;
+        if !dirty.is_empty() {
+            return Err(format!(
+                "the writer's worktree has uncommitted changes ({}), which merging its branch \
+                 would leave out; commit or discard them first",
+                dirty.join(", ")
+            ));
+        }
+        if crate::worktrees::has_populated_submodule(root) {
             return Err(
-                "the writer's worktree has uncommitted changes, which merging its branch would \
-                 leave out; commit or discard them first"
+                "the writer's worktree has a checked-out submodule, whose changes merging its \
+                 branch would leave out; merge it by hand with git"
                     .into(),
             );
         }
@@ -616,7 +628,7 @@ pub(super) fn blocks(repos: &[MergeRepo]) -> bool {
 
 /// Checks every repository's merge against the disk before any is written, so the merge is all
 /// or nothing. `None` when no repository has anything to write.
-pub(super) fn check_all(plans: &[Plan]) -> Result<Option<Vec<Checked>>, String> {
+fn check_all(plans: &[Plan]) -> Result<Option<Vec<Checked>>, String> {
     let mut checked = Vec::new();
     for plan in plans {
         let repo = merge::check(&plan.top, &plan.ours, &plan.tree)
@@ -627,7 +639,7 @@ pub(super) fn check_all(plans: &[Plan]) -> Result<Option<Vec<Checked>>, String> 
 }
 
 /// Writes every checked repository's merge; an error names what could not be written.
-pub(super) fn write_all(checked: &[Checked]) -> Result<(), String> {
+fn write_all(checked: &[Checked]) -> Result<(), String> {
     let errors: Vec<String> = checked
         .iter()
         .filter_map(|repo| merge::write(repo).err())

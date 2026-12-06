@@ -532,31 +532,41 @@ async fn archiving_the_branch_after_a_merge_and_deleting_it_removes_its_branch_p
 }
 
 #[tokio::test]
-async fn on_merge_cleanup_keeps_a_merged_branchs_worktree_that_still_holds_work() {
+async fn the_worktrees_pane_refuses_to_merge_a_branch_with_uncommitted_changes() {
     let mut world = world_with("[worktrees]\ncleanup = \"on-merge\"\n").await;
     std::fs::write(world.branch_dir.join("a.txt"), "a branch\n").unwrap();
+    let before = files(&world.source_dir);
 
-    let merged = world
-        .merge_branch(json!({"archive_branch": true}))
+    // The pane's merge of the branch's worktree goes through `session.merge`: refused, naming
+    // the file, dry run included, and nothing is written, archived or removed.
+    for dry_run in [true, false] {
+        let refused = call(
+            &mut world.connection,
+            "worktrees.merge",
+            json!({"path": world.branch_dir, "dry_run": dry_run, "archive_branch": true}),
+        )
         .await
-        .unwrap();
-    assert!(merged.merged && merged.archived, "{merged:?}");
-    assert_eq!(text(&world.source_dir, "a.txt"), "a branch\n");
-    // The branch's change is uncommitted in its worktree: work it still holds, so the worktree
-    // and the branch's record of it stay, whatever `keep_unmerged` says.
+        .unwrap_err();
+        assert!(
+            refused.contains("uncommitted") && refused.contains("a.txt"),
+            "{refused}"
+        );
+    }
+    assert_eq!(files(&world.source_dir), before);
+    assert!(world.state.session(&world.branch).is_some(), "not archived");
     assert_eq!(text(&world.branch_dir, "a.txt"), "a branch\n");
 
-    // The cleanup let go of the branch: it can be unarchived, on its worktree.
-    let branch = world.branch.clone();
-    world.state.unarchive(&branch).unwrap();
-    let summary = world.state.summary(&world.state.session(&branch).unwrap());
-    assert_eq!(summary.worktrees.len(), 1, "{summary:?}");
-    assert!(
-        Path::new(&summary.worktrees[0].path)
-            .canonicalize()
-            .unwrap()
-            == world.branch_dir.canonicalize().unwrap()
-    );
+    // Committed, it merges.
+    git(&world.branch_dir, &["commit", "-q", "-am", "branch work"]);
+    let merged = call(
+        &mut world.connection,
+        "worktrees.merge",
+        json!({"path": world.branch_dir}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(merged["merge"]["merged"], true, "{merged}");
+    assert_eq!(text(&world.source_dir, "a.txt"), "a branch\n");
 }
 
 #[tokio::test]

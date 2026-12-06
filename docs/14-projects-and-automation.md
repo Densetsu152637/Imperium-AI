@@ -623,9 +623,10 @@ are logged, the session's record keeps them (`SessionSummary.worktrees`, announc
 cleanup is done), and the Worktrees pane lists them. `on-merge` removes the merged worktree after a
 clean merge once nothing works in it: a branch session's own worktrees after `session.merge` (or
 the pane's merge) with *Archive the branch after merging*, since a running session is never left
-without its folder, and a writer's worktree after the pane merges it. A branch's worktree that
-holds work (uncommitted changes, commits its start commit lacks, a checked-out submodule) is kept
-whatever `keep_unmerged` says, and so is every one when the merge skipped a submodule; the
+without its folder, and a writer's worktree after the pane merges it. No worktree with
+uncommitted changes is merged at all (see the pane's methods below). A branch's worktree that
+holds work (commits its start commit lacks, a checked-out submodule) is kept whatever
+`keep_unmerged` says, and so is every one when the merge skipped a submodule; the
 removal runs under the same lock as the archive cleanup, rechecks that the branch is still
 archived, and leaves a session the archive worker is cleaning to it.
 
@@ -653,16 +654,20 @@ connection), list and act on every git worktree of the repositories the environm
   nothing is written on a conflict, a secret file, or a file that stands in the way on disk; the
   delegator's checkpoint lock is held while every file is checked again and written (put back if a
   write fails), after a `merge` checkpoint of the delegator; it is refused while a turn runs there,
-  or a command its agent started in the background. A writer's worktree with uncommitted changes is
-  refused (they would be left out). A worktree nothing recorded cannot be merged here.
+  or a command its agent started in the background. Only committed work is merged: a branch's
+  worktree with uncommitted changes is refused by `session.merge`, naming the files, and so is a
+  writer's worktree with uncommitted changes or a checked-out submodule (their changes would be
+  left out); commit first. A worktree nothing recorded cannot be merged here.
 - `worktrees.sync { path, dry_run }`: brings the base line's new commits into the worktree of a
   session the daemon made, three ways (merge base, the worktree's files, the base line's tip),
-  with the same checks and lock as a merge. It is refused while a turn runs in any session working
-  in the folder, or a background command of one, for a writer's worktree (its branch is merged
-  into the delegator instead), and for a running session that keeps no checkpoints (the sync could
-  not be undone). The files are written uncommitted and HEAD does not move, so `behind` stays as it
-  was until the user commits or merges with git; syncing again then finds nothing to bring in. An
-  uncommitted edit of the user's own that the new commits do not touch is kept as it is.
+  with the same checks and lock as a merge. It is refused while the worktree has uncommitted
+  changes (naming them; only committed work is merged, so commit first), while a turn runs in any
+  session working in the folder, or a background command of one, for a writer's worktree (its
+  branch is merged into the delegator instead), for a session that is not running (resume it
+  first: the writes need its checkpoint lock, a checkpoint and the put-back on a failed write), and
+  for one that keeps no checkpoints (the sync could not be undone). The files are written
+  uncommitted and HEAD does not move, so `behind` stays as it was; the next sync waits until the
+  user commits them.
 
 The pane (`worktrees` in Settings → Panels) groups them by repository with *Open* (a new session
 on the folder), *Sync…*, *Merge…* (dry run first, in the merge dialog) and *Remove…* (a worktree

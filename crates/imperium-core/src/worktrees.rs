@@ -702,7 +702,7 @@ fn belongs_to(tree: &Path, repo: &Path) -> bool {
 
 /// Whether a submodule of the worktree `tree` is checked out (its folder holds anything).
 /// `git status` is told to ignore submodules, so what is changed inside one would not show.
-fn has_populated_submodule(tree: &Path) -> bool {
+pub(crate) fn has_populated_submodule(tree: &Path) -> bool {
     let Ok(listed) =
         crate::safe_git::run(crate::safe_git::command(tree).args(["ls-files", "--stage", "-z"]))
     else {

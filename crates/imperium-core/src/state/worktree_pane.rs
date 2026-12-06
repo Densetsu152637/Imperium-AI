@@ -24,7 +24,7 @@ use imperium_protocol::methods::{
 };
 use imperium_protocol::session::{AgentStatus, ROOT_AGENT, SessionEvent};
 
-use super::merge::{background_idle, blocks, check_all, write_all};
+use super::merge::{background_idle, blocks};
 use super::{DaemonState, same_path, write_meta};
 use crate::merge;
 use crate::safe_git;
@@ -565,10 +565,11 @@ impl DaemonState {
 
     /// `worktrees.sync`: the base line's new commits brought into the worktree of a session,
     /// three ways (merge base, the worktree's files, the base line's tip), written uncommitted.
-    /// HEAD does not move, so `behind` stays until the user commits or merges with git; a second
-    /// sync then finds nothing new. Refused for a writer's worktree (its branch is merged into
-    /// its delegator instead) and while any session working in the folder runs a turn or a
-    /// background command.
+    /// HEAD does not move, so `behind` stays until the user commits. Refused while the worktree
+    /// has uncommitted changes (only committed work is merged), for a writer's worktree (its
+    /// branch is merged into its delegator instead), for a session that is not running or keeps
+    /// no checkpoints, and while any session working in the folder runs a turn or a background
+    /// command.
     pub(crate) fn sync_worktree(
         &self,
         params: &WorktreesSyncParams,
@@ -615,8 +616,12 @@ impl DaemonState {
             }
             background_idle(other, &session)?;
         }
-        let running = self.session(id);
-        if running.is_some() && self.checkpoints_of(id).is_none() {
+        // Written under the session's checkpoint lock, with a checkpoint first and the writes put
+        // back if one fails: a session that is not running has neither.
+        let running = self.session(id).ok_or_else(|| {
+            format!("session {id} is not running; resume it first to bring its worktree up to date")
+        })?;
+        if self.checkpoints_of(id).is_none() {
             return Err(format!(
                 "session {id} keeps no checkpoints (sessions.checkpoints), so bringing the base \
                  line into its worktree could not be undone and was not done"
@@ -624,6 +629,15 @@ impl DaemonState {
         }
         let top = safe_git::toplevel(Path::new(&info.path))
             .ok_or_else(|| format!("{} is not a git working tree on this machine", info.path))?;
+        // Only a worktree whose work is committed is merged with its base line.
+        let dirty = merge::uncommitted(&top)?;
+        if !dirty.is_empty() {
+            return Err(format!(
+                "the worktree has uncommitted changes ({}); commit them first, since only a \
+                 worktree whose work is committed is brought up to date",
+                dirty.join(", ")
+            ));
+        }
         merge::require_git(&top)?;
         let tip = row
             .tip
@@ -656,26 +670,16 @@ impl DaemonState {
         if params.dry_run {
             return Ok(result);
         }
-        let written = match &running {
-            // A running session's worktree is part of its files: under its checkpoint lock, a
-            // checkpoint first.
-            Some(session) => self
-                .write_merges(
-                    id,
-                    session,
-                    std::slice::from_ref(&plan),
-                    "Bring the base line's commits into the worktree",
-                )?
-                .is_some(),
-            // Nothing runs there to race the writes.
-            None => match check_all(std::slice::from_ref(&plan))? {
-                Some(checked) => {
-                    write_all(&checked)?;
-                    true
-                }
-                None => false,
-            },
-        };
+        // The session's worktree is part of its files: under its checkpoint lock, a checkpoint
+        // first.
+        let written = self
+            .write_merges(
+                id,
+                &running,
+                std::slice::from_ref(&plan),
+                "Bring the base line's commits into the worktree",
+            )?
+            .is_some();
         if !written {
             result.nothing_to_sync = Some(nothing.into());
             result.repos[0].changed.clear();
@@ -683,17 +687,15 @@ impl DaemonState {
         }
         result.synced = true;
         let files = result.repos[0].changed.len();
-        if let Some(session) = running {
-            session.notify(SessionEvent::Notice {
-                message: format!("Brought {files} files from the base line into the worktree"),
-            });
-            session.report(&format!(
-                "The user brought the base line's new commits into the worktree {}: {files} \
-                 file{} changed on disk, uncommitted. Read a file again before you edit it.",
-                info.path,
-                if files == 1 { "" } else { "s" }
-            ));
-        }
+        running.notify(SessionEvent::Notice {
+            message: format!("Brought {files} files from the base line into the worktree"),
+        });
+        running.report(&format!(
+            "The user brought the base line's new commits into the worktree {}: {files} \
+             file{} changed on disk, uncommitted. Read a file again before you edit it.",
+            info.path,
+            if files == 1 { "" } else { "s" }
+        ));
         Ok(result)
     }
 }
