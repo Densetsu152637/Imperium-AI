@@ -37,7 +37,7 @@ use imperium_local::supervisor::{LoadedStatus, Supervisor};
 pub const TICK: Duration = Duration::from_secs(15);
 /// How often the free memory is measured again.
 pub const BUDGET_CHECK: Duration = Duration::from_secs(30);
-/// How often the loaded models' KV pools are measured (each reads the server's own metrics on
+/// How often the loaded models' KV pools are measured (each reads the server's own `/slots` on
 /// its loopback port), whatever else signals a change.
 pub const POOL_CHECK: Duration = Duration::from_secs(15);
 /// The least change in free memory that moves the budget, so measurement noise does not.
@@ -264,8 +264,10 @@ impl ResidencyController {
 
     /// Measures the loaded models' KV pools (at most every [`POOL_CHECK`]) and carries out the
     /// resizes the governor asks for: a pool that stayed nearly empty restarts smaller, and one
-    /// that was cut to fit beside other models restarts larger once they are gone. Both only
-    /// while the model is not in use; a refused one is looked at again later.
+    /// that was cut to fit beside other models restarts larger once they are gone. Either way
+    /// the model is loaded again at once with its new pool. A shrink happens only while nobody
+    /// uses the model and no load or unload is in flight; a refused one is looked at again
+    /// later.
     async fn resize_pools(&self, supervisor: &Arc<Supervisor>) -> Vec<Planned> {
         let now = self.clock.now();
         {
@@ -759,8 +761,16 @@ mod tests {
             matches!(&done[0].action, Action::ResizePool { model, tokens } if model == "a" && *tokens < grown),
             "{done:?}"
         );
-        // It restarted (nothing ran on it); the next call loads it with the smaller pool.
-        assert!(supervisor.loaded().is_empty());
+        // It restarted (nothing ran on it) and is loaded again at once with the smaller pool:
+        // a shrink never unloads the model ahead of `idle_unload_s`.
+        let loaded = supervisor.loaded();
+        assert_eq!(loaded.len(), 1, "{loaded:?}");
+        assert_eq!(loaded[0].model_id, "a");
+        assert!(loaded[0].pool_tokens < grown, "{loaded:?}");
+        assert!(
+            matches!(&done[0].action, Action::ResizePool { tokens, .. } if *tokens == loaded[0].pool_tokens),
+            "{done:?}"
+        );
     }
 
     fn drain(moves: &mut tokio::sync::broadcast::Receiver<Move>) -> Vec<(String, Reason)> {

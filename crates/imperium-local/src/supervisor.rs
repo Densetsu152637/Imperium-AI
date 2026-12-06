@@ -211,7 +211,7 @@ pub struct SlotTransfer {
 pub type SlotFuture<'a> = Pin<Box<dyn Future<Output = Result<SlotTransfer, String>> + Send + 'a>>;
 pub type StopFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 pub type SpeculatingFuture<'a> = Pin<Box<dyn Future<Output = Option<bool>> + Send + 'a>>;
-pub type KvFillFuture<'a> = Pin<Box<dyn Future<Output = Option<f64>> + Send + 'a>>;
+pub type KvTokensFuture<'a> = Pin<Box<dyn Future<Output = Option<u64>> + Send + 'a>>;
 
 /// A running model server; dropping it stops the server.
 pub trait Server: Send + Sync {
@@ -250,10 +250,10 @@ pub trait Server: Send + Sync {
         Box::pin(async { None })
     }
 
-    /// How full the server's KV cache is, from its own metrics: the share (0 to 1) of the pool's
-    /// cells in use. Read from the local loopback port only. `None` when it cannot say (no
-    /// metrics endpoint, an older server, a runtime that sizes its own cache).
-    fn kv_fill(&self) -> KvFillFuture<'_> {
+    /// How many tokens the server's slots hold in its KV cache now, by its own count. Read from
+    /// the local loopback port only. `None` when it cannot say (no `/slots` endpoint, an older
+    /// server, a runtime that sizes its own cache).
+    fn kv_tokens(&self) -> KvTokensFuture<'_> {
         Box::pin(async { None })
     }
 
@@ -416,7 +416,8 @@ pub struct SwapEvent {
     /// Out: slots saved. In: saved slots its agents will get back.
     pub slots: u32,
     /// Out: `room`, `idle`, `config` (its settings changed), `grow` (a call needs a larger KV
-    /// pool), `promote`, `request` (`models.unload`), or `crashed` (its server exited).
+    /// pool), `shrink` (its pool stayed nearly empty), `promote`, `request` (`models.unload`),
+    /// or `crashed` (its server exited).
     /// In: `swap` (it replaced a
     /// model) or `restore` (it came back to saved slots).
     pub reason: &'static str,
@@ -1532,8 +1533,11 @@ impl Supervisor {
     /// - [`Action::SaveSlot`] saves an agent's slot and frees its cells (it must not be in use).
     /// - [`Action::RestoreSlot`] and [`Action::Load`] bring an agent's context back ahead of its
     ///   next call, loading its model if needed, with a call that reserves almost nothing.
-    /// - [`Action::ResizePool`] makes a model restart with a pool of at least `tokens` once no
-    ///   call runs on it.
+    /// - [`Action::ResizePool`] makes a model restart with a pool of `tokens` once no call runs
+    ///   on it: at least that many to grow (a waiting call restarts it, else it restarts and is
+    ///   loaded again at once), exactly that many to shrink. A shrink is refused, changing
+    ///   nothing, while the model is in use, waited for, claimed by an agent mid-turn, or while
+    ///   a load or unload is in flight; it restarts the model and loads it again at once.
     /// - [`Action::SetBudget`] replaces the memory budget.
     pub async fn execute(&self, action: Action, reason: Reason) -> Result<(), String> {
         match action {
@@ -1563,36 +1567,68 @@ impl Supervisor {
             Action::RestoreSlot { model, holder } => self.bring_back(&model, &holder, reason).await,
             Action::Load { model } => self.bring_back(&model, "residency", reason).await,
             Action::ResizePool { model, tokens } => {
-                let (busy, shrinking) = {
+                let (busy, held, idle_since) = {
                     let mut state = lock(&self.state);
+                    let users = lock(&self.presence.users);
                     let Some(entry) = state.loaded.get_mut(&model) else {
                         return Err(format!("{model} is not loaded"));
                     };
                     if entry.pool.tokens.is_none() || entry.launch.pool_fixed {
                         return Err(format!("the KV pool of {model} cannot grow"));
                     }
-                    let shrinking = tokens < entry.pool.pool_tokens;
                     // A shrink is never worth holding calls back for: it happens only while
-                    // nothing runs on the model, and the next look decides afresh.
-                    if shrinking
-                        && (entry.busy() || entry.stale || entry.growing || entry.promoting)
-                    {
-                        return Err(format!("{model} is in use, so its KV pool is not shrunk"));
-                    }
+                    // nothing runs on the model, no call waits for it, no agent is mid-turn on
+                    // it (between its calls), and no load or unload is in flight, so a call
+                    // arriving meanwhile never waits out another model's load behind it. The
+                    // next look decides afresh.
+                    let held = if tokens < entry.pool.pool_tokens {
+                        if entry.busy() || entry.stale || entry.growing || entry.promoting {
+                            return Err(format!("{model} is in use, so its KV pool is not shrunk"));
+                        }
+                        if Presence::claims(&users, &model, &entry.batch, None) != Claim::None {
+                            return Err(format!(
+                                "an agent is mid-turn on {model}, so its KV pool is not shrunk"
+                            ));
+                        }
+                        let Ok(swapping) = Arc::clone(&self.swapping).try_lock_owned() else {
+                            return Err(format!(
+                                "a model is loading or unloading, so the KV pool of {model} is \
+                                 not shrunk now"
+                            ));
+                        };
+                        Some(swapping)
+                    } else {
+                        None
+                    };
                     entry.stale = true;
                     entry.growing = true;
-                    (entry.busy(), shrinking)
+                    let idle_since = (
+                        *lock(&entry.pool.last_used),
+                        *lock(&entry.pool.last_interactive),
+                    );
+                    (entry.busy(), held, idle_since)
                 };
-                if shrinking {
+                if held.is_some() {
                     // The pool it starts with next is the one asked for, not the most it grew to.
                     lock(&self.grown).insert(model.clone(), tokens);
                 } else {
                     self.grow_to(&model, tokens);
                 }
                 self.changed.notify_waiters();
-                if !busy {
-                    let swapping = Arc::clone(&self.swapping).lock_owned().await;
-                    self.restart_flagged(&model, swapping).await;
+                if busy {
+                    // A call waits for it: that call restarts it ([`Step::Restart`]).
+                    return Ok(());
+                }
+                let swapping = match held {
+                    Some(swapping) => swapping,
+                    None => Arc::clone(&self.swapping).lock_owned().await,
+                };
+                self.restart_flagged(&model, swapping).await;
+                // Nothing waited to load it again: it is loaded with its new pool now, so a
+                // resize never unloads a model (only `idle_unload_s` does).
+                if !lock(&self.state).loaded.contains_key(&model) {
+                    self.bring_back(&model, "residency", reason).await?;
+                    self.keep_idle_since(&model, idle_since);
                 }
                 Ok(())
             }
@@ -1627,6 +1663,20 @@ impl Supervisor {
             .await
             .map(drop)
             .map_err(|error| error.to_string())
+    }
+
+    /// Puts back when `id` was last used, and last used by the user's own calls, after a
+    /// restart that only resized its pool, so the reload does not count as use: the idle unload
+    /// and the interactive hold still run from the last real call. Left alone when a call runs
+    /// on it or waits for it by now.
+    fn keep_idle_since(&self, id: &str, (used, interactive): (Instant, Option<Instant>)) {
+        let state = lock(&self.state);
+        if let Some(entry) = state.loaded.get(id)
+            && !entry.busy()
+        {
+            *lock(&entry.pool.last_used) = used;
+            *lock(&entry.pool.last_interactive) = interactive;
+        }
     }
 
     /// Sets how background calls give way to the user's: they wait while `view` reports
@@ -2060,6 +2110,20 @@ impl Supervisor {
     /// KV pool beside the models loaded (other than itself), or on their memory too when it only
     /// fits once they are swapped out; `None` when it does not fit this machine.
     pub fn estimate(&self, model: &LocalModel) -> Option<(Placement, u32)> {
+        self.estimate_in(model, true)
+    }
+
+    /// The KV pool `model` would get if it were loaded now beside the models loaded (other than
+    /// itself), with none of them swapped out; `None` when it does not fit beside them. What a
+    /// squeezed pool may grow back to ([`crate::elastic`]): unlike [`Supervisor::estimate`] it
+    /// never counts memory the other models hold.
+    fn room_beside_loaded(&self, model: &LocalModel) -> Option<u32> {
+        self.estimate_in(model, false).map(|(_, pool)| pool)
+    }
+
+    /// [`Supervisor::estimate`]; with `or_whole_budget`, a model that does not fit beside the
+    /// loaded models is placed on the whole budget (as if they were swapped out).
+    fn estimate_in(&self, model: &LocalModel, or_whole_budget: bool) -> Option<(Placement, u32)> {
         let backend = Arc::clone(self.backend(model.format)?);
         let launch = self.launch(&model.id);
         let left = {
@@ -2080,7 +2144,11 @@ impl Supervisor {
             }
         };
         let place = self.placer(model, backend);
-        let placement = place(left).or_else(|| place(self.budget()))?;
+        let placement = match place(left) {
+            Some(placement) => placement,
+            None if or_whole_budget => place(self.budget())?,
+            None => return None,
+        };
         let drafting = self.drafting(model, &launch, launch.pool_tokens);
         Some((
             placement,
@@ -2279,11 +2347,16 @@ impl Supervisor {
     }
 
     /// The pools of the loaded models that can grow and shrink, as measured now, for
-    /// [`crate::elastic::PoolGovernor`]: each one's fill is read from its server's own metrics
-    /// (on the loopback port), and a squeezed pool also gets the room it would have if it were
-    /// loaded now, beside the other loaded models.
+    /// [`crate::elastic::PoolGovernor`]: the tokens each one's server holds in its KV cache are
+    /// read from the server itself (on the loopback port, all servers at once), and a squeezed
+    /// pool also gets the room it would have if it were loaded now beside the other loaded
+    /// models, without unloading any of them.
     pub async fn pool_samples(&self) -> Vec<PoolSample> {
-        let status = self.loaded();
+        let status: Vec<LoadedStatus> = self
+            .loaded()
+            .into_iter()
+            .filter(|model| model.pool_elastic && !model.stale && !model.crashed)
+            .collect();
         let servers: HashMap<String, Arc<dyn Server>> = {
             let state = lock(&self.state);
             state
@@ -2292,24 +2365,26 @@ impl Supervisor {
                 .map(|(id, loaded)| (id.clone(), Arc::clone(&loaded.server)))
                 .collect()
         };
-        let mut samples = Vec::new();
-        for model in status {
-            if !model.pool_elastic || model.stale || model.crashed {
-                continue;
+        let readings = futures_util::future::join_all(status.iter().map(|model| {
+            let server = servers.get(&model.model_id).cloned();
+            async move {
+                match server {
+                    Some(server) => server.kv_tokens().await,
+                    None => None,
+                }
             }
-            let fill = match servers.get(&model.model_id) {
-                Some(server) => server.kv_fill().await,
-                None => None,
-            };
+        }))
+        .await;
+        let mut samples = Vec::new();
+        for (model, cached) in status.iter().zip(readings) {
             let room = if model.squeezed {
                 self.model(&model.model_id)
-                    .and_then(|local| self.estimate(&local))
-                    .map(|(_, pool)| pool)
+                    .and_then(|local| self.room_beside_loaded(&local))
             } else {
                 None
             };
             let floor = self.pool_floor(&model.model_id, model.pool_tokens);
-            samples.extend(PoolSample::of(&model, floor, fill, room));
+            samples.extend(PoolSample::of(model, floor, cached, room));
         }
         samples
     }
@@ -4866,8 +4941,7 @@ mod tests {
             spec.args().join(" "),
             "--model m.gguf --host 127.0.0.1 --ctx-size 32768 --kv-unified \
              --kv-unified-per-slot 8192 --parallel 4 --no-cache-idle-slots --n-gpu-layers 20 \
-             --cache-type-k q8_0 --cache-type-v q4_0 --flash-attn on --cache-ram 1024 --jinja \
-             --metrics"
+             --cache-type-k q8_0 --cache-type-v q4_0 --flash-attn on --cache-ram 1024 --jinja"
         );
         // With the whole pool as the context the cap cannot bind, so it is left out.
         let whole = LaunchSpec {

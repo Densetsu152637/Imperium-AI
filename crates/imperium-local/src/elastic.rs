@@ -16,8 +16,10 @@
 //!
 //! The governor is pure: it is given the time ([`Clock`]) and what was measured
 //! ([`PoolSample`]), and answers with the moves to make ([`Resize`]). The residency controller
-//! reads the samples and carries the moves out; fill comes from the server's own `/metrics`
-//! ([`crate::supervisor::Server::kv_fill`], read on the loopback port only).
+//! reads the samples and carries the moves out; fill comes from the tokens the server's own
+//! `/slots` says its slots hold ([`crate::supervisor::Server::kv_tokens`], read on the loopback
+//! port only), or the tokens the running calls reserved when that is more or cannot be read.
+//! A shrink or growth restarts the model and loads it again at once with the new pool.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -120,10 +122,10 @@ pub struct PoolSample {
     pub pool_tokens: u32,
     /// The pool it starts with: a shrink never goes below it.
     pub floor: u32,
-    /// How full the pool is (0 to 1): the server's own count of cells in use, or the tokens
+    /// How full the pool is (0 to 1): the tokens the server's slots hold, or the tokens
     /// reserved by running calls, whichever is more.
     pub fill: f64,
-    /// No call runs on it and none is queued.
+    /// No call runs on it, none is queued, and no agent is mid-turn on it (between its calls).
     pub idle: bool,
     /// Calls waiting for a slot or for tokens.
     pub queued: u32,
@@ -134,31 +136,30 @@ pub struct PoolSample {
 }
 
 impl PoolSample {
-    /// The sample of `status`, from the server's `metrics_fill` (when it could be read), the
-    /// starting pool `floor`, and for a squeezed pool the `room` there is now. `None` for a
-    /// model whose pool is not elastic (fixed, a runtime that sizes its own cache) or that is
-    /// already restarting or has crashed.
+    /// The sample of `status`, from the tokens the server's slots hold (`cached_tokens`, when
+    /// they could be read), the starting pool `floor`, and for a squeezed pool the `room` there
+    /// is now. `None` for a model whose pool is not elastic (fixed, a runtime that sizes its own
+    /// cache) or that is already restarting or has crashed.
     pub fn of(
         status: &LoadedStatus,
         floor: u32,
-        metrics_fill: Option<f64>,
+        cached_tokens: Option<u64>,
         room: Option<u32>,
     ) -> Option<PoolSample> {
         if !status.pool_elastic || status.stale || status.crashed || status.pool_tokens == 0 {
             return None;
         }
-        let reserved = f64::from(status.pool_reserved_tokens) / f64::from(status.pool_tokens);
-        let fill = metrics_fill
-            .filter(|fill| fill.is_finite())
-            .unwrap_or(0.0)
-            .max(reserved)
-            .clamp(0.0, 1.0);
+        let pool = f64::from(status.pool_tokens);
+        // Precision loss is irrelevant: a count of tokens far below 2^52.
+        let cached = cached_tokens.map_or(0.0, |tokens| tokens as f64) / pool;
+        let reserved = f64::from(status.pool_reserved_tokens) / pool;
+        let fill = cached.max(reserved).clamp(0.0, 1.0);
         Some(PoolSample {
             model: status.model_id.clone(),
             pool_tokens: status.pool_tokens,
             floor,
             fill,
-            idle: status.slots_in_use == 0 && status.queued == 0,
+            idle: status.slots_in_use == 0 && status.queued == 0 && !status.claimed,
             queued: status.queued,
             squeezed: status.squeezed,
             room: room.filter(|_| status.squeezed),
@@ -600,19 +601,29 @@ mod tests {
     }
 
     #[test]
-    fn the_sample_takes_the_larger_of_the_metrics_and_the_reservations() {
-        let low = PoolSample::of(&status(32_768, 3_277), 16_384, Some(0.05), None).unwrap();
+    fn the_sample_takes_the_larger_of_the_cached_tokens_and_the_reservations() {
+        let low = PoolSample::of(&status(32_768, 3_277), 16_384, Some(1_638), None).unwrap();
         assert!((low.fill - 0.1).abs() < 1e-3, "{}", low.fill);
         assert!(low.idle);
-        let metrics = PoolSample::of(&status(32_768, 0), 16_384, Some(0.6), None).unwrap();
-        assert!((metrics.fill - 0.6).abs() < 1e-9);
+        let cached = PoolSample::of(&status(32_768, 0), 16_384, Some(19_661), None).unwrap();
+        assert!((cached.fill - 0.6).abs() < 1e-3, "{}", cached.fill);
+        // More than the pool (cells shared between slots counted twice) is a full pool.
+        let over = PoolSample::of(&status(32_768, 0), 16_384, Some(40_000), None).unwrap();
+        assert!((over.fill - 1.0).abs() < 1e-9);
         // No reading: the reservations alone.
         let blind = PoolSample::of(&status(32_768, 16_384), 16_384, None, None).unwrap();
         assert!((blind.fill - 0.5).abs() < 1e-9);
-        // A call running or queued is not idle.
-        let mut running = status(32_768, 0);
-        running.slots_in_use = 1;
-        assert!(!PoolSample::of(&running, 16_384, None, None).unwrap().idle);
+        // A call running or queued, or an agent mid-turn between its calls, is not idle.
+        let busy: [fn(&mut LoadedStatus); 3] = [
+            |s| s.slots_in_use = 1,
+            |s| s.queued = 1,
+            |s| s.claimed = true,
+        ];
+        for change in busy {
+            let mut other = status(32_768, 0);
+            change(&mut other);
+            assert!(!PoolSample::of(&other, 16_384, None, None).unwrap().idle);
+        }
         // Not elastic, restarting, or crashed: no sample.
         let changes: [fn(&mut LoadedStatus); 3] = [
             |s| s.pool_elastic = false,

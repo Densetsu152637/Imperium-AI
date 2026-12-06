@@ -14,7 +14,7 @@ use tokio::process::{Child, Command};
 
 use crate::backend::{LLAMA_CPP, NCM, VLLM};
 use crate::supervisor::{
-    KvFillFuture, LaunchError, LaunchFuture, LaunchSpec, Launcher, Server, SlotFuture,
+    KvTokensFuture, LaunchError, LaunchFuture, LaunchSpec, Launcher, Server, SlotFuture,
     SlotTransfer, SpeculatingFuture, StopFuture,
 };
 
@@ -479,20 +479,22 @@ impl ProcessServer {
         speculating_in(&slots)
     }
 
-    /// `GET /metrics` on the server's own loopback port (llama.cpp b12180, started with
-    /// `--metrics`): the share of KV cells in use. `None` when the reply cannot be read.
-    async fn metrics_fill(&self) -> Option<f64> {
+    /// `GET /slots` on the server's own loopback port (llama.cpp b12180): the tokens its slots
+    /// hold in the KV cache. A short timeout, so one slow server does not hold the residency
+    /// controller's look back. `None` when the reply cannot be read.
+    async fn slots_tokens(&self) -> Option<u64> {
         let response = self
             .http
-            .get(format!("{}/metrics", self.root))
-            .timeout(Duration::from_secs(5))
+            .get(format!("{}/slots", self.root))
+            .timeout(KV_READ_TIMEOUT)
             .send()
             .await
             .ok()?;
         if !response.status().is_success() {
             return None;
         }
-        kv_fill_in(&response.text().await.ok()?)
+        let slots: serde_json::Value = response.json().await.ok()?;
+        cached_tokens_in(&slots)
     }
 
     /// `POST /slots/{slot}?action=save|restore` with the file name (llama.cpp b12180); the
@@ -558,8 +560,8 @@ impl Server for ProcessServer {
         Box::pin(self.slots_speculating())
     }
 
-    fn kv_fill(&self) -> KvFillFuture<'_> {
-        Box::pin(self.metrics_fill())
+    fn kv_tokens(&self) -> KvTokensFuture<'_> {
+        Box::pin(self.slots_tokens())
     }
 
     fn stop(&self) -> StopFuture<'_> {
@@ -910,21 +912,21 @@ fn speculating_in(slots: &serde_json::Value) -> Option<bool> {
     (!flags.is_empty()).then(|| flags.contains(&true))
 }
 
-/// The share of KV cells in use in a Prometheus `/metrics` reply: llama.cpp's
-/// `llamacpp:kv_cache_usage_ratio` (0 to 1), clamped to that range. `None` when the reply has
-/// no such line or it is not a number.
-pub(crate) fn kv_fill_in(metrics: &str) -> Option<f64> {
-    metrics.lines().find_map(|line| {
-        let rest = line.trim().strip_prefix("llamacpp:kv_cache_usage_ratio")?;
-        // A sample line is `name value` or `name{labels} value`; a longer name is another metric.
-        let value = match rest.chars().next()? {
-            ' ' | '\t' => rest,
-            '{' => rest.split_once('}')?.1,
-            _ => return None,
-        };
-        let ratio: f64 = value.split_whitespace().next()?.parse().ok()?;
-        ratio.is_finite().then_some(ratio.clamp(0.0, 1.0))
-    })
+/// The tokens the slots of a `/slots` reply hold in the KV cache: the sum of each slot's
+/// `n_prompt_tokens` (llama.cpp b12180 has no KV usage metric; a slot's cached sequence is the
+/// closest count). A slot that has not run a task yet has no such field and holds nothing.
+/// `None` when the reply is not a list of slots.
+pub(crate) fn cached_tokens_in(slots: &serde_json::Value) -> Option<u64> {
+    let slots = slots.as_array()?;
+    if slots.is_empty() || slots.iter().any(|slot| slot["id"].as_u64().is_none()) {
+        return None;
+    }
+    Some(
+        slots
+            .iter()
+            .filter_map(|slot| slot["n_prompt_tokens"].as_u64())
+            .fold(0u64, u64::saturating_add),
+    )
 }
 
 /// Asks the OS for a free port. Another process could take it before the server binds; the
@@ -997,22 +999,20 @@ mod tests {
     }
 
     #[test]
-    fn the_metrics_reply_gives_the_kv_cache_fill() {
-        let reply = "# HELP llamacpp:kv_cache_usage_ratio KV-cache usage.\n\
-                     # TYPE llamacpp:kv_cache_usage_ratio gauge\n\
-                     llamacpp:kv_cache_usage_ratio_other 0.9\n\
-                     llamacpp:kv_cache_usage_ratio 0.125\n\
-                     llamacpp:kv_cache_tokens 2048\n";
-        assert_eq!(kv_fill_in(reply), Some(0.125));
-        assert_eq!(
-            kv_fill_in("llamacpp:kv_cache_usage_ratio{model=\"m\"} 0.5"),
-            Some(0.5)
-        );
-        // Out of range is clamped; no line, or no number, says nothing.
-        assert_eq!(kv_fill_in("llamacpp:kv_cache_usage_ratio 1.7"), Some(1.0));
-        assert_eq!(kv_fill_in("llamacpp:kv_cache_tokens 2048\n"), None);
-        assert_eq!(kv_fill_in("llamacpp:kv_cache_usage_ratio NaN"), None);
-        assert_eq!(kv_fill_in(""), None);
+    fn the_slots_reply_gives_the_tokens_held_in_the_kv_cache() {
+        use serde_json::json;
+        let reply = json!([
+            {"id": 0, "n_ctx": 32768, "n_prompt_tokens": 2048, "is_processing": false},
+            {"id": 1, "n_ctx": 32768, "n_prompt_tokens": 1024, "is_processing": true},
+            // No task yet: nothing cached.
+            {"id": 2, "n_ctx": 32768, "is_processing": false}
+        ]);
+        assert_eq!(cached_tokens_in(&reply), Some(3072));
+        assert_eq!(cached_tokens_in(&json!([{"id": 0}])), Some(0));
+        // No slots, not slots, or an error body: nothing is known.
+        assert_eq!(cached_tokens_in(&json!([])), None);
+        assert_eq!(cached_tokens_in(&json!([{"n_prompt_tokens": 5}])), None);
+        assert_eq!(cached_tokens_in(&json!({"error": {"code": 501}})), None);
     }
 
     #[tokio::test]
