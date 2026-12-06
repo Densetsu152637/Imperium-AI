@@ -453,14 +453,14 @@ impl Pack {
     }
 
     /// Whether a section of the text `base` (a reference without anchor) points at is for the
-    /// root agent only: marked so, or noted so by an index row. Such sections are left out of
-    /// what another role is served.
+    /// root agent only: marked so, noted so by an index row, or listed by the root's index alone
+    /// (and not offered to every role). Such sections are left out of what another role is
+    /// served.
     pub(crate) fn root_section_of(&self, base: &str, section: &text::Section) -> bool {
+        let reference = format!("{}#{}", self.normalise(base), section.anchor);
         text::root_section(section)
-            || holds(
-                &self.root_sections,
-                &format!("{}#{}", self.normalise(base), section.anchor),
-            )
+            || holds(&self.root_sections, &reference)
+            || (holds(&self.root_refs, &reference) && !holds(&self.shared, &reference))
     }
 
     /// A reference (without the pack's name) in the form the index keeps: a skill's `SKILL.md`

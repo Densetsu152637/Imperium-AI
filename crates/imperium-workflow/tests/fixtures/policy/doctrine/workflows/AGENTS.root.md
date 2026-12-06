@@ -17,5 +17,6 @@ This file owns overall task responsibility and reporting. Load owners by trigger
 | Stalls, limits, replacement or ownership transfer | skill `doctrine:recovery` (Stalls and recovery) | |
 | Writing the first checkpoint, before handoff or expected context loss | skill `doctrine:recovery` (Context recovery) | |
 | Pushes, PRs and merges | skill `doctrine:git-publication` | |
+| Triaging lesson candidates | [failure catalog index](../learning/failure-catalog.md#index) | |
 
 Shared owners: every entry in the [leaf index](AGENTS.leaf.md#leaf-index), applied in full by root, including sections marked root only.

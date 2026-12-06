@@ -1095,6 +1095,44 @@ mod tests {
     }
 
     #[test]
+    fn a_section_only_the_root_index_lists_is_left_out_of_the_whole_file() {
+        let project = project();
+        let index = doctrine_index(project.path(), Some(true));
+        let root = pack::tests::doctrine_fixture();
+        for role in ["leaf", "critic"] {
+            // The section itself is refused...
+            assert!(matches!(
+                index.load_as(role, "doctrine:learning/failure-catalog.md#index"),
+                Err(LoadError::RootOnly(..))
+            ));
+            // ...and the whole file is served without it.
+            let whole = index
+                .load_as(role, "doctrine:learning/failure-catalog.md")
+                .unwrap();
+            assert!(whole.contains("Retry a flaky check"), "{whole}");
+            assert!(!whole.contains("Root triages candidate lessons"), "{whole}");
+            assert!(
+                whole.contains("\"Index\" is for the root agent only"),
+                "{whole}"
+            );
+            // A file tool does not read it past context_load either.
+            let why = index
+                .withheld_file(role, &root.join("learning/failure-catalog.md"))
+                .unwrap();
+            assert!(
+                why.contains("doctrine:learning/failure-catalog.md"),
+                "{why}"
+            );
+        }
+        let whole = index.load("doctrine:learning/failure-catalog.md").unwrap();
+        assert!(whole.contains("Root triages candidate lessons"));
+        assert_eq!(
+            index.withheld_file("root", &root.join("learning/failure-catalog.md")),
+            None
+        );
+    }
+
+    #[test]
     fn stubs_are_served_as_their_skill_or_its_section() {
         let project = project();
         let index = doctrine_index(project.path(), Some(true));
