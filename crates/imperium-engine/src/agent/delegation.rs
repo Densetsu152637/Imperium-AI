@@ -226,6 +226,13 @@ impl Agent {
         // the deadline, since the user chose it; the delegator is told.
         let deadline_note = |spec: &str, agent: &str, notes: &mut Vec<String>| {
             let Some(limit) = deadline_s else { return };
+            if !self.shared.catalog.iter().any(|row| row.model.spec == spec) {
+                notes.push(format!(
+                    "the model of the agent {agent} is not in the model table, so the task's \
+                     deadline could not be checked against it"
+                ));
+                return;
+            }
             if let Some(why) = crate::model::deadline_miss(
                 &self.shared.catalog,
                 &self.shared.routing,

@@ -1727,8 +1727,10 @@ permissions as before.
   estimated, and a model named in the call is never skipped for it. When that leaves nothing in a
   task's confined location, the deadline is dropped there, with a notice. Escalation applies the
   same deadline. A deadline can cost money: when it passes local rows over and the task runs on a
-  hosted row (or the session's model, when nothing fits), the notice says "the deadline moved
-  this task to a paid hosted model" and names it; the task is not refused. An agent file's
+  hosted row (or the session's model, when nothing fits), the notice names it and the task is
+  not refused. It says "the deadline moved this task to a paid hosted model" only when a local
+  row would have won without the deadline and the hosted row has a price above zero; otherwise
+  it says "the deadline passed over local models; this task runs on hosted model <m>". An agent file's
   `model:` (and `inherit`) is the user's choice, so it is kept when it would miss the deadline,
   with a notice; only a model named in the call is exempt without one. The weights
   `routing.score_mtok` and `routing.wait_usd_per_min` must be zero or more; a negative or

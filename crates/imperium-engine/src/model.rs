@@ -446,12 +446,29 @@ pub(crate) fn route_noted_floor(
         if !listed.is_empty() {
             notes.push(format!("routing skipped {}", listed.join("; ")));
         }
-        // The deadline cost the user the free local rows: the task now runs on a hosted model.
         if by_deadline && !model.local {
-            notes.push(format!(
-                "the deadline moved this task to a paid hosted model: {}",
-                model.model
-            ));
+            // "Moved" is claimed only when, without the deadline, a local row would have won.
+            let open = TaskRequest {
+                deadline_s: None,
+                ..request
+            };
+            let moved = route_noted_floor(catalog, routing, fallback, open, floor_tier, local)
+                .model
+                .local;
+            let paid = model
+                .pricing
+                .is_some_and(|p| p.input_usd_per_mtok + p.output_usd_per_mtok > 0.0);
+            notes.push(if moved && paid {
+                format!(
+                    "the deadline moved this task to a paid hosted model: {}",
+                    model.model
+                )
+            } else {
+                format!(
+                    "the deadline passed over local models; this task runs on hosted model {}",
+                    model.model
+                )
+            });
         }
         Routed {
             model,
@@ -2169,6 +2186,31 @@ tier = "basic"
                 relaxed.notes
             );
         }
+        // A free hosted row is not called paid.
+        let mut free_rows = rows.clone();
+        free_rows
+            .iter_mut()
+            .find(|c| c.id == "mid")
+            .unwrap()
+            .model
+            .pricing = None;
+        let free = route_noted(
+            &free_rows,
+            &RoutingSettings::default(),
+            &fallback(),
+            TaskRequest {
+                deadline_s: Some(40),
+                ..TaskRequest::default()
+            },
+            Some(&swapping),
+        );
+        let notes = free.notes.join(" | ");
+        assert!(
+            notes.contains(
+                "the deadline passed over local models; this task runs on hosted model mid"
+            ) && !notes.contains("paid hosted"),
+            "{notes}"
+        );
         // Hosted for another reason (no local row loaded or fitting): no deadline notice.
         let none = ScoredLocal(vec![
             ("small", Availability::Unavailable, 0, 0, Some(1.0)),

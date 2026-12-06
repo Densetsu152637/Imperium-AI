@@ -709,7 +709,8 @@ providers, are outside the contract.
 
 **Deadlines (implemented):** `spawn_agent` takes an optional integer `deadline_s` (10 to 86,400
 seconds), the longest the delegator can wait for the report. Local models that cannot make it are
-passed over, so a deadline can send the task to a paid hosted model; the notice says so (see
+passed over, so a deadline can send the task to a hosted model, which costs money when the row
+has a price; the notice says so (see
 [routing extras](04-models-and-routing.md#routing-extras-implemented)). A value outside the range,
 or not a whole number, is refused.
 
