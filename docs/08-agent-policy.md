@@ -128,6 +128,21 @@ daemon finds the bundled pack itself; the command line has its own lookup of the
 stays in `imperium-engine`, where it is tied to the agent's state. The
 [cleanup plan](plans/cleanup.md#decision-the-policy-crate) records the decisions.
 
+**Rule strings (parser and matcher built, not yet used by evaluation).** The `rules` module of
+`imperium-policy` reads Claude Code's rule syntax: `Tool` or `Tool(specifier)` in `allow`, `ask`
+and `deny` lists. `Bash(...)` is a whole-text wildcard (`*` matches any text including spaces;
+a trailing ` *` or `:*` also matches the bare command); a command line is read into its parts
+(`&&`, `||`, `;`, `|`, `|&`, `&`, newline, and commands inside `$( )`, backticks, `<( )`, groups and
+loop bodies) and its redirect targets, fixed wrappers (`timeout`, `time`, `nice`, `nohup`,
+`stdbuf`, `command`, `builtin`, `noglob`, bare `xargs`) and leading assignments are stripped before
+matching, and an allow rule matches past only a short list of safe variables. A line that cannot be
+read in full, or ends in a dangling `&&`, `||` or `|`, is never allowed by a rule. `Read` and
+`Edit` take gitignore-style paths with four anchors (`//` root, `~/` home, `/` the scope's folder,
+and relative to the working directory) and a `Read` deny also covers `Edit`. `WebFetch` takes
+`domain:` patterns, and MCP rules take `mcp__<server>`, `mcp__<server>__*` or a tool glob (an allow
+glob must follow a literal `mcp__<server>__`). Imperium's own tool names are accepted as aliases.
+The old `rules` table and its evaluator are unchanged until the evaluator moves to these rules.
+
 ## How a pack maps onto the engine
 
 | Pack concept                    | Imperium mechanism                                              |
