@@ -16,12 +16,17 @@ name = "limit_probe"
 path = "src/bin/limit_probe.rs"
 required-features = ["test-support"]
 
+# The standalone launcher the repository's check scripts run commands through.
+[[bin]]
+name = "imperium-limit"
+path = "src/bin/imperium-limit.rs"
+
 [features]
 # The probe binary. Enabled only by this crate's own dev-dependency below.
 test-support = []
 
 [dependencies]
-tokio = { version = "1.54.1", features = ["process", "rt", "time", "sync", "macros", "net"] }
+tokio = { version = "1.54.1", features = ["process", "rt", "time", "sync", "macros", "net", "signal"] }
 
 [target.'cfg(unix)'.dependencies]
 # Safe wrappers: rlimits, process groups, signals, directory-relative cgroup files, inotify.

@@ -450,6 +450,28 @@ pub fn trusted_projects_key(key: &str) -> bool {
     key == "mcp" || key.starts_with("mcp.trusted_projects")
 }
 
+/// Whether a settings key is `limits` or inside it: the caps on every process Imperium starts.
+/// Raising one, or turning the watchdog off, is the user's own call, so the command-line floor
+/// asks about every change an agent makes to one. Case-insensitive.
+pub fn limits_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key == "limits" || key.starts_with("limits.")
+}
+
+/// Whether a settings key is `hardware.ram_mb` (or the table holding it): the memory every `auto`
+/// cap is a share of, so a larger value raises them all. Case-insensitive.
+pub fn ram_override_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key == "hardware" || key == "hardware.ram_mb"
+}
+
+/// Whether a settings key is `limits.mode` (or the whole `limits` table, which holds it): caps
+/// on or off. An agent never changes it, so the command-line floor refuses outright.
+pub fn limits_mode_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key == "limits" || key == "limits.mode"
+}
+
 /// Whether only a process of the user's own may change this settings key through the daemon:
 /// a runtime binary, path, arguments or update policy, or the trusted projects.
 pub fn user_only_setting(key: &str) -> bool {
@@ -755,6 +777,14 @@ const FLOOR_PATHS: &[&str] = &[
     // Which secret store the daemon uses; the CLI follows it.
     "secrets.backend",
 ];
+
+/// The file-name patterns the safety floor guards as secrets (`.env`, `*.pem`, `id_rsa*`, the
+/// daemon's own record and secret files, and the like), for code that must leave the same files
+/// out, such as a copy of a workspace.
+#[must_use]
+pub fn floor_path_patterns() -> &'static [&'static str] {
+    FLOOR_PATHS
+}
 
 /// Whether the built-in safety floor covers a call: a destructive command (see
 /// [`crate::floor`]) or one that names a folder of [`refuse_access_under`] (the browser

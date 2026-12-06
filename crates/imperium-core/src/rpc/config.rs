@@ -202,7 +202,11 @@ impl Connection {
                 if super::access::widening_setting(&params.key) {
                     self.user_only_widening(false, &format!("change {}", params.key))?;
                 }
-                crate::config::set(&self.state, params)
+                let key = params.key.clone();
+                let done = crate::config::set(&self.state, params)?;
+                // A cap that went up (or a changed `limits.mode`) is announced with its source.
+                crate::limits::config_changed(&key, self.peer.map(|(pid, _)| pid));
+                Ok(done)
             }),
             PersonalitiesList::NAME => {
                 call::<PersonalitiesList>(c.params.take(), |_: PersonalitiesListParams| {
@@ -381,14 +385,15 @@ impl Connection {
             }
             PluginsSetSecret::NAME => {
                 call::<PluginsSetSecret>(c.params.take(), |params: PluginsSetSecretParams| {
-                    self.user_only("save a plugin's secret")?;
-                    crate::plugin_install::set_secret(&self.state, params).map_err(refused)
+                    self.secret_write_gate(true, "save a plugin's secret")?;
+                    crate::plugin_install::set_secret(&self.state, params).map_err(secret_refusal)
                 })
             }
             PluginsDeleteSecret::NAME => {
                 call::<PluginsDeleteSecret>(c.params.take(), |params: PluginsDeleteSecretParams| {
-                    self.user_only("delete a plugin's secret")?;
-                    crate::plugin_install::delete_secret(&self.state, params).map_err(refused)
+                    self.secret_write_gate(true, "delete a plugin's secret")?;
+                    crate::plugin_install::delete_secret(&self.state, params)
+                        .map_err(secret_refusal)
                 })
             }
             PluginsSuggestions::NAME => {
