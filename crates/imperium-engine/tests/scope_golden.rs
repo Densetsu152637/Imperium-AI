@@ -22,13 +22,7 @@ struct Fake {
 }
 
 fn stream(chunk: Value) -> String {
-    format!(
-        "data: {chunk}
-
-data: [DONE]
-
-"
-    )
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
 }
 
 /// The model sets a plan, reads the file, marks the first step done, and finishes.
