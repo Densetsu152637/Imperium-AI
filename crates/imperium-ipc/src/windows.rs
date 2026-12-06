@@ -293,12 +293,24 @@ fn create_instance(name: &str, sddl: &str, first: bool) -> io::Result<NamedPipeS
 /// entries) with one entry, full access for their SID. Apply it to a secret file while it is
 /// still empty, so the content is never readable by anyone else.
 pub fn restrict_to_current_user(path: &Path) -> io::Result<()> {
+    set_protected_dacl(path, &format!("D:P(A;;FA;;;{})", current_user_sid()?))
+}
+
+/// Restricts the folder at `path` to the current user, and everything made in it afterwards: a
+/// protected DACL whose one entry (full access for their SID) is inherited by files and
+/// subfolders. Apply it to an empty folder before anything is created there, so no file ever
+/// exists with the parent's wider list.
+pub fn restrict_folder_to_current_user(path: &Path) -> io::Result<()> {
+    set_protected_dacl(path, &format!("D:P(A;OICI;FA;;;{})", current_user_sid()?))
+}
+
+fn set_protected_dacl(path: &Path, sddl: &str) -> io::Result<()> {
     use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
     use windows_sys::Win32::Security::{
         ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
         PROTECTED_DACL_SECURITY_INFORMATION,
     };
-    let descriptor = Descriptor::from_sddl(&format!("D:P(A;;FA;;;{})", current_user_sid()?))?;
+    let descriptor = Descriptor::from_sddl(sddl)?;
     let mut present = 0;
     let mut defaulted = 0;
     let mut dacl: *mut ACL = null_mut();

@@ -266,7 +266,14 @@ fn restrict_folder(dir: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
 }
 
-#[cfg(not(unix))]
+/// An owner-only folder whose new files inherit that: a protected DACL with one inheritable
+/// entry for the current user, set before any file is made in it.
+#[cfg(windows)]
+fn restrict_folder(dir: &Path) -> std::io::Result<()> {
+    imperium_ipc::restrict_folder_to_current_user(dir)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn restrict_folder(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
@@ -626,8 +633,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tls");
         TlsServer::open(&path, names()).unwrap();
-        let acl = imperium_ipc::file_acl(&path.join(KEY_FILE)).unwrap();
         let sid = imperium_ipc::current_user_sid().unwrap();
+        // The folder: protected, one entry for this user that files and folders inherit.
+        let folder = imperium_ipc::file_acl(&path).unwrap();
+        assert!(folder.starts_with("D:P"), "{folder}");
+        assert_eq!(folder.matches("(A;").count(), 1, "{folder}");
+        assert!(folder.contains("OICI"), "inheritable: {folder}");
+        assert!(folder.contains(&sid) || folder.contains(";LA)"), "{folder}");
+        let acl = imperium_ipc::file_acl(&path.join(KEY_FILE)).unwrap();
         assert!(acl.starts_with("D:P"), "protected: {acl}");
         assert_eq!(acl.matches("(A;").count(), 1, "{acl}");
         let trustee = acl.trim_end_matches(')').rsplit(';').next().unwrap();
