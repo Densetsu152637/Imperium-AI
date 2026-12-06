@@ -154,7 +154,7 @@ pub(crate) async fn attach(
         vision,
         attachment,
         image_data,
-        describe,
+        describe: describe.then_some(true),
     })
 }
 
