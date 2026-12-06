@@ -317,7 +317,9 @@ impl Encoding {
         let le = self == Self::Utf16Le;
         let whole = bytes.len() - bytes.len() % 2;
         let mut units: Vec<u16> = bytes[..whole]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| {
                 if le {
                     u16::from_le_bytes([pair[0], pair[1]])
