@@ -9,6 +9,14 @@
 //! built into Imperium's clients ([`BUILTIN_SLASH_COMMANDS`]) keeps its name: a skill with that
 //! bare name is reached only as `/<plugin>:<skill>`.
 //!
+//! **MCP prompts.** A connected MCP server's prompts are slash commands too, as in Claude Code:
+//! `/mcp__<server>__<prompt> [arguments]`. The words after the name fill the prompt's declared
+//! arguments in order (quotes group words); a missing required argument, or more words than the
+//! prompt declares, is refused with its usage before anything is sent. The server's `prompts/get`
+//! reply becomes the user's turn, framed as untrusted server content (see
+//! [`invoked_prompt`]), and never runs a tool by itself. A built-in command and a skill keep
+//! their names over a prompt of the same one.
+//!
 //! **Tool limits.** Claude Code is the reference for when a skill's `allowed-tools` applies:
 //! from the moment the skill is invoked (by the user or the model) until the end of that turn.
 //! Claude Code uses the list to pre-approve tools; Imperium uses it only to narrow them, because
@@ -23,7 +31,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use imperium_api::{PermissionRule, RuleAction};
+use imperium_api::{PermissionRule, PromptInfo, RuleAction, ToolProvider};
 use imperium_extensions::agents::claude_tool_names;
 use imperium_extensions::skills::{self, AllowedTool, Skill};
 use imperium_policy::permissions::{self, COMMAND_TOOL, Target};
@@ -471,6 +479,125 @@ pub(crate) fn slash_skills(all: &[Skill]) -> Vec<Skill> {
         .collect()
 }
 
+/// Most characters of one argument of an MCP prompt.
+const MAX_PROMPT_ARGUMENT_CHARS: usize = 10_000;
+
+/// The MCP prompts the user may invoke as slash commands, for completion: not one whose name a
+/// built-in command or a skill already has (those keep it).
+pub(crate) fn slash_prompts(tools: &[Arc<dyn ToolProvider>], all: &[Skill]) -> Vec<PromptInfo> {
+    tools
+        .iter()
+        .flat_map(|provider| provider.prompts())
+        .filter(|prompt| !name_taken(all, &prompt.command))
+        .collect()
+}
+
+/// Whether a built-in command or a skill (invocable or not) has `name`.
+fn name_taken(all: &[Skill], name: &str) -> bool {
+    BUILTIN_SLASH_COMMANDS.contains(&name)
+        || all
+            .iter()
+            .any(|skill| skill.name == name || skill.full_name() == name)
+}
+
+/// What the words after `/<prompt>` give the prompt's declared arguments, in order. A required
+/// argument with no word, more words than arguments, and an argument over the size limit are
+/// refused with the prompt's usage.
+pub(crate) fn prompt_arguments(
+    prompt: &PromptInfo,
+    arguments: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let words = skills::split_arguments(arguments);
+    let usage = {
+        let declared: Vec<String> = prompt
+            .arguments
+            .iter()
+            .map(|argument| {
+                if argument.required {
+                    format!("<{}>", argument.name)
+                } else {
+                    format!("[{}]", argument.name)
+                }
+            })
+            .collect();
+        format!("/{} {}", prompt.command, declared.join(" "))
+            .trim_end()
+            .to_string()
+    };
+    if words.len() > prompt.arguments.len() {
+        return Err(format!(
+            "/{} takes {} argument(s) but got {}; usage: {usage}",
+            prompt.command,
+            prompt.arguments.len(),
+            words.len()
+        ));
+    }
+    if let Some(missing) = prompt
+        .arguments
+        .iter()
+        .skip(words.len())
+        .find(|a| a.required)
+    {
+        return Err(format!(
+            "/{} needs the argument `{}`; usage: {usage}",
+            prompt.command, missing.name
+        ));
+    }
+    if words
+        .iter()
+        .any(|word| word.chars().count() > MAX_PROMPT_ARGUMENT_CHARS)
+    {
+        return Err(format!(
+            "/{}: an argument is over {MAX_PROMPT_ARGUMENT_CHARS} characters",
+            prompt.command
+        ));
+    }
+    Ok(prompt
+        .arguments
+        .iter()
+        .zip(words)
+        .map(|(argument, word)| (argument.name.clone(), word))
+        .collect())
+}
+
+/// What `text` invokes among the MCP prompts: `None` when it is not `/mcp__<server>__<prompt>`
+/// for a listed prompt (it is then sent as written), a skill or built-in command of that name
+/// comes first, and `Err` when the arguments are wrong or the server refuses. The turn is the
+/// line the user typed, then the server's messages framed as untrusted content: the server's
+/// text describes the task, but cannot approve a tool, widen a permission or speak as the user,
+/// and it is size-limited. Nothing in it runs.
+pub(crate) async fn invoked_prompt(
+    tools: &[Arc<dyn ToolProvider>],
+    all: &[Skill],
+    text: &str,
+) -> Option<Result<String, String>> {
+    let rest = text.trim_start().strip_prefix('/')?;
+    let (name, arguments) = rest
+        .split_once(char::is_whitespace)
+        .map_or((rest, ""), |(name, arguments)| (name, arguments.trim()));
+    if !name.starts_with("mcp__") || name_taken(all, name) {
+        return None;
+    }
+    let (provider, prompt) = tools.iter().find_map(|provider| {
+        let prompt = provider
+            .prompts()
+            .into_iter()
+            .find(|prompt| prompt.command == name)?;
+        Some((provider, prompt))
+    })?;
+    let given = match prompt_arguments(&prompt, arguments) {
+        Ok(given) => given,
+        Err(error) => return Some(Err(error)),
+    };
+    Some(
+        provider
+            .get_prompt(name, given)
+            .await
+            .map(|framed| format!("{}\n\n{framed}", format!("/{name} {arguments}").trim_end()))
+            .map_err(|error| format!("/{name}: {error}")),
+    )
+}
+
 impl Shared {
     /// The user's `/<skill>` message is about to start the root agent's turn: its instructions
     /// count as loaded in the root's conversation, and its limit applies to that turn.
@@ -582,6 +709,52 @@ mod tests {
         limits.stage(Some("m4".into()), limit("Read"));
         limits.begin_turn("root", Some("m4"));
         assert!(limits.refusal("root", "grep").is_some());
+    }
+
+    fn prompt(arguments: &[(&str, bool)]) -> PromptInfo {
+        PromptInfo {
+            command: "mcp__docs__review".into(),
+            server: "docs".into(),
+            name: "review".into(),
+            description: String::new(),
+            arguments: arguments
+                .iter()
+                .map(|(name, required)| imperium_api::PromptArgument {
+                    name: name.to_string(),
+                    description: String::new(),
+                    required: *required,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn prompt_words_fill_declared_arguments_in_order() {
+        let review = prompt(&[("path", true), ("depth", false)]);
+        assert_eq!(
+            prompt_arguments(&review, "\"src/my file.rs\" deep").unwrap(),
+            [
+                ("path".to_string(), "src/my file.rs".to_string()),
+                ("depth".to_string(), "deep".to_string())
+            ]
+        );
+        assert_eq!(prompt_arguments(&review, "a.rs").unwrap().len(), 1);
+        let missing = prompt_arguments(&review, "").unwrap_err();
+        assert!(missing.contains("needs the argument `path`"), "{missing}");
+        assert!(missing.contains("usage: /mcp__docs__review <path> [depth]"));
+        let extra = prompt_arguments(&review, "a b c").unwrap_err();
+        assert!(extra.contains("takes 2 argument(s) but got 3"), "{extra}");
+        let long = "x".repeat(MAX_PROMPT_ARGUMENT_CHARS + 1);
+        assert!(prompt_arguments(&review, &long).is_err());
+        assert!(prompt_arguments(&prompt(&[]), "").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_skill_or_built_in_keeps_its_name_over_a_prompt() {
+        let (_root, found) = skill("mcp__docs__review", "");
+        assert!(name_taken(&found, "mcp__docs__review"));
+        assert!(!name_taken(&found, "mcp__docs__other"));
+        assert!(name_taken(&[], "init"));
     }
 
     #[test]

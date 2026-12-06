@@ -656,6 +656,19 @@ impl Session {
             .unwrap_or_default()
     }
 
+    /// The MCP prompts the user may invoke here as `/mcp__<server>__<prompt>`, for completion;
+    /// empty until the session's task has started and its servers have connected. A prompt
+    /// whose name a built-in command or a skill has is left out.
+    pub fn slash_prompts(&self) -> Vec<imperium_api::PromptInfo> {
+        self.shared
+            .0
+            .get()
+            .map(|shared| {
+                crate::skill_invocation::slash_prompts(&shared.tools, &shared.extensions.skills)
+            })
+            .unwrap_or_default()
+    }
+
     /// The id of the message (as [`send_message`](Self::send_message) returned it) the root
     /// agent is handling now, from when it leaves the queue until its turn ends; `None` between
     /// turns.
@@ -2162,16 +2175,38 @@ impl Shared {
             }
             None => None,
         };
-        let text = match &invoked {
-            Some(invoked) => invoked.prompt.clone(),
-            None => match imperium_extensions::commands::expand(&self.extensions.commands, &text) {
-                Some(Ok(expanded)) => expanded,
+        // An MCP server's prompt (`/mcp__<server>__<prompt>`) follows: a skill keeps its name.
+        let prompted = if invoked.is_none() {
+            match crate::skill_invocation::invoked_prompt(
+                &self.tools,
+                &self.extensions.skills,
+                &text,
+            )
+            .await
+            {
+                Some(Ok(turn)) => Some(turn),
                 Some(Err(error)) => {
                     notice(error);
                     return None;
                 }
-                None => text,
-            },
+                None => None,
+            }
+        } else {
+            None
+        };
+        let text = match (&invoked, prompted) {
+            (Some(invoked), _) => invoked.prompt.clone(),
+            (None, Some(turn)) => turn,
+            (None, None) => {
+                match imperium_extensions::commands::expand(&self.extensions.commands, &text) {
+                    Some(Ok(expanded)) => expanded,
+                    Some(Err(error)) => {
+                        notice(error);
+                        return None;
+                    }
+                    None => text,
+                }
+            }
         };
         let outcome = self
             .hook_rewriting_in(

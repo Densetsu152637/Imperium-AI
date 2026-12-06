@@ -71,3 +71,45 @@ test("a skill is invoked as a message; a built-in stays a command", () => {
   assert.deepEqual(parseSlash("/init"), { command: "init", rest: "" });
   assert.equal(parseSlash("/deploy staging"), null);
 });
+
+// Prompts of connected MCP servers, listed by `session.skills` with `kind: "mcp_prompt"`.
+const withPrompts: SessionSkill[] = [
+  ...skills,
+  { name: "mcp__docs__review", description: "Review a file", argument_hint: "<path> [depth]", origin: "mcp:docs", kind: "mcp_prompt" },
+  { name: "mcp__docs__summarise", description: "Summarise", origin: "mcp:docs", kind: "mcp_prompt" },
+  // A skill of the same name keeps it over the prompt.
+  { name: "mcp__docs__deploy", description: "A prompt", origin: "mcp:docs", kind: "mcp_prompt" },
+  { name: "mcp__docs__deploy", description: "A skill", origin: "user" },
+  // A built-in command keeps its name over a prompt.
+  { name: "init", description: "A prompt", origin: "mcp:docs", kind: "mcp_prompt" },
+];
+
+test("the picker offers MCP prompts after skills, found by their full name or the prompt's own", () => {
+  const all = slashOptions("", withPrompts, 20).map((option) => `${option.kind}:${option.name}`);
+  assert.deepEqual(all, [
+    "builtin:init",
+    "builtin:code-review",
+    "builtin:security-review",
+    "skill:doctrine:debugging",
+    "skill:deploy",
+    "skill:mcp__docs__deploy",
+    "mcp-prompt:mcp__docs__review",
+    "mcp-prompt:mcp__docs__summarise",
+  ]);
+  const [review] = slashOptions("rev", withPrompts);
+  assert.equal(review.name, "mcp__docs__review");
+  assert.equal(review.kind, "mcp-prompt");
+  assert.equal(review.argumentHint, "<path> [depth]");
+  assert.deepEqual(
+    slashOptions("mcp__docs__s", withPrompts).map((option) => option.name),
+    ["mcp__docs__summarise"],
+  );
+  assert.deepEqual(insertSlash("/rev", review), { text: "/mcp__docs__review ", caret: 19 });
+});
+
+test("an MCP prompt is invoked as a message, a skill or built-in of its name comes first", () => {
+  assert.equal(skillInvocation("/mcp__docs__review src/lib.rs", withPrompts)?.kind, "mcp_prompt");
+  assert.equal(skillInvocation("/mcp__docs__deploy", withPrompts)?.kind, undefined, "the skill wins");
+  assert.equal(skillInvocation("/init", withPrompts), null);
+  assert.equal(skillInvocation("/mcp__docs__missing", withPrompts), null);
+});

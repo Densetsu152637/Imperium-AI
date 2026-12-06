@@ -611,6 +611,44 @@ rules, the safety floor and approval.
   as a permission rule's pattern is. A pattern on a tool whose call has no command or path to
   check (`WebFetch(domain:...)`, or `Grep(...)` with no path) allows nothing.
 
+### MCP prompts as slash commands (implemented)
+
+A connected MCP server that offers prompts makes each one a slash command, with Claude Code as
+the reference: `/mcp__<server>__<prompt> [arguments]` (the server and prompt names with
+characters a model API rejects replaced by `_`, the whole name cut at 64 characters).
+
+- **Listing.** When a server connects, its `prompts/list` is read page by page (at most 20 pages,
+  200 prompts per server, 32 arguments per prompt, descriptions cut at 300 characters); a prompt
+  with no name, or whose command name an earlier prompt has, is left out, and a listing that fails
+  costs the commands, not the server. The list is read once per session start, so a server that
+  changes its prompts needs a reconnect. `session.skills` returns them beside the skills, each
+  with `kind: "mcp_prompt"`, `origin: "mcp:<server>"` and the declared arguments as its hint
+  (`<required> [optional]`); the desktop `/` picker shows them after
+  the skills, found by the full name or by the prompt's own name (`rev` finds
+  `mcp__docs__review`).
+- **Invoking.** The message is sent as written, as for a skill. The words after the name (quotes
+  group words, as in a shell) fill the prompt's declared arguments in order, then the daemon calls
+  `prompts/get`. A missing required argument, more words than the prompt declares, or an argument
+  over 10,000 characters is refused with a notice that names the argument and the usage
+  (`/mcp__docs__review <path> [depth]`) before anything is sent to the server or the model. The
+  messages `prompts/get` returns become the user's turn: the line the user typed, then the server's
+  text.
+- **Untrusted.** What the server returns is data from outside, framed like everything else an MCP
+  server returns (the same `<mcp-prompt server=... name=...>` frame, a closing tag inside the text
+  cannot end it, at most 60,000 characters). The frame's header says the user chose to run the
+  prompt, so it describes the task, but it is the server's text, not the user's: it cannot
+  approve a tool call, change a permission or speak for the user. An embedded resource is labelled
+  as server content; an image or audio block is described, not shown. Nothing in the prompt runs
+  by itself: a tool it names is called only if the model calls it, through the usual permission
+  profile, rules, safety floor and approval. A `prompt.submit` hook sees the framed turn and may
+  rewrite or block it like any other.
+- **Precedence.** A built-in slash command keeps its name, then a skill (a skill named
+  `mcp__docs__review` is invoked instead of that prompt, which is then not offered), then the
+  prompt, then a command file.
+
+Not built: prompts that change while a server is connected (`notifications/prompts/list_changed`),
+`name=value` arguments, and completion of an argument's value (`completion/complete`).
+
 ### Lazy skills and plugins (implemented)
 
 Only each skill's and plugin's name and short description are loaded up front; the rest loads

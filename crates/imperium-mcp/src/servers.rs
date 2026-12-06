@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use imperium_api::{Sampler, SamplingFuture, SamplingRequest, ToolSpec};
+use imperium_api::{PromptInfo, Sampler, SamplingFuture, SamplingRequest, ToolSpec};
 use serde_json::{Value, json};
 use tokio::process::{Child, Command};
 
@@ -140,6 +140,8 @@ struct Server {
     name: String,
     client: Client,
     tools: Vec<McpTool>,
+    /// The prompts it listed when it started, for slash commands.
+    prompts: Vec<PromptInfo>,
     /// The server process for stdio servers; dropping it stops the server.
     _child: Option<Child>,
 }
@@ -213,6 +215,52 @@ impl McpServers {
                 parameters: tool.input_schema.clone(),
             })
             .collect()
+    }
+
+    /// The prompts of every connected server, for slash commands.
+    pub fn prompts(&self) -> Vec<PromptInfo> {
+        self.servers
+            .iter()
+            .flat_map(|server| server.prompts.iter().cloned())
+            .collect()
+    }
+
+    /// Fills in the prompt called `command` (`mcp__<server>__<prompt>`) with `arguments`
+    /// (declared name, value) through `prompts/get`, and returns its messages as text framed as
+    /// untrusted. It only reads the prompt: nothing in it is run.
+    pub async fn get_prompt(
+        &self,
+        command: &str,
+        arguments: Vec<(String, String)>,
+    ) -> Result<String, String> {
+        let (server, prompt) = self
+            .servers
+            .iter()
+            .find_map(|server| {
+                let prompt = server
+                    .prompts
+                    .iter()
+                    .find(|prompt| prompt.command == command)?;
+                Some((server, prompt))
+            })
+            .ok_or_else(|| format!("unknown MCP prompt {command}"))?;
+        let given: serde_json::Map<String, Value> = arguments
+            .into_iter()
+            .map(|(name, value)| (name, Value::String(value)))
+            .collect();
+        let got = server
+            .client
+            .request(
+                "prompts/get",
+                json!({"name": prompt.name, "arguments": given}),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(extras::frame_invoked(
+            &server.name,
+            &prompt.name,
+            &extras::prompt_text(&got),
+        ))
     }
 
     pub fn find(&self, qualified: &str) -> Option<&McpTool> {
@@ -479,7 +527,7 @@ async fn start(spec: ServerSpec, auth: Option<Arc<dyn TokenSource>>) -> Result<S
     if spec.sampling {
         client.allow_sampling();
     }
-    let tools = initialize(&client, &spec)
+    let (tools, prompts) = initialize(&client, &spec)
         .await
         .map_err(|error| match error {
             McpError::AuthRequired(_) if auth.is_some() => format!(
@@ -495,11 +543,15 @@ async fn start(spec: ServerSpec, auth: Option<Arc<dyn TokenSource>>) -> Result<S
         name: spec.name,
         client,
         tools,
+        prompts,
         _child: child,
     })
 }
 
-async fn initialize(client: &Client, spec: &ServerSpec) -> Result<Vec<McpTool>, McpError> {
+async fn initialize(
+    client: &Client,
+    spec: &ServerSpec,
+) -> Result<(Vec<McpTool>, Vec<PromptInfo>), McpError> {
     let init = client
         .request(
             "initialize",
@@ -599,7 +651,55 @@ async fn initialize(client: &Client, spec: &ServerSpec) -> Result<Vec<McpTool>, 
             });
         }
     }
-    Ok(tools)
+    // A server that offers prompts also offers them to the user as slash commands. A listing
+    // that fails costs the commands, not the server.
+    let prompts = if capabilities.get("prompts").is_some() {
+        list_prompts(client, &spec.name).await
+    } else {
+        Vec::new()
+    };
+    Ok((tools, prompts))
+}
+
+/// Most pages of `prompts/list` read, so a server that never ends its listing cannot hold up
+/// the session's start.
+const MAX_PROMPT_PAGES: usize = 20;
+
+/// Most prompts kept per server as slash commands.
+const MAX_PROMPTS_PER_SERVER: usize = 200;
+
+/// Most arguments kept per prompt.
+pub(crate) const MAX_PROMPT_ARGUMENTS: usize = 32;
+
+/// Most characters kept of a prompt's or argument's description (it is shown in a picker).
+pub(crate) const MAX_DESCRIPTION_CHARS: usize = 300;
+
+/// Every prompt of `server` (following `nextCursor`), as slash commands named
+/// `mcp__<server>__<prompt>`. A prompt with no name, one whose command name another prompt
+/// already has, and anything past the limits is left out.
+async fn list_prompts(client: &Client, server: &str) -> Vec<PromptInfo> {
+    let mut prompts: Vec<PromptInfo> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_PROMPT_PAGES {
+        let params = cursor
+            .as_ref()
+            .map_or_else(|| json!({}), |c| json!({"cursor": c}));
+        let Ok(page) = client.request("prompts/list", params).await else {
+            break;
+        };
+        prompts.extend(extras::prompt_infos(&page, server));
+        cursor = page
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    prompts.retain(|prompt| seen.insert(prompt.command.clone()));
+    prompts.truncate(MAX_PROMPTS_PER_SERVER);
+    prompts
 }
 
 /// `mcp__<server>__<tool>`, with characters model APIs reject replaced and the length capped
