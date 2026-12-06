@@ -2074,3 +2074,21 @@ with a failure (a stream that failed after it began, a charged conflict) is book
 tokens, and one of unknown amount as a call of unknown cost. A `402` is a budget stop: it is never
 retried and never escalated to another paid model. The local OpenAI-compatible API refuses
 `imperium:` models until the opt-in of stage C5 exists.
+
+## The request seam (implemented)
+
+A chat request can carry options beyond its messages, tools and effort, which a client sends only
+in the form its endpoint takes (`imperium-models`, `RequestSeam`):
+
+| Option | What is sent |
+| --- | --- |
+| Reply schema | OpenAI and OpenRouter: a strict `response_format` `json_schema`. llama.cpp: its `json_schema` field (grammar-constrained decoding). Any other endpoint, and an `ncm:` row: nothing, the schema stays in the prompt and the caller validates the reply. A call that requires enforcement on a backend that has none fails before anything is sent |
+| Log probabilities | `logprobs` and `top_logprobs` where the endpoint gives them (OpenAI, OpenRouter, llama.cpp); the tokens come back with the reply |
+| Tool choice | `tool_choice` (auto, none, required or a named tool), only when the request offers tools |
+| Temperature | `temperature` |
+| Thinking cap | Reserved for a later Ratio slice: carried, never sent |
+| Raw completion | The `/completions` route of a llama.cpp server, with no chat template |
+
+A client reports what it applied (`SeamSupport`, and the way the schema was enforced with each
+reply), so a caller never takes a dropped option for an applied one. A request that sets none of
+this is sent exactly as before.

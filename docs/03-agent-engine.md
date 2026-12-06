@@ -1240,6 +1240,42 @@ Transcripts, the subagent task tree, and the files agents attached or made expor
 journal as Markdown or JSON, running or archived (`session.export`,
 [07](07-desktop-ui.md#exporting-transcripts-implemented)).
 
+## Ratio harness conversations (implemented)
+
+A Ratio harness (`--harness`, behind `ratio.enabled`) reaches the engine's conversations through
+handles. The session's main conversation is handle 1 and starts with what earlier turns left in it;
+a harness frame can make more (`context.new`, `fork`, `fork_at`, or its own with `context: fresh`
+or `fork`), and a conversation a frame made is discarded when the frame closes.
+
+- **One writer.** Only the frame that made a conversation appends to it, rolls it back or runs a
+  model on it. On the main conversation a rollback goes back only to a mark of the current turn.
+  The turn's message (`context.append_turn`) goes in once, before the first `model.chat`.
+- **A chained digest.** Each message has a digest of its role, text and labels, chained to the one
+  before (`d(k) = H(d(k-1), H(message k))`); the head is kept after every message, so reading it
+  is constant time and a rollback does not recompute it.
+- **Labels.** A conversation holding a labelled message is labelled, and every reply produced on it
+  is labelled too. A labelled conversation never reaches a hosted model. The first labelled
+  message of a conversation is reported once as a `conversation_labelled` event (the
+  conversation, the message's index and the label bits, never the text).
+- **`model.chat`.** Sends the engine's system prompt for the conversation and its messages, streams
+  the reply text of the main conversation to the client as `text_delta`, and adds the reply to
+  the conversation. A call that is cut (cancelled, past its deadline, failed) adds nothing.
+  Deadlines are request timeouts: a call past its deadline is cut at the deadline.
+- **The main system prompt.** An entry's `system_append` puts the engine's assembled prompt
+  first, then the section, joined with a blank line. Its `system` replaces the prompt, and only a
+  package from the `std` or `user` source may set it; a plugin or project package that does fails
+  its turn before any model call, with a notice naming the package, and is never downgraded to an
+  append. Neither changes any authority: tools, mode, rules and the floor are enforced at dispatch.
+- **Harness agents.** The model calls a harness makes outside the main conversation's own chat are
+  reported as `harness_call_started` and `harness_call_completed` events (the frame's path, the
+  harness, the model, and on completion the usage, how the call ended and its duration). A
+  harness agent has no agent record of its own.
+- **Not yet.** A prompt Imperium would have to render itself (`context.append_user`, and the
+  `instructions` of `model.chat` and `model.chat_as`) answers `Unsupported` until Ratio's render
+  function is in the pin; the conversation is unchanged and no model is called. Tool calls and
+  dispatch on a conversation come with stage 3, and `context.system`, `system_default`,
+  `messages`, `tokens` and `fits` wait for Ratio to give a host a way to build their values.
+
 ## Running evals through the harness (implemented)
 
 `imperium run` runs one task through the real agent loop, against any OpenAI-compatible

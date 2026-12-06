@@ -1,8 +1,7 @@
 //! RatioHost stage 1: Consul's `@turn` entry runs on Imperium's host
 //! against a scripted model; every engine operation of Consul's prepared program is answered;
 //! tool calls are refused; frames are checked against Imperium's own record (Ratio's contract
-//! cases); the stream is bounded and a cancelled one reports what it spent; an entry that sets
-//! the main system prompt fails before any model call; a hosted model without a price is refused
+//! cases); the stream is bounded and a cancelled one reports what it spent; a hosted model without a price is refused
 //! under a cost cap; `model.window`, `meta.setting` and the wall clock; and Imperium's framing
 //! helpers against Ratio's shared vectors.
 
@@ -270,13 +269,15 @@ fn consul_reviews_the_h2_plan_on_ratio_host() {
     assert_eq!(program.version.as_deref(), Some("0.1.0"));
     assert_eq!(program.hash.len(), 64);
     let outcome = run(&host, &program, &h2_plan_message());
-    // Consul's `sampling` is not sent before stage 2: one notice says so, once per session.
-    let sampling = outcome
-        .notices
-        .iter()
-        .filter(|n| n.contains("asked for sampling"))
-        .count();
-    assert_eq!(sampling, 1, "{:?}", outcome.notices);
+    // Consul's `sampling` is its temperature, which is sent now: nothing it asked for was dropped.
+    assert!(
+        !outcome
+            .notices
+            .iter()
+            .any(|n| n.contains("does not send yet")),
+        "{:?}",
+        outcome.notices
+    );
     let reply = outcome.reply.expect("Consul replies");
     assert_eq!(reply.status, "done");
     let critique: serde_json::Value = serde_json::from_str(&reply.text).expect("a JSON critique");
@@ -1019,54 +1020,6 @@ pub harness turn(turn: Turn) -> Reply
 }
 "#;
 
-const PROBE_SYSTEM: &str = r#"meta { name: "probe_system", version: "0.1.0", description: "RatioHost test probe: sets the main system prompt" }
-
-@turn
-pub harness turn(turn: Turn) -> Reply
-  with { context: main, system_append: prompt { system "Be brief." } }
-{
-  let said = model.generate(prompt {
-    system "Answer in one word."
-    data turn.message as "question"
-  })
-  { text: said, status: ReplyStatus.done }
-}
-"#;
-
-/// Until stage 2 applies it, an entry that sets the main system prompt fails its turn before
-/// any model call, with a notice: no prompt is silently left unapplied.
-#[test]
-fn an_entry_with_a_main_system_prompt_fails_before_any_model_call() {
-    let rt = runtime();
-    let (client, seen) = scripted(|_| "yes".to_owned());
-    let host = host_with(
-        &rt,
-        session_scope(),
-        vec![entry("default", client, Location::Local, local_card())],
-    );
-    let outcome = run(&host, &probe("probe_system", PROBE_SYSTEM), "Is it on?");
-    assert!(outcome.reply.is_err(), "{outcome:?}");
-    assert!(
-        outcome
-            .notices
-            .iter()
-            .any(|n| n.contains("system_append") && n.contains("stage 2")),
-        "{outcome:?}"
-    );
-    assert!(lock(&seen).is_empty(), "no model was called");
-    // A turn's outcome carries only its own notices.
-    let again = run(&host, &probe("probe_system", PROBE_SYSTEM), "Is it on?");
-    assert_eq!(
-        again
-            .notices
-            .iter()
-            .filter(|n| n.contains("system_append"))
-            .count(),
-        1,
-        "{again:?}"
-    );
-}
-
 /// Under a cost cap a hosted model without a configured price is refused (`Budget { which:
 /// cost }`), and one priced at 0 is admitted.
 #[test]
@@ -1337,6 +1290,21 @@ fn imperiums_framing_helpers_pass_ratios_vectors() {
                 framing::frame_task(&s("text")),
                 ratio::interp::prompt::framing::frame_task(&s("text")),
             ),
+            "render" => {
+                // The system message: the `system` sections joined with blank lines.
+                let systems: Vec<String> = v["sections"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| s["system"].as_str().map(str::to_owned))
+                    .collect();
+                let refs: Vec<&str> = systems.iter().map(String::as_str).collect();
+                let ours = framing::join_sections(&refs);
+                let expect = v["expect"]["system"].as_str().unwrap_or_default();
+                assert_eq!(ours, expect, "vector {name} (render, system join)");
+                *ran.entry(kind).or_default() += 1;
+                continue;
+            }
             _ => {
                 *skipped.entry(kind).or_default() += 1;
                 continue;
@@ -1347,8 +1315,8 @@ fn imperiums_framing_helpers_pass_ratios_vectors() {
         assert_eq!(theirs, expect, "Ratio's own helper, vector {name}");
         *ran.entry(kind).or_default() += 1;
     }
-    println!("framing vectors run: {ran:?}; skipped (Ratio's renderer, stage 2): {skipped:?}");
-    for kind in ["defuse", "label", "data", "task"] {
+    println!("framing vectors run: {ran:?}; skipped (Ratio's renderer): {skipped:?}");
+    for kind in ["defuse", "label", "data", "task", "render"] {
         assert!(
             ran.get(kind).is_some_and(|n| *n > 0),
             "no `{kind}` vector ran"

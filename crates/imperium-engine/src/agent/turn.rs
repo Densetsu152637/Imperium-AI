@@ -211,7 +211,39 @@ impl Agent {
             .iter()
             .filter(|m| matches!(m, ChatMessage::User { .. }))
             .count();
+        let bridge = Arc::new(RatioEvents {
+            shared: Arc::clone(&self.shared),
+            agent: self.id.clone(),
+        });
+        let system = match self.messages.first() {
+            Some(ChatMessage::System { content }) => content.clone(),
+            _ => String::new(),
+        };
+        let history = self
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                ChatMessage::User { content, .. } => Some(crate::ratio::ConvMessage::new(
+                    "user",
+                    content.clone(),
+                    Default::default(),
+                )),
+                ChatMessage::Assistant {
+                    content: Some(text),
+                    tool_calls,
+                } if tool_calls.is_empty() => Some(crate::ratio::ConvMessage::new(
+                    "assistant",
+                    text.clone(),
+                    Default::default(),
+                )),
+                _ => None,
+            })
+            .collect();
         let side = crate::ratio::AgentSide {
+            system,
+            history,
+            text: Some(Arc::clone(&bridge) as Arc<dyn crate::ratio::TextSink>),
+            observer: Some(bridge as Arc<dyn crate::ratio::Observer>),
             runtime: tokio::runtime::Handle::current(),
             spec: model.spec.clone(),
             model_id: model.model.clone(),
@@ -1390,6 +1422,66 @@ fn thinking_finished(since: Instant) -> SessionEvent {
 
 pub(super) fn millis(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The session's events for what a Ratio harness does: its reply text as it streams, its
+/// agents' model calls and a conversation becoming labelled.
+struct RatioEvents {
+    shared: Arc<Shared>,
+    agent: String,
+}
+
+impl crate::ratio::TextSink for RatioEvents {
+    fn delta(&self, text: &str) {
+        self.shared.emitter.emit(
+            &self.agent,
+            SessionEvent::TextDelta {
+                text: text.to_owned(),
+            },
+        );
+    }
+}
+
+impl crate::ratio::Observer for RatioEvents {
+    fn call_started(&self, agent: &str, harness: &str, model: &str) {
+        self.shared.emitter.emit(
+            &self.agent,
+            SessionEvent::HarnessCallStarted {
+                agent: agent.to_owned(),
+                harness: harness.to_owned(),
+                model: model.to_owned(),
+            },
+        );
+    }
+
+    fn call_completed(&self, done: &crate::ratio::CallDone) {
+        self.shared.emitter.emit(
+            &self.agent,
+            SessionEvent::HarnessCallCompleted {
+                agent: done.agent.clone(),
+                harness: done.harness.clone(),
+                model: done.model.clone(),
+                usage: TokenUsage {
+                    prompt_tokens: done.usage.input_tokens,
+                    completion_tokens: done.usage.output_tokens,
+                    cached_tokens: 0,
+                },
+                finish: done.finish.to_owned(),
+                duration_ms: done.duration_ms,
+            },
+        );
+    }
+
+    fn conversation_labelled(&self, conv: i64, message: usize, labels: u32) {
+        self.shared.emitter.emit(
+            &self.agent,
+            SessionEvent::ConversationLabelled {
+                conversation: u64::try_from(conv).unwrap_or(0),
+                message: message as u64,
+                labels,
+            },
+        );
+    }
 }
 
 #[cfg(test)]

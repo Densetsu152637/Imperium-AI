@@ -9,15 +9,18 @@ mod chat;
 mod client;
 mod imperium;
 pub mod llamacpp;
+mod seam;
 mod sse;
 
 pub use chat::{
-    ChatRequest, CloudFailure, CloudFailureKind, Completion, Endpoint, ModelError, ReasoningStyle,
-    StreamDelta, stream_chat, stream_chat_deltas, stream_chat_with,
+    ChatRequest, CloudFailure, CloudFailureKind, Completion, Endpoint, ModelError, RawRequest,
+    ReasoningStyle, SeamWire, StreamDelta, stream_chat, stream_chat_deltas, stream_chat_seam,
+    stream_chat_with, stream_completion,
 };
 pub use client::{
     ChatClient, ChatClientBuilder, ChatClients, ChatFuture, DEFAULT_KIND, LlamaCpp,
-    OpenAiCompatible, TokenFuture, Tokenizer,
+    OpenAiCompatible, SeamFuture, TokenFuture, Tokenizer,
 };
 pub use imperium::{ImperiumClient, ImperiumOptions, new_request_id};
+pub use seam::{Enforced, RequestSeam, SeamCompletion, SeamSupport, TokenLogprob, ToolChoice};
 pub use sse::DataLines;

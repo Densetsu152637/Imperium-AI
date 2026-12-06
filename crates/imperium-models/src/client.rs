@@ -14,14 +14,18 @@ use std::sync::Mutex;
 use serde_json::Value;
 
 use crate::chat::{
-    ChatRequest, Completion, Endpoint, ModelError, StreamDelta, stream_chat_deltas,
-    stream_chat_with,
+    ChatRequest, Completion, Endpoint, ModelError, RawRequest, SeamWire, StreamDelta,
+    stream_chat_deltas, stream_chat_seam, stream_chat_with, stream_completion,
 };
 use crate::imperium::ImperiumClient;
 use crate::llamacpp;
+use crate::seam::{Enforced, RequestSeam, SeamCompletion, SeamSupport};
 
 /// A streamed completion: its text, tool calls, and the usage the provider reported.
 pub type ChatFuture<'a> = Pin<Box<dyn Future<Output = Result<Completion, ModelError>> + Send + 'a>>;
+/// A completion with the seam's results.
+pub type SeamFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<SeamCompletion, ModelError>> + Send + 'a>>;
 /// An answer from a model's server about its tokenizer or context.
 pub type TokenFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, ModelError>> + Send + 'a>>;
 
@@ -52,6 +56,46 @@ pub trait ChatClient: Send + Sync + fmt::Debug {
     /// exactly instead of estimating.
     fn tokenizer(&self) -> Option<&dyn Tokenizer> {
         None
+    }
+
+    /// What this client does with a [`RequestSeam`]. The default sends none of it.
+    fn seam_support(&self) -> SeamSupport {
+        SeamSupport::default()
+    }
+
+    /// [`ChatClient::stream_deltas`] with the request's seam. A client that sends none of the
+    /// seam's fields (the default) answers as `stream_deltas` does and reports no log
+    /// probabilities and no enforced schema, so the caller can tell what was not applied.
+    fn stream_seam<'a>(
+        &'a self,
+        request: ChatRequest<'a>,
+        seam: &'a RequestSeam,
+        on_delta: &'a mut (dyn FnMut(StreamDelta<'_>) + Send),
+    ) -> SeamFuture<'a> {
+        let _ = seam;
+        Box::pin(async move {
+            Ok(SeamCompletion {
+                completion: self.stream_deltas(request, on_delta).await?,
+                logprobs: None,
+                enforced: None,
+            })
+        })
+    }
+
+    /// A raw completion (no chat template) on the endpoint's completions route, streamed to
+    /// `on_text`; only a client whose [`SeamSupport::raw`] is true has one.
+    fn stream_raw<'a>(
+        &'a self,
+        request: RawRequest<'a>,
+        seam: &'a RequestSeam,
+        on_text: &'a mut (dyn FnMut(&str) + Send),
+    ) -> SeamFuture<'a> {
+        let _ = (request, seam, on_text);
+        Box::pin(async {
+            Err(ModelError::Decode(
+                "this client has no completions route".to_owned(),
+            ))
+        })
     }
 }
 
@@ -105,7 +149,64 @@ impl OpenAiCompatible {
     }
 }
 
+impl OpenAiCompatible {
+    /// What this endpoint takes of the seam, by who serves it: OpenAI and OpenRouter take a
+    /// strict `json_schema` response format and log probabilities; any other endpoint is sent
+    /// neither (its reply is validated by the caller), and has no raw completions route.
+    fn support(&self) -> SeamSupport {
+        let host = self
+            .endpoint
+            .base_url
+            .split_once("://")
+            .map_or(self.endpoint.base_url.as_str(), |(_, rest)| rest)
+            .split(['/', ':'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let on = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
+        let known = on("openai.com") || on("openrouter.ai");
+        SeamSupport {
+            schema: known.then_some(Enforced::Native),
+            logprobs: known,
+            raw: false,
+        }
+    }
+
+    fn seam_stream<'a>(
+        &'a self,
+        request: ChatRequest<'a>,
+        seam: &'a RequestSeam,
+        support: SeamSupport,
+        on_delta: &'a mut (dyn FnMut(StreamDelta<'_>) + Send),
+    ) -> SeamFuture<'a> {
+        Box::pin(stream_chat_seam(
+            &self.http,
+            &self.endpoint,
+            request,
+            self.extra_body.as_ref(),
+            Some(SeamWire {
+                seam: Some(seam),
+                support,
+            }),
+            on_delta,
+        ))
+    }
+}
+
 impl ChatClient for OpenAiCompatible {
+    fn seam_support(&self) -> SeamSupport {
+        self.support()
+    }
+
+    fn stream_seam<'a>(
+        &'a self,
+        request: ChatRequest<'a>,
+        seam: &'a RequestSeam,
+        on_delta: &'a mut (dyn FnMut(StreamDelta<'_>) + Send),
+    ) -> SeamFuture<'a> {
+        self.seam_stream(request, seam, self.support(), on_delta)
+    }
+
     fn stream<'a>(
         &'a self,
         request: ChatRequest<'a>,
@@ -154,6 +255,42 @@ impl LlamaCpp {
 }
 
 impl ChatClient for LlamaCpp {
+    /// A llama.cpp server enforces a schema by grammar, gives log probabilities and has a
+    /// completions route.
+    fn seam_support(&self) -> SeamSupport {
+        SeamSupport {
+            schema: Some(Enforced::Grammar),
+            logprobs: true,
+            raw: true,
+        }
+    }
+
+    fn stream_seam<'a>(
+        &'a self,
+        request: ChatRequest<'a>,
+        seam: &'a RequestSeam,
+        on_delta: &'a mut (dyn FnMut(StreamDelta<'_>) + Send),
+    ) -> SeamFuture<'a> {
+        self.chat
+            .seam_stream(request, seam, self.seam_support(), on_delta)
+    }
+
+    fn stream_raw<'a>(
+        &'a self,
+        request: RawRequest<'a>,
+        seam: &'a RequestSeam,
+        on_text: &'a mut (dyn FnMut(&str) + Send),
+    ) -> SeamFuture<'a> {
+        Box::pin(stream_completion(
+            &self.chat.http,
+            &self.chat.endpoint,
+            request,
+            seam,
+            self.seam_support(),
+            on_text,
+        ))
+    }
+
     fn stream<'a>(
         &'a self,
         request: ChatRequest<'a>,
