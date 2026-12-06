@@ -5,4 +5,4 @@ export type PhonePairParams = {
  * Replace the phone listener's certificate first (when it serves TLS): phones that accepted
  * the old one must accept the new one.
  */
-new_certificate: boolean, };
+new_certificate?: boolean, };

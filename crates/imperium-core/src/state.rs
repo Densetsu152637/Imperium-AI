@@ -868,6 +868,12 @@ impl DaemonState {
         let tls = if settings.phone.allow_lan {
             let dir = self.paths.data_dir().join("phone-tls");
             let tls = crate::phone::open_tls(dir, address).map_err(std::io::Error::from)?;
+            if tls.names_changed() {
+                tracing::warn!(
+                    address = %address,
+                    "this computer's host name or the phone bind address changed since the phone                      listener's certificate was made: it is kept, so phones that accepted it                      still connect, but it does not name the new address. Run                      `imperium phone pair --new-certificate` to make a new one"
+                );
+            }
             Some(Arc::new(tls))
         } else {
             None

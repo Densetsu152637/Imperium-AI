@@ -15,8 +15,8 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 constant_time_eq = "0.6.1"
 futures-util = "0.3.34"
 # The TLS listener (`tls_listener.rs`): hyper-util serves axum's router over the accepted stream.
-hyper = { version = "1.12.0", default-features = false }
-hyper-util = { version = "0.1.21", features = ["tokio", "server-auto", "service"] }
+hyper = { version = "1.12.0", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
 getrandom = "0.4.3"
 imperium-api = { version = "0.2.0", path = "../imperium-api" }
 imperium-automation = { version = "0.2.0", path = "../imperium-automation" }
