@@ -371,12 +371,6 @@ pub(crate) async fn install(
         );
     }
     let id = staged.info.id.clone();
-    // The prompt names the staged mod, and what is installed below is that staged copy.
-    let confirmed = if params.trusted {
-        Some(confirm_trust(state, &id, &staged.sha256).await?)
-    } else {
-        None
-    };
     let mods_dir = ExtensionKind::Mod.dir(&config_dir);
     let dest = mods_dir.join(&id);
     let previous = installed(state, &id);
@@ -435,6 +429,13 @@ pub(crate) async fn install(
     write_source(out, &staged.source)?;
     std::fs::create_dir_all(&mods_dir)
         .map_err(|error| format!("could not create {}: {error}", mods_dir.display()))?;
+    // Last check before anything is recorded, so the user never answers an OS prompt for a
+    // request that then errors. It names the staged mod, and what is installed is that copy.
+    let confirmed = if params.trusted {
+        Some(confirm_trust(state, &id, &staged.sha256).await?)
+    } else {
+        None
+    };
     // The approval is recorded before the folder appears, so no list ever shows the new files
     // without it.
     let before = approval(state, &id);
@@ -1230,7 +1231,43 @@ mod tests {
         yes.trusted = true;
         let done = install(&state, yes).await.unwrap();
         assert!(done.trusted);
-        assert_eq!(approval(&state, "demo").unwrap().confirmed, Some(TrustKind::Os));
+        assert_eq!(
+            approval(&state, "demo").unwrap().confirmed,
+            Some(TrustKind::Os)
+        );
+        assert!(listed(&state).mods[0].trusted);
+    }
+
+    #[tokio::test]
+    async fn an_update_confirmed_by_the_operating_system_records_os() {
+        let home = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let state = state(home.path());
+        let stub = Stub::new(imperium_ipc::Presence::Passed);
+        state.set_trust_presence(stub.clone());
+        write_main_context_mod(source.path(), "1.0.0", "export default 1;");
+        let first = inspect(&state, inspect_params(source.path()))
+            .await
+            .unwrap();
+        install(&state, install_params(&first, source.path(), false))
+            .await
+            .unwrap();
+        assert!(stub.asked.lock().unwrap().is_empty());
+
+        write_main_context_mod(source.path(), "1.1.0", "export default 2;");
+        let update = inspect(&state, inspect_params(source.path()))
+            .await
+            .unwrap();
+        let mut yes = install_params(&update, source.path(), true);
+        yes.trusted = true;
+        let done = install(&state, yes).await.unwrap();
+        assert!(done.trusted);
+        assert_eq!(done.replaced.as_deref(), Some("1.0.0"));
+        assert_eq!(
+            approval(&state, "demo").unwrap().confirmed,
+            Some(TrustKind::Os)
+        );
+        assert_eq!(stub.asked.lock().unwrap().len(), 1);
         assert!(listed(&state).mods[0].trusted);
     }
 

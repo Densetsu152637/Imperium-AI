@@ -197,9 +197,7 @@ mod tests {
     fn the_trust_prompt_names_the_mod_and_its_content() {
         let reason = trust_reason("demo", "abc123");
         assert!(
-            reason.contains("demo")
-                && reason.contains("abc123")
-                && reason.contains("own window"),
+            reason.contains("demo") && reason.contains("abc123") && reason.contains("own window"),
             "{reason}"
         );
     }

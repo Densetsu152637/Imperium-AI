@@ -4,6 +4,10 @@
 //! install the action file under `/usr/share/polkit-1/actions`; the session's polkit
 //! authentication agent draws the prompt.
 //!
+//! Trusting a mod to run in the app's own window has its own action, `org.imperium.mods.trust`
+//! ([`TRUST_ACTION`], also `auth_self` with no `_keep`, packaged beside the first). It is asked
+//! the same way, and an unregistered action is Unavailable, which for mod trust grants nothing.
+//!
 //! No details go with the request: polkit (0.121 and later) refuses `CheckAuthorization` details
 //! from a caller that is not root or the action's owner, so the prompt cannot name the plugin; the
 //! app's dialog, shown just before, does.
