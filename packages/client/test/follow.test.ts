@@ -1,5 +1,5 @@
 // Following a transcript while an agent writes, and free scroll away from it (src/sessions/follow.ts).
-// Run with `pnpm test` (node's test runner).
+// Run with `pnpm -F @imperium/client test` (node's test runner).
 
 import assert from "node:assert/strict";
 import { test } from "node:test";

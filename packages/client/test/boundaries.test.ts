@@ -25,3 +25,10 @@ test("no file in the package imports @tauri-apps or reaches into apps/", () => {
   const manifest = readFileSync(join(root, "package.json"), "utf8");
   assert.doesNotMatch(manifest, /@tauri-apps\//);
 });
+
+test("the session logic imports nothing from the desktop's own folders", () => {
+  for (const file of sources(join(root, "src", "sessions"))) {
+    const text = readFileSync(file, "utf8");
+    assert.doesNotMatch(text, /from "\.\.\/(?!sessions\/)/, file);
+  }
+});
