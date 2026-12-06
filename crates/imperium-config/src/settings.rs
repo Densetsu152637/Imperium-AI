@@ -1401,6 +1401,11 @@ pub struct InitiativeSettings {
     pub poll_s: u64,
     /// Seconds a review may take before the agent is stopped.
     pub review_timeout_s: u64,
+    /// Whether a review is shown the open issues and pull requests of the environment's GitHub
+    /// repositories (read with the daemon's GitHub access; their text is untrusted).
+    pub read_forge: bool,
+    /// Most issues and pull requests a review is shown, from all the environment's repositories.
+    pub forge_max_items: u32,
 }
 
 impl Default for InitiativeSettings {
@@ -1414,6 +1419,8 @@ impl Default for InitiativeSettings {
             max_concurrent: 1,
             poll_s: 60,
             review_timeout_s: 1800,
+            read_forge: true,
+            forge_max_items: 15,
         }
     }
 }

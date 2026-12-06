@@ -280,6 +280,8 @@ default), `suggest` or `act` for itself.
 | `initiative.max_sessions_per_day`, `initiative.max_concurrent` | `2`, `1` | Sessions an agent in `act` may start per day and at once (each agent has its own count) |
 | `initiative.poll_s` | `60` | Seconds between the daemon's looks at which agents are due (it does nothing in between) |
 | `initiative.review_timeout_s` | `1800` | Seconds a review may take before the agent is stopped (it stays restricted until its turn ends) |
+| `initiative.read_forge` | `true` | Show a review the open issues and pull requests of the GitHub repositories the environment's folders have as `origin`, read with the daemon's GitHub access before the review starts; their text is untrusted data and work from it is suggested, never started by the agent ([14](14-projects-and-automation.md#initiative-implemented)) |
+| `initiative.forge_max_items` | `15` | Most issues and pull requests one review is shown, from all the environment's repositories; `0` shows none |
 
 ## Budgets
 

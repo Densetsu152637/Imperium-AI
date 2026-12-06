@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 
 use crate::secret::{Secret, TokenSource, scrub};
 use crate::types::{
-    AutoMerge, MergeSettings, Permission, PrStatus, ReviewComment, ReviewThread, parse_checks,
-    parse_comment, parse_status,
+    AutoMerge, MergeSettings, Permission, PrStatus, ReviewComment, ReviewThread, WorkItem,
+    parse_checks, parse_comment, parse_status, parse_work_items,
 };
 use crate::{FailingPr, GhFuture, GitHub, job_id, queries};
 
@@ -514,6 +514,23 @@ impl HttpGitHub {
         .await
     }
 
+    async fn work(&self, repo: &str, limit: u32) -> Result<Vec<WorkItem>, String> {
+        let (owner, name) = split_repo(repo)?;
+        let per_page = limit.clamp(1, 100);
+        let page = self
+            .rest(
+                &format!(
+                    "/repos/{owner}/{name}/issues?state=open&sort=updated&direction=desc&per_page={per_page}"
+                ),
+                false,
+            )
+            .await?
+            .unwrap_or(Value::Null);
+        let mut items = parse_work_items(&page);
+        items.truncate(per_page as usize);
+        Ok(items)
+    }
+
     async fn head_repo(&self, repo: &str, number: u64) -> Result<Option<String>, String> {
         let (owner, name) = split_repo(repo)?;
         let pull = self
@@ -741,6 +758,10 @@ impl GitHub for HttpGitHub {
 
     fn pr_head_repo<'a>(&'a self, repo: &'a str, number: u64) -> GhFuture<'a, Option<String>> {
         Box::pin(self.head_repo(repo, number))
+    }
+
+    fn open_work<'a>(&'a self, repo: &'a str, limit: u32) -> GhFuture<'a, Vec<WorkItem>> {
+        Box::pin(self.work(repo, limit))
     }
 
     fn login(&self) -> GhFuture<'_, String> {

@@ -702,7 +702,7 @@ pub(crate) fn neutralise(text: &str, multiline: bool) -> String {
 }
 
 /// A fresh unguessable tag for one prompt's markers.
-fn nonce() -> String {
+pub(crate) fn nonce() -> String {
     let mut bytes = [0_u8; 8];
     getrandom::fill(&mut bytes).expect("the OS random source is available");
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
