@@ -815,14 +815,16 @@ async fn the_chip_agrees_with_what_the_agent_does_on_send() {
         model.local = true;
         model
     };
-    let cases: Vec<(
-        &str,
+    // (name, session model, local runtime, catalog, attachment settings, expected)
+    type Case<'a> = (
+        &'a str,
         ResolvedModel,
         Option<Arc<dyn LocalModels>>,
         Vec<CatalogModel>,
         AttachmentSettings,
         bool,
-    )> = vec![
+    );
+    let cases: Vec<Case> = vec![
         (
             "a hosted session with a vision row",
             resolved("main:blind", &main),
