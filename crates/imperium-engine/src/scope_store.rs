@@ -229,12 +229,18 @@ pub(crate) struct StoredScope {
     pub(crate) untrusted: bool,
     pub(crate) parts: Vec<StoredPart>,
     pub(crate) written_at: u64,
+    /// A short hash of what was stored (the id, title, time and parts), made when the scope is
+    /// stored and carried in its summary block and index line, so a recall tells this copy from
+    /// another scope that got the same id. A branch's copy keeps it, though the paths in its
+    /// parts change. Empty in a file written before it existed, which no recall then reads.
+    #[serde(default)]
+    pub(crate) fingerprint: String,
 }
 
 impl StoredScope {
-    /// The scope `scope` with its `parts`.
+    /// The scope `scope` with its `parts`, and its fingerprint.
     pub(crate) fn new(scope: &Scope, parts: Vec<StoredPart>) -> StoredScope {
-        StoredScope {
+        let mut stored = StoredScope {
             v: FORMAT_VERSION,
             id: scope.id,
             kind: kind_name(&scope.kind).into(),
@@ -245,7 +251,10 @@ impl StoredScope {
             untrusted: parts.iter().any(|part| part.untrusted),
             parts,
             written_at: imperium_api::time::unix_ms(),
-        }
+            fingerprint: String::new(),
+        };
+        stored.fingerprint = fingerprint_of(&stored);
+        stored
     }
 
     /// The labels of the parts, each once, in the order of [`Label`].
@@ -263,6 +272,22 @@ impl StoredScope {
             .sum();
         u64::try_from(chars / CHARS_PER_TOKEN).unwrap_or(u64::MAX)
     }
+}
+
+/// Hex digits of a fingerprint (64 bits of SHA-256).
+const FINGERPRINT_HEX_DIGITS: usize = 16;
+
+/// The fingerprint of `stored`: the first [`FINGERPRINT_HEX_DIGITS`] hex digits of the SHA-256
+/// of its id, title, time and parts.
+fn fingerprint_of(stored: &StoredScope) -> String {
+    let bytes = serde_json::to_vec(&(stored.id, &stored.title, stored.written_at, &stored.parts))
+        .unwrap_or_default();
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(&bytes);
+    digest
+        .iter()
+        .take(FINGERPRINT_HEX_DIGITS / 2)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn kind_name(kind: &ScopeKind) -> &'static str {
@@ -1669,5 +1694,27 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(names(&target).is_empty());
+    }
+
+    #[test]
+    fn the_fingerprint_covers_the_parts_and_their_flags() {
+        let base = StoredScope::new(&scope(4, "t"), vec![part("x", Label::Web, true)]);
+        assert_eq!(fingerprint_of(&base), base.fingerprint);
+        assert_eq!(base.fingerprint.len(), FINGERPRINT_HEX_DIGITS);
+        let changed = |change: &dyn Fn(&mut StoredScope)| {
+            let mut copy = base.clone();
+            change(&mut copy);
+            fingerprint_of(&copy)
+        };
+        for other in [
+            changed(&|s| s.parts[0].local_only = true),
+            changed(&|s| s.parts[0].untrusted = false),
+            changed(&|s| s.parts[0].label = Label::Memory),
+            changed(&|s| s.parts[0].content.push('!')),
+            changed(&|s| s.title.push('!')),
+            changed(&|s| s.written_at += 1),
+        ] {
+            assert_ne!(other, base.fingerprint);
+        }
     }
 }

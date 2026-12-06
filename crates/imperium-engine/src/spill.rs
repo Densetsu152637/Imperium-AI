@@ -55,9 +55,10 @@ const MAX_NOTICE_PERCENT: usize = 70;
 /// Tools whose results are never saved: reads that are already bounded to the window (and
 /// would send the agent in a circle on the saved file), workflow context that compaction keeps
 /// verbatim, the tool lookup the next call needs whole, and the agent-protocol tools, whose
-/// results are other agents' reports, the user's answers, or the agent's own notes. A recall
-/// bounds itself to the threshold (longer material comes in pages), and saving it would copy the
-/// scope store into a folder the file tools read.
+/// results are other agents' reports, the user's answers, or the agent's own notes. With task
+/// scopes on, their tools ([`crate::scope_recall::SCOPE_TOOLS`]) are exempt too: a recall bounds
+/// itself to the threshold (longer material comes in pages), and saving it would copy the scope
+/// store into a folder the file tools read. With them off those names are ordinary tools.
 const EXEMPT_TOOLS: &[&str] = &[
     "read_file",
     "list_dir",
@@ -83,9 +84,6 @@ const EXEMPT_TOOLS: &[&str] = &[
     "memory_read",
     "memory_remember",
     "memory_edit",
-    "recall_scope",
-    "begin_task",
-    "end_task",
 ];
 
 /// The extension of the folder a session's saved tool results are kept in, beside its journal.
@@ -176,9 +174,10 @@ pub(crate) fn threshold_chars(window: Option<u64>, floor: usize) -> usize {
     chars.min(MAX_THRESHOLD_CHARS).max(floor)
 }
 
-/// Whether the result of `tool` is a candidate: not one of the exempt tools.
-pub(crate) fn applies_to(tool: &str) -> bool {
-    !EXEMPT_TOOLS.contains(&tool)
+/// Whether the result of `tool` is a candidate: not one of the exempt tools, nor (`scoped`: task
+/// scopes are on) one of task scopes' tools.
+pub(crate) fn applies_to(tool: &str, scoped: bool) -> bool {
+    !EXEMPT_TOOLS.contains(&tool) && !(scoped && crate::scope_recall::SCOPE_TOOLS.contains(&tool))
 }
 
 /// A name for the saved file that is safe on every platform and unique across restarts.
@@ -482,9 +481,15 @@ mod tests {
     #[test]
     fn reads_and_pinned_context_are_exempt() {
         for tool in EXEMPT_TOOLS {
-            assert!(!applies_to(tool), "{tool}");
+            assert!(!applies_to(tool, false), "{tool}");
         }
-        assert!(applies_to("run_command") && applies_to("grep"));
+        assert!(applies_to("run_command", false) && applies_to("grep", true));
+        // Task scopes' tools are exempt only with task scopes on: off, a tool of that name is an
+        // ordinary one.
+        for tool in crate::scope_recall::SCOPE_TOOLS {
+            assert!(!applies_to(tool, true), "{tool}");
+            assert!(applies_to(tool, false), "{tool}");
+        }
     }
 
     #[test]

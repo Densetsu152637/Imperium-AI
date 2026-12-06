@@ -147,7 +147,8 @@ impl Agent {
         let mut stored = scope.clone();
         stored.state = ScopeState::Ejected;
         let store = self.scope_store();
-        if let Err(error) = store.put(&StoredScope::new(&stored, material.parts.clone())) {
+        let record = StoredScope::new(&stored, material.parts.clone());
+        if let Err(error) = store.put(&record) {
             self.scopes.hold(scope.id, None);
             self.emit(SessionEvent::Notice {
                 message: format!(
@@ -169,20 +170,24 @@ impl Agent {
             untrusted: material.untrusted(),
             text: summary,
             files: &material.files,
+            fingerprint: &record.fingerprint,
         });
         scope_eject::apply(&mut self.messages, &material.indices, &block, &id);
         for index in &material.indices {
             self.spans.remove(index);
         }
         self.scopes.set_state(scope.id, ScopeState::Ejected);
-        self.scopes.record_index(IndexLine::new(
-            id,
-            &scope.title,
-            outcome,
-            &labels,
-            material.untrusted(),
-            &scope_eject::clean_summary(summary),
-        ));
+        self.scopes.record_index(
+            IndexLine::new(
+                id,
+                &scope.title,
+                outcome,
+                &labels,
+                material.untrusted(),
+                &scope_eject::clean_summary(summary),
+            )
+            .with_fingerprint(&record.fingerprint),
+        );
         // The prompt changed from the first replaced result: the reported size no longer holds.
         self.last_reported = None;
         self.last_call = None;

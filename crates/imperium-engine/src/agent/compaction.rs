@@ -119,9 +119,10 @@ impl Agent {
             return false;
         }
         let keep = self.shared.harness.clear_after_turns.max(1) as usize;
-        let stale = compact::stale_results(&self.messages, keep, &|content| {
-            self.already_ejected(content)
-        });
+        let stale =
+            compact::stale_results(&self.messages, keep, self.scopes.enabled(), &|content| {
+                self.already_ejected(content)
+            });
         let freed: u64 = stale.iter().map(|result| result.freed_tokens).sum();
         let after = tokens.saturating_sub(freed);
         if stale.is_empty() || after >= trigger * compact::BELOW_TRIGGER_PERCENT / 100 {

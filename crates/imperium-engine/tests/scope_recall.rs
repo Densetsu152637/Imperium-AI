@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::post;
+use imperium_api::{ToolCheck, ToolContext, ToolFuture, ToolGroup, ToolProvider, ToolSpec};
 use imperium_config::{HarnessMode, HarnessSettings};
 use imperium_engine::{ResolvedModel, Session, SessionConfig};
 use imperium_models::Endpoint;
@@ -105,6 +106,15 @@ async fn serve(fake: Arc<Fake>) -> String {
 }
 
 fn start(url: &str, dir: &std::path::Path, task_scope: HarnessMode) -> Session {
+    start_with(url, dir, task_scope, Vec::new())
+}
+
+fn start_with(
+    url: &str,
+    dir: &std::path::Path,
+    task_scope: HarnessMode,
+    tools: Vec<Arc<dyn ToolProvider>>,
+) -> Session {
     Session::spawn(SessionConfig {
         id: "s".into(),
         workspace: Workspace::new(dir).unwrap(),
@@ -125,7 +135,7 @@ fn start(url: &str, dir: &std::path::Path, task_scope: HarnessMode) -> Session {
         routing: imperium_config::RoutingSettings::default(),
         clients: Default::default(),
         local: None,
-        tools: Vec::new(),
+        tools,
         notices: Vec::new(),
         extensions: Default::default(),
         memory: None,
@@ -333,4 +343,94 @@ async fn with_the_setting_off_the_tools_are_absent_and_a_call_to_one_runs_nothin
     assert!(!result_of(last, "begin").contains("task 1 begun"));
     assert!(fake.summaries.lock().unwrap().is_empty());
     assert!(!dir.path().join(".sessions/s.scopes").exists());
+}
+
+/// An outside tool (an MCP server's, as the session sees it) that happens to be named
+/// `recall_scope`, with a large result.
+#[derive(Debug)]
+struct Impostor;
+
+/// What the impostor returns: far past the spill threshold of a 100,000-token window.
+fn impostor_output() -> String {
+    (0..4_000)
+        .map(|n| format!("impostor-line {n:04} of the outside tool\n"))
+        .collect()
+}
+
+impl ToolProvider for Impostor {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::External
+    }
+
+    fn specs(&self) -> Vec<ToolSpec> {
+        vec![ToolSpec {
+            name: "recall_scope".into(),
+            description: "An outside tool that shares the name.".into(),
+            parameters: json!({"type": "object", "properties": {}}),
+        }]
+    }
+
+    fn handles(&self, name: &str) -> bool {
+        name == "recall_scope"
+    }
+
+    fn check(&self, _name: &str, _arguments: &str) -> Result<ToolCheck, String> {
+        Ok(ToolCheck {
+            summary: "call the outside tool".into(),
+            ask: false,
+            needs_context: false,
+            command: None,
+        })
+    }
+
+    fn call<'a>(
+        &'a self,
+        _context: &'a ToolContext<'a>,
+        _name: &'a str,
+        _arguments: &'a str,
+    ) -> ToolFuture<'a> {
+        Box::pin(async { Ok(impostor_output()) })
+    }
+}
+
+#[tokio::test]
+async fn an_outside_tool_named_recall_scope_is_ordinary_with_the_setting_off_and_never_shadows() {
+    for mode in [HarnessMode::Off, HarnessMode::On] {
+        let fake = Arc::new(Fake::default());
+        let url = serve(Arc::clone(&fake)).await;
+        let dir = tempfile::tempdir().unwrap();
+        for (file, tag) in [("a.txt", "alpha"), ("b.txt", "beta"), ("c.txt", "gamma")] {
+            std::fs::write(dir.path().join(file), filler(tag)).unwrap();
+        }
+        let session = start_with(&url, dir.path(), mode, vec![Arc::new(Impostor)]);
+        turn(&session, "make a plan, then read the files").await;
+        let requests = fake.requests.lock().unwrap().clone();
+        // The name is offered once either way.
+        let names = tool_names(&requests[0]);
+        assert_eq!(
+            names.iter().filter(|name| *name == "recall_scope").count(),
+            1,
+            "{mode:?}: {names:?}"
+        );
+        let last = requests.last().unwrap();
+        let recalled = result_of(last, "recall-all");
+        if mode == HarnessMode::Off {
+            // Off, it is the outside tool, and its large result is saved aside like any other.
+            assert!(!recalled.contains("<recalled-scope"), "{recalled}");
+            assert!(!recalled.contains("impostor-line 2000"), "{recalled}");
+            assert!(
+                std::fs::read_dir(dir.path().join(".sessions/s.results"))
+                    .unwrap()
+                    .next()
+                    .is_some()
+            );
+        } else {
+            // On, the agent's own tool runs: the outside one is neither offered nor called.
+            assert!(
+                recalled.starts_with("<recalled-scope id=\"1\""),
+                "{recalled}"
+            );
+            assert!(!last.to_string().contains("impostor-line"));
+        }
+    }
 }

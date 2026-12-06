@@ -88,20 +88,25 @@ impl Agent {
         // The outside tools (MCP servers', activated plugins') come last, MCP first, so a
         // server that connects or lists more tools and a plugin that is activated add to the
         // end of the list and leave the prefix before them as it was.
+        // With task scopes on, their tools' names are the agent's own: no other tool of one of
+        // those names is offered (a call runs the agent's tool), so no name is listed twice.
+        let scoped = self.scopes.enabled();
+        let own_name = |tool: &ToolSpec| {
+            scoped && crate::scope_recall::SCOPE_TOOLS.contains(&tool.name.as_str())
+        };
         let mut outside = Vec::new();
         for provider in self.providers(ToolGroup::External) {
-            outside.extend(
-                provider
-                    .specs()
-                    .into_iter()
-                    .filter(|tool| profile.allows_mcp(provider.server_of(&tool.name).as_deref())),
-            );
+            outside.extend(provider.specs().into_iter().filter(|tool| {
+                !own_name(tool) && profile.allows_mcp(provider.server_of(&tool.name).as_deref())
+            }));
         }
         let mcp_count = outside.len();
         let lazy = &self.shared.extensions.plugins;
         outside.extend(lazy.specs().into_iter().filter(|tool| {
-            lazy.plugin_of(&tool.name)
-                .is_some_and(|plugin| profile.allows_plugin(&plugin))
+            !own_name(tool)
+                && lazy
+                    .plugin_of(&tool.name)
+                    .is_some_and(|plugin| profile.allows_plugin(&plugin))
         }));
         tools.push(update_plan_spec());
         if !self.shared.extensions.skills.is_empty() {
@@ -165,7 +170,9 @@ impl Agent {
             tools.extend([list_knowledge_agents_spec(), ask_agent_spec()]);
         }
         // Task scopes' tools: none unless `harness.task_scope` is on, so the list is otherwise
-        // what it was.
+        // what it was. On, a built-in integration's tool of one of their names is dropped too
+        // (MCP and plugin tools, named `mcp__<server>__<tool>`, were filtered above).
+        tools.retain(|tool| !own_name(tool));
         tools.extend(self.scope_tool_specs());
         let outside_start = tools.len();
         tools.extend(outside);
@@ -795,6 +802,10 @@ impl Agent {
     pub(super) fn profile_refusal(&self, name: &str) -> Option<String> {
         let profile = self.shared.workspace.profile();
         if profile.is_unrestricted() {
+            return None;
+        }
+        // With task scopes on these are the agent's own tools, whatever provider shares the name.
+        if self.scopes.enabled() && crate::scope_recall::SCOPE_TOOLS.contains(&name) {
             return None;
         }
         if SHELL_TOOLS.contains(&name) {

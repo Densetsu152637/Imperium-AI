@@ -18,9 +18,10 @@
 //! ([`ScopeStore::for_agent`]), a number names one of its own scopes, and a full name of another
 //! agent's scope (`t2/7` from the root or from subagent `t1`) is refused. A scope
 //! is read only when the agent's scope book ejected it, and only when the stored copy is the one
-//! the conversation names (same title, labels, trust and, while its summary block is there, size):
-//! an id used again after the store was lost or replaced reads as no longer available, never as
-//! different material.
+//! the conversation names: ejection writes the stored copy's fingerprint (a hash of what was
+//! stored) into its summary block and index line, every mark naming the id must carry the same
+//! one, and the store's copy must have it. An id used again after the store was lost or replaced
+//! reads as no longer available, never as different material.
 //!
 //! The pieces here are pure; the agent hands in its store, book and conversation
 //! (`agent/recall.rs`).
@@ -30,7 +31,7 @@ use std::collections::BTreeSet;
 use imperium_api::ChatMessage;
 
 use crate::scope::{ScopeBook, ScopeId, ScopeState, UNSCOPED};
-use crate::scope_eject::{Named, clean_line, clean_title, named, touched_path};
+use crate::scope_eject::{Named, clean_line, fingerprints_naming, named, touched_path};
 use crate::scope_store::{
     AgentKey, EJECTED_STUB_OPEN, Label, ScopeRef, ScopeStore, StoredPart, StoredScope, read_ref,
 };
@@ -40,6 +41,10 @@ pub(crate) const RECALL_TOOL: &str = "recall_scope";
 /// The tools that open and close an explicit scope, for work without a plan.
 pub(crate) const BEGIN_TASK_TOOL: &str = "begin_task";
 pub(crate) const END_TASK_TOOL: &str = "end_task";
+/// Task scopes' tools. With `harness.task_scope` on they are the agent's own (another tool of one
+/// of these names is not offered, and a call runs the agent's); with it off the names mean
+/// nothing special.
+pub(crate) const SCOPE_TOOLS: [&str; 3] = [RECALL_TOOL, BEGIN_TASK_TOOL, END_TASK_TOOL];
 
 /// How a recall result opens: `<recalled-scope id="7" ...>`.
 pub(crate) const RECALL_OPEN: &str = "<recalled-scope id=\"";
@@ -141,8 +146,13 @@ pub(crate) fn requested(value: &serde_json::Value, own: &AgentKey) -> Result<Sco
             if !text.is_empty() && text.chars().all(|c| c.is_ascii_digit()) {
                 text.parse::<ScopeId>().map_err(|_| malformed())?
             } else {
+                // `<agent>/<digits>`, the digits read as a number either way (`t1/07` is `07`).
+                let (key, digits) = text.rsplit_once('/').ok_or_else(malformed)?;
+                if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+                    return Err(malformed());
+                }
                 let named = read_ref(text)
-                    .filter(|found| found.to_string() == text)
+                    .filter(|found| matches!(&found.agent, AgentKey::Sub(name) if name == key))
                     .ok_or_else(malformed)?;
                 if named.agent != *own {
                     return Err(format!(
@@ -201,6 +211,11 @@ pub(crate) fn find(
     let Some(named) = named(messages, book.index(), &scope) else {
         return Err(gone("nothing in the conversation names it any more"));
     };
+    if fingerprints_naming(messages, book.index(), &scope).len() > 1 {
+        return Err(gone(
+            "the id was used again: the conversation names two different stored copies by it",
+        ));
+    }
     if !same_scope(&stored, &named) {
         return Err(gone(
             "the stored copy is not the scope the conversation names (the session's store was \
@@ -214,13 +229,11 @@ pub(crate) fn find(
     })
 }
 
-/// Whether `stored` is the scope the conversation names: the same title, labels and trust, and,
-/// while its summary block says how many tokens left, the same size.
+/// Whether `stored` is the scope the conversation names: the fingerprint ejection wrote into
+/// the block or index line is the stored copy's, exactly. The fingerprint hashes every part with
+/// its label, untrusted and local-only flags, so a copy that differs in any of them differs in it.
 pub(crate) fn same_scope(stored: &StoredScope, named: &Named) -> bool {
-    clean_title(&stored.title) == named.line.title
-        && stored.labels() == named.line.labels
-        && stored.untrusted == named.line.untrusted
-        && named.tokens.is_none_or(|tokens| tokens == stored.tokens())
+    !stored.fingerprint.is_empty() && named.line.fingerprint == stored.fingerprint
 }
 
 /// The model a recall is read by.
@@ -959,6 +972,7 @@ mod tests {
             untrusted: stored.untrusted,
             text: "notes on it",
             files: &[],
+            fingerprint: &stored.fingerprint,
         })
     }
 
@@ -1022,7 +1036,13 @@ mod tests {
         let theirs = requested(&json!("t1/7"), &AgentKey::Root).unwrap_err();
         assert!(theirs.contains("another agent's"), "{theirs}");
         // The subagent's 7 is its own, by number or by its full name, never the root's.
-        for id in [json!(7), json!("7"), json!("t1/7")] {
+        for id in [
+            json!(7),
+            json!("7"),
+            json!("07"),
+            json!("t1/7"),
+            json!("t1/07"),
+        ] {
             let named = requested(&id, &t1).unwrap();
             assert_eq!(named, sub_ref);
             let found = find(&sub_store, &sub_book, &sub_messages, named).unwrap();
@@ -1099,7 +1119,7 @@ mod tests {
             gone.contains("not the scope the conversation names"),
             "{gone}"
         );
-        // The same title but other material is caught by its size while the block is there.
+        // The same title but other material has another fingerprint.
         store.remove(7).unwrap();
         store
             .put(&titled(
@@ -1120,31 +1140,89 @@ mod tests {
                 .unwrap_err()
                 .contains("nothing in the conversation names it")
         );
-        indexed.set_index(vec![IndexLine::new(
+        let line = IndexLine::new(
             id.clone(),
             "old work",
             "done",
             &old.labels(),
             old.untrusted,
             "notes on it",
-        )]);
+        );
+        indexed.set_index(vec![line.clone().with_fingerprint(&old.fingerprint)]);
         let found = find(&store, &indexed, &plain, id.clone()).unwrap();
         assert_eq!(found.named.summary, "notes on it");
-        indexed.set_index(vec![IndexLine::new(
-            id.clone(),
-            "other work",
-            "done",
-            &old.labels(),
-            old.untrusted,
-            "notes on it",
-        )]);
-        assert!(find(&store, &indexed, &plain, id).is_err());
+        // An index line with another fingerprint, or none, does not name this copy.
+        for other in ["0123456789abcdef", ""] {
+            indexed.set_index(vec![line.clone().with_fingerprint(other)]);
+            assert!(
+                find(&store, &indexed, &plain, id.clone()).is_err(),
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_marks_naming_one_id_with_different_fingerprints_refuse_the_recall() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScopeStore::at(dir.path().join("s.scopes"));
+        let id = ScopeRef::root(7);
+        // A copy without its store gave id 7 again and ejected it: the older block still names
+        // the first scope 7, the newer block and the store the second.
+        let older = titled(7, "first work", "what the first scope read");
+        let newer = titled(7, "second work", "what the second scope read");
+        assert_ne!(older.fingerprint, newer.fingerprint);
+        store.put(&newer).unwrap();
+        let mut messages = holding(block_for(&id, &older));
+        messages.push(ChatMessage::user("later"));
+        messages.push(ChatMessage::Assistant {
+            content: None,
+            tool_calls: vec![crate::agent::test_call(
+                "r2",
+                "read_file",
+                "{\"path\":\"b.rs\"}",
+            )],
+        });
+        messages.push(ChatMessage::Tool {
+            tool_call_id: "r2".into(),
+            content: block_for(&id, &newer),
+        });
+        let ejected = book(&[7], messages.len());
+        let refused = find(&store, &ejected, &messages, id.clone()).unwrap_err();
+        assert!(
+            refused.contains("scope 7 is no longer available"),
+            "{refused}"
+        );
+        assert!(refused.contains("the id was used again"), "{refused}");
+        // An index line that disagrees with the one block is refused the same way.
+        let single = holding(block_for(&id, &newer));
+        let mut indexed = book(&[7], single.len());
+        assert!(find(&store, &indexed, &single, id.clone()).is_ok());
+        indexed.set_index(vec![
+            IndexLine::new(id.clone(), "first work", "done", &older.labels(), true, "x")
+                .with_fingerprint(&older.fingerprint),
+        ]);
+        assert!(
+            find(&store, &indexed, &single, id)
+                .unwrap_err()
+                .contains("the id was used again")
+        );
+    }
+
+    #[test]
+    fn a_stored_copy_keeps_its_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScopeStore::at(dir.path().join("s.scopes"));
+        let shared = titled(7, "work", "same text");
+        store.put(&shared).unwrap();
+        let read = store.get(7).unwrap().unwrap();
+        assert_eq!(read.fingerprint, shared.fingerprint);
+        assert_eq!(read.fingerprint.len(), 16);
     }
 
     #[test]
     fn the_summary_comes_from_the_block_or_else_the_index() {
         let block = format!(
-            "{SUMMARY_OPEN}4\" title=\"t\" outcome=\"done\" ejected-tokens=\"9\" labels=\"web\" \
+            "{SUMMARY_OPEN}4\" title=\"t\" outcome=\"done\" ejected-tokens=\"9\" fingerprint=\"00aa\" labels=\"web\" \
              untrusted=\"true\">\nframe line\nfirst line\nsecond line\nfiles touched: none\n\
              recall: recall_scope(id=4)\n{SUMMARY_CLOSE}"
         );
@@ -1162,16 +1240,13 @@ mod tests {
         )];
         let from_block = named(&messages, &index, &ScopeRef::root(4)).unwrap();
         assert_eq!(from_block.summary, "first line\nsecond line");
-        assert_eq!(from_block.tokens, Some(9));
+        assert_eq!(from_block.line.fingerprint, "00aa");
         assert_eq!(
             (from_block.line.labels.as_slice(), from_block.line.untrusted),
             (&[Label::Web][..], true)
         );
         let from_index = named(&messages, &index, &ScopeRef::root(5)).unwrap();
-        assert_eq!(
-            (from_index.summary.as_str(), from_index.tokens),
-            ("from the index", None)
-        );
+        assert_eq!(from_index.summary, "from the index");
         assert_eq!(named(&messages, &index, &ScopeRef::root(6)), None);
         // A subagent's scope 4 is not the root's.
         let theirs = ScopeRef::new(AgentKey::subagent("t1"), 4);

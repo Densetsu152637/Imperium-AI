@@ -175,7 +175,8 @@ already ejected only when it names a scope the agent's scope book ejected, never
 alone; stale-result clearing leaves such results alone only with task scopes on.
 
 The agent keeps a scope index, one line per ejected scope (id, title, outcome, the source labels,
-`trusted` or `untrusted`, and the summary's first line; the newest 40). A compaction summarises old
+`trusted` or `untrusted`, the stored copy's fingerprint, and the summary's first line; the
+newest 40). A compaction summarises old
 summary blocks away with their turns; the index is put in a `<scope-index>` block in the first
 kept user message, after the session state and the plan, so the scopes can still be found, with
 their labels and trust. That one place is the index: a `<scope-index>` block in any other message,
@@ -183,8 +184,9 @@ or anywhere else in that one, is text. A restored conversation reads the index b
 block and the summary blocks, for the scopes the agent's store holds as ejected only, and gives new scopes ids
 above every id the book and the store hold (a name in the conversation counts only for a scope the
 store holds, so a forged huge id cannot use the ids up). Ids are never reused while the store
-keeps their files; a copy of a session without its `.scopes` folder can reuse ids its
-conversation still names, so a recall checks that the stored scope is the one named (below).
+keeps their files; a copy of a session without its `.scopes` folder can give an id its
+conversation still names to new work. A recall never mistakes the one for the other: each stored
+copy has a fingerprint that its summary block and index line carry (below).
 An agent whose ids ran out opens no more scopes.
 
 The full material of a scope has a place to live before anything uses it: the scope store,
@@ -225,14 +227,20 @@ own scope of that number, or a full name as its summary block writes it (`t1/7` 
 `t1`); a name of another agent's scope is refused, so a subagent never reads the root's scopes,
 nor the root a subagent's, nor one subagent another's. A scope is read only when the agent's
 scope book ejected it (one still in the conversation, or one never stored, is an error that
-says which), and only when the stored copy is the scope the conversation names: the same title,
-labels and trust as its summary block or, once that is compacted away, its index line, and the
-same size while the block is there. Otherwise, as when the store was lost or replaced and the
-id used again, the scope is "no longer available" and nothing is returned. So only the scopes
+says which), and only when the stored copy is the scope the conversation names. When ejection stores a
+scope it gives the stored copy a fingerprint (64 bits of a SHA-256 of its id, title, time and
+parts, each part with its label and untrusted and local-only flags), kept in the scope's file and
+written by code into its summary block (`fingerprint="..."`) and its index line. A recall needs
+every summary block and index line that names the id to carry one and the same fingerprint, and
+the stored copy to have exactly it. When two marks disagree (the id was used again after the store
+was lost, and both scopes were ejected), or the store's copy has another fingerprint (the store
+was lost or replaced), the scope is "no longer available" and nothing is returned. Incoming text
+is defanged, so no tool result can carry a block or index line with a fingerprint of its own. So only the scopes
 the conversation still names, by a summary block or a line of its scope index (the newest 40),
 can be recalled; one that nothing names any more is "no longer available" too. The `id`
 parameter takes an integer or a string, so `"7"` and `"t1/7"` (the form a subagent's blocks
-write) are accepted as they are. `part` is `summary`, `files` or `call:<n>`; every result when left out. The result is a
+write) are accepted as they are; leading zeros are read as a number in both (`"07"` and
+`"t1/07"` name scope 7). `part` is `summary`, `files` or `call:<n>`; every result when left out. The result is a
 `<recalled-scope id="<name>">` frame marked as reference data, with each result in a `<recalled-part>` that
 repeats its tool, arguments, source label and untrusted flag from the store; the text is the
 stored text exactly, except that an opening of the frame's tags, a scope summary or index, the
@@ -243,7 +251,12 @@ longer material comes in pages, each saying which `range` reads on, so nothing i
 the store. Like every tool result it is defanged on the way in. A recall belongs to the scope
 that asked, leaves with it (keeping the labels and flags of what it read back: the recall's own
 label is the harness's, raised to the highest label it read back), and an old recall is cleared
-like an old file read. `begin_task { title }` and `end_task` let a model that works without a plan
+like an old file read. The three names are the agent's own only while the setting is on: then
+another tool of one of those names (a built-in integration's) is not offered and a call runs the
+agent's tool, a recall is never saved to the results folder, and old recalls are cleared. With the
+setting off the names mean nothing special: a tool of one of them (an outside tool's, say) is
+offered, saved and kept like any other. MCP and plugin tools are named `mcp__<server>__<tool>`, so
+they never clash. `begin_task { title }` and `end_task` let a model that works without a plan
 bound a task itself: what it reads between them is one scope (inside a plan step at most),
 ejected when the task ends, and their replies name it as its blocks do (`3`, or `t1/3` in a
 subagent); `end_task` with no task open is an error.

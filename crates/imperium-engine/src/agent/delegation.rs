@@ -563,7 +563,7 @@ impl Agent {
             return output;
         };
         let name = effective_call(call).function.name.clone();
-        if !spill::applies_to(&name) {
+        if !spill::applies_to(&name, self.scopes.enabled()) {
             return output;
         }
         let threshold = spill::threshold_chars(
