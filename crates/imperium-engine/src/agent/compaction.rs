@@ -473,6 +473,16 @@ impl Agent {
         let mut failures = Vec::new();
         let holder = self.holder();
         for model in candidates {
+            // A conversation holding labelled (secret) data is never read by a hosted model,
+            // to summarise it included.
+            if self.labelled != 0 && !model.local {
+                failures.push(format!(
+                    "{}: the conversation holds labelled (secret) data, which is never sent to \
+                     a hosted model",
+                    model.spec
+                ));
+                continue;
+            }
             if let Some(message) = self.budget_stop_for(&model.spec).await {
                 failures.push(format!("{}: {message}", model.spec));
                 continue;

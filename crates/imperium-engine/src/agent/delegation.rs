@@ -246,6 +246,7 @@ impl Agent {
         let model = routed.model;
         route_notes.extend(file_notes);
         route_notes.extend(named_notes);
+        self.refuse_hosted_if_labelled(&model)?;
         // A model whose budget is used up and blocks is not started; one that asks is
         // approved at the subagent's first call.
         if let Some(gate) = &self.shared.budget_gate
@@ -344,6 +345,7 @@ impl Agent {
             effort,
             single_call: args.single_call,
             named: named.clone(),
+            labelled: self.labelled,
         });
         let mut agent = Agent::new_in(
             task_id.clone(),
@@ -355,6 +357,8 @@ impl Agent {
             writer_note.as_deref(),
         )
         .with_effort(effort);
+        // A brief written from a labelled conversation is labelled too.
+        agent.labelled = self.labelled;
         if let Some(named) = &named {
             // Kept with the subagent's record, so a resumed one is the same agent.
             self.shared.agents.set_named(&task_id, named.clone());
@@ -462,6 +466,7 @@ impl Agent {
             false,
             "leaf".into(),
         );
+        agent.labelled = self.labelled;
         let spawned = json!({"task_id": task_id, "brief": &shown, "model": agent.model.spec});
         agent.shown = Some(shown);
         agent.replay_key = Some(replay_key);
@@ -476,6 +481,19 @@ impl Agent {
             run_subagent(agent, brief, Some(spawned), false).await
         });
         (task_id, handle)
+    }
+
+    /// Refuses a hosted model for a task delegated from a conversation that holds labelled
+    /// (secret) data: its brief is written from that conversation.
+    fn refuse_hosted_if_labelled(&self, model: &ResolvedModel) -> Result<(), String> {
+        if self.labelled != 0 && !model.local {
+            return Err(format!(
+                "this conversation holds labelled (secret) data, so no task delegated from it \
+                 runs on the hosted model {}; route it to a local model",
+                model.spec
+            ));
+        }
+        Ok(())
     }
 
     /// `model`'s context window without loading it: the table's, or for a local model the
@@ -607,6 +625,7 @@ impl Agent {
             },
             self.shared.local.as_deref(),
         );
+        self.refuse_hosted_if_labelled(&model)?;
         let window = self.known_window(&model);
         // A chunk must leave the chunk agent room for its brief and its answer.
         let chunk_tokens = window.map_or(args.chunk_tokens, |window| {
@@ -939,6 +958,16 @@ impl Agent {
                 args.agent_id
             ));
         }
+        if let Some(refused) = steer_refusal(
+            self.labelled,
+            self.shared.agents.model(&args.agent_id).as_ref(),
+            &args.agent_id,
+        ) {
+            return Err(refused);
+        }
+        // What it reads now came from a labelled conversation: it is labelled too (it takes
+        // the label in at its next safe point, and a retry of its task keeps it).
+        self.shared.label_agent(&args.agent_id, self.labelled);
         let id = self.shared.inboxes.next_id();
         let message = self
             .shared
@@ -1086,6 +1115,16 @@ pub(super) fn needs_escalation(report: &TaskReport) -> bool {
             .is_some_and(|line| line.trim() == "CONFIDENCE: LOW")
 }
 
+/// Why a message to subagent `id` (on `model`, `None` when unknown) is refused: one written
+/// from a labelled conversation (`labelled`) never reaches a hosted model.
+fn steer_refusal(labelled: u32, model: Option<&ResolvedModel>, id: &str) -> Option<String> {
+    (labelled != 0 && model.is_none_or(|model| !model.local)).then(|| {
+        format!(
+            "this conversation holds labelled (secret) data and {id} runs on a hosted model, so the message was not sent"
+        )
+    })
+}
+
 /// What a subagent needs to be retried on a stronger route when it fails.
 pub(super) struct Retry {
     pub(super) tier: Tier,
@@ -1097,6 +1136,9 @@ pub(super) struct Retry {
     pub(super) single_call: bool,
     /// The agent file the task runs as, which the retry runs as too.
     pub(super) named: Option<crate::agents::NamedAgent>,
+    /// The labels the task's conversation holds (its delegator's): a retry never goes to a
+    /// hosted model while it holds any.
+    pub(super) labelled: u32,
 }
 
 /// What a delegating call asks routing for.
@@ -1235,6 +1277,15 @@ pub(super) async fn run_escalating(
             break;
         };
         let spec = routed.model.spec.clone();
+        // Labelled at spawn, or since (a steered message from a labelled conversation).
+        let labelled = retry.labelled | shared.labels_of(&id);
+        if labelled != 0 && !routed.model.local {
+            notice(format!(
+                "{id} on {failed_spec} needs a stronger route, but {spec} is hosted and the task \
+                 holds labelled (secret) data, so it is not retried"
+            ));
+            break;
+        }
         // An unsure answer from a local model never sends the task off the machine.
         if unsure && failed_local && !routed.model.local {
             notice(format!(
@@ -1266,6 +1317,7 @@ pub(super) async fn run_escalating(
             None,
         )
         .with_effort(retry.effort);
+        next.labelled = labelled;
         if let Some(named) = &retry.named {
             next = next.with_named(named.clone());
         }
@@ -1541,6 +1593,10 @@ pub(crate) fn resume_subagent(
         agent = agent.writing();
     }
     agent.restore(shared.agents.conversation(agent_id));
+    // Labelled as its own journalled events and its delegator's say.
+    agent.labelled = shared
+        .emitter
+        .with_history(|history| super::journalled_labels(history, &[agent_id, ROOT_AGENT]));
     shared
         .emitter
         .with_history(|history| agent.rebuild_loaded(history, agent.messages()));
@@ -1573,4 +1629,40 @@ pub(crate) fn resume_subagent(
         _ => text,
     };
     Ok((tokio::spawn(run_subagent(agent, text, None, true)), spec))
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+
+    fn model(local: bool) -> ResolvedModel {
+        ResolvedModel {
+            spec: "x:m".into(),
+            endpoint: imperium_models::Endpoint {
+                base_url: String::new(),
+                api_key: None,
+            },
+            model: "m".into(),
+            local,
+            context_window: None,
+            kind: "openai".into(),
+            reasoning: None,
+            pricing: None,
+        }
+    }
+
+    /// A message from a labelled conversation reaches a local subagent only: never a hosted
+    /// one, nor one whose model is unknown; an unlabelled one goes anywhere.
+    #[test]
+    fn a_labelled_message_reaches_only_a_local_subagent() {
+        let refused = steer_refusal(1, Some(&model(false)), "t1").expect("refused");
+        assert!(
+            refused.contains("labelled") && refused.contains("t1"),
+            "{refused}"
+        );
+        assert!(steer_refusal(1, None, "t1").is_some());
+        assert!(steer_refusal(1, Some(&model(true)), "t1").is_none());
+        assert!(steer_refusal(0, Some(&model(false)), "t1").is_none());
+        assert!(steer_refusal(0, None, "t1").is_none());
+    }
 }
