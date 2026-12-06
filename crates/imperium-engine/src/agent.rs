@@ -307,6 +307,22 @@ pub(crate) struct Agent {
     labelled: u32,
 }
 
+/// The labels the journal says the main conversations of `agents` hold: every
+/// `conversation_labelled` event on one.
+pub(crate) fn journalled_labels(history: &[AgentEvent], agents: &[&str]) -> u32 {
+    history
+        .iter()
+        .filter(|event| agents.contains(&event.agent_id.as_str()))
+        .fold(0, |acc, event| match &event.event {
+            SessionEvent::ConversationLabelled {
+                conversation,
+                labels,
+                ..
+            } if *conversation == crate::ratio::MAIN_CONVERSATION as u64 => acc | *labels,
+            _ => acc,
+        })
+}
+
 impl Agent {
     pub(crate) fn new(
         id: String,
@@ -721,17 +737,7 @@ impl Agent {
     /// The labels a resumed conversation holds, from the journal: every
     /// `conversation_labelled` event on this agent's main conversation.
     pub(crate) fn restore_labels(&mut self, history: &[AgentEvent]) {
-        self.labelled = history
-            .iter()
-            .filter(|event| event.agent_id == self.id)
-            .fold(self.labelled, |acc, event| match &event.event {
-                SessionEvent::ConversationLabelled {
-                    conversation,
-                    labels,
-                    ..
-                } if *conversation == crate::ratio::MAIN_CONVERSATION as u64 => acc | *labels,
-                _ => acc,
-            });
+        self.labelled |= journalled_labels(history, &[&self.id]);
     }
 
     /// Continues an earlier conversation: its messages after the instructions, which stay

@@ -246,6 +246,7 @@ impl Agent {
         let model = routed.model;
         route_notes.extend(file_notes);
         route_notes.extend(named_notes);
+        self.refuse_hosted_if_labelled(&model)?;
         // A model whose budget is used up and blocks is not started; one that asks is
         // approved at the subagent's first call.
         if let Some(gate) = &self.shared.budget_gate
@@ -344,6 +345,7 @@ impl Agent {
             effort,
             single_call: args.single_call,
             named: named.clone(),
+            labelled: self.labelled,
         });
         let mut agent = Agent::new_in(
             task_id.clone(),
@@ -355,6 +357,8 @@ impl Agent {
             writer_note.as_deref(),
         )
         .with_effort(effort);
+        // A brief written from a labelled conversation is labelled too.
+        agent.labelled = self.labelled;
         if let Some(named) = &named {
             // Kept with the subagent's record, so a resumed one is the same agent.
             self.shared.agents.set_named(&task_id, named.clone());
@@ -462,6 +466,7 @@ impl Agent {
             false,
             "leaf".into(),
         );
+        agent.labelled = self.labelled;
         let spawned = json!({"task_id": task_id, "brief": &shown, "model": agent.model.spec});
         agent.shown = Some(shown);
         agent.replay_key = Some(replay_key);
@@ -476,6 +481,19 @@ impl Agent {
             run_subagent(agent, brief, Some(spawned), false).await
         });
         (task_id, handle)
+    }
+
+    /// Refuses a hosted model for a task delegated from a conversation that holds labelled
+    /// (secret) data: its brief is written from that conversation.
+    fn refuse_hosted_if_labelled(&self, model: &ResolvedModel) -> Result<(), String> {
+        if self.labelled != 0 && !model.local {
+            return Err(format!(
+                "this conversation holds labelled (secret) data, so no task delegated from it \
+                 runs on the hosted model {}; route it to a local model",
+                model.spec
+            ));
+        }
+        Ok(())
     }
 
     /// `model`'s context window without loading it: the table's, or for a local model the
@@ -607,6 +625,7 @@ impl Agent {
             },
             self.shared.local.as_deref(),
         );
+        self.refuse_hosted_if_labelled(&model)?;
         let window = self.known_window(&model);
         // A chunk must leave the chunk agent room for its brief and its answer.
         let chunk_tokens = window.map_or(args.chunk_tokens, |window| {
@@ -1097,6 +1116,9 @@ pub(super) struct Retry {
     pub(super) single_call: bool,
     /// The agent file the task runs as, which the retry runs as too.
     pub(super) named: Option<crate::agents::NamedAgent>,
+    /// The labels the task's conversation holds (its delegator's): a retry never goes to a
+    /// hosted model while it holds any.
+    pub(super) labelled: u32,
 }
 
 /// What a delegating call asks routing for.
@@ -1235,6 +1257,13 @@ pub(super) async fn run_escalating(
             break;
         };
         let spec = routed.model.spec.clone();
+        if retry.labelled != 0 && !routed.model.local {
+            notice(format!(
+                "{id} on {failed_spec} needs a stronger route, but {spec} is hosted and the task \
+                 holds labelled (secret) data, so it is not retried"
+            ));
+            break;
+        }
         // An unsure answer from a local model never sends the task off the machine.
         if unsure && failed_local && !routed.model.local {
             notice(format!(
@@ -1266,6 +1295,7 @@ pub(super) async fn run_escalating(
             None,
         )
         .with_effort(retry.effort);
+        next.labelled = retry.labelled;
         if let Some(named) = &retry.named {
             next = next.with_named(named.clone());
         }
@@ -1541,6 +1571,10 @@ pub(crate) fn resume_subagent(
         agent = agent.writing();
     }
     agent.restore(shared.agents.conversation(agent_id));
+    // Labelled as its own journalled events and its delegator's say.
+    agent.labelled = shared
+        .emitter
+        .with_history(|history| super::journalled_labels(history, &[agent_id, ROOT_AGENT]));
     shared
         .emitter
         .with_history(|history| agent.rebuild_loaded(history, agent.messages()));

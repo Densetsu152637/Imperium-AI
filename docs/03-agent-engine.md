@@ -1263,7 +1263,9 @@ and what it writes and makes belongs to that frame.
   conversation, the message's index and the label bits, never the text). The labels outlive the
   turn: a reply is stored with its value's labels and the main conversation's, the agent's
   conversation stays labelled (kept across restarts by those events), the next turn's
-  conversation starts labelled, and a turn on a hosted model is refused while it is.
+  conversation starts labelled, and a turn on a hosted model is refused while it is. No hosted
+  model summarises it (compaction fails instead) and no task delegated from it (a subagent, a
+  chunk, an escalation retry) runs on a hosted model: a subagent inherits the label.
 - **`model.chat`.** Sends the engine's system prompt for the conversation and its messages, streams
   the reply text of the main conversation to the client as `text_delta`, and adds the reply to
   the conversation when it is handed to the program. A call that is cut (cancelled, dropped, past
