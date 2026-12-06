@@ -498,12 +498,20 @@ impl DaemonState {
     }
 
     /// The `[worktrees]` settings (with `sessions.worktree_dir`, the deprecated folder), read
-    /// afresh so a change in Settings applies to the next worktree, with the user's file
-    /// alone: an environment's own configuration cannot change them.
+    /// afresh from the user's config file and the environment, so a change made after the
+    /// daemon started applies to the next worktree. No project's or environment's own
+    /// `.imperium/config.toml` is read: they cannot change them. With no user file, or one that
+    /// does not load, the settings the daemon started with stand in.
     pub(super) fn worktree_settings(&self) -> imperium_config::Settings {
         let fresh = crate::connectors::saved_settings(&self.paths);
         let current = self.settings();
         fresh.unwrap_or_else(|| (*current).clone())
+    }
+
+    /// Whether `worktrees.mode` is `off`: sessions never start on worktrees, and a request for
+    /// one shares the folders instead.
+    pub fn worktrees_off(&self) -> bool {
+        self.worktree_settings().worktrees.mode == imperium_config::WorktreeMode::Off
     }
 
     /// Whether `worktrees.mode` is `per-session`: new sessions in a git environment start on
@@ -524,12 +532,15 @@ impl DaemonState {
             .and_then(|env| env.worktree_dir)
             .filter(|dir| !dir.is_empty())
             .map(PathBuf::from);
-        crate::worktrees::Layout::from_settings(
+        let mut layout = crate::worktrees::Layout::from_settings(
             &self.worktree_settings(),
             env_dir,
             self.paths.data_dir(),
             session,
-        )
+        );
+        // What sessions record counts against the limits, whatever its branch is called.
+        layout.recorded = self.worktree_paths_in_use();
+        layout
     }
 
     /// Worktree folders that running and archived sessions work in.

@@ -632,6 +632,7 @@ impl Connection {
                 environment_id: summary.environment_id,
                 folders: summary.folders,
                 worktrees: summary.worktrees,
+                warnings: Vec::new(),
             },
             events,
         ))
@@ -732,6 +733,15 @@ impl Connection {
             ErrorObject::new(code, error.to_string())
         })?;
         let summary = self.state.summary(&session);
+        // A request the settings overrule is answered, not silently dropped.
+        let mut warnings = Vec::new();
+        if params.worktree == Some(true) && self.state.worktrees_off() {
+            warnings.push(
+                "worktrees.mode is off: the session shares the environment's folders instead of \
+                 starting on a worktree"
+                    .to_string(),
+            );
+        }
         Ok((
             SessionCreateResult {
                 session_id: session.id().to_string(),
@@ -740,6 +750,7 @@ impl Connection {
                 environment_id: summary.environment_id,
                 folders: summary.folders,
                 worktrees: summary.worktrees,
+                warnings,
             },
             events,
         ))

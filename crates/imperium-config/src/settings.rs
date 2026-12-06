@@ -319,6 +319,7 @@ impl Settings {
         self.budgets.validate()?;
         self.limits.validate()?;
         self.worktrees.validate()?;
+        self.sessions.validate_worktree_dir()?;
         if let Some((id, _)) = self
             .endpoints
             .iter()
@@ -984,6 +985,35 @@ pub struct SessionSettings {
     pub attachment_max_mib: u32,
 }
 
+impl SessionSettings {
+    /// Checks the deprecated `worktree_dir`: it stands in for `worktrees.custom_path`
+    /// ([`WorktreeSettings::effective_location`]), so it must be absolute and must not hold a
+    /// brace, which the template would read as a placeholder.
+    pub fn validate_worktree_dir(&self) -> Result<(), String> {
+        let Some(dir) = self
+            .worktree_dir
+            .as_ref()
+            .filter(|dir| !dir.as_os_str().is_empty())
+        else {
+            return Ok(());
+        };
+        if !dir.is_absolute() {
+            return Err(format!(
+                "sessions.worktree_dir {} must be an absolute path",
+                dir.display()
+            ));
+        }
+        if dir.to_string_lossy().contains(['{', '}']) {
+            return Err(format!(
+                "sessions.worktree_dir {} must not contain {{ or }}: use worktrees.custom_path \
+                 for a template",
+                dir.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Default for SessionSettings {
     fn default() -> Self {
         SessionSettings {
@@ -1119,11 +1149,15 @@ impl WorktreeSettings {
     }
 
     /// Whether `prefix` can start a branch name: git accepts `<prefix>x` as a branch (the check
-    /// `git check-ref-format --branch` makes), and the prefix is a folder-style prefix that
-    /// ends in `/` or `-` or is empty.
+    /// `git check-ref-format --branch` makes), the folder made for the branch is a valid name
+    /// on Windows too (no `"`, `<`, `>` or `|`, no part ending in a dot), and the prefix ends
+    /// in `/` or `-` (or is empty).
     pub fn valid_branch_prefix(prefix: &str) -> bool {
         if prefix.is_empty() {
             return true;
+        }
+        if !(prefix.ends_with('/') || prefix.ends_with('-')) {
+            return false;
         }
         if prefix.starts_with('-') || prefix.starts_with('/') || prefix.starts_with('.') {
             return false;
@@ -1131,7 +1165,10 @@ impl WorktreeSettings {
         let forbidden = |c: char| {
             c.is_control()
                 || c.is_whitespace()
-                || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+                || matches!(
+                    c,
+                    '~' | '^' | ':' | '?' | '*' | '[' | '\\' | '"' | '<' | '>' | '|'
+                )
         };
         if prefix.chars().any(forbidden)
             || prefix.contains("..")
@@ -1141,10 +1178,10 @@ impl WorktreeSettings {
         {
             return false;
         }
-        // No path component of the prefix may start with a dot or end in `.lock`.
+        // No path component of the prefix may start with a dot, or end in a dot or `.lock`.
         prefix
             .split('/')
-            .all(|part| !part.starts_with('.') && !part.ends_with(".lock"))
+            .all(|part| !part.starts_with('.') && !part.ends_with('.') && !part.ends_with(".lock"))
     }
 
     /// Checks the keys that span or constrain each other.
@@ -1162,6 +1199,17 @@ impl WorktreeSettings {
         if !custom.is_empty() && !Path::new(custom).is_absolute() {
             return Err(format!(
                 "worktrees.custom_path {custom:?} must be an absolute path"
+            ));
+        }
+        // Without one of these every worktree would be made at the same folder.
+        if !custom.is_empty()
+            && !["{branch}", "{session}", "{task}"]
+                .iter()
+                .any(|placeholder| custom.contains(placeholder))
+        {
+            return Err(format!(
+                "worktrees.custom_path {custom:?} must contain {{branch}}, {{session}} or \
+                 {{task}}, so each worktree gets its own folder"
             ));
         }
         if self.base.trim().is_empty()

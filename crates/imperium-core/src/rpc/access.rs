@@ -39,6 +39,9 @@ pub(super) const WIDENING_SETTINGS: &[&str] = &[
     // Where worktrees are made (a custom path can be anywhere the daemon may write), what they
     // start from and when they are removed.
     "worktrees",
+    // The deprecated spelling of `worktrees.location`'s folder: a migrated value is read as the
+    // same setting, so it is gated the same.
+    "sessions.worktree_dir",
 ];
 
 /// Whether `key` is one of `groups` or inside one. Setting keys are matched exactly by the
@@ -219,5 +222,78 @@ impl Connection {
                 ),
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The quoted names in the first `[ ... ]` after `marker` in `source`.
+    fn names_after(source: &str, marker: &str) -> Vec<String> {
+        let from = source
+            .find(marker)
+            .unwrap_or_else(|| panic!("{marker:?} is not in the source"));
+        let rest = &source[from..];
+        let open = rest.find('[').expect("a list follows");
+        let close = open + rest[open..].find(']').expect("the list ends");
+        rest[open + 1..close]
+            .split(',')
+            .map(|item| item.trim().trim_matches('"'))
+            .filter(|item| !item.is_empty() && !item.starts_with("//"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The setting lists in imperium-core, in the Tauri command that lets the user's own
+    /// window change them and in the app's `userOnlySettings.ts` agree: a key one of them
+    /// leaves out is refused by the daemon but cannot be saved from Settings, or the other
+    /// way round.
+    #[test]
+    fn the_user_only_setting_lists_agree_in_the_daemon_and_the_desktop_app() {
+        let mut expected: Vec<String> = ACCESS_SETTINGS
+            .iter()
+            .chain(WIDENING_SETTINGS)
+            // Decided by `is_terminal_setting` and `runtime_binary_key`, not by these lists.
+            .chain(&["terminal", "runtime"])
+            .map(|name| (*name).to_string())
+            .collect();
+        expected.sort();
+        let tauri = include_str!("../../../../apps/desktop/src-tauri/src/runtime_call.rs");
+        let typescript = include_str!("../../../../apps/desktop/src/settings/userOnlySettings.ts");
+        for (file, mut listed) in [
+            (
+                "runtime_call.rs",
+                names_after(tauri, "fn user_only_setting"),
+            ),
+            (
+                "userOnlySettings.ts",
+                names_after(typescript, "export const USER_ONLY_SETTINGS"),
+            ),
+        ] {
+            listed.sort();
+            assert_eq!(
+                listed, expected,
+                "{file} lists other settings than access.rs"
+            );
+        }
+    }
+
+    #[test]
+    fn the_worktree_keys_and_their_deprecated_folder_are_widening_settings() {
+        for key in [
+            "worktrees",
+            "worktrees.location",
+            "worktrees.custom_path",
+            "worktrees.base",
+            "worktrees.cleanup",
+            "worktrees.keep_unmerged",
+            "sessions.worktree_dir",
+        ] {
+            assert!(widening_setting(key), "{key}");
+        }
+        for key in ["sessions.auto_archive_after_days", "sessions", "worktreesx"] {
+            assert!(!widening_setting(key), "{key}");
+        }
     }
 }

@@ -1111,21 +1111,25 @@ max_wait_s = 9",
 
     #[test]
     fn a_sessions_worktree_dir_alone_is_the_custom_location_with_todays_layout() {
-        let settings = worktree_settings(
+        let trees = if cfg!(windows) { "C:/trees" } else { "/trees" };
+        let settings = worktree_settings(&format!(
             "[sessions]
-worktree_dir = '/trees/'",
-        )
+worktree_dir = '{trees}/'"
+        ))
         .unwrap();
         let effective = settings.worktrees.effective_location(&settings.sessions);
         assert_eq!(effective.location, WorktreeLocation::Custom);
-        assert_eq!(effective.custom_path, "/trees/{repo}/{branch}");
+        assert_eq!(
+            effective.custom_path,
+            format!("{trees}/{{repo}}/{{branch}}")
+        );
         // A location chosen on purpose is not replaced.
-        let settings = worktree_settings(
+        let settings = worktree_settings(&format!(
             "[sessions]
-worktree_dir = '/trees'
+worktree_dir = '{trees}'
 [worktrees]
-location = 'sibling'",
-        )
+location = 'sibling'"
+        ))
         .unwrap();
         let effective = settings.worktrees.effective_location(&settings.sessions);
         assert_eq!(effective.location, WorktreeLocation::Sibling);
@@ -1145,9 +1149,75 @@ worktree_dir = ''",
     }
 
     #[test]
+    fn a_migrated_worktree_dir_must_be_absolute_and_free_of_braces() {
+        let absolute = if cfg!(windows) { "C:/trees" } else { "/trees" };
+        assert!(
+            worktree_settings(&format!("[sessions]\nworktree_dir = '{absolute}'")).is_ok(),
+            "an absolute folder is read as the custom location"
+        );
+        for dir in [
+            "trees".to_string(),
+            "./trees".to_string(),
+            format!("{absolute}/{{repo}}"),
+            format!("{absolute}/a}}b"),
+        ] {
+            let error = worktree_settings(&format!("[sessions]\nworktree_dir = '{dir}'"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("sessions.worktree_dir"), "{dir}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_custom_path_needs_a_placeholder_that_tells_worktrees_apart() {
+        let absolute = if cfg!(windows) { "C:/trees" } else { "/trees" };
+        for template in [format!("{absolute}/{{repo}}"), format!("{absolute}/fixed")] {
+            let error = worktree_settings(&format!(
+                "[worktrees]
+location = 'custom'
+custom_path = '{template}'"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("{branch}"), "{template}: {error}");
+        }
+        for template in ["{repo}/{branch}", "{session}", "{repo}/{task}"] {
+            assert!(
+                worktree_settings(&format!(
+                    "[worktrees]
+location = 'custom'
+custom_path = '{absolute}/{template}'"
+                ))
+                .is_ok(),
+                "{template}"
+            );
+        }
+    }
+
+    #[test]
     fn a_bad_branch_prefix_or_custom_path_is_a_load_error() {
         for prefix in [
-            "-x/", "a b/", "a..b/", "a~/", "a:/", "/a/", ".a/", "a//", "a.lock/", "a@{/",
+            "-x/",
+            "a b/",
+            "a..b/",
+            "a~/",
+            "a:/",
+            "/a/",
+            ".a/",
+            "a//",
+            "a.lock/",
+            "a@{/",
+            // Not valid in a Windows folder name.
+            "a\"/",
+            "a</",
+            "a>/",
+            "a|/",
+            "a./",
+            "a./b/",
+            // Not ending in `/` or `-`.
+            "a",
+            "team/agents",
+            "a.",
         ] {
             let toml = format!(
                 "[worktrees]

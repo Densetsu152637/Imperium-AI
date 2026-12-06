@@ -10,7 +10,7 @@
 //! daemon never merges, resets, or checks out anything in the delegator's folders.
 //!
 //! Worktrees are made and removed with the session worktree rules ([`crate::worktrees`]): in
-//! `<sessions.worktree_dir>/<repo>/<branch>` or the repository's `.worktrees/<branch>`, kept for
+//! the place `[worktrees]` says (the repository's `.worktrees/<branch>` by default), kept for
 //! the life of the session (so a finished writer can be resumed), recorded beside the session's
 //! journal, and removed with `session.delete` and `remove_worktrees`, which keeps the branches.
 
@@ -112,18 +112,21 @@ fn load(path: &Path) -> Vec<Entry> {
     }
 }
 
+/// The worktree `tree` of the writer `entry`, as a session worktree.
+fn session_worktree(entry: &Entry, tree: &Tree) -> SessionWorktree {
+    SessionWorktree {
+        folder: tree.root.clone(),
+        path: tree.root.clone(),
+        branch: entry.branch.clone(),
+        repo: tree.repo.clone(),
+        base: Some(tree.base.clone()),
+    }
+}
+
 fn session_worktrees(entries: &[Entry]) -> Vec<SessionWorktree> {
     entries
         .iter()
-        .flat_map(|entry| {
-            entry.trees.iter().map(|tree| SessionWorktree {
-                folder: tree.root.clone(),
-                path: tree.root.clone(),
-                branch: entry.branch.clone(),
-                repo: tree.repo.clone(),
-                base: Some(tree.base.clone()),
-            })
-        })
+        .flat_map(|entry| entry.trees.iter().map(|tree| session_worktree(entry, tree)))
         .collect()
 }
 
@@ -256,17 +259,24 @@ impl GitWriterTrees {
         let mut entries = load(&registry);
         let mut total = crate::worktrees::Cleaned::default();
         for entry in &mut entries {
-            let records: Vec<SessionWorktree> = session_worktrees(std::slice::from_ref(entry));
-            let cleaned = crate::worktrees::remove_unless_unmerged(&records, keep_unmerged);
-            entry.trees.retain(|tree| {
-                !cleaned
-                    .removed
-                    .iter()
-                    .any(|root| failure_names_folder(&format!("{root}: removed"), &tree.root))
-            });
-            total.removed.extend(cleaned.removed);
-            total.kept.extend(cleaned.kept);
-            total.failed.extend(cleaned.failed);
+            // One worktree at a time, so a removal is matched to the worktree it was for by
+            // position, not by comparing the folder git reported with the recorded text (the
+            // spelling differs by slashes, case and links).
+            let mut left = Vec::new();
+            for tree in std::mem::take(&mut entry.trees) {
+                let record = session_worktree(entry, &tree);
+                let cleaned = crate::worktrees::remove_unless_unmerged(
+                    std::slice::from_ref(&record),
+                    keep_unmerged,
+                );
+                if cleaned.removed.is_empty() {
+                    left.push(tree);
+                }
+                total.removed.extend(cleaned.removed);
+                total.kept.extend(cleaned.kept);
+                total.failed.extend(cleaned.failed);
+            }
+            entry.trees = left;
         }
         entries.retain(|entry| !entry.trees.is_empty());
         if entries.is_empty() {
@@ -816,5 +826,47 @@ mod tests {
             merge_check(&top, "main", "other"),
             Merge::Conflicts(_)
         ));
+    }
+
+    #[test]
+    fn a_removed_writer_worktree_leaves_the_record_however_its_folder_is_spelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = safe_git::plain(&dir.path().canonicalize().unwrap());
+        set(&top, &["init", "-q"]);
+        set(&top, &["config", "core.autocrlf", "false"]);
+        std::fs::write(top.join("a.txt"), "a\n").unwrap();
+        set(&top, &["add", "-A"]);
+        set(&top, &["commit", "-q", "-m", "init"]);
+        let (_, records) = crate::worktrees::create(
+            &[top.display().to_string()],
+            "imperium/w",
+            &crate::worktrees::Layout::legacy(None),
+        )
+        .unwrap();
+        let root = records[0].path.clone();
+        // Recorded with a spelling git never reports (a trailing `.`), as a Windows path may
+        // differ in case or slashes.
+        let entry = Entry {
+            task: "t".into(),
+            branch: "imperium/w".into(),
+            folders: Vec::new(),
+            parents: Vec::new(),
+            trees: vec![Tree {
+                repo: top.display().to_string(),
+                root: format!("{root}{}.", std::path::MAIN_SEPARATOR),
+                base: records[0].base.clone().unwrap(),
+            }],
+        };
+        let state = tempfile::tempdir().unwrap();
+        let journal = state.path().join("s.jsonl");
+        save_entries(&registry_path(&journal), &[entry]).unwrap();
+
+        let cleaned = GitWriterTrees::remove_recorded_unless_unmerged(&journal, true);
+        assert_eq!(cleaned.removed.len(), 1, "{cleaned:?}");
+        assert!(!Path::new(&root).exists(), "the worktree is gone");
+        assert!(
+            !registry_path(&journal).exists(),
+            "and so is its record, which would otherwise name a folder that is not there"
+        );
     }
 }

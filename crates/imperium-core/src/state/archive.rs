@@ -231,16 +231,39 @@ impl DaemonState {
         now: SystemTime,
         retired_agent: bool,
     ) -> Result<SessionSummary, ArchiveError> {
+        let (summary, idle) = self.archive_locked(id, now, retired_agent)?;
+        // After the working-folders lock is let go: removing a worktree runs git, which must not
+        // hold up every other change to the working folders.
+        if let Some(idle) = idle {
+            self.clean_worktrees_after_archive(id, idle);
+        }
+        Ok(summary)
+    }
+
+    /// Archives the session under the working-folders lock. Returns the summary and, when the
+    /// session was archived now (not already), whether it was idle with nothing queued.
+    fn archive_locked(
+        &self,
+        id: &str,
+        now: SystemTime,
+        retired_agent: bool,
+    ) -> Result<(SessionSummary, Option<bool>), ArchiveError> {
         let _workspaces = self
             .workspaces_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(summary) = self.archived_map().get(id) {
-            return Ok(summary.clone());
+            return Ok((summary.clone(), None));
         }
         let session = self
             .session(id)
             .ok_or_else(|| ArchiveError::NotFound(id.to_string()))?;
+        // Whether a turn or a queued message could still be writing in its worktrees: asked
+        // before it is stopped, as stopping makes it look idle.
+        let idle = matches!(
+            session.status().0,
+            SessionStatus::Idle | SessionStatus::Watching | SessionStatus::Merged
+        ) && session.queue(None).map_or(true, |queue| queue.is_empty());
         let placement = self.placement(id);
         if !retired_agent && (placement.persistent || placement.project_agent) {
             return Err(ArchiveError::Persistent(id.to_string()));
@@ -292,8 +315,6 @@ impl DaemonState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(id);
-        // `worktrees.cleanup = "on-archive"`: its and its writers' worktrees go.
-        self.clean_worktrees_on_archive(id, &mut summary);
         self.archived_map().insert(id.to_string(), summary.clone());
         // An archived session keeps its journal, not its scratch folder; unarchiving makes a
         // new, empty one.
@@ -302,21 +323,49 @@ impl DaemonState {
         }
         tracing::info!(session = %id, "archived the session");
         self.announce(SESSION_UPDATED, &summary);
-        Ok(summary)
+        Ok((summary, Some(idle)))
     }
 
-    /// With `worktrees.cleanup = "on-archive"`, removes the worktrees of the session `id` that
-    /// no other session works in, and of its writers: with `worktrees.keep_unmerged`, not those
-    /// that hold uncommitted changes or commits their start commit lacks. What goes is dropped
-    /// from `summary` and the meta file, so unarchiving starts on the environment's folders
-    /// again; what stays is logged. Branches are kept.
-    fn clean_worktrees_on_archive(&self, id: &str, summary: &mut SessionSummary) {
-        let settings = self.worktree_settings().worktrees;
-        if settings.cleanup != imperium_config::WorktreeCleanup::OnArchive {
+    /// With `worktrees.cleanup = "on-archive"`, removes the worktrees of the archived session
+    /// `id` that no other session works in, and of its writers: with `worktrees.keep_unmerged`,
+    /// not those that hold uncommitted changes or commits their start commit lacks. Branches
+    /// are kept.
+    ///
+    /// A session that was not idle when it was archived (a turn running, a message queued) keeps
+    /// every worktree: it, or a writer of it, may still be writing in them. Otherwise the work
+    /// is done on its own thread, as it runs git on every worktree, and what goes is then
+    /// dropped from the archived summary and the meta file, so unarchiving starts on the
+    /// environment's folders again.
+    fn clean_worktrees_after_archive(&self, id: &str, idle: bool) {
+        if self.worktree_settings().worktrees.cleanup != imperium_config::WorktreeCleanup::OnArchive
+        {
             return;
         }
+        if !idle {
+            tracing::info!(
+                session = %id,
+                "the session was working when it was archived: its worktrees are kept"
+            );
+            return;
+        }
+        let me = self.me.clone();
+        let id = id.to_string();
+        std::thread::spawn(move || {
+            if let Some(state) = me.upgrade() {
+                state.clean_archived_worktrees(&id);
+            }
+        });
+    }
+
+    /// The work of [`Self::clean_worktrees_after_archive`], for the session `id` if it is still
+    /// archived.
+    fn clean_archived_worktrees(&self, id: &str) {
+        let settings = self.worktree_settings().worktrees;
+        let Some(archived) = self.archived_map().get(id).cloned() else {
+            return;
+        };
         let others = self.worktree_paths_in_use_except(id);
-        let own: Vec<_> = summary
+        let own: Vec<_> = archived
             .worktrees
             .iter()
             .filter(|tree| !others.iter().any(|path| same_path(path, &tree.path)))
@@ -342,12 +391,22 @@ impl DaemonState {
             return;
         }
         let gone = |path: &str| cleaned.removed.iter().any(|root| same_path(root, path));
-        summary.worktrees.retain(|tree| !gone(&tree.path));
+        // A session unarchived while its worktrees were being removed has no archived summary
+        // left to cut down.
+        let summary = {
+            let mut archived = self.archived_map();
+            let Some(summary) = archived.get_mut(id) else {
+                return;
+            };
+            summary.worktrees.retain(|tree| !gone(&tree.path));
+            summary.clone()
+        };
         let path = self.meta_path(id);
         if let Some(mut meta) = read_meta(&path) {
             meta["worktrees"] = serde_json::to_value(&summary.worktrees).unwrap_or(Value::Null);
             let _ = write_meta(&path, &meta.to_string());
         }
+        self.announce(SESSION_UPDATED, &summary);
     }
 
     /// Resumes an archived session and tells every client. Unarchiving a running session
