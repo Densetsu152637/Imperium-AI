@@ -504,9 +504,8 @@ socket with a token any mod's page could also open, so the app's native side
   attaches again with `since`.
   The access control list treats a page on the app's own `imperium-mod` protocol as local to the window
   that holds it, so each command also requires the window's recorded address (not anything the page
-  says) to be the app's own, and refuses a request whose `Origin` differs from it; a navigation guard
-  keeps `main` and `panel-*` from moving their top level to the `imperium-mod` protocol or any other
-  non-app address. The `url` match is a usability guard that tells a user their window is attached to
+  says) to be the app's own, and refuses a request whose `Origin` differs from it, so a window that holds a mod's page (the
+  `imperium-mod` protocol or any other non-app address) is refused. The `url` match is a usability guard that tells a user their window is attached to
   another daemon; it is not the boundary, which is the daemon's own identity check.
 - **Connection.** One, opened on first use over the daemon's local socket (never loopback TCP; with
   no local socket the commands say so) and opened again after a daemon restart. It takes no lease:

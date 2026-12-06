@@ -211,7 +211,7 @@ fn own_origin(url: &tauri::Url) -> bool {
 /// `Ok` when the window holds the app's own page, by the address Tauri recorded for it (not
 /// anything the page says), and any `Origin` the request carries is that page's. The access
 /// control list treats a page on the app's registered `imperium-mod` protocol as local to the
-/// window that holds it, so this is what keeps a mod's page out.
+/// window that holds it, so this refusal is what keeps a mod's page out.
 fn own_page(
     window_url: Option<&tauri::Url>,
     headers: &tauri::http::HeaderMap,
@@ -237,20 +237,6 @@ fn own_page(
         }
         _ => refused(),
     }
-}
-
-/// Whether the window `label` may navigate its top level to `url`: the app's own windows only
-/// ever show the app's own pages, never a mod's protocol or anything else.
-pub(crate) fn allow_navigation(label: &str, url: &tauri::Url) -> bool {
-    !own_window(label) || own_origin(url) || url.as_str() == "about:blank"
-}
-
-/// A plugin that refuses top-level navigations of `main` and `panel-*` away from the app's own
-/// pages (a mod's frame is an iframe and is not affected).
-pub fn navigation_guard<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
-    tauri::plugin::Builder::new("imperium-navigation")
-        .on_navigation(|webview, url| allow_navigation(webview.label(), url))
-        .build()
 }
 
 /// Whether two daemon URLs are the same one (a trailing slash does not matter).
@@ -2109,28 +2095,29 @@ mod tests {
     }
 
     #[test]
-    fn the_app_windows_cannot_navigate_to_a_mod_or_anything_else() {
-        let url = |text: &str| text.parse::<tauri::Url>().unwrap();
-        for label in ["main", "panel-1"] {
-            assert!(allow_navigation(label, &own_origin_url()));
-            assert!(allow_navigation(label, &url("about:blank")));
-            for refused in [
-                "imperium-mod://frame/index.html",
-                "http://imperium-mod.localhost/",
-                "https://imperium-mod.localhost/",
-                "https://example.com/",
-                "http://localhost:3000/",
-                "file:///etc/passwd",
-                "data:text/html,x",
-                "javascript:alert(1)",
-            ] {
-                assert!(!allow_navigation(label, &url(refused)), "{label} {refused}");
+    fn a_window_whose_address_is_a_mod_page_is_refused_by_the_gate() {
+        let relay = relay(&fake());
+        let guard = Guard::from_names([]);
+        for address in [
+            "imperium-mod://frame/index.html",
+            "http://imperium-mod.localhost/index.html",
+            "https://imperium-mod.localhost/",
+            "https://example.com/",
+            "http://localhost:3000/",
+            "about:blank",
+        ] {
+            let url: tauri::Url = address.parse().unwrap();
+            for label in ["main", "panel-1"] {
+                let error = relay
+                    .gate(label, Some(&url), &none(), &guard, URL)
+                    .unwrap_err();
+                assert!(
+                    error.contains("app's own pages"),
+                    "{label} {address}: {error}"
+                );
             }
         }
-        // Other webviews (a mod's frame is no window of its own) are not this guard's.
-        assert!(allow_navigation("mod-frame", &url("imperium-mod://frame/")));
-        // The app registers the guard.
-        assert!(include_str!("main.rs").contains("terminal::navigation_guard()"));
+        assert!(relay.gate("main", None, &none(), &guard, URL).is_err());
     }
 
     #[tokio::test]
