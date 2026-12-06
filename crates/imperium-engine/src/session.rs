@@ -1936,6 +1936,13 @@ impl Emitter {
         }
     }
 
+    /// Ends one wait of `agent_id` for an answer, and reports the status change it causes.
+    pub(crate) fn resolve_asking(&self, agent_id: &str) {
+        if let Some(status) = self.controls.resolve_asking(agent_id) {
+            self.emit_raw(ROOT_AGENT, status);
+        }
+    }
+
     /// Records and broadcasts an event without updating the status from it.
     pub(crate) fn emit_raw(&self, agent_id: &str, event: SessionEvent) {
         self.record(AgentEvent {

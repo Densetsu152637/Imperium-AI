@@ -9,8 +9,9 @@ use axum::routing::post;
 use imperium_config::{MemorySettings, MemoryWrite, WritePolicy};
 use imperium_engine::{ResolvedModel, Session, SessionConfig, SessionMemory};
 use imperium_memory::Store;
+use imperium_memory::environment::EnvironmentMemory;
 use imperium_models::Endpoint;
-use imperium_protocol::session::{PermissionDecision, SessionEvent};
+use imperium_protocol::session::{PermissionDecision, SessionEvent, SessionStatus};
 use imperium_tools::Workspace;
 use serde_json::{Value, json};
 
@@ -88,9 +89,32 @@ fn start(
     data: &std::path::Path,
     policy: WritePolicy,
 ) -> Session {
+    start_with(url, work, data, policy, None, Vec::new(), false)
+}
+
+fn start_with(
+    url: &str,
+    work: &std::path::Path,
+    data: &std::path::Path,
+    policy: WritePolicy,
+    environment: Option<EnvironmentMemory>,
+    pre_approved: Vec<String>,
+    plan: bool,
+) -> Session {
+    let workspace = Workspace::new(work).unwrap();
+    if plan {
+        workspace
+            .permissions()
+            .set_mode(imperium_api::PermissionMode::Plan);
+    }
+    let environment_policy = if environment.is_some() {
+        policy
+    } else {
+        WritePolicy::Ask
+    };
     Session::spawn(SessionConfig {
         id: "s".into(),
-        workspace: Workspace::new(work).unwrap(),
+        workspace,
         model: Some(ResolvedModel {
             spec: "fake:m".into(),
             endpoint: Endpoint {
@@ -116,15 +140,15 @@ fn start(
             settings: MemorySettings {
                 write: MemoryWrite {
                     global: policy,
-                    ..MemoryWrite::default()
+                    environment: environment_policy,
                 },
                 ..MemorySettings::default()
             },
-            environment: None,
+            environment,
         }),
         context: None,
         enforce: imperium_config::Enforce::Warn,
-        pre_approved: Vec::new(),
+        pre_approved,
         launcher: None,
         resume: false,
         resume_policy: imperium_engine::default_resume_policy(),
@@ -161,6 +185,15 @@ async fn run(
     let url = serve().await;
     let work = tempfile::tempdir().unwrap();
     let session = start(&url, work.path(), data, policy);
+    drive(&session, decision, expect_ask).await
+}
+
+/// [`run`] on a session already started.
+async fn drive(
+    session: &Session,
+    decision: PermissionDecision,
+    expect_ask: bool,
+) -> (Vec<String>, bool) {
     let mut events = session.subscribe();
     session.send("go".into()).unwrap();
     let mut asked = Vec::new();
@@ -288,4 +321,138 @@ async fn nothing_is_proposed_when_memory_writes_are_off() {
     .await;
     assert!(asked.is_empty() && !saved);
     assert!(saved_lessons(data.path()).is_empty());
+}
+
+#[tokio::test]
+async fn plan_mode_proposes_nothing() {
+    let url = serve().await;
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let session = start_with(
+        &url,
+        work.path(),
+        data.path(),
+        WritePolicy::Ask,
+        None,
+        Vec::new(),
+        true,
+    );
+    let (asked, saved) = drive(&session, PermissionDecision::Allow, false).await;
+    assert!(asked.is_empty() && !saved);
+    assert!(saved_lessons(data.path()).is_empty());
+}
+
+#[tokio::test]
+async fn neither_a_session_allow_nor_a_pre_approval_skips_the_ask() {
+    let url = serve().await;
+    // A pre-approved `memory_lesson` still asks, and a decline saves nothing.
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let session = start_with(
+        &url,
+        work.path(),
+        data.path(),
+        WritePolicy::Auto,
+        None,
+        vec!["memory_lesson".into()],
+        false,
+    );
+    let (asked, saved) = drive(&session, PermissionDecision::Deny, true).await;
+    assert_eq!(asked.len(), 1);
+    assert!(!saved && saved_lessons(data.path()).is_empty());
+
+    // "Allow for the session" answers this ask, and only saves because it was asked.
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let session = start(&url, work.path(), data.path(), WritePolicy::Auto);
+    let (asked, saved) = drive(&session, PermissionDecision::AllowForSession, true).await;
+    assert_eq!(asked.len(), 1);
+    assert!(saved && saved_lessons(data.path()).len() == 1);
+}
+
+#[tokio::test]
+async fn an_approved_lesson_is_saved_in_the_environment_memory() {
+    let url = serve().await;
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let environment = EnvironmentMemory::new(work.path().join("env").join("Memory.md"));
+    let session = start_with(
+        &url,
+        work.path(),
+        data.path(),
+        WritePolicy::Ask,
+        Some(environment.clone()),
+        Vec::new(),
+        false,
+    );
+    let (asked, saved) = drive(&session, PermissionDecision::Allow, true).await;
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].contains("environment lesson"));
+    assert!(saved);
+    assert!(saved_lessons(data.path()).is_empty());
+    let sections = imperium_memory::environment::sections(&environment.read());
+    assert_eq!(sections.len(), 1);
+    assert_eq!(sections[0].kind, "lesson");
+    assert_eq!(
+        sections[0].description,
+        "Running the whole suite before a narrow check"
+    );
+}
+
+#[tokio::test]
+async fn a_session_dropped_with_an_ask_pending_saves_nothing() {
+    let url = serve().await;
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let session = start(&url, work.path(), data.path(), WritePolicy::Auto);
+    let mut events = session.subscribe();
+    session.send("go".into()).unwrap();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(15), events.recv())
+            .await
+            .expect("the lesson was asked about")
+            .unwrap();
+        if matches!(event.event, SessionEvent::PermissionRequested { .. }) {
+            break;
+        }
+    }
+    drop(events);
+    drop(session);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(saved_lessons(data.path()).is_empty());
+}
+
+#[tokio::test]
+async fn the_status_returns_to_idle_once_the_lesson_is_answered() {
+    let url = serve().await;
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let session = start(&url, work.path(), data.path(), WritePolicy::Ask);
+    let mut events = session.subscribe();
+    session.send("go".into()).unwrap();
+    let mut request = None;
+    let mut completed = false;
+    while request.is_none() || !completed {
+        let event = tokio::time::timeout(Duration::from_secs(15), events.recv())
+            .await
+            .expect("the lesson was asked about")
+            .unwrap();
+        match event.event {
+            SessionEvent::PermissionRequested { request_id, .. } => request = Some(request_id),
+            SessionEvent::TurnCompleted { .. } if event.agent_id == "root" => completed = true,
+            _ => {}
+        }
+    }
+    session
+        .respond(request.unwrap(), PermissionDecision::Deny)
+        .unwrap();
+    let mut status = session.status().0;
+    for _ in 0..50 {
+        if status == SessionStatus::Idle {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        status = session.status().0;
+    }
+    assert_eq!(status, SessionStatus::Idle);
 }

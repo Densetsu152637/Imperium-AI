@@ -344,6 +344,7 @@ impl Agent {
             store: memory.store.clone(),
             environment: memory.environment.clone(),
             emitter: Arc::clone(&self.shared.emitter),
+            stop: self.shared.controls.stop_signal(),
         };
         tokio::spawn(ask.run(proposals));
     }
@@ -560,12 +561,18 @@ struct LessonAsk {
     store: imperium_memory::Store,
     environment: Option<imperium_memory::environment::EnvironmentMemory>,
     emitter: Arc<crate::session::Emitter>,
+    /// `true` while the user has stopped the session: a pending proposal is then declined.
+    stop: tokio::sync::watch::Receiver<bool>,
 }
 
 impl LessonAsk {
-    /// Asks about each proposal in turn; saves one only when the user allows it.
-    async fn run(self, proposals: Vec<imperium_memory::lessons::Proposal>) {
+    /// Asks about each proposal in turn; saves one only when the user allows it. A stop of the
+    /// session declines the proposal pending and every one after it.
+    async fn run(mut self, proposals: Vec<imperium_memory::lessons::Proposal>) {
         for proposal in proposals {
+            if *self.stop.borrow() {
+                return;
+            }
             // The request is raised while the session lives; the wait holds nothing of it, so
             // the session's end drops the request and the answer is a decline.
             let Some(shared) = self.shared.upgrade() else {
@@ -584,9 +591,19 @@ impl LessonAsk {
                 },
             );
             // Only an explicit allow saves; "allow for the session" covers this one lesson.
+            let decision = tokio::select! {
+                decision = answer => decision.ok(),
+                () = async { let _ = self.stop.wait_for(|stopped| *stopped).await; } => None,
+            };
+            let stopped = *self.stop.borrow();
+            // The wait is over, however it ended, so the session no longer needs attention for it.
+            self.emitter.resolve_asking(&self.agent_id);
+            if stopped {
+                return;
+            }
             let allowed = matches!(
-                answer.await,
-                Ok(PermissionDecision::Allow | PermissionDecision::AllowForSession)
+                decision,
+                Some(PermissionDecision::Allow | PermissionDecision::AllowForSession)
             );
             if !allowed || self.shared.strong_count() == 0 {
                 continue;

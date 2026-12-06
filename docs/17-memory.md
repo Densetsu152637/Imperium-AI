@@ -259,8 +259,9 @@ user's approval.
   report returns to the delegator first, and the proposals are raised from a task of their own,
   so the report never waits for the user. The triggers are recorded when the proposals are
   raised, so two results with the same trigger ask once. The task holds the session only
-  weakly: if the session ends (or is stopped) while a proposal is pending, it counts as
-  declined and nothing is saved.
+  weakly: if the session ends while a proposal is pending, it counts as declined and nothing is
+  saved; stopping the session declines the pending proposal and the ones after it. At most 20
+  lessons are proposed in a session.
 
 ## How agents use memory
 

@@ -181,6 +181,20 @@ impl Controls {
         Self::changed(&mut tracker)
     }
 
+    /// One of `agent_id`'s waits for an answer ended, without the agent moving on (a request
+    /// raised in a task of its own, such as a lesson proposal); returns a `status_changed`
+    /// event when the status changed.
+    pub(crate) fn resolve_asking(&self, agent_id: &str) -> Option<SessionEvent> {
+        let mut tracker = lock(&self.tracker);
+        if let Some(count) = tracker.asking.get_mut(agent_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                tracker.asking.remove(agent_id);
+            }
+        }
+        Self::changed(&mut tracker)
+    }
+
     /// Marks whether a message waits for the session to be given a model.
     pub(crate) fn set_needs_model(&self, needs: bool) -> Option<SessionEvent> {
         let mut tracker = lock(&self.tracker);

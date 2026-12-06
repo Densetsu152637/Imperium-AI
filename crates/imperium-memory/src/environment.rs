@@ -132,6 +132,16 @@ impl EnvironmentMemory {
                  split it or keep the detail in the project's files"
             )));
         }
+        if body.lines().any(|line| {
+            let line = line.trim_start();
+            line.starts_with('#') || line.starts_with("```")
+        }) {
+            return Err(MemoryError::Edit(
+                "an environment memory entry cannot have a line that starts a heading or a code \
+                 fence; it would change Memory.md's structure"
+                    .into(),
+            ));
+        }
         if let Some(reason) = looks_secret(&format!("{description}\n{body}")) {
             return Err(MemoryError::LooksSecret(reason));
         }
