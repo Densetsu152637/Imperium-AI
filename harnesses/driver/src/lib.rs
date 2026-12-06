@@ -20,6 +20,8 @@ pub struct Ran {
     pub outcome: Result<String, String>,
     /// Each model call's full system prompt, in call order.
     pub systems: Vec<String>,
+    /// Each `eval.metric` call, as its debug text (name and arguments), in call order.
+    pub metrics: Vec<String>,
 }
 
 impl Ran {
@@ -138,5 +140,11 @@ fn run_scripted(func: &str, replies: Vec<Scripted>) -> Ran {
         Outcome::Raised(e) => Err(format!("{} {}", e.kind(&prepared), e.message().unwrap_or_default())),
     };
     let systems = host.model_calls().iter().map(|m| m.rendered.system_text().to_string()).collect();
-    Ran { outcome, systems }
+    let metrics = host
+        .ops_seen()
+        .iter()
+        .filter(|(name, _)| name == "eval.metric")
+        .map(|op| format!("{op:?}"))
+        .collect();
+    Ran { outcome, systems, metrics }
 }

@@ -694,6 +694,40 @@ fn a_method_that_is_refused_is_not_retried() {
 }
 
 #[test]
+fn a_judgement_blocker_never_displaces_the_real_blocker_it_duplicates() {
+    let judged = weighed_finding("high", "judgement");
+    let real = weighed_finding("medium", "check");
+    let c = run_when(
+        "clean_plan",
+        &plan_replies(&[(WARRANT, &real), (VERIFY, SUPPORTED), ("what defeats", &judged), (VERIFY, SUPPORTED)]),
+    )
+    .json();
+    let blockers = findings(&c).iter().filter(|f| f["severity"] == "acceptance_changing").count();
+    assert_eq!(findings(&c).len(), 1, "{c}");
+    assert_eq!(blockers, 1, "{c}");
+    assert_eq!(c["verdict"], "revise", "{c}");
+}
+
+#[test]
+fn a_method_that_recovers_on_its_second_try_is_counted() {
+    let real = finding_json("Step 2", "The copy loses rows.", REAL_QUOTE);
+    let ran = run_when("clean_plan", &plan_replies(&[(WARRANT, &real)]));
+    assert!(ran.metrics.iter().any(|m| m.contains("consul_retry_recovered") && m.contains('1')), "{:?}", ran.metrics);
+}
+
+#[test]
+fn a_method_that_returns_four_findings_keeps_all_four_and_verifies_three() {
+    let four = four_findings();
+    let ran = run_when(
+        "clean_plan",
+        &plan_replies(&[(WARRANT, &four), (VERIFY, UNKNOWN), (VERIFY, UNKNOWN), (VERIFY, UNKNOWN), (VERIFY, UNKNOWN)]),
+    );
+    assert_eq!(verify_calls(&ran), 3, "{:?}", order(&ran));
+    let c = ran.json();
+    assert_eq!(findings(&c).len(), 4, "the cap is advisory: {c}");
+}
+
+#[test]
 fn running_out_of_model_calls_is_loud_never_a_quiet_accept() {
     let ran = run_when("tight_budget", &plan_replies(&[]));
     match &ran.outcome {

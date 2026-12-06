@@ -99,6 +99,7 @@ pub harness consul(
   var dropped = 0
   var gone: [Method] = []
   var again: [Method] = []
+  var recovered = 0
   for (x, r) in list.zip(first, settled) {
     match r {
       Ok { value } => {
@@ -121,6 +122,7 @@ pub harness consul(
   for (x, r) in list.zip(again, second) {
     match r {
       Ok { value } => {
+        recovered = recovered + 1
         found = list.concat(found, value.findings)
         dropped = dropped + value.dropped
       },
@@ -130,6 +132,7 @@ pub harness consul(
       },
     }
   }
+  eval.metric("consul_retry_recovered", math.to_float(recovered))
   var failed: [Method] = []
   var lost: [Method] = []
   for x in gone {
@@ -168,10 +171,16 @@ pub harness consul(
   // an improvement. The rule runs after `merge`, which labels a `source` finding with no given source
   // as judgement, so that finding is demoted too. The cap of three findings per method is the
   // prompt's alone: no call limit may hide a blocker.
-  let fresh = [x for x in found if not list.any(standing, same_finding(x, _))]
+  // The rule runs twice. Before `merge`, so that a blocker on judgement never displaces a real
+  // blocker that `merge` dedupes it against (it keeps the higher-ranked copy), and so that the cut
+  // to MAX_FINDINGS ranks by effective severity. After `merge`, for what it relabelled. A finding is
+  // counted once: the second pass sees only findings the first left as blockers.
+  let early = list.count(found, demotable)
+  let eased = list.map(found, demote)
+  let fresh = [x for x in eased if not list.any(standing, same_finding(x, _))]
   let merged = merge(fresh, round: round)
-  let demoting = list.count(merged, demotable)
-  let weighed = list.map(merged, |x| if demotable(x) { { ..x, severity: Severity.improvement } } else { x })
+  let demoting = early + list.count(merged, demotable)
+  let weighed = list.map(merged, demote)
   let findings = cap(list.concat(standing, weighed))
   eval.metric("consul_demoted", math.to_float(demoting))
   eval.metric("consul_methods", math.to_float(list.len(methods)))
@@ -211,9 +220,20 @@ fn demotable(x: Finding) -> Bool {
   x.severity is acceptance_changing and (x.basis is judgement or x.confidence is low)
 }
 
+/// The finding as an improvement when it is `demotable`, else as it is.
+fn demote(x: Finding) -> Finding {
+  if demotable(x) {
+    { ..x, severity: Severity.improvement }
+  } else {
+    x
+  }
+}
+
 /// Whether a method's failure is worth a second try: an endpoint error, a reply that did not match
 /// its schema, a timeout, or a usage limit. A refusal (`Denied`), a bad argument (`Invalid`), an
-/// exhausted budget and a cancelled session fail the same way again, so they are not retried.
+/// exhausted budget and a cancelled session fail the same way again, so they are not retried. `ToolFailed` and `Unsupported` are deliberately not retried either: no
+/// method's model pass calls a tool that a second try would change, and an unsupported request is
+/// the backend's answer, not a chance event.
 fn transient(e: Error) -> Bool {
   e.kind is ModelFailed or e.kind is SchemaMismatch or e.kind is Timeout or e.kind is RateLimited
 }
