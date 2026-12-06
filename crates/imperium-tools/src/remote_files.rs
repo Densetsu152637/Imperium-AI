@@ -11,14 +11,21 @@ use crate::{ToolError, Workspace};
 /// How long one file operation may take in the runtime.
 const FILE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Runs `script` in the runtime. Its client is a command on this machine, capped under the
+/// workspace's session and environment.
 async fn run(
+    workspace: &Workspace,
     remote: &RemoteFolders,
     script: &str,
     stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<RunOutput, ToolError> {
     let spec = remote.target.command(&remote.folders[0], script);
-    remote.runner.run(&spec, stdin, timeout).await
+    crate::caps::with_scope(
+        workspace.cap_scope().clone(),
+        remote.runner.run(&spec, stdin, timeout),
+    )
+    .await
 }
 
 /// The workspace's runtime, for an operation run through its client (`docker exec`, `wsl.exe`,
@@ -45,6 +52,7 @@ pub(crate) async fn read_bytes(workspace: &Workspace, path: &str) -> Result<Vec<
     let remote = remote(workspace)?;
     let full = workspace.resolve_remote(path, false)?;
     let output = run(
+        workspace,
         remote,
         &format!("cat -- {}", sh_quote(&full)),
         None,
@@ -82,7 +90,7 @@ pub(crate) async fn write(
         sh_quote(parent),
         sh_quote(&full)
     );
-    let output = run(remote, &script, Some(content), FILE_TIMEOUT).await?;
+    let output = run(workspace, remote, &script, Some(content), FILE_TIMEOUT).await?;
     if !output.success() {
         return Err(failed(path, &output));
     }
@@ -97,6 +105,7 @@ pub(crate) async fn list(
     let remote = remote(workspace)?;
     let full = workspace.resolve_remote(path, false)?;
     let output = run(
+        workspace,
         remote,
         &format!("ls -1Ap -- {}", sh_quote(&full)),
         None,
@@ -125,5 +134,5 @@ pub(crate) async fn command(
     line: &str,
     timeout: Duration,
 ) -> Result<RunOutput, ToolError> {
-    run(remote(workspace)?, line, None, timeout).await
+    run(workspace, remote(workspace)?, line, None, timeout).await
 }

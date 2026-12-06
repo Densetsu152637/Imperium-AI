@@ -3018,8 +3018,11 @@ name = "imperium-limits"
 version = "0.2.0"
 dependencies = [
  "imperium-limits",
+ "imperium-tools",
+ "landlock",
  "libc",
  "rustix",
+ "serde_json",
  "tempfile",
  "tokio",
  "windows-sys 0.61.2",
@@ -3230,6 +3233,7 @@ dependencies = [
  "ignore",
  "imperium-api",
  "imperium-ipc",
+ "imperium-limits",
  "imperium-policy",
  "imperium-tools",
  "landlock",
