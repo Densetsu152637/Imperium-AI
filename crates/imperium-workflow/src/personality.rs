@@ -322,12 +322,37 @@ fn built_in_default() -> Personality {
     }
 }
 
+/// Folder files that are never personalities.
+const RESERVED_STEMS: [&str; 3] = ["readme", "catalogue", "voice"];
+
+/// The file stems a `catalogue.md` links, as `[text](stem.md)` Markdown links.
+fn catalogue_stems(text: &str) -> Vec<String> {
+    let mut stems = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("](") {
+        rest = &rest[at + 2..];
+        let Some(end) = rest.find(')') else { break };
+        let target = rest[..end].split(['#', '?']).next().unwrap_or("");
+        if let Some(stem) = target.strip_suffix(".md") {
+            let stem = stem.strip_prefix("./").unwrap_or(stem);
+            if is_valid_id(stem) {
+                stems.push(stem.to_string());
+            }
+        }
+        rest = &rest[end..];
+    }
+    stems
+}
+
 /// The ids of the personality files in `folder`: `*.md` files with a valid stem, except the
-/// folder's README.
+/// README, catalogue and voice files; when `catalogue.md` exists, only the files it links.
 fn ids_in(folder: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
+    let linked = std::fs::read_to_string(folder.join("catalogue.md"))
+        .ok()
+        .map(|text| catalogue_stems(&text));
     let mut ids: Vec<String> = entries
         .flatten()
         .filter(|entry| entry.path().is_file())
@@ -337,7 +362,9 @@ fn ids_in(folder: &Path) -> Vec<String> {
                 return None;
             }
             let stem = path.file_stem()?.to_str()?.to_string();
-            (is_valid_id(&stem) && !stem.eq_ignore_ascii_case("readme")).then_some(stem)
+            let reserved = RESERVED_STEMS.iter().any(|r| stem.eq_ignore_ascii_case(r));
+            let listed = linked.as_ref().is_none_or(|linked| linked.contains(&stem));
+            (is_valid_id(&stem) && !reserved && listed).then_some(stem)
         })
         .collect();
     ids.sort();
@@ -369,6 +396,78 @@ mod tests {
     fn write(dir: &Path, id: &str, text: &str) {
         std::fs::create_dir_all(dir.join(FOLDER)).unwrap();
         std::fs::write(dir.join(FOLDER).join(format!("{id}.md")), text).unwrap();
+    }
+
+    #[test]
+    fn a_catalogue_limits_the_list_to_linked_personalities() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "alpha",
+            "# Alpha
+",
+        );
+        write(
+            dir.path(),
+            "beta",
+            "# Beta
+",
+        );
+        write(
+            dir.path(),
+            "stray",
+            "# Stray
+",
+        );
+        write(
+            dir.path(),
+            "README",
+            "# Readme
+",
+        );
+        write(
+            dir.path(),
+            "voice",
+            "# Voice
+",
+        );
+        write(
+            dir.path(),
+            "catalogue",
+            "# Catalogue
+
+- [Alpha](alpha.md)
+- [Beta](./beta.md)
+- [Voice](voice.md)
+",
+        );
+        let sources = Sources {
+            packs: vec![dir.path().to_path_buf()],
+            ..Sources::default()
+        };
+        let ids: Vec<String> = sources.list().into_iter().map(|i| i.id).collect();
+        assert!(ids.contains(&"alpha".into()) && ids.contains(&"beta".into()));
+        for gone in ["stray", "catalogue", "voice", "README", "readme"] {
+            assert!(!ids.contains(&gone.into()), "{gone} listed: {ids:?}");
+        }
+    }
+
+    #[test]
+    fn without_a_catalogue_catalogue_and_voice_names_are_still_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "alpha",
+            "# Alpha
+",
+        );
+        write(
+            dir.path(),
+            "voice",
+            "# Voice
+",
+        );
+        assert_eq!(ids_in(&dir.path().join(FOLDER)), vec!["alpha".to_string()]);
     }
 
     #[cfg(unix)]
