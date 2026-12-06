@@ -49,6 +49,10 @@ fn render(paths: &Paths) -> anyhow::Result<String> {
             scope: Scope::User,
             legacy: settings.permissions.rules.clone(),
             needs_review: settings.permissions.needs_review.clone(),
+            allow: settings.permissions.allow.clone(),
+            ask: settings.permissions.ask.clone(),
+            deny: settings.permissions.deny.clone(),
+            additional_directories: settings.permissions.additional_directories.clone(),
         }],
         repositories: Vec::new(),
         isolation_tier_set,
@@ -68,7 +72,12 @@ fn render(paths: &Paths) -> anyhow::Result<String> {
                 .iter()
                 .map(rule_from_wire)
                 .collect(),
+            // An environment's rules are still only in the older shape.
             needs_review: Vec::new(),
+            allow: Vec::new(),
+            ask: Vec::new(),
+            deny: Vec::new(),
+            additional_directories: Vec::new(),
         });
         // Only a local environment has files of its own to read.
         let Some(folder) = environment

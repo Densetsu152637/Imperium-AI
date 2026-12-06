@@ -247,13 +247,16 @@ fn wildcard_tool(source: &Source<'_>, pattern: &str, out: &mut Conversion) {
         }
         return;
     }
-    if pattern.split_whitespace().nth(1).is_some() {
-        return command(source, pattern, out);
+    // The older engine tried the pattern on every call: as a path glob on a file tool's path and
+    // as a command prefix on a command (its program reduced to the file name). A deny or ask
+    // rule keeps both forms whatever the pattern looks like; an allow rule only the one its
+    // shape suggests, which is narrower.
+    let several_words = pattern.split_whitespace().nth(1).is_some();
+    if source.kind != RuleKind::Allow || !several_words {
+        path_tool(source, "Read", pattern, out);
+        path_tool(source, "Edit", pattern, out);
     }
-    // One word: a path glob for the file tools, and, where it narrows, a one-word command.
-    path_tool(source, "Read", pattern, out);
-    path_tool(source, "Edit", pattern, out);
-    if source.kind != RuleKind::Allow && !pattern.contains('/') {
+    if source.kind != RuleKind::Allow || several_words {
         command(source, pattern, out);
     }
 }
@@ -335,54 +338,87 @@ fn command(source: &Source<'_>, pattern: &str, out: &mut Conversion) {
         return;
     }
     words[0] = program_name(&words[0]);
+    if source.kind != RuleKind::Allow {
+        return restrictive_command(source, words, out);
+    }
     let lone_star = words.last().is_some_and(|word| word == "*");
     let wild_word = words
         .iter()
         .enumerate()
         .any(|(index, word)| word.contains(['*', '?']) && !(lone_star && index == words.len() - 1));
     let question = words.iter().any(|word| word.contains('?'));
-    if question && source.kind != RuleKind::Allow {
-        // `?` is a literal in Claude Code's patterns; as one more `*` the rule still covers what
-        // it covered.
-        for word in &mut words {
-            *word = word.replace('?', "*");
-        }
-    }
     let mut inner = words.join(" ");
     if !lone_star && !wild_word {
         inner.push_str(" *");
     }
     let text = format!("Bash({inner})");
-    if source.kind == RuleKind::Allow {
-        let why = if pattern.contains('\\') {
-            Some("it holds a backslash, which Claude Code's patterns read as an escape".to_string())
-        } else if let Some(why) = over_broad_command(pattern) {
-            Some(format!("it would let a command run any code ({why})"))
-        } else if question {
-            Some("`?` is not a wildcard in Claude Code's patterns".to_string())
-        } else if wild_word {
-            Some(
-                "a `*` inside a word crosses spaces in Claude Code's patterns, so the rule would \
-                 allow more"
-                    .to_string(),
-            )
-        } else {
-            None
-        };
-        match why {
-            Some(why) => out.hold(source, text, why),
-            None => out.emit(source, text, "Bash"),
-        }
+    let why = if pattern.contains('\\') {
+        Some("it holds a backslash, which Claude Code's patterns read as an escape".to_string())
+    } else if let Some(why) = over_broad_command(pattern) {
+        Some(format!("it would let a command run any code ({why})"))
+    } else if question {
+        Some("`?` is not a wildcard in Claude Code's patterns".to_string())
+    } else if wild_word {
+        Some(
+            "a `*` inside a word crosses spaces in Claude Code's patterns, so the rule would \
+             allow more"
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    match why {
+        Some(why) => out.hold(source, text, why),
+        None => out.emit(source, text, "Bash"),
+    }
+}
+
+/// A deny or ask command rule, written to match at least every command the older rule matched.
+///
+/// The older engine matched by word prefix (the pattern's words start the command's words), and
+/// Claude Code's patterns match the whole text, so the rule always ends in a `*` that reaches
+/// the rest of the line. A trailing ` *` also matches the bare command only when it is the
+/// pattern's one wildcard; where an earlier wildcard rules that out (`rm -?f`), the rule is also
+/// written without it, so `rm -rf` and `rm -rf /` are both matched (`Bash(rm -*f)`,
+/// `Bash(rm -*f *)`). `?` (one character) becomes `*`, and a backslash is doubled so that it
+/// stays literal and a `*` after it stays a wildcard.
+fn restrictive_command(source: &Source<'_>, mut words: Vec<String>, out: &mut Conversion) {
+    // A final `*` word matched the rest of the line, nothing included: the prefix is the rest.
+    if words.last().is_some_and(|word| word == "*") {
+        words.pop();
+    }
+    if words.is_empty() {
+        out.emit(source, "Bash".to_string(), "Bash");
         return;
     }
-    if wild_word || question {
+    let wild = words.iter().any(|word| word.contains(['*', '?']));
+    let base = words
+        .iter()
+        .map(|word| word.replace('\\', "\\\\").replace('?', "*"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let texts = if base.ends_with(":*") {
+        // `x:*` at the end means `x` and `x ...` in Claude Code's patterns; one more `*` keeps
+        // the older meaning (`x:` and anything after it).
+        vec![format!("Bash({base}*)")]
+    } else if base.ends_with('*') {
+        vec![format!("Bash({base})")]
+    } else if wild {
+        vec![format!("Bash({base})"), format!("Bash({base} *)")]
+    } else {
+        vec![format!("Bash({base} *)")]
+    };
+    if wild {
         out.notes.push(format!(
-            "{}: `*` and `?` inside a word match differently in Claude Code, so `{text}` can match \
+            "{}: `*` and `?` inside a word match differently in Claude Code, so `{}` can match \
              more",
-            source.from
+            source.from,
+            texts.join("`, `")
         ));
     }
-    out.emit(source, text, "Bash");
+    for text in texts {
+        out.emit(source, text, "Bash");
+    }
 }
 
 // ---- file tools ----
@@ -398,7 +434,7 @@ fn path_tool(source: &Source<'_>, tool: &str, pattern: &str, out: &mut Conversio
         out.emit(source, tool.to_string(), tool);
         return;
     }
-    match convert_path(pattern, source.scope) {
+    match convert_path(pattern, source.scope, source.kind) {
         Ok(converted) => {
             let text = format!("{tool}({})", converted.text);
             if source.kind == RuleKind::Allow && pattern.starts_with("\\\\") {
@@ -410,6 +446,16 @@ fn path_tool(source: &Source<'_>, tool: &str, pattern: &str, out: &mut Conversio
                     source,
                     text,
                     "its pattern uses characters whose meaning differs between the two grammars",
+                );
+                return;
+            }
+            if source.kind == RuleKind::Allow && !folder_pattern(pattern) {
+                out.hold(
+                    source,
+                    text,
+                    "a path pattern in Claude Code also matches everything under what it names, \
+                     and a name without `/` matched anywhere before; only a folder pattern ending \
+                     in `/**` reads the same in both",
                 );
                 return;
             }
@@ -437,15 +483,29 @@ fn plain_allow_path(pattern: &str) -> bool {
         .any(|segment| segment == "..")
 }
 
+/// Whether an allow pattern names a folder and everything under it (`src/**`, `C:/work/**`):
+/// the one shape Claude Code's patterns, which also match everything under a match, read as the
+/// older engine did. A pattern whose last segment names a file (`src/*.rs`, `notes.md`) would
+/// also match under a folder of that name, and the text cannot prove there is none; a name
+/// without `/` matched anywhere on disk before.
+fn folder_pattern(pattern: &str) -> bool {
+    let path = pattern.replace('\\', "/");
+    let path = path.trim();
+    path.contains('/') && path.rsplit('/').next() == Some("**")
+}
+
 /// Writes an older path pattern with Claude Code's anchors:
 ///
-/// - a name without `/` and a pattern starting `**/` stay (they match at any depth);
+/// - a name without `/` matched the file name anywhere: as a deny or ask rule it becomes
+///   `//**/name` (any depth, any absolute path); as an allow it stays a name (held, see
+///   [`folder_pattern`]);
+/// - a pattern starting `**/` stays (the older engine matched it below the working directory);
 /// - `~` stays;
 /// - an absolute path gains `//` (`C:/x` becomes `//c/x`);
 /// - a relative path with a `/` becomes `/path` in an environment's rules, whose `/` anchor is
 ///   the environment's first folder (what it meant), and stays relative in the user's, whose deny
 ///   and ask rules then also match below it (stricter only).
-fn convert_path(pattern: &str, scope: Scope) -> Result<PathPattern, String> {
+fn convert_path(pattern: &str, scope: Scope, kind: RuleKind) -> Result<PathPattern, String> {
     let original = pattern;
     // A network path (`\\server\share`) is read by the rule grammar itself, as written.
     if pattern.starts_with("\\\\") {
@@ -496,10 +556,12 @@ fn convert_path(pattern: &str, scope: Scope) -> Result<PathPattern, String> {
         });
     }
     if !relative_form.contains('/') {
-        return Ok(PathPattern {
-            text: relative_form.to_string(),
-            note: None,
-        });
+        let text = if kind == RuleKind::Allow {
+            relative_form.to_string()
+        } else {
+            format!("//**/{relative_form}")
+        };
+        return Ok(PathPattern { text, note: None });
     }
     match scope {
         Scope::Environment => Ok(PathPattern {
@@ -571,27 +633,25 @@ fn with_argument(
 
 /// The pairs where an environment rule used to override a stricter global rule of equal
 /// specificity and now loses to it (deny, then ask, then allow, across every scope). Only the
-/// clearest case is found: the same tool and the same pattern. Two different patterns of equal
-/// specificity can overlap too, which cannot be told without a call.
+/// clearest case is found: the same tool name, exactly as the older engine matched it (so
+/// `write_file` and `edit_file` are two tools), and the same pattern, where no pattern, `*` and
+/// `**` are one. Two different patterns of equal specificity can overlap too, which cannot be
+/// told without a call.
 #[must_use]
 pub fn precedence_changes(
     global: &[PermissionRule],
     environment: &[PermissionRule],
 ) -> Vec<String> {
-    let same_tool = |a: &str, b: &str| {
+    let same_pattern = |a: &str, b: &str| {
         let (a, b) = (a.trim(), b.trim());
-        a == b
-            || matches!(
-                (canonical_tool(a), canonical_tool(b)),
-                (Some(x), Some(y)) if x == y
-            )
+        a == b || (patternless(a) && patternless(b))
     };
     let mut lines = Vec::new();
     for own in environment {
         for other in global {
             if own.action < other.action
-                && same_tool(&own.tool, &other.tool)
-                && own.pattern.trim() == other.pattern.trim()
+                && own.tool.trim() == other.tool.trim()
+                && same_pattern(&own.pattern, &other.pattern)
             {
                 let line = format!(
                     "your environment's `{}` used to override your global `{}`; the {} now wins",
@@ -620,6 +680,12 @@ pub struct ScopeInput {
     pub legacy: Vec<PermissionRule>,
     /// Allow rules already kept for review in the file (`needs_review`).
     pub needs_review: Vec<String>,
+    /// The scope's own `allow`, `ask` and `deny` lists in the new shape, as written.
+    pub allow: Vec<String>,
+    pub ask: Vec<String>,
+    pub deny: Vec<String>,
+    /// The scope's own `additionalDirectories`, as written.
+    pub additional_directories: Vec<String>,
 }
 
 /// What a repository's files hold, as `imperium-config` reads them.
@@ -697,6 +763,7 @@ pub fn report(input: &ReportInput) -> Report {
                 "needs review, not applied: {rule} (kept in your file for review)"
             ));
         }
+        needs_attention += own_lists(scope, &mut lines);
         for review in &conversion.review {
             needs_attention += 1;
             lines.push(format!(
@@ -766,6 +833,51 @@ pub fn report(input: &ReportInput) -> Report {
         sections,
         needs_attention,
     }
+}
+
+/// Lists a scope's own new-shape lists, each rule read with [`Rule::parse`]: a rule that parses
+/// is listed as written (with its warning, if any), one that does not is listed as not valid.
+/// Nothing decides a call from these lists yet. Returns how many need attention.
+fn own_lists(scope: &ScopeInput, lines: &mut Vec<String>) -> usize {
+    let mut attention = 0;
+    for (kind, name, list) in [
+        (RuleKind::Allow, "allow", &scope.allow),
+        (RuleKind::Ask, "ask", &scope.ask),
+        (RuleKind::Deny, "deny", &scope.deny),
+    ] {
+        for text in list {
+            match Rule::parse(text, kind) {
+                Ok(rule) => {
+                    lines.push(format!(
+                        "yours, read but not yet applied: {name} {}",
+                        rule.as_str()
+                    ));
+                    if let Some(warning) = rule.warning() {
+                        lines.push(format!("warning: {name} {}: {warning}", rule.as_str()));
+                    }
+                }
+                Err(error) => {
+                    attention += 1;
+                    lines.push(format!(
+                        "not valid, never applied: {name} {} ({error})",
+                        text.trim()
+                    ));
+                }
+            }
+        }
+    }
+    for folder in &scope.additional_directories {
+        if folder.trim().is_empty() {
+            attention += 1;
+            lines.push("not valid, never applied: an empty additionalDirectories entry".into());
+        } else {
+            lines.push(format!(
+                "yours, read but not yet applied: additional folder {}",
+                folder.trim()
+            ));
+        }
+    }
+    attention
 }
 
 impl Report {
@@ -898,14 +1010,14 @@ mod tests {
         assert_eq!(
             out.deny,
             [
-                "Read(.env)",
+                "Read(//**/.env)",
                 "Read(**/secrets/**)",
                 "Edit(/docs/**)",
                 "Read(//etc/hosts)",
                 "Read(~/.ssh/**)",
             ]
         );
-        assert_eq!(out.ask, ["Edit(//c/work/x)", "Read(notes.md)", "Edit"]);
+        assert_eq!(out.ask, ["Edit(//c/work/x)", "Read(//**/notes.md)", "Edit"]);
         assert!(out.notes.iter().any(|n| n.contains("anchored")));
         assert!(out.review.is_empty());
     }
@@ -979,10 +1091,72 @@ mod tests {
             rule("*", "**/.env", Deny),
             rule("*", "docs/**", Allow),
             rule("*", "git push", Ask),
+            rule("*", "/usr/bin/rm", Deny),
+            rule("*", "git status", Allow),
         ]);
-        assert_eq!(out.deny, ["Read(**/.env)", "Edit(**/.env)"]);
-        assert_eq!(out.allow, ["Read(/docs/**)", "Edit(/docs/**)"]);
-        assert_eq!(out.ask, ["Bash(git push *)"]);
+        // A deny or ask keeps every form the older engine tried: path and command.
+        assert_eq!(
+            out.deny,
+            [
+                "Read(**/.env)",
+                "Edit(**/.env)",
+                "Bash(.env *)",
+                "Read(//usr/bin/rm)",
+                "Edit(//usr/bin/rm)",
+                "Bash(rm *)",
+            ]
+        );
+        assert_eq!(
+            out.ask,
+            [
+                "Read(//**/git push)",
+                "Edit(//**/git push)",
+                "Bash(git push *)"
+            ]
+        );
+        // An allow keeps only the form its shape suggests, which is narrower.
+        assert_eq!(
+            out.allow,
+            ["Read(/docs/**)", "Edit(/docs/**)", "Bash(git status *)"]
+        );
+    }
+
+    #[test]
+    fn a_deny_with_a_wildcard_inside_a_word_still_reaches_the_rest_of_the_line() {
+        let out = user(&[
+            rule("run_command", "rm -?f", Deny),
+            rule("run_command", "r? *", Ask),
+            rule("run_command", "npm:*", Deny),
+            rule("run_command", r"del C:\tmp\*", Deny),
+        ]);
+        assert_eq!(
+            out.deny,
+            [
+                "Bash(rm -*f)",
+                "Bash(rm -*f *)",
+                "Bash(npm:**)",
+                r"Bash(del C:\\tmp\\*)"
+            ]
+        );
+        assert_eq!(out.ask, ["Bash(r*)"]);
+    }
+
+    #[test]
+    fn a_name_deny_matches_anywhere_and_a_name_or_file_allow_is_held() {
+        let out = user(&[
+            rule("read_file", "*.pem", Deny),
+            rule("read_file", "notes.md", Allow),
+            rule("read_file", "src/*.rs", Allow),
+            rule("read_file", "src/", Allow),
+            rule("read_file", "src/**", Allow),
+        ]);
+        assert_eq!(out.deny, ["Read(//**/*.pem)"]);
+        assert_eq!(out.allow, ["Read(src/**)"]);
+        assert_eq!(
+            held(&out),
+            ["Read(notes.md)", "Read(src/*.rs)", "Read(src/)"]
+        );
+        assert!(out.review[0].why.contains("everything under"));
     }
 
     #[test]
@@ -1064,7 +1238,10 @@ mod tests {
         ];
         let environment = [
             rule("run_command", "git push", Allow),
+            // Another tool to the older engine: it never overrode the `write_file` rule.
             rule("edit_file", "", Allow),
+            // No pattern, `*` and `**` are one.
+            rule("write_file", "**", Allow),
             rule("run_command", "git pull", Allow),
         ];
         let lines = precedence_changes(&global, &environment);
@@ -1072,6 +1249,7 @@ mod tests {
         assert!(lines[0].contains("allow run_command \"git push\""));
         assert!(lines[0].contains("deny run_command \"git push\""));
         assert!(lines[0].contains("deny now wins"));
+        assert!(lines[1].contains("allow write_file \"**\""));
         assert!(lines[1].contains("ask write_file"));
     }
 
@@ -1087,12 +1265,20 @@ mod tests {
                         rule("run_command", "python", Allow),
                     ],
                     needs_review: vec!["Bash(old *)".into()],
+                    allow: vec!["Bash(npm test *)".into()],
+                    ask: vec!["Write(src/**)".into()],
+                    deny: vec!["Bash(".into()],
+                    additional_directories: vec!["~/.rustup".into()],
                 },
                 ScopeInput {
                     label: "environment work".into(),
                     scope: Scope::Environment,
                     legacy: vec![rule("write_file", "src/**", Deny)],
                     needs_review: Vec::new(),
+                    allow: Vec::new(),
+                    ask: Vec::new(),
+                    deny: Vec::new(),
+                    additional_directories: Vec::new(),
                 },
             ],
             repositories: vec![RepositoryInput {
@@ -1105,11 +1291,16 @@ mod tests {
             isolation_tier_set: false,
         };
         let report = report(&input);
-        assert_eq!(report.needs_attention, 4);
+        assert_eq!(report.needs_attention, 5);
         let text = report.render();
         for part in [
             "your rules\n  allow Bash(cargo test *)\n",
             "needs review, not applied: Bash(old *) (kept in your file for review)",
+            "yours, read but not yet applied: allow Bash(npm test *)",
+            "yours, read but not yet applied: ask Write(src/**)",
+            "warning: ask Write(src/**): ",
+            "not valid, never applied: deny Bash(",
+            "yours, read but not yet applied: additional folder ~/.rustup",
             "needs review, not applied: Bash(python *) (from allow run_command \"python\")",
             "environment work\n  deny Edit(/src/**)\n",
             "repository work\n  ask Bash(git push *)\n",
@@ -1125,5 +1316,191 @@ mod tests {
             assert!(text.contains(part), "{part}\n{text}");
         }
         assert!(text.starts_with("Permissions migration report (dry run"));
+    }
+
+    /// Both engines on one table: for every older rule, converted alone, and every sample call,
+    /// a deny or ask match in the older engine is a match of the converted rules, and an allow
+    /// match of the converted rules is an allow match in the older engine.
+    ///
+    /// Calls use tool names the converted rule covers exactly (`read_file` for a `read_file`
+    /// rule); that `Read` also names `list_dir`, `glob` and `grep` is the documented tool
+    /// mapping, not a pattern question. Lines with redirects or substitutions are left out: the
+    /// older engine refused an allow on them, and in the new evaluation that is the redirect
+    /// check's job, not the rule's.
+    #[test]
+    fn the_converted_rules_never_loosen_a_restriction_or_widen_an_allow() {
+        use crate::permissions::{Target, evaluate};
+        use crate::rules::{Call, Dialect, PathContext, PathTool, RuleSet, analyse};
+
+        let table = [
+            // Commands.
+            rule("run_command", "rm", Deny),
+            rule("run_command", "rm -?f", Deny),
+            rule("run_command", "rm -?f *", Ask),
+            rule("run_command", "r? *", Deny),
+            rule("run_command", "npm:*", Deny),
+            rule("run_command", "/usr/bin/rm", Deny),
+            rule("run_command", "git push", Ask),
+            rule("run_command", "git *", Allow),
+            rule("run_command", "git status", Allow),
+            rule("run_command", "cargo test", Allow),
+            rule("run_command", "npm run test*", Ask),
+            rule("run_command", "npm run test*", Allow),
+            // Every tool: a path and a command at once.
+            rule("*", "git push", Deny),
+            rule("*", "rm -rf /", Deny),
+            rule("*", "/usr/bin/rm", Deny),
+            rule("*", ".env", Deny),
+            rule("*", "**/.env", Ask),
+            rule("*", "docs/**", Allow),
+            rule("*", "git status", Allow),
+            // Paths.
+            rule("read_file", ".env", Deny),
+            rule("read_file", "*.pem", Ask),
+            rule("read_file", "src/**", Allow),
+            rule("read_file", "src/*.rs", Allow),
+            rule("read_file", "notes.md", Allow),
+            rule("read_file", "/work/app/src/**", Allow),
+            rule("read_file", "/etc/hosts", Deny),
+            rule("read_file", "a/b.txt", Deny),
+            rule("write_file", "build/**", Deny),
+            rule("edit_file", "/etc/**", Ask),
+        ];
+        let lines = [
+            "rm",
+            "rm x",
+            "rm -rf",
+            "rm -rf /",
+            "rm -f a",
+            "/bin/rm -rf x",
+            "/usr/bin/rm -f a",
+            "RM.EXE x",
+            "echo hi; rm -rf x",
+            "r",
+            "npm:install",
+            "git push",
+            "git push origin main",
+            "make && git push",
+            "FOO=1 git push",
+            "git status",
+            "git status --short",
+            "git log",
+            "cargo test",
+            "cargo test -p x",
+            "npm run test",
+            "npm run test:unit",
+            "npm run testing --watch",
+            ".env",
+            "cat .env",
+            "ls docs",
+        ];
+        let paths = [
+            "/work/app/.env",
+            "/work/app/a/b/.env",
+            "/other/.env",
+            "/.env",
+            "/work/app/k.pem",
+            "/home/u/k.pem",
+            "/work/app/src",
+            "/work/app/src/main.rs",
+            "/work/app/src/a.rs/inner",
+            "/work/app/notes.md",
+            "/work/app/notes.md/x",
+            "/elsewhere/notes.md",
+            "/work/app/build/out",
+            "/work/app/x/build/out",
+            "/etc/hosts",
+            "/etc/ssl/cert",
+            "/work/app/a/b.txt",
+            "/work/app/docs/x.md",
+            "/work/app/git push",
+            "/usr/bin/rm",
+        ];
+        let context = PathContext {
+            cwd: "/work/app".into(),
+            home: "/home/u".into(),
+            anchor: "/work/app".into(),
+        };
+        let mut failures = Vec::new();
+        let (mut restrictions_seen, mut allows_seen) = (0, 0);
+        for scope in [Scope::User, Scope::Environment] {
+            for old in &table {
+                let conversion = convert_rules(std::slice::from_ref(old), scope);
+                assert!(
+                    !conversion
+                        .notes
+                        .iter()
+                        .any(|note| note.contains("which is wider")),
+                    "{} was widened to a whole tool: {:?}",
+                    describe(old),
+                    conversion.notes
+                );
+                let mut parsed = Vec::new();
+                for (kind, list) in [
+                    (RuleKind::Allow, &conversion.allow),
+                    (RuleKind::Ask, &conversion.ask),
+                    (RuleKind::Deny, &conversion.deny),
+                ] {
+                    for text in list {
+                        parsed.push(Rule::parse(text, kind).unwrap_or_else(|error| {
+                            panic!("{text} from {}: {error}", describe(old))
+                        }));
+                    }
+                }
+                let new = RuleSet::new(parsed);
+                let kind = kind_of(old.action);
+                let one = std::slice::from_ref(old);
+                let (global, environment): (&[PermissionRule], &[PermissionRule]) = match scope {
+                    Scope::User => (one, &[]),
+                    Scope::Environment => (&[], one),
+                };
+                let mut check = |what: String, old_hit: bool, new_hit: bool| {
+                    if old.action == Allow {
+                        allows_seen += usize::from(new_hit);
+                        if new_hit && !old_hit {
+                            failures.push(format!("{scope:?} {}: allows {what}", describe(old)));
+                        }
+                    } else {
+                        restrictions_seen += usize::from(old_hit);
+                        if old_hit && !new_hit {
+                            failures.push(format!("{scope:?} {}: misses {what}", describe(old)));
+                        }
+                    }
+                };
+                for line in lines {
+                    let target = Target::Command(line.to_string());
+                    let old_hit =
+                        evaluate(global, environment, "run_command", &target) == Some(old.action);
+                    let analysis = analyse(line, Dialect::Posix);
+                    let new_hit = new.matches(kind, &Call::Command(&analysis), &context);
+                    check(format!("`{line}`"), old_hit, new_hit);
+                }
+                for path in paths {
+                    let relative = path.strip_prefix("/work/app/").map(str::to_string);
+                    for (tool, path_tool) in [
+                        ("read_file", PathTool::Read),
+                        ("write_file", PathTool::Edit),
+                        ("edit_file", PathTool::Edit),
+                    ] {
+                        let target = Target::Path {
+                            absolute: path.to_string(),
+                            relative: relative.clone(),
+                        };
+                        let old_hit =
+                            evaluate(global, environment, tool, &target) == Some(old.action);
+                        let call = Call::Path {
+                            tool: path_tool,
+                            path,
+                        };
+                        let new_hit = new.matches(kind, &call, &context);
+                        check(format!("{tool} {path}"), old_hit, new_hit);
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        // The table exercises both directions.
+        assert!(restrictions_seen > 40, "{restrictions_seen}");
+        assert!(allows_seen > 10, "{allows_seen}");
     }
 }

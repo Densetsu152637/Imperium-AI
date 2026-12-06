@@ -719,10 +719,17 @@ impl EnvironmentConfig {
             };
             match toml_strings(value) {
                 Some(rules) => self.add_repository_rules(key, file, rules),
-                None => self.refuse(format!(
-                    "{}: permissions.{key} is not a list of short rules, so none of it was read",
-                    file.display()
-                )),
+                None => {
+                    self.refuse(format!(
+                        "{}: permissions.{key} is not a list of short rules, so none of it was read",
+                        file.display()
+                    ));
+                    // The ask and deny rules it meant to add are not in force: the report names it.
+                    let malformed = &mut self.repository_permissions.malformed;
+                    if key != "allow" && !malformed.iter().any(|known| known == file) {
+                        malformed.push(file.to_path_buf());
+                    }
+                }
             }
         }
     }
@@ -1546,6 +1553,14 @@ disabled_plugins = ["lint"]
             out.refused
         );
         assert!(out.refused.iter().all(|line| !line.contains(&long)));
+        // The file is named once among the files whose ask and deny rules are not in force.
+        assert_eq!(
+            out.repository_permissions.malformed.len(),
+            1,
+            "{:?}",
+            out.repository_permissions.malformed
+        );
+        assert!(out.repository_permissions.malformed[0].ends_with("config.toml"));
     }
 
     fn with_claude_settings(text: &str) -> tempfile::TempDir {
