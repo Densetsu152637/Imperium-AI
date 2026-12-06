@@ -78,9 +78,12 @@ test("a made worktree syncs when behind and merges when it holds work; removing 
   const behind = actionsFor(row({ behind: 3 }));
   assert.equal(behind.sync.enabled, true);
 
-  const ahead = actionsFor(row({ ahead: 1, owner: { kind: "writer", session_id: "s1", task_id: "t1" } }));
+  const ahead = actionsFor(row({ ahead: 1, behind: 2, owner: { kind: "writer", session_id: "s1", task_id: "t1" } }));
   assert.equal(ahead.merge.enabled, true);
   assert.equal(ahead.remove.risky, true);
+  // A writer's worktree is merged into its delegator; the daemon refuses to sync it.
+  assert.equal(ahead.sync.enabled, false);
+  assert.match(ahead.sync.reason ?? "", /writer/);
 
   const dirty = actionsFor(row({ dirty: true }));
   assert.equal(dirty.merge.enabled, true);

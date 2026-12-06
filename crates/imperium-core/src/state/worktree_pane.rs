@@ -10,25 +10,28 @@
 //! Merging goes through the engines that already exist: a branch session's worktree through
 //! `session.merge` ([`DaemonState::merge_branch`]), a writer's branch three ways into its
 //! delegator's files ([`DaemonState::merge_writer`]), and syncing a worktree with its base line
-//! through the same three-way merge ([`crate::merge`]). Nothing is written on a conflict.
+//! through the same three-way merge ([`crate::merge`]), written the way `session.merge` writes
+//! (checked, under the session's checkpoint lock, put back if a write fails). Nothing is written
+//! on a conflict.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use imperium_protocol::methods::{
-    MergeRepo, SessionMergeParams, SessionWorktree, WorktreeInfo, WorktreeOwner,
+    SESSION_UPDATED, SessionMergeParams, SessionWorktree, WorktreeInfo, WorktreeOwner,
     WorktreesListParams, WorktreesListResult, WorktreesMergeParams, WorktreesMergeResult,
     WorktreesRemoveParams, WorktreesRemoveResult, WorktreesSyncParams, WorktreesSyncResult,
 };
-use imperium_protocol::session::SessionEvent;
+use imperium_protocol::session::{AgentStatus, ROOT_AGENT, SessionEvent};
 
-use super::merge::is_secret;
+use super::merge::{background_idle, blocks, check_all, write_all};
 use super::{DaemonState, same_path, write_meta};
-use crate::merge::{self, Outcome};
+use crate::merge;
 use crate::safe_git;
 use crate::worktrees as trees;
 
 /// A worktree a session or a writer recorded.
+#[derive(Clone)]
 struct Owned {
     /// The worktree's folder as recorded.
     path: String,
@@ -43,12 +46,14 @@ struct Owned {
 /// One listed worktree, with what the actions need beyond what the list shows.
 struct Row {
     info: WorktreeInfo,
-    /// The folder as the owner's record spells it (a session's `path`, a writer's `root`).
-    recorded: Option<String>,
-    /// The recorded start commit of a writer's worktree.
-    writer_base: Option<String>,
+    /// Every session and writer that recorded it (`info.owner` is the first), each with the
+    /// folder as its record spells it (a session's `path`, a writer's `root`).
+    owners: Vec<Owned>,
     /// The commit the worktree's base line is at now.
     tip: Option<String>,
+    /// Whether git counted `ahead` and `behind` (a linked worktree whose counts are unknown is
+    /// treated as holding work).
+    counted: bool,
 }
 
 fn read_json(path: &Path) -> Option<serde_json::Value> {
@@ -154,7 +159,7 @@ impl DaemonState {
             for folder in &env.folders {
                 if let Some(top) = trees::repository(Path::new(folder)) {
                     environment_of
-                        .entry(trees::key(&top))
+                        .entry(trees::normalised(&top))
                         .or_insert_with(|| env.id.clone());
                     tops.push(top);
                 }
@@ -172,7 +177,7 @@ impl DaemonState {
         let recorded = self.recorded_worktrees();
         let recorded_keys: Vec<String> = recorded
             .iter()
-            .map(|owned| trees::key(Path::new(&owned.path)))
+            .map(|owned| trees::normalised(Path::new(&owned.path)))
             .collect();
         let (tops, environment_of) = self.worktree_repositories(environment, &recorded);
         let base_setting = self.worktree_settings().worktrees.base;
@@ -187,31 +192,36 @@ impl DaemonState {
                 continue;
             };
             let main_path = main.path.clone();
-            let main_key = trees::key(Path::new(&main_path));
+            let main_key = trees::normalised(Path::new(&main_path));
             if !seen.insert(main_key.clone()) {
                 continue;
             }
             for item in &listed {
-                let key = trees::key(Path::new(&item.path));
-                let owned = recorded_keys
+                let key = trees::normalised(Path::new(&item.path));
+                let owners: Vec<Owned> = recorded_keys
                     .iter()
-                    .position(|known| *known == key)
-                    .map(|at| &recorded[at]);
+                    .zip(&recorded)
+                    .filter(|(known, _)| **known == key)
+                    .map(|(_, owned)| owned.clone())
+                    .collect();
+                let owned = owners.first();
                 let target_repo = owned.map_or(main_path.as_str(), |owned| owned.repo.as_str());
                 let tip = tips
                     .entry(target_repo.to_string())
                     .or_insert_with(|| trees::base_tip(Path::new(target_repo), &base_setting))
                     .clone();
-                let (ahead, behind, base) = match (&tip, &item.head) {
+                let (counts, base) = match (&tip, &item.head) {
                     (Some(tip), Some(head)) if !item.main => {
-                        let (ahead, behind) = trees::divergence(Path::new(&main_path), tip, head);
+                        let counts = trees::divergence(Path::new(&main_path), tip, head);
                         let base = owned
                             .and_then(|owned| owned.base.clone())
                             .or_else(|| trees::merge_base(Path::new(&main_path), tip, head));
-                        (ahead, behind, base)
+                        (counts, base)
                     }
-                    _ => (0, 0, None),
+                    _ if item.main => (Some((0, 0)), None),
+                    _ => (None, owned.and_then(|owned| owned.base.clone())),
                 };
+                let (ahead, behind) = counts.unwrap_or((0, 0));
                 let (bytes, bytes_capped) = if sizes && !item.main {
                     trees::disk_use(Path::new(&item.path))
                 } else {
@@ -237,11 +247,9 @@ impl DaemonState {
                         .or_else(|| environment_of.get(&main_key).cloned()),
                 };
                 rows.push(Row {
-                    recorded: owned.map(|owned| owned.path.clone()),
-                    writer_base: owned
-                        .filter(|owned| owned.owner.kind == "writer")
-                        .and_then(|owned| owned.base.clone()),
+                    owners,
                     tip,
+                    counted: counts.is_some(),
                     info,
                 });
             }
@@ -258,10 +266,10 @@ impl DaemonState {
 
     /// The listed worktree at `path`.
     fn find_worktree(&self, path: &str) -> Result<Row, String> {
-        let wanted = trees::key(Path::new(path));
+        let wanted = trees::normalised(Path::new(path));
         self.worktree_rows(None, false)
             .into_iter()
-            .find(|row| trees::key(Path::new(&row.info.path)) == wanted)
+            .find(|row| trees::normalised(Path::new(&row.info.path)) == wanted)
             .ok_or_else(|| {
                 format!("{path} is not a worktree of a repository Imperium's environments use")
             })
@@ -278,9 +286,9 @@ impl DaemonState {
         })
     }
 
-    /// A running session whose folders are inside the worktree at `tree`.
-    fn running_in(&self, tree: &str) -> Option<String> {
-        let wanted = trees::key(Path::new(tree));
+    /// The running sessions whose folders are inside the worktree at `tree`.
+    fn running_in(&self, tree: &str) -> Vec<String> {
+        let wanted = trees::normalised(Path::new(tree));
         let placements: Vec<(String, super::Placement)> = self
             .placements
             .lock()
@@ -291,14 +299,30 @@ impl DaemonState {
         placements
             .into_iter()
             .filter(|(id, _)| self.session(id).is_some())
-            .find(|(_, placement)| {
+            .filter(|(_, placement)| {
                 placement
                     .folders
                     .iter()
                     .chain(placement.worktrees.iter().map(|tree| &tree.path))
-                    .any(|folder| Path::new(&trees::key(Path::new(folder))).starts_with(&wanted))
+                    .any(|folder| trees::within(&trees::normalised(Path::new(folder)), &wanted))
             })
             .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// Whether the session `id` has a writer subagent at work (running, or paused for a steer):
+    /// one whose task its writers' record names.
+    fn writer_live(&self, id: &str, session: &imperium_engine::Session) -> bool {
+        let tasks: HashSet<String> = crate::writers::GitWriterTrees::listed(&self.journal_path(id))
+            .into_iter()
+            .map(|writer| writer.task)
+            .collect();
+        !tasks.is_empty()
+            && session.agents().iter().any(|agent| {
+                agent.agent_id != ROOT_AGENT
+                    && tasks.contains(&agent.agent_id)
+                    && matches!(agent.status, AgentStatus::Running | AgentStatus::Paused)
+            })
     }
 
     /// `worktrees.remove`.
@@ -314,26 +338,47 @@ impl DaemonState {
                 info.path
             ));
         }
-        if let Some(id) = self.running_in(&info.path) {
+        if let Some(id) = self.running_in(&info.path).first() {
             return Err(format!(
                 "session {id} is working in this worktree; archive or delete it first"
             ));
         }
-        let delegator = info.owner.session_id.as_deref();
-        if info.owner.kind == "writer"
-            && !params.force
-            && delegator.is_some_and(|id| self.session(id).is_some())
+        // A writer's worktree: never while its delegator, or a writer of it, may be writing
+        // there, even with force; otherwise kept for the life of the session unless forced.
+        for writer in row
+            .owners
+            .iter()
+            .filter(|owned| owned.owner.kind == "writer")
         {
-            return Err(format!(
-                "a writer's worktree is kept for the life of its session ({}); remove it anyway \
-                 with force, or archive the session",
-                delegator.unwrap_or_default()
-            ));
+            let delegator = writer.owner.session_id.as_deref().unwrap_or_default();
+            let Some(session) = self.session(delegator) else {
+                continue;
+            };
+            if self.turn_running(delegator, &session) || self.writer_live(delegator, &session) {
+                return Err(format!(
+                    "session {delegator}, whose writer worked in this worktree, is running a turn \
+                     or a writer; wait for it to finish or stop it first (force does not remove \
+                     it meanwhile)"
+                ));
+            }
+            if !params.force {
+                return Err(format!(
+                    "a writer's worktree is kept for the life of its session ({delegator}); \
+                     remove it anyway with force, or archive the session"
+                ));
+            }
         }
         if !params.force {
             if info.dirty {
                 return Err(format!(
                     "{} has uncommitted changes; remove it anyway with force",
+                    info.path
+                ));
+            }
+            if !row.counted {
+                return Err(format!(
+                    "git could not count the commits of {} against its base line, so it may \
+                     hold unmerged work; remove it anyway with force (its branch stays)",
                     info.path
                 ));
             }
@@ -348,11 +393,15 @@ impl DaemonState {
             }
         }
         trees::remove_one(Path::new(&info.repo), Path::new(&info.path), params.force)?;
-        if let (Some(id), Some(recorded)) = (delegator, row.recorded.as_deref()) {
-            if info.owner.kind == "writer" {
-                crate::writers::GitWriterTrees::forget_tree(&self.journal_path(id), recorded);
+        // Every record of it goes: each session's and each writer's.
+        for owned in &row.owners {
+            let Some(id) = owned.owner.session_id.as_deref() else {
+                continue;
+            };
+            if owned.owner.kind == "writer" {
+                crate::writers::GitWriterTrees::forget_tree(&self.journal_path(id), &owned.path);
             } else {
-                self.drop_recorded(id, recorded);
+                self.drop_recorded(id, &owned.path);
             }
         }
         Ok(WorktreesRemoveResult {
@@ -363,29 +412,44 @@ impl DaemonState {
 
     /// Forgets that session `session` was started on the worktree recorded as `recorded` (it
     /// was removed): in its placement, its archived summary and its meta file, so resuming it
-    /// does not point at a folder that is gone.
+    /// does not point at a folder that is gone. Under the working-folders lock, like the archive
+    /// cleanup, so a meta file is never written over a session resumed meanwhile from a stale
+    /// read; an archived session's clients are told.
     pub(super) fn drop_recorded(&self, session: &str, recorded: &str) {
+        let workspaces = self
+            .workspaces_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(placement) = self
             .placements
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_mut(session)
         {
-            placement.worktrees.retain(|tree| tree.path != recorded);
+            placement
+                .worktrees
+                .retain(|tree| !same_path(&tree.path, recorded));
         }
-        if let Some(summary) = self.archived_map().get_mut(session) {
-            summary.worktrees.retain(|tree| tree.path != recorded);
-        }
+        let archived = self.archived_map().get_mut(session).map(|summary| {
+            summary
+                .worktrees
+                .retain(|tree| !same_path(&tree.path, recorded));
+            summary.clone()
+        });
         let path = self.meta_path(session);
         if let Some(mut meta) = read_json(&path) {
             let kept: Vec<SessionWorktree> =
                 serde_json::from_value::<Vec<SessionWorktree>>(meta["worktrees"].clone())
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|tree| tree.path != recorded)
+                    .filter(|tree| !same_path(&tree.path, recorded))
                     .collect();
             meta["worktrees"] = serde_json::to_value(&kept).unwrap_or(serde_json::Value::Null);
             let _ = write_meta(&path, &meta.to_string());
+        }
+        drop(workspaces);
+        if let Some(summary) = archived {
+            self.announce(SESSION_UPDATED, &summary);
         }
     }
 
@@ -402,9 +466,17 @@ impl DaemonState {
                 info.path
             ));
         }
-        let session = info.owner.session_id.clone().unwrap_or_default();
-        match info.owner.kind.as_str() {
-            "session" => {
+        // A session that was started on it merges through its branch; else a writer's branch.
+        let owner = row
+            .owners
+            .iter()
+            .find(|owned| owned.owner.kind == "session")
+            .or_else(|| row.owners.first());
+        let session = owner
+            .and_then(|owned| owned.owner.session_id.clone())
+            .unwrap_or_default();
+        match owner {
+            Some(owned) if owned.owner.kind == "session" => {
                 let placement = self.placement(&session);
                 let Some(origin) = placement.branched_from else {
                     return Err(if self.session(&session).is_none() {
@@ -428,17 +500,17 @@ impl DaemonState {
                     into_session: Some(origin.session_id),
                 })
             }
-            "writer" => {
+            Some(owned) if owned.owner.kind == "writer" => {
                 let writer = WriterBranch {
-                    task: info.owner.task_id.clone().unwrap_or_default(),
+                    task: owned.owner.task_id.clone().unwrap_or_default(),
                     branch: info
                         .branch
                         .clone()
                         .ok_or("the writer's worktree has no branch")?,
                     root: info.path.clone(),
-                    repo: self.writer_repo(&row),
-                    base: row
-                        .writer_base
+                    repo: owned.repo.clone(),
+                    base: owned
+                        .base
                         .clone()
                         .ok_or("the writer's start commit is not recorded")?,
                 };
@@ -458,28 +530,30 @@ impl DaemonState {
         }
     }
 
-    /// The delegator's checkout a writer's worktree merges into, as its record names it.
-    fn writer_repo(&self, row: &Row) -> String {
-        let id = row.info.owner.session_id.as_deref().unwrap_or_default();
-        let recorded = row.recorded.as_deref().unwrap_or_default();
-        crate::writers::GitWriterTrees::listed(&self.journal_path(id))
-            .into_iter()
-            .find(|writer| writer.root == recorded)
-            .map_or_else(|| row.info.repo.clone(), |writer| writer.repo)
-    }
-
     /// With `worktrees.cleanup = "on-merge"`, removes the merged writer's worktree (clean, and
     /// its branch is merged; the delegator has no turn running, so the writer is not either).
     fn remove_merged_writer(&self, session: &str, row: &Row) -> bool {
         if self.worktree_settings().worktrees.cleanup != imperium_config::WorktreeCleanup::OnMerge {
             return false;
         }
-        let Some(recorded) = row.recorded.as_deref() else {
+        if !self.running_in(&row.info.path).is_empty() {
             return false;
-        };
+        }
         match trees::remove_one(Path::new(&row.info.repo), Path::new(&row.info.path), false) {
             Ok(_) => {
-                crate::writers::GitWriterTrees::forget_tree(&self.journal_path(session), recorded);
+                for owned in &row.owners {
+                    let Some(id) = owned.owner.session_id.as_deref() else {
+                        continue;
+                    };
+                    if owned.owner.kind == "writer" {
+                        crate::writers::GitWriterTrees::forget_tree(
+                            &self.journal_path(id),
+                            &owned.path,
+                        );
+                    } else {
+                        self.drop_recorded(id, &owned.path);
+                    }
+                }
                 true
             }
             Err(error) => {
@@ -489,7 +563,12 @@ impl DaemonState {
         }
     }
 
-    /// `worktrees.sync`.
+    /// `worktrees.sync`: the base line's new commits brought into the worktree of a session,
+    /// three ways (merge base, the worktree's files, the base line's tip), written uncommitted.
+    /// HEAD does not move, so `behind` stays until the user commits or merges with git; a second
+    /// sync then finds nothing new. Refused for a writer's worktree (its branch is merged into
+    /// its delegator instead) and while any session working in the folder runs a turn or a
+    /// background command.
     pub(crate) fn sync_worktree(
         &self,
         params: &WorktreesSyncParams,
@@ -502,19 +581,45 @@ impl DaemonState {
                 info.path
             ));
         }
-        let Some(id) = info.owner.session_id.as_deref() else {
-            return Err(format!(
-                "{} was not made by Imperium, so it is not brought up to date here; use git in \
-                 that worktree",
-                info.path
-            ));
+        let owner = row
+            .owners
+            .iter()
+            .find(|owned| owned.owner.kind == "session");
+        let Some(id) = owner.and_then(|owned| owned.owner.session_id.as_deref()) else {
+            return Err(if row.owners.is_empty() {
+                format!(
+                    "{} was not made by Imperium, so it is not brought up to date here; use git \
+                     in that worktree",
+                    info.path
+                )
+            } else {
+                format!(
+                    "{} is a writer's worktree; merge its branch into its delegator instead of \
+                     bringing the base line into it",
+                    info.path
+                )
+            });
         };
+        let mut working = self.running_in(&info.path);
+        if !working.iter().any(|other| other == id) && self.session(id).is_some() {
+            working.push(id.to_string());
+        }
+        for other in &working {
+            let Some(session) = self.session(other) else {
+                continue;
+            };
+            if self.turn_running(other, &session) {
+                return Err(format!(
+                    "a turn is running in session {other}; wait for it to finish or stop it first"
+                ));
+            }
+            background_idle(other, &session)?;
+        }
         let running = self.session(id);
-        if let Some(session) = &running
-            && self.turn_running(id, session)
-        {
+        if running.is_some() && self.checkpoints_of(id).is_none() {
             return Err(format!(
-                "a turn is running in session {id}; wait for it to finish or stop it first"
+                "session {id} keeps no checkpoints (sessions.checkpoints), so bringing the base \
+                 line into its worktree could not be undone and was not done"
             ));
         }
         let top = safe_git::toplevel(Path::new(&info.path))
@@ -537,78 +642,56 @@ impl DaemonState {
                 Some("the worktree already has every commit of its base line".into());
             return Ok(result);
         }
-        let index = self.paths.data_dir().join("sessions").join(format!(
-            "worktree-sync-{}.tmp",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |since| since.as_nanos())
-        ));
-        let worked = merge::snapshot(&top, &index).and_then(|ours| {
-            merge::three_way(&top, &base, &ours.commit, &tip).map(|outcome| (ours, outcome))
-        });
-        let _ = std::fs::remove_file(&index);
-        let (ours, outcome) = worked?;
-        let mut repo = MergeRepo {
-            repo: info.path.clone(),
-            changed: Vec::new(),
-            conflicts: Vec::new(),
-            skipped_secrets: Vec::new(),
-            error: None,
-        };
-        let tree = match outcome {
-            Outcome::Conflicts(files) => {
-                repo.conflicts = files;
-                result.repos.push(repo);
-                return Ok(result);
-            }
-            Outcome::Clean { tree, changed } => {
-                let (secrets, plain): (Vec<String>, Vec<String>) =
-                    changed.into_iter().partition(|path| is_secret(path));
-                repo.skipped_secrets = secrets;
-                repo.changed = plain;
-                tree
-            }
-        };
-        let blocked = !repo.skipped_secrets.is_empty();
-        let files = repo.changed.clone();
+        let (repo, plan) = self.work_out_one(id, &top, info.path.clone(), &base, &tip);
         result.repos.push(repo);
-        if blocked {
+        if blocks(&result.repos) {
             return Ok(result);
         }
-        if files.is_empty() {
-            result.nothing_to_sync = Some(
-                "the base line's new commits change no file the worktree does not already have"
-                    .into(),
-            );
+        let nothing = "the base line's new commits change no file the worktree does not already \
+                       have";
+        let Some(plan) = plan.filter(|_| !result.repos[0].changed.is_empty()) else {
+            result.nothing_to_sync = Some(nothing.into());
             return Ok(result);
-        }
+        };
         if params.dry_run {
             return Ok(result);
         }
-        // A session's own worktree is part of its files: a checkpoint first, when it keeps them.
-        if info.owner.kind == "session"
-            && let Some(checkpoints) = self.checkpoints_of(id)
-        {
-            checkpoints.keep_before_merge(
-                std::slice::from_ref(&top),
-                "Bring the base line's commits into the worktree",
-            )?;
+        let written = match &running {
+            // A running session's worktree is part of its files: under its checkpoint lock, a
+            // checkpoint first.
+            Some(session) => self
+                .write_merges(
+                    id,
+                    session,
+                    std::slice::from_ref(&plan),
+                    "Bring the base line's commits into the worktree",
+                )?
+                .is_some(),
+            // Nothing runs there to race the writes.
+            None => match check_all(std::slice::from_ref(&plan))? {
+                Some(checked) => {
+                    write_all(&checked)?;
+                    true
+                }
+                None => false,
+            },
+        };
+        if !written {
+            result.nothing_to_sync = Some(nothing.into());
+            result.repos[0].changed.clear();
+            return Ok(result);
         }
-        merge::apply(&top, &ours.files, &tree)?;
         result.synced = true;
+        let files = result.repos[0].changed.len();
         if let Some(session) = running {
             session.notify(SessionEvent::Notice {
-                message: format!(
-                    "Brought {} files from the base line into the worktree",
-                    files.len()
-                ),
+                message: format!("Brought {files} files from the base line into the worktree"),
             });
             session.report(&format!(
-                "The user brought the base line's new commits into the worktree {}: {} file{} \
-                 changed on disk, uncommitted. Read a file again before you edit it.",
+                "The user brought the base line's new commits into the worktree {}: {files} \
+                 file{} changed on disk, uncommitted. Read a file again before you edit it.",
                 info.path,
-                files.len(),
-                if files.len() == 1 { "" } else { "s" }
+                if files == 1 { "" } else { "s" }
             ));
         }
         Ok(result)

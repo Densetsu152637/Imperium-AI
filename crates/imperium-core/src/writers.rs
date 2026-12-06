@@ -67,6 +67,8 @@ pub(crate) struct RecordedWriter {
     pub(crate) repo: String,
     /// The commit the branch was made from.
     pub(crate) base: String,
+}
+
 /// Where the worktrees every session records are listed, asked afresh for each writer.
 #[derive(Clone)]
 pub struct RecordedPaths(std::sync::Arc<dyn Fn() -> Vec<String> + Send + Sync>);

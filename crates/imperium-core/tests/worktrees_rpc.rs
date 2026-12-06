@@ -1,18 +1,50 @@
 //! The Worktrees pane's methods (`worktrees.list`, `.remove`, `.merge`, `.sync`): what the list
-//! reports for a session's, a writer's and an external worktree, what removing refuses, a writer's
-//! branch merged into its delegator with a checkpoint first, syncing with the base line (conflicts
-//! write nothing), `worktrees.cleanup = "on-merge"` and the kept worktrees an archive reports. Every
-//! call is the user's own: a token holder gets `-32005`.
+//! reports for a session's, a writer's and an external worktree, what removing refuses (a writer's
+//! worktree while its delegator works, even with force), a writer's branch merged into its
+//! delegator with a checkpoint first, syncing with the base line (conflicts write nothing, the
+//! user's own edits stay), merging and syncing refused during a turn, `worktrees.cleanup =
+//! "on-merge"` and the worktrees an archive's background cleanup keeps. Every call is the user's
+//! own: a token holder gets `-32005`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Router;
+use axum::routing::post;
 use imperium_core::{Connection, DaemonState, GitWriterTrees};
 use imperium_protocol::jsonrpc::{Outcome, Response, codes};
+use imperium_protocol::session::{ROOT_AGENT, SessionEvent, SessionStatus};
 use imperium_tools::WriterTrees;
 use serde_json::{Value, json};
+
+/// A model that answers every turn with `done`; a conversation that holds `slow` is answered
+/// after three seconds, so a turn can be caught running.
+async fn serve() -> String {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|axum::Json(body): axum::Json<Value>| async move {
+            let slow = body["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|m| m["role"] == "user" && m["content"].to_string().contains("slow"));
+            if slow {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            let chunk = json!({"choices": [{"delta": {"content": "done"}}]});
+            (
+                [("content-type", "text/event-stream")],
+                format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    url
+}
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -37,9 +69,9 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
-fn daemon(home: &Path, extra: &str) -> Arc<DaemonState> {
+fn daemon(home: &Path, url: &str, extra: &str) -> Arc<DaemonState> {
     let config = format!(
-        "[models]\ndefault = \"fake:m\"\n[endpoints.fake]\nbase_url = \"http://127.0.0.1:9/v1\"\n\
+        "[models]\ndefault = \"fake:m\"\n[endpoints.fake]\nbase_url = \"{url}\"\n\
          [workflow]\nenabled = false\n[memory]\nenabled = false\n{extra}"
     );
     let settings = imperium_config::Config::from_layers([
@@ -113,7 +145,7 @@ async fn world(extra: &str) -> World {
     }
     git(dir, &["add", "."]);
     git(dir, &["commit", "-q", "-m", "init"]);
-    let state = daemon(home.path(), extra);
+    let state = daemon(home.path(), &serve().await, extra);
     let mut user = shake(Connection::new(Arc::clone(&state)).as_desktop_app_for_tests()).await;
     let env = call(
         &mut user,
@@ -187,6 +219,42 @@ impl World {
     async fn rows(&mut self, method: &str, params: Value) -> Result<Value, String> {
         call(&mut self.user, method, params).await
     }
+}
+
+/// Sends `slow` to the session and waits until its turn runs.
+async fn start_slow_turn(state: &Arc<DaemonState>, id: &str) {
+    let session = state.session(id).unwrap();
+    session.send("slow".into()).unwrap();
+    for _ in 0..100 {
+        if session.status().0 == SessionStatus::Working {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the turn in {id} did not start");
+}
+
+/// Waits until the session has finished `turns` root turns.
+async fn after_turns(state: &Arc<DaemonState>, id: &str, turns: usize) {
+    for _ in 0..600 {
+        let session = state.session(id).unwrap();
+        let (history, _) = session.subscribe_with_history();
+        let done = history
+            .iter()
+            .filter(|event| {
+                event.agent_id == ROOT_AGENT
+                    && matches!(
+                        event.event,
+                        SessionEvent::TurnCompleted { .. } | SessionEvent::TurnFailed { .. }
+                    )
+            })
+            .count();
+        if done >= turns && session.status().0 != SessionStatus::Working {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("session {id} did not finish {turns} turns");
 }
 
 fn row<'a>(list: &'a Value, path: &Path) -> &'a Value {
@@ -578,34 +646,174 @@ async fn every_action_is_the_users_own_and_a_token_holder_gets_forbidden() {
 }
 
 #[tokio::test]
-async fn archiving_names_the_worktrees_cleanup_kept() {
+async fn archiving_cleans_up_in_the_background_and_keeps_a_worktree_that_holds_work() {
     let mut world = world("[worktrees]\ncleanup = \"on-archive\"\n").await;
     let (clean_id, clean_tree, _) = world.on_worktree().await;
     let (dirty_id, dirty_tree, _) = world.on_worktree().await;
     std::fs::write(dirty_tree.join("scratch.txt"), "uncommitted\n").unwrap();
 
-    let clean = call(
-        &mut world.user,
-        "session.control",
-        json!({"session_id": clean_id, "action": "archive"}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(clean["kept_worktrees"], json!([]));
-    assert!(!clean_tree.exists());
+    // Archiving answers at once; one worker cleans the archived sessions in turn, so the dirty
+    // one, archived first, is done once the clean one's worktree is gone.
+    for id in [&dirty_id, &clean_id] {
+        let archived = call(
+            &mut world.user,
+            "session.control",
+            json!({"session_id": id, "action": "archive"}),
+        )
+        .await
+        .unwrap();
+        assert!(archived.get("kept_worktrees").is_none(), "{archived}");
+    }
+    for _ in 0..600 {
+        if !clean_tree.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!clean_tree.exists(), "the clean worktree was removed");
+    assert!(dirty_tree.join("scratch.txt").is_file(), "work is kept");
+    // The kept one is still the archived session's, and the pane lists it as such.
+    let list = world.list().await;
+    assert_eq!(row(&list, &dirty_tree)["owner"]["session_id"], dirty_id);
+}
 
-    let dirty = call(
-        &mut world.user,
-        "session.control",
-        json!({"session_id": dirty_id, "action": "archive"}),
-    )
-    .await
-    .unwrap();
-    let kept = dirty["kept_worktrees"].as_array().unwrap();
-    assert_eq!(kept.len(), 1, "{dirty}");
+#[tokio::test]
+async fn sync_keeps_the_users_own_uncommitted_edit_and_leaves_head_where_it_was() {
+    let mut world = world("").await;
+    let repo = world.repo.path().to_path_buf();
+    let (_, tree, _) = world.on_worktree().await;
+    std::fs::write(tree.join("b.txt"), "b, the user's own\n").unwrap();
+    std::fs::write(repo.join("a.txt"), "a moved on\n").unwrap();
+    git(&repo, &["commit", "-q", "-am", "moved on"]);
+    let head = git(&tree, &["rev-parse", "HEAD"]);
+    assert_eq!(row(&world.list().await, &tree)["behind"], 1);
+
+    let synced = world
+        .rows("worktrees.sync", json!({"path": tree}))
+        .await
+        .unwrap();
+    assert_eq!(synced["synced"], true, "{synced}");
+    assert_eq!(synced["repos"][0]["changed"], json!(["a.txt"]));
+    assert_eq!(text(&tree, "a.txt"), "a moved on\n");
+    assert_eq!(text(&tree, "b.txt"), "b, the user's own\n");
+    // Written uncommitted: HEAD stays, so `behind` does too, and a second sync finds nothing.
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), head);
+    assert_eq!(row(&world.list().await, &tree)["behind"], 1);
+    let again = world
+        .rows("worktrees.sync", json!({"path": tree}))
+        .await
+        .unwrap();
+    assert_eq!(again["synced"], false);
+    assert!(again["nothing_to_sync"].is_string(), "{again}");
+    assert_eq!(text(&tree, "b.txt"), "b, the user's own\n");
+}
+
+#[tokio::test]
+async fn a_worktree_ahead_of_its_base_line_is_removed_only_with_force() {
+    let mut world = world("").await;
+    let repo = world.repo.path().to_path_buf();
+    let outside = tempfile::tempdir().unwrap();
+    let ahead = external(&repo, outside.path(), "ahead-one");
+    std::fs::write(ahead.join("a.txt"), "a, committed here\n").unwrap();
+    git(&ahead, &["commit", "-q", "-am", "work"]);
+    assert_eq!(row(&world.list().await, &ahead)["ahead"], 1);
+
+    let refused = world
+        .rows("worktrees.remove", json!({"path": ahead}))
+        .await
+        .unwrap_err();
     assert!(
-        Path::new(kept[0].as_str().unwrap()).canonicalize().unwrap()
-            == dirty_tree.canonicalize().unwrap()
+        refused.contains("1 commit its base line lacks"),
+        "{refused}"
     );
-    assert!(dirty_tree.join("scratch.txt").is_file());
+    assert!(ahead.is_dir());
+
+    world
+        .rows("worktrees.remove", json!({"path": ahead, "force": true}))
+        .await
+        .unwrap();
+    assert!(!ahead.exists());
+    assert!(git(&repo, &["branch", "--list", "ahead-one"]).contains("ahead-one"));
+}
+
+#[tokio::test]
+async fn merging_and_syncing_are_refused_while_a_turn_runs() {
+    let mut world = world("").await;
+    let repo = world.repo.path().to_path_buf();
+    let writer_tree = world.writer("t1", &[("w.txt", "new\n")]);
+    let (worker, tree, _) = world.on_worktree().await;
+    std::fs::write(repo.join("a.txt"), "a moved on\n").unwrap();
+    git(&repo, &["commit", "-q", "-am", "moved on"]);
+
+    for (running, method, path) in [
+        (
+            world.delegator.clone(),
+            "worktrees.merge",
+            writer_tree.clone(),
+        ),
+        (worker.clone(), "worktrees.sync", tree.clone()),
+    ] {
+        start_slow_turn(&world.state, &running).await;
+        let refused = world.rows(method, json!({"path": path})).await.unwrap_err();
+        assert!(refused.contains("a turn is running"), "{method}: {refused}");
+        after_turns(&world.state, &running, 1).await;
+    }
+    assert!(!repo.join("w.txt").exists(), "nothing was merged");
+    assert_eq!(text(&tree, "a.txt"), "a.txt base\n", "nothing was synced");
+
+    // Once the turns are over, both go through.
+    let merged = world
+        .rows("worktrees.merge", json!({"path": writer_tree}))
+        .await
+        .unwrap();
+    assert_eq!(merged["merge"]["merged"], true, "{merged}");
+    let synced = world
+        .rows("worktrees.sync", json!({"path": tree}))
+        .await
+        .unwrap();
+    assert_eq!(synced["synced"], true, "{synced}");
+}
+
+#[tokio::test]
+async fn a_writers_worktree_is_not_removed_while_its_delegator_works_even_with_force() {
+    let mut world = world("").await;
+    let writer_tree = world.writer("t1", &[("w.txt", "new\n")]);
+
+    let kept = world
+        .rows("worktrees.remove", json!({"path": writer_tree}))
+        .await
+        .unwrap_err();
+    assert!(kept.contains("with force"), "{kept}");
+
+    start_slow_turn(&world.state, &world.delegator).await;
+    let refused = world
+        .rows(
+            "worktrees.remove",
+            json!({"path": writer_tree, "force": true}),
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.contains("force does not remove"), "{refused}");
+    assert!(writer_tree.is_dir());
+    let delegator = world.delegator.clone();
+    after_turns(&world.state, &delegator, 1).await;
+
+    // Its turn over, force removes it and every record of it.
+    world
+        .rows(
+            "worktrees.remove",
+            json!({"path": writer_tree, "force": true}),
+        )
+        .await
+        .unwrap();
+    assert!(!writer_tree.exists());
+    let list = world.list().await;
+    assert!(
+        list["worktrees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["owner"]["kind"] != "writer"),
+        "{list}"
+    );
 }

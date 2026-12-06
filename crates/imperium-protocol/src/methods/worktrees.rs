@@ -12,7 +12,7 @@ use super::*;
 /// (`external`, such as one the user made with `git worktree add`). Each carries its branch, the
 /// commit it started from, how far ahead of and behind its base it is, whether it has
 /// uncommitted changes, and the disk it takes (a walk that never follows links and stops after
-/// 200,000 entries, kept for a minute).
+/// 200,000 entries, reused for five minutes, the figure `worktrees.max_disk_gb` counts).
 #[derive(Debug)]
 pub struct WorktreesList;
 
@@ -56,9 +56,11 @@ pub struct WorktreeInfo {
     #[serde(default)]
     #[ts(optional)]
     pub base: Option<String>,
-    /// Commits on the worktree's branch that its base line (`worktrees.base`) lacks.
+    /// Commits on the worktree's branch that its base line (`worktrees.base`) lacks; 0 when git
+    /// could not count them (and `worktrees.remove` then wants `force`).
     pub ahead: u32,
-    /// Commits on the base line that the worktree's branch lacks.
+    /// Commits on the base line that the worktree's branch lacks. `worktrees.sync` writes the
+    /// files uncommitted and does not move HEAD, so it does not change this.
     pub behind: u32,
     /// Whether it has uncommitted changes or untracked files.
     pub dirty: bool,
@@ -69,7 +71,8 @@ pub struct WorktreeInfo {
     pub bytes_capped: bool,
     /// Whether this is the repository's main checkout, which is never removed.
     pub main: bool,
-    /// What made it.
+    /// What made it: the first session or writer that recorded it, when more than one did
+    /// (removing it drops it from every one's record).
     pub owner: WorktreeOwner,
     /// The environment the owner works in, or one of the environments whose folders are in the
     /// repository.
@@ -97,8 +100,11 @@ pub struct WorktreeOwner {
 }
 
 /// `worktrees.remove`: removes a linked worktree and keeps its branch (the way `session.delete`
-/// with `remove_worktrees` does). Refuses the main checkout, a worktree a running session works
-/// in, and, without `force`, one with uncommitted changes or commits its base lacks.
+/// with `remove_worktrees` does), dropping it from every record that names it. Refuses the main
+/// checkout, a worktree a running session works in, a writer's worktree while its delegator runs
+/// a turn or a writer (even with `force`), and, without `force`, a writer's worktree of a
+/// running session and one with uncommitted changes, commits its base lacks, or commits git could
+/// not count.
 #[derive(Debug)]
 pub struct WorktreesRemove;
 
@@ -131,8 +137,10 @@ pub struct WorktreesRemoveResult {
 
 /// `worktrees.merge`: merges a worktree's branch into where its owner works. A branch session's
 /// worktree goes through `session.merge`; a writer's branch is merged three ways into its
-/// delegator's files (the writer's start commit as base, the branch's tip as theirs), after a
-/// checkpoint of the delegator, with nothing written on any conflict or secret file. A worktree
+/// delegator's files (the writer's start commit as base, the branch's tip as theirs) the way
+/// `session.merge` writes: nothing written on any conflict, file in the way or secret file, and,
+/// under the delegator's checkpoint lock, a checkpoint first and every write put back if one
+/// fails. Refused while a turn or a background command runs in the delegator. A worktree
 /// nothing recorded cannot be merged here. With `worktrees.cleanup = "on-merge"` the merged
 /// worktree is removed afterwards when nothing works in it.
 #[derive(Debug)]
@@ -171,9 +179,12 @@ pub struct WorktreesMergeResult {
 }
 
 /// `worktrees.sync`: brings the commits the worktree's base line gained since it started into a
-/// worktree the daemon made, three ways (the merge base as base, the worktree's files as ours,
-/// the base line's tip as theirs). The files are written uncommitted; on any conflict or secret
-/// file nothing is written and they are reported.
+/// session's worktree, three ways (the merge base as base, the worktree's files as ours, the base
+/// line's tip as theirs), the way `session.merge` writes. The files are written uncommitted and
+/// HEAD does not move, so `behind` stays until the user commits; on any conflict, file in the way
+/// or secret file nothing is written and they are reported. Refused for a writer's worktree,
+/// while any session working in the folder runs a turn or a background command, and for a
+/// running session that keeps no checkpoints.
 #[derive(Debug)]
 pub struct WorktreesSync;
 

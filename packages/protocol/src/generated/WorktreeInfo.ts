@@ -23,11 +23,13 @@ branch?: string,
  */
 base?: string, 
 /**
- * Commits on the worktree's branch that its base line (`worktrees.base`) lacks.
+ * Commits on the worktree's branch that its base line (`worktrees.base`) lacks; 0 when git
+ * could not count them (and `worktrees.remove` then wants `force`).
  */
 ahead: number, 
 /**
- * Commits on the base line that the worktree's branch lacks.
+ * Commits on the base line that the worktree's branch lacks. `worktrees.sync` writes the
+ * files uncommitted and does not move HEAD, so it does not change this.
  */
 behind: number, 
 /**
@@ -47,7 +49,8 @@ bytes_capped: boolean,
  */
 main: boolean, 
 /**
- * What made it.
+ * What made it: the first session or writer that recorded it, when more than one did
+ * (removing it drops it from every one's record).
  */
 owner: WorktreeOwner, 
 /**

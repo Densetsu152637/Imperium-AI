@@ -91,9 +91,11 @@ export function actionsFor(row: WorktreeInfo): RowActions {
       ? { enabled: false, reason: "The main checkout is the base line." }
       : !own
         ? { enabled: false, reason: "Imperium did not make this worktree; use git in it." }
-        : row.behind === 0
-          ? { enabled: false, reason: "Nothing new on the base line." }
-          : { enabled: true };
+        : row.owner.kind === "writer"
+          ? { enabled: false, reason: "A writer's worktree is merged into its session, not synced." }
+          : row.behind === 0
+            ? { enabled: false, reason: "Nothing new on the base line." }
+            : { enabled: true };
   const merge =
     row.main
       ? { enabled: false, reason: "Merge branches into the main checkout with git." }

@@ -510,6 +510,34 @@ async fn archiving_the_branch_after_a_merge_and_deleting_it_removes_its_branch_p
 }
 
 #[tokio::test]
+async fn on_merge_cleanup_keeps_a_merged_branchs_worktree_that_still_holds_work() {
+    let mut world = world_with("[worktrees]\ncleanup = \"on-merge\"\n").await;
+    std::fs::write(world.branch_dir.join("a.txt"), "a branch\n").unwrap();
+
+    let merged = world
+        .merge_branch(json!({"archive_branch": true}))
+        .await
+        .unwrap();
+    assert!(merged.merged && merged.archived, "{merged:?}");
+    assert_eq!(text(&world.source_dir, "a.txt"), "a branch\n");
+    // The branch's change is uncommitted in its worktree: work it still holds, so the worktree
+    // and the branch's record of it stay, whatever `keep_unmerged` says.
+    assert_eq!(text(&world.branch_dir, "a.txt"), "a branch\n");
+
+    // The cleanup let go of the branch: it can be unarchived, on its worktree.
+    let branch = world.branch.clone();
+    world.state.unarchive(&branch).unwrap();
+    let summary = world.state.summary(&world.state.session(&branch).unwrap());
+    assert_eq!(summary.worktrees.len(), 1, "{summary:?}");
+    assert!(
+        Path::new(&summary.worktrees[0].path)
+            .canonicalize()
+            .unwrap()
+            == world.branch_dir.canonicalize().unwrap()
+    );
+}
+
+#[tokio::test]
 async fn a_rename_a_binary_file_and_a_crlf_file_merge_byte_for_byte() {
     let mut world = world().await;
     let (source_dir, branch_dir) = (world.source_dir.clone(), world.branch_dir.clone());

@@ -47,6 +47,19 @@ struct CleanupDone<'a> {
     id: String,
 }
 
+/// A session claimed for an `on-merge` cleanup ([`DaemonState::claim_cleanup`]); dropping it
+/// lets the session be unarchived again.
+pub(super) struct CleanupClaim<'a> {
+    state: &'a DaemonState,
+    id: String,
+}
+
+impl Drop for CleanupClaim<'_> {
+    fn drop(&mut self) {
+        self.state.cleanups().cleaning.remove(&self.id);
+    }
+}
+
 impl Drop for CleanupDone<'_> {
     fn drop(&mut self) {
         let mut cleanups = self.state.cleanups();
@@ -519,12 +532,26 @@ impl DaemonState {
 
     /// Whether the session `id` is still archived (not unarchived or deleted meanwhile), asked
     /// under the working-folders lock.
-    fn still_archived(&self, id: &str) -> bool {
+    pub(super) fn still_archived(&self, id: &str) -> bool {
         let _workspaces = self
             .workspaces_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.archived_map().contains_key(id)
+    }
+
+    /// Marks the session `id` as having its worktrees removed outside the archive worker (the
+    /// `on-merge` cleanup), so it cannot be unarchived meanwhile, until the claim is dropped.
+    /// `None` when it is already being cleaned (by the worker, or another claim): that one does
+    /// the work.
+    pub(super) fn claim_cleanup(&self, id: &str) -> Option<CleanupClaim<'_>> {
+        self.cleanups()
+            .cleaning
+            .insert(id.to_string())
+            .then(|| CleanupClaim {
+                state: self,
+                id: id.to_string(),
+            })
     }
 
     /// Resumes an archived session and tells every client. Unarchiving a running session
