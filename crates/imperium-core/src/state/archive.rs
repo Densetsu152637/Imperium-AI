@@ -39,6 +39,28 @@ pub(super) struct Cleanups {
     running: bool,
 }
 
+/// Ends one session's cleanup, however the worker leaves it: the session may be unarchived
+/// again. If the worker is panicking, it also lets a new worker start and frees what was queued
+/// behind it, which would otherwise never be cleaned or unarchived.
+struct CleanupDone<'a> {
+    state: &'a DaemonState,
+    id: String,
+}
+
+impl Drop for CleanupDone<'_> {
+    fn drop(&mut self) {
+        let mut cleanups = self.state.cleanups();
+        cleanups.cleaning.remove(&self.id);
+        if std::thread::panicking() {
+            cleanups.running = false;
+            let queued: Vec<String> = cleanups.queue.drain(..).collect();
+            for id in queued {
+                cleanups.cleaning.remove(&id);
+            }
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ArchiveError {
     #[error(
@@ -381,8 +403,11 @@ impl DaemonState {
                     let Some(next) = state.next_cleanup() else {
                         return;
                     };
+                    let _done = CleanupDone {
+                        state: &state,
+                        id: next.clone(),
+                    };
                     state.clean_archived_worktrees(&next);
-                    state.cleanups().cleaning.remove(&next);
                 }
                 // The daemon is gone.
             });

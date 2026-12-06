@@ -567,6 +567,13 @@ pub(crate) fn edit_user_file(
     let _guard = USER_FILE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let env: Vec<(String, String)> = env.into_iter().collect();
+    // The worktree values already ignored: an edit is refused only for one it adds, so a value
+    // that is bad already (in the file or the environment) never blocks another write, nor
+    // the write that repairs it.
+    let ignored_before = load(paths, None, env.clone())
+        .map(|config| config.worktree_warnings())
+        .unwrap_or_default();
     let path = paths.user_config_file();
     let previous = match std::fs::read_to_string(&path) {
         Ok(text) => Some(text),
@@ -585,8 +592,15 @@ pub(crate) fn edit_user_file(
     })?;
     write(&path, &document.to_string())?;
     let checked = load(paths, None, env).and_then(|config| {
-        config.settings_strict()?;
-        Ok(config)
+        config.settings()?;
+        match config
+            .worktree_warnings()
+            .into_iter()
+            .find(|warning| !ignored_before.contains(warning))
+        {
+            Some(warning) => Err(ConfigError::Inconsistent(warning)),
+            None => Ok(config),
+        }
     });
     match checked {
         Ok(config) => Ok(config),
@@ -1365,5 +1379,45 @@ default_method = \"rebase\"
         let text = std::fs::read_to_string(paths.user_config_file()).unwrap();
         assert!(text.contains("port = 7000"), "{text}");
         assert_eq!(entry(&paths, "daemon.port", &[]).value, Json::from(7000));
+    }
+
+    /// A worktree value that is bad already (two here) never blocks another write, and each can
+    /// be repaired on its own; only a value the edit itself makes bad is refused.
+    #[test]
+    fn a_bad_worktree_value_already_there_blocks_no_write() {
+        let (_home, paths) = home();
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(
+            paths.user_config_file(),
+            "[worktrees]
+branch_prefix = 'no-slash'
+[sessions]
+worktree_dir = 'relative'
+",
+        )
+        .unwrap();
+        // An unrelated write works while both are bad.
+        set_user_setting(&paths, "daemon.port", &Json::from(7000), []).unwrap();
+        // Making another worktree value bad is still refused, and nothing is kept.
+        let refused =
+            set_user_setting(&paths, "worktrees.custom_path", &Json::from("x"), []).unwrap_err();
+        assert!(refused.to_string().contains("custom_path"), "{refused}");
+        let text = std::fs::read_to_string(paths.user_config_file()).unwrap();
+        assert!(!text.contains("custom_path"), "{text}");
+        // Fixed one at a time.
+        set_user_setting(&paths, "worktrees.branch_prefix", &Json::from("team/"), []).unwrap();
+        assert!(
+            !load(&paths, None, owned(&[]))
+                .unwrap()
+                .worktree_warnings()
+                .is_empty()
+        );
+        set_user_setting(&paths, "sessions.worktree_dir", &Json::Null, []).unwrap();
+        assert!(
+            load(&paths, None, owned(&[]))
+                .unwrap()
+                .worktree_warnings()
+                .is_empty()
+        );
     }
 }
