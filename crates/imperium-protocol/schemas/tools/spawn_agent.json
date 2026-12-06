@@ -18,6 +18,12 @@
       "brief": {
         "type": "string"
       },
+      "deadline_s": {
+        "description": "The longest you can wait for this task's report, in seconds (10 to 86400). A local model that would load, queue and generate too slowly to make it (judged from its measured speed) is passed over for the next route, with a notice; a model you name is never passed over. Leave it out when the task can take as long as it needs.",
+        "maximum": 86400,
+        "minimum": 10,
+        "type": "integer"
+      },
       "effort": {
         "description": "How hard the subagent's model thinks, if it can reason. Default: the session's effort.",
         "enum": [

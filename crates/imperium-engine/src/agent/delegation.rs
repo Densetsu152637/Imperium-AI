@@ -27,11 +27,24 @@ impl Agent {
             knowledge: Option<String>,
             #[serde(default)]
             agent: Option<String>,
+            #[serde(default)]
+            deadline_s: Option<u64>,
         }
         let args: Args = parse(arguments)?;
         if args.brief.trim().is_empty() {
             return Err("brief must not be empty".into());
         }
+        let deadline_s = args
+            .deadline_s
+            .map(|seconds| {
+                u32::try_from(seconds)
+                    .ok()
+                    .filter(|seconds| (10..=86_400).contains(seconds))
+                    .ok_or_else(|| {
+                        format!("deadline_s must be between 10 and 86400 seconds, not {seconds}")
+                    })
+            })
+            .transpose()?;
         // A named agent (an agent file): found before anything starts, so a wrong name costs
         // nothing. Its file may narrow the tools and pick the model; it never widens either.
         let named_def = match args
@@ -168,8 +181,17 @@ impl Agent {
         let inherit_model = file_model == Some("inherit");
         let file_model = file_model.filter(|_| !inherit_model);
         let session_id = self.shared.session_id.clone();
-        let request =
-            |named| task_request(named, tier, location, &tags, &session_id, args.single_call);
+        let request = |named| {
+            task_request(
+                named,
+                tier,
+                location,
+                &tags,
+                &session_id,
+                args.single_call,
+                deadline_s,
+            )
+        };
         let mut routed = route_noted(
             &self.shared.catalog,
             &self.shared.routing,
@@ -343,6 +365,7 @@ impl Agent {
             workspace: workspace.clone(),
             effort,
             single_call: args.single_call,
+            deadline_s,
             named: named.clone(),
         });
         let mut agent = Agent::new_in(
@@ -604,6 +627,7 @@ impl Agent {
                 tags: &[],
                 session: Some(&self.shared.session_id),
                 needs_tools: false,
+                deadline_s: None,
             },
             self.shared.local.as_deref(),
         );
@@ -1095,6 +1119,8 @@ pub(super) struct Retry {
     pub(super) workspace: Workspace,
     pub(super) effort: Option<Effort>,
     pub(super) single_call: bool,
+    /// The task's deadline, which a retry's route must also meet.
+    pub(super) deadline_s: Option<u32>,
     /// The agent file the task runs as, which the retry runs as too.
     pub(super) named: Option<crate::agents::NamedAgent>,
 }
@@ -1107,6 +1133,7 @@ fn task_request<'a>(
     tags: &'a [String],
     session: &'a str,
     single_call: bool,
+    deadline_s: Option<u32>,
 ) -> TaskRequest<'a> {
     TaskRequest {
         named,
@@ -1115,6 +1142,7 @@ fn task_request<'a>(
         tags,
         session: Some(session),
         needs_tools: !single_call,
+        deadline_s,
     }
 }
 
@@ -1219,6 +1247,7 @@ pub(super) async fn run_escalating(
             tags: &retry.tags,
             session: Some(&shared.session_id),
             needs_tools: !retry.single_call,
+            deadline_s: retry.deadline_s,
         };
         let Some(routed) = escalate(
             &shared.catalog,

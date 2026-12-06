@@ -2531,6 +2531,23 @@ pub struct RoutingSettings {
     /// only by a rule or a name (the CPU lane) are never skipped for this. Default 120.
     #[serde(default = "default_max_queue_wait_s")]
     pub max_queue_wait_s: u32,
+    /// Whether routing weighs load latency against price (docs/04): rows are ranked by
+    /// `price x score_mtok + wait_usd_per_min x delay`, ties within a cent going to local,
+    /// instead of by price alone. Default false.
+    #[serde(default)]
+    pub cost_score: bool,
+    /// Millions of tokens a task is priced at in the cost score (price per million tokens, in
+    /// and out, times this). Default 0.02 (about 20,000 tokens).
+    #[serde(default = "default_score_mtok")]
+    pub score_mtok: f64,
+    /// What a minute of waiting (loading a model, then queueing for a slot) costs in the cost
+    /// score, in US dollars. Default 0.05.
+    #[serde(default = "default_wait_usd_per_min")]
+    pub wait_usd_per_min: f64,
+    /// Tokens a task is assumed to generate when a `deadline_s` is checked against a local
+    /// model's measured speed. Default 2000.
+    #[serde(default = "default_deadline_tokens")]
+    pub deadline_tokens: u32,
     /// Tokens of context a model needs to count as `long_context` for a task that requires it.
     /// Default 100000.
     #[serde(default = "default_long_context_tokens")]
@@ -2554,6 +2571,18 @@ fn default_max_queue_wait_s() -> u32 {
     120
 }
 
+fn default_score_mtok() -> f64 {
+    0.02
+}
+
+fn default_wait_usd_per_min() -> f64 {
+    0.05
+}
+
+fn default_deadline_tokens() -> u32 {
+    2_000
+}
+
 fn default_long_context_tokens() -> u32 {
     100_000
 }
@@ -2574,6 +2603,10 @@ impl Default for RoutingSettings {
             builtin_rules: true,
             builtin_cpu_lane: true,
             max_queue_wait_s: default_max_queue_wait_s(),
+            cost_score: false,
+            score_mtok: default_score_mtok(),
+            wait_usd_per_min: default_wait_usd_per_min(),
+            deadline_tokens: default_deadline_tokens(),
             long_context_tokens: default_long_context_tokens(),
             escalation_attempts: default_escalation_attempts(),
             knowledge_model: String::new(),

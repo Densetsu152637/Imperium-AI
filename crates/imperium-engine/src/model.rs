@@ -191,6 +191,10 @@ pub struct TaskRequest<'a> {
     /// The subagent will call tools, so a model that cannot (`no-tools` on its row) is skipped.
     /// False for a `single_call` subagent, which gets none.
     pub needs_tools: bool,
+    /// The longest, in seconds, the delegator can wait for the report: a local row whose load,
+    /// queue wait and expected run (`routing.deadline_tokens` at its measured speed) exceed it
+    /// is skipped. A model named in the call is never skipped for it.
+    pub deadline_s: Option<u32>,
 }
 
 /// A routing choice and what routing said about it on the way.
@@ -349,19 +353,62 @@ pub(crate) fn route_noted_floor(
     };
     let backed_up =
         |c: &CatalogModel| routing.max_queue_wait_s > 0 && queue_wait(c) > routing.max_queue_wait_s;
+    // Seconds before a local row could start generating: loading it (nothing when it is loaded)
+    // and the queue for a slot. Hosted rows have no delay.
+    let delay_s = |c: &CatalogModel| -> u32 {
+        let Some(local) = local.filter(|_| c.model.local) else {
+            return 0;
+        };
+        let load = match availability(c) {
+            Availability::Loaded | Availability::Unavailable => 0,
+            Availability::Fits => local.load_s(&c.model.model),
+            Availability::Swap { seconds } => seconds,
+        };
+        load.saturating_add(queue_wait(c))
+    };
+    // Why a row cannot make the task's deadline, from its measured speed. A row with no
+    // measurement, a hosted row and a model named in the call are never judged by it.
+    let misses_deadline = |c: &CatalogModel| -> Option<String> {
+        let limit = request.deadline_s?;
+        let local = local.filter(|_| c.model.local)?;
+        if request
+            .named
+            .is_some_and(|named| c.id == named || c.model.spec == named)
+        {
+            return None;
+        }
+        let speed = local
+            .tokens_per_s(&c.model.model)
+            .filter(|speed| speed.is_finite() && *speed > 0.0)?;
+        let start = delay_s(c);
+        let run = (f64::from(routing.deadline_tokens) / speed).ceil();
+        let run = if run >= f64::from(u32::MAX) {
+            u32::MAX
+        } else {
+            run as u32
+        };
+        (start.saturating_add(run) > limit).then(|| {
+            format!(
+                "it would start after {start} s and run about {run} s, past the task's {limit} s deadline"
+            )
+        })
+    };
     // Why the router passes over a row that could otherwise take the task. Rows reached only
     // by a rule or a name (the CPU lane) are slow on purpose and never skipped for their queue.
     let skip = |c: &CatalogModel| -> Option<String> {
         if let Some(reason) = missing(c) {
             return Some(reason);
         }
-        (!c.named_only && backed_up(c)).then(|| {
+        if let Some(reason) = (!c.named_only && backed_up(c)).then(|| {
             format!(
                 "its expected queue wait of {} s is over the {} s limit (routing.max_queue_wait_s)",
                 queue_wait(c),
                 routing.max_queue_wait_s
             )
-        })
+        }) {
+            return Some(reason);
+        }
+        misses_deadline(c)
     };
     let usable =
         |c: &&CatalogModel| availability(c) != Availability::Unavailable && skip(c).is_none();
@@ -386,14 +433,26 @@ pub(crate) fn route_noted_floor(
         let passed_over: Vec<String> = catalog
             .iter()
             .filter(|c| availability(c) != Availability::Unavailable)
-            .filter(|c| {
-                request
+            .filter_map(|c| {
+                let in_running = request
                     .named
                     .is_some_and(|named| c.id == named || c.model.spec == named)
                     || rule.is_some_and(|rule| rule.use_models.contains(&c.id))
-                    || (!c.named_only && c.tier >= tier && in_location(c))
+                    || (!c.named_only && c.tier >= tier && in_location(c));
+                // The CPU lane is slow on purpose, so only a deadline passes its rows over.
+                let lane = rule.is_some_and(|rule| rule.cpu_lane)
+                    && c.cpu_lane
+                    && c.tier >= tier
+                    && in_location(c);
+                let reason = if in_running {
+                    skip(c)
+                } else if lane {
+                    misses_deadline(c)
+                } else {
+                    None
+                };
+                reason.map(|reason| format!("{} ({reason})", c.id))
             })
-            .filter_map(|c| skip(c).map(|reason| format!("{} ({reason})", c.id)))
             .collect();
         (!passed_over.is_empty()).then(|| format!("routing skipped {}", passed_over.join("; ")))
     };
@@ -503,7 +562,13 @@ pub(crate) fn route_noted_floor(
             .model
             .pricing
             .map_or(0.0, |p| p.input_usd_per_mtok + p.output_usd_per_mtok);
-        (!preferred, price, availability(c))
+        // With the cost score on, what waiting for the row costs is added to its price.
+        let score = if routing.cost_score {
+            price * routing.score_mtok + routing.wait_usd_per_min * f64::from(delay_s(c)) / 60.0
+        } else {
+            price
+        };
+        (!preferred, score, availability(c))
     };
     let best = |wanted: Option<Location>, tier: Tier| {
         catalog
@@ -517,10 +582,16 @@ pub(crate) fn route_noted_floor(
             })
             .min_by(|a, b| {
                 let (a_rank, b_rank) = (rank(a), rank(b));
+                let by_score = if routing.cost_score && (a_rank.1 - b_rank.1).abs() < 0.01 {
+                    // Within a cent is a tie, and a tie goes to the local row.
+                    (a.location != Location::Local).cmp(&(b.location != Location::Local))
+                } else {
+                    a_rank.1.total_cmp(&b_rank.1)
+                };
                 a_rank
                     .0
                     .cmp(&b_rank.0)
-                    .then(a_rank.1.total_cmp(&b_rank.1))
+                    .then(by_score)
                     .then(a_rank.2.cmp(&b_rank.2))
             })
     };
@@ -531,19 +602,48 @@ pub(crate) fn route_noted_floor(
         return finish(chosen.model.clone(), note, false);
     }
     // A task confined to one location (an explicit `location`, or a rule's) stays there: when
-    // only the queue limit left nothing in it, take the least bad row in that location rather
-    // than the session's model, which may be somewhere else.
+    // only the deadline left nothing in it, drop the deadline; when only the queue limit did,
+    // take the least bad row in that location rather than the session's model, which may be
+    // somewhere else.
+    if location.is_some()
+        && let Some(limit) = request.deadline_s
+    {
+        let open = TaskRequest {
+            deadline_s: None,
+            ..request
+        };
+        let mut routed = route_noted_floor(catalog, routing, fallback, open, floor_tier, local);
+        if !routed.fell_back {
+            routed.notes.insert(
+                0,
+                format!(
+                    "no model in the task's location could meet its {limit} s deadline, so the deadline was not applied"
+                ),
+            );
+            return routed;
+        }
+    }
     if location.is_some() && routing.max_queue_wait_s > 0 {
         let relaxed = RoutingSettings {
             max_queue_wait_s: 0,
             ..routing.clone()
         };
-        let mut routed = route_noted(catalog, &relaxed, fallback, request, local);
+        let open = TaskRequest {
+            deadline_s: None,
+            ..request
+        };
+        let mut routed = route_noted(catalog, &relaxed, fallback, open, local);
         if !routed.fell_back {
+            let dropped = if request.deadline_s.is_some() {
+                "the queue limit and the deadline were"
+            } else {
+                "the queue limit was"
+            };
             routed.notes.insert(
                 0,
-                "every model in the task's location was backed up, so the queue limit was not applied"
-                    .to_string(),
+                format!(
+                    "every model in the task's location was backed up, so {dropped} not applied"
+                ),
             );
             return routed;
         }
@@ -1661,6 +1761,256 @@ tier = "basic"
         );
         assert_eq!(routed.model.model, "large");
         assert!(routed.notes.is_empty());
+    }
+
+    /// A local row's availability, load seconds, queue wait and measured speed.
+    type ScoredRow = (&'static str, Availability, u32, u32, Option<f64>);
+
+    /// Local models with load times, queue waits and measured speeds, for the cost score and
+    /// deadlines.
+    #[derive(Debug)]
+    struct ScoredLocal(Vec<ScoredRow>);
+
+    impl ScoredLocal {
+        fn row(&self, model: &str) -> Option<&ScoredRow> {
+            self.0.iter().find(|row| row.0 == model)
+        }
+    }
+
+    impl LocalModels for ScoredLocal {
+        fn availability(&self, model: &str) -> Availability {
+            self.row(model)
+                .map_or(Availability::Unavailable, |row| row.1)
+        }
+
+        fn load_s(&self, model: &str) -> u32 {
+            self.row(model).map_or(0, |row| row.2)
+        }
+
+        fn queue_wait_s(&self, model: &str) -> u32 {
+            self.row(model).map_or(0, |row| row.3)
+        }
+
+        fn tokens_per_s(&self, model: &str) -> Option<f64> {
+            self.row(model).and_then(|row| row.4)
+        }
+
+        fn acquire<'a>(
+            &'a self,
+            _model: &'a str,
+            _holder: &'a str,
+        ) -> imperium_api::AcquireFuture<'a> {
+            Box::pin(async { Err("not used".to_string()) })
+        }
+    }
+
+    #[test]
+    fn the_cost_score_weighs_load_latency_against_price_and_is_off_by_default() {
+        let rows = local_catalog();
+        let pick = |routing: &RoutingSettings, local: &ScoredLocal| {
+            route(
+                &rows,
+                routing,
+                &fallback(),
+                TaskRequest::default(),
+                Some(local),
+            )
+            .model
+        };
+        let scored = RoutingSettings {
+            cost_score: true,
+            ..RoutingSettings::default()
+        };
+        let cold = ScoredLocal(vec![
+            ("small", Availability::Fits, 90, 0, None),
+            ("large", Availability::Unavailable, 0, 0, None),
+        ]);
+        // Off: the free local row wins on price however long it takes to load.
+        assert_eq!(pick(&RoutingSettings::default(), &cold), "small");
+        // On: 90 s of waiting costs more than the hosted row's price for the task.
+        assert_eq!(pick(&scored, &cold), "mid");
+        // Loaded, it costs nothing to wait for, so it wins again.
+        let loaded = ScoredLocal(vec![
+            ("small", Availability::Loaded, 90, 0, None),
+            ("large", Availability::Unavailable, 0, 0, None),
+        ]);
+        assert_eq!(pick(&scored, &loaded), "small");
+        // A queue counts like a load.
+        let queued = ScoredLocal(vec![
+            ("small", Availability::Loaded, 0, 90, None),
+            ("large", Availability::Unavailable, 0, 0, None),
+        ]);
+        assert_eq!(pick(&scored, &queued), "mid");
+        // Within a cent is a tie, and a tie goes to the local row even though the hosted row
+        // scores a little lower (0.004 against 0.005).
+        let tie = RoutingSettings {
+            cost_score: true,
+            score_mtok: 0.002,
+            ..RoutingSettings::default()
+        };
+        let slight = ScoredLocal(vec![
+            ("small", Availability::Fits, 6, 0, None),
+            ("large", Availability::Unavailable, 0, 0, None),
+        ]);
+        assert_eq!(pick(&tie, &slight), "small");
+    }
+
+    #[test]
+    fn a_deadline_skips_a_local_row_too_slow_to_meet_it() {
+        let rows = lane_catalog();
+        let routing = RoutingSettings {
+            max_queue_wait_s: 0,
+            ..RoutingSettings::default()
+        };
+        let tags = ["critique".to_string()];
+        let critique = TaskRequest {
+            tags: &tags,
+            ..TaskRequest::default()
+        };
+        // The lane has a 300 s queue and runs at 10 tokens a second: 2000 tokens take 200 s.
+        let lane = ScoredLocal(vec![
+            ("small", Availability::Fits, 0, 0, None),
+            ("large", Availability::Loaded, 0, 300, Some(10.0)),
+        ]);
+        let run = |request: TaskRequest<'_>, local: &ScoredLocal| {
+            route_noted(&rows, &routing, &fallback(), request, Some(local))
+        };
+        let open = run(critique, &lane);
+        assert_eq!(open.model.model, "large");
+        let hurried = run(
+            TaskRequest {
+                deadline_s: Some(60),
+                ..critique
+            },
+            &lane,
+        );
+        assert_eq!(hurried.model.model, "small");
+        let note = hurried.notes.join(" | ");
+        assert!(
+            note.contains("large")
+                && note.contains("300 s")
+                && note.contains("200 s")
+                && note.contains("60 s deadline"),
+            "{note}"
+        );
+        // A deadline the lane makes is no obstacle.
+        let patient = run(
+            TaskRequest {
+                deadline_s: Some(600),
+                ..critique
+            },
+            &lane,
+        );
+        assert_eq!(patient.model.model, "large");
+        // A model named in the call is never skipped for it.
+        let named = run(
+            TaskRequest {
+                named: Some("large"),
+                deadline_s: Some(60),
+                ..TaskRequest::default()
+            },
+            &lane,
+        );
+        assert_eq!(named.model.model, "large");
+        // A row with no throughput measurement is not skipped.
+        let unmeasured = ScoredLocal(vec![
+            ("small", Availability::Fits, 0, 0, None),
+            ("large", Availability::Loaded, 0, 300, None),
+        ]);
+        let blind = run(
+            TaskRequest {
+                deadline_s: Some(60),
+                ..critique
+            },
+            &unmeasured,
+        );
+        assert_eq!(blind.model.model, "large");
+        // The load counts too: a row that needs a 50 s swap, then runs at 1000 tokens a second.
+        let swapping = ScoredLocal(vec![
+            (
+                "small",
+                Availability::Swap { seconds: 50 },
+                0,
+                0,
+                Some(1000.0),
+            ),
+            ("large", Availability::Unavailable, 0, 0, None),
+        ]);
+        let ordinary = TaskRequest {
+            deadline_s: Some(40),
+            ..TaskRequest::default()
+        };
+        assert_eq!(run(ordinary, &swapping).model.model, "mid");
+        let loose = TaskRequest {
+            deadline_s: Some(60),
+            ..TaskRequest::default()
+        };
+        assert_eq!(run(loose, &swapping).model.model, "small");
+    }
+
+    #[test]
+    fn a_task_confined_to_a_location_drops_a_deadline_nothing_there_can_meet() {
+        let rows = local_catalog();
+        let slow = ScoredLocal(vec![
+            ("small", Availability::Loaded, 0, 0, Some(10.0)),
+            ("large", Availability::Loaded, 0, 0, Some(10.0)),
+        ]);
+        let confined = TaskRequest {
+            location: Some(Location::Local),
+            deadline_s: Some(30),
+            ..TaskRequest::default()
+        };
+        let routed = route_noted(
+            &rows,
+            &RoutingSettings::default(),
+            &fallback(),
+            confined,
+            Some(&slow),
+        );
+        assert!(
+            routed.model.local && !routed.fell_back,
+            "{:?}",
+            routed.model
+        );
+        assert!(
+            routed.notes[0].contains("30 s deadline"),
+            "{:?}",
+            routed.notes
+        );
+    }
+
+    #[test]
+    fn escalation_honours_the_deadline() {
+        let mut rows = local_catalog();
+        for (id, tier) in [("small", Tier::Basic), ("large", Tier::Strong)] {
+            let row = rows.iter_mut().find(|c| c.id == id).unwrap();
+            row.model.spec = format!("local:{id}");
+            row.tier = tier;
+        }
+        let local = ScoredLocal(vec![
+            ("small", Availability::Loaded, 0, 0, None),
+            ("large", Availability::Loaded, 0, 0, Some(10.0)),
+        ]);
+        let go = |deadline_s| {
+            escalate(
+                &rows,
+                &RoutingSettings::default(),
+                &fallback(),
+                TaskRequest {
+                    tier: Tier::Basic,
+                    deadline_s,
+                    ..TaskRequest::default()
+                },
+                "local:small",
+                1,
+                Some(&local),
+            )
+            .unwrap()
+        };
+        // The free local row one tier up is the stronger route, unless it cannot make the
+        // deadline (2000 tokens at 10 a second), when the hosted row is.
+        assert_eq!(go(None).model.model, "large");
+        assert_eq!(go(Some(30)).model.model, "mid");
     }
 
     fn lane_catalog() -> Vec<CatalogModel> {
