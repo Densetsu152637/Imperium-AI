@@ -183,6 +183,23 @@ fn text(dir: &Path, name: &str) -> String {
     std::fs::read_to_string(dir.join(name)).unwrap()
 }
 
+/// Commits everything in the branch's worktree, bytes as they are: only a branch's committed
+/// state is merged.
+fn commit(dir: &Path) {
+    git(dir, &["-c", "core.autocrlf=false", "add", "-A"]);
+    git(
+        dir,
+        &[
+            "-c",
+            "core.autocrlf=false",
+            "commit",
+            "-q",
+            "-m",
+            "branch work",
+        ],
+    );
+}
+
 /// A repository with `a.txt`, `b.txt`, `c.txt` and a tracked `.env`, a session on it that has
 /// finished one turn, and a branch of that session with a worktree of its own.
 struct World {
@@ -271,6 +288,7 @@ async fn a_clean_merge_writes_the_branchs_changes_keeps_the_sources_own_and_a_re
     std::fs::write(branch_dir.join("a.txt"), "a branch\n").unwrap();
     std::fs::write(branch_dir.join("new.txt"), "new in the branch\n").unwrap();
     std::fs::remove_file(branch_dir.join("c.txt")).unwrap();
+    commit(&branch_dir);
     let before = files(&source_dir);
 
     // A dry run says what would happen and writes nothing.
@@ -345,6 +363,7 @@ async fn a_conflict_writes_nothing_and_leaves_every_source_file_as_it_was() {
     std::fs::write(branch_dir.join("a.txt"), "a branch\n").unwrap();
     // A change that would merge cleanly, which must not be written either.
     std::fs::write(branch_dir.join("c.txt"), "c branch\n").unwrap();
+    commit(&branch_dir);
     let before = files(&source_dir);
     let checkpoints_before = call(
         &mut world.connection,
@@ -377,6 +396,7 @@ async fn a_changed_secret_file_stops_the_merge_and_is_listed() {
     let (source_dir, branch_dir) = (world.source_dir.clone(), world.branch_dir.clone());
     std::fs::write(branch_dir.join(".env"), "TOKEN=changed\n").unwrap();
     std::fs::write(branch_dir.join("a.txt"), "a branch\n").unwrap();
+    commit(&branch_dir);
     let before = files(&source_dir);
 
     let result = world.merge_branch(json!({})).await.unwrap();
@@ -464,6 +484,7 @@ async fn a_merge_is_refused_for_an_archived_source_and_for_a_session_that_is_no_
 async fn the_branch_point_survives_an_archive_and_a_branch_without_one_is_refused() {
     let mut world = world().await;
     std::fs::write(world.branch_dir.join("a.txt"), "a branch\n").unwrap();
+    commit(&world.branch_dir);
     world.state.archive(&world.branch).unwrap();
     world.state.unarchive(&world.branch).unwrap();
     let dry = world.merge_branch(json!({"dry_run": true})).await.unwrap();
@@ -488,6 +509,7 @@ async fn the_branch_point_survives_an_archive_and_a_branch_without_one_is_refuse
 async fn archiving_the_branch_after_a_merge_and_deleting_it_removes_its_branch_point() {
     let mut world = world().await;
     std::fs::write(world.branch_dir.join("a.txt"), "a branch\n").unwrap();
+    commit(&world.branch_dir);
     let refs = |dir: &Path| git(dir, &["for-each-ref", "refs/imperium/branches"]);
     assert!(
         refs(&world.source_dir).contains(&world.branch),
@@ -518,6 +540,7 @@ async fn a_rename_a_binary_file_and_a_crlf_file_merge_byte_for_byte() {
     let binary: Vec<u8> = vec![0, 159, 146, 150, 0xff, 0xfe, b'\r', b'\n', 0, 7];
     std::fs::write(branch_dir.join("image.bin"), &binary).unwrap();
     std::fs::write(branch_dir.join("crlf.txt"), "one\r\ntwo\r\n").unwrap();
+    commit(&branch_dir);
     // The source's own edit elsewhere stays.
     std::fs::write(source_dir.join("a.txt"), "a source\n").unwrap();
 
@@ -551,6 +574,7 @@ async fn an_ignored_file_where_the_branch_adds_one_is_a_conflict_and_is_kept() {
     std::fs::create_dir_all(branch_dir.join("out")).unwrap();
     std::fs::write(branch_dir.join("out/log.txt"), "the branch's\n").unwrap();
     std::fs::write(branch_dir.join("a.txt"), "a branch\n").unwrap();
+    commit(&branch_dir);
     let before = files(&source_dir);
 
     let dry = world.merge_branch(json!({"dry_run": true})).await.unwrap();
@@ -575,4 +599,47 @@ async fn a_source_without_checkpoints_is_refused_even_in_a_dry_run() {
         assert!(refused.contains("keeps no checkpoints"), "{refused}");
     }
     assert_eq!(files(&world.source_dir), before);
+}
+
+#[tokio::test]
+async fn a_branch_with_uncommitted_changes_is_refused_until_they_are_committed() {
+    let mut world = world().await;
+    let (source_dir, branch_dir) = (world.source_dir.clone(), world.branch_dir.clone());
+    let listed = json!({"session_id": world.source});
+    let checkpoints_before = call(&mut world.connection, "session.checkpoints", listed.clone())
+        .await
+        .unwrap();
+    let before = files(&source_dir);
+    // A tracked edit, a staged change and an untracked file, each enough on its own.
+    std::fs::write(branch_dir.join("a.txt"), "a branch\n").unwrap();
+    std::fs::write(branch_dir.join("b.txt"), "b staged\n").unwrap();
+    git(&branch_dir, &["add", "b.txt"]);
+    std::fs::write(branch_dir.join("new.txt"), "untracked\n").unwrap();
+    for dry_run in [true, false] {
+        let refused = world
+            .merge_branch(json!({"dry_run": dry_run}))
+            .await
+            .unwrap_err();
+        assert!(refused.contains("uncommitted changes"), "{refused}");
+        assert!(refused.contains("commit them"), "{refused}");
+        for name in ["a.txt", "b.txt", "new.txt"] {
+            assert!(refused.contains(name), "{name} is named: {refused}");
+        }
+    }
+    assert_eq!(files(&source_dir), before, "nothing was written");
+    assert_eq!(
+        call(&mut world.connection, "session.checkpoints", listed)
+            .await
+            .unwrap(),
+        checkpoints_before,
+        "no checkpoint was taken"
+    );
+
+    // Committed, the branch's committed state is merged.
+    commit(&branch_dir);
+    let merged = world.merge_branch(json!({})).await.unwrap();
+    assert!(merged.merged, "{merged:?}");
+    assert_eq!(merged.repos[0].changed, ["a.txt", "b.txt", "new.txt"]);
+    assert_eq!(text(&source_dir, "b.txt"), "b staged\n");
+    assert_eq!(text(&source_dir, "new.txt"), "untracked\n");
 }

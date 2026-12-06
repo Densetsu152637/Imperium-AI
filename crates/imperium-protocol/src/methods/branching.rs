@@ -126,10 +126,11 @@ pub struct SessionComparePickResult {
     pub archived: Vec<String>,
 }
 
-/// `session.merge`: applies a branch's file changes to the session it was branched from, with a
-/// three-way merge against the files as they were at the branch point (the branch needs its own
-/// worktree, `worktree: true` on `session.branch`; a branch on its source's folders has nothing
-/// to merge). Files only: the branch's conversation is not spliced into the source's, which is
+/// `session.merge`: applies a branch's committed changes (its worktree's HEAD) to the session it
+/// was branched from, with a three-way merge against the files as they were at the branch point
+/// (a branch with uncommitted changes is refused, naming them; the branch needs its own
+/// worktree, `worktree: true` on `session.branch`, and a branch on its source's folders has
+/// nothing to merge). Files only: the branch's conversation is not spliced into the source's, which is
 /// told in a short note instead. Everything is merged in memory first, and nothing is written
 /// when any file conflicts or a file the safety floor covers (`.env`, keys) would change; a
 /// checkpoint of the source comes first, so `session.rewind` undoes a merge. Refused (a dry run

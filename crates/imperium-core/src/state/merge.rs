@@ -1,9 +1,11 @@
 //! `session.merge`: a branch's file changes, applied to the session it was branched from.
 //!
 //! The branch (made with its own worktree) recorded the files of its branch point as a commit
-//! on a private ref. For each repository, the source's files now (`ours`) and the branch's
-//! files now (`theirs`) are snapshotted and merged three ways against that base in git objects
-//! ([`crate::merge`]); the source's index, HEAD and branches are never touched. Every repository
+//! on a private ref. For each repository, the source's files now (`ours`, snapshotted) and the
+//! branch's committed state (`theirs`, its worktree's HEAD) are merged three ways against that
+//! base in git objects ([`crate::merge`]); a branch with uncommitted changes in any of its
+//! worktrees is refused, naming them. The source's index, HEAD and branches are never touched.
+//! Every repository
 //! is merged in memory first, and nothing is written when any file conflicts (or would be
 //! written over an ignored file), a file the safety floor guards (`.env`, keys) would change, or
 //! a repository could not be merged. Otherwise, holding the source's checkpoint lock so no turn
@@ -104,6 +106,9 @@ impl DaemonState {
             "the session it was branched from keeps no checkpoints (sessions.checkpoints), so a \
              merge into it could not be undone and was not made",
         )?;
+        // Only the branch's committed state is merged, so its worktrees must hold nothing
+        // uncommitted.
+        refuse_uncommitted(&branch_placement)?;
 
         // Each repository, merged in memory.
         let (repos, plans) = self.work_out_merges(
@@ -353,7 +358,40 @@ fn nothing(reason: &str) -> SessionMergeResult {
     }
 }
 
-/// Snapshots both sides of one repository and merges them against the branch point.
+/// Refuses while any worktree the merge reads from the branch (one per recorded branch point)
+/// has uncommitted changes (tracked edits, staged changes, or untracked files that are not
+/// ignored), naming them: the merge takes the branch's committed state, and work left
+/// uncommitted would silently be left out.
+fn refuse_uncommitted(branch: &Placement) -> Result<(), String> {
+    let mut dirty = Vec::new();
+    let trees = branch.branch_base.iter().filter_map(|base| {
+        branch
+            .worktrees
+            .iter()
+            .find(|tree| tree.folder == base.folder)
+    });
+    for tree in trees {
+        let Some(top) = safe_git::toplevel(Path::new(&tree.path)) else {
+            continue;
+        };
+        let files = merge::uncommitted(&top)?;
+        if !files.is_empty() {
+            dirty.push(format!("in {}: {}", top.display(), files.join(", ")));
+        }
+    }
+    if dirty.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the branch has uncommitted changes ({}); commit them in the branch first, since \
+             only its committed state is merged",
+            dirty.join("; ")
+        ))
+    }
+}
+
+/// Snapshots the source's files and merges them with the branch's committed state against the
+/// branch point.
 fn merge_one(
     base: &BranchBase,
     source_dir: &str,
@@ -370,10 +408,12 @@ fn merge_one(
     }
     merge::require_git(&source_top)?;
     let ours = merge::snapshot(&source_top, index)?;
-    // The branch's files are hashed into the repository's shared object store, so the merge
-    // run in the source's folder sees them.
-    let theirs = merge::snapshot(&branch_top, index)?;
-    let outcome = merge::three_way(&source_top, &base.commit, &ours.commit, &theirs.commit)?;
+    // The branch's committed state, never its working files (which must have nothing
+    // uncommitted, see `refuse_uncommitted`). Its commits are in the repository's shared object
+    // store, so the merge run in the source's folder sees them.
+    let theirs = safe_git::head(&branch_top)
+        .ok_or_else(|| format!("the branch's worktree {branch_dir} has no commit"))?;
+    let outcome = merge::three_way(&source_top, &base.commit, &ours.commit, &theirs)?;
     Ok((source_top, ours.files, outcome))
 }
 
