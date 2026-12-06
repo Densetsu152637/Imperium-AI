@@ -11,4 +11,4 @@ url: string | null,
  * colons), when it serves TLS. The user compares it with the browser's certificate details
  * before accepting the warning.
  */
-fingerprint: string | null, };
+fingerprint?: string, };

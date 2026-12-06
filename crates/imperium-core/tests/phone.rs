@@ -751,10 +751,7 @@ async fn plain_http_to_a_network_bind_is_refused() {
     let mut tcp = tokio::net::TcpStream::connect(address).await.unwrap();
     tokio::io::AsyncWriteExt::write_all(
         &mut tcp,
-        b"POST /pair HTTP/1.1
-Host: 127.0.0.1
-
-",
+        b"POST /pair HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
     )
     .await
     .unwrap();

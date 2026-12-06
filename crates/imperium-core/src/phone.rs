@@ -99,9 +99,22 @@ impl std::fmt::Display for PairRefusal {
 }
 
 /// Whether a request's `Host` names this listener the way a phone does: an IP literal,
-/// `localhost`, or a Tailscale name (`*.ts.net`, as `tailscale serve` forwards it). Any other
+/// `localhost`, this computer's own host name, or a Tailscale name (`*.ts.net`, as `tailscale serve` forwards it). Any other
 /// name is a page in a browser that rebound its own domain to this address (DNS rebinding).
 fn host_allowed(headers: &HeaderMap) -> bool {
+    host_allowed_for(headers, own_host_name())
+}
+
+/// This computer's host name, lowercase, as the certificate names it. A phone on the same
+/// network may reach the listener by it.
+fn own_host_name() -> Option<&'static str> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| certificate_host_name().map(|name| name.to_ascii_lowercase()))
+        .as_deref()
+}
+
+/// [`host_allowed`] with this computer's host name given.
+fn host_allowed_for(headers: &HeaderMap, own_name: Option<&str>) -> bool {
     let Some(host) = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
@@ -127,6 +140,7 @@ fn host_allowed(headers: &HeaderMap) -> bool {
     let name = name.strip_suffix('.').unwrap_or(name);
     name.parse::<std::net::Ipv4Addr>().is_ok()
         || name == "localhost"
+        || own_name.is_some_and(|own| name == own)
         || name
             .strip_suffix(".ts.net")
             .is_some_and(|label| !label.is_empty())
@@ -354,16 +368,19 @@ pub(crate) fn open_tls(dir: PathBuf, address: SocketAddr) -> Result<TlsServer, T
     if !address.ip().is_unspecified() {
         names.push(address.ip().to_string());
     }
-    if let Some(host) = sysinfo::System::host_name()
-        && !host.is_empty()
+    names.extend(certificate_host_name());
+    TlsServer::open(dir, names)
+}
+
+/// This computer's host name, when it is one a certificate can name.
+fn certificate_host_name() -> Option<String> {
+    let host = sysinfo::System::host_name()?;
+    (!host.is_empty()
         && host.len() <= 63
         && host
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
-    {
-        names.push(host);
-    }
-    TlsServer::open(dir, names)
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.'))
+    .then_some(host)
 }
 
 #[derive(Deserialize)]
@@ -537,6 +554,16 @@ mod tests {
             assert!(!host_allowed(&host(value)), "{value}");
         }
         assert!(!host_allowed(&HeaderMap::new()), "no Host at all");
+        // This computer's own host name, with or without a port, in any case.
+        for value in ["Laptop", "laptop:7681", "LAPTOP."] {
+            assert!(host_allowed_for(&host(value), Some("laptop")), "{value}");
+            assert!(!host_allowed_for(&host(value), None), "{value}");
+        }
+        assert!(!host_allowed_for(&host("laptop2"), Some("laptop")));
+        assert!(!host_allowed_for(
+            &host("laptop.attacker.example"),
+            Some("laptop")
+        ));
     }
 
     /// A guess that is none of `live`.

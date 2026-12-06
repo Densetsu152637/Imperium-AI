@@ -11,7 +11,9 @@ pub fn pair(new_certificate: bool) -> anyhow::Result<()> {
     block_on(async {
         let (mut client, _) = connect().await?;
         let result = client
-            .call::<PhonePair>(PhonePairParams { new_certificate })
+            .call::<PhonePair>(PhonePairParams {
+                new_certificate: new_certificate.then_some(true),
+            })
             .await?;
         match (&result.url, &result.fingerprint) {
             (Some(url), Some(fingerprint)) => println!(

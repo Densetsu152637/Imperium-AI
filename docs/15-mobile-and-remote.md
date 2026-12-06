@@ -37,19 +37,31 @@ loopback listener from the phone through something that encrypts, such as
 tailnet only) or an SSH tunnel.
 
 With `phone.allow_lan = true` the listener serves HTTPS and WSS only (TLS 1.2 or 1.3, HTTP/1.1),
-and a plain-HTTP request to it is never answered. Its certificate is self-signed (ECDSA P-256,
-valid for a year, covering `localhost`, the loopback addresses, the bound address and this
-computer's host name) and is kept in `phone-tls/` under the daemon's data folder, with the key
-readable by the user only on Unix (on Windows it relies on the folder's inherited access list).
-It is made again when it is a year old, when the names it covers change, or on request:
-`imperium phone pair --new-certificate` (`phone.pair` with `new_certificate`) replaces it, and
-phones that accepted the old one must accept the new one. A self-signed certificate cannot be
-checked against an authority, so `imperium phone pair` prints its SHA-256 fingerprint (also
-`phone.pair`'s `fingerprint`) next to the code: on the phone, open the certificate details from
-the browser's warning, compare the fingerprint, and accept only if they match. A different
-fingerprint means something else is answering. Whether Safari on iOS keeps a WebSocket working
-after the certificate exception is accepted is not yet checked on a device; if it does not,
-`tailscale serve` is the only supported path on iOS. The pairing code and device token are no
+and a plain-HTTP request to it is never answered. A client that completes the handshake and then
+goes silent, or idles between requests, is dropped after ten seconds, and a connection that has
+not upgraded to WebSocket is closed after five minutes. Its certificate is self-signed (ECDSA
+P-256, valid for a year, covering `localhost`, the loopback addresses, the bound address and this
+computer's host name) and is kept in `phone-tls/` under the daemon's data folder. The key is
+readable by the user only: mode 0600 on Unix, and on Windows a protected access list (nothing
+inherited) with one entry for the current user.
+
+A certificate a phone has accepted is replaced only when it is a year old (or its files do not
+load), or when you ask: `imperium phone pair --new-certificate` (`phone.pair` with
+`new_certificate`) makes a new one, and phones that accepted the old one must accept the new one.
+If this computer's host name or the bind address changes, the old certificate is kept, so phones
+still connect, and the daemon's log warns that it does not name the new address and suggests
+`--new-certificate`. A self-signed certificate cannot be checked against an authority, so
+`imperium phone pair` prints its SHA-256 fingerprint (also `phone.pair`'s `fingerprint`) next to
+the code: on the phone, open the certificate details from the browser's warning, compare the
+fingerprint, and accept only if they match. A different fingerprint means something else is
+answering.
+
+Whether Safari on iOS and Chrome on Android keep a WebSocket working after the certificate
+exception is accepted has not yet been checked on a real device; this stays open. If Safari
+refuses it, `tailscale serve` is the only supported path on iOS. If you bound the listener to a
+Tailscale address with `phone.allow_lan` and relied on the tailnet alone, the listener now serves
+HTTPS with this certificate there too, so the phone shows the warning once; for a certificate the
+phone trusts, bind loopback and use `tailscale serve`. The pairing code and device token are no
 longer visible on the wire, but anyone on the network can still try the code, so the withdrawal
 after a few wrong tries stays. The staged fix continues with a PAKE-authenticated Noise channel
 for the native app.

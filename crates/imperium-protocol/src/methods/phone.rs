@@ -16,7 +16,8 @@ pub struct PhonePairParams {
     /// Replace the phone listener's certificate first (when it serves TLS): phones that accepted
     /// the old one must accept the new one.
     #[serde(default)]
-    pub new_certificate: bool,
+    #[ts(optional)]
+    pub new_certificate: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -28,7 +29,8 @@ pub struct PhonePairResult {
     /// The SHA-256 fingerprint of the listener's certificate (uppercase hex pairs joined by
     /// colons), when it serves TLS. The user compares it with the browser's certificate details
     /// before accepting the warning.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub fingerprint: Option<String>,
 }
 

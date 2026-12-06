@@ -6,12 +6,16 @@
 //! they can compare it with what the browser reports before accepting the certificate warning,
 //! and hands a bound `TcpListener` to [`serve`]. Only HTTP/1.1 over TLS 1.2 or 1.3 is offered
 //! (ALPN `http/1.1`), which is what WebSocket upgrades need; a plain-HTTP client fails the
-//! handshake and is never answered.
+//! handshake and is never answered. A client that goes silent after the handshake, or between
+//! requests, is dropped after [`Limits::header_read_timeout`], and one connection may not stay
+//! at HTTP for longer than [`Limits::connection_lifetime`] (a WebSocket upgrade leaves the HTTP
+//! connection, so a long-lived socket is not cut by it).
 //!
-//! The certificate is ECDSA P-256, valid for a year, regenerated when it is older than
-//! [`MAX_AGE`], when the names it must cover change, when its files do not load, or on request
-//! ([`TlsServer::regenerate`]). The key is written readable by its owner only on Unix; on Windows
-//! it relies on the folder inheriting the user profile's access list.
+//! The certificate is ECDSA P-256, valid for a year. It is made again only when it is older than
+//! [`MAX_AGE`], when its files do not load, or on request ([`TlsServer::regenerate`]); a change
+//! in the names it should cover is reported ([`TlsServer::names_changed`]) but never replaces a
+//! certificate the user has already accepted. The key is readable by its owner only: mode 0600
+//! on Unix, and on Windows a protected DACL with one entry for the current user.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -22,9 +26,9 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use hyper::body::Incoming;
+use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::ServerConfig;
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::pem::PemObject;
@@ -38,10 +42,32 @@ use tower_service::Service;
 /// How long a certificate is kept before a new one is made: a year, less a margin, so the one in
 /// use never lapses (it is valid for 365 days).
 pub const MAX_AGE: Duration = Duration::from_secs(300 * 24 * 60 * 60);
-/// How long a client has to finish the TLS handshake.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Connections served at once; a further one waits to be accepted.
-const MAX_CONNECTIONS: usize = 256;
+
+/// What bounds a connection. [`serve`] uses the defaults.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// How long a client has to finish the TLS handshake.
+    pub handshake_timeout: Duration,
+    /// How long a client has to send a request's headers, counted from the connection's start and
+    /// again after each response: a client that goes silent, or idles on a kept-alive
+    /// connection, is dropped.
+    pub header_read_timeout: Duration,
+    /// How long a connection may stay at HTTP (not upgraded) in all, however busy.
+    pub connection_lifetime: Duration,
+    /// Connections served at once; a further one waits to be accepted.
+    pub max_connections: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            handshake_timeout: Duration::from_secs(10),
+            header_read_timeout: Duration::from_secs(10),
+            connection_lifetime: Duration::from_secs(300),
+            max_connections: 256,
+        }
+    }
+}
 
 const CERT_FILE: &str = "cert.pem";
 const KEY_FILE: &str = "key.pem";
@@ -71,6 +97,7 @@ impl From<TlsError> for std::io::Error {
 pub struct TlsServer {
     dir: PathBuf,
     names: Vec<String>,
+    names_changed: bool,
     current: RwLock<Current>,
 }
 
@@ -90,23 +117,31 @@ impl std::fmt::Debug for TlsServer {
 }
 
 impl TlsServer {
-    /// Opens the certificate under `dir`, making one when there is none, when it is old, when it
-    /// does not cover exactly `names` (host names and IP addresses; `localhost` and the like), or
-    /// when it does not load.
+    /// Opens the certificate under `dir`, making one when there is none, when it is old, or when
+    /// it does not load. `names` (host names and IP addresses, `localhost` and the like) are what
+    /// a new certificate covers; an existing one is kept even when they differ from what it
+    /// covers, and [`TlsServer::names_changed`] says so.
     pub fn open(dir: impl Into<PathBuf>, names: Vec<String>) -> Result<Self, TlsError> {
         let dir = dir.into();
         let mut names = names;
         names.sort();
         names.dedup();
-        let current = match load(&dir, &names) {
-            Some(current) => current,
-            None => generate(&dir, &names)?,
+        let (current, names_changed) = match load(&dir) {
+            Some((current, covered)) => (current, covered != names),
+            None => (generate(&dir, &names)?, false),
         };
         Ok(TlsServer {
             dir,
             names,
+            names_changed,
             current: RwLock::new(current),
         })
+    }
+
+    /// Whether the certificate kept from an earlier run covers other names than the ones this
+    /// server was opened with. It is still served: only [`TlsServer::regenerate`] replaces it.
+    pub fn names_changed(&self) -> bool {
+        self.names_changed
     }
 
     /// The certificate's SHA-256 fingerprint as a browser shows it: uppercase hex pairs joined by
@@ -173,11 +208,9 @@ fn acceptor_for(
     })
 }
 
-/// The certificate on disk, when it covers `names`, is young enough and loads.
-fn load(dir: &Path, names: &[String]) -> Option<Current> {
-    if std::fs::read_to_string(dir.join(NAMES_FILE)).ok()? != names.join("\n") {
-        return None;
-    }
+/// The certificate on disk and the names it was made for, when it is young enough and loads.
+fn load(dir: &Path) -> Option<(Current, Vec<String>)> {
+    let covered = std::fs::read_to_string(dir.join(NAMES_FILE)).ok()?;
     let cert_path = dir.join(CERT_FILE);
     let age = SystemTime::now()
         .duration_since(std::fs::metadata(&cert_path).ok()?.modified().ok()?)
@@ -188,7 +221,8 @@ fn load(dir: &Path, names: &[String]) -> Option<Current> {
     let cert = CertificateDer::from_pem_slice(&std::fs::read(&cert_path).ok()?).ok()?;
     let key = PrivateKeyDer::from_pem_slice(&std::fs::read(dir.join(KEY_FILE)).ok()?).ok()?;
     // A key that does not belong to the certificate is refused here.
-    acceptor_for(cert, key).ok()
+    let current = acceptor_for(cert, key).ok()?;
+    Some((current, covered.lines().map(str::to_string).collect()))
 }
 
 fn generate(dir: &Path, names: &[String]) -> Result<Current, TlsError> {
@@ -237,11 +271,14 @@ fn restrict_folder(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Writes `bytes` to `path` through a sibling file, readable by the owner only on Unix, so the key
-/// is never visible with wider access and a crash never leaves half a key.
+/// Writes `bytes` to `path` through a sibling file with a random name, readable by the owner
+/// only (mode 0600 on Unix; a protected DACL for the current user on Windows, applied while the
+/// file is still empty), so the key is never visible with wider access and a crash never leaves
+/// half a key.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let temporary = path.with_extension("tmp");
-    let _ = std::fs::remove_file(&temporary);
+    let mut suffix = [0u8; 8];
+    getrandom::fill(&mut suffix).map_err(std::io::Error::other)?;
+    let temporary = path.with_extension(format!("{}.tmp", imperium_api::encoding::hex(&suffix)));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -250,19 +287,40 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         options.mode(0o600);
     }
     let mut file = options.open(&temporary)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    let written = (|| {
+        #[cfg(windows)]
+        imperium_ipc::restrict_to_current_user(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
     drop(file);
-    std::fs::rename(&temporary, path)
+    match written.and_then(|()| std::fs::rename(&temporary, path)) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            Err(error)
+        }
+    }
+}
+
+/// Serves `app` over TLS on `listener` with the default [`Limits`]; see [`serve_with`].
+pub async fn serve(listener: TcpListener, tls: Arc<TlsServer>, app: Router) -> std::io::Result<()> {
+    serve_with(listener, tls, app, Limits::default()).await
 }
 
 /// Serves `app` over TLS on `listener` until the task is dropped or the listener fails for good.
 ///
-/// Each connection completes its handshake within ten seconds or is dropped; at most 256 are
-/// served at once. Handlers get [`ConnectInfo<SocketAddr>`] (the peer) and may upgrade to
-/// WebSocket. A client that does not speak TLS never reaches the router.
-pub async fn serve(listener: TcpListener, tls: Arc<TlsServer>, app: Router) -> std::io::Result<()> {
-    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+/// Each connection completes its handshake and sends its request headers within the [`Limits`]
+/// or is dropped, and at most `max_connections` are served at once (a permit is held from accept
+/// until the connection ends or upgrades). Handlers get [`ConnectInfo<SocketAddr>`] (the peer)
+/// and may upgrade to WebSocket. A client that does not speak TLS never reaches the router.
+pub async fn serve_with(
+    listener: TcpListener,
+    tls: Arc<TlsServer>,
+    app: Router,
+    limits: Limits,
+) -> std::io::Result<()> {
+    let permits = Arc::new(Semaphore::new(limits.max_connections));
     loop {
         let permit = Arc::clone(&permits)
             .acquire_owned()
@@ -283,7 +341,7 @@ pub async fn serve(listener: TcpListener, tls: Arc<TlsServer>, app: Router) -> s
         tokio::spawn(async move {
             let _permit = permit;
             let Ok(Ok(stream)) =
-                tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
+                tokio::time::timeout(limits.handshake_timeout, acceptor.accept(stream)).await
             else {
                 return;
             };
@@ -292,10 +350,13 @@ pub async fn serve(listener: TcpListener, tls: Arc<TlsServer>, app: Router) -> s
                 let mut app = app.clone();
                 async move { app.call(request.map(Body::new)).await }
             });
-            // A connection that ends badly is the peer's business.
-            let _ = Builder::new(TokioExecutor::new())
-                .serve_connection_with_upgrades(TokioIo::new(stream), service)
-                .await;
+            let connection = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(limits.header_read_timeout)
+                .serve_connection(TokioIo::new(stream), service)
+                .with_upgrades();
+            // A connection that ends badly or runs out of time is the peer's business.
+            let _ = tokio::time::timeout(limits.connection_lifetime, connection).await;
         });
     }
 }
@@ -418,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn regenerating_or_changing_the_names_makes_a_new_certificate() {
+    fn only_regenerating_makes_a_new_certificate_and_changed_names_are_reported() {
         let dir = tempfile::tempdir().unwrap();
         let tls = TlsServer::open(dir.path().join("tls"), names()).unwrap();
         let before = tls.fingerprint();
@@ -434,12 +495,12 @@ mod tests {
         );
         let mut more = names();
         more.push("192.168.1.20".into());
+        // The certificate the user accepted stays; only the report says the names differ.
         let wider = TlsServer::open(dir.path().join("tls"), more).unwrap();
-        assert_ne!(
-            wider.fingerprint(),
-            after,
-            "a new name needs a new certificate"
-        );
+        assert_eq!(wider.fingerprint(), after);
+        assert!(wider.names_changed());
+        let same = TlsServer::open(dir.path().join("tls"), names()).unwrap();
+        assert!(!same.names_changed());
     }
 
     #[test]
@@ -450,7 +511,7 @@ mod tests {
         std::fs::write(path.join(CERT_FILE), "not a certificate").unwrap();
         let repaired = TlsServer::open(&path, names()).unwrap().fingerprint();
         assert_ne!(before, repaired);
-        // A key from another certificate does not pair with this one.
+        // A key from another certificate does not pair with this one, so it cannot be used.
         let other = tempfile::tempdir().unwrap();
         TlsServer::open(other.path().join("tls"), names()).unwrap();
         std::fs::copy(other.path().join("tls").join(KEY_FILE), path.join(KEY_FILE)).unwrap();
@@ -507,6 +568,70 @@ mod tests {
         let mut reply = String::new();
         stream.read_to_string(&mut reply).await.unwrap();
         reply
+    }
+
+    #[tokio::test]
+    async fn a_client_that_goes_silent_after_the_handshake_is_dropped_and_its_permit_freed() {
+        let dir = tempfile::tempdir().unwrap();
+        let tls = Arc::new(TlsServer::open(dir.path().join("tls"), names()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = Limits {
+            header_read_timeout: Duration::from_millis(300),
+            max_connections: 1,
+            ..Limits::default()
+        };
+        let app = Router::new().route("/ok", get(|| async { "ok" }));
+        tokio::spawn(serve_with(listener, Arc::clone(&tls), app, limits));
+        let config = pinned_client_config(&tls.fingerprint());
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+
+        // Finishes the handshake, then says nothing: it holds the only permit.
+        let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut silent = tokio_rustls::TlsConnector::from(Arc::clone(&config))
+            .connect(name.clone(), tcp)
+            .await
+            .unwrap();
+
+        // A second client queues behind it and is served once the silent one is dropped, well
+        // inside the time the default limits would have taken.
+        let started = std::time::Instant::now();
+        let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut second = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio_rustls::TlsConnector::from(config).connect(name, tcp),
+        )
+        .await
+        .expect("the permit is freed within the timeout")
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        second
+            .write_all(b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        second.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+
+        // The silent client was closed by the daemon.
+        let mut rest = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), silent.read_to_end(&mut rest))
+            .await
+            .expect("the silent connection is closed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_key_has_one_protected_entry_for_the_current_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tls");
+        TlsServer::open(&path, names()).unwrap();
+        let acl = imperium_ipc::file_acl(&path.join(KEY_FILE)).unwrap();
+        let sid = imperium_ipc::current_user_sid().unwrap();
+        assert!(acl.starts_with("D:P"), "protected: {acl}");
+        assert_eq!(acl.matches("(A;").count(), 1, "{acl}");
+        let trustee = acl.trim_end_matches(')').rsplit(';').next().unwrap();
+        assert!(trustee == sid || matches!(trustee, "LA" | "LG"), "{acl}");
     }
 
     #[tokio::test]

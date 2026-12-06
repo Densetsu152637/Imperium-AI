@@ -85,7 +85,7 @@ impl Connection {
         Some(match c.method {
             PhonePair::NAME => call::<PhonePair>(c.params.take(), |params: PhonePairParams| {
                 self.user_only("pair a phone")?;
-                let fingerprint = if params.new_certificate {
+                let fingerprint = if params.new_certificate == Some(true) {
                     self.state
                         .regenerate_phone_certificate()
                         .map_err(|message| ErrorObject::new(codes::INTERNAL_ERROR, message))?
