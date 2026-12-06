@@ -195,8 +195,8 @@ listed; edit them in the file.
 | `memory.session_search_scope` | `environment` | Which sessions an agent's `search_sessions` reaches: `environment` (its own environment, or outside any, its folder) or `all` |
 | `memory.embedding_model` | empty | Model table id or `<endpoint>:<model>` of an embedding model on an OpenAI-compatible endpoint, for search by meaning; empty searches by keyword only |
 | `workflow.enabled` | `true` | Serve workflow packs and project instruction files to agents ([18](18-workflow-contract.md)) |
-| `workflow.packs` | none | Workflow folders, such as a clone of Agent-Custom-Workflow |
-| `workflow.default_pack` | `true` | With no `packs`, use the bundled Agent-Custom-Workflow snapshot |
+| `workflow.packs` | none | Workflow folders, such as a clone of Imperium Doctrine |
+| `workflow.default_pack` | `true` | With no `packs`, use the bundled Imperium Doctrine snapshot |
 | `pack-sources.toml` (own file in the config folder, not a setting) | none | Update sources for policy packs, added with `imperium pack add-source`; read from this file only, never from a project or the environment ([08](08-agent-policy.md#pack-updates)) |
 | `policy.personality` | `marcus_aurelius` | The root agent's personality, by id: `<config>/personalities/<id>.md` wins over a workflow pack's `personalities/<id>.md`, then the bundled one. `none` (or empty) turns it off; an id that is not found falls back to `marcus_aurelius` with a notice in the session. Applies to new sessions without a restart ([personalities](08-agent-policy.md#personalities)) |
 | `policy.voice_strength` | `on` | `on` adds the workflow pack's voice-strength rules (`personalities/voice.md`) to the selected personality, after the frame's warnings-first and plain-deliverables rules, which still win; `off` leaves the personality alone. Nothing is added when no pack has the file, or when the personality is `none`. Subagents never get it. Applies to new sessions without a restart ([voice strength](08-agent-policy.md#personalities)) |
