@@ -200,6 +200,8 @@ mod tests {
         assert!(error.reason.contains("not inside"), "{error}");
     }
 
+    // Unix only: on Windows `/opt/...` is not absolute, so the test would pass for another reason.
+    #[cfg(unix)]
     #[test]
     fn launch_refuses_a_program_that_climbs_out_of_the_root() {
         let profile = Profile::new("/opt/imperium/cas/env", "/opt/imperium/cas/tmp");

@@ -8,7 +8,8 @@
 //! start); `--env NAME` (a variable that must not be visible); `--landlock` (Linux: restrict
 //! `execve` to this program and its ELF loader, the rule the CAS front applies). Outcomes are
 //! `allowed` or `denied`, and `hidden` or `visible` for a variable. `env.names` lists the
-//! variables the probe sees and `landlock` says whether the rule was enforced.
+//! variables the probe sees, `env.PWD` the working folder variable (when set) and `landlock`
+//! says whether the rule was enforced.
 
 #[cfg(not(unix))]
 fn main() {
@@ -50,6 +51,9 @@ mod unix {
             .collect();
         names.sort();
         lines.push(format!("env.names={}", names.join(",")));
+        if let Some(pwd) = std::env::var_os("PWD") {
+            lines.push(format!("env.PWD={}", pwd.to_string_lossy()));
+        }
 
         let mut iter = args.iter();
         while let Some(flag) = iter.next() {

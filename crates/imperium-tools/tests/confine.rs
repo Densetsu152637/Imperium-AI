@@ -275,12 +275,25 @@ fn the_launchers_environment_does_not_reach_the_probe_or_its_child() {
             "hidden"
         );
         let names = value(report, &format!("{prefix}env.names"));
+        // `PWD` is what bubblewrap itself sets for `--chdir /`: allowed on Linux, and only with
+        // that value, so it cannot hide the launcher's own (Seatbelt's `env -i` sets none).
+        let allowed: &[&str] = if cfg!(target_os = "linux") {
+            &["PATH", "LANG", "TMPDIR", "PWD"]
+        } else {
+            &["PATH", "LANG", "TMPDIR"]
+        };
         for name in names.split(',').filter(|name| !name.is_empty()) {
-            // `PWD` is what bubblewrap itself sets for `--chdir`; nothing from the launcher.
             assert!(
-                ["PATH", "LANG", "TMPDIR", "PWD"].contains(&name),
+                allowed.contains(&name),
                 "unexpected variable {name} in {names}"
             );
+        }
+        match report.get(&format!("{prefix}env.PWD")) {
+            Some(pwd) => assert!(
+                cfg!(target_os = "linux") && pwd == "/",
+                "{prefix}env.PWD is {pwd}"
+            ),
+            None => assert!(cfg!(target_os = "macos"), "{prefix}env.PWD is missing"),
         }
         assert!(names.contains("PATH") && names.contains("LANG"), "{names}");
     }
