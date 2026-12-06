@@ -1,4 +1,4 @@
-// What the title bar's Help menu offers, free of React so it can be tested (test/helpMenu.test.ts).
+// What the title bar's Help menu offers, free of React so it can be tested (test/helpMenuItems.test.ts).
 // Each entry reuses something the app already has: the tour, the keyboard settings and About.
 
 export type HelpAction = "tour" | "shortcuts" | "about";

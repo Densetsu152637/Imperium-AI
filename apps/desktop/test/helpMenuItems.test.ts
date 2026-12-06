@@ -1,9 +1,9 @@
-// The title bar's Help menu (src/tour/helpMenu.ts). Run with `pnpm test` (node's test runner).
+// The title bar's Help menu (src/tour/helpMenuItems.ts). Run with `pnpm test` (node's test runner).
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { helpEntries } from "../src/tour/helpMenu.ts";
+import { helpEntries } from "../src/tour/helpMenuItems.ts";
 
 test("the menu offers the tour first, then the shortcuts and About", () => {
   assert.deepEqual(

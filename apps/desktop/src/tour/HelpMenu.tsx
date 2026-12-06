@@ -3,7 +3,7 @@
 import { Info, Keyboard, Route, Settings, type LucideIcon } from "lucide-react";
 
 import { Menu } from "../components/Menu";
-import { helpEntries, type HelpAction } from "./helpMenu";
+import { helpEntries, type HelpAction } from "./helpMenuItems";
 
 const HELP_ICONS: Record<HelpAction, LucideIcon> = { tour: Route, shortcuts: Keyboard, about: Settings };
 

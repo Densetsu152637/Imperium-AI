@@ -1014,7 +1014,7 @@ title at `--fs-lg`; the highlight is a `--radius` ring in `--focus` and the dimm
   are not shown it (they can still start it). Resetting app settings keeps the setting.
 - **Help menu.** The title bar has a *Help* menu (the info icon, before Connectors) with *Take the
   tour*, *Keyboard shortcuts* (Settings → Keyboard) and *About Imperium* (Settings → About); its
-  entries are listed in `tour/helpMenu.ts`.
+  entries are listed in `tour/helpMenuItems.ts`.
 - **Restartable.** *Take the tour* is a command in the palette (keywords: tutorial, help,
   onboarding), an entry of the Help menu and a button in Settings → About; all close the windows
   over the workspace and start from the first step.
