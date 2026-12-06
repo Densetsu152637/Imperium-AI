@@ -461,18 +461,23 @@ delegation family and everything that waits on another agent or a person (`spawn
 `await_tasks`, `steer_agent`, `queue_agent`, `list_agents`, `resume_agent`, `delegate_chunks`,
 `keep_as_knowledge`, `ask_agent`, `list_knowledge_agents`, `ask_user`, `request_clarification`,
 `start_session`); tools that change the agent's own conversation or tool list (`update_plan`,
-`update_state`, `load_skill`, `activate_plugin`, `context_load`); and memory writes
-(`memory_remember`, `memory_edit`, `memory_forget`). A program that names one gets
+`update_state`, `load_skill`, `activate_plugin`, `context_load`); memory writes
+(`memory_remember`, `memory_edit`, `memory_forget`); and installing or removing extensions
+(`install_extension`, `uninstall_extension`). A program that names one gets
 `RuntimeError("<name> cannot be called from a program; call it directly")`; any other name that
 is not one of the agent's tools is a `NameError`.
 
 **Budgets** (all per program; `[harness]`): `script_calls` (40 tool calls, past which the program
 is stopped), `script_suspensions` (200 requests of any kind), `script_approval_wait_secs` (600 s
 in total waiting for the user's approvals: past it the pending request is taken back with a
-`permission_withdrawn` event and denied, a late answer is refused as expired, and every later
-approval the program needs is denied without a request), `script_exec_secs` (10 s of interpreter
-time), `script_wall_secs` (300 s, not counting waits for approvals, and counting the wait for a
-free worker), `script_memory_mb` (256), `script_workers` (8 at once across the daemon),
+`permission_withdrawn` event and denied, a late answer is refused as expired (or, when it was
+already on its way, ignored with a notice), and every later approval the program needs is denied
+without a request; an answer that races the end of the wait never runs the call),
+`script_exec_secs` (10 s of interpreter time), `script_wall_secs` (300 s in all, not counting
+waits for approvals, and counting the wait for a free worker and the time the program's tool
+calls take: a call still running when it runs out is stopped, and the program with it),
+`script_memory_mb` (256), `script_workers` (8 at once across the daemon, fixed with whether the
+worker was found by the first session that uses code mode, until the daemon restarts),
 `script_output_chars` (6,000) and `script_code_chars` (20,000). A stopped session ends the
 program at its next call with the output so far. A program ending for any reason leaves the agent
 able to carry on, and no worker outlives its program.

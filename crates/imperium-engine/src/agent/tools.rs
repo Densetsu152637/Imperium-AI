@@ -550,6 +550,43 @@ impl Agent {
         .await
     }
 
+    /// A program's time for approvals ran out while request `request_id` waited: the request is
+    /// taken back and the call denied.
+    ///
+    /// The user's answer can race the timeout. The answer travels through the session's
+    /// commands to [`crate::session::PermissionBroker`], so either the broker withdraws the
+    /// request first (a later answer is refused as expired, or ignored with a notice) or the
+    /// answer took the request first and may already be in `answer`. The outcome is fail-safe
+    /// both ways: the call is denied, never run on an answer given after the budget ended, and
+    /// in the second case a notice tells the user their answer came too late.
+    fn withdraw_request(
+        &self,
+        request_id: u64,
+        answer: &mut tokio::sync::oneshot::Receiver<PermissionDecision>,
+    ) {
+        if self.shared.broker.cancel(request_id) {
+            self.emit(SessionEvent::PermissionWithdrawn {
+                request_id,
+                reason: "the program waited too long for approval".into(),
+            });
+            return;
+        }
+        // Lost the race: the request was answered as the time ran out.
+        let late = matches!(
+            answer.try_recv(),
+            Ok(PermissionDecision::Allow | PermissionDecision::AllowForSession)
+        );
+        if late {
+            self.emit(SessionEvent::Notice {
+                message: format!(
+                    "Permission request {request_id} was approved just as the program's time \
+                     for approvals (harness.script_approval_wait_secs) ran out; the call was \
+                     denied."
+                ),
+            });
+        }
+    }
+
     /// [`Self::approve_with`], marking the request `user_only` when the daemon's own judgement
     /// says only the user may answer it: the floor covers the call and it installs or removes an
     /// extension, or writes a project's extension files at the path it resolves to. `target` is
@@ -615,19 +652,20 @@ impl Agent {
             .map(|local| local.waiting(&self.model.model, &self.holder()));
         let capped_when_asked = self.workspace.permissions().is_capped();
         let waited = Instant::now();
+        let mut answer = answer;
         // A program's total wait is bounded: past it the request is taken back and denied.
         let decision = match self.program_approval_left() {
-            Some(left) => match tokio::time::timeout(left, answer).await {
-                Ok(answer) => answer.unwrap_or(PermissionDecision::Deny),
-                Err(_) => {
-                    self.shared.broker.cancel(request_id);
-                    self.emit(SessionEvent::PermissionWithdrawn {
-                        request_id,
-                        reason: "the program waited too long for approval".into(),
-                    });
-                    PermissionDecision::Deny
+            Some(left) => {
+                // The program's wall budget leaves this wait out (`script.rs`).
+                self.program_wait_begins();
+                match tokio::time::timeout(left, &mut answer).await {
+                    Ok(answer) => answer.unwrap_or(PermissionDecision::Deny),
+                    Err(_) => {
+                        self.withdraw_request(request_id, &mut answer);
+                        PermissionDecision::Deny
+                    }
                 }
-            },
+            }
             None => answer.await.unwrap_or(PermissionDecision::Deny),
         };
         self.note_program_wait(waited.elapsed());

@@ -10,8 +10,8 @@
 //! Labelling rewrites the security descriptor of everything in the daemon's folders the first
 //! time, so it happens only for code mode: [`enable`] when code mode is on at start or is turned
 //! on, and [`follow_move`] after the working folders move, only once code mode was enabled in this
-//! daemon. A daemon that never uses code mode never labels anything. Nothing calls [`enable`]
-//! until `harness.code_mode` exists.
+//! daemon. A daemon that never uses code mode never labels anything: [`runner`] calls [`enable`]
+//! the first time a session is made with `harness.code_mode` on.
 
 use std::{
     path::{Path, PathBuf},
@@ -40,6 +40,12 @@ pub fn label_targets(paths: &Paths, workspaces_root: &Path) -> Vec<PathBuf> {
 /// The daemon's one launcher of `run_script` programs, built the first time a session needs it:
 /// its worker slots (`harness.script_workers`) are shared by every session. `None` inside means
 /// the worker is not installed, and code mode is unavailable.
+///
+/// It is set once per daemon process: the worker count and whether the worker was found are
+/// fixed by the first session made with code mode on, and stay so until the daemon restarts.
+/// A later change to `harness.script_workers`, or a worker installed after that first session,
+/// takes effect only after a restart. Turning `harness.code_mode` off still takes effect for every
+/// session made after it ([`runner`] checks the mode before it reads the cell).
 static RUNNER: OnceLock<Option<Arc<imperium_script::Launcher>>> = OnceLock::new();
 
 /// The runner a session of a daemon with `harness` settings is given: `None` when code mode is

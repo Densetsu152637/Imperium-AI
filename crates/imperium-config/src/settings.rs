@@ -886,11 +886,13 @@ pub struct HarnessSettings {
     /// Seconds of interpreter time a program may use (time spent waiting on tools is not
     /// counted).
     pub script_exec_secs: u32,
-    /// Seconds a program may run in all, not counting its waits for approvals.
+    /// Seconds a program may run in all, not counting its waits for approvals; the time its
+    /// tool calls take counts, and a call still running when it runs out is stopped.
     pub script_wall_secs: u64,
     /// Memory limit of a program's interpreter, in MiB.
     pub script_memory_mb: u32,
-    /// Programs that run at once across the daemon; others wait for a free worker.
+    /// Programs that run at once across the daemon; others wait for a free worker. Read once,
+    /// when the first session uses code mode: a change takes effect after a daemon restart.
     pub script_workers: u32,
     /// Most characters of a program's printed output that go back to the model.
     pub script_output_chars: u32,

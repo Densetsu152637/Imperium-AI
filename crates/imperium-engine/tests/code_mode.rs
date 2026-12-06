@@ -111,6 +111,8 @@ struct Options {
     no_host_processes: bool,
     /// Changes to the harness settings.
     tweak: fn(&mut HarnessSettings),
+    /// A harness variant's edits of the root's tools (its drops leave the root's tools).
+    edits: imperium_protocol::methods::ToolEdits,
 }
 
 impl Default for Options {
@@ -125,6 +127,7 @@ impl Default for Options {
             hooks: Vec::new(),
             no_host_processes: false,
             tweak: |_| {},
+            edits: Default::default(),
         }
     }
 }
@@ -227,6 +230,7 @@ async fn start(options: Options) -> Setup {
         },
         SessionOptions {
             script: Some(Arc::new(runner.clone()) as Arc<dyn ScriptRunner>),
+            tool_edits: options.edits,
             ..SessionOptions::default()
         },
     )
@@ -610,6 +614,15 @@ async fn plan_mode_refuses_an_inner_write_and_a_locked_profile_leaves_the_shell_
 
 /// A `tool.before` hook on `matcher` that answers with `answer`, and the payloads it received.
 async fn hook(matcher: &str, answer: Value) -> (ConfiguredHook, Arc<Mutex<Vec<Value>>>) {
+    slow_hook(matcher, answer, Duration::ZERO).await
+}
+
+/// [`hook`] that takes `delay` to answer.
+async fn slow_hook(
+    matcher: &str,
+    answer: Value,
+    delay: Duration,
+) -> (ConfiguredHook, Arc<Mutex<Vec<Value>>>) {
     let bodies = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&bodies);
     let app = Router::new().route(
@@ -619,6 +632,7 @@ async fn hook(matcher: &str, answer: Value) -> (ConfiguredHook, Arc<Mutex<Vec<Va
             let answer = answer.clone();
             async move {
                 recorded.lock().unwrap().push(body);
+                tokio::time::sleep(delay).await;
                 axum::Json(answer)
             }
         }),
@@ -920,4 +934,138 @@ async fn a_stalled_program_leaves_the_agent_able_to_make_direct_calls_after_it()
     let done = finished(&events);
     let last = done.last().expect("a result");
     assert!(last.1, "list_agents after a program should run: {done:?}");
+}
+
+#[tokio::test]
+async fn a_program_may_not_install_or_remove_extensions() {
+    let setup = start(Options {
+        root: vec![script_step(), None],
+        runner: Some(FakeRunner::new().script(vec![
+            FakeStep::NameLookup("install_extension".into()),
+            call("install_extension", vec![("name", json!("x"))]),
+            call("uninstall_extension", vec![("name", json!("x"))]),
+            FakeStep::Call(Call {
+                function: "tool".into(),
+                args: vec![MontyObject::string("install_extension")],
+                kwargs: vec![],
+            }),
+        ])),
+        ..Options::default()
+    })
+    .await;
+    let events = run_turn(&setup.session, "go", no_answers).await;
+    let answers = setup.runner.answers();
+    assert_eq!(answers.len(), 4, "{answers:?}");
+    for answer in &answers[1..3] {
+        assert!(
+            error_text(answer).contains("cannot be called from a program; call it directly"),
+            "{answers:?}"
+        );
+    }
+    // `tool` was never looked up, so the call through it is refused either way.
+    assert!(matches!(&answers[3], FakeAnswer::Error(_)), "{answers:?}");
+    assert_eq!(
+        started(&events)
+            .into_iter()
+            .map(|(_, tool, _)| tool)
+            .collect::<Vec<_>>(),
+        ["run_script"]
+    );
+}
+
+#[tokio::test]
+async fn a_tool_that_left_the_agents_tools_is_out_of_a_programs_reach() {
+    // The variant drops write_file from the root's tools: a program can neither look it up
+    // nor call it, by name or through `tool`.
+    let setup = start(Options {
+        root: vec![script_step(), None],
+        edits: imperium_protocol::methods::ToolEdits {
+            drop: vec!["write_file".into()],
+            ..Default::default()
+        },
+        runner: Some(FakeRunner::new().script(vec![
+            FakeStep::NameLookup("write_file".into()),
+            call(
+                "write_file",
+                vec![("path", json!("a.txt")), ("content", json!("x"))],
+            ),
+            FakeStep::NameLookup("tool".into()),
+            FakeStep::Call(Call {
+                function: "tool".into(),
+                args: vec![MontyObject::string("write_file")],
+                kwargs: vec![
+                    (MontyObject::string("path"), MontyObject::string("b.txt")),
+                    (MontyObject::string("content"), MontyObject::string("y")),
+                ],
+            }),
+        ])),
+        ..Options::default()
+    })
+    .await;
+    let events = run_turn(&setup.session, "go", no_answers).await;
+    let answers = setup.runner.answers();
+    assert_eq!(answers.len(), 4, "{answers:?}");
+    assert_eq!(answers[0], FakeAnswer::Name(None));
+    assert!(
+        error_text(&answers[1]).contains("write_file is not a function this program may call"),
+        "{answers:?}"
+    );
+    assert!(
+        error_text(&answers[3]).contains("write_file is not a tool this program may call"),
+        "{answers:?}"
+    );
+    assert!(!setup.project.path().join("a.txt").exists());
+    assert!(!setup.project.path().join("b.txt").exists());
+    assert_eq!(
+        started(&events)
+            .into_iter()
+            .map(|(_, tool, _)| tool)
+            .collect::<Vec<_>>(),
+        ["run_script"]
+    );
+}
+
+#[tokio::test]
+async fn an_inner_call_past_the_wall_budget_is_dropped_and_the_agent_goes_on_directly() {
+    // The inner read waits on a slow hook longer than the program's whole wall budget: it is
+    // stopped there, the program ends, and the agent's next call is a direct one (list_agents,
+    // which a program may not call, runs).
+    let (slow, _) = slow_hook("read_file", json!({}), Duration::from_secs(4)).await;
+    let setup = start(Options {
+        root: vec![script_step(), Some(("list_agents", json!({}))), None],
+        runner: Some(FakeRunner::new().script(vec![
+            call("read_file", vec![("path", json!("a.txt"))]),
+            FakeStep::Print("never\n".into()),
+        ])),
+        hooks: vec![slow],
+        tweak: |harness| harness.script_wall_secs = 1,
+        ..Options::default()
+    })
+    .await;
+    std::fs::write(setup.project.path().join("a.txt"), "a").unwrap();
+    let events = run_turn(&setup.session, "go", no_answers).await;
+    let done = finished(&events);
+    // The inner call is reported finished (failed), then the program, then the direct call.
+    let ids: Vec<&str> = done.iter().map(|(id, _, _)| id.as_str()).collect();
+    assert_eq!(ids, ["call0:1", "call0", "call1"], "{done:?}");
+    assert!(!done[0].1);
+    assert!(done[0].2.contains("ran out of time"), "{}", done[0].2);
+    assert!(!done[1].1);
+    assert!(
+        done[1].2.contains("ran out of time") && done[1].2.contains("while read_file ran"),
+        "{}",
+        done[1].2
+    );
+    assert!(!done[1].2.contains("never"), "{}", done[1].2);
+    assert!(
+        done[2].1,
+        "list_agents after the program should run: {done:?}"
+    );
+    // Its started event has no parent: it is not taken for a call of the program.
+    assert!(
+        started(&events)
+            .iter()
+            .any(|(id, tool, parent)| id == "call1" && tool == "list_agents" && parent.is_none())
+    );
+    assert_eq!(setup.runner.live(), 0);
 }

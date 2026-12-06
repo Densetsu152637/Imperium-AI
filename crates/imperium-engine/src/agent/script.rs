@@ -43,11 +43,14 @@ const MAX_INNER_RESULT: usize = 4 * 1024 * 1024;
 const MAX_DEPTH: usize = 32;
 /// The function a program calls to reach a tool by any name: `tool("name", **arguments)`.
 const TOOL_FUNCTION: &str = "tool";
+/// How often an inner call that is waiting for an approval looks again at the program's wall
+/// deadline (the wait does not count against it, so the deadline moves while it lasts).
+const WAIT_RECHECK: Duration = Duration::from_millis(250);
 
 /// Tools a program may not call: ones that act on the agent's own conversation or tool list,
-/// that wait on people or other agents, that write memory, and the tool itself and the two
-/// loader tools (a program calls tools directly).
-const REFUSED: [&str; 24] = [
+/// that wait on people or other agents, that write memory, that install or remove extensions,
+/// and the tool itself and the two loader tools (a program calls tools directly).
+const REFUSED: [&str; 26] = [
     RUN_SCRIPT,
     TOOL_SEARCH,
     CALL_TOOL,
@@ -72,6 +75,8 @@ const REFUSED: [&str; 24] = [
     "memory_remember",
     "memory_edit",
     "memory_forget",
+    "install_extension",
+    "uninstall_extension",
 ];
 
 /// Whether a program may not call the tool `name`.
@@ -100,9 +105,27 @@ pub(super) struct Program {
     code: String,
     /// What is left of the program's total wait for approvals.
     approval_left: Duration,
-    /// How long the program has waited for approvals (its wall budget leaves that out).
-    approval_waited: Duration,
+    /// How long the program has waited for approvals (its wall budget leaves that out). Shared,
+    /// so an inner call's wall deadline can be read while the call holds the agent.
+    clock: Arc<Mutex<WaitClock>>,
     saved: Saved,
+}
+
+/// A program's time spent waiting for approvals, including a wait under way.
+#[derive(Debug, Default)]
+struct WaitClock {
+    /// The waits that ended.
+    waited: Duration,
+    /// When the wait under way began.
+    since: Option<Instant>,
+}
+
+impl WaitClock {
+    /// The time waited so far, the wait under way included.
+    fn waited(&self) -> Duration {
+        self.waited
+            .saturating_add(self.since.map_or(Duration::ZERO, |since| since.elapsed()))
+    }
 }
 
 #[derive(Deserialize)]
@@ -122,6 +145,8 @@ enum Ended {
     Done(Result<(), ScriptError>),
     Stopped,
     TooManyCalls(usize),
+    /// The wall budget ran out while the program's call of this tool ran; the call was stopped.
+    OutOfTime(String),
 }
 
 impl Agent {
@@ -172,10 +197,21 @@ impl Agent {
             .map(|program| program.approval_left)
     }
 
-    /// Records time the running program spent waiting for an approval.
+    /// The running program starts waiting for an approval: until [`Agent::note_program_wait`]
+    /// its wall deadline moves with the wait.
+    pub(super) fn program_wait_begins(&self) {
+        if let Some(program) = lock(&self.program).as_ref() {
+            lock(&program.clock).since = Some(Instant::now());
+        }
+    }
+
+    /// Records time the running program spent waiting for an approval; the wait has ended.
     pub(super) fn note_program_wait(&self, waited: Duration) {
         if let Some(program) = lock(&self.program).as_mut() {
-            program.approval_waited = program.approval_waited.saturating_add(waited);
+            let mut clock = lock(&program.clock);
+            clock.waited = clock.waited.saturating_add(waited);
+            clock.since = None;
+            drop(clock);
             program.approval_left = program.approval_left.saturating_sub(waited);
         }
     }
@@ -184,7 +220,14 @@ impl Agent {
     fn program_waited(&self) -> Duration {
         lock(&self.program)
             .as_ref()
-            .map_or(Duration::ZERO, |program| program.approval_waited)
+            .map_or(Duration::ZERO, |program| lock(&program.clock).waited())
+    }
+
+    /// The running program's approval clock, to read while one of its calls holds the agent.
+    fn program_clock(&self) -> Option<Arc<Mutex<WaitClock>>> {
+        lock(&self.program)
+            .as_ref()
+            .map(|program| Arc::clone(&program.clock))
     }
 
     /// Marks a hook's payload as one for a call a program made.
@@ -239,15 +282,16 @@ impl Agent {
             parent: parent.to_string(),
             code: code.to_string(),
             approval_left: approvals,
-            approval_waited: Duration::ZERO,
+            clock: Arc::new(Mutex::new(WaitClock::default())),
             saved,
         });
     }
 
     /// Ends the running program, if any: puts the six fields back and clears the program, so
     /// the agent's next direct call is not taken for one a program made. Safe to call at any
-    /// time; a call that starts afresh calls it first ([`Agent::run_tool`]), which covers a
-    /// program whose call was dropped mid-way.
+    /// time; a program whose call was dropped mid-way (its turn was cancelled) is ended by the
+    /// next round of tool calls before anything runs (the turn loop) and by any call that starts
+    /// afresh ([`Agent::run_tool`]).
     pub(super) fn end_program(&self) {
         let Some(program) = lock(&self.program).take() else {
             return;
@@ -402,7 +446,17 @@ impl Agent {
                                     Err(why)
                                 }
                                 Ok(arguments) => {
-                                    let ran = self.run_inner(call, inner, &tool, arguments).await;
+                                    let wall_end = begun + budgets.wall;
+                                    let Some(ran) = self
+                                        .run_inner(call, inner, &tool, arguments, wall_end)
+                                        .await
+                                    else {
+                                        made.push(Made {
+                                            tool: tool.clone(),
+                                            ok: false,
+                                        });
+                                        break Ended::OutOfTime(tool);
+                                    };
                                     made.push(Made {
                                         tool,
                                         ok: ran.is_ok(),
@@ -426,7 +480,9 @@ impl Agent {
         // A program that did not end by itself still has its worker; this kills it and waits.
         match &ended {
             Ended::Done(_) => drop(program),
-            Ended::Stopped | Ended::TooManyCalls(_) => program.finish().await,
+            Ended::Stopped | Ended::TooManyCalls(_) | Ended::OutOfTime(_) => {
+                program.finish().await;
+            }
         }
         assemble(&ended, printed, &made)
     }
@@ -489,14 +545,17 @@ impl Agent {
     }
 
     /// Runs one call of a program as a direct call and returns its text, or its failure as the
-    /// message the program's exception carries.
+    /// message the program's exception carries. The call gets what is left of the program's
+    /// wall budget (`wall_end`, moved on by the program's waits for approvals, which it does not
+    /// count): `None` when it ran out and the call was stopped.
     async fn run_inner(
         &mut self,
         outer: &ToolCall,
         number: usize,
         tool: &str,
         arguments: String,
-    ) -> Result<String, String> {
+        wall_end: Instant,
+    ) -> Option<Result<String, String>> {
         let inner = ToolCall {
             id: format!("{}:{number}", outer.id),
             kind: "function".to_string(),
@@ -505,9 +564,30 @@ impl Agent {
                 arguments: arguments.clone(),
             },
         };
+        let clock = self.program_clock();
         // A program's call re-enters the dispatch that started the program; the future is boxed
         // so the recursion has a finite size.
-        let output = Box::pin(self.run_call(&inner)).await;
+        let ran = within_wall(Box::pin(self.run_call(&inner)), wall_end, clock).await;
+        let Some(output) = ran else {
+            // Dropped mid-way: what the call set for itself is cleared, and it is reported as
+            // finished, so no client is left showing it running.
+            *lock(&self.pending_rewrite) = None;
+            *lock(&self.rewritten_from) = None;
+            *lock(&self.ran_rewritten) = None;
+            self.call_started.store(false, Ordering::SeqCst);
+            self.call_args_failed.store(false, Ordering::SeqCst);
+            self.note_program_call(outer, tool, &arguments, false);
+            self.tool_finished(
+                &inner,
+                tool,
+                false,
+                "error: the program ran out of time (harness.script_wall_secs) while this call \
+                 ran; it was stopped"
+                    .to_string(),
+                None,
+            );
+            return None;
+        };
         let ok = self.last_tool_ok.load(Ordering::SeqCst);
         // The arguments the call ran with, when a hook rewrote them.
         let rewritten = lock(&self.ran_rewritten).take();
@@ -522,6 +602,7 @@ impl Agent {
             output
         };
         let ran_with = rewritten.unwrap_or(arguments);
+        self.note_program_call(outer, tool, &ran_with, ok);
         if ok && let Some(dir) = instructions::touched_dir(&self.workspace, tool, &ran_with) {
             let mut touched = lock(&self.program_touched);
             if !touched.contains(&dir) {
@@ -529,15 +610,69 @@ impl Agent {
             }
         }
         if ok && output.len() > MAX_INNER_RESULT {
-            return Err(format!(
+            return Some(Err(format!(
                 "the result of {tool} is {} bytes; a program takes at most {MAX_INNER_RESULT}",
                 output.len()
-            ));
+            )));
         }
-        if ok {
+        Some(if ok {
             Ok(output)
         } else {
             Err(truncate(&output, ERROR_CHARS))
+        })
+    }
+
+    /// Records a call of the running program with the agent's state, so what it read counts
+    /// as read (knowledge cards); the conversation holds only the program's own call.
+    fn note_program_call(&self, outer: &ToolCall, tool: &str, arguments: &str, ok: bool) {
+        let arguments = serde_json::from_str(arguments).unwrap_or(Value::Null);
+        self.shared.agents.note_program_call(
+            &self.id,
+            crate::agents::ProgramCall {
+                parent: outer.id.clone(),
+                tool: tool.to_string(),
+                arguments,
+                ok,
+            },
+        );
+    }
+}
+
+/// Runs `call` until it ends or the program's wall deadline passes: `wall_end` plus the time
+/// the program has waited for approvals (`clock`), which keeps moving while a wait is under
+/// way, so an inner call that waits for the user is never stopped for it. `None` when the
+/// deadline passed first; the call is dropped. The call is always polled at least once.
+async fn within_wall<F>(
+    mut call: F,
+    wall_end: Instant,
+    clock: Option<Arc<Mutex<WaitClock>>>,
+) -> Option<String>
+where
+    F: std::future::Future<Output = String> + Unpin,
+{
+    // The deadline as it stands, and whether a wait for approval is under way.
+    let deadline = || match &clock {
+        Some(clock) => {
+            let clock = lock(clock);
+            (wall_end + clock.waited(), clock.since.is_some())
+        }
+        None => (wall_end, false),
+    };
+    loop {
+        let (until, waiting) = deadline();
+        let wake = if waiting {
+            Instant::now() + WAIT_RECHECK
+        } else {
+            until
+        };
+        tokio::select! {
+            biased;
+            output = &mut call => return Some(output),
+            () = tokio::time::sleep_until(tokio::time::Instant::from_std(wake)) => {}
+        }
+        let (until, waiting) = deadline();
+        if !waiting && Instant::now() >= until {
+            return None;
         }
     }
 }
@@ -764,6 +899,10 @@ fn assemble(ended: &Ended, printed: Printed, made: &[Made]) -> (bool, String) {
         }
         Ended::TooManyCalls(limit) => parts.push(format!(
             "The program made more than {limit} tool calls (harness.script_calls) and was stopped."
+        )),
+        Ended::OutOfTime(tool) => parts.push(format!(
+            "The program did not finish: it ran out of time (harness.script_wall_secs) while \
+             {tool} ran, and that call was stopped."
         )),
     }
     parts.push(truncate(&summary_line(made), SUMMARY_CHARS));

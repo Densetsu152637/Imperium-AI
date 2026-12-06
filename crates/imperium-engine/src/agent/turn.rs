@@ -314,6 +314,8 @@ impl Agent {
         } else {
             text
         };
+        // A program left behind by a cancelled turn ends before this turn looks at anything.
+        self.end_program();
         let shown = self.shown.take().unwrap_or_else(|| text.clone());
         self.note_user_request(&text);
         let rendered = self.render_attachments(&attachments).await;
@@ -763,6 +765,10 @@ impl Agent {
             // Reads in a row run at the same time (`harness.parallel_reads`), up to the call
             // this index reaches; each call below still goes through `run_tool` in call order.
             let mut ahead_until = 0;
+            // A program whose call was dropped mid-way (a cancelled turn) left its state behind;
+            // it is ended before anything of this round looks at it (`prefetch_reads` asks
+            // whether a program is running).
+            self.end_program();
             for (index, call) in calls.iter().enumerate() {
                 if index >= ahead_until {
                     ahead_until = index + self.prefetch_reads(&calls[index..]).await;

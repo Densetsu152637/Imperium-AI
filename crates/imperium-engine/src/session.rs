@@ -1369,7 +1369,7 @@ async fn run(
                     request_id,
                     decision,
                 }) => {
-                    shared.broker.resolve(request_id, decision);
+                    respond(&shared, request_id, decision);
                     continue;
                 }
                 // Between turns: the switch applies from the next one, which loads the model
@@ -1576,6 +1576,23 @@ async fn run(
     }
 }
 
+/// Passes the user's answer to a permission request on. An answer to a request that was taken
+/// back (a program waited too long for it) is ignored, and a notice says so: the call was
+/// already denied.
+fn respond(shared: &Shared, request_id: u64, decision: PermissionDecision) {
+    if shared.broker.resolve(request_id, decision) == Resolved::Late {
+        shared.emitter.emit(
+            ROOT_AGENT,
+            SessionEvent::Notice {
+                message: format!(
+                    "Permission request {request_id} was answered after it was withdrawn; the \
+                     answer was ignored and the call stays denied."
+                ),
+            },
+        );
+    }
+}
+
 /// Answers one command that arrives while the session is busy (before a turn or during one).
 /// Returns whether the session must end (every handle is gone and it is stopped).
 fn serve_busy(
@@ -1588,7 +1605,7 @@ fn serve_busy(
         Some(Command::Respond {
             request_id,
             decision,
-        }) => shared.broker.resolve(request_id, decision),
+        }) => respond(shared, request_id, decision),
         Some(Command::Answer {
             request_id,
             answers,
@@ -1681,7 +1698,7 @@ async fn run_bridged_calls(
                     }
                     command = commands.recv(), if open => match command {
                         Some(Command::Respond { request_id, decision }) => {
-                            shared.broker.resolve(request_id, decision);
+                            respond(shared, request_id, decision);
                         }
                         Some(Command::Answer { request_id, answers }) => {
                             shared.questions.resolve(request_id, answers);
@@ -1759,7 +1776,7 @@ async fn wait_for_model(
             Command::Respond {
                 request_id,
                 decision,
-            } => shared.broker.resolve(request_id, decision),
+            } => respond(shared, request_id, decision),
             Command::Answer {
                 request_id,
                 answers,
@@ -1978,8 +1995,24 @@ pub(crate) struct PermissionBroker {
     next_id: AtomicU64,
     denying: AtomicBool,
     pending: Mutex<HashMap<u64, oneshot::Sender<PermissionDecision>>>,
-    /// Requests taken back unanswered ([`PermissionBroker::cancel`]): an answer to one is expired.
-    withdrawn: Mutex<HashSet<u64>>,
+    /// The latest requests taken back unanswered ([`PermissionBroker::cancel`]), oldest first and
+    /// at most [`WITHDRAWN_KEPT`]: an answer to one is expired.
+    withdrawn: Mutex<std::collections::VecDeque<u64>>,
+}
+
+/// How many withdrawn requests the broker remembers, to refuse a late answer as expired. An
+/// answer to an older one finds no pending request and is ignored all the same.
+const WITHDRAWN_KEPT: usize = 64;
+
+/// What became of an answer to a permission request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Resolved {
+    /// The request was pending and gets the answer.
+    Answered,
+    /// The request had been withdrawn: the answer came too late and is ignored.
+    Late,
+    /// No such request is pending (already answered, or never made).
+    Unknown,
 }
 
 impl PermissionBroker {
@@ -1996,21 +2029,38 @@ impl PermissionBroker {
         (id, receiver)
     }
 
-    fn resolve(&self, id: u64, decision: PermissionDecision) {
+    fn resolve(&self, id: u64, decision: PermissionDecision) -> Resolved {
         if let Some(answer) = lock(&self.pending).remove(&id) {
             let _ = answer.send(decision);
+            return Resolved::Answered;
+        }
+        if self.expired(id) {
+            Resolved::Late
+        } else {
+            Resolved::Unknown
         }
     }
 
     /// Takes a pending request back without an answer (a program waited too long for it); an
-    /// answer that arrives later is ignored and [`PermissionBroker::expired`] says so.
-    pub(crate) fn cancel(&self, id: u64) {
-        if lock(&self.pending).remove(&id).is_some() {
-            lock(&self.withdrawn).insert(id);
+    /// answer that arrives later is ignored and [`PermissionBroker::expired`] says so. Returns
+    /// false when the request was no longer pending: an answer took it first (the caller still
+    /// denies, see `Agent::withdraw_request`).
+    pub(crate) fn cancel(&self, id: u64) -> bool {
+        // Both locks are held together, so `expired` never misses a request that has left
+        // `pending` but is not yet in `withdrawn`.
+        let mut pending = lock(&self.pending);
+        if pending.remove(&id).is_none() {
+            return false;
         }
+        let mut withdrawn = lock(&self.withdrawn);
+        withdrawn.push_back(id);
+        while withdrawn.len() > WITHDRAWN_KEPT {
+            withdrawn.pop_front();
+        }
+        true
     }
 
-    /// Whether the request was taken back unanswered.
+    /// Whether the request was taken back unanswered (among the latest [`WITHDRAWN_KEPT`]).
     pub(crate) fn expired(&self, id: u64) -> bool {
         lock(&self.withdrawn).contains(&id)
     }
@@ -2481,5 +2531,44 @@ mod tests {
         // Another agent's old compaction leaves this one's skills.
         let (other, _) = replay_extensions(&[skill("root"), compacted("t1", false)]);
         assert_eq!(other.len(), 1);
+    }
+
+    #[test]
+    fn a_withdrawn_request_refuses_a_late_answer_and_only_the_latest_are_remembered() {
+        let broker = PermissionBroker::default();
+        // Withdrawn before the answer: the answer is late, the request expired.
+        let (first, mut answer) = broker.request();
+        assert!(broker.cancel(first));
+        assert!(broker.expired(first));
+        assert_eq!(
+            broker.resolve(first, PermissionDecision::Allow),
+            Resolved::Late
+        );
+        assert!(
+            answer.try_recv().is_err(),
+            "a withdrawn request gets no answer"
+        );
+        // Answered before the withdrawal: the withdrawal finds nothing and says so, and the
+        // answer is in the receiver (the agent denies the call anyway).
+        let (second, mut answer) = broker.request();
+        assert_eq!(
+            broker.resolve(second, PermissionDecision::Allow),
+            Resolved::Answered
+        );
+        assert!(!broker.cancel(second));
+        assert!(!broker.expired(second));
+        assert_eq!(answer.try_recv(), Ok(PermissionDecision::Allow));
+        // An answer to a request nobody made is neither.
+        assert_eq!(
+            broker.resolve(9_999, PermissionDecision::Deny),
+            Resolved::Unknown
+        );
+        // Only the latest withdrawals are kept.
+        for _ in 0..WITHDRAWN_KEPT {
+            let (id, _answer) = broker.request();
+            assert!(broker.cancel(id));
+        }
+        assert!(!broker.expired(first));
+        assert_eq!(lock(&broker.withdrawn).len(), WITHDRAWN_KEPT);
     }
 }
