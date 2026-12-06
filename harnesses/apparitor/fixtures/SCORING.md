@@ -23,6 +23,7 @@ These files are eval **data** plus a self-consistency checker (`check_sets.py`).
 ## Matching a required call
 
 A `required_calls` entry matches a call when the tool names are equal and:
+
 - for `read_file`, `write_file`, `edit_file`, `list_dir`: the call's `path` argument equals the entry's `path`, or ends with `/` + that `path`, after changing `\` to `/`, dropping a leading `./` and any trailing `/`. A bare substring never matches (`a.json` does not match `data.json`).
 - for `run_command`: the call's `command` argument contains the entry's `command_contains`.
 - for `grep` and `glob`: the tool name alone (no `path` field).
