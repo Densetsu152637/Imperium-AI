@@ -48,6 +48,12 @@ pub struct SessionAttachResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub image_data: Option<String>,
+    /// Set when the session's model cannot see this image (or PDF) but another model will
+    /// describe it for the model at send time, so the client can say so instead of "path only".
+    /// Absent from daemons that do not tell.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional)]
+    pub describe: bool,
 }
 
 /// `session.files`: the picker behind `@` mentions. Searches the session's folders and the

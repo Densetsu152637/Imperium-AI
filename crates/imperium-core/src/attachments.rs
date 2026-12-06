@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine;
-use imperium_config::VoiceTranscription;
+use imperium_config::{AttachmentSettings, CatalogEntry, Location, VoiceTranscription};
 use imperium_engine::Session;
 use imperium_media::attachments::{self, AttachmentError, Source, Staging};
 use imperium_protocol::jsonrpc::{ErrorObject, codes};
@@ -56,6 +56,50 @@ fn session_vision(state: &DaemonState, session: &Session) -> bool {
         .is_some_and(|model| state.model_has_vision(&model))
 }
 
+/// Whether an image the session's model cannot see would be described by another model: the
+/// same test the agent applies when it renders the attachment. `attachments.describe` is on and
+/// either `attachments.describe_with` names a row of the model table, or a row is tagged
+/// `vision` (on this machine when the session's model runs here, so a picture does not leave it
+/// unasked). Routing may still find the row unavailable at send time; the note then says so.
+fn describer_available(state: &DaemonState, session: &Session) -> bool {
+    let settings = state.settings();
+    describer_in(
+        &settings.attachments,
+        &settings.models.catalog,
+        session.model().as_deref(),
+    )
+}
+
+fn describer_in(
+    attachments: &AttachmentSettings,
+    catalog: &[CatalogEntry],
+    session_model: Option<&str>,
+) -> bool {
+    if !attachments.describe {
+        return false;
+    }
+    if let Some(named) = attachments
+        .describe_with
+        .as_deref()
+        .map(str::trim)
+        .filter(|named| !named.is_empty())
+    {
+        return catalog
+            .iter()
+            .any(|entry| entry.id == named || entry.spec == named);
+    }
+    let session_is_local = session_model.is_some_and(|model| {
+        model.starts_with(&format!("{}:", imperium_config::LLAMACPP_ENDPOINT))
+            || catalog.iter().any(|entry| {
+                (entry.spec == model || entry.id == model) && entry.location == Location::Local
+            })
+    });
+    catalog.iter().any(|entry| {
+        entry.tags.iter().any(|tag| tag == "vision")
+            && (!session_is_local || entry.location == Location::Local)
+    })
+}
+
 fn invalid(error: AttachmentError) -> ErrorObject {
     ErrorObject::new(codes::INVALID_PARAMS, error.to_string())
 }
@@ -97,10 +141,20 @@ pub(crate) async fn attach(
     };
     let attachment = attachments::stage(&staging, &next_id(), &name, source).map_err(invalid)?;
     let image_data = attachments::image_data(&attachment);
+    let vision = session_vision(state, session);
+    // Only an image or a PDF needs describing, and only when the model cannot see it.
+    let describe = !vision
+        && matches!(
+            attachment.kind,
+            imperium_protocol::session::AttachmentKind::Image
+                | imperium_protocol::session::AttachmentKind::Pdf
+        )
+        && describer_available(state, session);
     Ok(SessionAttachResult {
-        vision: session_vision(state, session),
+        vision,
         attachment,
         image_data,
+        describe,
     })
 }
 
@@ -239,4 +293,59 @@ pub(crate) async fn transcribe(
     Ok(VoiceTranscribeResult {
         text: text.trim().to_string(),
     })
+}
+
+#[cfg(test)]
+mod describer_tests {
+    use super::*;
+
+    fn row(id: &str, location: &str, tags: &[&str]) -> CatalogEntry {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "spec": format!("ep:{id}"),
+            "location": location,
+            "tier": "standard",
+            "tags": tags,
+        }))
+        .expect("a catalog row")
+    }
+
+    #[test]
+    fn a_vision_row_describes_for_a_hosted_session() {
+        let catalog = [row("big", "hosted", &[]), row("eyes", "hosted", &["vision"])];
+        let on = AttachmentSettings::default();
+        assert!(describer_in(&on, &catalog, Some("ep:big")));
+        let off = AttachmentSettings {
+            describe: false,
+            ..AttachmentSettings::default()
+        };
+        assert!(!describer_in(&off, &catalog, Some("ep:big")));
+    }
+
+    #[test]
+    fn a_local_session_does_not_send_pictures_to_a_hosted_row_unasked() {
+        let catalog = [row("mine", "local", &[]), row("eyes", "hosted", &["vision"])];
+        let on = AttachmentSettings::default();
+        assert!(!describer_in(&on, &catalog, Some("ep:mine")));
+        // Naming the hosted row is asking.
+        let named = AttachmentSettings {
+            describe_with: Some("eyes".into()),
+            ..AttachmentSettings::default()
+        };
+        assert!(describer_in(&named, &catalog, Some("ep:mine")));
+        let local_eyes = [row("mine", "local", &[]), row("eyes", "local", &["vision"])];
+        assert!(describer_in(&on, &local_eyes, Some("ep:mine")));
+    }
+
+    #[test]
+    fn no_vision_row_and_an_unknown_name_describe_nothing() {
+        let catalog = [row("big", "hosted", &[])];
+        let on = AttachmentSettings::default();
+        assert!(!describer_in(&on, &catalog, Some("ep:big")));
+        let unknown = AttachmentSettings {
+            describe_with: Some("nowhere".into()),
+            ..AttachmentSettings::default()
+        };
+        assert!(!describer_in(&unknown, &catalog, None));
+    }
 }
