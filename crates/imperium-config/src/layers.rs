@@ -375,7 +375,8 @@ const SPAWNED_MARK: &str = "IMPERIUM_SPAWNED_BY_DAEMON";
 /// (`imperium_policy::settings::user_only`), each one named in `warnings`: an agent could
 /// otherwise start the daemon with `IMPERIUM_PERMISSIONS__MODE=full` or
 /// `IMPERIUM_DAEMON__SERVER=true` and widen what it may do. `limits.*` and `hardware.ram_mb` stay,
-/// since [`narrow_limits`] lets a variable only lower them.
+/// since [`narrow_limits`] lets a variable only lower them. Best effort: the mark is read from
+/// the environment, which an agent's command can unset first; no process ancestry is checked.
 fn without_user_only_variables(variables: Vec<Layer>, warnings: &mut Vec<String>) -> Vec<Layer> {
     variables
         .into_iter()

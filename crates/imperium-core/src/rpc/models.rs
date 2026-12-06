@@ -128,12 +128,12 @@ impl Connection {
                 self.user_only_setting_gate("change models.default")?;
                 crate::onboarding::use_model(&self.state, params)
             }),
-            // Adding an endpoint that becomes the default writes `models.default` too.
+            // Adding an endpoint writes the user's settings whether or not it becomes the
+            // default (`models.default`): an endpoint of the same name has its `base_url` and its
+            // `<id>-api-key` secret replaced, which would send the user's work and key elsewhere.
             ModelAddEndpoint::NAME => {
                 call::<ModelAddEndpoint>(c.params.take(), |params: ModelAddEndpointParams| {
-                    if params.make_default {
-                        self.user_only_setting_gate("change models.default")?;
-                    }
+                    self.user_only_setting_gate("add or change a model endpoint")?;
                     crate::onboarding::add_endpoint(&self.state, params)
                 })
             }

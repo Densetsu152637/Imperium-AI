@@ -2327,7 +2327,8 @@ mod tests {
             error_code(&connection.handle_text(&endpoint(8, true))),
             Some(codes::USER_ONLY_SETTING)
         );
-        assert_ne!(
+        // Not the default, it still replaces an endpoint of the same name and its key.
+        assert_eq!(
             error_code(&connection.handle_text(&endpoint(9, false))),
             Some(codes::USER_ONLY_SETTING)
         );

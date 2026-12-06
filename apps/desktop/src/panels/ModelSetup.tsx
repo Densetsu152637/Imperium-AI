@@ -161,8 +161,8 @@ function EndpointForm({ client, onAdded }: { client: DaemonClient; onAdded: (res
     setBusy(true);
     setError(null);
     try {
-      // Making it the default changes `models.default`, the user's own setting: the app's own
-      // connection.
+      // An endpoint (its URL and key, and maybe `models.default`) is the user's own to change:
+      // the app's own connection.
       const result = await callAsUser<ModelAddEndpointResult>(client, "models.add_endpoint", {
         id: id.trim(),
         base_url: baseUrl.trim(),

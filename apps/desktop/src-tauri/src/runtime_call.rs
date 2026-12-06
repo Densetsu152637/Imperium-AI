@@ -31,8 +31,8 @@
 //!   (`models.set_config`: hidden and switched-off models, a row's settings), and moving the
 //!   working folders (`workspaces.move`);
 //! - the model choices that write `models.default` or `models.folders`: `models.use`,
-//!   `models.add_folder`, `models.remove_folder`, and `models.add_endpoint` (which can make the
-//!   new endpoint's model the default);
+//!   `models.add_folder`, `models.remove_folder`, and `models.add_endpoint` (an endpoint's URL and
+//!   key, and maybe the default);
 //! - `config.set` of every setting that is not one an agent may set ([`AGENT_SETTABLE`]): the
 //!   phone, API, terminal and runtime settings, the ones that widen what agents may do, where
 //!   files are kept, which model runs, and any setting added later, and of no other key.

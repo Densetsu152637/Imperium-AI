@@ -1287,8 +1287,8 @@ the class nor that list.
 - **The same settings by other names:** `workspaces.move` (which is `config.set` of
   `workspaces.root`) and `models.set_config` (saved model settings: hidden and switched-off
   models, a row's endpoint, context and launch settings), `models.use`, `models.add_folder`,
-  `models.remove_folder` and a `models.add_endpoint` that makes its model the default (they
-  write `models.default` or `models.folders`) take the same gate and answer `-32013`;
+  `models.remove_folder` and `models.add_endpoint` (they write `models.default`,
+  `models.folders` or an endpoint's `base_url` and key) take the same gate and answer `-32013`;
   a `models.set_config` dry run saves nothing and stays open. **Model cards are the exception:**
   an agent writes what a model is good at with its `set_model_card` tool, which asks as the
   rules say, is recorded, and is undone with `config.undo`; it does not go through
@@ -1303,7 +1303,11 @@ the class nor that list.
   mark (`IMPERIUM_SPAWNED_BY_DAEMON`) and so whatever `IMPERIUM_*` variables the agent set. Such a
   process ignores a variable for a `user_only` key (`IMPERIUM_PERMISSIONS__MODE`,
   `IMPERIUM_DAEMON__SERVER`, ...) and names it among the configuration warnings; variables for
-  the agents' settings, and the caps a variable can only lower, still apply.
+  the agents' settings, and the caps a variable can only lower, still apply. **Best effort:** the
+  filter reads the mark from the process's own environment, so an agent that unsets
+  `IMPERIUM_SPAWNED_BY_DAEMON` before starting the daemon is not caught (it checks no process
+  ancestry, unlike the daemon's caller check); the `os` isolation tier, which keeps agents'
+  commands from starting a daemon of the user's with the user's configuration, is the boundary.
 - **An agent's shell:** the floor refuses (it does not ask, in any mode, `bypassPermissions`
   included) an `imperium config set|unset` of a key of the class, and asks every time for the
   same of any other key. It reads the line as the rest of the floor does (quotes and escapes

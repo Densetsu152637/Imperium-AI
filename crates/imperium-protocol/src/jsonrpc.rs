@@ -163,7 +163,7 @@ pub mod codes {
     /// `user_only` class), from a caller that is not the user's own process: an MCP bridge, a
     /// harness client, an agent's command, a phone or a client over TCP; also `workspaces.move`,
     /// a `models.set_config` that saves, `models.use`, `models.add_folder`,
-    /// `models.remove_folder` and a defaulting `models.add_endpoint`, which change such settings
+    /// `models.remove_folder` and `models.add_endpoint`, which change such settings
     /// by other names.
     /// `-32011` and `-32012` are kept for other changes.
     pub const USER_ONLY_SETTING: i32 = -32013;
