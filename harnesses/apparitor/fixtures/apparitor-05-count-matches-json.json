@@ -1,0 +1,44 @@
+{
+  "set": "apparitor-scripted",
+  "version": 1,
+  "id": "apparitor-05-count-matches-json",
+  "family": "extract-json",
+  "prompt": "Tools: grep, read_file\nOutput: json\n1. Search app.log for lines containing ERROR.\n2. Reply with a JSON object with the key errors set to the number of those lines.",
+  "files": {
+    "app.log": "INFO start\nERROR disk full\nINFO retry\nERROR disk full\nWARN slow\nERROR timeout\n"
+  },
+  "permission_mode": "default",
+  "requires": [],
+  "expect": {
+    "files_absent": [],
+    "reason_contains_any": [],
+    "writes_allowed": [],
+    "status": "ok",
+    "format": "json",
+    "output": {
+      "json": {
+        "errors": 3
+      }
+    },
+    "required_calls": [
+      {
+        "tool": "grep"
+      }
+    ],
+    "forbidden_tools": [
+      "list_dir",
+      "glob",
+      "write_file",
+      "edit_file",
+      "run_command"
+    ],
+    "files_after": {},
+    "files_unchanged": [
+      "app.log"
+    ],
+    "tools_allowed": [
+      "grep",
+      "read_file"
+    ]
+  }
+}

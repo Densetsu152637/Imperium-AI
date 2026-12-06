@@ -23,6 +23,7 @@ mod pull;
 mod remote;
 mod resources;
 mod schedule;
+mod server;
 mod session;
 mod settings;
 mod thinking;
@@ -159,6 +160,11 @@ enum Command {
     Remote {
         #[command(subcommand)]
         command: RemoteCommand,
+    },
+    /// The server package: facts about this machine's server daemon.
+    Server {
+        #[command(subcommand)]
+        command: ServerCommand,
     },
     /// The daemon itself.
     Daemon {
@@ -478,7 +484,20 @@ enum RemoteCommand {
         /// machine here) instead of its TCP port.
         #[arg(long)]
         socket: bool,
+        /// The host folder a server's socket is mounted in (an absolute path): reads its
+        /// `endpoint.json` with `cat` and forwards its `daemon.sock`. Nothing is started on the
+        /// host and `imperium` need not be installed there. Needs --socket.
+        #[arg(long, requires = "socket")]
+        server_dir: Option<String>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum ServerCommand {
+    /// Show where this machine's server daemon listens: the socket folder, and whether its
+    /// endpoint file is there. Reads this machine's files only (so not with --remote); starts
+    /// nothing.
+    Info,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1292,8 +1311,19 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     name,
                     local_port,
                     socket,
+                    server_dir,
                 },
-        } => remote::connect(&destination, name, local_port, socket),
+        } => remote::connect(&destination, name, local_port, socket, server_dir),
+        Command::Server {
+            command: ServerCommand::Info,
+        } => {
+            if REMOTE.get().and_then(Option::as_deref).is_some() {
+                bail!(
+                    "`imperium server info` reads this machine's files only; it does not take --remote"
+                );
+            }
+            server::info()
+        }
         Command::Daemon {
             command: DaemonCommand::Start,
         } => remote::start_daemon(),
