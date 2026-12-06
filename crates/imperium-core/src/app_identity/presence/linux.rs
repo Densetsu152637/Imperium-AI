@@ -4,6 +4,10 @@
 //! install the action file under `/usr/share/polkit-1/actions`; the session's polkit
 //! authentication agent draws the prompt.
 //!
+//! Trusting a mod to run in the app's own window has its own action, `org.imperium.mods.trust`
+//! ([`TRUST_ACTION`], also `auth_self` with no `_keep`, packaged beside the first). It is asked
+//! the same way, and an unregistered action is Unavailable, which for mod trust grants nothing.
+//!
 //! No details go with the request: polkit (0.121 and later) refuses `CheckAuthorization` details
 //! from a caller that is not root or the action's owner, so the prompt cannot name the plugin; the
 //! app's dialog, shown just before, does.
@@ -28,6 +32,9 @@ use super::Presence;
 
 /// The polkit action the package installs.
 pub(crate) const ACTION: &str = "org.imperium.plugins.approve";
+/// The polkit action for trusting a mod to run in the app's own window (`auth_self`, no `_keep`).
+/// Not registered (an AppImage, a source build) is [`Presence::Unavailable`], which grants nothing.
+pub(crate) const TRUST_ACTION: &str = "org.imperium.mods.trust";
 const POLKIT: &str = "org.freedesktop.PolicyKit1";
 const AUTHORITY_PATH: &str = "/org/freedesktop/PolicyKit1/Authority";
 const AUTHORITY: &str = "org.freedesktop.PolicyKit1.Authority";
@@ -55,6 +62,12 @@ type AuthorizationResult = (bool, bool, HashMap<String, String>);
 pub(super) fn check(plugin: &str, timeout: Duration) -> Presence {
     tracing::info!("asking polkit to authenticate the user before approving {plugin}");
     check_action(ACTION, timeout)
+}
+
+/// Asks polkit to authenticate the user for [`TRUST_ACTION`] before `what` is trusted.
+pub(super) fn check_trust(what: &str, timeout: Duration) -> Presence {
+    tracing::info!("asking polkit to authenticate the user before trusting {what}");
+    check_action(TRUST_ACTION, timeout)
 }
 
 fn check_action(action: &str, timeout: Duration) -> Presence {
