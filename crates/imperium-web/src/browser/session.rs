@@ -947,7 +947,9 @@ impl Browser {
             let shadow = page_model::has_shadow_roots(&snapshot);
             let slots_after = if shadow { self.slot_map().await } else { None };
             if self.loader().await? != before {
+                // Nothing read of the old document may be returned for the new one.
                 slots_before = None;
+                last = None;
                 continue;
             }
             let nodes = tree["nodes"].as_array().cloned().unwrap_or_default();

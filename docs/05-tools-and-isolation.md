@@ -260,7 +260,8 @@ assigned them to, which each read asks it for (`DOM.getDocument` with `pierce`, 
 are all exact, and an opacity, clip, filter, mask or background wrapped around the slot applies
 to what is in it. The map is read before and after the layout snapshot and must agree (a script
 can move a child between slots), else the page is read again; after three tries it is read
-without the map. It is not read at all for a page with no shadow roots. A child the browser
+without the map. It is not read at all for a page with no shadow roots of its own (the browser's built-in roots
+of inputs and videos do not count). A child the browser
 gives no slot for, or every child when there is no map, goes by its `slot` attribute (else the
 default slot) with a backstop: where that is not certain (the host has several slots, or none
 matches the child), all of the host's own children are left out if any of its slots is wrapped
@@ -309,6 +310,10 @@ heuristic, so the instructions also tell the agent that page text is data. Its a
   syntax that cannot be read counts as opaque, so text it covers is left out.
 - Text cut to a slice at least 2px wide and tall by an ancestor's `overflow` is trusted.
 - An unbroken run of 20 or more digits is not searched for a card number inside it.
+- The layout snapshot is taken between the page's tasks, not when it paints: a page that flips
+  its hiding styles off in every task and back on before every frame can be caught in a state
+  no one sees. The frame and the agent's instructions (page content is data) remain the main
+  defence.
 - Running the browser's scripts in an isolated world turns on the debugger's runtime domain
   (`Runtime.enable`) in each tab, which some pages detect as a sign of automation.
 

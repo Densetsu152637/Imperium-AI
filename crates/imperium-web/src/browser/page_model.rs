@@ -560,14 +560,42 @@ struct Dom {
     assigned: Option<HashMap<usize, usize>>,
 }
 
-/// Whether a layout snapshot's page has shadow roots (fragments, node type 11), so that which
-/// slot each host's child is drawn in matters.
+/// Whether a layout snapshot's page has shadow roots of its own (fragments, node type 11, that
+/// are not the browser's built-in `user-agent` roots of inputs, videos and the like), so that
+/// which slot each host's child is drawn in matters.
 pub(crate) fn has_shadow_roots(snapshot: &Value) -> bool {
-    snapshot["documents"]
+    let Some(document) = snapshot["documents"]
         .as_array()
         .and_then(|documents| documents.first())
-        .and_then(|document| document["nodes"]["nodeType"].as_array())
-        .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_i64() == Some(11)))
+    else {
+        return false;
+    };
+    let nodes = &document["nodes"];
+    let Some(kinds) = nodes["nodeType"].as_array() else {
+        return false;
+    };
+    let strings = snapshot["strings"].as_array();
+    let rare = &nodes["shadowRootType"];
+    let types: HashMap<u64, &str> = rare["index"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .zip(rare["value"].as_array().into_iter().flatten())
+        .filter_map(|(index, value)| {
+            let name = strings?
+                .get(usize::try_from(value.as_u64()?).ok()?)?
+                .as_str()?;
+            Some((index.as_u64()?, name))
+        })
+        .collect();
+    kinds.iter().enumerate().any(|(index, kind)| {
+        kind.as_i64() == Some(11)
+            // A root the snapshot gives no type for counts, so as not to skip a real one.
+            && u64::try_from(index)
+                .ok()
+                .and_then(|index| types.get(&index))
+                .is_none_or(|kind| *kind != "user-agent")
+    })
 }
 
 /// Each slotted node's backend id with the backend id of the slot it is assigned to, from a
@@ -3278,6 +3306,20 @@ mod tests {
     fn without_the_browsers_slot_map_an_uncertain_nested_slot_is_taken_as_hidden() {
         let snapshot = nested_hosts();
         assert!(has_shadow_roots(&snapshot));
+        // Only the browser's own roots (an input's, a video's): no slot reads needed.
+        let mut built_in = snapshot.clone();
+        let strings = built_in["strings"].as_array_mut().unwrap();
+        strings.push(json!("user-agent"));
+        let user_agent = strings.len() - 1;
+        built_in["documents"][0]["nodes"]["shadowRootType"] =
+            json!({"index": [4, 9], "value": [user_agent, user_agent]});
+        assert!(!has_shadow_roots(&built_in));
+        built_in["documents"][0]["nodes"]["shadowRootType"] =
+            json!({"index": [4], "value": [user_agent]});
+        assert!(
+            has_shadow_roots(&built_in),
+            "node 9 is an open root of the page's own"
+        );
         let dom = Dom::from_snapshot(&snapshot).unwrap();
         // The inner host goes by its slot attribute into the plain slot, but the outer host
         // has two slots, one wrapped in opacity 0: the backstop, walking up through the inner
