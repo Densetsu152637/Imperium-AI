@@ -98,34 +98,44 @@ and the WebSocket library may close the connection when it exceeds the limit, in
 tool then reports the connection closed and the server must be restarted (`/mcp`). That size is
 not expected in practice; `get_transcript` reads a long session without fetching its history.
 
-**Streamed text.** A `tools/call` that carries a `_meta.progressToken` (a string or a number) and
-waits (`wait_for_turn`, or `start_session` and `send_message` with `wait_timeout_s`) has the
-agent's reply sent as it is written, as MCP `notifications/progress` for that token: `progress`
-rises by one with each, and `message` holds the text that arrived since the last, gathered for
-a quarter of a second and cut into pieces of at most 4,000 characters. Only the root agent's
-reply is streamed, only while the call runs (every notification is written before its result),
-and the result still holds the whole reply, so a client that ignores progress loses nothing.
-A call with no token streams nothing, and neither does one on revision `2024-11-05`, whose
-progress notifications have no `message`. Text that streamed while no wait was running is not
-replayed: read it from the next wait's report, or from `get_transcript`.
+**Streamed text.** A `tools/call` that carries a `_meta.progressToken` (a string or an integer)
+and waits (`wait_for_turn`, or `start_session` and `send_message` with `wait_timeout_s`) has the
+agent's reply text sent while it waits, as MCP `notifications/progress` for that token:
+`progress` rises by one with each, and `message` holds text that arrived since the last,
+collected for a quarter of a second and cut into pieces of at most 4,000 characters. This is
+best effort: it carries the root agent's text that arrives after the wait began, only while the
+call runs (every notification is written before its result), so the start of a reply can be
+missing and a pause in the connection can drop some. The result's report always holds the whole
+reply, so a client that ignores progress loses nothing. A call with no token streams nothing,
+and neither does one on revision `2024-11-05`, whose progress notifications have no `message`.
+Text that streamed while no wait was running is not replayed: read it from the next wait's
+report, or from `get_transcript`.
+
+**Cancellation.** When the client sends `notifications/cancelled` for a harness call that is
+still running, the call is stopped: no further progress and no result is sent for it. The
+daemon may already have acted on what the call had sent (a message or an answer): check with
+`get_session`. A call for Imperium's own tools (`--tools`) is not cancelled.
 
 **Reconnection.** The harness connects to the daemon again by itself when the connection drops
 (the daemon restarted, or the connection was cut). It reads the endpoint file again, so a
 restarted daemon's new address and token are used, and it never starts a daemon: one that was
 stopped stays stopped. It tries for 60 seconds, with pauses growing from a quarter of a second
-to four; a call made meanwhile waits for it, and after the 60 seconds every tool reports the
-connection closed as before. What follows a reconnection needs no cursor to be replayed: a
-cursor is a position in a session's event history, which the daemon keeps, so a wait carries on
-from the same `since` (the history is read again, and a permission request or answer made
-before the drop is neither lost nor shown twice; after a daemon restart the cursor is read
-against the history the restarted daemon rebuilt from its journal). A call that was in flight is sent again only
-if it reads (`session.subscribe`, `session.list`, `session.export`, `session.tools`,
-`environments.list`); one that may have acted (`session.send`, `session.respond`, a stop, a
-start) is not, and its tool says so: check the session with `get_session` before sending it
-again. A report of a wait that ran after the connection was opened again carries
-`reconnections`, how many times that happened since the server started. The MCP specification's
-resumption (`Last-Event-ID`) belongs to its Streamable HTTP transport, which this server does
-not speak; the stdio transport has no stream to resume, and the cursor does that job.
+to four, and each attempt is cut off when the 60 seconds end; a call made meanwhile waits for
+it. A daemon that accepts a connection and drops it at once is not retried in a loop: the
+least time between two reconnections doubles with each one, and after 8 reconnections inside
+60 seconds the harness gives up. When it gives up, every tool reports the connection closed as
+before. A wait that was running when the connection dropped reads the session's history again
+on the new connection and carries on from the same `since`, and its report says how many times
+the connection was opened again during that wait (`reconnections`). What this promises is
+that the wait does not end with an error when the daemon comes back; the daemon owns the
+history and the cursor indexes it, so after a daemon restart, check a wait's report against
+`get_session` and `get_transcript` instead of assuming nothing was missed. A call that was in
+flight is sent again only if it reads (`session.subscribe`, `session.list`, `session.export`,
+`session.tools`, `environments.list`); one that may have acted (`session.send`,
+`session.respond`, a stop, a start) is not, and its tool says so: check the session with
+`get_session` before sending it again. The MCP specification's resumption (`Last-Event-ID`)
+belongs to its Streamable HTTP transport, which this server does not speak; the stdio transport
+has no stream to resume.
 
 ## Setting it up
 
@@ -319,8 +329,8 @@ user.
 - A setting in the environment that turns writes on; today it is the `--allow-write` flag of
   the registration, and the read-only mount applies to sessions the server starts (a
   `--session` binding relies on the daemon refusing write tools).
-- Running bridged calls in parallel (they queue), cancelling a running call when the client
-  sends `notifications/cancelled`, and progress notifications for the bridge's own tools.
+- Running bridged calls in parallel (they queue), cancelling a running bridged call when the
+  client sends `notifications/cancelled`, and progress notifications for the bridge's own tools.
 - Binary output (screenshots, images from `read_file`); the tools return text.
 - The streamable HTTP transport (stdio only).
 - Replaying reply text that streamed while no wait was running, and streaming a subagent's text
