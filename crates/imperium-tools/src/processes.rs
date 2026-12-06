@@ -6,6 +6,7 @@
 //! output.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ use imperium_api::framing::defuse_harness_tags;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{oneshot, watch};
 
+use crate::runtime::{Remote, Runner, SpawnEnd, Spawned};
 use crate::{Sandbox, ToolError, Workspace, caps};
 
 /// Background commands one session may run at once.
@@ -25,6 +27,9 @@ pub(crate) const MAX_BUFFER: usize = 1024 * 1024;
 const MAX_READ: usize = 30_000;
 /// How long `command_stop` waits for the process to end.
 const STOP_WAIT: Duration = Duration::from_secs(10);
+/// How long the call that stops a remote command's process group may take (it waits up to three
+/// seconds inside the runtime for the group to end after TERM).
+const STOP_CALL: Duration = Duration::from_secs(8);
 /// Lines of a finished command's output a completion notice carries.
 const NOTICE_LINES: usize = 5;
 /// Longest line a completion notice carries, in characters.
@@ -160,6 +165,46 @@ struct KillerInner {
     /// The cap unit the command runs in, when the daemon has caps for commands: stopping it
     /// stops the whole tree, and it knows whether anything of it still runs.
     unit: Option<imperium_limits::UnitHandle>,
+    /// A remote runtime's command: its client is what the fields above end, and this ends the
+    /// command itself, in the runtime.
+    remote: Option<RemoteStop>,
+}
+
+/// How to stop a background command that runs in a remote runtime: its client (`ssh`, `docker
+/// exec`) is a process here, but ending it does not end the command there (`ssh` without a
+/// terminal passes no hangup, and `docker exec` leaves the process running), so a second,
+/// short call to the runtime stops the command's process group.
+#[derive(Debug)]
+struct RemoteStop {
+    runner: Arc<dyn Runner>,
+    target: Remote,
+    /// The folder the stop call runs in.
+    cwd: String,
+    /// The command's process id in the runtime, once it has printed it.
+    pid: Arc<OnceLock<u32>>,
+    /// Set once the stop call has been made, so it is made once.
+    done: AtomicBool,
+    /// Set when a stop could not be made (the command's id was not known yet, or the runtime
+    /// did not answer): the command may still run there.
+    unreached: AtomicBool,
+}
+
+impl RemoteStop {
+    /// Stops the command's process group in the runtime, once. Blocks for as long as the call
+    /// takes, at most [`STOP_CALL`].
+    fn stop(&self) {
+        let Some(pid) = self.pid.get().copied() else {
+            self.unreached.store(true, Ordering::SeqCst);
+            return;
+        };
+        if self.done.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let spec = self.target.command(&self.cwd, &Remote::stop_script(pid));
+        if self.runner.run_blocking(&spec, STOP_CALL).is_err() {
+            self.unreached.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 use crate::caps::quietly;
@@ -186,7 +231,32 @@ impl Killer {
             job: Mutex::new(None),
             container,
             unit: Some(unit),
+            remote: None,
         }))
+    }
+
+    /// A killer for a command in a remote runtime: `unit` and `pid` are its client's here.
+    fn remote(
+        unit: Option<imperium_limits::UnitHandle>,
+        pid: Option<u32>,
+        stop: RemoteStop,
+    ) -> Self {
+        Killer(Arc::new(KillerInner {
+            pid,
+            #[cfg(windows)]
+            job: Mutex::new(None),
+            container: None,
+            unit,
+            remote: Some(stop),
+        }))
+    }
+
+    /// Whether the runtime could not be asked to stop the command, so it may still run there.
+    fn unreached(&self) -> bool {
+        self.0
+            .remote
+            .as_ref()
+            .is_some_and(|remote| remote.unreached.load(Ordering::SeqCst))
     }
 
     fn new(child: &tokio::process::Child, container: Option<(String, std::path::PathBuf)>) -> Self {
@@ -204,11 +274,16 @@ impl Killer {
             job: Mutex::new(job),
             container,
             unit: None,
+            remote: None,
         }))
     }
 
     /// Kills the command, everything it started, and its container.
     fn kill(&self) {
+        // A remote command first: its client is only the way to it.
+        if let Some(remote) = &self.0.remote {
+            remote.stop();
+        }
         if let Some(unit) = &self.0.unit {
             unit.stop();
             if let Some((runtime, cidfile)) = &self.0.container {
@@ -315,6 +390,74 @@ fn container_name(id: &str) -> String {
     format!("imperium-bg-{}-{nanos:x}-{serial}-{id}", std::process::id())
 }
 
+/// The process id a remote command's first line carries (`<marker> <pid>`), if `line` is it.
+fn marker_pid(line: &[u8], marker: &str) -> Option<u32> {
+    let text = String::from_utf8_lossy(line);
+    let rest = text.trim_end().strip_prefix(marker)?.strip_prefix(' ')?;
+    rest.trim().parse().ok()
+}
+
+/// A word unlikely to be printed by anything else, for a remote command's process id line.
+fn remote_marker(id: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    format!(
+        "imperium-pid-{}-{nanos:x}-{serial}-{id}",
+        std::process::id()
+    )
+}
+
+/// The most output [`remote_pump`] holds back looking for the process id line.
+const MARKER_SEARCH: usize = 64 * 1024;
+
+/// Like [`pump`] for a remote command's standard output, whose first line is the process id the
+/// harness asked for: it is taken (into `pid`) and left out of the output; lines before it, if
+/// the runtime's shell printed any, are kept.
+async fn remote_pump(
+    mut pipe: impl AsyncRead + Unpin,
+    output: Arc<Mutex<Output>>,
+    marker: String,
+    pid: Arc<OnceLock<u32>>,
+) {
+    let mut chunk = vec![0u8; 8192];
+    // Bytes read while the id line is still being looked for.
+    let mut pending: Vec<u8> = Vec::new();
+    let mut searching = true;
+    while let Ok(read) = pipe.read(&mut chunk).await {
+        if read == 0 {
+            break;
+        }
+        if !searching {
+            lock(&output).push(&chunk[..read]);
+            continue;
+        }
+        pending.extend_from_slice(&chunk[..read]);
+        while searching && let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = pending.drain(..=end).collect();
+            match marker_pid(&line, &marker) {
+                Some(value) => {
+                    let _ = pid.set(value);
+                    searching = false;
+                }
+                None => lock(&output).push(&line),
+            }
+        }
+        // Past the limit the line is not coming: show what there is.
+        if pending.len() > MARKER_SEARCH {
+            searching = false;
+        }
+        if !searching && !pending.is_empty() {
+            lock(&output).push(&std::mem::take(&mut pending));
+        }
+    }
+    if !pending.is_empty() {
+        lock(&output).push(&pending);
+    }
+}
+
 async fn pump(mut pipe: impl AsyncRead + Unpin, output: Arc<Mutex<Output>>) {
     let mut chunk = vec![0u8; 8192];
     while let Ok(read) = pipe.read(&mut chunk).await {
@@ -325,15 +468,33 @@ async fn pump(mut pipe: impl AsyncRead + Unpin, output: Arc<Mutex<Output>>) {
     }
 }
 
+/// Makes room for one more entry: drops the oldest finished processes beyond the limit, only
+/// those with nothing left running (dropping one loses its killer). One whose end the agent has
+/// not been told of yet stays until it has, unless the table has doubled (its agent may be gone
+/// and never take the notice).
+fn make_room(table: &mut Table) {
+    while table.entries.len() >= MAX_KEPT {
+        let force = table.entries.len() >= 2 * MAX_KEPT;
+        match table
+            .entries
+            .iter()
+            .position(|entry| !entry.active() && (force || entry.notified || entry.killed))
+        {
+            Some(index) => {
+                table.entries.remove(index);
+            }
+            None => break,
+        }
+    }
+}
+
 impl Processes {
     /// Starts `command` in the background under the workspace's tier and returns its id.
     pub fn start(&self, workspace: &Workspace, command: &str) -> Result<String, ToolError> {
         workspace.check_host_processes()?;
         if workspace.runtime().is_some() {
             return Err(ToolError::Invalid(
-                "background commands are not available in remote runtimes yet; run it in the \
-                 foreground or start it detached with the runtime's own tools"
-                    .into(),
+                "a background command in a remote runtime starts with start_remote".into(),
             ));
         }
         let mut table = lock(&self.0);
@@ -435,23 +596,125 @@ impl Processes {
                 }
             }
         });
-        // Make room: drop the oldest finished processes beyond the limit, only those with
-        // nothing left running (dropping one loses its killer). One whose end the agent has not
-        // been told of yet stays until it has, unless the table has doubled (its agent may be
-        // gone and never take the notice).
-        while table.entries.len() >= MAX_KEPT {
-            let force = table.entries.len() >= 2 * MAX_KEPT;
-            match table
-                .entries
-                .iter()
-                .position(|entry| !entry.active() && (force || entry.notified || entry.killed))
-            {
-                Some(index) => {
-                    table.entries.remove(index);
-                }
-                None => break,
-            }
+        make_room(&mut table);
+        table.entries.push(Entry {
+            id: id.clone(),
+            command: command.to_string(),
+            started,
+            output,
+            status,
+            kill: Some(kill),
+            killer,
+            killed: false,
+            read_to: 0,
+            owner: workspace.owner().map(str::to_string),
+            ran,
+            notified: false,
+        });
+        Ok(id)
+    }
+
+    /// Starts `command` in the background inside the workspace's remote runtime and returns its
+    /// id. The runtime's client (`docker exec`, `wsl.exe`, `ssh`) runs here as a local child,
+    /// capped like any command, and its output fills the same buffer a local command's does; the
+    /// command itself leads a process group in the runtime (when it has `setsid`) whose id it
+    /// prints first, so stopping it is a second call to the runtime that kills that group.
+    pub async fn start_remote(
+        &self,
+        workspace: &Workspace,
+        command: &str,
+    ) -> Result<String, ToolError> {
+        workspace.check_host_processes()?;
+        let remote = workspace
+            .remote_folders()
+            .ok_or_else(|| ToolError::Io("not a remote workspace".into()))?;
+        let tools = crate::remote_files::probe(workspace).await?;
+        let mut table = lock(&self.0);
+        let running = table.entries.iter().filter(|entry| entry.active()).count();
+        if running >= MAX_RUNNING {
+            return Err(ToolError::Invalid(format!(
+                "{MAX_RUNNING} background commands are already running; stop one with \
+                 command_stop first"
+            )));
         }
+        table.next += 1;
+        let id = format!("p{}", table.next);
+        let marker = remote_marker(&id);
+        let script = Remote::background_script(command, &marker, tools.setsid);
+        let spec = remote.target.command(&remote.folders[0], &script);
+        let spawned =
+            caps::with_scope_sync(workspace.cap_scope().clone(), || remote.runner.spawn(&spec))?;
+        let Spawned {
+            stdout,
+            stderr,
+            mut child,
+        } = spawned;
+        let (status_tx, status) = watch::channel(None);
+        let pid = Arc::new(OnceLock::new());
+        let killer = Killer::remote(
+            child.unit(),
+            child.id(),
+            RemoteStop {
+                runner: Arc::clone(&remote.runner),
+                target: remote.target.clone(),
+                cwd: remote.folders[0].clone(),
+                pid: Arc::clone(&pid),
+                done: AtomicBool::new(false),
+                unreached: AtomicBool::new(false),
+            },
+        );
+        let waiter_killer = killer.clone();
+        let output = Arc::new(Mutex::new(Output::default()));
+        let mut pumps = Vec::new();
+        if let Some(stdout) = stdout {
+            pumps.push(tokio::spawn(remote_pump(
+                stdout,
+                Arc::clone(&output),
+                marker,
+                pid,
+            )));
+        }
+        if let Some(stderr) = stderr {
+            pumps.push(tokio::spawn(pump(stderr, Arc::clone(&output))));
+        }
+        let (kill, killed) = oneshot::channel::<()>();
+        let started = Instant::now();
+        let ran = Arc::new(OnceLock::new());
+        let waiter_ran = Arc::clone(&ran);
+        tokio::spawn(async move {
+            let mut killed = killed;
+            let ended = tokio::select! {
+                outcome = child.wait() => match outcome {
+                    SpawnEnd::Exited(Some(code)) => format!("exited with code {code}"),
+                    SpawnEnd::Exited(None) => "terminated by a signal".to_string(),
+                    SpawnEnd::Limited(text) => format!("ended: {text}"),
+                    SpawnEnd::Stopped => "stopped".to_string(),
+                },
+                // Asked to stop, or the table (and with it the session) went away: the command
+                // in the runtime first, then its client here.
+                _ = &mut killed => {
+                    let _ = tokio::task::spawn_blocking(move || waiter_killer.kill()).await;
+                    child.kill().await;
+                    "stopped".to_string()
+                }
+            };
+            for pump in pumps {
+                let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
+            }
+            let _ = waiter_ran.set(started.elapsed());
+            let _ = status_tx.send(Some(ended));
+            // What the client left running stays in its unit until none is left or it is stopped.
+            tokio::select! {
+                () = child.finished() => {}
+                _ = &mut killed => {
+                    if let Some(handle) = child.unit() {
+                        handle.stop();
+                    }
+                    child.finished().await;
+                }
+            }
+        });
+        make_room(&mut table);
         table.entries.push(Entry {
             id: id.clone(),
             command: command.to_string(),
@@ -551,13 +814,13 @@ impl Processes {
 
     /// Stops the process and everything it started, and waits briefly for it to end.
     pub async fn stop(&self, id: &str) -> Result<String, ToolError> {
-        let (mut status, killer) = {
+        let (mut status, killer, remote) = {
             let mut table = lock(&self.0);
             let entry = find(&mut table, id)?;
             // Kill whenever anything may be left: the command may have exited and left
             // children running.
             let killer = entry.active().then(|| entry.stop());
-            (entry.status.clone(), killer)
+            (entry.status.clone(), killer, entry.killer.clone())
         };
         if let Some(killer) = killer {
             let _ = tokio::task::spawn_blocking(move || killer.kill()).await;
@@ -567,9 +830,15 @@ impl Processes {
             .ok()
             .and_then(Result::ok)
             .and_then(|ended| ended.clone());
+        // A remote command whose runtime could not be asked to stop it may still run there.
+        let left = if remote.unreached() {
+            "; the runtime could not be reached to stop it, so it may still be running there"
+        } else {
+            ""
+        };
         Ok(match ended {
-            Some(ended) => format!("process {id}: {ended}"),
-            None => format!("process {id}: asked to stop; it has not ended yet"),
+            Some(ended) => format!("process {id}: {ended}{left}"),
+            None => format!("process {id}: asked to stop; it has not ended yet{left}"),
         })
     }
 
@@ -1243,6 +1512,54 @@ mod tests {
     fn container_names_differ_for_the_same_id() {
         assert_ne!(container_name("p1"), container_name("p1"));
         assert!(container_name("p1").starts_with("imperium-bg-"));
+    }
+
+    #[test]
+    fn the_process_id_line_is_told_from_other_lines() {
+        assert_eq!(marker_pid(b"mark-1 4242\n", "mark-1"), Some(4242));
+        assert_eq!(marker_pid(b"mark-1 17\r\n", "mark-1"), Some(17));
+        assert_eq!(marker_pid(b"mark-1 x\n", "mark-1"), None);
+        assert_eq!(marker_pid(b"mark-1\n", "mark-1"), None);
+        assert_eq!(marker_pid(b"mark-12 5\n", "mark-1"), None);
+        assert_eq!(marker_pid(b"hello 5\n", "mark-1"), None);
+        assert_ne!(remote_marker("p1"), remote_marker("p1"));
+    }
+
+    /// What `remote_pump` makes of `pieces` read one after the other.
+    async fn pumped(pieces: &[&str]) -> (String, Option<u32>) {
+        let (mut ours, theirs) = tokio::io::duplex(1024);
+        let output = Arc::new(Mutex::new(Output::default()));
+        let pid = Arc::new(OnceLock::new());
+        let pump = tokio::spawn(remote_pump(
+            theirs,
+            Arc::clone(&output),
+            "mark-1".into(),
+            Arc::clone(&pid),
+        ));
+        for piece in pieces {
+            tokio::io::AsyncWriteExt::write_all(&mut ours, piece.as_bytes())
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+        }
+        drop(ours);
+        pump.await.unwrap();
+        let bytes: Vec<u8> = lock(&output).bytes.iter().copied().collect();
+        (String::from_utf8(bytes).unwrap(), pid.get().copied())
+    }
+
+    #[tokio::test]
+    async fn the_pump_takes_the_id_line_even_when_it_arrives_in_pieces() {
+        let (text, pid) = pumped(&["mark-1 31\nhello\n", "world\n"]).await;
+        assert_eq!((text.as_str(), pid), ("hello\nworld\n", Some(31)));
+        let (text, pid) = pumped(&["mar", "k-1 8", "8\nfirst\nsecond"]).await;
+        assert_eq!((text.as_str(), pid), ("first\nsecond", Some(88)));
+        // Lines a login shell printed before it stay.
+        let (text, pid) = pumped(&["Welcome\n", "mark-1 5\n", "out\n"]).await;
+        assert_eq!((text.as_str(), pid), ("Welcome\nout\n", Some(5)));
+        // No id line at all: everything is output, and the id stays unknown.
+        let (text, pid) = pumped(&["just text\n", "no newline"]).await;
+        assert_eq!((text.as_str(), pid), ("just text\nno newline", None));
     }
 
     #[test]

@@ -400,8 +400,19 @@ Both are read-only, so they never ask (an ask rule still asks, a deny rule still
   output ends with the `offset` to page on; a walk stops after 200,000 entries and says so,
   and one call returns at most 100,000 characters.
 
-Remote runtimes do not have them yet (the model is told to use `run_command` with `find` or
-`grep` there).
+**In a remote runtime** (Docker, WSL, SSH) the runtime lists the files and the matching is done
+here: one call lists the folder's files, NUL-separated (inside a git work tree with `git`
+present, `git ls-files -z -co --exclude-standard`, so `.gitignore` is honoured the way git
+honours it; otherwise `find`, with `.git` left out, and the result says ignore files were not
+applied; `include_ignored` always uses `find`), and `glob` matches, sorts, pages and applies
+permission rules exactly as it does on a local folder. `grep` runs `rg --json` over the listed,
+filtered files when the runtime has `rg`, else `grep -E`; with `grep -E` the first line of the
+result says so, because its pattern syntax is the runtime's, not Rust's, and files over 10 MiB
+are not skipped (`rg` skips them). Which programs the runtime has is asked once and kept. Two
+differences from a local search: a tracked file deleted from the work tree is still listed by
+git, and `rg` searches an explicitly named file even if it looks binary. Every command sent to
+the runtime is one quoted `sh -c` string; the pattern follows `-e` and the file names follow
+`--` or arrive on standard input, never inside the script.
 
 ### Background commands (implemented)
 
@@ -427,8 +438,18 @@ count as reads and never ask.
 A session runs at most 8 background commands at once and keeps the last 32 (finished ones are
 dropped oldest first); each keeps the last 1 MiB of output and says how much was dropped before
 it. Its processes are killed when the session is stopped, archived, or deleted, when its handle
-is dropped, and when the daemon shuts down (which waits up to 5 s for the kills). Remote
-runtimes do not run background commands yet.
+is dropped, and when the daemon shuts down (which waits up to 5 s for the kills).
+
+**In a remote runtime** the runtime's client (`docker exec`, `wsl.exe`, `ssh`) runs here as a
+capped local child, its output fills the same buffer, and `command_output`, completion notices and
+the limits above are unchanged. The command is started as `echo "<marker> $$"; exec sh -c
+'<command>'`, under `setsid` when the runtime has it (so it leads a process group), and the first
+line, which carries the runtime's process id for it, is taken and never shown. Stopping it (or the
+session) is a second, short call to the runtime that sends TERM to that group, gives it up to 3 s,
+then KILL, and only then ends the local client: ending the client alone would leave the command
+running (`ssh` without a terminal passes no hangup, and `docker exec` leaves the process
+running). Without `setsid` only the shell is signalled. A runtime that cannot be reached when
+the command is stopped keeps the command, and `command_stop` says so.
 
 **Completion notices.** The agent need not poll: when a background command ends on its own
 (an exit with any code, or a signal), the agent that started it is told once, at the same safe
@@ -455,7 +476,7 @@ through `command_output`. A finished command whose notice is still waiting is no
 the table to make room (unless the table has doubled). Nothing wakes an idle session: a command
 that ends between turns is reported at the first safe point of the next turn (the way a queued
 message waits for its turn). Not yet: a `notify_on` pattern that reports a matching output line
-while the command still runs, and remote runtimes (they run no background commands).
+while the command still runs.
 
 ### `ask_user`
 
