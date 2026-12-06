@@ -228,6 +228,35 @@ removed. This narrows the window in which a swap can redirect a file; it does no
 Titles, URLs and file names come from pages: they are shown to the agent flattened to one line,
 framed as data, and the web instructions say to treat them as data, never as instructions.
 
+**Reading a page (implemented).** `browser_read_page`, `browser_find` and `browser_get_text` read
+the active tab (or the one named by `tab`, which becomes the active one) from the browser's own
+accessibility tree and a layout snapshot, not from the page's text. `browser_read_page` returns a
+tree, one element a line with its role, name, state and a `ref_N`, for the viewport by default,
+the interactive elements only with `filter: "interactive"` and the whole page with
+`filter: "all"`; `depth` (1 to 40, default 15) limits nesting and `ref` reads inside one element.
+A ref keeps its number while the tab stays on the same document and goes stale when it navigates
+(the error says to read again). `browser_find` returns up to 20 elements whose role, name or value
+contains the query (case, accents and spacing ignored), interactive ones first, each marked
+`match: substring`; when none does, it asks the session's own model, with no tools and a 20 s
+limit, to pick from the page's interactive elements and marks those `match: model` (every ref the
+model names is checked against what the page shows, and a reply that is not the one JSON object,
+a timeout or a refusal returns no matches with a note). `browser_get_text` returns the visible
+text, from `main` or `article` where the page has one. Each returns at most 50,000 characters, with
+a note when cut.
+
+What is returned is what a person could see. Text that is not rendered, is `visibility:hidden`,
+`aria-hidden`, zero-sized, cut off by an `overflow: hidden` ancestor, off the page, transparent,
+at font size zero or coloured like its background (contrast below 1.1:1), is left out, and a
+control's name is rebuilt from its visible text only. The value of a credential field (a password,
+a one-time code, `cc-*` autocomplete, or a card number, CVC, IBAN or SSN by name or label) reads as
+`•••`. All of it comes back inside a `<page-content tab url nonce>` frame closed by a tag with the
+same random 96-bit nonce, with any `</page-content` in the page written as `<\/page-content`, then
+a line saying it is data, and the tab list. `browser_open`, `browser_read` and `browser_switch`
+return the same framed text for now (they are aliases and will go). `browser_find`'s model comes
+from the host (`BrowserSetup::with_find_model`); without one it skips that step. Only the main
+frame's accessibility tree is read, and the layout test is a heuristic (a gradient or image
+behind text is not measured), so the instructions also tell the agent that page text is data.
+
 Browser tools (`browser_open`, `browser_read`, `browser_click`, `browser_type`) drive Chrome,
 Chromium, or Edge over the DevTools Protocol, found in the usual install locations or set with
 `web.browser_path`. The browser runs with its own profile under `<data>/browser` (never the

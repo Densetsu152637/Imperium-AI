@@ -8,6 +8,9 @@
 //! - [`conn`]: the process's one debugger connection, shared by every session in it;
 //! - [`host`]: starting a process through a [`Launcher`] and waiting until it is ready;
 //! - [`session`]: a session's tabs and the actions on them ([`Browser`]);
+//! - [`page_model`]: the page as an agent reads it (the accessibility tree with refs, what is
+//!   visible, what is masked, how page content is framed as data), and [`find`], the model
+//!   `browser_find` falls back on;
 //! - [`service`]: which process a session's context goes in, and the bounds on them;
 //! - [`tools`]: the `browser_*` tools ([`BrowserTools`]) and the user's takeover.
 
@@ -15,13 +18,18 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod conn;
+mod find;
 mod host;
+mod page_model;
+#[cfg(test)]
+mod read_tests;
 mod service;
 mod session;
 #[cfg(test)]
 mod testing;
 mod tools;
 
+pub use find::{FindFuture, FindModel, FindRequest};
 pub use host::{DirectLauncher, Launched, Launcher};
 pub use service::{Bounds, BrowserConfig, BrowserService, ProfileMode};
 pub use session::Browser;
@@ -30,7 +38,7 @@ pub(crate) use tools::escaped;
 pub(crate) use tools::size_label;
 #[cfg(test)]
 pub(crate) use tools::{BROWSER_TOOLS, render_notices, render_tabs};
-pub use tools::{BrowserSetup, BrowserTools, Takeover, USER_DRIVING};
+pub use tools::{BROWSER_INSTRUCTIONS, BrowserSetup, BrowserTools, Takeover, USER_DRIVING};
 
 /// Longest one quick request to the browser's debugger (listing or closing tabs) may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);

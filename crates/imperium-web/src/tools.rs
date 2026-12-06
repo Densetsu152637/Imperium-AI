@@ -8,7 +8,7 @@ use imperium_tools::Workspace;
 use serde::Deserialize;
 use url::Url;
 
-use crate::browser::{BrowserTools, escaped};
+use crate::browser::{BROWSER_INSTRUCTIONS, BrowserTools, escaped};
 use crate::{CITATION_INSTRUCTIONS, Web, render_outcome};
 
 /// A host as compared with the allowed domains: lower case, no trailing dot.
@@ -142,7 +142,17 @@ impl ToolProvider for WebTools {
     }
 
     fn instructions(&self) -> Option<&str> {
-        Some(CITATION_INSTRUCTIONS)
+        if self.browser.is_none() {
+            return Some(CITATION_INSTRUCTIONS);
+        }
+        static WITH_BROWSER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        Some(WITH_BROWSER.get_or_init(|| {
+            format!(
+                "{CITATION_INSTRUCTIONS}
+
+{BROWSER_INSTRUCTIONS}"
+            )
+        }))
     }
 
     fn specs(&self) -> Vec<ToolSpec> {

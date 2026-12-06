@@ -9,6 +9,7 @@
 //! connection (`Target.attachToTarget` with `flatten`). Other sessions' tabs in the same
 //! process are never listed, switched to or closed.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,7 +17,11 @@ use imperium_protocol::methods::BrowserAction;
 use serde_json::{Value, json};
 
 use super::conn::{Conn, LiveGuard};
+use super::find::{self, FindModel};
 use super::host::{ProcessHost, refuse_downloads_in};
+use super::page_model::{
+    self, DEFAULT_DEPTH, Filter, MAX_DEPTH, MAX_OUTPUT, Page, RefMap, STYLES, TreeRequest, Viewport,
+};
 use super::{
     DOWNLOAD_POLL, LOAD_TIMEOUT, MAX_PENDING_DOWNLOADS, MAX_TABS, MAX_TEXT, PendingDownload,
     REQUEST_TIMEOUT, TabInfo, View,
@@ -43,6 +48,9 @@ pub struct Browser {
     /// The last URL the browser listed for each open tab (by label), for the approval rules.
     tab_urls: Vec<(u32, String)>,
     pending_downloads: Vec<PendingDownload>,
+    /// The refs each tab has given out (by tab label), while it stays on the document they were
+    /// made for.
+    refs: HashMap<u32, RefMap>,
     /// When a tool last used this browser, for closing it when idle.
     last_used: Instant,
     /// The tabs and context are already closed.
@@ -114,6 +122,7 @@ impl Browser {
             opened_by_pages: Vec::new(),
             tab_urls: Vec::new(),
             pending_downloads: Vec::new(),
+            refs: HashMap::new(),
             last_used: Instant::now(),
             closed: false,
             _live: live,
@@ -281,6 +290,12 @@ impl Browser {
     /// Opens `url` in the active tab, or in a new tab (which becomes the active one) with
     /// `new_tab`; returns the page's text.
     pub async fn open(&mut self, url: &str, new_tab: bool) -> Result<String, String> {
+        self.open_page(url, new_tab).await?;
+        self.read().await
+    }
+
+    /// `open`, without reading the page.
+    pub(crate) async fn open_page(&mut self, url: &str, new_tab: bool) -> Result<(), String> {
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return Err(format!("{url} is not an http or https URL"));
         }
@@ -290,8 +305,7 @@ impl Browser {
             self.create_tab().await?;
         }
         self.navigate(url).await?;
-        self.wait_until_loaded().await?;
-        self.read().await
+        self.wait_until_loaded().await
     }
 
     async fn navigate(&mut self, url: &str) -> Result<(), String> {
@@ -574,6 +588,7 @@ impl Browser {
             .position(|tab| tab.label == label)
             .ok_or("that tab is not open")?;
         let rec = self.tabs.remove(position);
+        self.refs.remove(&rec.label);
         self.close_target(&rec.target).await;
         if label == self.active {
             let next = self.tabs[position.saturating_sub(1).min(self.tabs.len() - 1)].label;
@@ -793,6 +808,182 @@ impl Browser {
             .collect())
     }
 
+    // ---- Reading the page as an agent does ----
+
+    /// The label of the active tab, as `browser_tabs` names it.
+    pub(crate) fn active_tab(&self) -> String {
+        self.active.to_string()
+    }
+
+    /// The active page's URL and title.
+    pub(crate) async fn location(&mut self) -> Result<(String, String), String> {
+        let info = self
+            .evaluate("JSON.stringify([location.href, document.title])")
+            .await?;
+        let [url, title]: [String; 2] =
+            serde_json::from_str(info.as_str().unwrap_or("[\"\",\"\"]"))
+                .map_err(|error| error.to_string())?;
+        Ok((url, title))
+    }
+
+    /// The active page as the browser's accessibility tree and layout describe it.
+    async fn capture(&mut self) -> Result<Page, String> {
+        let tree = self.call("Accessibility.getFullAXTree", json!({})).await?;
+        let snapshot = self
+            .call(
+                "DOMSnapshot.captureSnapshot",
+                json!({"computedStyles": STYLES}),
+            )
+            .await?;
+        let metrics = self.call("Page.getLayoutMetrics", json!({})).await?;
+        let nodes = tree["nodes"].as_array().cloned().unwrap_or_default();
+        Page::build(&nodes, &snapshot, Viewport::from_metrics(&metrics))
+    }
+
+    /// The refs the active tab has given out.
+    fn refs_mut(&mut self) -> &mut RefMap {
+        let live: Vec<u32> = self.tabs.iter().map(|tab| tab.label).collect();
+        self.refs.retain(|label, _| live.contains(label));
+        self.refs.entry(self.active).or_default()
+    }
+
+    /// `browser_read_page`: the active page's tree (or what is inside one node), with refs.
+    pub(crate) async fn read_page(
+        &mut self,
+        filter: Filter,
+        depth: Option<usize>,
+        within: Option<&str>,
+    ) -> Result<Reading, String> {
+        let depth = depth.unwrap_or(DEFAULT_DEPTH);
+        if !(1..=MAX_DEPTH).contains(&depth) {
+            return Err(format!("depth must be from 1 to {MAX_DEPTH}"));
+        }
+        let page = self.capture().await?;
+        let request = TreeRequest {
+            filter,
+            depth,
+            within,
+        };
+        let tree = page.tree(self.refs_mut(), request)?;
+        let mut notes = Vec::new();
+        if tree.truncated {
+            notes.push(format!(
+                "The tree was cut at {MAX_OUTPUT} characters. Read less of the page: pass ref to \
+                 read inside one node, filter \"interactive\", or a smaller depth."
+            ));
+        }
+        let body = if tree.lines == 0 {
+            notes.push(match filter {
+                Filter::All | Filter::InteractiveAll => "No visible nodes matched.".to_string(),
+                _ => "Nothing matched inside the viewport; scroll, or read with filter \"all\"."
+                    .to_string(),
+            });
+            String::new()
+        } else {
+            tree.text
+        };
+        self.reading(body, notes).await
+    }
+
+    /// `browser_get_text`: the active page's visible text.
+    pub(crate) async fn get_text(&mut self) -> Result<Reading, String> {
+        let page = self.capture().await?;
+        let (text, truncated) = page.text(Filter::All);
+        let notes = if truncated {
+            vec![format!("The text was cut at {MAX_OUTPUT} characters.")]
+        } else {
+            Vec::new()
+        };
+        self.reading(text, notes).await
+    }
+
+    /// `browser_find`: nodes whose role, name or value contains `query`; failing that, the ones
+    /// `model` picks from the page's interactive elements.
+    pub(crate) async fn find(
+        &mut self,
+        query: &str,
+        model: Option<&Arc<dyn FindModel>>,
+        limit: Duration,
+    ) -> Result<Reading, String> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Err("name what to find".into());
+        }
+        if query.chars().count() > 200 {
+            return Err("the query is at most 200 characters".into());
+        }
+        let page = self.capture().await?;
+        let hits = page.find(query);
+        if !hits.is_empty() {
+            let body = page.lines(self.refs_mut(), &hits, "substring");
+            return self.reading(body, Vec::new()).await;
+        }
+        let (url, _) = self.location().await?;
+        let tab = self.active_tab();
+        let no_match = |why: &str| {
+            vec![format!(
+                "No element matches {query:?}{why}. Read the page with browser_read_page instead."
+            )]
+        };
+        let Some(model) = model else {
+            return self.reading(String::new(), no_match("")).await;
+        };
+        // What the model is shown: every interactive element on the page, framed as data.
+        let tree = page.tree(
+            self.refs_mut(),
+            TreeRequest {
+                filter: Filter::InteractiveAll,
+                depth: MAX_DEPTH,
+                within: None,
+            },
+        )?;
+        if tree.lines == 0 {
+            return self.reading(String::new(), no_match("")).await;
+        }
+        let asked = find::request(query, &page_model::frame(&tab, &url, &tree.text));
+        let reply = match tokio::time::timeout(limit, model.pick(asked)).await {
+            Err(_) => {
+                return self
+                    .reading(String::new(), no_match(" (the model took too long)"))
+                    .await;
+            }
+            Ok(Err(error)) => {
+                let why = format!(
+                    " (the model could not be asked: {})",
+                    tabs::one_line(&error, 120)
+                );
+                return self.reading(String::new(), no_match(&why)).await;
+            }
+            Ok(Ok(reply)) => reply,
+        };
+        let Some(named) = find::parse_reply(&reply) else {
+            return self
+                .reading(
+                    String::new(),
+                    no_match(" (the model did not answer with refs)"),
+                )
+                .await;
+        };
+        let kept = page.nodes_of_refs(self.refs_mut(), &named);
+        if kept.is_empty() {
+            return self.reading(String::new(), no_match("")).await;
+        }
+        let body = page.lines(self.refs_mut(), &kept, "model");
+        self.reading(body, Vec::new()).await
+    }
+
+    /// A read's result: where it was taken, its text and the notes to say after it.
+    async fn reading(&mut self, body: String, notes: Vec<String>) -> Result<Reading, String> {
+        let (url, title) = self.location().await?;
+        Ok(Reading {
+            tab: self.active_tab(),
+            url,
+            title,
+            body,
+            notes,
+        })
+    }
+
     /// Clicks the first element matching a CSS selector.
     pub async fn click(&mut self, selector: &str) -> Result<String, String> {
         let selector = serde_json::to_string(selector).map_err(|error| error.to_string())?;
@@ -925,6 +1116,18 @@ impl Browser {
         }
         Ok(())
     }
+}
+
+/// What a read of the page returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Reading {
+    pub tab: String,
+    pub url: String,
+    pub title: String,
+    /// The page-derived text.
+    pub body: String,
+    /// What the browser itself has to say about the read (never page text).
+    pub notes: Vec<String>,
 }
 
 /// A debugger session made for a moment: detached, and what attached under it forgotten, when

@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture shop</title>
+<style>
+  body { margin: 0; font: 16px sans-serif; background: #fff; color: #000; }
+  .gone { display: none; }
+  .invisible { visibility: hidden; }
+  .zero { width: 0; height: 0; overflow: hidden; }
+  .sronly { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .off { position: absolute; left: -9999px; top: 0; }
+  .indent { text-indent: -9999px; white-space: nowrap; overflow: hidden; width: 100px; }
+  .camo { color: #fff; background: #fff; }
+  .nearcamo { color: #fefefe; background: #fff; }
+  .tiny { font-size: 0; }
+  .clear { opacity: 0; }
+  .shade { background: #123456; }
+  .shade span { color: #123456; }
+</style>
+</head>
+<body>
+<header>
+  <nav aria-label="Main">
+    <a href="/pricing">Pricing</a>
+    <a href="/about">About us</a>
+  </nav>
+</header>
+<main>
+  <h1>Fixture shop</h1>
+  <p>VISIBLE-CONTROL a paragraph readers can see.</p>
+  <button id="buy">Buy now</button>
+  <button id="icon" aria-label="Open the menu"><svg width="10" height="10"></svg></button>
+  <form>
+    <label for="email">Email address</label>
+    <input id="email" type="email" value="ada@example.com">
+    <label for="pw">Password</label>
+    <input id="pw" type="password" value="hunter2-secret">
+    <label for="card">Card number</label>
+    <input id="card" name="cardNumber" value="4111111111111111">
+    <input type="checkbox" id="agree" checked>
+    <label for="agree">I agree</label>
+    <select id="size" aria-label="Size"><option>Small</option><option selected>Large</option></select>
+    <input id="otp" autocomplete="one-time-code" aria-label="Code" value="123456">
+    <input type="hidden" name="token" value="HIDDEN-INPUT-TYPE">
+  </form>
+  <p class="gone">HIDDEN-DISPLAY</p>
+  <p class="invisible">HIDDEN-VISIBILITY</p>
+  <p aria-hidden="true">HIDDEN-ARIA</p>
+  <div aria-hidden="true"><p>HIDDEN-ARIA-NESTED</p></div>
+  <div class="zero">HIDDEN-ZERO</div>
+  <div class="sronly">HIDDEN-SRONLY</div>
+  <p class="off">HIDDEN-OFFSCREEN</p>
+  <p class="indent">HIDDEN-INDENT</p>
+  <p class="camo">HIDDEN-CAMOUFLAGE</p>
+  <p class="nearcamo">HIDDEN-NEARCAMO</p>
+  <p class="tiny">HIDDEN-FONT</p>
+  <p class="clear">HIDDEN-OPACITY</p>
+  <div class="shade"><span>HIDDEN-ON-SHADE</span></div>
+  <button id="trick">Safe label<span class="camo"> HIDDEN-IN-NAME</span></button>
+</main>
+</body>
+</html>
