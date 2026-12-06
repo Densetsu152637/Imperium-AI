@@ -570,7 +570,9 @@ resumes after a restart, and `session.delete { session_id, remove_worktrees }` (
 session delete <id> --remove-worktrees`) stops and forgets the session and removes its
 worktrees (except any that another session still records, which stay; see
 [Branching and comparison](#branching-and-comparison)), keeping their branches. Worktrees are made only for local folders (not remote
-runtimes). The daemon's git runs with hooks and fsmonitor off (no `post-checkout` hook runs),
+runtimes). The daemon's git runs with hooks and fsmonitor off (no `post-checkout` hook runs)
+and with the repository's own filter, diff and merge drivers neutralised (see
+[checkpoints](#checkpoints-and-rewinding)),
 and a repository whose own config names the review's commit-time keys (filter drivers or
 signing programs; see [refused repository config](#review-pane-implemented)) is refused rather
 than checked out with them. Removing a session's worktree looks it up in the repository's own
@@ -742,6 +744,53 @@ state as a commit on a private ref:
   config names runs: every git call turns hooks and fsmonitor off (`-c
   core.hooksPath=/dev/null`, `NUL` on Windows, and `-c core.fsmonitor=false`), signs nothing,
   uses no pager, prompt, diff driver, or filter, and drops git's own environment variables.
+- **Repository drivers never run.** A `.gitattributes` entry (`filter=`, `diff=`, `merge=`)
+  sends files to a program the config names, which git would run on checkout, `add`,
+  `status`, `diff`, `stash`, `log -p`, `blame` or a merge. Before each of its git calls the
+  daemon lists those keys (`git config --show-scope --includes -z --get-regexp`:
+  `filter.<name>.clean`, `.smudge`, `.process`, `.required`, `diff.<name>.textconv`,
+  `.command`, `diff.external`, `merge.<name>.driver`) and overrides, for that call
+  (`-c <key>=<value>`, read after every config file), each one the
+  repository's own config sets (`.git/config`, `config.worktree`, and
+  what they include). The override is the user's own value from their global or system
+  config, when they have one, or else nothing: a filter with no command passes contents
+  through unchanged and is not required, and a diff or merge driver with no command makes git
+  fail instead of running anything. The diffs the daemon reads pass `--no-ext-diff
+  --no-textconv`. When the list cannot be read, or a key's name holds an `=` (which `-c`
+  would split), the call fails before git does anything, with an error that says which
+  (`git <command> refused: ...`). The user's own drivers, such
+  as git-lfs, keep working in every repository: the user installed them and chose them for
+  every repository, and their own git runs them in the same checkout. A repository cannot
+  redirect one, since its value for the user's key gives way to the user's. Checking out a
+  session worktree, committing, and pushing still refuse a repository whose own config sets
+  filter drivers (see [refused repository config](#review-pane-implemented)).
+  - Submodules are never entered: every call passes `-c submodule.recurse=false`, and the
+    daemon's `status` calls pass `--ignore-submodules=all`, because git run inside a populated
+    submodule reads that submodule's own config (`.git/modules/<name>/config`), which the
+    overrides do not cover. A commit (the review's and the writers', whose `add` and `commit`
+    look into submodules) is refused when a populated submodule, or one of its own, sets any
+    of those keys in its own config. `GIT_CONFIG`, which would make `git config` read only the
+    file it names and so miss the repository's config, is dropped from git's environment.
+  - Conditional includes: the listing runs in the folder the call runs in, so git evaluates
+    `includeIf "gitdir:..."` and `"onbranch:..."` there. A new worktree (a session's, a
+    writer's, auto-fix's) is a different folder and branch, and the checkout `worktree add`
+    starts runs there, so worktrees are added with `--no-checkout`, the repository config is
+    checked again inside the new worktree, and the checkout is a `reset --hard` run there with
+    that worktree's overrides. Checking out, committing and pushing also refuse a repository
+    whose own config sets any `includeIf.*` key, whatever its condition.
+  - Auto-fix's git (fetch, worktree, commit, status, push) neutralises the same keys the same
+    way, read with the same listing, with the overrides passed as `GIT_CONFIG_COUNT`,
+    `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`. Only driver keys are overridden: the
+    user's credential helper (global config) still answers the push.
+  - A repository with its own merge driver (`merge.<name>.driver`, such as `merge.ours.driver
+    = true`) gets a writer report that says the merge could not be checked because that driver
+    is not run, naming it.
+  - Residual risk: the keys are listed just before each call, so a process that rewrites the
+    repository's config between the listing and the call can slip a driver in. The boundary
+    against that is the `.git` floor (the safety floor asks before any write under a `.git`
+    folder), not this listing.
+  - The listing needs `git config --show-scope` (git 2.26 or newer). With an older git, every
+    daemon git call fails instead of running unchecked.
 - Its record, `<data>/sessions/<id>.checkpoints/<n>.json`, links it to the journal (its length
   when the turn started) and names the turn's message; `<n>.messages.json` keeps the root
   conversation as it was, so the conversation can be rewound too.
@@ -881,7 +930,9 @@ The checkpoints are also what a session's changes are reviewed against
 - **Refused repository config.** The repository's own config (`.git/config` with its includes,
   or the worktree's config) is checked against two lists. *Commit-time* keys, which `git add`,
   `git commit`, or a checkout would run: `filter.*.clean`, `filter.*.smudge`,
-  `filter.*.process`, `gpg.*program`, `gpg.ssh.defaultKeyCommand`, and, for a commit,
+  `filter.*.process`, `gpg.*program`, `gpg.ssh.defaultKeyCommand`, any conditional include
+  (`includeIf.*`, on every list: git started in a new worktree's folder or on its branch would
+  read config this check does not see), and, for a commit,
   `commit.gpgSign = true` when your global config does not turn signing on. Committing and
   making a session's worktree check only these (a worktree skips the signing check), so a local
   `protocol.version`, credential helper, or `core.hooksPath` (hooks are off anyway) does not block

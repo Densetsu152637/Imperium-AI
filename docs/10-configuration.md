@@ -378,6 +378,48 @@ with `plugins.set_secret` and removed with `plugins.delete_secret` or `plugins.u
 `delete_secrets`; see [06](06-extensibility.md#plugin-marketplaces). The value is read when a
 session starts and goes into that server's environment, headers or URL only.
 
+### Directory secrets (implemented)
+
+For a server, `secrets.store = "directory"` reads each secret from a file instead of a keychain:
+the secret `x` is the file `<secrets.directory>/x` (default `/run/secrets`, where Docker mounts
+its secrets). Both settings, and `github.token_source`, are read only from your own
+`config.toml` and from the environment (`IMPERIUM_SECRETS__STORE`,
+`IMPERIUM_SECRETS__DIRECTORY`, `IMPERIUM_GITHUB__TOKEN_SOURCE`); a project's files are not
+settings layers, and the app settings file is ignored for them with a warning. They are not
+offered by `config.set`.
+
+- **Reading.** The name is validated as for every secret, so it cannot leave the folder. The file
+  must be a regular file, opened in one step without following a link (`O_NOFOLLOW` on Unix,
+  `FILE_FLAG_OPEN_REPARSE_POINT` and a check of the opened handle on Windows, so a symbolic link
+  or junction swapped in is refused), so a link, a FIFO or a folder is refused; Windows device
+  names (`con`, `nul`, `prn`, `aux`, `com1`-`com9`, `lpt1`-`lpt9`, with or without an extension)
+  are refused as names on Windows. The file is at most 64 KiB, UTF-8; one trailing newline is removed; an empty file is "not
+  stored". It is read at each load, so replacing a file and restarting the stack is enough. There
+  is no fallback: a name with no file is not stored, never looked up in a keychain or
+  `secrets.enc`. Errors and logs name the secret and never its content, and the folder is never
+  listed. The daemon warns, once per secret, when a file is accessible to group or others (use
+  `chmod 400`, owned by the daemon's user).
+- **No writes.** Storing or deleting a secret fails with `-32010` (`feature: "secret_write"`,
+  `secret: <name>`) and the text "secrets on this server are Docker secrets: add the file
+  `<name>` to the stack's secrets and restart"; nothing is written to the folder, the keychain,
+  the encrypted file or the data folder. This covers `plugins.set_secret`,
+  `plugins.delete_secret`, `mcp.save` and `mcp.install` with secret values, `models.add_endpoint`
+  with an API key, `api.token` with `rotate`, and `imperium secret set` and `delete` (which
+  follow the daemon's `secrets.backend` record, `directory`, and fail before reading a value).
+  `plugins.uninstall` with `delete_secrets` uninstalls and says the secrets were left;
+  `mcp.remove` with `forget_secrets` removes the connector from the config and leaves its secret
+  files (the daemon logs that it did).
+  `mcp.login` is `-32010` (`feature: "mcp_login"`) on a server or over this store, and
+  `mcp.logout` has nothing to remove. A remote MCP server that takes a static token gets it from
+  a file through `bearer_secret` or `secret_env`.
+- **The API token** is the file `api.openai-token`; a missing file leaves the OpenAI-compatible
+  API off rather than minting one.
+- **GitHub.** With `github.token_source = "secret"` the daemon's own GitHub requests use the
+  secret `github.token` (and no `gh` login or `GH_TOKEN`); the default `gh` is unchanged. Agents'
+  commands never receive it.
+- **Not built.** Ratio's per-session keys and heads are written through the secret store and are
+  not available over this store; nothing the daemon mints (such as MCP sign-in tokens) is kept.
+
 ### Encrypted file fallback (implemented)
 
 On **Linux only**, where there is no usable keychain (headless without a Secret Service), the

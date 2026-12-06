@@ -75,6 +75,30 @@ struct Running {
     task: JoinHandle<()>,
 }
 
+/// Why [`OpenAiApi::token`] gave no token.
+#[derive(Debug)]
+pub enum TokenError {
+    /// The store is read-only (Docker secrets) and has no file with this name, or a rotation was
+    /// asked for: reported as `-32010` (`secret_write`).
+    ReadOnly(String),
+    Other(String),
+}
+
+impl std::fmt::Display for TokenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TokenError::ReadOnly(secret) => {
+                write!(
+                    f,
+                    "{}",
+                    imperium_config::SecretError::ReadOnly(secret.clone())
+                )
+            }
+            TokenError::Other(message) => f.write_str(message),
+        }
+    }
+}
+
 /// What the routes share.
 struct ApiState {
     daemon: Weak<DaemonState>,
@@ -102,26 +126,34 @@ impl OpenAiApi {
 
     /// The API token, made and stored on first use; with `rotate`, a new one that replaces it
     /// (the old one stops working at once).
-    pub fn token(&self, secrets: &dyn SecretStore, rotate: bool) -> Result<String, String> {
+    ///
+    /// With a read-only store (a server's Docker secrets) the token is the file
+    /// `api.openai-token` and is never minted or rotated: a missing file is
+    /// [`TokenError::ReadOnly`], which leaves the API off.
+    pub fn token(&self, secrets: &dyn SecretStore, rotate: bool) -> Result<String, TokenError> {
         let name = secret_name();
         if !rotate {
             if let Some(token) = lock(&self.token).as_ref() {
                 return Ok(token.as_str().to_string());
             }
-            let stored = secrets
-                .load(&name)
-                .map_err(|error| format!("could not read the API token: {error}"))?;
+            let stored = secrets.load(&name).map_err(|error| {
+                TokenError::Other(format!("could not read the API token: {error}"))
+            })?;
             if let Some(stored) = stored {
                 *lock(&self.token) = Some(AccessToken::from(stored.clone()));
                 return Ok(stored);
             }
         }
-        let fresh = AccessToken::generate()
-            .map_err(|error| format!("could not generate an API token: {error}"))?;
+        let fresh = AccessToken::generate().map_err(|error| {
+            TokenError::Other(format!("could not generate an API token: {error}"))
+        })?;
         let fresh = AccessToken::from(format!("imp-{}", fresh.as_str()));
         secrets
             .store(&name, fresh.as_str())
-            .map_err(|error| format!("could not store the API token: {error}"))?;
+            .map_err(|error| match error {
+                imperium_config::SecretError::ReadOnly(secret) => TokenError::ReadOnly(secret),
+                other => TokenError::Other(format!("could not store the API token: {other}")),
+            })?;
         let text = fresh.as_str().to_string();
         *lock(&self.token) = Some(fresh);
         Ok(text)
@@ -235,7 +267,8 @@ async fn apply(state: &Arc<DaemonState>) -> Result<Option<SocketAddr>, String> {
     }
     api.stop().await;
     // The token exists before anything listens, so no request is ever served without one.
-    api.token(&**state.secrets(), false)?;
+    api.token(&**state.secrets(), false)
+        .map_err(|error| error.to_string())?;
     let listener = if config.port == 0 {
         bind_first_free(ip).await
     } else {
@@ -545,7 +578,10 @@ pub(crate) fn token(
     let token = state
         .openai()
         .token(&**state.secrets(), params.rotate)
-        .map_err(|message| ErrorObject::new(codes::INTERNAL_ERROR, message))?;
+        .map_err(|error| match error {
+            TokenError::ReadOnly(secret) => crate::rpc::errors::secret_write_refused(&secret),
+            TokenError::Other(message) => ErrorObject::new(codes::INTERNAL_ERROR, message),
+        })?;
     if params.rotate {
         tracing::info!("a client rotated the OpenAI-compatible API token");
     }

@@ -11,7 +11,8 @@ meta {
 
 import "./review.ratio" {
   ArtifactKind, Severity, Confidence, Basis, Verdict, Method, Finding, ConsulCritique, Abilities,
-  features, triage, skipped, merge, verdict, summary, method_name, same_finding, cap
+  Improvement, features, triage, skipped, merge, verdict, summary, method_name, same_finding, cap,
+  converged
 }
 import "./methods.ratio" as m
 
@@ -24,6 +25,7 @@ pub type CriticSeverity = Severity
 pub type CriticConfidence = Confidence
 pub type CriticBasis = Basis
 pub type CriticVerdict = Verdict
+pub type CriticImprovement = Improvement
 
 /// The model table id of Princeps, the one model Emperor and Consul run on.
 pub const PRINCEPS: ModelRef = "princeps"
@@ -142,7 +144,54 @@ pub harness consul(
     methods: methods,
     failed: failed,
     round: round,
+    improvements: [],
+    out_of_scope: [],
   }
+}
+
+/// Whether a critique converged: complete, with no acceptance-changing finding (the workflow's
+/// triage stop a). For callers that gate on Consul.
+pub fn settled(c: ConsulCritique) -> Bool {
+  converged(c)
+}
+
+/// Whether two findings are the same finding (same place, nearly the same impact), for callers
+/// that look for findings that come back after a revision resolved them.
+pub fn repeats(a: Finding, b: Finding) -> Bool {
+  same_finding(a, b)
+}
+
+/// The improvement pass (workflow: improvement pass), on an artifact whose review `review`
+/// converged: at most three ranked in-scope improvements, each with its benefit, cost, added risk,
+/// smallest change and check, and apart from them the out-of-scope ideas, which do not count toward
+/// the three. The artifact is the one `review` covered, unchanged, so the defect methods do not run
+/// again. The verdict and findings are `review`'s: improvements never hold or block anything. A
+/// review that has not converged gets no improvements and comes back as it was.
+pub harness improve(
+  artifact: Untrusted<Str>,
+  kind: ArtifactKind,
+  goals: Untrusted<Str>,
+  review: ConsulCritique,
+  scope: Untrusted<Str> = "",
+  persona: Bool = true,
+) -> ConsulCritique
+  with {
+    model: PRINCEPS,
+    sampling: { temperature: 0.0 },
+    tools: [],
+    permissions: { mode: plan },
+    context: none,
+    title: "consul: improve",
+  }
+{
+  if not converged(review) {
+    log.warn("consul improve skipped: the review has not converged")
+    return review
+  }
+  let b: m.Brief = { artifact: artifact, kind: kind, goals: goals, sources: "", persona: persona }
+  let (ideas, beyond) = m.improvement(b, scope)
+  eval.metric("consul_improvements", math.to_float(list.len(ideas)))
+  { ..review, improvements: ideas, out_of_scope: beyond }
 }
 
 /// Consul as the critic `std:consul_escalation` takes from its `critic` setting
@@ -291,6 +340,7 @@ pub fn script_quiet() {
     { when: "Copy out each claim in the artifact that cites a URL", json: json.parse(r"""{"claims": []}""") },
     { when: "Name the strongest alternative", text: "none" },
     { when: "Write one web search query", text: "dual write migration experience" },
+    { when: "has passed review", json: json.parse(r"""{"in_scope": [], "out_of_scope": []}""") },
     { when: "one of Consul's reviewers", json: empty },
     { when: "one of Consul's reviewers", json: empty },
     { when: "one of Consul's reviewers", json: empty },
@@ -421,6 +471,8 @@ test "a delta review keeps standing findings and never reuses a resolved id" {
     methods: [],
     failed: [],
     round: 1,
+    improvements: [],
+    out_of_scope: [],
   }
   let c = consul(req.artifact, req.kind, req.goals, sources: req.sources, prior: prior)
   assert_eq(c.round, 2)

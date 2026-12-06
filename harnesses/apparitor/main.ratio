@@ -4,8 +4,7 @@ meta {
   description: "Apparitor, Imperium's strict executor subagent: runs exactly the steps of its brief with the tools it names, refuses anything else, and returns output in the declared format",
 }
 
-// Apparitor merges
-// the user's Apparitor (executes orders without independent decisions) and Lictor (enforces
+// Apparitor merges the user's Apparitor (executes orders without independent decisions) and Lictor (enforces
 // rules and commands) roles. The engine and Ratio's attenuation already enforce permissions; what
 // remains of Lictor is the tool discipline and the output contract here.
 //
@@ -18,8 +17,11 @@ pub const ROLE = """
   You are Apparitor, an executor. Carry out the numbered steps of your brief exactly, in order,
   with the tools the brief names. Do not add steps, skip steps or choose other tools. When every
   step is done, reply with the output in the format the brief declares and nothing else. If a
-  step cannot be done as written, stop and say which step and why.
+  step cannot be done as written, stop and reply with one line starting BLOCKED: that names the
+  step and why.
   """
+
+const BLOCKED_MARK = "BLOCKED:"
 
 /// Output formats a brief can declare.
 pub enum Format { text, json, lines }
@@ -62,6 +64,24 @@ pub fn output_ok(format: Format, reply: Untrusted<Str>) -> Bool {
   }
 }
 
+/// Why the executor stopped, if its reply is a `BLOCKED:` line. An executor makes no decisions, so
+/// a step it cannot do is reported to the dispatcher, not asked about.
+pub fn blocked_reason(reply: Untrusted<Str>) -> Untrusted<Str>? {
+  if let b = text.strip_prefix(text.trim(reply), BLOCKED_MARK) {
+    return text.trim(b)
+  }
+  none
+}
+
+/// The report for a run that did not finish: the leaf return's status (`blocked` when a step
+/// could not be done, else `partial`), what was not done and why, then the last reply if any. A
+/// finished run returns the declared output alone, so its format stays exact.
+pub fn failure_text(why: Untrusted<Str>, reply: Untrusted<Str>, blocked: Bool) -> Untrusted<Str> {
+  let status = if blocked { "blocked" } else { "partial" }
+  let tail = if text.is_empty(text.trim(reply)) { "" } else { "\nLast reply: {reply}" }
+  "Status: {status}\nNot done: {why}{tail}"
+}
+
 /// Whether a tool call is one the brief allows.
 pub fn allowed(name: Untrusted<Str>, named: [Untrusted<Str>]) -> Bool {
   list.any(named, _ == name)
@@ -89,18 +109,22 @@ pub harness task(task: TaskInput) -> Report
   var retried = false
   loop {
     if steps >= max_steps {
-      break { text: "Stopped at the step limit before every step was done.", ok: false }
+      break { text: failure_text("stopped at the step limit before every step was done.", "", false), ok: false }
     }
     let reply = model.chat(conv)
     steps += 1
     if list.is_empty(reply.tool_calls) {
+      if let why = blocked_reason(reply.text) {
+        eval.metric("apparitor_refused_calls", math.to_float(refused))
+        break { text: failure_text("a step could not be done: {why}", "", true), ok: false }
+      }
       if output_ok(o.format, reply.text) {
         eval.metric("apparitor_refused_calls", math.to_float(refused))
         eval.metric("apparitor_brief_steps", math.to_float(o.steps))
         break { text: reply.text, ok: true }
       }
       if retried {
-        break { text: reply.text, ok: false }
+        break { text: failure_text("the reply did not meet the declared output format after one retry.", reply.text, false), ok: false }
       }
       retried = true
       context.notice(conv, "Your reply does not meet the output format the brief declares. Reply again with only the output, in that format.")

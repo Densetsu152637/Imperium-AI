@@ -84,7 +84,7 @@ pub use bench::Bench;
 pub use downloads::Downloads;
 pub use endpoint::EndpointFile;
 pub use environments::{EnvironmentError, Environments};
-pub use github_token::{EnvToken, GhThenEnv, daemon_github};
+pub use github_token::{EnvToken, GhThenEnv, SecretToken, daemon_github};
 pub use initiative::{InitiativeBook, Outcome as InitiativeOutcome};
 pub use load::{LoadMonitor, ManualLoad, Sample, classify};
 pub use local::LocalRuntime;
