@@ -5,6 +5,7 @@
 #![warn(unreachable_pub)]
 
 mod floor;
+pub mod migrate;
 pub mod packs;
 pub mod permissions;
 pub mod profile;

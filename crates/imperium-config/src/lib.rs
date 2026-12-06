@@ -41,7 +41,7 @@ pub use cloud_endpoint::{
 pub use endpoints::{save_endpoint, valid_endpoint_id};
 pub use environment::{
     ENVIRONMENT_CONFIG_FILES, EnvironmentConfig, EnvironmentSettings, RepoSuggestions,
-    SuggestedMarketplace, SuggestedPlugin,
+    RepositoryPermissions, RepositoryRule, SuggestedMarketplace, SuggestedPlugin,
 };
 pub use layers::{
     Config, ConfigError, Explained, Layer, Source, load, load_layers, replace_app_layer,
@@ -65,7 +65,9 @@ pub use mcp_servers::{
     MAX_SERVER_NAME, remove_mcp_server, save_mcp_server, set_mcp_server_enabled, valid_server_name,
 };
 pub use paths::{Paths, PathsError};
-pub use permissions::{AutoPermissionSettings, PermissionSettings, save_permissions};
+pub use permissions::{
+    AutoPermissionSettings, PermissionSettings, save_permission_lists, save_permissions,
+};
 pub use registry::{
     SETTINGS, SetError, SettingDef, SettingKind, SettingState, describe, describe_key,
     migrate_local_switch, set_user_setting, setting,

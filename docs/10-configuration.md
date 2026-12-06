@@ -231,6 +231,8 @@ listed; edit them in the file.
 | `permissions.mode` | `default` | The [permission mode](05-tools-and-isolation.md#permission-modes-implemented) sessions people start begin in: `ask` (ask before anything not read-only, ignoring allow rules), `default` (the rules decide), `auto` (like `default`, but a classifier may let a call that would ask run; see [auto mode](05-tools-and-isolation.md#auto-mode-implemented)), `accept_edits` (file edits run without asking), `plan` (read and plan only), or `full` (everything runs except what deny rules or the safety floor stop; the floor is a best-effort guard against destructive commands and secret-file writes that applies everywhere, unattended sessions' pre-approved tools included, but is not a security boundary). Each session changes its own (`session.control` `set_permission_mode`, `/mode` in the CLI, the selector in the session footer); unattended sessions (schedules, project agents, auto-fix) start in `default`; ask rules ask every time in every mode. Applies without a restart, to sessions created from then on. **User-only:** `config.set` of it is answered only to the user's own process on the local socket, `-32005` otherwise, since it widens what agents may do ([05](05-tools-and-isolation.md)); on a server it stays open. |
 | `permissions.auto.model`, `timeout_s`, `max_fallbacks`, `cooldown_s` | none, `20`, `3`, `300` | The classifier of the `auto` permission mode ([auto mode](05-tools-and-isolation.md#auto-mode-implemented)): the model table `id` or `<endpoint>:<model>` of the model that classifies (empty: routing picks the cheapest basic-tier model, on this machine when the session's model runs here; a hosted row is refused for a local session and the user is asked); seconds one classification may take; consecutive asks or errors after which it rests; seconds it rests, during which every call asks. Applies to sessions started afterwards. **User-only:** `config.set` of it is answered only to the user's own process on the local socket, `-32005` otherwise, since it widens what agents may do ([05](05-tools-and-isolation.md)); on a server it stays open. |
 | `permissions.grants`, `permissions.rules` | none | Path grants outside environments (`{ path, mode }`, mode `read` or `read_write`) and allow / ask / deny rules (`{ tool, pattern, action }`) for every environment; edited in Settings → Permissions ([permissions](05-tools-and-isolation.md#permissions)). **User-only:** `config.set` of it is answered only to the user's own process on the local socket, `-32005` otherwise, since it widens what agents may do ([05](05-tools-and-isolation.md)); on a server it stays open. |
+| `permissions.allow`, `permissions.ask`, `permissions.deny`, `permissions.additionalDirectories` | none | Claude Code's three rule lists (`Bash(npm test *)`, `Read(~/.cargo/**)`, `WebFetch(domain:docs.rs)`, `mcp__github__get_*`) and its folder list, read from the user file beside the older `rules` (a project's `.imperium/config.toml` may add `ask` and `deny` only, and its `.claude/settings.json` its `permissions.ask` and `permissions.deny`). **Nothing decides a call from these yet:** the older `rules` still do, and `imperium permissions migrate --dry-run` prints how those convert (see [permission rules, old and new shape](#permission-rules-old-and-new-shape)). A rule is kept as the text written; one that does not parse is reported, never turned into a looser one. **User-only:** as for `permissions.rules`. |
+| `permissions.needs_review` | none | Allow rules converted from an older rule that would allow more in the new grammar (a `*` inside a word crosses spaces) or would let a command run any code (an interpreter, a shell, a wrapper, a runner, or every command). They are kept here, listed by the migration report, and **not applied** until you move one to `permissions.allow` or narrow it. |
 | `budgets.week_start`, `budgets.month_start_day`, `budgets.thresholds` | `monday`, `1`, `[50, 80, 100]` | When weekly budgets start (a day name) and monthly ones reset (1 to 28), at local midnight; the percentages that alert for budgets without their own ([budgets](#budgets)) |
 | `budgets.limits` | none | Token and cost budgets (`{ id, name, scope, target, window, tokens, cost_usd, thresholds, action }`); edited in Settings → Budgets ([budgets](#budgets)) |
 | `projects` | none | `[[projects]]` with `path`, `agent` (run a project agent), `agent_model`, `max_sessions` (2), `max_sessions_per_day` (20), `prefer_quiet` (default `true`: the agent's sessions get their brief only when the machine is quiet, for at most `max_defer`, default `2h`) |
@@ -264,6 +266,36 @@ listed; edit them in the file.
 | `limits.watchdog.enabled`, `limits.watchdog.reserve_mb` | `true`, `"auto"` | The low-memory watchdog's switch and the free memory it keeps (8% of RAM, at least 2 GiB) |
 
 Configuration is read when the daemon starts; restart it after editing.
+
+### Permission rules, old and new shape
+
+`[permissions]` still reads the older `rules = [{ tool, pattern, action }]` and also reads Claude
+Code's `allow`, `ask` and `deny` lists and `additionalDirectories` (the user file; an
+environment's rules in `environments.json` stay in the older shape for now). Evaluation still
+uses the older shape; the new lists are read, kept as written, and reported.
+
+`imperium permissions migrate --dry-run` reads your configuration, your environments and each
+local environment's own files, writes nothing, and prints:
+
+- each older rule as the rule string it converts to (`run_command` `cargo test` becomes
+  `Bash(cargo test *)`; `read_file` and `list_dir` become `Read`, `write_file` and `edit_file`
+  become `Edit`; a tool `*` with a path becomes both; an absolute path gains `//`);
+- every allow rule held back as "needs review, not applied": a `*` or `?` inside a word (Claude
+  Code's `*` crosses spaces, so the rule would allow more), a program that runs any code (an
+  interpreter, a shell, a wrapper, a runner), an allow for every command, a path pattern whose
+  meaning differs between the grammars. These are kept in `permissions.needs_review` and do
+  nothing until you accept or narrow them;
+- each relative path anchored to an environment's first folder (`src/**` becomes `/src/**`), and
+  each environment allow that used to override a stricter global deny or ask and now loses to it;
+- what a project's `.claude/settings.json` adds: its `permissions.ask` and `permissions.deny`; its
+  `permissions.allow` is read and held, never applied from this read; its `additionalDirectories`,
+  `defaultMode` and `hooks` are ignored and listed. A file that is not valid adds nothing, so the
+  ask and deny rules it meant to add are not in force, and it is named here and among the
+  environment's refused lines;
+- every change to what runs unasked, with the setting that turns it on.
+
+A deny or ask rule that cannot be written exactly is widened to the whole tool, never dropped; an
+allow rule that cannot be read with certainty is held, never guessed.
 
 ## Initiative
 
