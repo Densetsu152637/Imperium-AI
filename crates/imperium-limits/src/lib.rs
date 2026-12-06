@@ -26,6 +26,7 @@
 #[cfg(target_os = "linux")]
 pub mod cgroup;
 pub mod cli;
+pub mod confine;
 pub mod delegation;
 #[cfg(target_os = "linux")]
 pub mod launcher;
@@ -352,8 +353,104 @@ impl Limits {
         spec: UnitSpec,
         program: impl AsRef<OsStr>,
     ) -> Result<UnitCommand, LimitError> {
+        #[cfg(target_os = "linux")]
+        let (command, prepared) = self.inner.command(spec, program.as_ref(), None)?;
+        #[cfg(not(target_os = "linux"))]
         let (command, prepared) = self.inner.command(spec, program.as_ref())?;
         Ok(UnitCommand { command, prepared })
+    }
+
+    /// Sets the total's caps again (`limits.mode` changed, or the settings did). Running units
+    /// are held to the new caps at once where the mechanism allows it.
+    ///
+    /// # Errors
+    /// When the total's job or cgroup refuses the caps.
+    pub fn set_total(&self, caps: Caps) -> Result<(), LimitError> {
+        self.inner.set_total(caps)?;
+        self.groups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert("total".to_owned(), caps);
+        Ok(())
+    }
+
+    /// Forgets a session's aggregate once the session has ended: what is left in it is stopped
+    /// and its job or cgroup goes away (a cgroup once its last unit has cleaned up).
+    pub fn remove_session(&self, session: &str) {
+        self.inner.remove_session(session);
+        self.groups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&format!("session:{session}"));
+    }
+
+    /// The memory a session's units use now, where the mechanism measures a session as one
+    /// (a cgroup's charge, a job's committed memory); `None` elsewhere or for an unknown session.
+    #[must_use]
+    pub fn session_memory(&self, session: &str) -> Option<u64> {
+        self.inner.session_memory(session)
+    }
+
+    /// The caps a group (`total` or `session:<id>`) was last given.
+    #[must_use]
+    pub fn group_caps(&self, group: &str) -> Option<Caps> {
+        self.groups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(group)
+            .copied()
+    }
+}
+
+impl Limits {
+    /// Like [`Limits::command`], for a command built elsewhere (a sandbox's or a container
+    /// runtime's), which keeps its program, arguments, environment, working folder and (off
+    /// Linux) its pre-exec hooks and raw arguments.
+    ///
+    /// On Linux the unit starts through the launcher, so the command is rebuilt behind it from
+    /// its program, arguments, environment changes and working folder; a hook set on `command`
+    /// with `pre_exec` does not carry over. A Landlock confinement therefore travels as
+    /// `confinement`, which the launcher applies itself after joining the unit; it is Linux
+    /// only, and elsewhere a confinement is refused rather than dropped.
+    ///
+    /// # Errors
+    /// When the unit's job or cgroup cannot be created, or a confinement is asked for off Linux.
+    pub fn wrap(
+        &self,
+        spec: UnitSpec,
+        command: Command,
+        confinement: Option<&confine::Confinement>,
+    ) -> Result<UnitCommand, LimitError> {
+        #[cfg(target_os = "linux")]
+        {
+            let std = command.as_std();
+            let (mut unit, prepared) = self.inner.command(spec, std.get_program(), confinement)?;
+            unit.args(std.get_args());
+            for (name, value) in std.get_envs() {
+                match value {
+                    Some(value) => unit.env(name, value),
+                    None => unit.env_remove(name),
+                };
+            }
+            if let Some(dir) = std.get_current_dir() {
+                unit.current_dir(dir);
+            }
+            Ok(UnitCommand {
+                command: unit,
+                prepared,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if confinement.is_some() {
+                return Err(LimitError::new(
+                    "confine",
+                    "a Landlock confinement needs Linux",
+                ));
+            }
+            let (_, prepared) = self.inner.command(spec, command.as_std().get_program())?;
+            Ok(UnitCommand { command, prepared })
+        }
     }
 }
 
@@ -459,11 +556,28 @@ impl Unit {
         self.os.usage()
     }
 
+    /// The names of the processes in the unit now (for a lingering tree's notice).
+    #[must_use]
+    pub fn process_names(&self) -> Vec<String> {
+        self.os.process_names()
+    }
+
     /// Caps this unit was given that this host's mechanism does not enforce (the CPU cap on macOS
     /// and in the Linux fallback, for example). They are reported, not silently dropped.
     #[must_use]
     pub fn not_enforced(&self) -> Vec<Limit> {
         self.os.not_enforced()
+    }
+
+    /// A cheap copy that can stop the unit and read its use from another task while this value
+    /// waits on it. Unlike dropping the [`Unit`], dropping a handle stops nothing.
+    #[must_use]
+    pub fn handle(&self) -> UnitHandle {
+        UnitHandle {
+            os: Arc::clone(&self.os),
+            stop_tx: self.stop_tx.clone(),
+            finished: self.finished.clone(),
+        }
     }
 
     /// Stops the whole tree. [`Unit::ended`] then reports [`Ending::Stopped`] unless a cap got
@@ -496,6 +610,39 @@ impl Unit {
     #[must_use]
     pub fn snapshot_time(&self) -> Duration {
         self.os.snapshot_time()
+    }
+}
+
+/// A copy of a [`Unit`]'s controls: stop it, read its use, ask whether anything of it runs.
+#[derive(Clone)]
+pub struct UnitHandle {
+    os: Arc<backend::UnitOs>,
+    stop_tx: mpsc::UnboundedSender<()>,
+    finished: watch::Receiver<Option<Ending>>,
+}
+
+impl fmt::Debug for UnitHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnitHandle").finish_non_exhaustive()
+    }
+}
+
+impl UnitHandle {
+    /// Stops the whole tree (see [`Unit::stop`]).
+    pub fn stop(&self) {
+        let _ = self.stop_tx.send(());
+    }
+
+    /// Current and peak use.
+    #[must_use]
+    pub fn usage(&self) -> Usage {
+        self.os.usage()
+    }
+
+    /// Whether the unit's main process or anything it started may still run.
+    #[must_use]
+    pub fn alive(&self) -> bool {
+        self.finished.borrow().is_none()
     }
 }
 
