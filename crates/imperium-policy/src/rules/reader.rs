@@ -1510,52 +1510,58 @@ fn analyse_cmd(line: &str) -> CommandAnalysis {
 /// A part of a `cmd` line: no wrappers or assignments, and the program compared without case,
 /// folder or extension.
 fn cmd_part(original: &[String]) -> CommandPart {
-    // `@del`, `del,/q` and `rd/s/q` all run `del` and `rd`: the program ends at the first
-    // `,`, `;`, `=` or `/`, and a leading `@` only silences echo.
-    let first = original[0].trim_start_matches('@');
+    // The only form an allow rule sees is the text as written: `cmd` runs `git/../evil.exe`
+    // as a path, so the program is not cut at `/` for allow.
+    let text = original.join(" ");
+    // Deny and ask rules see two names for the program: the file name of the whole first
+    // token (`C:/Windows/System32/curl.exe` is `curl`), and the name before the first `,`, `;`,
+    // `=` or `/` (`del,/q` and `rd/s/q` run `del` and `rd`). A leading `@` only silences echo.
+    let first = original[0].replace('"', "");
+    let first = first.trim_start_matches('@');
+    let whole = name_of(first);
     let end = first.find([',', ';', '=', '/']).unwrap_or(first.len());
+    let split = name_of(&first[..end]);
     let tail = first[end..].trim_start_matches([',', ';', '=']);
-    let mut words: Vec<String> = vec![first[..end].to_string()];
-    if !tail.is_empty() {
-        words.push(tail.to_string());
-    }
-    words.extend(original[1..].iter().cloned());
-    let words = &words[..];
-    let text = words.join(" ");
-    let name = name_of(&words[0].replace('"', ""));
-    let named = std::iter::once(name.as_str())
-        .chain(words[1..].iter().map(String::as_str))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let launches_shell = matches!(
-        name.as_str(),
-        "cmd"
-            | "powershell"
-            | "pwsh"
-            | "wsl"
-            | "bash"
-            | "sh"
-            | "start"
-            | "call"
-            | "forfiles"
-            | "wscript"
-            | "cscript"
-            | "mshta"
-            | "rundll32"
-            | "schtasks"
-            | "runas"
-    );
+    let mut named_forms = Vec::new();
+    let mut with_rest = |name: &str, extra: Option<&str>| {
+        let words = std::iter::once(name)
+            .chain(extra)
+            .chain(original[1..].iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if words != text && !named_forms.contains(&words) {
+            named_forms.push(words);
+        }
+    };
+    with_rest(&whole, None);
+    with_rest(&split, (!tail.is_empty()).then_some(tail));
+    let launches_shell = [&whole, &split].iter().any(|name| {
+        matches!(
+            name.as_str(),
+            "cmd"
+                | "powershell"
+                | "pwsh"
+                | "wsl"
+                | "bash"
+                | "sh"
+                | "start"
+                | "call"
+                | "forfiles"
+                | "wscript"
+                | "cscript"
+                | "mshta"
+                | "rundll32"
+                | "schtasks"
+                | "runas"
+        )
+    });
     CommandPart {
         text: text.clone(),
         assigned: Vec::new(),
-        core: words.to_vec(),
+        core: original.to_vec(),
         dynamic: launches_shell,
         embedded: false,
-        named_forms: if named == text {
-            Vec::new()
-        } else {
-            vec![named]
-        },
+        named_forms,
         forms: vec![Form { text, allow: true }],
         outputs: Vec::new(),
     }

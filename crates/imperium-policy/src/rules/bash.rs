@@ -958,4 +958,37 @@ mod hardening {
         assert!(denies("rm *", &padded));
         assert!(!allows("rm *", &padded));
     }
+
+    fn allows_cmd(rule: &str, line: &str) -> bool {
+        allows_with(&[rule], line, Dialect::Cmd)
+    }
+
+    #[test]
+    fn cmd_slash_paths_are_one_program_for_allow_and_named_for_deny() {
+        for line in [
+            "git/../x.exe",
+            r"git/..\evil",
+            "git/../evil.exe status",
+            "git,evil",
+        ] {
+            assert!(!allows_cmd("git *", line), "{line}");
+        }
+        assert!(allows_cmd("git *", "git status"));
+        for line in [
+            "C:/Windows/System32/curl.exe https://x",
+            "\"C:/Windows/System32/curl.exe\" https://x",
+            r"C:\Windows\System32\curl.exe https://x",
+            "@C:/Windows/System32/CURL.EXE https://x",
+        ] {
+            assert!(denies_cmd("curl *", line), "{line}");
+            assert!(!allows_cmd("curl *", line), "{line}");
+        }
+        let launcher = analyse("\"C:/Windows/System32/cmd.exe\" /c del x", Dialect::Cmd);
+        assert!(launcher.parts[0].dynamic);
+        assert!(analyse("C:/Windows/System32/cmd.exe /c del x", Dialect::Cmd).parts[0].dynamic);
+        assert!(analyse(r"C:\Windows\System32\WScript.EXE x.vbs", Dialect::Cmd).parts[0].dynamic);
+        // The split names still work.
+        assert!(denies_cmd("del *", "del,/q x"));
+        assert!(denies_cmd("rd *", r"rd/s/q C:\x"));
+    }
 }
