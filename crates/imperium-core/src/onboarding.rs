@@ -341,10 +341,9 @@ pub(crate) fn add_endpoint(
             let name: imperium_config::SecretName = format!("{id}-api-key")
                 .parse()
                 .map_err(|error: imperium_config::SecretError| invalid(error.to_string()))?;
-            state
-                .secrets()
-                .store(&name, key)
-                .map_err(|error| internal(format!("could not store the API key: {error}")))?;
+            state.secrets().store(&name, key).map_err(|error| {
+                crate::rpc::errors::secret_failure(&error, "could not store the API key")
+            })?;
             Some(name)
         }
     };
