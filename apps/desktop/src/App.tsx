@@ -53,7 +53,27 @@ import type {
   SessionSubscribeResult,
 } from "@imperium/protocol";
 
-import { DaemonClient, type DaemonConnection } from "@imperium/client";
+import {
+  DaemonClient,
+  type DaemonConnection,
+  agentDelivery,
+  finishedMeanwhile,
+  followUpText,
+  applyEvent,
+  DEFAULT_RESUME_POLICY,
+  markAnswered,
+  markQuestionsAnswered,
+  markSent,
+  newSession,
+  sessionTitle,
+  snapshotSessions,
+  updateSent,
+  type SessionOptions,
+  type SessionState,
+  applyResidency,
+  type Residency,
+  useSessionStore,
+} from "@imperium/client";
 import { findDaemon, rememberDevConnection } from "./daemon/connection";
 import { addColumn, reconcile, removeColumn, sameArrangement, visibleColumns, type Arrangement, type DropTarget } from "./layout/arrangement";
 import { classifyColumns, foldColumns, isNarrow } from "./layout/fold";

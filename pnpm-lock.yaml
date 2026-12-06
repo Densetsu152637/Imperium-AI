@@ -92,15 +92,6 @@ importers:
 
   packages/client:
     devDependencies:
-      '@imperium/protocol':
-        specifier: workspace:*
-        version: link:../protocol
-      typescript:
-        specifier: ^7.0.2
-        version: 7.0.2
-
-  packages/client:
-    devDependencies:
       '@imperium/mod-sdk':
         specifier: workspace:*
         version: link:../mod-sdk
