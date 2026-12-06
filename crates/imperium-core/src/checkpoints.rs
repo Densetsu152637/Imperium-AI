@@ -50,7 +50,7 @@ pub(crate) type Files = BTreeMap<String, Entry>;
 
 /// Blob ids of files already hashed, by path, size, and modification time, so unchanged files
 /// are not read again.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct HashCache(HashMap<String, (u64, u128, String)>);
 
 /// Whether a path from git is a plain relative path inside the working tree.
@@ -69,7 +69,53 @@ pub(crate) fn safe_relative(path: &str) -> bool {
 /// The files git would see in the working tree at `top`: tracked files that exist and untracked
 /// files that are not ignored, each hashed into the object store as it is.
 pub(crate) fn working_files(top: &Path, cache: &mut HashCache) -> Result<Files, String> {
-    let staged = run(command(top).args(["ls-files", "-z", "--stage"]))?;
+    scan_files(top, cache, &Scan::default()).map(|scanned| scanned.files)
+}
+
+/// How many files `hash-object` is given at a time: the scan looks at its deadline and its
+/// count of changes between batches.
+const BATCH: usize = 256;
+
+/// New files larger than this are not hashed when the turn's changes are listed.
+const LARGE_FILE: u64 = 8 * 1024 * 1024;
+
+/// What [`scan_files`] may do. The default is what a checkpoint does: hash every file into the
+/// object store.
+#[derive(Default)]
+pub(crate) struct Scan<'a> {
+    /// Only compute ids (`hash-object` without `-w`): the repository is not written to.
+    read_only: bool,
+    /// Gives up (an error) when this passes between batches of files.
+    deadline: Option<std::time::Instant>,
+    /// The files as they were: with `stop_after`, the scan ends once more files than that
+    /// differ from them, and a new file over [`LARGE_FILE`] is not hashed.
+    before: Option<&'a Files>,
+    stop_after: usize,
+}
+
+/// The files [`scan_files`] found.
+pub(crate) struct Scanned {
+    pub(crate) files: Files,
+    /// New files over the size limit, which are in `files` without an id.
+    pub(crate) large: BTreeSet<String>,
+    /// The scan stopped early: `files` is missing some of the working tree.
+    pub(crate) truncated: bool,
+}
+
+pub(crate) fn scan_files(
+    top: &Path,
+    cache: &mut HashCache,
+    scan: &Scan<'_>,
+) -> Result<Scanned, String> {
+    // With a deadline every git call is bounded by it: the child is killed when it passes.
+    let git = |command: &mut std::process::Command, input: Option<Vec<u8>>| match scan.deadline {
+        Some(deadline) => safe_git::run_until(command, input, deadline),
+        None => match input {
+            Some(input) => run_with_input(command, input),
+            None => run(command),
+        },
+    };
+    let staged = git(command(top).args(["ls-files", "-z", "--stage"]), None)?;
     let mut tracked: HashMap<String, Entry> = HashMap::new();
     for record in staged.split(|byte| *byte == 0).filter(|r| !r.is_empty()) {
         let Ok(record) = std::str::from_utf8(record) else {
@@ -86,7 +132,10 @@ pub(crate) fn working_files(top: &Path, cache: &mut HashCache) -> Result<Files, 
             });
         }
     }
-    let others = run(command(top).args(["ls-files", "-z", "--others", "--exclude-standard"]))?;
+    let others = git(
+        command(top).args(["ls-files", "-z", "--others", "--exclude-standard"]),
+        None,
+    )?;
     let mut paths: BTreeSet<String> = tracked.keys().cloned().collect();
     for path in others.split(|byte| *byte == 0).filter(|p| !p.is_empty()) {
         if let Ok(path) = std::str::from_utf8(path)
@@ -99,6 +148,7 @@ pub(crate) fn working_files(top: &Path, cache: &mut HashCache) -> Result<Files, 
     let mut files = Files::new();
     let mut to_hash: Vec<(String, String, u64, u128, bool)> = Vec::new();
     let mut links: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut large = BTreeSet::new();
     for path in paths {
         let known = tracked.get(&path);
         if let Some(entry) = known.filter(|entry| entry.mode == "160000") {
@@ -145,53 +195,94 @@ pub(crate) fn working_files(top: &Path, cache: &mut HashCache) -> Result<Files, 
             );
             continue;
         }
+        if let Some(before) = scan.before
+            && meta.len() > LARGE_FILE
+            && known.is_none()
+            && !before.contains_key(&path)
+        {
+            large.insert(path.clone());
+            files.insert(
+                path,
+                Entry {
+                    mode,
+                    sha: String::new(),
+                },
+            );
+            continue;
+        }
         let settled = modified
             .and_then(|time| now.duration_since(time).ok())
             .is_some_and(|age| age > RACY);
         to_hash.push((path, mode, meta.len(), mtime, settled));
     }
-    if !to_hash.is_empty() {
+    let differs = |files: &Files, path: &str| {
+        scan.before
+            .is_some_and(|before| before.get(path) != files.get(path))
+    };
+    let mut changed = files.keys().filter(|path| differs(&files, path)).count();
+    let hash_flags: &[&str] = if scan.read_only {
+        &["hash-object", "--no-filters"]
+    } else {
+        &["hash-object", "-w", "--no-filters"]
+    };
+    let mut truncated = false;
+    for batch in to_hash.chunks(BATCH) {
+        if scan
+            .deadline
+            .is_some_and(|deadline| std::time::Instant::now() > deadline)
+        {
+            return Err("the files could not be compared in time".into());
+        }
+        if scan.before.is_some() && changed > scan.stop_after {
+            truncated = true;
+            break;
+        }
         let mut input = Vec::new();
-        for (path, ..) in &to_hash {
+        for (path, ..) in batch {
             input.extend_from_slice(path.as_bytes());
             input.push(b'\n');
         }
-        let out = run_with_input(
-            command(top).args(["hash-object", "-w", "--no-filters", "--stdin-paths"]),
-            input,
-        )?;
+        let out = run_with_input(command(top).args(hash_flags).arg("--stdin-paths"), input)?;
         let out = String::from_utf8_lossy(&out);
         let shas: Vec<&str> = out.lines().collect();
-        if shas.len() != to_hash.len() {
+        if shas.len() != batch.len() {
             return Err("git hash-object returned the wrong number of ids".into());
         }
-        for ((path, mode, len, mtime, settled), sha) in to_hash.into_iter().zip(shas) {
-            if settled {
-                cache.0.insert(path.clone(), (len, mtime, sha.to_string()));
+        for ((path, mode, len, mtime, settled), sha) in batch.iter().zip(shas) {
+            if *settled && !scan.read_only {
+                cache
+                    .0
+                    .insert(path.clone(), (*len, *mtime, sha.to_string()));
             }
+            files.insert(
+                path.clone(),
+                Entry {
+                    mode: mode.clone(),
+                    sha: sha.to_string(),
+                },
+            );
+            if differs(&files, path) {
+                changed += 1;
+            }
+        }
+    }
+    if !truncated {
+        for (path, target) in links {
+            let out = run_with_input(command(top).args(hash_flags).arg("--stdin"), target)?;
             files.insert(
                 path,
                 Entry {
-                    mode,
-                    sha: sha.to_string(),
+                    mode: "120000".into(),
+                    sha: text(&out),
                 },
             );
         }
     }
-    for (path, target) in links {
-        let out = run_with_input(
-            command(top).args(["hash-object", "-w", "--no-filters", "--stdin"]),
-            target,
-        )?;
-        files.insert(
-            path,
-            Entry {
-                mode: "120000".into(),
-                sha: text(&out),
-            },
-        );
-    }
-    Ok(files)
+    Ok(Scanned {
+        files,
+        large,
+        truncated,
+    })
 }
 
 #[cfg(unix)]
@@ -456,6 +547,8 @@ struct Pending {
     journal_offset: u64,
     messages: Option<Vec<u8>>,
     snapshots: Vec<Snapshot>,
+    /// Folders of the session outside git, which nothing compares.
+    unwatched: usize,
 }
 
 #[derive(Debug, Default)]
@@ -533,15 +626,21 @@ impl SessionCheckpoints {
 
     /// The working trees of the git repositories the session's folders are in.
     pub(crate) fn repositories(&self) -> Vec<PathBuf> {
+        self.repositories_and_unwatched().0
+    }
+
+    /// The repositories, and how many of the session's folders are in none.
+    fn repositories_and_unwatched(&self) -> (Vec<PathBuf>, usize) {
         let mut tops: Vec<PathBuf> = Vec::new();
+        let mut unwatched = 0;
         for folder in &self.folders {
-            if let Some(top) = safe_git::toplevel(folder)
-                && !tops.contains(&top)
-            {
-                tops.push(top);
+            match safe_git::toplevel(folder) {
+                Some(top) if !tops.contains(&top) => tops.push(top),
+                Some(_) => {}
+                None => unwatched += 1,
             }
         }
-        tops
+        (tops, unwatched)
     }
 
     /// The files git would see in the working tree at `top`, with the session's hash cache.
@@ -618,6 +717,7 @@ impl SessionCheckpoints {
             journal_offset,
             messages,
             snapshots,
+            unwatched: _,
         } = taken;
         let number = self.next_number();
         let headline = prompt.lines().next().unwrap_or_default();
@@ -688,6 +788,7 @@ impl SessionCheckpoints {
             journal_offset: offset,
             messages: None,
             snapshots,
+            unwatched: 0,
         };
         self.keep("rewind", taken, BTreeMap::new())
     }
@@ -771,7 +872,8 @@ impl imperium_engine::TurnCheckpoints for SessionCheckpoints {
     fn before_turn(&self, prompt: &str) {
         let mut inner = self.lock();
         let mut snapshots = Vec::new();
-        for top in self.repositories() {
+        let (tops, unwatched) = self.repositories_and_unwatched();
+        for top in tops {
             match self.snapshot(&mut inner, &top) {
                 Ok(snapshot) => snapshots.push(snapshot),
                 Err(error) => {
@@ -790,7 +892,91 @@ impl imperium_engine::TurnCheckpoints for SessionCheckpoints {
             journal_offset: begun.journal_offset,
             messages: begun.messages,
             snapshots,
+            unwatched,
         });
+    }
+
+    fn changes(
+        &self,
+        limit: usize,
+        deadline: std::time::Instant,
+    ) -> Result<imperium_engine::ChangeScan, String> {
+        // What the turn started with is copied under the lock, which is then let go: hashing
+        // the folders holds nothing, so a turn that ends meanwhile still finds its record, and
+        // a scan that fails or panics leaves it as it was.
+        let (recorded, unwatched): (Vec<(PathBuf, Files, HashCache)>, usize) = {
+            let mut inner = self.lock();
+            let snapshots: Vec<(PathBuf, Files)> = match inner.pending.as_ref() {
+                Some(pending) => pending
+                    .snapshots
+                    .iter()
+                    .map(|snapshot| (snapshot.top.clone(), snapshot.files.clone()))
+                    .collect(),
+                None => {
+                    return Err("no turn is recording its files: the session's folders are                                 outside git, or no turn is running"
+                        .to_string());
+                }
+            };
+            let unwatched = inner
+                .pending
+                .as_ref()
+                .map_or(0, |pending| pending.unwatched);
+            let recorded = snapshots
+                .into_iter()
+                .map(|(top, files)| {
+                    let cache = inner.caches.entry(top.clone()).or_default().clone();
+                    (top, files, cache)
+                })
+                .collect();
+            (recorded, unwatched)
+        };
+        if recorded.is_empty() {
+            return Err(
+                "the session's folders are not in a git repository, so no change set is kept"
+                    .to_string(),
+            );
+        }
+        let mut scan = imperium_engine::ChangeScan {
+            unwatched,
+            ..Default::default()
+        };
+        for (top, before, mut cache) in recorded {
+            let options = Scan {
+                read_only: true,
+                deadline: Some(deadline),
+                before: Some(&before),
+                stop_after: limit,
+            };
+            let scanned = scan_files(&top, &mut cache, &options)
+                .map_err(|error| format!("the files could not be compared: {error}"))?;
+            scan.truncated |= scanned.truncated;
+            let mut paths: BTreeSet<&String> = scanned.files.keys().collect();
+            if !scanned.truncated {
+                paths.extend(before.keys());
+            }
+            for path in paths {
+                if !safe_relative(path) {
+                    continue;
+                }
+                let (was, now) = (before.get(path), scanned.files.get(path));
+                if was == now
+                    || was.is_some_and(|entry| entry.mode == "160000")
+                    || now.is_some_and(|entry| entry.mode == "160000")
+                {
+                    continue;
+                }
+                let large = scanned.large.contains(path);
+                scan.changes.push(imperium_engine::FileChange {
+                    path: top.join(path),
+                    before: was.map(|entry| entry.sha.clone()),
+                    after: now
+                        .map(|entry| entry.sha.clone())
+                        .filter(|sha| !sha.is_empty()),
+                    large,
+                });
+            }
+        }
+        Ok(scan)
     }
 
     fn after_turn(&self) {
@@ -1035,6 +1221,237 @@ mod tests {
         assert!(checkpoints.turn_running());
         checkpoints.after_turn();
         assert!(!checkpoints.turn_running(), "the turn is over");
+    }
+
+    // ---- the turn's changes (`turn.changes`) ----
+
+    fn run_git(dir: &Path, args: &[&str]) -> bool {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    /// A repository with `keep.txt`, `edit.txt` and `gone.txt` committed, `.env` ignored.
+    fn changes_repo() -> (tempfile::TempDir, PathBuf) {
+        let guard = tempfile::tempdir().unwrap();
+        let repo = safe_git::plain(&guard.path().canonicalize().unwrap());
+        assert!(run_git(&repo, &["init", "-q"]));
+        std::fs::write(repo.join("keep.txt"), "keep\n").unwrap();
+        std::fs::write(repo.join("edit.txt"), "one\n").unwrap();
+        std::fs::write(repo.join("gone.txt"), "bye\n").unwrap();
+        std::fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+        assert!(run_git(&repo, &["add", "."]));
+        assert!(run_git(&repo, &["commit", "-q", "-m", "init"]));
+        std::fs::write(repo.join(".env"), "SECRET=1\n").unwrap();
+        (guard, repo)
+    }
+
+    fn checkpoints_for(repo: &Path, data: &Path) -> Arc<SessionCheckpoints> {
+        Arc::new(SessionCheckpoints::new(
+            Weak::new(),
+            data,
+            "s",
+            data.join("journal.jsonl"),
+            vec![repo.to_path_buf()],
+        ))
+    }
+
+    fn soon() -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_secs(60)
+    }
+
+    #[test]
+    fn the_turns_changes_are_added_modified_and_deleted_files_and_never_an_ignored_one() {
+        let (_guard, repo) = changes_repo();
+        let data = tempfile::tempdir().unwrap();
+        let checkpoints = checkpoints_for(&repo, data.path());
+        // Before any turn is recorded there is nothing to compare with: that is an error, not
+        // an empty change set.
+        assert!(checkpoints.changes(100, soon()).is_err());
+        checkpoints.begin_turn();
+        checkpoints.before_turn("go");
+        let none = checkpoints.changes(100, soon()).unwrap();
+        assert!(none.changes.is_empty() && !none.truncated, "{none:?}");
+        std::fs::write(repo.join("edit.txt"), "two\n").unwrap();
+        std::fs::remove_file(repo.join("gone.txt")).unwrap();
+        std::fs::write(repo.join("new.txt"), "new\n").unwrap();
+        std::fs::write(repo.join(".env"), "SECRET=2\n").unwrap();
+        let scan = checkpoints.changes(100, soon()).unwrap();
+        let by_name: std::collections::BTreeMap<String, (bool, bool)> = scan
+            .changes
+            .iter()
+            .map(|change| {
+                (
+                    change
+                        .path
+                        .strip_prefix(&repo)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                    (change.before.is_some(), change.after.is_some()),
+                )
+            })
+            .collect();
+        assert_eq!(by_name.len(), 3, "{scan:?}");
+        assert_eq!(by_name["edit.txt"], (true, true));
+        assert_eq!(by_name["gone.txt"], (true, false), "a deletion is reported");
+        assert_eq!(by_name["new.txt"], (false, true));
+        assert!(!by_name.contains_key(".env"), "an ignored file is not seen");
+        assert_eq!(scan.unwatched, 0);
+        let edit = scan
+            .changes
+            .iter()
+            .find(|c| c.path.ends_with("edit.txt"))
+            .unwrap();
+        assert_ne!(edit.before, edit.after);
+        // Read only: the new content was not written to the object store.
+        let added = scan
+            .changes
+            .iter()
+            .find(|c| c.path.ends_with("new.txt"))
+            .unwrap();
+        assert!(!run_git(
+            &repo,
+            &["cat-file", "-e", added.after.as_ref().unwrap()]
+        ));
+        // Asking does not end or change the turn: it can be asked again, and the turn is kept.
+        assert_eq!(checkpoints.changes(100, soon()).unwrap().changes.len(), 3);
+        checkpoints.after_turn();
+        assert_eq!(checkpoints.list().len(), 1, "the checkpoint is kept");
+    }
+
+    #[test]
+    fn a_scan_running_while_the_turn_ends_does_not_cost_the_turn_its_checkpoint() {
+        let (_guard, repo) = changes_repo();
+        let data = tempfile::tempdir().unwrap();
+        let checkpoints = checkpoints_for(&repo, data.path());
+        checkpoints.begin_turn();
+        checkpoints.before_turn("go");
+        std::fs::write(repo.join("edit.txt"), "two\n").unwrap();
+        let scanning = Arc::clone(&checkpoints);
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            let mut asked = 0;
+            while !flag.load(Ordering::SeqCst) {
+                let _ = scanning.changes(100, soon());
+                asked += 1;
+            }
+            asked
+        });
+        checkpoints.after_turn();
+        stop.store(true, Ordering::SeqCst);
+        let asked = thread.join().unwrap();
+        assert!(asked >= 1);
+        assert_eq!(checkpoints.list().len(), 1, "the checkpoint was kept");
+        // The turn is over: asking now says so.
+        assert!(checkpoints.changes(100, soon()).is_err());
+    }
+
+    #[test]
+    fn a_folder_outside_git_is_an_error_not_an_empty_change_set() {
+        let folder = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let checkpoints = checkpoints_for(folder.path(), data.path());
+        checkpoints.begin_turn();
+        checkpoints.before_turn("go");
+        let error = checkpoints.changes(100, soon()).unwrap_err();
+        assert!(error.contains("not in a git repository"), "{error}");
+    }
+
+    #[test]
+    fn a_folder_outside_git_beside_a_repository_is_counted_as_unwatched() {
+        let (_guard, repo) = changes_repo();
+        let other = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let checkpoints = Arc::new(SessionCheckpoints::new(
+            Weak::new(),
+            data.path(),
+            "s",
+            data.path().join("journal.jsonl"),
+            vec![repo.clone(), other.path().to_path_buf()],
+        ));
+        checkpoints.begin_turn();
+        checkpoints.before_turn("go");
+        assert_eq!(checkpoints.changes(100, soon()).unwrap().unwatched, 1);
+    }
+
+    #[test]
+    fn a_scan_past_its_deadline_fails_and_one_past_its_limit_stops_early() {
+        let (_guard, repo) = changes_repo();
+        let data = tempfile::tempdir().unwrap();
+        let checkpoints = checkpoints_for(&repo, data.path());
+        checkpoints.begin_turn();
+        checkpoints.before_turn("go");
+        for n in 0..300 {
+            std::fs::write(repo.join(format!("new{n}.txt")), format!("{n}\n")).unwrap();
+        }
+        let past = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(std::time::Instant::now);
+        let late = checkpoints.changes(1000, past).unwrap_err();
+        assert!(late.contains("in time"), "{late}");
+        std::fs::remove_file(repo.join("gone.txt")).unwrap();
+        let scan = checkpoints.changes(10, soon()).unwrap();
+        assert!(scan.truncated);
+        assert!(scan.changes.len() > 10);
+        assert!(
+            !scan.changes.iter().any(|c| c.path.ends_with("gone.txt")),
+            "a scan that stopped early does not look for deletions"
+        );
+        // The turn's record is as it was.
+        let full = checkpoints.changes(1000, soon()).unwrap();
+        assert!(!full.truncated);
+        assert_eq!(full.changes.len(), 301);
+    }
+
+    #[test]
+    fn a_new_file_too_large_to_hash_is_reported_as_large() {
+        let (_guard, repo) = changes_repo();
+        let data = tempfile::tempdir().unwrap();
+        let checkpoints = checkpoints_for(&repo, data.path());
+        checkpoints.begin_turn();
+        checkpoints.before_turn("go");
+        let big = std::fs::File::create(repo.join("big.bin")).unwrap();
+        big.set_len(LARGE_FILE + 1).unwrap();
+        let scan = checkpoints.changes(100, soon()).unwrap();
+        let big = scan
+            .changes
+            .iter()
+            .find(|c| c.path.ends_with("big.bin"))
+            .unwrap();
+        assert!(big.large);
+        assert_eq!(big.after, None);
+        assert_eq!(big.before, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_tree_is_one_entry_and_its_target_is_not_read() {
+        let (_guard, repo) = changes_repo();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "outside\n").unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let checkpoints = checkpoints_for(&repo, data.path());
+        checkpoints.begin_turn();
+        checkpoints.before_turn("go");
+        std::os::unix::fs::symlink(outside.path().join("secret.txt"), repo.join("link")).unwrap();
+        let scan = checkpoints.changes(100, soon()).unwrap();
+        assert_eq!(scan.changes.len(), 1, "{scan:?}");
+        assert!(scan.changes[0].path.ends_with("link"));
+        // The entry is the link's own text; changing the target changes nothing.
+        let first = scan.changes[0].after.clone();
+        std::fs::write(outside.path().join("secret.txt"), "changed\n").unwrap();
+        assert_eq!(
+            checkpoints.changes(100, soon()).unwrap().changes[0].after,
+            first
+        );
     }
 
     #[cfg(unix)]
