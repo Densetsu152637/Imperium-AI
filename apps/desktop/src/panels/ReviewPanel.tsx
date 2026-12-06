@@ -24,7 +24,7 @@ import { LoadingState } from "../components/LoadingState";
 import { Menu } from "../components/Menu";
 import { Notice, type NoticeTone } from "../components/Notice";
 import { Select } from "../components/Select";
-import type { DaemonClient, SessionState } from "@imperium/client";
+import type { DaemonClient } from "@imperium/client";
 import { type Caller, userCaller } from "../daemon/userCall";
 import { checkpointLabel, filesIn, lineCounts, lineKind, repoName } from "../review/review";
 

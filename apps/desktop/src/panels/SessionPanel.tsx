@@ -45,25 +45,7 @@ import { ToolGroup } from "../components/ToolGroup";
 import { useFollowScroll } from "../sessions/useFollowScroll";
 import { WaitLine } from "../components/WaitLine";
 import { modelName, useModelNames } from "../models/modelNames";
-import {
-  type DaemonClient,
-  ROOT,
-  agentName,
-  breakdownUsed,
-  describeUse,
-  formatCost,
-  formatCount,
-  formatResumeTime,
-  formatTokens,
-  sessionTitle,
-  totals,
-  type Entry,
-  type SessionState,
-  groupToolRuns,
-  itemForEntry,
-  describeWait,
-  type Residency,
-} from "@imperium/client";
+import type { DaemonClient } from "@imperium/client";
 import { SentAttachments } from "../components/AttachmentChips";
 import { reasoningAvailable } from "../sessions/effort";
 import { Composer } from "./Composer";
