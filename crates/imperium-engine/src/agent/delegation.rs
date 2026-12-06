@@ -1603,6 +1603,9 @@ pub(crate) fn resume_subagent(
     shared
         .emitter
         .with_history(|history| agent.rebuild_loaded(history, agent.messages()));
+    shared
+        .emitter
+        .with_history(|history| agent.restore_scope_fingerprints(history));
     agent.kind = shared.agents.kind(agent_id);
     if before.knowledge.is_some() {
         agent.can_ask = false;

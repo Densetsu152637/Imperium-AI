@@ -1302,6 +1302,9 @@ async fn run(
         shared
             .emitter
             .with_history(|history| root.restore_labels(history));
+        shared
+            .emitter
+            .with_history(|history| root.restore_scope_fingerprints(history));
         // A switch the restart came between and no turn followed is fitted by the next turn.
         if shared.emitter.switched_since_last_turn() {
             root.mark_unfitted();

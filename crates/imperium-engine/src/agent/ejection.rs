@@ -161,6 +161,7 @@ impl Agent {
         }
         let labels = material.labels();
         let id = ScopeRef::new(store.agent().clone(), scope.id);
+        let name = id.to_string();
         let block = scope_eject::summary_block(&Summary {
             id: &id,
             title: &scope.title,
@@ -188,10 +189,31 @@ impl Agent {
             )
             .with_fingerprint(&record.fingerprint),
         );
+        // Journalled, so a resumed session knows every copy the id was stored as.
+        self.scopes
+            .record_fingerprint(scope.id, &record.fingerprint);
+        self.emit(SessionEvent::ScopeEjected {
+            scope: name,
+            fingerprint: record.fingerprint.clone(),
+        });
         // The prompt changed from the first replaced result: the reported size no longer holds.
         self.last_reported = None;
         self.last_call = None;
         self.checkpoint();
+    }
+
+    /// Reads back from the journal every fingerprint this agent's scopes were stored with (its
+    /// `scope_ejected` events), after [`Agent::restore`] rebuilt the scope book.
+    pub(crate) fn restore_scope_fingerprints(&mut self, history: &[AgentEvent]) {
+        if !self.scopes.enabled() {
+            return;
+        }
+        let own = self.scope_agent();
+        for (id, fingerprint) in
+            crate::scope_recall::journalled_fingerprints(history, &self.id, &own)
+        {
+            self.scopes.record_fingerprint(id, &fingerprint);
+        }
     }
 
     /// The id a restored conversation's new scopes start above: the largest this agent's store

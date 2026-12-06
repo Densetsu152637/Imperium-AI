@@ -232,10 +232,16 @@ scope it gives the stored copy a fingerprint (64 bits of a SHA-256 of its id, ti
 parts, each part with its label and untrusted and local-only flags), kept in the scope's file and
 written by code into its summary block (`fingerprint="..."`) and its index line. A recall needs
 every summary block and index line that names the id to carry one and the same fingerprint, and
-the stored copy to have exactly it. When two marks disagree (the id was used again after the store
-was lost, and both scopes were ejected), or the store's copy has another fingerprint (the store
-was lost or replaced), the scope is "no longer available" and nothing is returned. Incoming text
-is defanged, so no tool result can carry a block or index line with a fingerprint of its own. So only the scopes
+the stored copy to have exactly it. Each ejection is also journalled as a `scope_ejected` event (the
+agent, the scope's name and the fingerprint), and the agent's scope book keeps every fingerprint
+each id was stored with, read back from the journal when the session or a subagent is resumed. When
+two marks disagree, when the book has recorded more than one fingerprint for the id (the id was used
+again after the store was lost; the book still knows after compaction has dropped the older block
+and the index kept only the newest line), or when the store's copy has another fingerprint (the
+store was lost or replaced), the scope is "no longer available" and nothing is returned. Incoming
+text is defanged, so no tool result can carry a block or index line with a fingerprint of its own,
+and an index line's fingerprint field counts only as 16 lowercase hex digits or `none` (anything
+else there is read as the older form's summary, with no fingerprint). So only the scopes
 the conversation still names, by a summary block or a line of its scope index (the newest 40),
 can be recalled; one that nothing names any more is "no longer available" too. The `id`
 parameter takes an integer or a string, so `"7"` and `"t1/7"` (the form a subagent's blocks

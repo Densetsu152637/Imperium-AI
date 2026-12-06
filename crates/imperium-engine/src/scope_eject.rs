@@ -772,26 +772,42 @@ fn untrusted_of(labels: &[Label], trust: &str) -> bool {
     (trust != TRUSTED && trust != "false") || labels.iter().any(|label| untrusted(*label))
 }
 
+/// Whether `text` is a fingerprint field as ejection writes it: 16 lowercase hex digits, or
+/// `none`.
+fn is_fingerprint_field(text: &str) -> bool {
+    text == NO_FINGERPRINT
+        || (text.len() == 16 && text.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')))
+}
+
+/// One line of an index block: `id | title | outcome | labels | trust | fingerprint | summary`.
+/// A sixth field that is not a fingerprint ([`is_fingerprint_field`]) is read as the older
+/// form's summary, which then has no fingerprint.
 fn parse_index_line(line: &str) -> Option<IndexLine> {
-    let mut fields = line.splitn(7, " | ");
+    let mut fields = line.splitn(6, " | ");
     let id = whole_ref(fields.next()?.trim())?;
     let title = fields.next()?.trim().into();
     let outcome = fields.next()?.trim().into();
     let labels = parse_labels(fields.next()?);
     let untrusted = untrusted_of(&labels, fields.next()?.trim());
-    let fingerprint = fields
-        .next()
-        .map(str::trim)
-        .filter(|fingerprint| *fingerprint != NO_FINGERPRINT)
-        .unwrap_or("");
+    let rest = fields.next().unwrap_or("");
+    let (fingerprint, summary) = match rest.split_once(" | ") {
+        Some((head, tail)) if is_fingerprint_field(head.trim()) => (head.trim(), tail),
+        _ if is_fingerprint_field(rest.trim()) => (rest.trim(), ""),
+        _ => ("", rest),
+    };
+    let fingerprint = if fingerprint == NO_FINGERPRINT {
+        ""
+    } else {
+        fingerprint
+    };
     Some(IndexLine {
         id,
         title,
         outcome,
         labels,
         untrusted,
-        fingerprint: clean_line(fingerprint, MAX_FINGERPRINT_CHARS),
-        line: fields.next().unwrap_or("").trim().into(),
+        fingerprint: fingerprint.to_string(),
+        line: summary.trim().into(),
     })
 }
 
@@ -2017,6 +2033,47 @@ mod tests {
         let replaced = with_index_block(&content, &real);
         assert!(replaced.starts_with(&real), "{replaced}");
         assert!(replaced.ends_with(&forged), "{replaced}");
+    }
+
+    #[test]
+    fn an_index_lines_fingerprint_is_read_only_in_the_shape_ejection_writes() {
+        let read = |line: &str| {
+            let parsed = parse_index_line(line).unwrap();
+            (parsed.fingerprint, parsed.line)
+        };
+        assert_eq!(
+            read("7 | t | done | web | untrusted | 0123456789abcdef | the summary"),
+            ("0123456789abcdef".to_string(), "the summary".to_string())
+        );
+        assert_eq!(
+            read("7 | t | done | web | untrusted | none | the summary"),
+            (String::new(), "the summary".to_string())
+        );
+        assert_eq!(
+            read("7 | t | done | web | untrusted | 0123456789abcdef"),
+            ("0123456789abcdef".to_string(), String::new())
+        );
+        // Anything else in the sixth field is the older form's summary, bars and all.
+        for (line, summary) in [
+            (
+                "7 | t | done | web | untrusted | a summary | with a bar",
+                "a summary | with a bar",
+            ),
+            (
+                "7 | t | done | web | untrusted | 0123456789ABCDEF | upper case",
+                "0123456789ABCDEF | upper case",
+            ),
+            (
+                "7 | t | done | web | untrusted | deadbeef | too short",
+                "deadbeef | too short",
+            ),
+            (
+                "7 | t | done | web | untrusted | just a summary",
+                "just a summary",
+            ),
+        ] {
+            assert_eq!(read(line), (String::new(), summary.to_string()), "{line}");
+        }
     }
 
     #[test]

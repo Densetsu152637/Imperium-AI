@@ -29,6 +29,7 @@
 use std::collections::BTreeSet;
 
 use imperium_api::ChatMessage;
+use imperium_protocol::session::{AgentEvent, SessionEvent};
 
 use crate::scope::{ScopeBook, ScopeId, ScopeState, UNSCOPED};
 use crate::scope_eject::{Named, clean_line, fingerprints_naming, named, touched_path};
@@ -171,6 +172,26 @@ pub(crate) fn requested(value: &serde_json::Value, own: &AgentKey) -> Result<Sco
     Ok(ScopeRef::new(own.clone(), id))
 }
 
+/// The fingerprints the journal says the agent `agent_id` (whose scopes are `own`'s) stored its
+/// scopes with, in order: every `scope_ejected` event of that agent naming one of its own scopes.
+pub(crate) fn journalled_fingerprints(
+    history: &[AgentEvent],
+    agent_id: &str,
+    own: &AgentKey,
+) -> Vec<(ScopeId, String)> {
+    history
+        .iter()
+        .filter(|event| event.agent_id == agent_id)
+        .filter_map(|event| match &event.event {
+            SessionEvent::ScopeEjected { scope, fingerprint } => {
+                let named = read_ref(scope).filter(|found| found.to_string() == *scope)?;
+                (named.agent == *own).then(|| (named.id, fingerprint.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// A scope found for a recall: its stored copy and what the conversation says of it.
 #[derive(Debug)]
 pub(crate) struct Found {
@@ -214,6 +235,13 @@ pub(crate) fn find(
     if fingerprints_naming(messages, book.index(), &scope).len() > 1 {
         return Err(gone(
             "the id was used again: the conversation names two different stored copies by it",
+        ));
+    }
+    // The book remembers every copy the id was stored as, after compaction has dropped the
+    // older block and the index kept only the newest line.
+    if book.fingerprints(id).len() > 1 {
+        return Err(gone(
+            "the id was used again: it was given to two scopes in this session",
         ));
     }
     if !same_scope(&stored, &named) {
@@ -1217,6 +1245,142 @@ mod tests {
         let read = store.get(7).unwrap().unwrap();
         assert_eq!(read.fingerprint, shared.fingerprint);
         assert_eq!(read.fingerprint.len(), 16);
+    }
+
+    #[test]
+    fn an_id_reused_after_its_old_block_was_compacted_away_is_still_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScopeStore::at(dir.path().join("s.scopes"));
+        let id = ScopeRef::root(1);
+        // Ejected once: stored, named by its block, and journalled.
+        let first = titled(1, "first work", "what the first scope read");
+        store.put(&first).unwrap();
+        let journal = vec![AgentEvent {
+            agent_id: "root".into(),
+            event: SessionEvent::ScopeEjected {
+                scope: "1".into(),
+                fingerprint: first.fingerprint.clone(),
+            },
+        }];
+        let mut messages = holding(block_for(&id, &first));
+        // The store is lost; a restored book starts its ids above what the store holds (none),
+        // and reads the journal back.
+        std::fs::remove_dir_all(dir.path().join("s.scopes")).unwrap();
+        let mut book = ScopeBook::restore(
+            true,
+            default_policies(),
+            &PlanIds::default(),
+            store.max_id(),
+            store.ejected_ids(),
+            messages.len(),
+        );
+        for (scope, fingerprint) in journalled_fingerprints(&journal, "root", &AgentKey::Root) {
+            book.record_fingerprint(scope, &fingerprint);
+        }
+        // New work gets id 1 again and is ejected.
+        book.handle(
+            &crate::scope::ScopeEvent::BeginTask {
+                title: "second work".into(),
+            },
+            messages.len(),
+        );
+        assert_eq!(book.current(), 1);
+        book.handle(&crate::scope::ScopeEvent::EndTask, messages.len());
+        let second = titled(1, "second work", "what the second scope read");
+        store.put(&second).unwrap();
+        book.set_state(1, ScopeState::Ejected);
+        book.record_fingerprint(1, &second.fingerprint);
+        messages.push(ChatMessage::user("later"));
+        messages.push(ChatMessage::Assistant {
+            content: None,
+            tool_calls: vec![crate::agent::test_call("r2", "read_file", "{}")],
+        });
+        messages.push(ChatMessage::Tool {
+            tool_call_id: "r2".into(),
+            content: block_for(&id, &second),
+        });
+        // Compaction drops the first block; the index keeps only the newest line for id 1.
+        let summary = crate::compact::summary_block("earlier work", "");
+        let (mut compacted, mut spans) = crate::compact::rebuild(
+            &messages,
+            &std::collections::HashMap::new(),
+            4,
+            &summary,
+            "",
+        );
+        book.record_index(
+            IndexLine::new(
+                id.clone(),
+                "second work",
+                "done",
+                &second.labels(),
+                true,
+                "x",
+            )
+            .with_fingerprint(&second.fingerprint),
+        );
+        crate::scope_eject::reattach_index(&mut compacted, &mut spans, book.index());
+        assert!(
+            !compacted
+                .iter()
+                .any(|message| message_names(message, &first.fingerprint))
+        );
+        // Nothing left in the conversation disagrees, but the book remembers both copies.
+        assert_eq!(fingerprints_naming(&compacted, book.index(), &id).len(), 1);
+        let refused = find(&store, &book, &compacted, id.clone()).unwrap_err();
+        assert!(
+            refused.contains("scope 1 is no longer available"),
+            "{refused}"
+        );
+        assert!(refused.contains("the id was used again"), "{refused}");
+        // Without the journal the same conversation would have been read as the second scope.
+        let mut forgetful = book_without_history(&compacted, 1);
+        forgetful.set_index(book.index().to_vec());
+        forgetful.record_fingerprint(1, &second.fingerprint);
+        assert!(find(&store, &forgetful, &compacted, id).is_ok());
+    }
+
+    fn message_names(message: &ChatMessage, fingerprint: &str) -> bool {
+        match message {
+            ChatMessage::Tool { content, .. } | ChatMessage::User { content, .. } => {
+                content.contains(fingerprint)
+            }
+            _ => false,
+        }
+    }
+
+    fn book_without_history(messages: &[ChatMessage], id: ScopeId) -> ScopeBook {
+        book(&[id], messages.len())
+    }
+
+    #[test]
+    fn the_journal_gives_back_only_the_agents_own_fingerprints() {
+        let event = |agent: &str, scope: &str, fingerprint: &str| AgentEvent {
+            agent_id: agent.into(),
+            event: SessionEvent::ScopeEjected {
+                scope: scope.into(),
+                fingerprint: fingerprint.into(),
+            },
+        };
+        let history = vec![
+            event("root", "3", "aaaaaaaaaaaaaaaa"),
+            event("t1", "t1/3", "bbbbbbbbbbbbbbbb"),
+            event("root", "3", "cccccccccccccccc"),
+            // Not the shape the root's events have, or another agent's event.
+            event("root", "t1/3", "dddddddddddddddd"),
+            event("t2", "t2/3", "eeeeeeeeeeeeeeee"),
+        ];
+        assert_eq!(
+            journalled_fingerprints(&history, "root", &AgentKey::Root),
+            [
+                (3, "aaaaaaaaaaaaaaaa".to_string()),
+                (3, "cccccccccccccccc".to_string())
+            ]
+        );
+        assert_eq!(
+            journalled_fingerprints(&history, "t1", &AgentKey::subagent("t1")),
+            [(3, "bbbbbbbbbbbbbbbb".to_string())]
+        );
     }
 
     #[test]

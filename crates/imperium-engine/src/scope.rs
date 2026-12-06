@@ -260,6 +260,9 @@ pub(crate) struct ScopeBook {
     /// The scopes ejected: by this book, or (restored) those the store holds as ejected. A
     /// result counts as ejected only when it names one of these.
     ejected: BTreeSet<ScopeId>,
+    /// Every fingerprint each ejected id was stored with, in this session and (restored) as the
+    /// journal's `scope_ejected` events say. More than one means the id was given to two scopes.
+    fingerprints: HashMap<ScopeId, BTreeSet<String>>,
 }
 
 impl ScopeBook {
@@ -276,6 +279,7 @@ impl ScopeBook {
             held: HashMap::new(),
             index: Vec::new(),
             ejected: BTreeSet::new(),
+            fingerprints: HashMap::new(),
         }
     }
 
@@ -500,6 +504,22 @@ impl ScopeBook {
     /// The scopes ejected, by this book or (restored) as the store holds them.
     pub(crate) fn ejected(&self) -> &BTreeSet<ScopeId> {
         &self.ejected
+    }
+
+    /// Records that scope `id` was stored with `fingerprint` (an ejection, or one the journal
+    /// names). Every fingerprint is kept, so a second scope given the same id is known.
+    pub(crate) fn record_fingerprint(&mut self, id: ScopeId, fingerprint: &str) {
+        if self.enabled && id != UNSCOPED && !fingerprint.is_empty() {
+            self.fingerprints
+                .entry(id)
+                .or_default()
+                .insert(fingerprint.to_string());
+        }
+    }
+
+    /// Every fingerprint scope `id` was recorded with; empty when none was.
+    pub(crate) fn fingerprints(&self, id: ScopeId) -> BTreeSet<String> {
+        self.fingerprints.get(&id).cloned().unwrap_or_default()
     }
 
     /// Keeps closed scope `id` from being ejected: until the conversation is `until` messages

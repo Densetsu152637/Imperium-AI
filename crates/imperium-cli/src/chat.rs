@@ -792,7 +792,8 @@ impl Chat {
             | SessionEvent::ModelCallCompleted { .. }
             | SessionEvent::HarnessCallStarted { .. }
             | SessionEvent::HarnessCallCompleted { .. }
-            | SessionEvent::ConversationLabelled { .. } => {}
+            | SessionEvent::ConversationLabelled { .. }
+            | SessionEvent::ScopeEjected { .. } => {}
             SessionEvent::ContextBreakdown {
                 model,
                 context_window,
