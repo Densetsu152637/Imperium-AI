@@ -729,7 +729,11 @@ mod tests {
 
     #[test]
     fn a_grant_of_a_socket_is_refused() {
-        let dir = scratch();
+        // A socket path must fit in sun_path (108 bytes), which the target folder may not.
+        let dir = tempfile::Builder::new()
+            .prefix("sock-")
+            .tempdir_in("/tmp")
+            .unwrap();
         let socket = dir.path().join("agent.sock");
         let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let mut bad = spec("/cache/sb");
