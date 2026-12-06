@@ -46,7 +46,7 @@ import { PermissionsEditor, samePermissions } from "../components/PermissionsEdi
 import { Select } from "../components/Select";
 import { DialogNavGroup, DialogNavItem, Dialog } from "../components/Dialog";
 import { Row, RowNote } from "../components/SettingsRow";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { userCaller } from "../daemon/userCall";
 import { pickFolder } from "../daemon/connection";
 import {

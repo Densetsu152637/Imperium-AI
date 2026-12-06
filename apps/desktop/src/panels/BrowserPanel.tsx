@@ -16,7 +16,7 @@ import { EmptyState } from "../components/EmptyState";
 import { IconButton } from "../components/IconButton";
 import { Notice } from "../components/Notice";
 import { type TabItem, Tabs, tabPanelProps } from "../components/Tabs";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { withAttachedDaemon } from "../daemon/userCall";
 import { actInBrowser, controlBrowser } from "../sessions/browserTakeover";
 import { browserAddress, clickFraction, keyAction, shownTab } from "../sessions/preview";

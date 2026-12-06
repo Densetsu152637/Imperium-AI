@@ -245,7 +245,7 @@ experimental builds are `0.2.<run>-experimental`. It is declared in the Cargo wo
 (`Cargo.toml`, which every crate and the Tauri shell inherit, and the path dependencies'
 versions), `apps/desktop/package.json` and `apps/desktop/src-tauri/tauri.conf.json`, and the
 desktop and phone clients send it in their handshake. `PROTOCOL_VERSION` is separate and moves
-with the protocol ([02](02-architecture.md)); the mods, `packages/protocol` and `packages/mod-sdk` keep their own versions.
+with the protocol ([02](02-architecture.md)); the mods, `packages/protocol`, `packages/mod-sdk` and `packages/client` keep their own versions.
 
 **Build version.** `imperium --version` and `imperium-core --version` print the release tag and
 the short commit, for example `imperium 0.2.281-experimental (223a0d02)`, so an eval run can
