@@ -10,6 +10,20 @@ pub struct FileChange {
     pub path: std::path::PathBuf,
     pub before: Option<String>,
     pub after: Option<String>,
+    /// A new file too large to hash for this comparison: it has no `after`.
+    pub large: bool,
+}
+
+/// The files a running turn has changed so far.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChangeScan {
+    pub changes: Vec<FileChange>,
+    /// The scan stopped once it had found more changes than it was asked for: the list is not
+    /// complete, and deletions were not looked for.
+    pub truncated: bool,
+    /// Folders of the session that no checkpoint watches (outside git): nothing about them is
+    /// in `changes`.
+    pub unwatched: usize,
 }
 
 /// Called around each root turn. `before_turn` and `after_turn` may block (they can read every
@@ -28,9 +42,11 @@ pub trait TurnCheckpoints: std::fmt::Debug + Send + Sync {
     fn after_turn(&self);
     /// The files the running turn has changed so far, against the files recorded by
     /// `before_turn`: one entry per changed file, in path order. May block (it hashes the
-    /// folders' files), so callers run it on the blocking pool. A checkpoint that records
-    /// nothing answers an empty list.
-    fn changes(&self) -> Vec<FileChange> {
-        Vec::new()
+    /// folders' files), so callers run it on the blocking pool. It only reads: it writes
+    /// nothing to the repositories and leaves the turn's record as it was. It stops at
+    /// `deadline`, and once it has found more than `limit` changes. A checkpoint that cannot
+    /// say answers why, so that "nothing changed" is never confused with "unknown".
+    fn changes(&self, _limit: usize, _deadline: std::time::Instant) -> Result<ChangeScan, String> {
+        Err("this session records no checkpoint of its files".to_string())
     }
 }

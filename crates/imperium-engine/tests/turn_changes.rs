@@ -15,7 +15,9 @@ use imperium_api::{
     ToolProvider, ToolSpec,
 };
 use imperium_engine::turn_changes::{ChangeSource, TOOL};
-use imperium_engine::{FileChange, ResolvedModel, Session, SessionConfig, TurnCheckpoints};
+use imperium_engine::{
+    ChangeScan, FileChange, ResolvedModel, Session, SessionConfig, TurnCheckpoints,
+};
 use imperium_models::Endpoint;
 use imperium_policy::permissions::{Permissions, SharedRules};
 use imperium_protocol::session::{AgentEvent, ROOT_AGENT, SessionEvent};
@@ -56,21 +58,25 @@ impl TurnCheckpoints for Folder {
 
     fn after_turn(&self) {}
 
-    fn changes(&self) -> Vec<FileChange> {
+    fn changes(&self, _limit: usize, _deadline: std::time::Instant) -> Result<ChangeScan, String> {
         let before = self.before.lock().unwrap().clone();
         let now = listing(&self.dir);
         let mut paths: Vec<&PathBuf> = before.keys().chain(now.keys()).collect();
         paths.sort();
         paths.dedup();
-        paths
-            .into_iter()
-            .filter(|path| before.get(*path) != now.get(*path))
-            .map(|path| FileChange {
-                path: path.clone(),
-                before: before.get(path).cloned(),
-                after: now.get(path).cloned(),
-            })
-            .collect()
+        Ok(ChangeScan {
+            changes: paths
+                .into_iter()
+                .filter(|path| before.get(*path) != now.get(*path))
+                .map(|path| FileChange {
+                    path: path.clone(),
+                    before: before.get(path).cloned(),
+                    after: now.get(path).cloned(),
+                    large: false,
+                })
+                .collect(),
+            ..ChangeScan::default()
+        })
     }
 }
 

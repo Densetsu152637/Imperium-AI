@@ -222,7 +222,7 @@ impl Agent {
             gate: self.shared.budget_gate.clone(),
             changes: Some(Arc::new(crate::turn_changes::SessionChanges::new(
                 Arc::clone(&self.shared),
-                self.profile_refusal("read_file").is_none(),
+                self.workspace.clone(),
             ))),
         };
         let (turn, usage) =

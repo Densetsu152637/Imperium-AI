@@ -627,7 +627,7 @@ impl Agent {
         let summary = self.annotate(check.summary.clone());
         if check.command.is_some() {
             self.shared.activity.note_command();
-        } else {
+        } else if !provider.read_only(name) {
             self.shared.activity.note_provider();
         }
         // A call that runs a command is judged as `run_command` on that command.
@@ -1229,20 +1229,8 @@ impl Agent {
                 return finish(false, "The user denied this action.".into());
             }
         }
-        match invocation.access() {
-            Access::Read => {}
-            Access::Execute => self.shared.activity.note_command(),
-            Access::Write => {
-                if let Some(path) = invocation.path()
-                    && let Ok(resolved) = self.workspace.resolve_writable(path)
-                {
-                    self.shared
-                        .activity
-                        .note_edit(&resolved, self.id != ROOT_AGENT);
-                } else {
-                    self.shared.activity.note_command();
-                }
-            }
+        if invocation.access() == Access::Execute {
+            self.shared.activity.note_command();
         }
         let started = self.tool_started(call, tool, summary);
         // A read that ran with the others of its step already has its output.
@@ -1251,6 +1239,16 @@ impl Agent {
             Ok(output) => (true, output),
             Err(error) => (false, format!("error: {error}")),
         };
+        // A file is the turn's own edit once the write has succeeded.
+        if ok
+            && invocation.access() == Access::Write
+            && let Some(path) = invocation.path()
+            && let Ok(resolved) = self.workspace.resolve_writable(path)
+        {
+            self.shared
+                .activity
+                .note_edit(&resolved, self.id != ROOT_AGENT);
+        }
         let output = self.after_tool(tool, &hook_arguments, ok, output).await;
         self.tool_finished(call, tool, ok, output, Some(started))
     }

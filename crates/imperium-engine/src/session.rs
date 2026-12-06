@@ -474,7 +474,7 @@ impl Session {
         let shared = self.shared.0.get()?;
         Some(Arc::new(crate::turn_changes::SessionChanges::new(
             Arc::clone(shared),
-            true,
+            self.workspace.clone(),
         )))
     }
 
