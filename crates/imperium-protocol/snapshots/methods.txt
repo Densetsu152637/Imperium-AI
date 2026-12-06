@@ -133,6 +133,7 @@ method session.export
 method session.files
 method session.init
 method session.list
+method session.merge
 method session.prompt_preview
 method session.queue
 method session.respond

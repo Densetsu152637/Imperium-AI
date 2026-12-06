@@ -249,6 +249,21 @@ impl Connection {
                     }
                 },
             ),
+            SessionMerge::NAME => call_later::<SessionMerge, _>(
+                c.params.take(),
+                c.later,
+                |params: SessionMergeParams| {
+                    // The merge writes into the source's files and tells its agent: in a session
+                    // that reaches further than a plain one it is the user's own call, like a
+                    // turn there. The branch copies its source's environment and agent.
+                    let admitted = self.steering_gate(&params.session_id, "merge a branch");
+                    let state = Arc::clone(&self.state);
+                    async move {
+                        admitted?;
+                        blocking(move || state.merge_branch(&params)).await
+                    }
+                },
+            ),
             SessionComparePick::NAME => {
                 call::<SessionComparePick>(c.params.take(), |params: SessionComparePickParams| {
                     self.state

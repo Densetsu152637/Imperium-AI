@@ -70,7 +70,7 @@ export const widensRules = (permissions: PermissionSet | null | undefined): bool
 
 /**
  * The connection a turn in a session is started or steered on (`session.send`, `session.builtin`,
- * `session.agent_resume`, `session.agent_ask`, `session.compare`, `session.queue`, and resuming or
+ * `session.agent_resume`, `session.agent_ask`, `session.compare`, `session.merge`, `session.queue`, and resuming or
  * unarchiving it): `own`, the app's (`userCaller`), when the daemon says the session reaches
  * further than a plain one (`SessionSummary.reaches_further`: a persistent or project agent's
  * session, an agent-bound one, or one in an environment whose own permissions allow more), since

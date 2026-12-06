@@ -877,8 +877,46 @@ Branches of a comparison can also be told apart by `comparison_id` in
 `session.list`, and the desktop's compare view reads each branch's events for its tokens, cost
 and time ([07](07-desktop-ui.md#branches-and-model-comparison-implemented)).
 
-Not offered: merging branches, and diffing files across sessions beyond what the review pane
-shows.
+`session.merge { session_id, dry_run, archive_branch }` (`/merge [--dry-run]`) applies a branch's
+file changes to the session it was branched from. Files only: the branch's conversation is not
+spliced into the source's (no sound order for two independent histories), and the source's agent
+is told instead.
+
+- **What merges.** A branch made with its own worktree (`session.branch` with `worktree`, or
+  `session.compare`, whose branches get worktrees). A branch that shares its source's folders
+  has nothing to merge and the call says so (`nothing_to_merge`). A branch made before merging
+  existed has no recorded branch point and is refused; compare its files in the review pane.
+- **Three ways, in git objects.** For each repository, the base is the branch point's files
+  (recorded when the branch was made, as a commit on the private ref
+  `refs/imperium/branches/<branch session id>/<k>` in the repository, so `git gc` keeps it; it
+  goes when the branch is deleted), `ours` is the source's files now and `theirs` the branch's
+  files now. Both are snapshotted the way checkpoints are (every file git would see, byte for
+  byte, uncommitted and untracked files included), and `git merge-tree --write-tree
+  --merge-base=<base> <ours> <theirs>` merges them in memory through the daemon's
+  [safe git](05-tools-and-isolation.md): filters and merge drivers a repository names do not run.
+  The source's index, HEAD and branches are never touched. It needs git 2.40 or newer (older
+  git is refused with a message).
+- **All or nothing.** Every repository is merged in memory first. If any file conflicts, a file
+  the safety floor guards (`.env`, keys) would change, or a repository could not be merged,
+  nothing is written, and the result lists `conflicts`, `skipped_secrets` and `error` per
+  repository. Conflict markers are never written into the source. Otherwise the daemon takes a
+  `merge` checkpoint of the source (so the review pane lists it and `session.rewind` of the
+  files undoes the merge), re-reads each file it is about to write and aborts before the first
+  write if any changed since the merge was worked out, then writes the changed files. The
+  source's own uncommitted edits to other files stay. `dry_run` does everything but the
+  checkpoint and the writes.
+- **Who and when.** The branch and its source must both be loaded (not archived) and idle: no
+  running turn in either. Like `session.compare`, in a session that reaches further than a plain
+  one it is the user's own call: a token holder, paired phone, agent command or server connection
+  gets `-32005`.
+- **Telling the source.** On success the source's journal gets a `notice` event ("Merged branch
+  <title>: N files"), and the root agent's next turn starts with a `<background-notice>` block
+  (the framing a finished background command uses: data, not instructions) naming the branch,
+  the changed files and the branch's last reply, clipped to 2,000 characters.
+- `archive_branch: true` archives the branch after a clean merge. The branch's worktree is left
+  alone.
+
+Not offered: diffing files across sessions beyond what the review pane shows.
 
 ### Review pane (implemented)
 
