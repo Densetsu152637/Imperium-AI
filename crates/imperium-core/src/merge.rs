@@ -13,8 +13,10 @@
 //! This module knows tops and commits, not sessions: `session.merge` (`state/merge.rs`) and the
 //! worktrees pane use it.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
@@ -317,13 +319,37 @@ fn blocked(path: &str, removed: &BTreeSet<&str>, probe: &impl Fn(&str) -> Found)
     }
 }
 
+/// Each folder's names, read once per merge and only when a path the merge writes is found on
+/// disk (to learn how the disk spells it).
+#[derive(Default)]
+struct Listings(RefCell<HashMap<PathBuf, Option<Rc<BTreeSet<String>>>>>);
+
+impl Listings {
+    /// The names in `folder`, or `None` when it cannot be read.
+    fn names(&self, folder: &Path) -> Option<Rc<BTreeSet<String>>> {
+        self.0
+            .borrow_mut()
+            .entry(folder.to_path_buf())
+            .or_insert_with(|| {
+                let entries = std::fs::read_dir(folder).ok()?;
+                Some(Rc::new(
+                    entries
+                        .flatten()
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .collect(),
+                ))
+            })
+            .clone()
+    }
+}
+
 /// What stands on disk at `path` in the working tree at `top`, links not followed.
-fn probe(top: &Path, path: &str) -> Found {
+fn probe(top: &Path, path: &str, listings: &Listings) -> Found {
     let full = top.join(path);
     let Ok(meta) = std::fs::symlink_metadata(&full) else {
         return Found::Nothing;
     };
-    let real = spelled(top, path).unwrap_or_else(|| path.to_string());
+    let real = spelled(top, path, listings).unwrap_or_else(|| path.to_string());
     if meta.is_dir() {
         let mut inside = Vec::new();
         files_under(&full, &real, &mut inside);
@@ -334,25 +360,22 @@ fn probe(top: &Path, path: &str) -> Found {
 }
 
 /// `path` as the disk spells it: each part's own name in its folder, or, on a case-insensitive
-/// disk, the name that differs from it only in case.
-fn spelled(top: &Path, path: &str) -> Option<String> {
+/// disk, the name that differs from it only in case (looked for only when the exact name is
+/// missing).
+fn spelled(top: &Path, path: &str, listings: &Listings) -> Option<String> {
     let mut at = top.to_path_buf();
     let mut parts = Vec::new();
     for part in path.split('/') {
-        let names: Vec<String> = std::fs::read_dir(&at)
-            .ok()?
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        let name = names
-            .iter()
-            .find(|name| *name == part)
-            .or_else(|| {
-                names
-                    .iter()
-                    .find(|name| name.to_lowercase() == part.to_lowercase())
-            })?
-            .clone();
+        let names = listings.names(&at)?;
+        let name = if names.contains(part) {
+            part.to_string()
+        } else {
+            let folded = part.to_lowercase();
+            names
+                .iter()
+                .find(|name| name.to_lowercase() == folded)?
+                .clone()
+        };
         at.push(&name);
         parts.push(name);
     }
@@ -378,7 +401,8 @@ fn files_under(full: &Path, relative: &str, out: &mut Vec<String>) {
 /// stands in their way on disk. Reads the disk; writes nothing.
 pub(crate) fn steps(top: &Path, ours: &Files, merged_tree: &str) -> Result<Steps, String> {
     let merged = checkpoints::commit_files(top, merged_tree)?;
-    Ok(order(ours, &merged, |path| probe(top, path)))
+    let listings = Listings::default();
+    Ok(order(ours, &merged, |path| probe(top, path, &listings)))
 }
 
 /// One working tree's merge, checked against the disk and ready to write.

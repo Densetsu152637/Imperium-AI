@@ -904,8 +904,9 @@ is told instead.
   too: it is never written over. Conflict markers are never written into the source. A changed
   submodule pointer is never moved; it is listed in `skipped_submodules` and does not stop the
   merge.
-- **Check, then write.** The daemon then holds the source's checkpoint lock, so no turn starts
-  until the merge is written (a turn sent meanwhile waits, then starts from the merged files).
+- **Check, then write.** The daemon then holds the source's checkpoint lock, so no turn records
+  its files until the merge is written (a turn sent meanwhile starts, but its file-changing
+  tools wait for that record, which is then of the merged files).
   Under it, every repository is checked before any is written: each file the merge changes is
   read again and must be as it was when the merge was worked out, and nothing may stand on disk
   where a new file goes. Any failure writes nothing and is reported as "nothing was merged: …",
@@ -914,8 +915,10 @@ is told instead.
   none is taken when nothing would be written), then, in each repository, removes files first
   (the deepest paths first, so a folder the branch replaced with a file is gone before the file
   is written, and a case-only rename such as `Readme.md` to `README.md` keeps the file on a
-  case-insensitive disk) and writes the rest. A failure while writing names the files and the
-  checkpoint that undoes the merge. The source's own uncommitted edits to other files stay.
+  case-insensitive disk) and writes the rest. If a write fails, the files are put back from the
+  `merge` checkpoint before the lock is let go, and the error says nothing was merged; only if
+  putting them back fails too does it name both failures and the checkpoint to rewind to. The
+  source's own uncommitted edits to other files stay.
   `dry_run` does everything but the lock, the checkpoint and the writes.
 - **Who and when.** The branch and its source must both be loaded (not archived) and idle: no
   running turn in either, and no command the source's agent started in the background still

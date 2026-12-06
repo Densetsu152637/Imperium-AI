@@ -136,7 +136,8 @@ impl DaemonState {
         }
 
         // Under the source's checkpoint lock: every repository checked, then a checkpoint of
-        // the source, so a rewind undoes the merge, then the writes.
+        // the source, so a rewind undoes the merge, then the writes (put back from that
+        // checkpoint if one fails). The errors are worded for the user.
         let title = self.summary(&branch_session).title;
         let title = if title.trim().is_empty() {
             "(untitled branch)".to_string()
@@ -144,18 +145,16 @@ impl DaemonState {
             title.lines().next().unwrap_or_default().trim().to_string()
         };
         let tops: Vec<PathBuf> = plans.iter().map(|plan| plan.top.clone()).collect();
-        let done = checkpoints
-            .merge_files(
-                &tops,
-                &format!("Merge of branch {title}"),
-                || {
-                    background_idle(&source, &source_session)?;
-                    check_all(&plans)
-                },
-                |checked| write_all(&checked),
-            )
-            .map_err(|error| format!("nothing was merged: {error}"))?;
-        let Some((checkpoint, written)) = done else {
+        let done = checkpoints.merge_files(
+            &tops,
+            &format!("Merge of branch {title}"),
+            || {
+                background_idle(&source, &source_session)?;
+                check_all(&plans)
+            },
+            |checked| write_all(&checked),
+        )?;
+        let Some((checkpoint, ())) = done else {
             result.nothing_to_merge =
                 Some("the source already has every file the branch changed".into());
             for repo in &mut result.repos {
@@ -164,13 +163,6 @@ impl DaemonState {
             return Ok(result);
         };
         result.checkpoint = Some(checkpoint.number);
-        if let Err(error) = written {
-            return Err(format!(
-                "{error}; the files before the merge are in checkpoint {}, and rewinding the \
-                 files to it undoes whatever was written",
-                checkpoint.number
-            ));
-        }
         result.merged = true;
 
         // Tell the source: its journal, and its agent at its next turn.
