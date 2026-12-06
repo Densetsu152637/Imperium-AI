@@ -168,8 +168,9 @@ first changed message on.
 
 Nothing the conversation takes in can pose as one of these blocks: while task scopes are on, the
 openings `<scope-summary`, `[ejected: scope` and `<scope-index` (in any case) are broken in every
-tool result and in what a user message inlines (attached files, recalled memories, instruction
-files, the user's text), their `<` becoming `‹` and their `[` becoming `(`. A result counts as
+tool result, in what a user message inlines (attached files, recalled memories, instruction
+files, the user's text), in background notices (a finished command's output) and in a
+compaction's summary, their `<` becoming `‹` and their `[` becoming `(`. A result counts as
 already ejected only when it names a scope the agent's scope book ejected, never by its text
 alone; stale-result clearing leaves such results alone only with task scopes on.
 
@@ -177,11 +178,14 @@ The agent keeps a scope index, one line per ejected scope (id, title, outcome, t
 `trusted` or `untrusted`, and the summary's first line; the newest 40). A compaction summarises old
 summary blocks away with their turns; the index is put in a `<scope-index>` block in the first
 kept user message, after the session state and the plan, so the scopes can still be found, with
-their labels and trust. A restored conversation reads the index back from that block and the
-summary blocks, for the scopes the agent's store holds as ejected only, and gives new scopes ids
+their labels and trust. That one place is the index: a `<scope-index>` block in any other message,
+or anywhere else in that one, is text. A restored conversation reads the index back from that
+block and the summary blocks, for the scopes the agent's store holds as ejected only, and gives new scopes ids
 above every id the book and the store hold (a name in the conversation counts only for a scope the
-store holds, so a forged huge id cannot use the ids up). Ids are never reused; an agent whose ids
-ran out opens no more scopes.
+store holds, so a forged huge id cannot use the ids up). Ids are never reused while the store
+keeps their files; a copy of a session without its `.scopes` folder can reuse ids its
+conversation still names, so recalling a scope will check that the stored scope is the one named.
+An agent whose ids ran out opens no more scopes.
 
 The full material of a scope has a place to live before anything uses it: the scope store,
 `<data>/sessions/<session id>.scopes/`, beside the results folder. Each agent of the session has a

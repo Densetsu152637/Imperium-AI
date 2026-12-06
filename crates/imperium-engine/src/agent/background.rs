@@ -19,7 +19,11 @@ impl Agent {
             self.emit(SessionEvent::Notice {
                 message: finished.summary(),
             });
-            let (content, spans) = join_parts(vec![(Category::User, finished.framed())]);
+            let (content, spans) = join_parts(vec![(
+                Category::User,
+                // Command output may not pose as a scope's summary, stub or index.
+                self.defang_incoming(finished.framed()),
+            )]);
             self.spans.insert(self.messages.len(), spans);
             self.messages.push(ChatMessage::User {
                 content,
