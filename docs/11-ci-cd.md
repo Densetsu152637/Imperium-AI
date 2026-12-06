@@ -48,9 +48,19 @@ gate on `needs.detect.outputs.code == 'true'` too, or it runs on every docs-only
 | `deny`      | `Cargo.toml` exists  | `cargo deny check` (advisories, licences, sources; `deny.toml`) and the Monty pin check (`scripts/ci/check-monty-pin.sh`) |
 | `script-worker` | `Cargo.toml` exists | The script worker and its driver: clippy and tests on Linux x86-64, Linux aarch64, macOS and Windows (on Windows through the daemon's confined launch: the probe runs in the worker's AppContainer and checks that it cannot read a user-only file, a labelled file, the CI runner's own test Credential Manager entry or a loopback port, cannot start a second process or break away from its job, and holds no handle it was not given; the labels cover new and renamed files, and a file moved in keeps its old descriptor, so a user-only file moved in stays closed and one moved from a folder open to containers is logged as the residual), then a release build that logs cold start, binary size and resident memory (`MEASURE` lines in the step summary) |
 | `limits` | `Cargo.toml` exists | The resource-cap probes (`imperium-limits`) on Linux, Windows and macOS, Linux inside a delegated cgroup v2 subtree that `sudo` creates with a hard ceiling of its own (`scripts/ci/limits-cgroup.sh`); then, on Linux, the peak tasks and processes of a workspace build and a headless Chromium session (`scripts/ci/limits-measure.sh`). `MEASURE` lines go to the step summary |
-| `web`       | `package.json` exists | pnpm install (frozen), lint, typecheck, test, build          |
+| `web`       | `package.json` exists | pnpm install (frozen), browsers, lint, typecheck, test, build, then the end-to-end checks in Chromium and WebKit (`apps/desktop/e2e`) |
 | `python`    | `sidecars/media/pyproject.toml` exists | uv sync (locked), ruff, pytest              |
 | `python-cas` | `sidecars/cas/pyproject.toml` exists | uv sync (locked, no build), ruff check and format, pytest on Linux, Windows, macOS |
+
+The `web` job's end-to-end checks (`pnpm --filter @imperium/desktop e2e`, run by `scripts/check-web.sh`
+unless `SKIP_E2E=1`) serve the Vite build and drive the interface in Chromium and WebKit against a
+fake daemon (`apps/desktop/e2e/fake-daemon.ts`: a WebSocket JSON-RPC server with the handshake,
+the methods the app calls at start, and scriptable `files.*` and terminal fixtures). A script run
+in the page stands in for Tauri's native side (`invoke`, events and `Channel`), so the harness
+replaces the IPC and checks no access rule: who may call a native command is tested on the native
+side. The fake's own checks run with the unit tests (`node --test`), and a `test.fail()` positive
+control asserts something the page does not show, so a harness that passes everything is noticed.
+The Playwright browsers are cached by Playwright's version.
 
 On Linux the `rust` job's tests also exercise how the daemon identifies the desktop app for plugin
 approvals ([06](06-extensibility.md#plugin-marketplaces)): pidfds from the socket (`SO_PEERPIDFD`,

@@ -186,7 +186,11 @@ impl DaemonState {
     /// one, or `None` where the session cannot take downloads (a remote or read-only one).
     /// The folder is judged as a write by the session's workspace only when it is the default
     /// one (a folder the user named in `web.download_dir` is theirs to choose).
-    pub(super) fn web_tools(&self, downloads: Option<(PathBuf, Workspace)>) -> Option<WebTools> {
+    pub(super) fn web_tools(
+        &self,
+        session_id: &str,
+        downloads: Option<(PathBuf, Workspace)>,
+    ) -> Option<WebTools> {
         let web = &self.settings().web;
         if !web.enabled {
             return None;
@@ -230,12 +234,10 @@ impl DaemonState {
                     .or_else(imperium_web::browser::find_browser)
             })
             .flatten()
-            .map(|program| BrowserSetup {
-                program,
-                profile_dir: self.paths.browser_profile_dir(),
-                headless: web.headless,
-                instance: Arc::default(),
-                takeover: Arc::default(),
+            .map(|program| {
+                // Shared cookies until the cookie modes have a setting (browser stage 8).
+                self.browser_service(program, web.headless)
+                    .session(session_id, ProfileMode::Shared)
             });
         Some(WebTools {
             web: Web::with_chain(
@@ -692,6 +694,9 @@ impl DaemonState {
             None => new_session_id().map_err(|error| CreateError::Start(error.to_string()))?,
         };
         let remember = options.launcher.is_none() && eval.is_none();
+        // The session's commands count against its aggregate cap, and its environment's own
+        // command cap applies to them.
+        let workspace = workspace.with_cap_scope(Some(id.clone()), options.environment_id.clone());
         // Files attached from outside the session's folders are copied into its attachments
         // folder, which its tools may read. A remote runtime cannot reach this machine's
         // folders, so it gets no grant (attached text is inlined either way).
@@ -768,7 +773,7 @@ impl DaemonState {
                 workspace.clone(),
             )
         });
-        if let Some(web) = self.web_tools(downloads).filter(|_| eval.is_none()) {
+        if let Some(web) = self.web_tools(&id, downloads).filter(|_| eval.is_none()) {
             if let Some(browser) = &web.browser {
                 self.browsers
                     .lock()

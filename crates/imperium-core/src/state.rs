@@ -28,6 +28,7 @@ use imperium_protocol::session::{
     AgentEvent, PermissionDecision, ROOT_AGENT, ResumePolicy, SessionEvent, SessionStatus,
 };
 use imperium_tools::{ProcessRunner, Remote, Runner, Sandbox, Workspace};
+use imperium_web::browser::{BrowserConfig, BrowserService, ProfileMode};
 use imperium_web::{
     BrowserSetup, FetchOptions, PreviewTools, SearchConfig, SearchProviders, Web, WebTools,
 };
@@ -344,6 +345,11 @@ fn hide_credentials_from_os_tier(paths: &Paths, settings: &Settings) {
     {
         hidden.push(file.into());
     }
+    // A socket folder the operator chose (`daemon.socket_dir`) holds the socket and `endpoint.json`
+    // (with the token) just as `<data>/ipc` does.
+    if let Some(folder) = &settings.daemon.socket_dir {
+        hidden.push(folder.clone());
+    }
     imperium_tools::hide_from_os_sandbox(hidden);
     // The endpoint file exists while the daemon runs: while it is missing (a folder around it was
     // renamed away), no command runs in the OS or container tier.
@@ -480,6 +486,9 @@ pub struct DaemonState {
     budget_day: Mutex<Option<chrono::NaiveDate>>,
     /// Each running session's browser, for the user to take over and drive.
     browsers: Mutex<HashMap<String, BrowserSetup>>,
+    /// The one browser service: a process per profile, a context per session. Made when the
+    /// first session asks for a browser; new browser settings reconfigure it (its browsers end).
+    browser_service: Mutex<Option<Arc<BrowserService>>>,
     /// Test hook: make `session.compare` fail after creating this many branches (0: never).
     compare_fault: std::sync::atomic::AtomicUsize,
     /// Serialises moves of the environments' working folders.
@@ -604,12 +613,15 @@ impl DaemonState {
             #[cfg(any(test, feature = "testing"))]
             budget_day: Mutex::new(None),
             browsers: Mutex::new(HashMap::new()),
+            browser_service: Mutex::new(None),
             compare_fault: std::sync::atomic::AtomicUsize::new(0),
             workspaces_lock: Mutex::new(()),
             workspaces_warning: Mutex::new(None),
             terminals: crate::terminal::TerminalService::default(),
         });
         state.apply_load_view();
+        // A cap that stops a command is told to every client (`resource.limited`).
+        crate::limits::connect(state.announcements.clone());
         // After a restart the folders environments add are guarded from the start, not only once
         // a session in each has loaded.
         state.guard_environment_plugin_folders();
@@ -1550,15 +1562,15 @@ mod tests {
         let site = || Some((folder.path().join("downloads"), workspace.clone()));
         // The defaults: the session's own folder, 25 MB, judged by the workspace.
         let state = state_with(home.path(), "");
-        let downloads = state.web_tools(site()).unwrap().downloads.unwrap();
+        let downloads = state.web_tools("s", site()).unwrap().downloads.unwrap();
         assert_eq!(downloads.dir, folder.path().join("downloads"));
         assert_eq!(downloads.max_bytes, 25 * 1024 * 1024);
         assert!(downloads.workspace.is_some());
         // No folder for the session (remote, read-only): no tool.
-        assert!(state.web_tools(None).unwrap().downloads.is_none());
+        assert!(state.web_tools("s", None).unwrap().downloads.is_none());
         // 0 MB turns downloads off.
         let off = state_with(home.path(), "[web]\ndownload_max_mb = 0\n");
-        assert!(off.web_tools(site()).unwrap().downloads.is_none());
+        assert!(off.web_tools("s", site()).unwrap().downloads.is_none());
         // A folder the user chose replaces the default and is not judged by the workspace.
         let chosen = folder.path().join("mine");
         let toml = format!(
@@ -1566,7 +1578,7 @@ mod tests {
             chosen.display().to_string()
         );
         let own = state_with(home.path(), &toml);
-        let downloads = own.web_tools(site()).unwrap().downloads.unwrap();
+        let downloads = own.web_tools("s", site()).unwrap().downloads.unwrap();
         assert_eq!(downloads.dir, chosen);
         assert_eq!(downloads.max_bytes, 3 * 1024 * 1024);
         assert!(downloads.workspace.is_none());
