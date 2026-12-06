@@ -18,7 +18,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use imperium_api::{PathGrant, PermissionMode, PermissionRule, RuleAction};
+use imperium_api::{PathGrant, PermissionMode, PermissionRule, RuleAction, SubagentPush};
 
 /// The tool whose rule patterns are command prefixes.
 pub const COMMAND_TOOL: &str = "run_command";
@@ -136,6 +136,8 @@ pub struct Permissions {
     /// Rules fixed for the session when it started, counted with its environment's: the ask
     /// and deny rules of the environment's own configuration file.
     fixed: Vec<PermissionRule>,
+    /// What a subagent's `git push` does (`permissions.subagent_push`), for the session.
+    subagent_push: SubagentPush,
 }
 
 impl PartialEq for Permissions {
@@ -144,6 +146,7 @@ impl PartialEq for Permissions {
             && Arc::ptr_eq(&self.environment.0, &other.environment.0)
             && Arc::ptr_eq(&self.mode.0, &other.mode.0)
             && self.fixed == other.fixed
+            && self.subagent_push == other.subagent_push
     }
 }
 
@@ -156,6 +159,26 @@ impl Permissions {
             environment,
             mode: SharedMode::default(),
             fixed: Vec::new(),
+            subagent_push: SubagentPush::default(),
+        }
+    }
+
+    /// The same rules with what a subagent's `git push` does set (`permissions.subagent_push`,
+    /// `deny` unless the user relaxed it).
+    pub fn with_subagent_push(self, subagent_push: SubagentPush) -> Self {
+        Permissions {
+            subagent_push,
+            ..self
+        }
+    }
+
+    /// Who makes a call, for [`Self::judge_as`]: the root agent, or a subagent held to this
+    /// session's `permissions.subagent_push`.
+    pub fn caller(&self, subagent: bool) -> Caller {
+        if subagent {
+            Caller::subagent(self.subagent_push)
+        } else {
+            Caller::ROOT
         }
     }
 
@@ -208,9 +231,25 @@ impl Permissions {
     /// Judges a call to `tool` on `target` of kind `kind`: what the rules say, whether the
     /// safety floor covers it, and what the mode then makes of both ([`decide_call`]). The floor
     /// is [`safety_floor`] of the call unless the caller knows better and gives `floor_override`
-    /// (a provider tool that asks every time is a floored call).
+    /// (a provider tool that asks every time is a floored call). The call is the root agent's;
+    /// for a subagent's use [`Self::judge_as`].
     pub fn judge(
         &self,
+        tool: &str,
+        target: &Target,
+        kind: CallKind,
+        floor_override: Option<bool>,
+    ) -> Judgement {
+        self.judge_as(Caller::ROOT, tool, target, kind, floor_override)
+    }
+
+    /// [`Self::judge`] for a call made by `caller`. A subagent's `git push` (any spelling, see
+    /// [`Caller`]) is refused in every mode ([`Refusal::SubagentPush`]), or asks every time when
+    /// the user relaxed it (`permissions.subagent_push = "ask"`); only the root agent publishes.
+    /// Neither a rule nor an answer to an earlier question lifts it.
+    pub fn judge_as(
+        &self,
+        caller: Caller,
         tool: &str,
         target: &Target,
         kind: CallKind,
@@ -238,9 +277,22 @@ impl Permissions {
                 floored: true,
             };
         }
-        let floored = floor_override.unwrap_or_else(|| safety_floor(kind, target));
+        let mut floored = floor_override.unwrap_or_else(|| safety_floor(kind, target));
+        if let (CallKind::Execute, Target::Command(line), true) = (kind, target, caller.subagent)
+            && crate::git_rules::scan(line).push
+        {
+            match caller.subagent_push {
+                SubagentPush::Deny => {
+                    return Judgement {
+                        decision: Decision::Refuse(Refusal::SubagentPush),
+                        rule,
+                        floored: true,
+                    };
+                }
+                SubagentPush::Ask => floored = true,
+            }
+        }
         let mut decision = decide_call(self.mode(), kind, rule, floored);
-        let mut floored = floored;
         // A capped turn asks for everything but a read, whatever the tool's default is (web
         // search and fetch, browser, MCP and extension tools on an allow list, ...) and
         // whatever rules, session approvals or pre-approval say. Deny rules and plan mode
@@ -345,6 +397,40 @@ pub enum Refusal {
     /// A file tool would write what the daemon loads as the user's own configuration
     /// ([`refuse_writes_under`]): refused in every mode, whatever a rule or an answer says.
     Configuration,
+    /// A subagent's command would `git push` ([`Caller`]): refused in every mode, whatever a
+    /// rule says, unless the user set `permissions.subagent_push` to `ask`.
+    SubagentPush,
+}
+
+/// Who makes a call: the root agent, or a subagent, which the floor holds to one rule more. Only
+/// the root agent pushes; a subagent hands its commits back to the agent that started it, so its
+/// `git push` (read through the command-line reader) is refused
+/// whatever the permission mode, rules and earlier answers say, or asks every time with
+/// `permissions.subagent_push = "ask"`. Auto-fix sessions are root sessions and are not held to
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caller {
+    /// The call comes from a subagent.
+    pub subagent: bool,
+    /// What a subagent's push does (`permissions.subagent_push`).
+    pub subagent_push: SubagentPush,
+}
+
+impl Caller {
+    /// The root agent: nothing is added to the floor.
+    pub const ROOT: Caller = Caller {
+        subagent: false,
+        subagent_push: SubagentPush::Deny,
+    };
+
+    /// A subagent, whose push is handled as `push` says.
+    #[must_use]
+    pub const fn subagent(push: SubagentPush) -> Caller {
+        Caller {
+            subagent: true,
+            subagent_push: push,
+        }
+    }
 }
 
 /// How a call is decided from the session's mode, the matching rules' action (`rule`), and

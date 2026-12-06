@@ -6,6 +6,10 @@
 //! `timeout`, `xargs`, `find -exec`); program names are compared without their folder, `.exe`,
 //! and case; and the dangerous flags are looked for anywhere in the arguments.
 //!
+//! A command that skips a git hook (`--no-verify`, `git commit -n`, a `core.hooksPath`
+//! override) asks too, for every agent; what a subagent's `git push` does is decided beside it
+//! (see [`crate::git_rules`]).
+//!
 //! This is a best-effort guard against an agent's mistakes, not a security boundary: a script,
 //! an alias, or a program that deletes files itself is not seen.
 
@@ -16,7 +20,7 @@ const MAX_DEPTH: usize = 4;
 
 /// Whether the safety floor covers this command line.
 pub(crate) fn dangerous_command(line: &str) -> bool {
-    dangerous_line(line, 0)
+    dangerous_line(line, 0) || crate::git_rules::scan(line).bypasses_hooks
 }
 
 /// Programs that run a command string or read commands from standard input.

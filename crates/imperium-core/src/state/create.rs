@@ -21,7 +21,8 @@ impl DaemonState {
                 env.as_ref()
                     .map(|env| (env.id.as_str(), env.permissions.rules.as_slice())),
             )
-            .with_fixed_rules(fixed_rules);
+            .with_fixed_rules(fixed_rules)
+            .with_subagent_push(self.settings().permissions.subagent_push);
         let mut grants: Vec<imperium_api::PathGrant> = env
             .iter()
             .flat_map(|env| &env.permissions.grants)

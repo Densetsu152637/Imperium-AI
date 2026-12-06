@@ -1244,6 +1244,46 @@ The floor is a **best-effort guard against an agent's mistakes, not a security b
 reads the command line, so a script, an alias, or a program that deletes files itself passes
 it. The folder sandbox and the isolation tiers are what confine commands.
 
+### Git rules (implemented)
+
+Two rules about git come from the agent policy and are enforced by the floor, not left to
+instructions. They are read from the command line with the same command-line reader that matches
+`Bash(...)` rules ([08](08-agent-policy.md#git-rules-the-pack-relies-on)), so a wrapper, a shell
+string or a global option does not hide them.
+
+- **A subagent never pushes.** A subagent's `git push` (and `git send-pack`, `git subtree push`,
+  `git svn dcommit`) is **refused** in every permission mode, plan mode included, whatever an
+  allow rule says, with a reason that points at the root agent: the subagent commits in its
+  worktree and the root publishes. `permissions.subagent_push = "ask"` (a user setting, `deny`
+  by default, [10](10-configuration.md#implemented-settings)) relaxes it to a question that is
+  asked every time, in every mode that asks at all, and is not lifted by "allow for this
+  session". A deny rule still denies. The root agent is not affected, and neither is an auto-fix
+  session, which is a root session and keeps its own push setting (`github.autofix.push`). The
+  engine tells the floor who is calling (`Permissions::judge_as`): an agent that cannot delegate
+  is a subagent. An environment's configuration file cannot set the key.
+- **Skipping a hook asks, for every agent.** `--no-verify` (or an abbreviation of it) on
+  `commit`, `push`, `merge`, `am` and `rebase`, `-n` on `commit` and `am` (`-nm`, `-an`), and any
+  `core.hooksPath` override (`git -c core.hooksPath=…`, `--config-env`, `git config
+  core.hooksPath`, `GIT_CONFIG_*` and `GIT_CONFIG_PARAMETERS` in the environment) ask every time,
+  in every mode, like the rest of the floor. A force push keeps asking as before.
+
+What is read: global options before the subcommand (`git -C dir push`, `git --git-dir=… push`,
+`git -c k=v push`); wrappers (`env`, `sudo`, `nice`, `timeout`, `time`, `command`, `exec`,
+`nohup`); `sh -c`, `eval`, `env -S`; `cmd /c` and `powershell -Command` (read again in the
+reader's `cmd` and POSIX dialects, `cmd`'s `git,push` and `git/push` included); `wsl`, `start`,
+`call`, `su -c`; `xargs`, `find -exec`; `git-push` program names; and aliases, both
+`git -c alias.p=push p` (also an alias that runs a shell with `!`) and `git config alias.p push`
+(which a subagent may not define for a push or a shell). A line the reader cannot take apart (an
+unclosed quote, a program built by the shell, an encoded PowerShell command, `xargs git`) is
+looked at as words: `git` beside `push` counts as a push, a bypass spelling beside `git` as a
+bypass. Nothing here ever feeds an allow: a spelling read wrongly can only ask or refuse once too
+often. Expected false alarms: a subagent's command line that cannot be read and names `push`
+beside `git` (a commit message in an unclosed quote), and a command that merely names
+`core.hooksPath` beside `git`. Not seen, like the rest of the floor: a script or program that
+pushes itself (`python -c "…"`, a `Makefile` target), `gh` commands that push, a flag held in a
+shell variable (`git commit $FLAGS`), and an alias a program other than `git config` or `-c`
+defines. The isolation tiers, not the floor, are what confine such a subagent.
+
 ### Auto mode (implemented)
 
 `auto` decides every call exactly as `default` does (the rules, the safety floor and the tool's
