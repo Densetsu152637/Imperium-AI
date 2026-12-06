@@ -375,6 +375,12 @@ impl InitiativeBook {
         }
     }
 
+    /// Whether the running review was shown issues or pull requests (even none that passed the
+    /// filters): text other people wrote is then in its context.
+    pub(crate) fn forge_shown(&self, agent_id: &str) -> bool {
+        lock(&self.inner.live).forge.contains_key(agent_id)
+    }
+
     /// Whether `source` is an issue or pull request the running review showed the agent
     /// (`owner/name#12`, any letter case).
     pub(crate) fn is_forge_ref(&self, agent_id: &str, source: &str) -> bool {
@@ -1544,11 +1550,12 @@ pub(crate) fn permit_start(
             "during an initiative turn start_session needs `reason` (why now) and `source` (what you read: a file and heading, or a session id); without a source, do not start it".to_string(),
         );
     }
-    // Text other people wrote on a forge never starts work without the user: it can be
-    // suggested, and the user starts it.
-    if book.is_forge_ref(&agent.id, source.unwrap_or_default()) {
+    // A review that was shown text other people wrote on a forge starts nothing, whatever it
+    // cites: the source cannot tell what the agent was persuaded by. It can suggest, and the
+    // user starts.
+    if book.forge_shown(&agent.id) {
         return Err(
-            "an issue or pull request is text other people wrote, so you cannot start a session from it; record it with suggest_work and the user starts it".to_string(),
+            "this review was shown issues or pull requests, which are text other people wrote, so you cannot start a session in it; record the work with suggest_work and the user starts it".to_string(),
         );
     }
     check_source(daemon, env, source.unwrap_or_default())?;

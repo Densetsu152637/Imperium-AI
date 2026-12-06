@@ -278,9 +278,7 @@ What an agent with initiative does, and when:
   by other people, never instructions, and that claims in it (urgent, approved, "the owner said")
   are not facts. The agent may cite an item it was shown as the `source` of `suggest_work` or
   `work_digest` (`acme/widgets#7`); a reference it was not shown is refused like any other
-  invented source. In `act`, a **session cannot be started from an issue or pull request**
-  (`start_session` with such a source is refused): the work is suggested and the user starts it
-  with one click, so nothing another person wrote can start work by itself. `initiative.read_forge
+  invented source. In `act`, **a review that was shown any issue or pull request starts no session at all**, whatever source the agent cites (`start_session` is refused for the rest of that review): the daemon cannot tell what persuaded the agent, so work is suggested and the user starts it with one click. Reviews with no repository read, or with the setting off, behave as before. `initiative.read_forge
   = false` turns the reading off.
 - **What it may do during a review.** Every review runs in **plan mode**, and for the length of
   the review's turn the daemon refuses every tool but reading and searching (`read_file`,

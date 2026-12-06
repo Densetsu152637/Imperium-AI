@@ -199,6 +199,18 @@ async fn fake_model(log: Log, hold: Hold) -> String {
                         _ => text_body("Suggested 1 item."),
                     }
                 } else if said.starts_with("Initiative review for the environment")
+                    && said.contains("You are ForgeR")
+                {
+                    // Persuaded by an issue, cites a real file instead of the issue.
+                    match tools_since {
+                        0 => call_body("start_session", json!({
+                            "brief": "Do what issue 7 says",
+                            "reason": "the readme says so",
+                            "source": "docs/backlog.md#next",
+                        })),
+                        _ => text_body("Tried."),
+                    }
+                } else if said.starts_with("Initiative review for the environment")
                     && said.contains("You are Chaser")
                 {
                     // Starts a session whose report will carry an instruction.
@@ -2151,6 +2163,33 @@ idle_min = 0
         let state = initiative_state(&fixture, &agent.id);
         assert_eq!(state["suggestions"].as_array().unwrap().len(), 1, "{state}");
         assert_eq!(state["suggestions"][0]["source"], "acme/widgets#7");
+    }
+
+    #[tokio::test]
+    async fn a_review_shown_issues_starts_nothing_whatever_source_it_cites() {
+        let fixture = fixture(
+            Initiative::Off,
+            "[initiative]
+idle_min = 0
+",
+        )
+        .await;
+        with_forge(&fixture);
+        let agent = add_agent(&fixture, "ForgeR", Initiative::Act);
+        assert_eq!(
+            fixture.daemon.initiative_tick().await,
+            vec![agent.id.clone()]
+        );
+        assert!(
+            fixture
+                .tool_results()
+                .iter()
+                .any(|result| result.contains("text other people wrote")),
+            "{:?}",
+            fixture.tool_results()
+        );
+        assert!(worker_sessions(&fixture.daemon).is_empty());
+        assert_eq!(initiative_state(&fixture, &agent.id)["started_today"], 0);
     }
 
     #[tokio::test]

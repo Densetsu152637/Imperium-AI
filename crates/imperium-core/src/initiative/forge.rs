@@ -17,7 +17,7 @@ use imperium_github::{GitHub, WorkItem, WorkKind};
 use imperium_protocol::methods::EnvironmentInfo;
 
 use crate::DaemonState;
-use crate::autofix::{neutralise, nonce};
+use crate::autofix::{neutralise, nonce, replace_marker};
 
 const MARK: &str = "FORGE-DATA";
 /// Repositories read per review.
@@ -156,11 +156,12 @@ pub(crate) fn select(
 
 /// One field of third-party text, cleaned and capped.
 fn clean(text: &str, max: usize) -> String {
-    let mut cleaned = neutralise(text.trim(), false);
+    // Cut to the cap first (with room for what whitespace collapsing removes), so a huge body
+    // is never scanned; the cap is applied again after cleaning.
+    let head: String = text.trim().chars().take(max.saturating_mul(4)).collect();
+    let cleaned = neutralise(&head, false);
     // The envelope's own marker, in any letter case.
-    while let Some(at) = cleaned.to_ascii_lowercase().find("forge-data") {
-        cleaned.replace_range(at..at + "forge-data".len(), "FORGE DATA");
-    }
+    let cleaned = replace_marker(&cleaned, "forge-data", "FORGE DATA");
     // Whitespace runs make a long hostile body look like several lines.
     let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     imperium_api::truncate_chars(&cleaned, max)

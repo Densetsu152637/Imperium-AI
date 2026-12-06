@@ -62,7 +62,9 @@ impl fmt::Debug for HttpGitHub {
     }
 }
 
-/// Splits `owner/name`, accepting only the characters GitHub allows in each part.
+/// Splits `owner/name`, accepting only the characters GitHub allows in each part. An owner never
+/// starts with a dot and a name is never `.` or `..` (`.github` is a real name), so no part can
+/// climb out of a URL path.
 pub fn split_repo(repo: &str) -> Result<(&str, &str), String> {
     let valid = |part: &str| {
         !part.is_empty()
@@ -71,8 +73,38 @@ pub fn split_repo(repo: &str) -> Result<(&str, &str), String> {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     };
     match repo.split_once('/') {
-        Some((owner, name)) if valid(owner) && valid(name) => Ok((owner, name)),
+        Some((owner, name))
+            if valid(owner)
+                && valid(name)
+                && !owner.starts_with('.')
+                && !matches!(name, "." | "..") =>
+        {
+            Ok((owner, name))
+        }
         _ => Err(format!("not an owner/name repository: {repo:?}")),
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::split_repo;
+
+    #[test]
+    fn dot_parts_cannot_climb_out_of_a_url_path() {
+        for bad in [
+            "./x",
+            "../x",
+            ".hidden/x",
+            "o/.",
+            "o/..",
+            "o/",
+            "/x",
+            "o/a/b",
+        ] {
+            assert!(split_repo(bad).is_err(), "{bad}");
+        }
+        assert_eq!(split_repo("o/.github").unwrap(), ("o", ".github"));
+        assert_eq!(split_repo("a-b/c_d.e").unwrap(), ("a-b", "c_d.e"));
     }
 }
 

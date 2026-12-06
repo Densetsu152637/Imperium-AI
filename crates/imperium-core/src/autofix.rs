@@ -683,7 +683,7 @@ pub(crate) fn is_invisible(c: char) -> bool {
 /// become apostrophes so no code fence can be opened or closed, and the block's own marker is
 /// broken in any letter case.
 pub(crate) fn neutralise(text: &str, multiline: bool) -> String {
-    let mut cleaned: String = text
+    let cleaned: String = text
         .chars()
         .filter_map(|c| match c {
             '\n' | '\t' if multiline => Some(c),
@@ -694,11 +694,23 @@ pub(crate) fn neutralise(text: &str, multiline: bool) -> String {
             c => Some(c),
         })
         .collect();
+    replace_marker(&cleaned, "ci-data", "CI DATA")
+}
+
+/// Replaces every case-insensitive `marker` (lower case, ASCII) in one pass, so a replacement
+/// never forms a new match with its neighbours.
+pub(crate) fn replace_marker(text: &str, marker: &str, with: &str) -> String {
     // ASCII lowercasing keeps byte offsets, so a match in the copy is a match in the text.
-    while let Some(at) = cleaned.to_ascii_lowercase().find("ci-data") {
-        cleaned.replace_range(at..at + "ci-data".len(), "CI DATA");
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    while let Some(at) = lower[from..].find(marker) {
+        out.push_str(&text[from..from + at]);
+        out.push_str(with);
+        from += at + marker.len();
     }
-    cleaned
+    out.push_str(&text[from..]);
+    out
 }
 
 /// A fresh unguessable tag for one prompt's markers.
