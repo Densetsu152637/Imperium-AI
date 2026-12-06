@@ -138,10 +138,22 @@ a git hook, and a plugin's own files are not fetched at all.
   ever cloned (no commit, no count). `built_in` is true for the official name and its pinned
   source only; the pinned source under another name is an ordinary marketplace. A folder is
   read where it lies, so its count and problems are current.
-- Source types: `path` (a folder of the marketplace), `github` and `url` (a whole repository) install;
-  anything else is listed as unsupported and cannot be installed: `git-subdir`, `command`, `npm`, and a
-  `url` with a `path`. In the official marketplace on 2026-11-24 that is 98 `git-subdir`, 4 `url` with
-  `path` and 1 `command` of 317 entries ([plan](plans/plugin-marketplace.md#remaining-gaps)).
+- Source types: `path` (a folder of the marketplace), `github` and `url` (a whole repository) and
+  `git-subdir` (one folder of another repository) install; anything else is listed as unsupported
+  and cannot be installed: `command`, `npm`, and a `url` with a `path`. A `git-subdir` source is
+  `{"source": "git-subdir", "url", "path", "ref"?, "sha"?}` as in Claude Code: `url` is an `https://`
+  Git URL without credentials or `owner/name` for GitHub, and `path` is a folder inside the
+  repository. A `path` that is missing or empty, absolute, holds `..`, a drive or stream colon, a
+  `.git` part (or its Windows short name) or a part Windows would alias makes the entry invalid, and
+  it is checked again against the clone: it must be an existing folder, no part of the way to it a
+  link, and resolve inside the clone, or the install is refused. Only that folder is copied (it is
+  the plugin's root, as `${CLAUDE_PLUGIN_ROOT}` is for Claude Code); the clone is shallow and
+  removed with the rest of the staging folder. It follows the rules of a whole-repository source:
+  `ref` and `sha` pin it, a commit other than `sha` is refused, an install names the content hash
+  the inspection showed, a plugin with a hook or server stays withheld until the desktop app
+  approves it, and an agent installs one only by name and only into the withheld state. In the
+  official marketplace on 2026-11-24, 98 of 317 entries are `git-subdir`, 4 are `url` with `path`
+  and 1 is `command` ([plan](plans/plugin-marketplace.md#remaining-gaps)).
 - `plugins.marketplace_refresh {name?}` fetches again (every enabled marketplace without a
   name) and reports the commit before and after and the plugins **added, removed and changed**
   (an entry changed when its canonical JSON did). One that cannot be fetched keeps its last
