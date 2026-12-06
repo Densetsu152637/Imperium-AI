@@ -26,7 +26,7 @@ always-running `CI gate` job fails if any job failed, so it can be the single re
 request or merge group changes against its base (the same comparison the presence check uses) and
 sets `code=false` when every one is under `docs/`, is a Markdown file in the repository root, is a
 `LICENSE*` file in the root, or is under `.github/ISSUE_TEMPLATE/`. Then `rust`, `deny`,
-`script-worker`, `limits`, `web`, `python`, `python-cas`, `harnesses` and `presence-e2e` do not run; `docs`,
+`script-worker`, `limits`, `limits-dbus`, `web`, `python`, `python-cas`, `harnesses` and `presence-e2e` do not run; `docs`,
 `workflows`, `source branch` and the `CI gate` always do. Other Markdown is code, not
 documentation: `policy/` is compiled into crates (`include_str!`), `crates/*/schemas/prompts/` is
 read by tests, and crate READMEs can be pulled into rustdoc. So are `.github/workflows/**`,
@@ -72,6 +72,12 @@ The presence check's unit tests run in the same job: an injected provider's answ
 `plugins.approve` being dropped, polkit's answers mapped, and on Linux a real polkit query for an
 action that is not installed, which must be unavailable. On macOS and Windows the real provider
 runs only on CI (the `CI` variable), since elsewhere it would prompt whoever runs the tests.
+
+**Resource caps.** The `limits` job runs `imperium-limits`' tests on the three systems (on Linux
+in a delegated cgroup that `sudo` creates). The `limits-dbus` job runs the daemon's cgroup
+setup against a real systemd user manager (`scripts/ci/limits-dbus.sh`): from a root-owned cgroup, from a
+`systemd-run --scope` and with `busctl` failing or slow. The check scripts run their tests in a
+cap unit (`scripts/limited.sh`; see [resource caps](05-tools-and-isolation.md#resource-caps-implemented-in-part)).
 
 ### Presence end-to-end (`presence-e2e.yml`)
 

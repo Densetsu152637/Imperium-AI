@@ -3,10 +3,13 @@
 //! built-in kinds speak the OpenAI-compatible Chat Completions API, and a client for another API
 //! (such as Anthropic Messages or OpenAI Responses) is registered under a new kind.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use serde_json::Value;
 
@@ -229,14 +232,19 @@ impl Default for ChatClients {
             builders: Vec::new(),
         };
         clients.register(DEFAULT_KIND, |http, endpoint| {
-            if is_loopback(&endpoint.base_url) {
-                Arc::new(LlamaCpp::new(http.clone(), endpoint))
+            // A tokenizer is asked only of an endpoint that is this machine, over a client that
+            // connects to exactly the addresses checked and follows no redirect.
+            if let Some(local) = local_client(&endpoint.base_url) {
+                Arc::new(LlamaCpp::new(local, endpoint))
             } else {
                 Arc::new(OpenAiCompatible::new(http.clone(), endpoint))
             }
         });
-        clients.register("llamacpp", |http, endpoint| {
-            Arc::new(LlamaCpp::new(http.clone(), endpoint))
+        // A llama.cpp server is trusted with the tokenizer, not with a redirect: whatever its
+        // address, this client follows none and uses no proxy.
+        clients.register("llamacpp", |_http, endpoint| {
+            let http = local_client(&endpoint.base_url).unwrap_or_else(no_redirect_client);
+            Arc::new(LlamaCpp::new(http, endpoint))
         });
         // The gateway client makes its own HTTP client, which never follows a redirect.
         clients.register("imperium", |_http, endpoint| {
@@ -282,22 +290,120 @@ impl fmt::Debug for ChatClients {
     }
 }
 
-/// Whether `base_url` points at this machine, where a llama.cpp server may answer `/tokenize`.
-fn is_loopback(base_url: &str) -> bool {
-    let after_scheme = base_url
-        .split_once("://")
-        .map_or(base_url, |(_, rest)| rest);
-    let authority = after_scheme.split('/').next().unwrap_or_default();
-    let host = match authority.strip_prefix('[') {
-        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
-        None => authority.split(':').next().unwrap_or_default(),
+/// Looks a name up: its addresses, or none when it does not resolve.
+type Resolver<'a> = &'a dyn Fn(&str, u16) -> Vec<IpAddr>;
+
+/// What `localhost` names: this machine, as RFC 6761 has it, without asking the system's
+/// resolver (a blocking call, and one a hosts file or DNS answer could change).
+fn system_resolver(_host: &str, _port: u16) -> Vec<IpAddr> {
+    vec![
+        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+    ]
+}
+
+/// Whether `ip` is this machine: `127.0.0.0/8`, `::1`, or either inside an IPv4-mapped address.
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// The host of `base_url` and the addresses to connect to, when the URL is plain `http(s)` with
+/// no credentials and its host is this machine: every address it resolves to is loopback.
+///
+/// The URL is parsed, not split: `http://localhost:x@evil.com/` has the host `evil.com`, and a
+/// URL with a user name or password is refused whatever its host. A literal address is checked
+/// as it is. The only name looked up is `localhost` (or `*.localhost`, any case, with or
+/// without a trailing dot); any other name is not this machine, with no lookup, whatever it
+/// would resolve to (`127.0.0.1.nip.io` is somebody else's DNS).
+fn loopback_addresses(base_url: &str, resolve: Resolver<'_>) -> Option<(String, Vec<SocketAddr>)> {
+    let url = reqwest::Url::parse(base_url).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let port = url.port_or_known_default()?;
+    let host = url.host_str()?.to_string();
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let ips: Vec<IpAddr> = match bare.parse::<IpAddr>() {
+        Ok(ip) => vec![ip],
+        Err(_) => {
+            let name = bare.trim_end_matches('.').to_ascii_lowercase();
+            if name != "localhost" && !name.ends_with(".localhost") {
+                return None;
+            }
+            resolve(&name, port)
+        }
     };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    if ips.is_empty() || !ips.iter().all(|ip| is_loopback_ip(*ip)) {
+        return None;
+    }
+    Some((
+        host,
+        ips.into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect(),
+    ))
+}
+
+/// A client that follows no redirect and uses no proxy.
+fn no_redirect_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_default()
+}
+
+/// The pinned client for `base_url` when it is this machine, built once per URL.
+fn local_client(base_url: &str) -> Option<reqwest::Client> {
+    static CACHE: Mutex<Option<HashMap<String, reqwest::Client>>> = Mutex::new(None);
+    if let Some(client) = CACHE
+        .lock()
+        .ok()
+        .and_then(|cache| cache.as_ref()?.get(base_url).cloned())
+    {
+        return Some(client);
+    }
+    let (host, addrs) = loopback_addresses(base_url, &system_resolver)?;
+    let client = pinned_client(&host, &addrs)?;
+    if let Ok(mut cache) = CACHE.lock() {
+        cache
+            .get_or_insert_with(HashMap::new)
+            .insert(base_url.to_string(), client.clone());
+    }
+    Some(client)
+}
+
+/// A client that connects to `addrs` for `host` (no second lookup), uses no proxy and follows
+/// no redirect, so a local server cannot send a request, or its text, on to another host.
+fn pinned_client(host: &str, addrs: &[SocketAddr]) -> Option<reqwest::Client> {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none());
+    if bare.parse::<IpAddr>().is_err() {
+        builder = builder.resolve_to_addrs(host, addrs);
+    }
+    builder.build().ok()
+}
+
+/// Whether `base_url` points at this machine, where a llama.cpp server may answer `/tokenize`.
+#[cfg(test)]
+fn is_loopback(base_url: &str, resolve: Resolver<'_>) -> bool {
+    loopback_addresses(base_url, resolve).is_some()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn endpoint(base_url: &str) -> Endpoint {
         Endpoint {
@@ -306,13 +412,148 @@ mod tests {
         }
     }
 
+    fn lo(host: &str, _port: u16) -> Vec<IpAddr> {
+        assert!(
+            host == "localhost" || host.ends_with(".localhost"),
+            "{host}"
+        );
+        vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()]
+    }
+
     #[test]
     fn only_this_machine_counts_as_loopback() {
-        assert!(is_loopback("http://127.0.0.1:8080/v1"));
-        assert!(is_loopback("http://localhost:1234/v1"));
-        assert!(is_loopback("http://[::1]:8080/v1"));
-        assert!(!is_loopback("https://openrouter.ai/api/v1"));
-        assert!(!is_loopback("http://192.168.1.4:8080/v1"));
+        for good in [
+            "http://127.0.0.1:8080/v1",
+            "http://127.1.2.3/v1",
+            "http://localhost:1234/v1",
+            "http://LOCALHOST:1234/v1",
+            "http://localhost.:1234/v1",
+            "http://[::1]:8080/v1",
+            "http://[::ffff:127.0.0.1]:8080/v1",
+            // The parser decodes the host, and the connection uses the same decoding.
+            "http://%6c%6f%63%61%6c%68%6f%73%74:8080/v1",
+            "http://2130706433:8080/v1",
+            "http://0177.0.0.1:8080/v1",
+            "http://0x7f.0.0.1:8080/v1",
+        ] {
+            assert!(is_loopback(good, &lo), "{good}");
+        }
+        for bad in [
+            "https://openrouter.ai/api/v1",
+            "http://192.168.1.4:8080/v1",
+            "http://localhost:x@evil.com/v1",
+            "http://localhost@evil.com/v1",
+            "http://user:pw@127.0.0.1:8080/v1",
+            "http://localhost.evil.com/v1",
+            "http://127.0.0.1.nip.io/v1",
+            "http://[::ffff:10.0.0.1]/v1",
+            "http://[fe80::1%25eth0]:8080/v1",
+            "http://0.0.0.0:8080/v1",
+            "http://[::]:8080/v1",
+            "http://[::127.0.0.1]:8080/v1",
+            "ftp://127.0.0.1/v1",
+            "not a url",
+        ] {
+            assert!(!is_loopback(bad, &lo), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_local_name_counts_only_when_every_address_is_loopback() {
+        let mixed = |_: &str, _: u16| -> Vec<IpAddr> {
+            vec!["127.0.0.1".parse().unwrap(), "10.0.0.5".parse().unwrap()]
+        };
+        assert!(!is_loopback("http://localhost:1/v1", &mixed));
+        assert!(!is_loopback("http://localhost:1/v1", &|_: &str, _: u16| {
+            Vec::new()
+        }));
+    }
+
+    #[test]
+    fn an_arbitrary_name_is_never_looked_up() {
+        let never = |host: &str, _: u16| -> Vec<IpAddr> { panic!("looked up {host}") };
+        assert!(!is_loopback("http://127.0.0.1.nip.io/v1", &never));
+        assert!(!is_loopback("https://openrouter.ai/v1", &never));
+    }
+
+    /// Serves one request: a redirect to `target`, and reports whether a second request came.
+    async fn redirecting_to(target: String) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0u8; 4096];
+                let _ = socket.read(&mut buffer).await;
+                let reply = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_llamacpp_endpoint_does_not_follow_a_redirect() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncReadExt;
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_port = other.local_addr().unwrap().port();
+        let hit = Arc::new(AtomicBool::new(false));
+        let seen = hit.clone();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = other.accept().await {
+                let mut buffer = [0u8; 64];
+                let _ = socket.read(&mut buffer).await;
+                seen.store(true, Ordering::SeqCst);
+            }
+        });
+        let port = redirecting_to(format!("http://127.0.0.1:{other_port}/tokenize")).await;
+        // Through the registered kind, with a shared client that would follow the redirect.
+        let shared = reqwest::Client::new();
+        let client = ChatClients::default()
+            .build(
+                "llamacpp",
+                &shared,
+                endpoint(&format!("http://127.0.0.1:{port}/v1")),
+            )
+            .unwrap();
+        let counted = client.tokenizer().unwrap().count_tokens("secret").await;
+        assert!(counted.is_err());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!hit.load(Ordering::SeqCst), "the redirect was followed");
+    }
+
+    #[tokio::test]
+    async fn a_local_endpoint_does_not_follow_a_redirect_to_another_host() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncReadExt;
+        // The "other host": a second loopback listener standing for a non-local server.
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_port = other.local_addr().unwrap().port();
+        let hit = Arc::new(AtomicBool::new(false));
+        let seen = hit.clone();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = other.accept().await {
+                let mut buffer = [0u8; 64];
+                let _ = socket.read(&mut buffer).await;
+                seen.store(true, Ordering::SeqCst);
+            }
+        });
+        let port = redirecting_to(format!("http://127.0.0.1:{other_port}/tokenize")).await;
+        let base = format!("http://localhost:{port}/v1");
+        let (host, addrs) = loopback_addresses(&base, &lo).unwrap();
+        let client = pinned_client(&host, &addrs).unwrap();
+        let response = client
+            .post(format!("http://localhost:{port}/tokenize"))
+            .body("secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 302);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!hit.load(Ordering::SeqCst), "the redirect was followed");
     }
 
     #[test]
@@ -322,6 +563,12 @@ mod tests {
         let build = |kind: &str, url: &str| clients.build(kind, &http, endpoint(url)).unwrap();
         assert!(
             build("openai", "https://openrouter.ai/api/v1")
+                .tokenizer()
+                .is_none()
+        );
+        // A host is the part after any user info: this one is evil.com, not this machine.
+        assert!(
+            build("openai", "http://localhost:x@evil.com/v1")
                 .tokenizer()
                 .is_none()
         );

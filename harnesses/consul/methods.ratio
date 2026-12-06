@@ -8,7 +8,8 @@
 
 import "./review.ratio" {
   ArtifactKind, Severity, Confidence, Basis, Method, RawFinding, MethodFindings, Finding,
-  ConsulCritique, tag, kind_name, source_urls, cited_urls, location_of
+  ConsulCritique, Improvement, ImprovementOut, tag, kind_name, source_urls, cited_urls, location_of,
+  ranked, deferred
 }
 
 /// What every method is given.
@@ -107,6 +108,15 @@ const RIVAL_SIDE_SYSTEM = """
   """
 
 const RIVAL_JUDGE_RUBRIC = "Pass when the artifact's own approach is at least as good a way to meet the goal as the rival, judged only on the arguments' use of the goal, the artifact and the sources; fail when the rival is clearly better."
+
+const IMPROVE_SYSTEM = """
+  You are Consul's improvement reviewer. The artifact has passed review: nothing in it blocks its
+  goal. Your one question: what would make it better? Give at most 3 improvements within its goals
+  and the scope asked for, best first (robustness, failure handling, simplicity, testability, a
+  risky assumption). For each: the smallest change, its benefit, its cost, the risk it adds, and
+  the check that shows it worked. List ideas outside the goals or the scope separately, one line
+  each. If nothing is worth its cost, return none. Never pad.
+  """
 
 const REPRODUCE_SYSTEM = """
   You are one of Consul's reviewers. Do not judge anything. Copy out what can be re-checked: each
@@ -466,6 +476,23 @@ pub harness delta(b: Brief, prior: ConsulCritique) -> ([Finding], [Untrusted<Str
     format DeltaOut
   })
   (tag(Method.delta, { findings: out.findings }, source_urls(b.sources)), out.resolved)
+}
+
+/// The improvement pass (workflow: improvement pass): one model pass over an artifact whose review
+/// converged. Returns the ranked in-scope improvements and, apart, the out-of-scope ideas.
+pub harness improvement(b: Brief, scope: Untrusted<Str>) -> ([Improvement], [Untrusted<Str>])
+  with { context: none, tools: [], permissions: { mode: plan }, title: "consul: improvement pass" }
+{
+  let out = model.generate_as::<ImprovementOut>(prompt {
+    system IMPROVE_SYSTEM
+    if b.persona { system PERSONA }
+    instruct "Propose improvements to this {kind_name(b.kind)}."
+    data b.goals as "goals"
+    data scope as "scope asked for"
+    data b.artifact as "artifact"
+    format ImprovementOut
+  })
+  (ranked(out), deferred(out))
 }
 
 test "plan_structure flags a vague criterion and missing order" {

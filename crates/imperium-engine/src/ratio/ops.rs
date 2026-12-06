@@ -108,8 +108,16 @@ impl RatioHost {
                 }
                 Ok(Value::unit())
             }
-            // `call_tool` answers `Unsupported` until dispatch: no tool is had.
-            "tools.has" => Ok(Value::bool(false)),
+            // `call_tool` answers `Unsupported` until dispatch: the only tool had is the turn's
+            // change set, when the session has one and the frame's scope allows it.
+            "tools.has" => {
+                let named = text_arg(op, "name").unwrap_or_default();
+                Ok(Value::bool(
+                    named == crate::turn_changes::TOOL
+                        && self.has_changes()
+                        && frame.scope.tools.allows(&named),
+                ))
+            }
             "model.window" => {
                 let named = arg(op, "model")
                     .filter(|v| !v.is_none())

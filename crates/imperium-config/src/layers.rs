@@ -345,14 +345,72 @@ fn read_layers(
     }
     let app = paths.app_models_file();
     match Layer::from_file(&app, Source::App(app.clone())) {
-        Ok(layer) => layers.extend(layer.map(|layer| without_environment_only(layer, warnings))),
+        Ok(layer) => {
+            layers.extend(layer.map(|layer| {
+                without_user_only(without_environment_only(layer, warnings), warnings)
+            }))
+        }
         Err(error @ ConfigError::Parse { .. }) => {
             warnings.push(format!("ignored the app settings file: {error}"));
         }
         Err(error) => return Err(error),
     }
-    layers.extend(Layer::from_env(env));
+    layers.extend(narrow_limits(&layers, Layer::from_env(env), warnings));
     Ok(layers)
+}
+
+/// `IMPERIUM_LIMITS__*` variables may only lower a cap: an on-demand daemon can inherit the
+/// environment of whatever started it (an `.mcp.json` `env` block, an agent's command), so a
+/// higher value is dropped and named in `warnings`, as `config explain` shows them.
+fn narrow_limits(user_layers: &[Layer], env: Vec<Layer>, warnings: &mut Vec<String>) -> Vec<Layer> {
+    let sets_ram = |layer: &Layer| {
+        section(&layer.table, &["hardware"]).is_some_and(|hardware| hardware.contains_key("ram_mb"))
+    };
+    if !env
+        .iter()
+        .any(|layer| layer.table.contains_key("limits") || sets_ram(layer))
+    {
+        return env;
+    }
+    let merged = Config::from_layers(user_layers.to_vec()).merged;
+    let base: crate::LimitsSettings = merged
+        .get("limits")
+        .and_then(|limits| limits.clone().try_into().ok())
+        .unwrap_or_default();
+    let ram = crate::ram_for(
+        section(&merged, &["hardware"])
+            .and_then(|hardware| hardware.get("ram_mb"))
+            .and_then(Value::as_integer)
+            .and_then(|mb| u64::try_from(mb).ok()),
+    );
+    env.into_iter()
+        .map(|mut layer| {
+            if let Source::Environment(name) = layer.source.clone() {
+                // `hardware.ram_mb` is the memory every `auto` cap is a share of: a variable may
+                // only say there is less of it.
+                if let Some(hardware) = section_mut(&mut layer.table, &["hardware"])
+                    && let Some(value) = hardware.get("ram_mb")
+                {
+                    let lower = value
+                        .as_integer()
+                        .and_then(|mb| u64::try_from(mb).ok())
+                        .is_some_and(|mb| mb.saturating_mul(1 << 20) <= ram);
+                    if !lower {
+                        hardware.remove("ram_mb");
+                        warnings.push(format!(
+                            "environment variable {name}: hardware.ram_mb was ignored: a                              variable may only lower the memory the caps are a share of"
+                        ));
+                    }
+                    if hardware.is_empty() {
+                        layer.table.remove("hardware");
+                    }
+                }
+                crate::limits::narrow_environment(&base, ram, &mut layer.table, &name, warnings);
+            }
+            layer
+        })
+        .filter(|layer| !layer.table.is_empty())
+        .collect()
 }
 
 /// Loads every layer for a user and, optionally, a project directory. Entries of the app
@@ -408,18 +466,54 @@ pub fn replace_app_layer(mut layers: Vec<Layer>, file: PathBuf, table: Table) ->
 /// The server image sets it in the environment.
 pub(crate) const ENVIRONMENT_ONLY_SETTINGS: &[&str] = &["daemon.server"];
 
+/// Settings read only from the user's own `config.toml` and the environment, never from the app
+/// settings file (which the desktop app and `config.set` write, and an agent's command can reach)
+/// or a project's files (which are not layers at all): where secrets are kept and where the
+/// GitHub token comes from.
+pub(crate) const USER_ONLY_SETTINGS: &[&str] =
+    &["secrets.store", "secrets.directory", "github.token_source"];
+
+/// `layer` without the [`USER_ONLY_SETTINGS`], each one it held named in `warnings`.
+fn without_user_only(layer: Layer, warnings: &mut Vec<String>) -> Layer {
+    without_keys(
+        layer,
+        USER_ONLY_SETTINGS,
+        |_| "read only from your own config.toml and the environment".to_string(),
+        warnings,
+    )
+}
+
 /// `layer` without the [`ENVIRONMENT_ONLY_SETTINGS`], each one it held named in `warnings`.
-fn without_environment_only(mut layer: Layer, warnings: &mut Vec<String>) -> Layer {
-    for key in ENVIRONMENT_ONLY_SETTINGS {
+fn without_environment_only(layer: Layer, warnings: &mut Vec<String>) -> Layer {
+    without_keys(
+        layer,
+        ENVIRONMENT_ONLY_SETTINGS,
+        |key| {
+            format!(
+                "read only from the environment (IMPERIUM_{}), never from a file",
+                key.to_ascii_uppercase().replace('.', "__")
+            )
+        },
+        warnings,
+    )
+}
+
+fn without_keys(
+    mut layer: Layer,
+    keys: &[&str],
+    why: impl Fn(&str) -> String,
+    warnings: &mut Vec<String>,
+) -> Layer {
+    for key in keys {
         let (path, leaf) = key.rsplit_once('.').expect("a dotted key");
         let parts: Vec<&str> = path.split('.').collect();
         if let Some(table) = section_mut(&mut layer.table, &parts)
             && table.remove(leaf).is_some()
         {
             warnings.push(format!(
-                "{}: ignored {key}: it is read only from the environment (IMPERIUM_{}), never                  from a file",
+                "{}: ignored {key}: it is {}",
                 layer.source,
-                key.to_ascii_uppercase().replace('.', "__")
+                why(key)
             ));
         }
     }

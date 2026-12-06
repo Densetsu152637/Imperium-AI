@@ -236,6 +236,18 @@ pub async fn run_contract(
         account::usage_bad_query(ctx),
     )
     .await;
+    case(
+        &mut report,
+        "account_usage_window_is_capped",
+        account::usage_window_cap(ctx),
+    )
+    .await;
+    case(
+        &mut report,
+        "account_usage_rejects_inverted_range",
+        account::usage_inverted_range(ctx),
+    )
+    .await;
     case(&mut report, "account_limits", account::limits(ctx)).await;
     case(&mut report, "account_notices", account::notices(ctx)).await;
 
