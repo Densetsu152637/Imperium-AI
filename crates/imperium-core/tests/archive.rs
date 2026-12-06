@@ -83,6 +83,33 @@ async fn archived_sessions_stay_archived_across_restarts_until_unarchived() {
     assert!(third.archive("nope").is_err());
 }
 
+#[tokio::test]
+async fn an_archived_session_keeps_its_ejected_scopes_and_deleting_it_removes_them() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), "");
+    let (session, _) = state
+        .create_session(&project.path().display().to_string(), None)
+        .unwrap();
+    let id = session.id().to_string();
+    drop(session);
+    let sessions = imperium_config::Paths::under(home.path())
+        .data_dir()
+        .join("sessions");
+    let scopes = sessions.join(format!("{id}.scopes"));
+    std::fs::create_dir_all(&scopes).unwrap();
+    std::fs::write(scopes.join("1.json"), "the whole scope").unwrap();
+
+    state.archive(&id).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(scopes.join("1.json")).unwrap(),
+        "the whole scope",
+        "archiving keeps the store, as it keeps the saved results"
+    );
+    state.delete_session(&id, false).unwrap();
+    assert!(!scopes.exists(), "deleting the session deletes the store");
+}
+
 #[derive(Debug)]
 struct NoLauncher;
 

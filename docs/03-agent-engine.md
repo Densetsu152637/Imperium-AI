@@ -132,6 +132,143 @@ ambiguity. They live in the harness, not in the model, and apply to the root age
 aids: it shrinks the tool list of an agent on a small model, see [reactive tool
 loading](#reactive-tool-loading-implemented).
 
+**Task scopes (in progress).** `harness.task_scope` (default `off`) tags context by the unit of
+work that loaded it, and moves a finished unit's tool results out of the conversation. The engine
+keeps, per agent, the scopes opened by a plan step going in progress or a finished subagent task
+(a scope closes when the step is done or skipped, or when the step is retitled, which makes it a
+new step), and tags what each adds to the conversation with the innermost open scope. With the
+setting off the conversation is unchanged.
+
+When a scope closes, it is ejected at the agent's next model call: its tool results are written
+whole to the agent's part of the scope store (below), then the first is replaced by one
+`<scope-summary>` block and the others by `[ejected: scope 7]` (`[ejected: scope <agent>/7]` in a
+subagent's conversation). The calls stay, so every call keeps its result for every provider and
+chat template. The root agent and ordinary subagents eject; a fork that answers a question and a
+single-call agent never do. The block's summary (about 300 tokens) is written by the agent's own
+model from the results, in a request that offers no tools; in that request every `<` of the
+material (each result and the call's name and arguments above it) is replaced, so nothing in it can
+close the material's fence. The summary is reference data, cleaned so it cannot open or close a
+block, pose as a stub or hide text (angle and square brackets are replaced, and control,
+bidirectional and zero-width characters removed). The block's outcome (from the plan step's
+status), source labels, untrusted flag, the files touched (from the calls' `path` arguments) and
+the size moved out are computed by code. A result's source label comes from where its tool is
+registered: the workspace's file and command tools are `workspace_file`, the agent's memory tools
+`memory`, its subagent tools `subagent`, and a tool of an integration, an MCP server or a plugin,
+or one registered nowhere, `web` (untrusted). What stays: the plan, state, `context_load`,
+`load_skill` and `tool_search` results, the assistant's own text, instruction files and the user's
+messages. A scope under 1,500 tokens stays as it is. A subagent's report stays until the parent's
+next reply, so it is read whole once. A conversation that holds labelled (secret) data is only
+summarised by a model that runs on this machine; with none, the scope stays and a notice says so.
+A failed summary, or a store that refuses the scope (a link, the size cap), leaves the scope as
+it was; a failed summary is tried again once the conversation has grown. The store is written
+before the conversation changes, so a crash between the two leaves both copies, never neither.
+The conversation is rewritten only then, once per closed scope, and never on a call where no
+scope closed, since rewriting it invalidates a provider's or local model's prompt cache from the
+first changed message on.
+
+Nothing the conversation takes in can pose as one of these blocks: while task scopes are on, the
+openings `<scope-summary`, `[ejected: scope` and `<scope-index` (in any case) are broken in every
+tool result, in what a user message inlines (attached files, recalled memories, instruction
+files, the user's text), in background notices (a finished command's output) and in a
+compaction's summary, their `<` becoming `‹` and their `[` becoming `(`. A result counts as
+already ejected only when it names a scope the agent's scope book ejected, never by its text
+alone; stale-result clearing leaves such results alone only with task scopes on.
+
+The agent keeps a scope index, one line per ejected scope (id, title, outcome, the source labels,
+`trusted` or `untrusted`, the stored copy's fingerprint, and the summary's first line; the
+newest 40). A compaction summarises old
+summary blocks away with their turns; the index is put in a `<scope-index>` block in the first
+kept user message, after the session state and the plan, so the scopes can still be found, with
+their labels and trust. That one place is the index: a `<scope-index>` block in any other message,
+or anywhere else in that one, is text. A restored conversation reads the index back from that
+block and the summary blocks, for the scopes the agent's store holds as ejected only, and gives new scopes ids
+above every id the book and the store hold (a name in the conversation counts only for a scope the
+store holds, so a forged huge id cannot use the ids up). The floor also counts the agent's own
+`scope_ejected` events in the session's journal (below), which code writes and no text can forge.
+So ids are never reused while either the store keeps their files or the journal keeps their
+events; only a copy of a session without both can give an id its conversation still names to new
+work, and a recall never mistakes the one for the other: each stored copy has a fingerprint that
+its summary block and index line carry (below).
+An agent whose ids ran out opens no more scopes.
+
+The full material of a scope has a place to live before anything uses it: the scope store,
+`<data>/sessions/<session id>.scopes/`, beside the results folder. Each agent of the session has a
+folder of its own in it (`root/` for the root agent, `agent-<key>/` for a subagent), because every
+agent numbers its scopes from 1. A subagent's key is its task id as it is when that is 1 to 64
+characters of lowercase letters, digits, `_` and `-` not starting with `_` (the engine's `t<N>` ids
+always are); any other task id, one with an uppercase letter included, becomes `_`, a lowercased
+readable part, `-` and 64 bits of the id's SHA-256 in hex. Only a hashed key starts with `_` and
+every key is lowercase, so two task ids never share a folder, on a case-insensitive file system
+too, short of a hash collision, and a stub naming a key of neither shape names no scope. A folder holds one `<scope id>.json`
+per scope (its messages, the category and a source label of every part, and an untrusted flag set
+from the parts) and an `index.json` that is rebuilt from the files when it is missing or does not
+match them. A scope is named by its agent and id: `[ejected: scope <agent>/<N>]` and
+`<scope-summary id="<agent>/<N>"`; a bare `<N>` names the root agent's scope, so a stub written
+without an agent keeps its meaning. A file is written whole to a `.tmp` and renamed over its name, so a crash leaves the
+old state and a stray `.tmp` that the next write replaces. Like the results folder it must be a
+real folder (a link is refused and never followed), it is deleted with the session and kept when
+the session is archived, and it counts against the same 512 MiB budget as the saved results: the budget covers the results
+folder and every agent's folder together, checked the same way whether a result or a scope is being
+written (one scope is also bounded in size). A branch gets its own copy of the scopes its conversation names, each into the same agent's folder,
+with the paths in them pointing at the branch's own results folder. The folders beside a journal
+that hold what a conversation once held (`results` and `scopes`) are on one list, which an export,
+a share or a sync must leave out; an export is safe by construction (it is built from the journal's
+events alone and never reads them), and the list is for surfaces that will copy a session's files.
+Each stored result also records whether only a model that runs on this machine may read it back.
+No migration is needed for the per-agent layout: the store is in no release (and
+`harness.task_scope` is off by default, in `crates/imperium-config/src/settings.rs`), so an old
+flat `<N>.json` directly in `<session id>.scopes/` can only be left by a development build. It is
+ignored: never read or copied to a branch (only an agent's folder is), though it still counts
+against the budget until the session is deleted.
+
+With the setting on the agent also has three tools (with it off they are not in its list).
+`recall_scope { id, part?, range? }` reads one of the agent's own ejected scopes back from its
+own folder of the store; it is the only way in, takes an id and never a path, and needs no
+approval (it reads what the session already held). The id is a number, which names the agent's
+own scope of that number, or a full name as its summary block writes it (`t1/7` in subagent
+`t1`); a name of another agent's scope is refused, so a subagent never reads the root's scopes,
+nor the root a subagent's, nor one subagent another's. A scope is read only when the agent's
+scope book ejected it (one still in the conversation, or one never stored, is an error that
+says which), and only when the stored copy is the scope the conversation names. When ejection stores a
+scope it gives the stored copy a fingerprint (64 bits of a SHA-256 of its id, title, time and
+parts, each part with its label and untrusted and local-only flags), kept in the scope's file and
+written by code into its summary block (`fingerprint="..."`) and its index line. A recall needs
+every summary block and index line that names the id to carry one and the same fingerprint, and
+the stored copy to have exactly it. Each ejection is also journalled as a `scope_ejected` event (the
+agent, the scope's name and the fingerprint), and the agent's scope book keeps every fingerprint
+each id was stored with, read back from the journal when the session or a subagent is resumed. When
+two marks disagree, when the book has recorded more than one fingerprint for the id (the id was used
+again after the store was lost; the book still knows after compaction has dropped the older block
+and the index kept only the newest line), or when the store's copy has another fingerprint (the
+store was lost or replaced), the scope is "no longer available" and nothing is returned. Incoming
+text is defanged, so no tool result can carry a block or index line with a fingerprint of its own,
+and an index line's fingerprint field counts only as 16 lowercase hex digits or `none` (anything
+else there is read as the older form's summary, with no fingerprint). So only the scopes
+the conversation still names, by a summary block or a line of its scope index (the newest 40),
+can be recalled; one that nothing names any more is "no longer available" too. The `id`
+parameter takes an integer or a string, so `"7"` and `"t1/7"` (the form a subagent's blocks
+write) are accepted as they are; leading zeros are read as a number in both (`"07"` and
+`"t1/07"` name scope 7). `part` is `summary`, `files` or `call:<n>`; every result when left out. The result is a
+`<recalled-scope id="<name>">` frame marked as reference data, with each result in a `<recalled-part>` that
+repeats its tool, arguments, source label and untrusted flag from the store; the text is the
+stored text exactly, except that an opening of the frame's tags, a scope summary or index, the
+plan or the session state, or a stub, has its first bracket swapped for a look-alike. A result
+that only a model on this machine may read is withheld from any other model, which is told so
+and given the scope's summary in its place. A recall stays within the result-spill threshold:
+longer material comes in pages, each saying which `range` reads on, so nothing is copied out of
+the store. Like every tool result it is defanged on the way in. A recall belongs to the scope
+that asked, leaves with it (keeping the labels and flags of what it read back: the recall's own
+label is the harness's, raised to the highest label it read back), and an old recall is cleared
+like an old file read. The three names are the agent's own only while the setting is on: then
+another tool of one of those names (a built-in integration's) is not offered and a call runs the
+agent's tool, a recall is never saved to the results folder, and old recalls are cleared. With the
+setting off the names mean nothing special: a tool of one of them (an outside tool's, say) is
+offered, saved and kept like any other. MCP and plugin tools are named `mcp__<server>__<tool>`, so
+they never clash. `begin_task { title }` and `end_task` let a model that works without a plan
+bound a task itself: what it reads between them is one scope (inside a plan step at most),
+ejected when the task ends, and their replies name it as its blocks do (`3`, or `t1/3` in a
+subagent); `end_task` with no task open is an error.
+
 **Following the model.** `auto` follows the root's model, which can change in a session
 (escalating to a hosted model, or switching to a local one): the tools offered are chosen each
 turn, and the harness paragraph of the system prompt is rewritten when the model is switched,
@@ -1239,6 +1376,63 @@ that resumes from the copied files, and it keeps its own index, so it can be bra
 Transcripts, the subagent task tree, and the files agents attached or made export from the
 journal as Markdown or JSON, running or archived (`session.export`,
 [07](07-desktop-ui.md#exporting-transcripts-implemented)).
+
+## Ratio harness conversations (implemented)
+
+A Ratio harness (`--harness`, behind `ratio.enabled`) reaches the engine's conversations through
+handles. The session's main conversation is handle 1 and starts with what earlier turns left in it;
+a harness frame can make more (`context.new`, `fork`, `fork_at`, or its own with `context: fresh`
+or `fork`), and a conversation a frame made is discarded when the frame closes. A `fork` frame
+starts with a copy of its parent's current conversation: the main one only when the parent is an
+entry with `context: main`, an empty one when the parent's own has no messages yet or the parent has
+`context: none`. A `with` block is its nearest harness's: its `context.current()` is that frame's,
+and what it writes and makes belongs to that frame.
+
+- **One writer.** Only the frame that made a conversation appends to it, rolls it back or runs a
+  model on it. On the main conversation a rollback goes back only to a mark of the current turn.
+  The turn's message (`context.append_turn`) goes in once, before the first `model.chat`.
+- **A chained digest.** Each message has a digest of its role, text and labels, chained to the one
+  before (`d(k) = H(d(k-1), H(message k))`); the head is kept after every message, so reading it
+  is constant time and a rollback does not recompute it.
+- **Labels.** A conversation holding a labelled message is labelled, and every reply produced on it
+  is labelled too. A labelled conversation never reaches a hosted model. The first labelled
+  message of a conversation is reported once as a `conversation_labelled` event (the
+  conversation, the message's index and the label bits, never the text). The labels outlive the
+  turn: a reply is stored with its value's labels and the main conversation's, the agent's
+  conversation stays labelled (kept across restarts by those events), the next turn's
+  conversation starts labelled, and a turn on a hosted model is refused while it is. No hosted
+  model summarises it (compaction fails instead) and no task delegated from it (a subagent, a
+  chunk, an escalation retry) runs on a hosted model: a subagent inherits the label. Nor does
+  any other path give a hosted model its text: the auto-mode permission classifier (the user is
+  asked instead), a steered or queued message to a subagent, a question to a knowledge agent, an
+  MCP server's sampling request, the session's generated title, and session search (from the
+  first labelled event on, the session's chunks are indexed by keyword only and never embedded,
+  and a query its agents write is never embedded; an agent's search in any other session never
+  reads those chunks, while the user's own search does; a labelled session's title is always its
+  first message's words, never model-written). A subagent a labelled conversation
+  steers or queues a message to is labelled too, and so is a retry of its task. Every client of
+  the daemon's RPC counts as the user, including a mod page holding the loopback token: its
+  `session.search` sees labelled chunks as the user's own search does.
+- **`model.chat`.** Sends the engine's system prompt for the conversation and its messages, streams
+  the reply text of the main conversation to the client as `text_delta`, and adds the reply to
+  the conversation when it is handed to the program. A call that is cut (cancelled, dropped, past
+  its deadline, failed) adds nothing. On the main conversation, steering and background notices
+  that waited are taken in only once the call's checks have passed.
+  Deadlines are request timeouts: a call past its deadline is cut at the deadline.
+- **The main system prompt.** An entry's `system_append` puts the engine's assembled prompt
+  first, then the section, joined with a blank line. Its `system` replaces the prompt, and only a
+  package from the `std` or `user` source may set it; a plugin or project package that does fails
+  its turn before any model call, with a notice naming the package, and is never downgraded to an
+  append. Neither changes any authority: tools, mode, rules and the floor are enforced at dispatch.
+- **Harness agents.** The model calls a harness makes outside the main conversation's own chat are
+  reported as `harness_call_started` and `harness_call_completed` events (the frame's path, the
+  harness, the model, and on completion the usage, how the call ended and its duration). A
+  harness agent has no agent record of its own.
+- **Not yet.** A prompt Imperium would have to render itself (`context.append_user`, and the
+  `instructions` of `model.chat` and `model.chat_as`) answers `Unsupported` until Ratio's render
+  function is in the pin; the conversation is unchanged and no model is called. Tool calls and
+  dispatch on a conversation come with stage 3, and `context.system`, `system_default`,
+  `messages`, `tokens` and `fits` wait for Ratio to give a host a way to build their values.
 
 ## Running evals through the harness (implemented)
 

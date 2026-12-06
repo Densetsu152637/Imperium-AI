@@ -46,11 +46,14 @@ mod compaction;
 mod delegation;
 mod edits;
 mod effort_policy;
+mod ejection;
 mod fork;
 mod memory;
 mod parallel;
 mod prompts;
+mod recall;
 mod sampling;
+mod scoping;
 mod specs;
 mod tools;
 mod turn;
@@ -251,6 +254,12 @@ pub(crate) struct Agent {
     /// The latest plan the agent set with `update_plan`, carried across a compaction (see
     /// [`crate::plan`]); read back from the conversation when it is restored.
     plan: Mutex<Option<Plan>>,
+    /// The ids of the plan's steps and the scopes of the work that loaded the conversation's
+    /// material (`harness.task_scope`; bookkeeping only, off by default).
+    plan_ids: crate::plan::PlanIds,
+    scopes: crate::scope::ScopeBook,
+    /// Subagent tasks `await_tasks` collected in the round running, for their scopes.
+    finished_tasks: Vec<String>,
     /// The harness paragraph in the system prompt, for the model the agent has now: it is
     /// rewritten when the model is switched, so the prompt and the tools offered always agree.
     /// It sits in the swappable tail at the very end of the system message (see `fixed_len`).
@@ -300,6 +309,31 @@ pub(crate) struct Agent {
     /// `with_schema_advice`.
     call_started: std::sync::atomic::AtomicBool,
     call_args_failed: std::sync::atomic::AtomicBool,
+    /// The labels (Ratio's label bits) the conversation holds: set when a Ratio turn's reply or
+    /// main conversation was labelled, and never cleared while the conversation keeps it. While
+    /// set, no hosted model is given the conversation. Kept across restarts by the journal's
+    /// `conversation_labelled` events on the main conversation.
+    labelled: u32,
+    /// The largest id of this agent's scopes that the journal's `scope_ejected` events name: a
+    /// restored book's new scopes start above it (and above the store's), so while the journal
+    /// survives an id is never given out twice.
+    scope_journal_floor: crate::scope::ScopeId,
+}
+
+/// The labels the journal says the main conversations of `agents` hold: every
+/// `conversation_labelled` event on one.
+pub(crate) fn journalled_labels(history: &[AgentEvent], agents: &[&str]) -> u32 {
+    history
+        .iter()
+        .filter(|event| agents.contains(&event.agent_id.as_str()))
+        .fold(0, |acc, event| match &event.event {
+            SessionEvent::ConversationLabelled {
+                conversation,
+                labels,
+                ..
+            } if *conversation == crate::ratio::MAIN_CONVERSATION as u64 => acc | *labels,
+            _ => acc,
+        })
 }
 
 impl Agent {
@@ -480,6 +514,10 @@ impl Agent {
             Some(ChatMessage::System { content }) => content.len(),
             _ => 0,
         };
+        let scopes = crate::scope::ScopeBook::new(
+            mode_on(shared.harness.task_scope, model.local),
+            crate::scope::default_policies(),
+        );
         Agent {
             id,
             inbox,
@@ -517,6 +555,9 @@ impl Agent {
             prefetched: Mutex::new(HashMap::new()),
             state: SessionState::default(),
             plan: Mutex::new(None),
+            plan_ids: crate::plan::PlanIds::default(),
+            scopes,
+            finished_tasks: Vec::new(),
             harness_text: String::new(),
             loader_text: String::new(),
             fixed_len,
@@ -534,6 +575,8 @@ impl Agent {
             reported_tools: Mutex::new(HashSet::new()),
             call_started: std::sync::atomic::AtomicBool::new(false),
             call_args_failed: std::sync::atomic::AtomicBool::new(false),
+            labelled: 0,
+            scope_journal_floor: crate::scope::UNSCOPED,
         }
     }
 
@@ -712,6 +755,12 @@ impl Agent {
         &self.messages
     }
 
+    /// The labels a resumed conversation holds, from the journal: every
+    /// `conversation_labelled` event on this agent's main conversation.
+    pub(crate) fn restore_labels(&mut self, history: &[AgentEvent]) {
+        self.labelled |= journalled_labels(history, &[&self.id]);
+    }
+
     /// Continues an earlier conversation: its messages after the instructions, which stay
     /// this agent's current ones.
     pub(crate) fn restore(&mut self, messages: Vec<ChatMessage>) {
@@ -727,6 +776,7 @@ impl Agent {
             self.state = harness::latest_state(&self.messages);
         }
         *lock(&self.plan) = crate::plan::latest_plan(&self.messages);
+        self.restore_scopes();
     }
 
     fn emit(&self, event: SessionEvent) {

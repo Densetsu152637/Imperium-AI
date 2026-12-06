@@ -55,7 +55,10 @@ const MAX_NOTICE_PERCENT: usize = 70;
 /// Tools whose results are never saved: reads that are already bounded to the window (and
 /// would send the agent in a circle on the saved file), workflow context that compaction keeps
 /// verbatim, the tool lookup the next call needs whole, and the agent-protocol tools, whose
-/// results are other agents' reports, the user's answers, or the agent's own notes.
+/// results are other agents' reports, the user's answers, or the agent's own notes. With task
+/// scopes on, their tools ([`crate::scope_recall::SCOPE_TOOLS`]) are exempt too: a recall bounds
+/// itself to the threshold (longer material comes in pages), and saving it would copy the scope
+/// store into a folder the file tools read. With them off those names are ordinary tools.
 const EXEMPT_TOOLS: &[&str] = &[
     "read_file",
     "list_dir",
@@ -83,9 +86,82 @@ const EXEMPT_TOOLS: &[&str] = &[
     "memory_edit",
 ];
 
+/// The extension of the folder a session's saved tool results are kept in, beside its journal.
+pub const RESULTS_EXT: &str = "results";
+/// The extension of the folder a session's ejected scopes are kept in, beside its journal.
+pub const SCOPES_EXT: &str = "scopes";
+/// The folders beside a journal that hold what the conversation once held (tool output, file
+/// contents, command output). The one list every surface that shows, exports, shares, syncs or
+/// replays a session leaves out; add a folder here and each of them leaves it out too.
+pub const RESULT_LIKE_DIRS: &[&str] = &[RESULTS_EXT, SCOPES_EXT];
+
 /// The folder a session's saved results are kept in, beside its journal.
 pub fn results_dir(journal: &Path) -> PathBuf {
-    journal.with_extension("results")
+    journal.with_extension(RESULTS_EXT)
+}
+
+/// Whether `path` is one of the folders in [`RESULT_LIKE_DIRS`], by its extension.
+pub fn is_result_like(path: &Path) -> bool {
+    path.extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|extension| RESULT_LIKE_DIRS.contains(&extension))
+}
+
+/// The bytes of the regular files directly in each of `dirs`. A folder that is missing or is a
+/// link counts for nothing.
+pub(crate) fn shared_bytes(dirs: &[&Path]) -> u64 {
+    dirs.iter()
+        .filter(|dir| !is_link(dir))
+        .map(|dir| folder_bytes(dir))
+        .fold(0, u64::saturating_add)
+}
+
+/// The one size budget a session's [`RESULT_LIKE_DIRS`] share: an error when adding `add` bytes
+/// to what `dirs` hold (less `replacing`, a file about to be overwritten) would pass `cap`.
+pub(crate) fn check_budget(
+    dirs: &[&Path],
+    add: u64,
+    replacing: u64,
+    cap: u64,
+) -> std::io::Result<()> {
+    let used = shared_bytes(dirs).saturating_sub(replacing);
+    if used.saturating_add(add) > cap {
+        return Err(std::io::Error::other(format!(
+            "the session's saved tool results and scopes would pass {cap} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// `dir` and every folder that shares its budget: the sibling [`RESULT_LIKE_DIRS`] (a results
+/// folder's scope folder) and the folder of each agent inside the scope folder, where the scope
+/// files are. The one list both a saved result and a stored scope are checked against, so
+/// neither can leave a folder out.
+pub(crate) fn budget_dirs(dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![dir.to_path_buf()];
+    for extension in RESULT_LIKE_DIRS {
+        let sibling = dir.with_extension(extension);
+        if !dirs.contains(&sibling) {
+            dirs.push(sibling);
+        }
+    }
+    dirs.extend(subfolders(&dir.with_extension(SCOPES_EXT)));
+    dirs
+}
+
+/// The folders directly in `dir`. A link is not one, and a `dir` that is a link has none.
+pub(crate) fn subfolders(dir: &Path) -> Vec<PathBuf> {
+    if is_link(dir) {
+        return Vec::new();
+    }
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        // `DirEntry::file_type` does not follow a link, so a link (or a junction) is not a folder.
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect()
 }
 
 /// How many characters of a result the conversation keeps whole: a sixteenth of the window in
@@ -98,9 +174,10 @@ pub(crate) fn threshold_chars(window: Option<u64>, floor: usize) -> usize {
     chars.min(MAX_THRESHOLD_CHARS).max(floor)
 }
 
-/// Whether the result of `tool` is a candidate: not one of the exempt tools.
-pub(crate) fn applies_to(tool: &str) -> bool {
-    !EXEMPT_TOOLS.contains(&tool)
+/// Whether the result of `tool` is a candidate: not one of the exempt tools, nor (`scoped`: task
+/// scopes are on) one of task scopes' tools.
+pub(crate) fn applies_to(tool: &str, scoped: bool) -> bool {
+    !EXEMPT_TOOLS.contains(&tool) && !(scoped && crate::scope_recall::SCOPE_TOOLS.contains(&tool))
 }
 
 /// A name for the saved file that is safe on every platform and unique across restarts.
@@ -157,11 +234,9 @@ pub(crate) fn save_within(
     std::fs::create_dir_all(dir)?;
     // Looked at again after the folder exists: it may have been made as a link meanwhile.
     refuse_link(dir)?;
-    if folder_bytes(dir).saturating_add(u64::try_from(text.len()).unwrap_or(u64::MAX)) > cap {
-        return Err(std::io::Error::other(format!(
-            "the session's saved tool results would pass {cap} bytes"
-        )));
-    }
+    let dirs = budget_dirs(dir);
+    let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+    check_budget(&dirs, u64::try_from(text.len()).unwrap_or(u64::MAX), 0, cap)?;
     let path = dir.join(file_name(tool));
     // A new file only: a link planted under the name is never written through.
     let mut file = std::fs::OpenOptions::new()
@@ -189,6 +264,13 @@ fn folder_bytes(dir: &Path) -> u64 {
         .into_iter()
         .flatten()
         .flatten()
+        // A `.tmp` is a write in flight or left by a crash, and the next write replaces it.
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_none_or(|name| !name.ends_with(".tmp"))
+        })
         .filter_map(|entry| entry.metadata().ok())
         .filter(std::fs::Metadata::is_file)
         .map(|metadata| std::fs::Metadata::len(&metadata))
@@ -399,9 +481,15 @@ mod tests {
     #[test]
     fn reads_and_pinned_context_are_exempt() {
         for tool in EXEMPT_TOOLS {
-            assert!(!applies_to(tool), "{tool}");
+            assert!(!applies_to(tool, false), "{tool}");
         }
-        assert!(applies_to("run_command") && applies_to("grep"));
+        assert!(applies_to("run_command", false) && applies_to("grep", true));
+        // Task scopes' tools are exempt only with task scopes on: off, a tool of that name is an
+        // ordinary one.
+        for tool in crate::scope_recall::SCOPE_TOOLS {
+            assert!(!applies_to(tool, true), "{tool}");
+            assert!(applies_to(tool, false), "{tool}");
+        }
     }
 
     #[test]

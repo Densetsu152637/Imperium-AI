@@ -88,20 +88,25 @@ impl Agent {
         // The outside tools (MCP servers', activated plugins') come last, MCP first, so a
         // server that connects or lists more tools and a plugin that is activated add to the
         // end of the list and leave the prefix before them as it was.
+        // With task scopes on, their tools' names are the agent's own: no other tool of one of
+        // those names is offered (a call runs the agent's tool), so no name is listed twice.
+        let scoped = self.scopes.enabled();
+        let own_name = |tool: &ToolSpec| {
+            scoped && crate::scope_recall::SCOPE_TOOLS.contains(&tool.name.as_str())
+        };
         let mut outside = Vec::new();
         for provider in self.providers(ToolGroup::External) {
-            outside.extend(
-                provider
-                    .specs()
-                    .into_iter()
-                    .filter(|tool| profile.allows_mcp(provider.server_of(&tool.name).as_deref())),
-            );
+            outside.extend(provider.specs().into_iter().filter(|tool| {
+                !own_name(tool) && profile.allows_mcp(provider.server_of(&tool.name).as_deref())
+            }));
         }
         let mcp_count = outside.len();
         let lazy = &self.shared.extensions.plugins;
         outside.extend(lazy.specs().into_iter().filter(|tool| {
-            lazy.plugin_of(&tool.name)
-                .is_some_and(|plugin| profile.allows_plugin(&plugin))
+            !own_name(tool)
+                && lazy
+                    .plugin_of(&tool.name)
+                    .is_some_and(|plugin| profile.allows_plugin(&plugin))
         }));
         tools.push(update_plan_spec());
         if !self.shared.extensions.skills.is_empty() {
@@ -164,6 +169,11 @@ impl Agent {
         {
             tools.extend([list_knowledge_agents_spec(), ask_agent_spec()]);
         }
+        // Task scopes' tools: none unless `harness.task_scope` is on, so the list is otherwise
+        // what it was. On, a built-in integration's tool of one of their names is dropped too
+        // (MCP and plugin tools, named `mcp__<server>__<tool>`, were filtered above).
+        tools.retain(|tool| !own_name(tool));
+        tools.extend(self.scope_tool_specs());
         let outside_start = tools.len();
         tools.extend(outside);
         // One category per tool, in step with the list.
@@ -221,7 +231,8 @@ impl Agent {
             return;
         }
         let blocks: Vec<String> = loaded.iter().map(|file| file.block.clone()).collect();
-        let content = instructions::wrap(&blocks);
+        // A workspace file may not pose as a scope's summary, stub or index.
+        let content = self.defang_incoming(instructions::wrap(&blocks));
         self.spans.insert(
             self.messages.len(),
             vec![(Category::Manifest, 0..content.len())],
@@ -793,6 +804,10 @@ impl Agent {
         if profile.is_unrestricted() {
             return None;
         }
+        // With task scopes on these are the agent's own tools, whatever provider shares the name.
+        if self.scopes.enabled() && crate::scope_recall::SCOPE_TOOLS.contains(&name) {
+            return None;
+        }
         if SHELL_TOOLS.contains(&name) {
             return profile.refusal(&ToolSource::Shell);
         }
@@ -996,6 +1011,9 @@ impl Agent {
             "memory_forget" if self.shared.memory.is_some() && self.can_delegate => {
                 AgentTool::MemoryForget
             }
+            crate::scope_recall::RECALL_TOOL if self.scopes.enabled() => AgentTool::RecallScope,
+            crate::scope_recall::BEGIN_TASK_TOOL if self.scopes.enabled() => AgentTool::BeginTask,
+            crate::scope_recall::END_TASK_TOOL if self.scopes.enabled() => AgentTool::EndTask,
             _ => {
                 return match self.provider_for(name) {
                     Some(provider) => self.run_provider(provider.as_ref(), call).await,
@@ -1027,6 +1045,9 @@ impl Agent {
             AgentTool::MemoryRemember => "save a memory",
             AgentTool::MemoryEdit => "edit a memory",
             AgentTool::MemoryForget => "forget a memory",
+            AgentTool::RecallScope => "recall finished work",
+            AgentTool::BeginTask => "begin a task",
+            AgentTool::EndTask => "end a task",
         };
         // Plan mode only reads: starting a session (which would not be in plan mode) or saving
         // a memory changes things.
@@ -1124,6 +1145,9 @@ impl Agent {
             AgentTool::MemoryRemember => self.memory_remember(arguments).await,
             AgentTool::MemoryEdit => self.memory_edit(arguments).await,
             AgentTool::MemoryForget => self.memory_forget(arguments).await,
+            AgentTool::RecallScope => self.recall_scope(arguments),
+            AgentTool::BeginTask => self.begin_task(arguments),
+            AgentTool::EndTask => self.end_task(arguments),
         };
         let (ok, output) = match result {
             Ok(output) => (true, output),
@@ -1308,6 +1332,9 @@ pub(super) enum AgentTool {
     KeepAsKnowledge,
     AskAgent,
     ListKnowledgeAgents,
+    RecallScope,
+    BeginTask,
+    EndTask,
 }
 
 /// What a `tool.before` hook decided about a call.

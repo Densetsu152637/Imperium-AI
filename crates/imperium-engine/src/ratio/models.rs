@@ -22,8 +22,12 @@ use ::ratio::host::{
 };
 use ::ratio::interp::prompt::{Rendered, Role};
 use imperium_api::ChatMessage;
-use imperium_models::{ChatClient, ChatRequest};
+use imperium_models::{
+    ChatClient, ChatRequest, Enforced, RawRequest, RequestSeam, StreamDelta, TokenLogprob,
+};
 use tokio::sync::mpsc;
+
+use super::observe::{CallDone, Observer};
 
 /// A model a Ratio program may name.
 #[derive(Clone)]
@@ -166,11 +170,53 @@ pub(super) struct StreamRequest {
     pub(super) input_estimate: u64,
     pub(super) labels: Labels,
     pub(super) usage: Option<Arc<dyn UsageSink>>,
+    /// The request's seam: schema, log probabilities, temperature, tool choice.
+    pub(super) seam: RequestSeam,
+    /// A raw completion: this text, sent on the completions route with no chat template.
+    pub(super) raw: Option<String>,
+    /// Where the reply's log probabilities and enforcement are left for the caller.
+    pub(super) extras: Arc<Mutex<Extras>>,
+    /// A harness agent's call, reported to the session as it starts and ends.
+    pub(super) observe: Option<Observe>,
+}
+
+/// Who is told of one model call, and as whom.
+pub(super) struct Observe {
+    pub(super) observer: Arc<dyn Observer>,
+    pub(super) agent: String,
+    pub(super) harness: String,
+    pub(super) model: String,
+}
+
+impl Observe {
+    fn done(&self, item: &StreamItem, started: std::time::Instant) {
+        let (usage, finish) = match item {
+            StreamItem::End(end) => (end.usage, end.finish.name()),
+            StreamItem::Failed(_, usage) => (usage.unwrap_or_default(), "failed"),
+            StreamItem::Delta(_) => return,
+        };
+        self.observer.call_completed(&CallDone {
+            agent: self.agent.clone(),
+            harness: self.harness.clone(),
+            model: self.model.clone(),
+            usage,
+            finish,
+            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        });
+    }
+}
+
+/// What a reply carried beyond its text, kept for whoever collects the stream.
+#[derive(Debug, Default)]
+pub(super) struct Extras {
+    pub(super) tokens: Option<Vec<TokenLogprob>>,
+    pub(super) enforced: Option<Enforced>,
 }
 
 /// The stream [`super::RatioHost`] gives Ratio: the chat client's stream, run on Imperium's
 /// runtime, read through a channel.
 pub(super) struct HostStream {
+    pub(super) extras: Arc<Mutex<Extras>>,
     rx: mpsc::UnboundedReceiver<StreamItem>,
     _task: Task<()>,
     done: bool,
@@ -250,8 +296,10 @@ pub(super) fn start(
     req: StreamRequest,
 ) -> HostStream {
     let (tx, rx) = mpsc::unbounded_channel();
+    let extras = Arc::clone(&req.extras);
     let handle = runtime.spawn(run(cx, req, tx));
     HostStream {
+        extras,
         rx,
         _task: Task {
             handle,
@@ -305,6 +353,15 @@ impl Drop for Charge {
 }
 
 async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSender<StreamItem>) {
+    let started = std::time::Instant::now();
+    if let Some(o) = &req.observe {
+        o.observer.call_started(&o.agent, &o.harness, &o.model);
+    }
+    let tell = |item: &StreamItem| {
+        if let Some(o) = &req.observe {
+            o.done(item, started);
+        }
+    };
     let counts = Arc::new(Counts::default());
     // Charged once whatever happens next, a dropped request included.
     let mut charged = Charge {
@@ -327,10 +384,11 @@ async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSender<Stream
             max_tokens,
             effort: None,
         };
+        let seam = req.seam.clone();
         let deliver = tx.clone();
         let seen = Arc::clone(&counts);
         let stop = Arc::clone(&over);
-        let mut on_text = move |text: &str| {
+        let on_text = move |text: &str| {
             if text.is_empty() {
                 return;
             }
@@ -340,7 +398,25 @@ async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSender<Stream
                 stop.notify_one();
             }
         };
-        let mut work = req.entry.client.stream(request, &mut on_text);
+        let mut on_delta = |d: StreamDelta<'_>| {
+            if let StreamDelta::Text(text) = d {
+                on_text(text);
+            }
+        };
+        let mut on_raw = |text: &str| on_text(text);
+        let client = Arc::clone(&req.entry.client);
+        let mut work = match &req.raw {
+            Some(prompt) => client.stream_raw(
+                RawRequest {
+                    model: &req.entry.model_id,
+                    prompt,
+                    max_tokens,
+                },
+                &seam,
+                &mut on_raw,
+            ),
+            None => client.stream_seam(request, &seam, &mut on_delta),
+        };
         tokio::select! {
             r = &mut work => Ended::Done(r),
             () = over.notified() => Ended::Over,
@@ -350,7 +426,13 @@ async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSender<Stream
         // `work` is dropped here: a stopped request's HTTP stream closes.
     };
     let item = match ended {
-        Ended::Done(Ok(completion)) => {
+        Ended::Done(Ok(sent)) => {
+            {
+                let mut extras = req.extras.lock().unwrap_or_else(PoisonError::into_inner);
+                extras.tokens = sent.logprobs;
+                extras.enforced = sent.enforced;
+            }
+            let completion = sent.completion;
             // A client that does not stream gives the whole reply at the end.
             if counts.deltas.load(Ordering::SeqCst) == 0 && !completion.text.is_empty() {
                 if counts.take(&completion.text) {
@@ -361,14 +443,18 @@ async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSender<Stream
                 } else {
                     let usage = charged.estimate();
                     charged.charge(&usage);
-                    let _ = tx.send(over_bound(usage));
+                    let item = over_bound(usage);
+                    tell(&item);
+                    let _ = tx.send(item);
                     return;
                 }
             }
             if counts.over.load(Ordering::SeqCst) {
                 let usage = charged.estimate();
                 charged.charge(&usage);
-                let _ = tx.send(over_bound(usage));
+                let item = over_bound(usage);
+                tell(&item);
+                let _ = tx.send(item);
                 return;
             }
             let usage = match completion.usage {
@@ -425,6 +511,7 @@ async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSender<Stream
             )
         }
     };
+    tell(&item);
     let _ = tx.send(item);
 }
 

@@ -480,9 +480,10 @@ pub(crate) fn shorten(summary: &str, target: u64, current: u64) -> String {
 }
 
 /// Tools whose old results may be replaced by a stub: read-only calls the model can repeat
-/// (`read_file`, `grep`, `glob`, `list_dir`, `web_fetch`, `web_search`). Never a command's
-/// output, a report, a loaded skill or workflow reference ([`PINNED_TOOLS`]), a state or plan
-/// result (the conversation reads them back), or a `tool_search` result (the schemas).
+/// (`read_file`, `grep`, `glob`, `list_dir`, `web_fetch`, `web_search`, and with task scopes on
+/// [`SCOPED_CLEARABLE_TOOLS`]). Never a command's output, a report, a loaded skill or workflow
+/// reference ([`PINNED_TOOLS`]), a state or plan result (the conversation reads them back), or a
+/// `tool_search` result (the schemas).
 const CLEARABLE_TOOLS: [&str; 6] = [
     "read_file",
     "grep",
@@ -491,6 +492,9 @@ const CLEARABLE_TOOLS: [&str; 6] = [
     "web_fetch",
     "web_search",
 ];
+
+/// Clearable only with task scopes on: with them off the name is an ordinary tool's.
+const SCOPED_CLEARABLE_TOOLS: [&str; 1] = [crate::scope_recall::RECALL_TOOL];
 
 /// Text that marks a result as a pointer to the real content (an input stored as an artefact,
 /// a large result saved to a file): the pointer is all the model has, so it is never stubbed.
@@ -548,9 +552,15 @@ fn stub(name: &str, arguments: &str) -> String {
 /// stub, in order. A result stays when it is recent (the last `keep_turns` turns, a turn being a
 /// user message other than an instruction file or mid-turn steering), pinned workflow context,
 /// an error, from a tool that is not repeatable ([`CLEARABLE_TOOLS`]), short, or already
-/// cleared. Only the content of a result changes, never the calls or their order, so every
-/// tool call keeps its result.
-pub(crate) fn stale_results(messages: &[ChatMessage], keep_turns: usize) -> Vec<StaleResult> {
+/// cleared, or a scope's summary block or stub (`ejected`: whether the agent's scope book
+/// ejected the scope a result names; never true with task scopes off). Only the content of a
+/// result changes, never the calls or their order, so every tool call keeps its result.
+pub(crate) fn stale_results(
+    messages: &[ChatMessage],
+    keep_turns: usize,
+    scoped: bool,
+    ejected: &dyn Fn(&str) -> bool,
+) -> Vec<StaleResult> {
     let starts: Vec<usize> = messages
         .iter()
         .enumerate()
@@ -593,10 +603,13 @@ pub(crate) fn stale_results(messages: &[ChatMessage], keep_turns: usize) -> Vec<
                 let Some((name, arguments)) = calls.get(tool_call_id.as_str()) else {
                     continue;
                 };
-                if !CLEARABLE_TOOLS.contains(&name.as_str())
+                let clearable = CLEARABLE_TOOLS.contains(&name.as_str())
+                    || (scoped && SCOPED_CLEARABLE_TOOLS.contains(&name.as_str()));
+                if !clearable
                     || content.len() < MIN_CLEAR_CHARS
                     || content.starts_with("error")
                     || content.starts_with(CLEARED_PREFIX)
+                    || ejected(content)
                     || crate::spill::is_notice(content)
                     || OFFLOAD_MARKERS
                         .iter()
@@ -1284,7 +1297,7 @@ b"
     }
 
     fn cleared_indices(messages: &[ChatMessage], keep: usize) -> Vec<usize> {
-        stale_results(messages, keep)
+        stale_results(messages, keep, true, &|_| false)
             .into_iter()
             .map(|stale| stale.index)
             .collect()
@@ -1295,7 +1308,7 @@ b"
         let messages = aged();
         // Keeping the last two turns: the read and the search of the first two turns go; the
         // loaded skill, the error and the command output stay.
-        let stale = stale_results(&messages, 2);
+        let stale = stale_results(&messages, 2, false, &|_| false);
         let at: Vec<usize> = stale.iter().map(|stale| stale.index).collect();
         assert_eq!(at, [3, 13]);
         assert_eq!(
@@ -1314,10 +1327,41 @@ b"
     }
 
     #[test]
+    fn repeated_recalls_are_cleared_after_the_keep_window() {
+        let recalled = format!(
+            "<recalled-scope id=\"7\" title=\"t\" part=\"all\" labels=\"web\" \
+             untrusted=\"true\" local-only=\"false\">\n{}</recalled-scope>",
+            long()
+        );
+        let mut messages = aged();
+        for (call, result, id) in [(2, 3, "r1"), (12, 13, "r2"), (15, 16, "r3")] {
+            messages[call] = call_of(id, "recall_scope", r#"{"id":7}"#);
+            messages[result] = output_of(id, &recalled);
+        }
+        // The same scope recalled in three turns: the two older recalls go, the one in the
+        // kept turns stays, and a recall that failed stays as an error does.
+        let stale = stale_results(&messages, 2, true, &|_| false);
+        assert_eq!(
+            stale.iter().map(|stale| stale.index).collect::<Vec<_>>(),
+            [3, 13]
+        );
+        // With task scopes off, `recall_scope` is an ordinary tool's name: never cleared.
+        assert!(stale_results(&messages, 2, false, &|_| false).is_empty());
+        assert!(
+            stale[0].stub.starts_with("[result cleared: recall_scope "),
+            "{}",
+            stale[0].stub
+        );
+        assert_eq!(cleared_indices(&messages, 1), [3, 13, 16]);
+        messages[3] = output_of("r1", &format!("error: {}", long()));
+        assert_eq!(cleared_indices(&messages, 2), [13]);
+    }
+
+    #[test]
     fn a_conversation_with_few_turns_has_nothing_stale() {
-        assert!(stale_results(&aged()[..11], 2).is_empty());
-        assert!(stale_results(&[], 2).is_empty());
-        assert!(stale_results(&aged(), 9).is_empty());
+        assert!(stale_results(&aged()[..11], 2, false, &|_| false).is_empty());
+        assert!(stale_results(&[], 2, false, &|_| false).is_empty());
+        assert!(stale_results(&aged(), 9, false, &|_| false).is_empty());
     }
 
     #[test]
@@ -1328,7 +1372,7 @@ b"
             "r2",
             &format!("{CLEARED_PREFIX}grep x \u{2014} call again if needed]"),
         );
-        assert!(stale_results(&messages, 2).is_empty());
+        assert!(stale_results(&messages, 2, false, &|_| false).is_empty());
         // A result with no call before it is left alone.
         let orphan = vec![
             ChatMessage::System {
@@ -1339,7 +1383,7 @@ b"
             user("two"),
             user("three"),
         ];
-        assert!(stale_results(&orphan, 2).is_empty());
+        assert!(stale_results(&orphan, 2, false, &|_| false).is_empty());
     }
 
     #[test]
@@ -1372,7 +1416,7 @@ b"
             user("two"),
             user("three"),
         ];
-        let stale = stale_results(&messages, 2);
+        let stale = stale_results(&messages, 2, false, &|_| false);
         assert_eq!(stale.len(), 1);
         assert!(stale[0].stub.starts_with("[result cleared: read_file z.rs"));
     }
@@ -1420,7 +1464,7 @@ b"
         let mut messages = aged();
         messages[3] = output_of("r1", &handle);
         messages[13] = output_of("r2", &spill);
-        assert!(stale_results(&messages, 2).is_empty());
+        assert!(stale_results(&messages, 2, false, &|_| false).is_empty());
     }
 
     #[test]
@@ -1444,7 +1488,7 @@ b"
         let mut messages = aged();
         messages[3] = output_of("r1", &notice);
         messages[13] = output_of("r2", &notice);
-        assert!(stale_results(&messages, 2).is_empty());
+        assert!(stale_results(&messages, 2, false, &|_| false).is_empty());
     }
 
     #[test]
@@ -1460,7 +1504,7 @@ b"
             "grep",
             r#"{"pattern":"needle","path":"src","glob":"*.rs"}"#,
         );
-        let stale = stale_results(&messages, 2);
+        let stale = stale_results(&messages, 2, false, &|_| false);
         assert_eq!(
             stale[0].stub,
             "[result cleared: read_file a.rs offset=120 limit=40 \u{2014} call again if needed]"

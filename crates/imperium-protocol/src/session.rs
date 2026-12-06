@@ -231,6 +231,39 @@ pub enum SessionEvent {
     /// Something the user should know that is not part of a turn, such as an MCP server that
     /// could not start.
     Notice { message: String },
+    /// A Ratio harness agent (a harness frame, named by its path) began a model call. Harness
+    /// agents are ephemeral: they have no agent record of their own, only these events.
+    HarnessCallStarted {
+        agent: String,
+        harness: String,
+        model: String,
+    },
+    /// A harness agent's model call ended, with what it used. `finish` is `done`,
+    /// `max_tokens`, `cancelled` or `failed`.
+    HarnessCallCompleted {
+        agent: String,
+        harness: String,
+        model: String,
+        usage: TokenUsage,
+        finish: String,
+        #[ts(type = "number")]
+        duration_ms: u64,
+    },
+    /// A conversation of a Ratio harness holds a labelled (secret) message for the first time.
+    /// It names the conversation, the message's index and the label bits, never the text.
+    ConversationLabelled {
+        #[ts(type = "number")]
+        conversation: u64,
+        #[ts(type = "number")]
+        message: u64,
+        #[ts(type = "number")]
+        labels: u32,
+    },
+    /// One of the agent's task scopes was ejected: its tool results left the conversation for
+    /// the scope store (`harness.task_scope`). `scope` names it as its summary block does (`7`,
+    /// or `t1/7` for a subagent's) and `fingerprint` is the stored copy's. A resumed session reads
+    /// these back, so an id given to two scopes is known after compaction drops the older block.
+    ScopeEjected { scope: String, fingerprint: String },
     /// Memories recalled into the agent's context for this turn.
     MemoryUsed { names: Vec<String> },
     /// The agent saved a memory.
