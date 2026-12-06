@@ -35,7 +35,7 @@ pub struct PhonePairResult {
     /// The SHA-256 of the certificate's SubjectPublicKeyInfo (lowercase hex, no separators),
     /// when it serves TLS: what a phone pins. It stays the same when the certificate is made
     /// again (on expiry, for new names, or when its file is damaged) and changes only with
-    /// `new_certificate`.
+    /// `new_certificate` or when the key file can no longer be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub spki_sha256: Option<String>,

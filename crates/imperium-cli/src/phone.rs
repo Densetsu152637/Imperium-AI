@@ -34,7 +34,8 @@ pub fn pair(new_certificate: bool) -> anyhow::Result<()> {
                     println!(
                         "\nThe phone app pins the certificate's key, whose SHA-256 (of its \
                          SubjectPublicKeyInfo) is\n\n    {spki}\n\nIt stays the same when the \
-                         certificate is renewed, and changes only with --new-certificate."
+                         certificate is renewed, and changes only with --new-certificate or when \
+                         the key file can no longer be read."
                     );
                 }
                 println!("\nThen enter this code:");
