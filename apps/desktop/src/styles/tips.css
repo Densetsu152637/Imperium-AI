@@ -4,7 +4,7 @@
   right: var(--sp-4);
   bottom: var(--sp-4);
   /* Below dialogs (--z-overlay), so one that opens is never covered. */
-  z-index: calc(var(--z-overlay) - 1);
+  z-index: var(--z-tip);
   width: min(320px, calc(100vw - 2 * var(--sp-4)));
   box-shadow: var(--elev-2);
   color: var(--text);
