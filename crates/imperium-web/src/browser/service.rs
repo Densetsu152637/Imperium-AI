@@ -66,7 +66,7 @@ pub struct BrowserConfig {
     /// Whether an older browser still holds the profile that used to live straight under
     /// `root`. Only tests change it.
     #[doc(hidden)]
-    pub legacy_in_use: fn(&Path) -> bool,
+    pub legacy_in_use: fn(&Path) -> Option<String>,
 }
 
 impl BrowserConfig {
@@ -422,19 +422,20 @@ fn valid_session_id(id: &str) -> bool {
 /// Before the service, the one profile lived straight under `root`. If it is there and the
 /// shared profile is not, everything in `root` that is not another profile moves into
 /// `root/shared`, so the sign-ins it holds are kept.
-fn migrate_legacy_profile(root: &Path, in_use: fn(&Path) -> bool) -> Migration {
+fn migrate_legacy_profile(root: &Path, in_use: fn(&Path) -> Option<String>) -> Migration {
     migrate_with(root, &|from, to| std::fs::rename(from, to), &in_use)
 }
 
 /// How a try at the move went.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Migration {
     /// No profile straight under the folder, or the shared one is already there.
     NotNeeded,
     /// The profile moved into `shared`.
     Done,
-    /// An older browser still holds the profile; it moves on a later start.
-    InUse,
+    /// An older browser (what holds it is named) still holds the profile; it moves on a later
+    /// start.
+    InUse(String),
     /// It stopped half way; the next try carries on.
     Failed,
 }
@@ -446,7 +447,7 @@ enum Migration {
 fn migrate_with(
     root: &Path,
     mover: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
-    in_use: &dyn Fn(&Path) -> bool,
+    in_use: &dyn Fn(&Path) -> Option<String>,
 ) -> Migration {
     let shared = root.join("shared");
     let staging = root.join("shared.migrating");
@@ -455,8 +456,9 @@ fn migrate_with(
     if shared.exists() || !(resuming || legacy) {
         return Migration::NotNeeded;
     }
-    if in_use(root) {
-        return Migration::InUse;
+    if let Some(holder) = in_use(root) {
+        tracing::warn!(%holder, "an older browser still holds the saved browser profile");
+        return Migration::InUse(holder);
     }
     if let Err(error) = std::fs::create_dir_all(&staging) {
         tracing::warn!(%error, "could not make the folder the shared browser profile moves into");
@@ -480,43 +482,44 @@ fn migrate_with(
     Migration::Done
 }
 
-/// Whether a browser still holds the profile straight under `root`: on Windows its `lockfile`
-/// cannot be opened for writing, and elsewhere its `SingletonLock` names a process that runs.
-fn legacy_in_use(root: &Path) -> bool {
+/// What holds the profile straight under `root`, if a browser does (for the message and the
+/// log): on Windows its `lockfile` cannot be opened for writing, and elsewhere its
+/// `SingletonLock` names a host and a process. A lock made on another host, or naming a process
+/// that is gone or is not a browser (its id was reused), is a stale one and holds nothing.
+fn legacy_in_use(root: &Path) -> Option<String> {
     if root.join("lockfile").exists()
         && std::fs::OpenOptions::new()
             .write(true)
             .open(root.join("lockfile"))
             .is_err()
     {
-        return true;
+        return Some("its lock file".to_string());
     }
-    let Ok(target) = std::fs::read_link(root.join("SingletonLock")) else {
-        return false;
-    };
+    let target = std::fs::read_link(root.join("SingletonLock")).ok()?;
     // "<host>-<pid>"
     let target = target.to_string_lossy().into_owned();
-    let Some(pid) = target
-        .rsplit('-')
-        .next()
-        .and_then(|pid| pid.parse::<u32>().ok())
-    else {
-        return true;
+    let Some((host, pid)) = target.rsplit_once('-') else {
+        return Some("a lock of an unknown kind".to_string());
     };
+    let Ok(pid) = pid.parse::<u32>() else {
+        return Some("a lock of an unknown kind".to_string());
+    };
+    if crate::launch::host_name().is_some_and(|here| here != host) {
+        return None;
+    }
     if !crate::launch::process_alive(pid) {
-        return false;
+        return None;
     }
     // A process with that id runs. Where it can be told, one that is not a browser means the
     // lock is a stale one whose id was reused; otherwise the lock stands.
-    if cfg!(target_os = "linux")
-        && let Ok(name) = std::fs::read_to_string(format!("/proc/{pid}/comm"))
-    {
-        let name = name.trim().to_ascii_lowercase();
-        return ["chrome", "chromium", "msedge", "edge"]
+    if let Some(name) = crate::launch::process_name(pid) {
+        let name = name.to_ascii_lowercase();
+        let browser = ["chrome", "chromium", "msedge", "edge", "google chrome"]
             .iter()
-            .any(|browser| name.contains(browser));
+            .any(|known| name.contains(known));
+        return browser.then(|| format!("process {pid}"));
     }
-    true
+    Some(format!("process {pid}"))
 }
 
 impl Inner {
@@ -631,12 +634,11 @@ impl Inner {
         // shared one starts, and never replaced by a fresh one: sign-ins would be lost.
         if key == HostKey::Shared {
             match migrate_legacy_profile(&self.config.root, self.config.legacy_in_use) {
-                Migration::InUse => {
-                    return Err(
-                        "an older browser still holds the saved browser profile; close it \
-                                and try again"
-                            .into(),
-                    );
+                Migration::InUse(holder) => {
+                    return Err(format!(
+                        "an older browser ({holder}) still holds the saved browser profile; \
+                         close it and try again"
+                    ));
                 }
                 Migration::Failed => {
                     return Err(
@@ -1132,7 +1134,7 @@ mod tests {
         std::fs::write(path.join("Local State"), "s").unwrap();
         std::fs::create_dir_all(path.join("sessions").join("one")).unwrap();
         std::fs::create_dir_all(path.join("off-1")).unwrap();
-        migrate_legacy_profile(path, |_| false);
+        migrate_legacy_profile(path, |_| None);
         assert_eq!(
             std::fs::read_to_string(path.join("shared").join("Default").join("Cookies")).unwrap(),
             "c"
@@ -1144,11 +1146,11 @@ mod tests {
         assert!(path.join("sessions").join("one").is_dir() && path.join("off-1").is_dir());
         // Once the shared profile exists nothing moves again.
         std::fs::write(path.join("Local State"), "new").unwrap();
-        migrate_legacy_profile(path, |_| false);
+        migrate_legacy_profile(path, |_| None);
         assert!(path.join("Local State").is_file());
         // A folder that never held a profile gets none made.
         let empty = tempfile::tempdir().unwrap();
-        migrate_legacy_profile(empty.path(), |_| false);
+        migrate_legacy_profile(empty.path(), |_| None);
         assert!(!empty.path().join("shared").exists());
     }
 
@@ -1170,14 +1172,14 @@ mod tests {
             }
             std::fs::rename(from, to)
         };
-        migrate_with(path, &failing, &|_| false);
+        migrate_with(path, &failing, &|_| None);
         assert!(
             !path.join("shared").exists(),
             "a half-made profile is not the profile"
         );
         assert!(path.join("shared.migrating").is_dir());
         // The next start picks up where it was, and only then is the profile named.
-        migrate_with(path, &|from, to| std::fs::rename(from, to), &|_| false);
+        migrate_with(path, &|from, to| std::fs::rename(from, to), &|_| None);
         assert!(!path.join("shared.migrating").exists());
         assert_eq!(
             std::fs::read_to_string(path.join("shared").join("Default").join("Cookies")).unwrap(),
@@ -1194,10 +1196,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path();
         std::fs::write(path.join("Local State"), "s").unwrap();
-        migrate_with(path, &|from, to| std::fs::rename(from, to), &|_| true);
+        migrate_with(path, &|from, to| std::fs::rename(from, to), &|_| {
+            Some("process 7".to_string())
+        });
         assert!(path.join("Local State").is_file());
         assert!(!path.join("shared").exists() && !path.join("shared.migrating").exists());
-        migrate_with(path, &|from, to| std::fs::rename(from, to), &|_| false);
+        migrate_with(path, &|from, to| std::fs::rename(from, to), &|_| None);
         assert!(path.join("shared").join("Local State").is_file());
     }
 
@@ -1374,7 +1378,7 @@ mod tests {
     }
 
     /// A config whose program is no browser and whose legacy profile check answers `in_use`.
-    fn legacy_service(root: &Path, in_use: fn(&Path) -> bool) -> Arc<BrowserService> {
+    fn legacy_service(root: &Path, in_use: fn(&Path) -> Option<String>) -> Arc<BrowserService> {
         let mut config = BrowserConfig::new(
             PathBuf::from("imperium-no-such-browser"),
             root.to_path_buf(),
@@ -1389,10 +1393,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("Default")).unwrap();
         std::fs::write(root.path().join("Local State"), "s").unwrap();
-        let held = legacy_service(root.path(), |_| true);
+        let held = legacy_service(root.path(), |_| Some("process 7".to_string()));
         for mode in [ProfileMode::Shared, ProfileMode::Off] {
             let error = held.open(mode, "s").await.unwrap_err();
-            assert!(error.contains("older browser still holds"), "{error}");
+            assert!(
+                error.contains("older browser (process 7) still holds"),
+                "{error}"
+            );
         }
         assert!(
             !root.path().join("shared").exists(),
@@ -1401,7 +1408,7 @@ mod tests {
         assert!(root.path().join("Local State").is_file());
         // Once the old browser is gone the profile moves, and the start goes on (to fail here
         // only because the program is no browser).
-        let free = legacy_service(root.path(), |_| false);
+        let free = legacy_service(root.path(), |_| None);
         let error = free.open(ProfileMode::Shared, "s").await.unwrap_err();
         assert!(error.contains("could not start"), "{error}");
         assert!(root.path().join("shared").join("Local State").is_file());
@@ -1462,5 +1469,31 @@ mod tests {
             folder.is_dir(),
             "the folder of a running process was removed"
         );
+    }
+
+    #[tokio::test]
+    async fn ending_a_session_for_good_removes_its_folder_when_no_new_process_started() {
+        use crate::browser::host::FirstPage;
+        use crate::browser::testing::{answering, mock_pipe};
+        let root = tempfile::tempdir().unwrap();
+        let service = service(PathBuf::from("chrome"), root.path(), Bounds::default());
+        let folder = root.path().join("sessions").join("y");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (pipe, _) = mock_pipe(false, answering);
+        let conn = crate::browser::conn::Conn::new(pipe, folder.join("log"));
+        let first = FirstPage {
+            id: "T0".into(),
+            context: "C".into(),
+        };
+        let host = Arc::new(ProcessHost::assemble(conn, None, first, &folder));
+        locked(&service.inner.hosts).push(Entry {
+            key: HostKey::Session("y".into()),
+            host: Arc::clone(&host),
+            generation: 0,
+        });
+        service.end_session("y", true).await;
+        assert!(host.conn.retired(), "its process was not ended");
+        assert!(locked(&service.inner.hosts).is_empty());
+        assert!(!folder.exists(), "the folder stayed");
     }
 }

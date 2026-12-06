@@ -31,6 +31,17 @@ pub(crate) fn process_alive(pid: u32) -> bool {
     platform::alive(pid)
 }
 
+/// The name of the program a process runs, where the system can say (Linux: `/proc`; macOS:
+/// `proc_pidpath`).
+pub(crate) fn process_name(pid: u32) -> Option<String> {
+    platform::name(pid)
+}
+
+/// This machine's host name, where the system can say.
+pub(crate) fn host_name() -> Option<String> {
+    platform::host()
+}
+
 /// Starts `program` with `args` (which name `--remote-debugging-pipe`), its output going to
 /// `log`, and returns the process and the daemon's ends of its debugging pipe.
 pub(crate) fn spawn(
@@ -57,6 +68,42 @@ mod platform {
     use std::os::fd::{AsRawFd, OwnedFd, RawFd};
     use std::path::Path;
     use std::process::Stdio;
+
+    pub(super) fn name(pid: u32) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .ok()
+                .map(|name| name.trim().to_string())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut buffer = vec![0_u8; 4096];
+            let pid = libc::c_int::try_from(pid).ok()?;
+            // SAFETY: the buffer is writable for the length given.
+            let length =
+                unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+            let length = usize::try_from(length).ok().filter(|length| *length > 0)?;
+            let path = String::from_utf8_lossy(&buffer[..length]).into_owned();
+            path.rsplit('/').next().map(str::to_string)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = pid;
+            None
+        }
+    }
+
+    pub(super) fn host() -> Option<String> {
+        let mut buffer = vec![0_u8; 256];
+        // SAFETY: the buffer is writable for the length given.
+        let result = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) };
+        if result != 0 {
+            return None;
+        }
+        let end = buffer.iter().position(|byte| *byte == 0)?;
+        Some(String::from_utf8_lossy(&buffer[..end]).into_owned())
+    }
 
     pub(super) fn alive(pid: u32) -> bool {
         let Ok(pid) = libc::pid_t::try_from(pid) else {
@@ -212,6 +259,14 @@ mod platform {
 
     pub(super) fn alive(_pid: u32) -> bool {
         false
+    }
+
+    pub(super) fn name(_pid: u32) -> Option<String> {
+        None
+    }
+
+    pub(super) fn host() -> Option<String> {
+        None
     }
 
     /// The browser's process, in a job that ends every process in it when it is closed;
