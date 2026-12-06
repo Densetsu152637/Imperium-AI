@@ -502,6 +502,8 @@ socket with a token any mod's page could also open, so the app's native side
   `changed`, `closed`, `disconnected` and `refused` events; a window that closes detaches. A chunk
   that skips ahead of the sequence number a window expects is reported as `lagged`, and the window
   attaches again with `since`.
+  The access control list treats a page on the app's own `imperium-mod` protocol as local to the window
+  that holds it, so each command also refuses a request whose `Origin` is not the app's own.
 - **Connection.** One, opened on first use over the daemon's local socket (never loopback TCP; with
   no local socket the commands say so) and opened again after a daemon restart. It takes no lease:
   the app's own already holds the daemon. The start-up environment check of

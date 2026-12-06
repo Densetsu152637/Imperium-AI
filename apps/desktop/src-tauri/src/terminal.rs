@@ -26,6 +26,8 @@
 //! chunk that skips ahead (output dropped on the way) is reported as `lagged`, and the window
 //! attaches again from where it was. Logs name terminal ids and sizes, never bytes.
 
+#![allow(clippy::too_many_arguments)] // Tauri commands take what the window sends, plus state.
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -194,6 +196,26 @@ impl Link for SocketLink {
 
     fn closed(&self) -> bool {
         self.0.is_closed()
+    }
+}
+
+/// `Ok` unless the request says it comes from a page that is not the app's own (an `Origin` that
+/// is not the app's protocol, or the dev server's in a debug build). A request that carries no
+/// `Origin` (the postMessage path) is the access control list's to judge.
+fn own_page(headers: &tauri::http::HeaderMap) -> Result<(), String> {
+    let Some(origin) = headers.get("origin") else {
+        return Ok(());
+    };
+    let origin = origin.to_str().unwrap_or_default();
+    let own = [
+        "tauri://localhost",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+    ];
+    if own.contains(&origin) || (cfg!(debug_assertions) && origin == "http://localhost:1420") {
+        Ok(())
+    } else {
+        Err("terminals are used only from the app's own pages".into())
     }
 }
 
@@ -440,11 +462,22 @@ impl Relay {
         }))
     }
 
-    /// The checks every command makes before anything is sent.
-    fn gate(&self, window: &str, guard: &Guard, url: &str) -> Result<(), String> {
+    /// The checks every command makes before anything is sent. `headers` are the request's:
+    /// the access control list treats a page on the `imperium-mod` protocol, which the app
+    /// registers, as local to the window that holds it, so the page's own `Origin` is checked
+    /// here as well (a mod's frame is also sandboxed to an opaque origin, which Tauri's IPC
+    /// refuses before this point).
+    fn gate(
+        &self,
+        window: &str,
+        headers: &tauri::http::HeaderMap,
+        guard: &Guard,
+        url: &str,
+    ) -> Result<(), String> {
         if !own_window(window) {
             return Err("terminals are used only from the app's own windows".into());
         }
+        own_page(headers)?;
         if let Some(variable) = guard.refused() {
             return Err(format!(
                 "{variable} is set in this app's environment, which could change what the app \
@@ -854,9 +887,9 @@ fn require_plain(values: &[(&str, &str)]) -> Result<(), String> {
 /// Opens a terminal in the session's working folder; this window is attached to it, and its
 /// output arrives on `on_event`.
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
 pub async fn terminal_open<R: Runtime>(
     window: WebviewWindow<R>,
+    request: tauri::ipc::Request<'_>,
     guard: tauri::State<'_, Guard>,
     relay: tauri::State<'_, Relay>,
     url: String,
@@ -865,7 +898,7 @@ pub async fn terminal_open<R: Runtime>(
     rows: u16,
     on_event: Channel<TerminalEvent>,
 ) -> Result<TerminalInfo, String> {
-    relay.gate(window.label(), &guard, &url)?;
+    relay.gate(window.label(), request.headers(), &guard, &url)?;
     require_plain(&[("session_id", &session_id)])?;
     relay
         .open(window.label(), Arc::new(on_event), session_id, cols, rows)
@@ -877,6 +910,7 @@ pub async fn terminal_open<R: Runtime>(
 #[tauri::command]
 pub async fn terminal_attach<R: Runtime>(
     window: WebviewWindow<R>,
+    request: tauri::ipc::Request<'_>,
     guard: tauri::State<'_, Guard>,
     relay: tauri::State<'_, Relay>,
     url: String,
@@ -884,7 +918,7 @@ pub async fn terminal_attach<R: Runtime>(
     since: Option<u64>,
     on_event: Channel<TerminalEvent>,
 ) -> Result<TerminalAttachResult, String> {
-    relay.gate(window.label(), &guard, &url)?;
+    relay.gate(window.label(), request.headers(), &guard, &url)?;
     require_plain(&[("terminal_id", &terminal_id)])?;
     relay
         .attach(window.label(), Arc::new(on_event), terminal_id, since)
@@ -895,12 +929,13 @@ pub async fn terminal_attach<R: Runtime>(
 #[tauri::command]
 pub async fn terminal_detach<R: Runtime>(
     window: WebviewWindow<R>,
+    request: tauri::ipc::Request<'_>,
     guard: tauri::State<'_, Guard>,
     relay: tauri::State<'_, Relay>,
     url: String,
     terminal_id: String,
 ) -> Result<(), String> {
-    relay.gate(window.label(), &guard, &url)?;
+    relay.gate(window.label(), request.headers(), &guard, &url)?;
     require_plain(&[("terminal_id", &terminal_id)])?;
     relay.detach(window.label(), terminal_id).await
 }
@@ -909,13 +944,14 @@ pub async fn terminal_detach<R: Runtime>(
 #[tauri::command]
 pub async fn terminal_input<R: Runtime>(
     window: WebviewWindow<R>,
+    request: tauri::ipc::Request<'_>,
     guard: tauri::State<'_, Guard>,
     relay: tauri::State<'_, Relay>,
     url: String,
     terminal_id: String,
     data: String,
 ) -> Result<(), String> {
-    relay.gate(window.label(), &guard, &url)?;
+    relay.gate(window.label(), request.headers(), &guard, &url)?;
     require_plain(&[("terminal_id", &terminal_id)])?;
     relay.input(terminal_id, data).await
 }
@@ -924,6 +960,7 @@ pub async fn terminal_input<R: Runtime>(
 #[tauri::command]
 pub async fn terminal_resize<R: Runtime>(
     window: WebviewWindow<R>,
+    request: tauri::ipc::Request<'_>,
     guard: tauri::State<'_, Guard>,
     relay: tauri::State<'_, Relay>,
     url: String,
@@ -931,7 +968,7 @@ pub async fn terminal_resize<R: Runtime>(
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
-    relay.gate(window.label(), &guard, &url)?;
+    relay.gate(window.label(), request.headers(), &guard, &url)?;
     require_plain(&[("terminal_id", &terminal_id)])?;
     relay.resize(terminal_id, cols, rows).await
 }
@@ -940,12 +977,13 @@ pub async fn terminal_resize<R: Runtime>(
 #[tauri::command]
 pub async fn terminal_close<R: Runtime>(
     window: WebviewWindow<R>,
+    request: tauri::ipc::Request<'_>,
     guard: tauri::State<'_, Guard>,
     relay: tauri::State<'_, Relay>,
     url: String,
     terminal_id: String,
 ) -> Result<(), String> {
-    relay.gate(window.label(), &guard, &url)?;
+    relay.gate(window.label(), request.headers(), &guard, &url)?;
     require_plain(&[("terminal_id", &terminal_id)])?;
     relay.close(window.label(), terminal_id).await
 }
@@ -954,12 +992,13 @@ pub async fn terminal_close<R: Runtime>(
 #[tauri::command]
 pub async fn terminal_list<R: Runtime>(
     window: WebviewWindow<R>,
+    request: tauri::ipc::Request<'_>,
     guard: tauri::State<'_, Guard>,
     relay: tauri::State<'_, Relay>,
     url: String,
     session_id: String,
 ) -> Result<TerminalListResult, String> {
-    relay.gate(window.label(), &guard, &url)?;
+    relay.gate(window.label(), request.headers(), &guard, &url)?;
     require_plain(&[("session_id", &session_id)])?;
     relay.list(session_id).await
 }
@@ -1033,10 +1072,15 @@ mod tests {
                         }
                     }
                 }
-                Ok(lock(&fake.answers)
-                    .get(method)
-                    .cloned()
-                    .unwrap_or_else(|| json!({})))
+                let default = match method {
+                    "terminal.list" => json!({"terminals": []}),
+                    "terminal.attach" => json!({
+                        "info": info("t1"), "replay": "", "seq": 0, "truncated": false
+                    }),
+                    "terminal.open" => info("t1"),
+                    _ => json!({}),
+                };
+                Ok(lock(&fake.answers).get(method).cloned().unwrap_or(default))
             })
         }
 
@@ -1085,6 +1129,10 @@ mod tests {
     }
 
     const URL: &str = "ws://127.0.0.1:52011/rpc";
+
+    fn none() -> tauri::http::HeaderMap {
+        tauri::http::HeaderMap::new()
+    }
 
     fn fake() -> Handle {
         Handle(Arc::new(Fake {
@@ -1222,7 +1270,7 @@ mod tests {
             ..Fake::default()
         }));
         let error = relay(&handle)
-            .gate("main", &Guard::from_names([]), URL)
+            .gate("main", &none(), &Guard::from_names([]), URL)
             .unwrap_err();
         assert!(error.contains("no local socket"));
     }
@@ -1231,10 +1279,10 @@ mod tests {
     fn a_window_connected_elsewhere_is_refused() {
         let relay = relay(&fake());
         let guard = Guard::from_names([]);
-        assert!(relay.gate("main", &guard, URL).is_ok());
+        assert!(relay.gate("main", &none(), &guard, URL).is_ok());
         assert!(
             relay
-                .gate("panel-1", &guard, "ws://127.0.0.1:52011/rpc/")
+                .gate("panel-1", &none(), &guard, "ws://127.0.0.1:52011/rpc/")
                 .is_ok()
         );
         for url in [
@@ -1243,13 +1291,13 @@ mod tests {
             "ws://example.com/rpc",
             "wss://127.0.0.1:52011/rpc",
         ] {
-            let error = relay.gate("main", &guard, url).unwrap_err();
+            let error = relay.gate("main", &none(), &guard, url).unwrap_err();
             assert!(error.contains("local only"), "{url}: {error}");
         }
         for window in ["mod-frame", "panel-", "other"] {
             assert!(
                 relay
-                    .gate(window, &guard, URL)
+                    .gate(window, &none(), &guard, URL)
                     .unwrap_err()
                     .contains("own windows")
             );
@@ -1257,7 +1305,7 @@ mod tests {
         let refused = Guard::from_names(["WEBKIT_INSPECTOR_SERVER"]);
         assert!(
             relay
-                .gate("main", &refused, URL)
+                .gate("main", &none(), &refused, URL)
                 .unwrap_err()
                 .contains("WEBKIT_INSPECTOR_SERVER")
         );
@@ -1517,7 +1565,11 @@ mod tests {
             assert!(answer.unwrap_err().contains("restart"));
         }
         assert_eq!(called(&daemon, "mods.list"), asked);
-        assert!(relay.gate("main", &Guard::from_names([]), URL).is_err());
+        assert!(
+            relay
+                .gate("main", &none(), &Guard::from_names([]), URL)
+                .is_err()
+        );
 
         // An app restart builds a new relay, which works again.
         let fresh = self::relay(&daemon);
@@ -1614,7 +1666,9 @@ mod tests {
             .with_writer(captured.clone())
             .with_ansi(false)
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        // Global, so no other test's earlier, subscriber-less call sites hide events from it;
+        // this is the only test that installs one.
+        tracing::subscriber::set_global_default(subscriber).expect("the only global subscriber");
 
         let daemon = fake();
         let relay = relay(&daemon);
@@ -1691,7 +1745,11 @@ mod tests {
             error: tauri::ipc::CallbackFn(1),
             url: origin.parse().unwrap(),
             body: tauri::ipc::InvokeBody::Json(body),
-            headers: Default::default(),
+            headers: {
+                let mut headers = tauri::http::HeaderMap::new();
+                headers.insert("origin", origin.parse().unwrap());
+                headers
+            },
             invoke_key: INVOKE_KEY.to_string(),
         }
     }
@@ -1743,8 +1801,11 @@ mod tests {
                 let answer =
                     tauri::test::get_ipc_response(&main, request(command, origin, arguments()));
                 let error = answer.expect_err(&format!("{command} from {origin} was accepted"));
+                // Refused by the access control list, or, for the app's own protocols that it
+                // treats as local to the window, by the command's own look at the `Origin`.
+                let text = error.to_string();
                 assert!(
-                    error.to_string().contains("not allowed"),
+                    text.contains("not allowed") || text.contains("app's own pages"),
                     "{command} from {origin}: {error}"
                 );
             }
