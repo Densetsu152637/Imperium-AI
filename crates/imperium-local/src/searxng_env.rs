@@ -1354,7 +1354,13 @@ fn build(
         ));
     }
     let unpacked = dir.join("unpacked");
-    crate::runtime::extract(&archive, &unpacked).map_err(|error| error.to_string())?;
+    let skipped =
+        crate::runtime::extract_counting(&archive, &unpacked).map_err(|error| error.to_string())?;
+    if skipped > 0 {
+        on_event(Event::Step(format!(
+            "Skipped {skipped} archive entries whose names Windows reads as devices or streams"
+        )));
+    }
     let _ = std::fs::remove_file(&archive);
     let mut tops = std::fs::read_dir(&unpacked)
         .map_err(|error| error.to_string())?
