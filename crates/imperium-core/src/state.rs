@@ -1595,7 +1595,8 @@ mod tests {
         let mut notices = Vec::new();
         let state = state_with(home, extra);
         let id = state.settings().policy.personality.clone();
-        let block = state.personality(&id, &mut notices);
+        let voice_strength = state.settings().policy.voice_strength;
+        let block = state.personality(&id, voice_strength, &mut notices);
         (block, notices)
     }
 
@@ -1650,6 +1651,57 @@ mod tests {
         assert!(block.unwrap().contains("Marcus Aurelius"));
         assert_eq!(notices.len(), 1);
         assert!(notices[0].contains("nobody"), "{notices:?}");
+    }
+
+    /// A listed pack with a `luxion` personality and a `voice.md`, and the settings that list it.
+    fn voiced_pack(base: &Path, voice: bool) -> String {
+        let pack = pack_folder(base, "voiced");
+        let folder = pack.join("personalities");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("luxion.md"), "# Luxion\n\nPLAIN LUXION\n").unwrap();
+        if voice {
+            std::fs::write(folder.join("voice.md"), "# Voice\n\nVOICE-MARKER\n").unwrap();
+        }
+        listing(&[&pack])
+    }
+
+    #[test]
+    fn voice_strength_is_on_by_default_and_follows_the_frame() {
+        let home = tempfile::tempdir().unwrap();
+        let packs = tempfile::tempdir().unwrap();
+        let listed = voiced_pack(packs.path(), true);
+        let extra = format!("{listed}[policy]\npersonality = \"luxion\"\n");
+        let (block, _) = personality(home.path(), &extra);
+        let block = block.unwrap();
+        let frame = block.find("State a warning").expect("the frame");
+        let text = block.find("PLAIN LUXION").expect("the personality");
+        let voice = block.find("VOICE-MARKER").expect("the voice rules");
+        assert!(frame < text && text < voice, "{block}");
+    }
+
+    #[test]
+    fn voice_strength_off_or_no_personality_adds_no_voice_rules() {
+        let home = tempfile::tempdir().unwrap();
+        let packs = tempfile::tempdir().unwrap();
+        let listed = voiced_pack(packs.path(), true);
+        let off = format!("{listed}[policy]\npersonality = \"luxion\"\nvoice_strength = \"off\"\n");
+        let (block, _) = personality(home.path(), &off);
+        let block = block.unwrap();
+        assert!(block.contains("PLAIN LUXION") && !block.contains("VOICE-MARKER"));
+        let none = format!("{listed}[policy]\npersonality = \"none\"\n");
+        assert_eq!(personality(home.path(), &none).0, None);
+    }
+
+    #[test]
+    fn no_pack_with_voice_rules_adds_nothing_and_raises_no_notice() {
+        let home = tempfile::tempdir().unwrap();
+        let packs = tempfile::tempdir().unwrap();
+        let listed = voiced_pack(packs.path(), false);
+        let extra = format!("{listed}[policy]\npersonality = \"luxion\"\n");
+        let (block, notices) = personality(home.path(), &extra);
+        let block = block.unwrap();
+        assert!(block.contains("PLAIN LUXION") && !block.contains("<voice-strength>"));
+        assert!(notices.is_empty(), "{notices:?}");
     }
 
     #[test]

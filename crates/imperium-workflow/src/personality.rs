@@ -76,6 +76,25 @@ impl Personality {
     }
 }
 
+impl Personality {
+    /// [`Personality::instructions`], then `voice` (the pack's voice-strength rules) as a last
+    /// section. The frame's warnings-first and plain-deliverables rules come before it and
+    /// still win. Blank `voice` adds nothing.
+    pub fn instructions_with_voice(&self, voice: Option<&str>) -> String {
+        let mut block = self.instructions();
+        if let Some(voice) = voice.map(str::trim).filter(|voice| !voice.is_empty()) {
+            block.push_str(
+                "\n\nVoice strength: the rules below set how strongly the personality shows in \
+                 your replies. They never override the warnings-first and plain-deliverables \
+                 rules above.\n\n<voice-strength>\n",
+            );
+            block.push_str(voice);
+            block.push_str("\n</voice-strength>");
+        }
+        block
+    }
+}
+
 /// The result of resolving a `policy.personality` setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
@@ -204,6 +223,20 @@ impl Sources {
         }
         found.sort_by_key(|info| info.name.to_lowercase());
         found
+    }
+
+    /// The pack's voice-strength rules: `personalities/voice.md` of the first workflow pack (in
+    /// precedence order, the bundled one last) that has a readable, non-empty one. `None` when
+    /// no pack does; that is not an error. A user's `<config>/personalities/` folder is not
+    /// consulted: the rules belong to the pack.
+    pub fn voice(&self) -> Option<String> {
+        self.folders()
+            .into_iter()
+            .filter(|(_, origin, _)| *origin != Origin::Local)
+            .find_map(|(folder, _, root)| {
+                let text = read_text(&folder.join("voice.md"), root.as_deref()).ok()?;
+                (!text.trim().is_empty()).then_some(text)
+            })
     }
 
     /// The personality with this id, from the first folder that has it.
@@ -461,6 +494,63 @@ mod tests {
     fn write(dir: &Path, id: &str, text: &str) {
         std::fs::create_dir_all(dir.join(FOLDER)).unwrap();
         std::fs::write(dir.join(FOLDER).join(format!("{id}.md")), text).unwrap();
+    }
+
+    fn voice_pack(voice: Option<&str>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "alpha", "# Alpha\n\nBe brief.\n");
+        if let Some(voice) = voice {
+            write(dir.path(), "voice", voice);
+        }
+        dir
+    }
+
+    fn sources_over(dirs: &[&tempfile::TempDir]) -> Sources {
+        Sources {
+            packs: dirs.iter().map(|dir| dir.path().to_path_buf()).collect(),
+            ..Sources::default()
+        }
+    }
+
+    #[test]
+    fn the_voice_rules_come_from_the_first_pack_that_has_them() {
+        let none = voice_pack(None);
+        let first = voice_pack(Some("FIRST rules\n"));
+        let second = voice_pack(Some("SECOND rules\n"));
+        let sources = sources_over(&[&none, &first, &second]);
+        assert_eq!(sources.voice().as_deref(), Some("FIRST rules\n"));
+        assert_eq!(sources_over(&[&none]).voice(), None);
+        assert_eq!(Sources::default().voice(), None);
+        let blank = voice_pack(Some("  \n"));
+        assert_eq!(sources_over(&[&blank]).voice(), None);
+    }
+
+    #[test]
+    fn the_voice_rules_follow_the_frame_and_never_replace_it() {
+        let pack = voice_pack(Some("# Voice\n\nVOICE-MARKER\n"));
+        let sources = sources_over(&[&pack]);
+        let personality = sources.find("alpha").unwrap();
+        let block = personality.instructions_with_voice(sources.voice().as_deref());
+        let frame = block.find("State a warning").expect("the frame");
+        let text = block.find("Be brief.").expect("the personality");
+        let voice = block.find("VOICE-MARKER").expect("the voice rules");
+        assert!(frame < text && text < voice, "{block}");
+        assert!(block.starts_with(&personality.instructions()));
+        assert_eq!(
+            personality.instructions_with_voice(None),
+            personality.instructions()
+        );
+    }
+
+    #[test]
+    fn a_voice_file_is_not_a_personality() {
+        let pack = voice_pack(Some("VOICE-MARKER\n"));
+        let ids: Vec<String> = sources_over(&[&pack])
+            .list()
+            .into_iter()
+            .map(|info| info.id)
+            .collect();
+        assert!(!ids.contains(&"voice".to_string()), "{ids:?}");
     }
 
     #[test]

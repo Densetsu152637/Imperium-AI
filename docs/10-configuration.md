@@ -70,7 +70,7 @@ The desktop app's Settings page reads and changes settings through the daemon:
 - The daemon reads its configuration once at start, so `restart: true` (nearly every setting)
   means the change applies after a daemon restart, which the app offers. Settings with
   `restart: false` (`models.suggest_downloads`, `models.local.enabled`, `models.default`, `models.effort`, `models.folders`,
-  `runtime.llamacpp.custom_path`, `policy.personality`, and `workspaces.root`, which moves the working folders first) apply at once; a changed `models.folders` is scanned again
+  `runtime.llamacpp.custom_path`, `policy.personality`, `policy.voice_strength`, and `workspaces.root`, which moves the working folders first) apply at once; a changed `models.folders` is scanned again
   at once. The desktop app's model setup and `models.add_folder`, `models.use`,
   `models.add_endpoint`, and `runtime.set_server` write these keys the same way
   ([setting up models](04-models-and-routing.md#setting-up-models-from-the-app)).
@@ -199,6 +199,7 @@ listed; edit them in the file.
 | `workflow.default_pack` | `true` | With no `packs`, use the bundled Agent-Custom-Workflow snapshot |
 | `pack-sources.toml` (own file in the config folder, not a setting) | none | Update sources for policy packs, added with `imperium pack add-source`; read from this file only, never from a project or the environment ([08](08-agent-policy.md#pack-updates)) |
 | `policy.personality` | `marcus_aurelius` | The root agent's personality, by id: `<config>/personalities/<id>.md` wins over a workflow pack's `personalities/<id>.md`, then the bundled one. `none` (or empty) turns it off; an id that is not found falls back to `marcus_aurelius` with a notice in the session. Applies to new sessions without a restart ([personalities](08-agent-policy.md#personalities)) |
+| `policy.voice_strength` | `on` | `on` adds the workflow pack's voice-strength rules (`personalities/voice.md`) to the selected personality, after the frame's warnings-first and plain-deliverables rules, which still win; `off` leaves the personality alone. Nothing is added when no pack has the file, or when the personality is `none`. Subagents never get it. Applies to new sessions without a restart ([voice strength](08-agent-policy.md#personalities)) |
 | `workflow.enforce` | `warn` | `required-before-action` refuses writes and commands until required context is loaded; `warn` and `off` do not |
 | `<config>/mods/<id>/` | none | UI mods (folders with `mod.json`), shown as panels; see [UI mods](06-extensibility.md#ui-mods) |
 | `schedules` | none | `[[schedules]]` with `id`, `trigger` (`cron`, `every`, or `at`), `action` (`project` and one of `prompt`, `command`, or `agent` (a message for the project agent), optional `model`, `timeout_s`), `missed`, `overlap`, `notify`, `enabled`, `prefer_quiet` (default `false`: hold a due run until the machine is quiet, for at most `max_defer`, default `2h`, then run anyway) and `conditions = { when_quiet = true }` (wait for a quiet machine however long it takes); see [schedules](14-projects-and-automation.md#schedules) |
