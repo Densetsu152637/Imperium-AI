@@ -120,6 +120,8 @@ fn local_card() -> Card {
         window: Some(32_768),
         prices: None,
         local: true,
+        structured: ratio::host::Structured::None,
+        logprobs: false,
     }
 }
 
@@ -214,6 +216,7 @@ fn op(builtin: &str, args: Vec<(&str, Value)>) -> Operation {
         builtin: Arc::from(builtin),
         args: args.into_iter().map(|(n, v)| (Arc::from(n), v)).collect(),
         secret: false,
+        rendered: Vec::new(),
     }
 }
 
@@ -626,6 +629,7 @@ fn request(model: &str) -> ModelRequest {
         logprobs: false,
         raw: false,
         secret: false,
+        require_schema: false,
     }
 }
 
@@ -834,6 +838,8 @@ fn a_hosted_model_without_a_price_is_refused_under_a_cost_cap() {
         window: Some(32_768),
         prices: None,
         local: false,
+        structured: ratio::host::Structured::None,
+        logprobs: false,
     };
     let (client, seen) = scripted(|_| "yes".to_owned());
     let host = host_with(
