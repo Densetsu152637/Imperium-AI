@@ -262,6 +262,11 @@ pub struct SessionControlResult {
     /// which measures it exactly and compacts the conversation then if it does not fit.
     #[serde(default)]
     pub context: Option<ContextFit>,
+    /// For `archive`: the worktrees that `worktrees.cleanup = "on-archive"` kept because they
+    /// hold uncommitted changes or commits their base lacks (`worktrees.keep_unmerged`), as
+    /// their folders. Empty otherwise.
+    #[serde(default)]
+    pub kept_worktrees: Vec<String>,
 }
 
 /// A conversation measured against a model's context window, and any compaction it needed.

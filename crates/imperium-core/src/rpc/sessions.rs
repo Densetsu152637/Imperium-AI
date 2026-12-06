@@ -784,8 +784,15 @@ impl Connection {
             // Archiving works on archived sessions too (which are not running).
             match params.action.as_str() {
                 "archive" => {
-                    state.archive(&params.session_id).map_err(archive_error)?;
-                    return Ok(SessionControlResult::default());
+                    // `worktrees.cleanup = "on-archive"` keeps the worktrees that hold work and
+                    // says which.
+                    let (_, kept) = state
+                        .archive_keeping(&params.session_id)
+                        .map_err(archive_error)?;
+                    return Ok(SessionControlResult {
+                        kept_worktrees: kept,
+                        ..SessionControlResult::default()
+                    });
                 }
                 "unarchive" => {
                     state.unarchive(&params.session_id).map_err(archive_error)?;

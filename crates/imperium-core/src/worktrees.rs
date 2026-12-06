@@ -148,7 +148,7 @@ impl Layout {
 /// Runs git in `dir` with nothing from the repository's config able to run (hooks and
 /// fsmonitor off, no network; [`crate::safe_git`]), returning its trimmed output or its error
 /// message.
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     crate::safe_git::run(crate::safe_git::command(dir).args(args))
         .map(|out| crate::safe_git::text(&out))
 }
@@ -160,7 +160,7 @@ fn check_filters(repo: &Path) -> Result<(), String> {
 }
 
 /// The top folder of the repository `folder` is in, if it is in one.
-fn repository(folder: &Path) -> Option<PathBuf> {
+pub(crate) fn repository(folder: &Path) -> Option<PathBuf> {
     let top = git(folder, &["rev-parse", "--show-toplevel"]).ok()?;
     // git prints forward slashes on Windows; compare canonical paths (written plainly, since
     // git does not take Windows' `\\?\` paths).
@@ -330,8 +330,12 @@ fn start_point(repo: &Path, base: &str) -> Result<Option<String>, String> {
     .map_err(|_| format!("worktrees.base {base:?} is not a commit of this repository"))
 }
 
-/// Bytes under `root`, not following links, stopping after `limit` entries.
-fn walk_bytes(root: &Path, limit: usize) -> u64 {
+/// Most entries a size walk visits.
+const WALK_LIMIT: usize = 200_000;
+
+/// Bytes under `root`, not following links, stopping after `limit` entries; whether it stopped
+/// there (so the total is a lower bound).
+fn walk_size(root: &Path, limit: usize) -> (u64, bool) {
     let mut total = 0;
     let mut seen = 0;
     let mut stack = vec![root.to_path_buf()];
@@ -342,8 +346,10 @@ fn walk_bytes(root: &Path, limit: usize) -> u64 {
         for entry in entries.flatten() {
             seen += 1;
             if seen > limit {
-                return total;
+                return (total, true);
             }
+            // A directory entry's own type: a link is neither a directory nor a file here, so
+            // it is never followed out of the worktree.
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
@@ -356,7 +362,50 @@ fn walk_bytes(root: &Path, limit: usize) -> u64 {
             }
         }
     }
-    total
+    (total, false)
+}
+
+/// Bytes under `root`, not following links, stopping after `limit` entries.
+fn walk_bytes(root: &Path, limit: usize) -> u64 {
+    walk_size(root, limit).0
+}
+
+/// How long a measured size is kept.
+const SIZE_KEPT: std::time::Duration = std::time::Duration::from_secs(60);
+
+type Sizes = std::collections::HashMap<String, (std::time::Instant, u64, bool)>;
+
+/// The disk the worktree at `tree` takes and whether the walk was cut short, kept for a minute
+/// so a list that is asked for again does not walk every worktree again. Blocking: callers run
+/// it off the RPC thread.
+pub(crate) fn disk_use(tree: &Path) -> (u64, bool) {
+    static SIZES: std::sync::OnceLock<std::sync::Mutex<Sizes>> = std::sync::OnceLock::new();
+    let sizes = SIZES.get_or_init(Default::default);
+    let key = key(tree);
+    {
+        let known = sizes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((at, bytes, capped)) = known.get(&key)
+            && at.elapsed() < SIZE_KEPT
+        {
+            return (*bytes, *capped);
+        }
+    }
+    let (bytes, capped) = walk_size(tree, WALK_LIMIT);
+    sizes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, (std::time::Instant::now(), bytes, capped));
+    (bytes, capped)
+}
+
+/// A folder as one spelling for comparing: canonical when it exists, else as written.
+pub(crate) fn key(path: &Path) -> String {
+    path.canonicalize().map_or_else(
+        |_| path.display().to_string(),
+        |canonical| plain(&canonical),
+    )
 }
 
 /// The linked worktrees of `repo` the daemon made: those on a branch that starts with the
@@ -400,7 +449,7 @@ fn check_limits(repo: &Path, layout: &Layout) -> Result<(), String> {
         ));
     }
     if !made.is_empty() {
-        let used: u64 = made.iter().map(|tree| walk_bytes(tree, 200_000)).sum();
+        let used: u64 = made.iter().map(|tree| walk_bytes(tree, WALK_LIMIT)).sum();
         if used >= layout.max_disk_bytes {
             return Err(format!(
                 "the worktrees of {} take {} MiB (worktrees.max_disk_gb = {} GB); remove some or \
@@ -592,4 +641,119 @@ pub(crate) fn remove(records: &[SessionWorktree]) -> (Vec<String>, Vec<String>) 
         }
     }
     (removed, failed)
+}
+
+/// One worktree git lists for a repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Listed {
+    /// The folder, as git spells it.
+    pub(crate) path: String,
+    /// The commit HEAD is at.
+    pub(crate) head: Option<String>,
+    /// The branch checked out (short name); `None` when detached.
+    pub(crate) branch: Option<String>,
+    /// Whether it is the repository's main checkout (git lists it first).
+    pub(crate) main: bool,
+}
+
+/// The worktrees of the repository `repo` is in (its main checkout first), without those whose
+/// folder is gone (prunable) and bare repositories.
+pub(crate) fn listed(repo: &Path) -> Result<Vec<Listed>, String> {
+    let text = git(repo, &["worktree", "list", "--porcelain"])?;
+    let mut found = Vec::new();
+    for (index, block) in text.split("\n\n").enumerate() {
+        let mut path = None;
+        let mut head = None;
+        let mut branch = None;
+        let mut skip = false;
+        for line in block.lines() {
+            let line = line.trim_end_matches('\r');
+            if let Some(folder) = line.strip_prefix("worktree ") {
+                path = Some(folder.to_string());
+            } else if let Some(sha) = line.strip_prefix("HEAD ") {
+                head = Some(sha.to_string()).filter(|sha| sha.chars().any(|c| c != '0'));
+            } else if let Some(name) = line.strip_prefix("branch ") {
+                branch = Some(name.strip_prefix("refs/heads/").unwrap_or(name).to_string());
+            } else if line == "bare" || line.starts_with("prunable") {
+                skip = true;
+            }
+        }
+        if let Some(path) = path
+            && !skip
+        {
+            found.push(Listed {
+                path,
+                head,
+                branch,
+                main: index == 0,
+            });
+        }
+    }
+    Ok(found)
+}
+
+/// Whether the worktree at `tree` has uncommitted changes or untracked files (a folder that
+/// cannot be read counts as dirty).
+pub(crate) fn is_dirty(tree: &Path) -> bool {
+    if !tree.is_dir() {
+        return false;
+    }
+    crate::safe_git::run(&mut crate::safe_git::status(tree))
+        .map_or(true, |status| !crate::safe_git::text(&status).is_empty())
+}
+
+/// The commit a worktree's base line is at now, per `worktrees.base`: the remote's default
+/// branch, a named ref, or the repository's own `HEAD`.
+pub(crate) fn base_tip(repo: &Path, base: &str) -> Option<String> {
+    match start_point(repo, base) {
+        Ok(Some(commit)) => Some(commit),
+        _ => git(repo, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+            .ok()
+            .filter(|sha| !sha.is_empty()),
+    }
+}
+
+/// How far the commit `head` is ahead of and behind `target`, counted in `repo` (commits `head`
+/// has that `target` lacks, and the other way round).
+pub(crate) fn divergence(repo: &Path, target: &str, head: &str) -> (u32, u32) {
+    let counts = git(
+        repo,
+        &[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{target}...{head}"),
+        ],
+    );
+    let Ok(counts) = counts else {
+        return (0, 0);
+    };
+    let mut numbers = counts
+        .split_whitespace()
+        .map(|n| n.parse::<u32>().unwrap_or(0));
+    let behind = numbers.next().unwrap_or(0);
+    let ahead = numbers.next().unwrap_or(0);
+    (ahead, behind)
+}
+
+/// The best common ancestor of two commits.
+pub(crate) fn merge_base(repo: &Path, one: &str, other: &str) -> Option<String> {
+    git(repo, &["merge-base", one, other])
+        .ok()
+        .filter(|sha| !sha.is_empty())
+}
+
+/// Removes the linked worktree at `path` of `repo`: looked up in the repository's own list
+/// ([`registered_root`]) and removed with `git worktree remove` (`--force` with `force`, which
+/// takes uncommitted changes with it). Its branch stays. Returns the folder removed.
+pub(crate) fn remove_one(repo: &Path, path: &Path, force: bool) -> Result<String, String> {
+    let root = registered_root(repo, path)?;
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push("--");
+    args.push(&root);
+    git(repo, &args)?;
+    Ok(root)
 }

@@ -167,6 +167,10 @@ method voice.transcribe
 method workspaces.move
 method workspaces.open
 method workspaces.where
+method worktrees.list
+method worktrees.merge
+method worktrees.remove
+method worktrees.sync
 notification approval.requested
 notification autofix.event
 notification budgets.alert

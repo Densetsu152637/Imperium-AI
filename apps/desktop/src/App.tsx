@@ -53,6 +53,7 @@ import type {
   SessionListResult,
   SessionSummary,
   SessionSubscribeResult,
+  WorktreeInfo,
 } from "@imperium/protocol";
 
 import { DaemonClient, type DaemonConnection } from "./daemon/client";
@@ -106,6 +107,7 @@ import { ModelsPanel } from "./panels/ModelsPanel";
 import { TelemetryPanel } from "./panels/TelemetryPanel";
 import { ResourcesPanel } from "./panels/ResourcesPanel";
 import { UsagePanel } from "./panels/UsagePanel";
+import { WorktreesPanel } from "./panels/WorktreesPanel";
 import { cleanName } from "./sessions/agents";
 import { environmentById } from "./environments/byId";
 import { useEnvironments } from "./environments/useEnvironments";
@@ -161,7 +163,7 @@ import { useLaunchFocus, useWindows } from "./shared/useWindows";
 import { Badge } from "./components/Badge";
 import { IconButton } from "./components/IconButton";
 import { Menu } from "./components/Menu";
-import { attachDaemon, turnCallerFor, userCaller, widensRules, withAttachedDaemon } from "./daemon/userCall";
+import { attachDaemon, callAsUser, turnCallerFor, userCaller, widensRules, withAttachedDaemon } from "./daemon/userCall";
 
 let migrating: Promise<EnvironmentInfo[]> | null = null;
 
@@ -663,7 +665,26 @@ export function App() {
   /** Archives a session, or resumes an archived one (which this window then follows afresh). */
   const setSessionArchived = (sessionId: string, archived: boolean) => {
     if (!archived) known.current.delete(sessionId);
-    control(sessionId, { action: archived ? "archive" : "unarchive" }).catch(report);
+    control(sessionId, { action: archived ? "archive" : "unarchive" })
+      .then((result) => {
+        // `worktrees.cleanup = "on-archive"` keeps a worktree that holds work, and says which.
+        const kept = archived ? (result.kept_worktrees ?? []) : [];
+        if (kept.length > 0) {
+          window.alert(`These worktrees were kept because they hold uncommitted changes or unmerged commits:
+${kept.join("
+")}
+The Worktrees panel lists them.`);
+        }
+      })
+      .catch(report);
+  };
+
+  /** Starts a session on a worktree's folder (the Worktrees panel's Open); `session.created` brings it into the list. */
+  const openWorktree = (row: WorktreeInfo) => {
+    if (!client) return;
+    callAsUser<SessionCreateResult>(client, "session.create", { project_dir: row.path })
+      .then((created) => window.setTimeout(() => setSelected(created.session_id), 1000))
+      .catch(report);
   };
 
   /** Deletes the session being asked about: only the app's own shell may ask the daemon to (`session_erase`). */
@@ -1428,6 +1449,7 @@ export function App() {
     { id: "telemetry", title: "Telemetry", body: <TelemetryPanel sessions={allSessions} models={modelTable?.models ?? []} /> },
     { id: "resources", title: "Resources", body: <ResourcesPanel client={client} /> },
     { id: "usage", title: "Usage", body: <UsagePanel client={client} /> },
+    { id: "worktrees", title: "Worktrees", body: <WorktreesPanel client={client} environmentId={envView ? envId : null} onOpen={openWorktree} /> },
     { id: "preview", title: "Preview", body: <PreviewPanel session={session} /> },
     { id: "browser", title: "Browser", body: <BrowserPanel session={session} client={client} /> },
     ...modPanels("right"),
@@ -1955,6 +1977,7 @@ const PANELS: { id: string; title: string }[] = [
   { id: "telemetry", title: "Telemetry" },
   { id: "resources", title: "Resources" },
   { id: "usage", title: "Usage" },
+  { id: "worktrees", title: "Worktrees" },
   { id: "preview", title: "Preview" },
   { id: "browser", title: "Browser" },
 ];

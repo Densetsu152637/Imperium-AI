@@ -604,8 +604,38 @@ guess; older records lack it, and automatic cleanup then treats every commit on 
 unmerged. The `max_worktrees` and `max_disk_gb` limits count the linked worktrees of the
 repository whose branch starts with `branch_prefix`. With `on-archive`, archiving a session
 removes its worktrees (except any another session also works in) and its writers' worktrees, and
-leaves the ones that hold work when `keep_unmerged` is on. `on-merge` is read but acts only once
-sessions can be merged. The worktrees list and the Worktrees pane are planned.
+leaves the ones that hold work when `keep_unmerged` is on; `session.control` `archive` names those
+in `kept_worktrees`. `on-merge` removes the merged worktree after a clean merge once nothing works
+in it: a branch session's own worktrees after `session.merge` (or the pane's merge) with *Archive
+the branch after merging*, since a running session is never left without its folder, and a
+writer's worktree after the pane merges it.
+
+**Implemented: the Worktrees pane.** Four methods, all the user's own calls (`-32005` to a token
+holder, a phone, an agent's command and a server connection; the desktop app makes them on its own
+connection), list and act on every git worktree of the repositories the environments use:
+
+- `worktrees.list { environment_id? }`: each worktree with its owner (`session`, `writer` with the
+  task id, or `external` for one nothing recorded, such as `git worktree add` by hand), branch, the
+  commit it started from, `ahead` and `behind` its base line (`worktrees.base`, counted with
+  `git rev-list --left-right --count`), `dirty`, `bytes` (a walk that never follows links, stops
+  after 200,000 entries with `bytes_capped`, cached for a minute) and `main` for the repository's
+  main checkout. Owners come from session meta files and writers' records; git's own list supplies
+  the rest.
+- `worktrees.remove { path, force }`: `git worktree remove` of a linked worktree, keeping its
+  branch. It refuses the main checkout, a worktree a running session works in, and, without
+  `force`, one with uncommitted changes or commits its base line lacks.
+- `worktrees.merge { path, dry_run, archive_branch }`: a branch session's worktree goes through
+  `session.merge`; a writer's branch is merged three ways into its delegator's files (the writer's
+  start commit as base, the branch tip as theirs) after a checkpoint of the delegator, and nothing
+  is written on a conflict or a secret file. A writer's worktree with uncommitted changes is
+  refused (they would be left out). A worktree nothing recorded cannot be merged here.
+- `worktrees.sync { path, dry_run }`: brings the base line's new commits into a worktree the
+  daemon made, three ways (merge base, the worktree's files, the base line's tip); the files are
+  written uncommitted, and on a conflict nothing is.
+
+The pane (`worktrees` in Settings → Panels) groups them by repository with *Open* (a new session
+on the folder), *Sync…*, *Merge…* (dry run first, in the merge dialog) and *Remove…* (a worktree
+that holds work offers *Remove anyway*). Settings → Worktrees lists the `[worktrees]` keys.
 
 **Implemented: project worktrees by default.** An environment's sessions can also use the git
 worktrees of the repositories its folders are in, with no folders or grants to add: the main
@@ -740,8 +770,9 @@ max_disk_gb = 50                # per project; new worktrees are refused above t
 | `in-repo`  | `<repo>/.imperium/worktrees/<name>` (added to `.git/info/exclude`) |
 | `custom`   | `custom_path` with placeholders expanded                  |
 
-- (Planned, as the settings above are:) A Worktrees pane lists every worktree with its branch, owning session or task, ahead/behind
-  counts, dirty state, and disk use, with actions to open, sync with base, merge, or remove.
+- The Worktrees pane lists every worktree with its branch, owning session or task, ahead/behind
+  counts, dirty state, and disk use, with actions to open, sync with base, merge, or remove
+  (implemented; see above).
 - Merging a writer's worktree back is an explicit step (by the parent agent under policy, or by
   the user); conflicts are reported, never force-resolved.
 - On SSH hosts, worktrees are created on the host using the host's configuration.

@@ -129,6 +129,10 @@ use imperium_protocol::methods::{SessionControl, SessionControlParams, SessionCo
 use imperium_protocol::methods::{
     SessionQueue, SessionQueueParams, SessionQueueResult, SessionSendResult,
 };
+use imperium_protocol::methods::{
+    WorktreesList, WorktreesListParams, WorktreesMerge, WorktreesMergeParams, WorktreesRemove,
+    WorktreesRemoveParams, WorktreesSync, WorktreesSyncParams,
+};
 use imperium_protocol::workspaces::{
     WorkspacesMove, WorkspacesOpen, WorkspacesWhere, WorkspacesWhereParams,
 };
@@ -149,6 +153,7 @@ mod pull_requests;
 mod sessions;
 mod system;
 mod terminal;
+mod worktrees;
 use errors::*;
 #[cfg(feature = "testing")]
 pub use terminal::testing as terminal_gate_testing;
@@ -547,6 +552,9 @@ impl Connection {
             return outcome;
         }
         if let Some(outcome) = self.dispatch_pull_requests(&mut c) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_worktrees(&mut c) {
             return outcome;
         }
         if let Some(outcome) = self.dispatch_sessions(&mut c) {
@@ -1819,6 +1827,14 @@ mod tests {
                 ConfigSet::NAME,
                 json!({"key": "api.openai_compatible.enabled", "value": null}),
             ),
+            // The Worktrees pane's calls list and write the user's own files.
+            (WorktreesList::NAME, json!({})),
+            (
+                WorktreesRemove::NAME,
+                json!({"path": "/nowhere/worktree", "force": true}),
+            ),
+            (WorktreesMerge::NAME, json!({"path": "/nowhere/worktree"})),
+            (WorktreesSync::NAME, json!({"path": "/nowhere/worktree"})),
         ]
     }
 

@@ -1,7 +1,7 @@
 // The daemon calls it answers only to a process of the user's own on its local socket (pairing,
 // the API, connectors, plugin secrets, runtime downloads and the choice of llama-server, a
-// model's saved `extra_args`, approvals and permission answers, permission modes and rules, and
-// `config.set` of the user-only keys; docs/05-tools-and-isolation.md): the webview's own
+// model's saved `extra_args`, approvals and permission answers, permission modes and rules, the
+// Worktrees panel's `worktrees.*` calls, and `config.set` of the user-only keys; docs/05-tools-and-isolation.md): the webview's own
 // connection is the loopback socket with the token, which a mod's page could open too, so inside
 // the desktop app these go through the app's own connection, the `runtime_user_call` command
 // (src-tauri/src/runtime_call.rs), which makes only those calls. Anywhere else (a browser

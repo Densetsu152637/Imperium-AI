@@ -191,12 +191,20 @@ impl DaemonState {
     /// archived session changes nothing.
     pub fn archive(&self, id: &str) -> Result<SessionSummary, ArchiveError> {
         self.archive_at(id, SystemTime::now(), false)
+            .map(|(summary, _)| summary)
+    }
+
+    /// [`Self::archive`], also saying which worktrees `worktrees.cleanup = "on-archive"` kept
+    /// because they hold work (`worktrees.keep_unmerged`), as their folders.
+    pub fn archive_keeping(&self, id: &str) -> Result<(SessionSummary, Vec<String>), ArchiveError> {
+        self.archive_at(id, SystemTime::now(), false)
     }
 
     /// Archives an environment's persistent agent session that was turned off, so it keeps its
     /// history like any other session. Turning the agent back on takes it out of the archive.
     pub fn archive_retired_agent(&self, id: &str) -> Result<SessionSummary, ArchiveError> {
         self.archive_at(id, SystemTime::now(), true)
+            .map(|(summary, _)| summary)
     }
 
     /// Takes an archived session out of the archive without resuming it, for a persistent agent
@@ -230,13 +238,13 @@ impl DaemonState {
         id: &str,
         now: SystemTime,
         retired_agent: bool,
-    ) -> Result<SessionSummary, ArchiveError> {
+    ) -> Result<(SessionSummary, Vec<String>), ArchiveError> {
         let _workspaces = self
             .workspaces_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(summary) = self.archived_map().get(id) {
-            return Ok(summary.clone());
+            return Ok((summary.clone(), Vec::new()));
         }
         let session = self
             .session(id)
@@ -293,7 +301,7 @@ impl DaemonState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(id);
         // `worktrees.cleanup = "on-archive"`: its and its writers' worktrees go.
-        self.clean_worktrees_on_archive(id, &mut summary);
+        let kept = self.clean_worktrees_on_archive(id, &mut summary);
         self.archived_map().insert(id.to_string(), summary.clone());
         // An archived session keeps its journal, not its scratch folder; unarchiving makes a
         // new, empty one.
@@ -302,18 +310,18 @@ impl DaemonState {
         }
         tracing::info!(session = %id, "archived the session");
         self.announce(SESSION_UPDATED, &summary);
-        Ok(summary)
+        Ok((summary, kept))
     }
 
     /// With `worktrees.cleanup = "on-archive"`, removes the worktrees of the session `id` that
     /// no other session works in, and of its writers: with `worktrees.keep_unmerged`, not those
     /// that hold uncommitted changes or commits their start commit lacks. What goes is dropped
     /// from `summary` and the meta file, so unarchiving starts on the environment's folders
-    /// again; what stays is logged. Branches are kept.
-    fn clean_worktrees_on_archive(&self, id: &str, summary: &mut SessionSummary) {
+    /// again; what stays is logged and returned, as folders. Branches are kept.
+    fn clean_worktrees_on_archive(&self, id: &str, summary: &mut SessionSummary) -> Vec<String> {
         let settings = self.worktree_settings().worktrees;
         if settings.cleanup != imperium_config::WorktreeCleanup::OnArchive {
-            return;
+            return Vec::new();
         }
         let others = self.worktree_paths_in_use_except(id);
         let own: Vec<_> = summary
@@ -339,7 +347,7 @@ impl DaemonState {
             );
         }
         if cleaned.removed.is_empty() {
-            return;
+            return cleaned.kept;
         }
         let gone = |path: &str| cleaned.removed.iter().any(|root| same_path(root, path));
         summary.worktrees.retain(|tree| !gone(&tree.path));
@@ -348,6 +356,7 @@ impl DaemonState {
             meta["worktrees"] = serde_json::to_value(&summary.worktrees).unwrap_or(Value::Null);
             let _ = write_meta(&path, &meta.to_string());
         }
+        cleaned.kept
     }
 
     /// Resumes an archived session and tells every client. Unarchiving a running session
