@@ -2,7 +2,7 @@
 //! operating system's view of a process tree and its sockets.
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
