@@ -9,7 +9,8 @@
 //!   client that sends `opened` in a loop (a paired phone may call `cloud.catalogue`), or a
 //!   gateway that answers an error, does not become a stream of gateway calls. A fetch that
 //!   fails, or is held back by the gap, answers with the earlier catalogue (empty if there is
-//!   none), marked stale, and the last reason; a cache made under another key is never used.
+//!   none), marked stale, and the last reason. Another key is never held back by, or shown, an
+//!   earlier key's attempt, and sign-out forgets it; a cache made under another key is never used.
 //! - **Nothing is routable on its own.** A catalogue entry is data for the picker. Routing reads
 //!   only `[[models.catalog]]` rows, and the only way an entry becomes one is [`add_model`],
 //!   which the user's own call (the desktop app, or a process of theirs) makes, so a paid model is
@@ -46,6 +47,8 @@ pub(super) const MIN_GAP: Duration = Duration::from_secs(2);
 #[derive(Debug)]
 pub(super) struct Attempt {
     at: std::time::Instant,
+    /// The hint of the key the attempt was made under; another key is not held back by it.
+    key_hint: String,
     error: Option<String>,
 }
 
@@ -262,17 +265,23 @@ pub(crate) async fn catalogue(
     }
     let gap = state.cloud().timing().catalogue_gap;
     if let Some(last) = last_attempt.as_ref()
+        && last.key_hint == hint
         && last.at.elapsed() < gap
     {
         let stale = cached.is_some();
         return Ok(present(&state, cached.as_ref(), stale, last.error.clone()));
     }
-    let began = std::time::Instant::now();
-    let outcome = fetch(&state, &key).await;
+    // Recorded before the fetch starts, so a caller whose future is dropped mid-fetch still
+    // counts as an attempt; the outcome is filled in when it returns.
     *last_attempt = Some(Attempt {
-        at: began,
-        error: outcome.as_ref().err().cloned(),
+        at: std::time::Instant::now(),
+        key_hint: hint.clone(),
+        error: None,
     });
+    let outcome = fetch(&state, &key).await;
+    if let (Some(attempt), Err(error)) = (last_attempt.as_mut(), &outcome) {
+        attempt.error = Some(error.clone());
+    }
     match outcome {
         Ok(models) => {
             let file = CatalogueFile {

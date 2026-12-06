@@ -21,6 +21,7 @@ static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(())
 
 struct Daemon {
     state: Arc<DaemonState>,
+    secrets: Arc<MemorySecrets>,
     paths: Paths,
     _home: tempfile::TempDir,
 }
@@ -51,11 +52,17 @@ fn daemon(signed_in_to: Option<&FakeCloud>) -> Daemon {
             .store(CloudSecret::Key, fake.test_key().expose_secret())
             .unwrap();
     }
-    let state = DaemonState::with_secrets(paths.clone(), settings, None, secrets);
+    let state = DaemonState::with_secrets(
+        paths.clone(),
+        settings,
+        None,
+        Arc::clone(&secrets) as Arc<dyn SecretStore>,
+    );
     // Fetches are never coalesced unless a test asks.
     state.cloud().set_catalogue_gap_for_tests(Duration::ZERO);
     Daemon {
         state,
+        secrets,
         paths,
         _home: home,
     }
@@ -331,6 +338,44 @@ async fn a_failed_fetch_is_not_retried_inside_the_gap() {
         assert_eq!(held["error"], failed["error"]);
     }
     assert_eq!(fetches(), 2, "the failed fetch was repeated");
+}
+
+/// A refusal under one key does not hold back, or show itself to, another key inside the gap.
+#[tokio::test]
+async fn a_new_key_is_not_held_back_by_the_old_keys_failure() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let fake = start_fake(FakeConfig::default()).await;
+    let fetches = || fake.requests_to(routes::MODELS).len();
+    let daemon = daemon(Some(&fake));
+    daemon
+        .state
+        .cloud()
+        .set_catalogue_gap_for_tests(Duration::from_secs(3600));
+    revoke(&fake).await;
+    let mut app = daemon.app();
+    let under_a = ok(&mut app, "cloud.catalogue", json!({"opened": true})).await;
+    assert!(under_a["error"].as_str().is_some(), "{under_a}");
+    ok(&mut app, "cloud.catalogue", json!({"opened": true})).await;
+    assert_eq!(fetches(), 1);
+
+    // Another key (the user signed in again): fetched at once, whatever key A's attempt was.
+    let key_b = imperium_cloud_api::key::ApiKey::from_body(
+        imperium_cloud_api::key::KeyKind::Test,
+        "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+    )
+    .unwrap();
+    CloudSecrets::new(Arc::clone(&daemon.secrets) as Arc<dyn SecretStore>)
+        .store(CloudSecret::Key, key_b.expose_secret())
+        .unwrap();
+    ok(&mut app, "cloud.catalogue", json!({"opened": true})).await;
+    assert_eq!(
+        fetches(),
+        2,
+        "the new key was held back by the old key's failure"
+    );
+    // And B's own failure now holds B back.
+    ok(&mut app, "cloud.catalogue", json!({"opened": true})).await;
+    assert_eq!(fetches(), 2);
 }
 
 /// Prices are shown with the account's currency symbol, `A$` or `US$`, never a bare `$`, and the

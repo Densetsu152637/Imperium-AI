@@ -787,6 +787,7 @@ pub(crate) async fn sign_out(state: Arc<DaemonState>) -> Result<CloudSignOutResu
     imperium_config::remove_imperium_endpoint(state.paths(), std::env::vars())
         .map_err(|error| internal(error.to_string()))?;
     let _ = std::fs::remove_file(account_file(&state));
+    *state.cloud().catalogue.lock().await = None;
     crate::onboarding::apply_saved(&state, |next, fresh| {
         next.endpoints.clone_from(&fresh.endpoints);
     })?;
