@@ -109,8 +109,12 @@ struct Activity {
     mcp: bool,
     /// Counts what ran, so a found change set is not reused after another tool ran.
     generation: u64,
-    found: Option<(u64, Instant, Arc<ChangeScan>)>,
+    found: Option<(u64, Instant, Found)>,
 }
+
+/// What a scan answered, an error included: a scan that timed out is not started again by every
+/// retry within the step.
+type Found = Result<Arc<ChangeScan>, String>;
 
 /// How long a found change set answers again while no tool has run: a step's calls share it.
 const REUSE: Duration = Duration::from_secs(2);
@@ -177,7 +181,7 @@ impl TurnActivity {
         activity.mcp = true;
     }
 
-    fn reusable(&self) -> Option<Arc<ChangeScan>> {
+    fn reusable(&self) -> Option<Found> {
         let activity = self.lock();
         activity
             .found
@@ -185,11 +189,11 @@ impl TurnActivity {
             .filter(|(generation, at, _)| {
                 *generation == activity.generation && at.elapsed() < REUSE
             })
-            .map(|(_, _, scan)| Arc::clone(scan))
+            .map(|(_, _, found)| found.clone())
     }
 
-    fn remember(&self, generation: u64, scan: &Arc<ChangeScan>) {
-        self.lock().found = Some((generation, Instant::now(), Arc::clone(scan)));
+    fn remember(&self, generation: u64, found: &Found) {
+        self.lock().found = Some((generation, Instant::now(), found.clone()));
     }
 
     fn generation(&self) -> u64 {
@@ -284,8 +288,8 @@ impl ChangeSource for SessionChanges {
         let shared = Arc::clone(&self.shared);
         let workspace = self.workspace.clone();
         Box::pin(async move {
-            let scan = match shared.activity.reusable() {
-                Some(scan) => scan,
+            let found = match shared.activity.reusable() {
+                Some(found) => found,
                 None => {
                     let Some(checkpoints) = shared.checkpoints.clone() else {
                         return Err("this session records no checkpoints of its files".to_string());
@@ -299,17 +303,24 @@ impl ChangeSource for SessionChanges {
                     let task = tokio::task::spawn_blocking(move || {
                         checkpoints.changes(SCAN_LIMIT, deadline)
                     });
-                    // A scan that overruns is abandoned: it holds no lock of the checkpoint and
-                    // stops itself at its deadline.
-                    let scan = tokio::time::timeout(SCAN_TIMEOUT, task)
-                        .await
-                        .map_err(|_| "the files could not be compared in time".to_string())?
-                        .map_err(|error| format!("the files could not be compared: {error}"))??;
-                    let scan = Arc::new(scan);
-                    shared.activity.remember(generation, &scan);
-                    scan
+                    // The scan stops itself at its deadline and kills the git it runs then, so
+                    // an overrun leaves nothing behind; the wait is a little longer than the
+                    // deadline so that its own error is the one reported.
+                    let found: Found =
+                        match tokio::time::timeout(SCAN_TIMEOUT + Duration::from_secs(2), task)
+                            .await
+                        {
+                            Err(_) => Err("the files could not be compared in time".to_string()),
+                            Ok(Err(error)) => {
+                                Err(format!("the files could not be compared: {error}"))
+                            }
+                            Ok(Ok(result)) => result.map(Arc::new),
+                        };
+                    shared.activity.remember(generation, &found);
+                    found
                 }
             };
+            let scan = found?;
             Ok(report(&workspace, &shared.activity, &scan))
         })
     }
@@ -612,11 +623,15 @@ mod tests {
     fn a_found_change_set_is_reused_until_another_tool_runs() {
         let activity = TurnActivity::default();
         assert!(activity.reusable().is_none());
-        let scan = Arc::new(ChangeScan::default());
+        let scan: Found = Ok(Arc::new(ChangeScan::default()));
         activity.remember(activity.generation(), &scan);
         assert!(activity.reusable().is_some());
         activity.note_command();
         assert!(activity.reusable().is_none(), "a tool ran since");
+        // A scan that failed (timed out) is reused too, so retries do not start another.
+        let failed: Found = Err("the files could not be compared in time".into());
+        activity.remember(activity.generation(), &failed);
+        assert_eq!(activity.reusable(), Some(failed));
         activity.remember(activity.generation(), &scan);
         activity.reset();
         assert!(activity.reusable().is_none(), "a new turn starts afresh");

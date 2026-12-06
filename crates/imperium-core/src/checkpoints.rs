@@ -107,7 +107,15 @@ pub(crate) fn scan_files(
     cache: &mut HashCache,
     scan: &Scan<'_>,
 ) -> Result<Scanned, String> {
-    let staged = run(command(top).args(["ls-files", "-z", "--stage"]))?;
+    // With a deadline every git call is bounded by it: the child is killed when it passes.
+    let git = |command: &mut std::process::Command, input: Option<Vec<u8>>| match scan.deadline {
+        Some(deadline) => safe_git::run_until(command, input, deadline),
+        None => match input {
+            Some(input) => run_with_input(command, input),
+            None => run(command),
+        },
+    };
+    let staged = git(command(top).args(["ls-files", "-z", "--stage"]), None)?;
     let mut tracked: HashMap<String, Entry> = HashMap::new();
     for record in staged.split(|byte| *byte == 0).filter(|r| !r.is_empty()) {
         let Ok(record) = std::str::from_utf8(record) else {
@@ -124,7 +132,10 @@ pub(crate) fn scan_files(
             });
         }
     }
-    let others = run(command(top).args(["ls-files", "-z", "--others", "--exclude-standard"]))?;
+    let others = git(
+        command(top).args(["ls-files", "-z", "--others", "--exclude-standard"]),
+        None,
+    )?;
     let mut paths: BTreeSet<String> = tracked.keys().cloned().collect();
     for path in others.split(|byte| *byte == 0).filter(|p| !p.is_empty()) {
         if let Ok(path) = std::str::from_utf8(path)
@@ -536,6 +547,8 @@ struct Pending {
     journal_offset: u64,
     messages: Option<Vec<u8>>,
     snapshots: Vec<Snapshot>,
+    /// Folders of the session outside git, which nothing compares.
+    unwatched: usize,
 }
 
 #[derive(Debug, Default)]
@@ -613,15 +626,21 @@ impl SessionCheckpoints {
 
     /// The working trees of the git repositories the session's folders are in.
     pub(crate) fn repositories(&self) -> Vec<PathBuf> {
+        self.repositories_and_unwatched().0
+    }
+
+    /// The repositories, and how many of the session's folders are in none.
+    fn repositories_and_unwatched(&self) -> (Vec<PathBuf>, usize) {
         let mut tops: Vec<PathBuf> = Vec::new();
+        let mut unwatched = 0;
         for folder in &self.folders {
-            if let Some(top) = safe_git::toplevel(folder)
-                && !tops.contains(&top)
-            {
-                tops.push(top);
+            match safe_git::toplevel(folder) {
+                Some(top) if !tops.contains(&top) => tops.push(top),
+                Some(_) => {}
+                None => unwatched += 1,
             }
         }
-        tops
+        (tops, unwatched)
     }
 
     /// The files git would see in the working tree at `top`, with the session's hash cache.
@@ -698,6 +717,7 @@ impl SessionCheckpoints {
             journal_offset,
             messages,
             snapshots,
+            unwatched: _,
         } = taken;
         let number = self.next_number();
         let headline = prompt.lines().next().unwrap_or_default();
@@ -768,6 +788,7 @@ impl SessionCheckpoints {
             journal_offset: offset,
             messages: None,
             snapshots,
+            unwatched: 0,
         };
         self.keep("rewind", taken, BTreeMap::new())
     }
@@ -851,7 +872,8 @@ impl imperium_engine::TurnCheckpoints for SessionCheckpoints {
     fn before_turn(&self, prompt: &str) {
         let mut inner = self.lock();
         let mut snapshots = Vec::new();
-        for top in self.repositories() {
+        let (tops, unwatched) = self.repositories_and_unwatched();
+        for top in tops {
             match self.snapshot(&mut inner, &top) {
                 Ok(snapshot) => snapshots.push(snapshot),
                 Err(error) => {
@@ -870,6 +892,7 @@ impl imperium_engine::TurnCheckpoints for SessionCheckpoints {
             journal_offset: begun.journal_offset,
             messages: begun.messages,
             snapshots,
+            unwatched,
         });
     }
 
@@ -881,7 +904,7 @@ impl imperium_engine::TurnCheckpoints for SessionCheckpoints {
         // What the turn started with is copied under the lock, which is then let go: hashing
         // the folders holds nothing, so a turn that ends meanwhile still finds its record, and
         // a scan that fails or panics leaves it as it was.
-        let recorded: Vec<(PathBuf, Files, HashCache)> = {
+        let (recorded, unwatched): (Vec<(PathBuf, Files, HashCache)>, usize) = {
             let mut inner = self.lock();
             let snapshots: Vec<(PathBuf, Files)> = match inner.pending.as_ref() {
                 Some(pending) => pending
@@ -894,13 +917,18 @@ impl imperium_engine::TurnCheckpoints for SessionCheckpoints {
                         .to_string());
                 }
             };
-            snapshots
+            let unwatched = inner
+                .pending
+                .as_ref()
+                .map_or(0, |pending| pending.unwatched);
+            let recorded = snapshots
                 .into_iter()
                 .map(|(top, files)| {
                     let cache = inner.caches.entry(top.clone()).or_default().clone();
                     (top, files, cache)
                 })
-                .collect()
+                .collect();
+            (recorded, unwatched)
         };
         if recorded.is_empty() {
             return Err(
@@ -908,11 +936,6 @@ impl imperium_engine::TurnCheckpoints for SessionCheckpoints {
                     .to_string(),
             );
         }
-        let unwatched = self
-            .folders
-            .iter()
-            .filter(|folder| safe_git::toplevel(folder).is_none())
-            .count();
         let mut scan = imperium_engine::ChangeScan {
             unwatched,
             ..Default::default()
