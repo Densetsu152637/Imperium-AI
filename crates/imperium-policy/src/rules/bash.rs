@@ -688,8 +688,10 @@ mod hardening {
             .output()
             .is_ok_and(|out| out.status.success());
         if !available {
+            // Windows runners may have no working `bash` on PATH (System32's WSL launcher
+            // fails without a distribution); the test is required on Linux and macOS CI.
             assert!(
-                std::env::var_os("CI").is_none(),
+                cfg!(windows) || std::env::var_os("CI").is_none(),
                 "bash must be installed where CI is set: the differential test cannot be skipped"
             );
             eprintln!("bash is not installed: differential test skipped");
