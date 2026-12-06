@@ -126,14 +126,21 @@ pub fn find_browser() -> Option<PathBuf> {
 }
 
 /// The browser for a test that needs one: where it is installed; where it is not, a skip with a
-/// note, except on CI (the `CI` variable is set), where the runners have one and its absence
-/// means the test would otherwise pass without testing anything.
+/// note, except where a browser is required: `IMPERIUM_REQUIRE_BROWSER=1` (CI's Rust job sets
+/// it; its runners have Chrome installed) or the `CI` variable. There its absence fails the
+/// test, which would otherwise pass without testing anything (the real-browser proxy tests, an
+/// `off` context's own proxy among them).
 #[doc(hidden)]
 pub fn browser_for_tests() -> Option<PathBuf> {
     let found = find_browser();
     if found.is_none() {
-        if std::env::var_os("CI").is_some() {
-            panic!("no Chrome, Chromium, or Edge found on CI; the browser tests would not run");
+        let required = std::env::var("IMPERIUM_REQUIRE_BROWSER").as_deref() == Ok("1")
+            || std::env::var_os("CI").is_some();
+        if required {
+            panic!(
+                "no Chrome, Chromium, or Edge found where a browser is required \
+                 (IMPERIUM_REQUIRE_BROWSER or CI); the browser tests would not run"
+            );
         }
         eprintln!("no Chrome, Chromium, or Edge found; skipping");
     }
