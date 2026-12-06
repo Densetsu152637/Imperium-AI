@@ -194,6 +194,8 @@ pub(crate) fn apply_approvals(state: &DaemonState, listing: &mut ModListResult) 
         info.opt_in = !record.interactive || !intact;
         // Trust is for the content that was confirmed, and only for a mod that asks for it.
         info.trusted = info.main_context && record.trust_honoured() && intact;
+        // The hash `mods.load_trusted` is asked for, only while the files still have it.
+        info.sha256 = intact.then(|| record.sha256.to_ascii_lowercase());
     }
 }
 
@@ -456,6 +458,10 @@ pub(crate) async fn install(
     } else {
         None
     };
+    // What this run remembered for the id goes with the old approval: only a confirmation of
+    // this install lets a load skip the prompt, so a later record written into the file by
+    // another process never inherits an earlier one.
+    let generation = forget_load_confirmed(state, &id);
     // The approval is recorded before the folder appears, so no list ever shows the new files
     // without it.
     let before = approval(state, &id);
@@ -537,6 +543,165 @@ async fn confirm_trust(state: &DaemonState, id: &str, sha256: &str) -> Result<Tr
         .map_err(|error| not_granted(format!("the confirmation could not run: {error}")))?;
     crate::app_identity::presence::trust_verdict(answer).map_err(not_granted)?;
     Ok(TrustKind::Os)
+}
+
+/// Mods whose trust the user confirmed in this run of the daemon (at install, or at an earlier
+/// load), by data folder, id and lowercase content hash. A load of anything else raises the
+/// operating system's prompt first. Kept in memory only: a restarted daemon asks again. An
+/// entry lasts only as long as the install it was confirmed for (see
+/// [`forget_load_confirmed`]).
+struct LoadConfirmations {
+    confirmed: BTreeSet<(PathBuf, String, String)>,
+    /// By data folder and lowercase id: bumped by every forget, so a confirmation that was
+    /// pending while the mod was reinstalled or removed is not remembered for what replaced it.
+    generations: BTreeMap<(PathBuf, String), u64>,
+}
+
+static LOAD_CONFIRMED: Mutex<LoadConfirmations> = Mutex::new(LoadConfirmations {
+    confirmed: BTreeSet::new(),
+    generations: BTreeMap::new(),
+});
+
+fn confirmations() -> std::sync::MutexGuard<'static, LoadConfirmations> {
+    LOAD_CONFIRMED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn load_key(state: &DaemonState, id: &str, sha256: &str) -> (PathBuf, String, String) {
+    (
+        state.paths().data_dir().to_path_buf(),
+        id.to_string(),
+        sha256.to_ascii_lowercase(),
+    )
+}
+
+fn generation_key(state: &DaemonState, id: &str) -> (PathBuf, String) {
+    (
+        state.paths().data_dir().to_path_buf(),
+        id.to_ascii_lowercase(),
+    )
+}
+
+/// The current generation of mod `id`'s confirmations: capture it before a prompt, and pass it
+/// to [`remember_load_confirmed`] after.
+fn load_generation(state: &DaemonState, id: &str) -> u64 {
+    confirmations()
+        .generations
+        .get(&generation_key(state, id))
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Remembers that the user confirmed `id` at `sha256`, unless the mod was forgotten (reinstalled
+/// or removed) since `generation` was captured; answers whether it was remembered. The check and
+/// the insert hold one lock, so a forget cannot fall between them.
+fn remember_load_confirmed(state: &DaemonState, id: &str, sha256: &str, generation: u64) -> bool {
+    let mut confirmations = confirmations();
+    let current = confirmations
+        .generations
+        .get(&generation_key(state, id))
+        .copied()
+        .unwrap_or(0);
+    if current != generation {
+        return false;
+    }
+    confirmations.confirmed.insert(load_key(state, id, sha256));
+    true
+}
+
+/// Forgets every confirmation remembered in this run for mod `id` (any content) in this data
+/// folder, and bumps its generation so a confirmation still pending is not remembered either.
+/// Called whenever the mod's approval or folder is replaced or removed (an install or update, an
+/// uninstall, an undo of either, an agent's install), so the next load of that id raises the
+/// operating system's prompt unless that install itself was confirmed. The id is matched
+/// without regard to letter case, as folder names are on Windows and macOS. Answers the new
+/// generation.
+pub(crate) fn forget_load_confirmed(state: &DaemonState, id: &str) -> u64 {
+    let data_dir = state.paths().data_dir();
+    let mut confirmations = confirmations();
+    confirmations
+        .confirmed
+        .retain(|(dir, key, _)| !(dir.as_path() == data_dir && key.eq_ignore_ascii_case(id)));
+    let generation = confirmations
+        .generations
+        .entry(generation_key(state, id))
+        .or_insert(0);
+    *generation += 1;
+    *generation
+}
+
+fn load_confirmed(state: &DaemonState, id: &str, sha256: &str) -> bool {
+    confirmations()
+        .confirmed
+        .contains(&load_key(state, id, sha256))
+}
+
+/// `mods.load_trusted`: checks a trusted mod again at load and answers the entry module to run
+/// in the app's own window. Refused, with an error that starts with `trust was not granted`,
+/// unless all of these hold: the approval record trusts this content with a confirmation this
+/// build honours; `sha256` is that content; `<config>/mods/<id>` still holds a mod of that id
+/// that asks for the main window and hashes to it (the entry read in the same pass); and the
+/// operating system's prompt passes, which is raised unless this content was confirmed earlier
+/// in this run. The source answered is the bytes that were hashed, so a file changed after the
+/// check is not what loads.
+pub(crate) async fn load_trusted(
+    state: &DaemonState,
+    params: ModLoadTrustedParams,
+) -> Result<ModLoadTrustedResult, String> {
+    let refuse = |why: String| format!("{}: {why}", imperium_protocol::errors::TRUST_NOT_GRANTED);
+    let id = check_name(&params.id).map_err(refuse)?;
+    // Captured before the record is read: a reinstall or removal from here on is seen below.
+    let generation = load_generation(state, &id);
+    let record = match load_store(state) {
+        Some(mut store) => store.remove(&id),
+        None => return Err(refuse("the mod approvals cannot be read".into())),
+    }
+    .ok_or_else(|| refuse(format!("{id} has no approval record")))?;
+    if !record.trust_honoured() {
+        return Err(refuse(format!(
+            "{id} was not trusted, or not with a confirmation this build honours; install it \
+             again and confirm"
+        )));
+    }
+    if !record.sha256.eq_ignore_ascii_case(&params.sha256) {
+        return Err(refuse(format!(
+            "{} is not the content the user trusted for {id}",
+            params.sha256
+        )));
+    }
+    let dir = state.mods_dir().join(&id);
+    let info = crate::mods::load(&dir, false)
+        .map_err(|error| refuse(format!("{id} cannot be read: {error}")))?;
+    if info.id != id || !info.main_context {
+        return Err(refuse(format!(
+            "{} does not hold a mod {id} that asks for the app's window",
+            dir.display()
+        )));
+    }
+    let intact = digest_mod(&dir).is_ok_and(|digest| {
+        digest.hash.eq_ignore_ascii_case(&record.sha256) && matches_listing(&digest.kept, &info)
+    });
+    if !intact {
+        return Err(refuse(format!(
+            "the files of {id} changed since the user trusted them"
+        )));
+    }
+    let prompted = !load_confirmed(state, &id, &record.sha256);
+    if prompted {
+        confirm_trust(state, &id, &record.sha256).await?;
+        // The prompt can wait minutes; if the mod was reinstalled or removed meanwhile, what
+        // the user confirmed is no longer what is installed, so nothing is remembered or loaded.
+        if !remember_load_confirmed(state, &id, &record.sha256, generation) {
+            return Err(refuse(format!(
+                "{id} was reinstalled or removed while waiting for confirmation; try again"
+            )));
+        }
+    }
+    Ok(ModLoadTrustedResult {
+        id,
+        sha256: record.sha256.to_ascii_lowercase(),
+        source: info.source,
+        prompted,
+    })
 }
 
 /// SHA-256, as hex, of a folder's files: each one's path relative to the folder (with `/`),
