@@ -149,6 +149,20 @@ fn convert_one(rule: &PermissionRule, scope: Scope, out: &mut Conversion) {
     }
     match canonical_tool(tool) {
         Some(Canonical::Bash) => command(&source, pattern, out),
+        // `Read` also shows a file's contents: an allow that only listed or searched
+        // (`list_dir`, `glob`, `grep`) is held rather than widened to it.
+        Some(Canonical::Read) if source.kind == RuleKind::Allow && !reads_contents(tool) => {
+            let held = if patternless(pattern) {
+                "Read".to_string()
+            } else {
+                format!("Read({pattern})")
+            };
+            out.hold(
+                &source,
+                held,
+                "it allowed only listing or searching, and `Read` also shows file contents",
+            );
+        }
         Some(Canonical::Read) => path_tool(&source, "Read", pattern, out),
         Some(Canonical::Edit) => path_tool(&source, "Edit", pattern, out),
         Some(Canonical::WebFetch) => web_fetch(&source, pattern, out),
@@ -156,6 +170,12 @@ fn convert_one(rule: &PermissionRule, scope: Scope, out: &mut Conversion) {
         Some(Canonical::Agent) => with_argument(&source, "Agent", pattern, true, out),
         None => with_argument(&source, tool, pattern, !tool.starts_with("mcp__"), out),
     }
+}
+
+/// Whether a tool that `Read` names already showed file contents (`read_file`), unlike the
+/// tools that only list or search (`list_dir`, `glob`, `grep`).
+fn reads_contents(tool: &str) -> bool {
+    matches!(tool, "read_file" | "Read")
 }
 
 impl Conversion {
@@ -1142,6 +1162,21 @@ mod tests {
     }
 
     #[test]
+    fn an_allow_that_only_listed_or_searched_is_not_widened_to_read() {
+        let out = user(&[
+            rule("list_dir", "src/**", Allow),
+            rule("grep", "", Allow),
+            rule("glob", "docs/**", Allow),
+            rule("read_file", "src/**", Allow),
+            rule("list_dir", "/etc/**", Deny),
+        ]);
+        assert_eq!(out.allow, ["Read(src/**)"]);
+        assert_eq!(held(&out), ["Read(src/**)", "Read", "Read(docs/**)"]);
+        assert!(out.review[0].why.contains("file contents"));
+        assert_eq!(out.deny, ["Read(//etc/**)"]);
+    }
+
+    #[test]
     fn a_name_deny_matches_anywhere_and_a_name_or_file_allow_is_held() {
         let out = user(&[
             rule("read_file", "*.pem", Deny),
@@ -1365,6 +1400,11 @@ mod tests {
             rule("read_file", "a/b.txt", Deny),
             rule("write_file", "build/**", Deny),
             rule("edit_file", "/etc/**", Ask),
+            // Tools that only list or search: an allow is held, a deny still applies.
+            rule("list_dir", "src/**", Allow),
+            rule("glob", "docs/**", Allow),
+            rule("grep", "", Allow),
+            rule("list_dir", "/etc/**", Deny),
         ];
         let lines = [
             "rm",
@@ -1447,6 +1487,23 @@ mod tests {
                         }));
                     }
                 }
+                if old.action == Allow && matches!(old.tool.as_str(), "list_dir" | "glob" | "grep")
+                {
+                    assert!(
+                        !conversion.allow.iter().any(|text| text.starts_with("Read")),
+                        "{} became {:?}",
+                        describe(old),
+                        conversion.allow
+                    );
+                    assert!(
+                        conversion
+                            .review
+                            .iter()
+                            .any(|held| held.why.contains("listing or searching")),
+                        "{} was not held",
+                        describe(old)
+                    );
+                }
                 let new = RuleSet::new(parsed);
                 let kind = kind_of(old.action);
                 let one = std::slice::from_ref(old);
@@ -1479,9 +1536,21 @@ mod tests {
                     let relative = path.strip_prefix("/work/app/").map(str::to_string);
                     for (tool, path_tool) in [
                         ("read_file", PathTool::Read),
+                        ("list_dir", PathTool::Read),
+                        ("glob", PathTool::Read),
+                        ("grep", PathTool::Read),
                         ("write_file", PathTool::Edit),
                         ("edit_file", PathTool::Edit),
                     ] {
+                        // Accepted: an allow on `read_file` (contents) becomes `Read`, which
+                        // also lists and searches; `write_file` and `edit_file` are one `Edit`.
+                        let family = old.action == Allow
+                            && ((old.tool == "read_file" && tool != "read_file")
+                                || (old.tool == "write_file" && tool == "edit_file")
+                                || (old.tool == "edit_file" && tool == "write_file"));
+                        if family {
+                            continue;
+                        }
                         let target = Target::Path {
                             absolute: path.to_string(),
                             relative: relative.clone(),

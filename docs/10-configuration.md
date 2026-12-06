@@ -278,8 +278,11 @@ uses the older shape; the new lists are read, kept as written, and reported.
 local environment's own files, writes nothing, and prints:
 
 - each older rule as the rule string it converts to (`run_command` `cargo test` becomes
-  `Bash(cargo test *)`; `read_file` and `list_dir` become `Read`, `write_file` and `edit_file`
-  become `Edit`; an absolute path gains `//`). A deny or ask rule always matches at least what it
+  `Bash(cargo test *)`; `read_file`, `list_dir`, `glob` and `grep` become `Read`, `write_file`
+  and `edit_file` become `Edit`; an absolute path gains `//`). An allow on `list_dir`, `glob` or
+  `grep` is held, not converted, since `Read` also shows file contents; an allow on `read_file`
+  becomes `Read`, which also lists and searches, and one on `write_file` or `edit_file` covers
+  both. A deny or ask rule always matches at least what it
   matched before: a command pattern ends in a `*` that reaches the rest of the line (`rm -?f`
   becomes `Bash(rm -*f)` and `Bash(rm -*f *)`), a file name without `/` becomes `//**/name` (any
   folder, as before), and a tool `*` becomes both the path rules and the command rule;
@@ -303,6 +306,12 @@ local environment's own files, writes nothing, and prints:
 
 A deny or ask rule that cannot be written exactly is widened to the whole tool, never dropped; an
 allow rule that cannot be read with certainty is held, never guessed.
+
+Two differences come from how a command line is read rather than from the rules. The older rules
+never allowed a line with a redirect or a command substitution; the new allow rules can, and
+stopping a redirect into a file is `permissions.check_redirect_targets`' job. The older engine
+also split a line at `;`, `&` and `|` inside quotes, so a deny on `rm` caught
+`echo "a; rm x"`; the new reader keeps quoted text as one argument, which runs nothing.
 
 ## Initiative
 
