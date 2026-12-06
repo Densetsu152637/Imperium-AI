@@ -490,6 +490,26 @@ impl Processes {
         kill_all(self.stop_entries());
     }
 
+    /// Like [`Processes::stop_all`], but the kills have finished when it returns, for a caller
+    /// about to delete or move the folder the commands may be holding open. It blocks briefly
+    /// (the kill runs helper programs), so call it from a blocking context or accept the pause.
+    pub fn stop_all_now(&self) {
+        for killer in self.stop_entries() {
+            killer.kill();
+        }
+    }
+
+    /// The text of every command that is still running or left processes running, oldest
+    /// first, for telling the user what keeps a folder in use.
+    pub fn active_commands(&self) -> Vec<String> {
+        lock(&self.0)
+            .entries
+            .iter()
+            .filter(|entry| entry.active())
+            .map(|entry| entry.command.clone())
+            .collect()
+    }
+
     /// Like [`Processes::stop_all`], waiting up to `timeout` for the kills to finish (the
     /// daemon is shutting down).
     pub async fn stop_all_and_wait(&self, timeout: Duration) {
@@ -806,6 +826,19 @@ mod tests {
         for id in &ids {
             wait_for_output(&processes, id, ": stopped").await;
         }
+        assert_eq!(processes.running(), 0);
+    }
+
+    #[tokio::test]
+    async fn active_commands_lists_what_runs_and_stop_all_now_ends_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let processes = workspace.processes().clone();
+        assert!(processes.active_commands().is_empty());
+        processes.start(&workspace, slow_printer()).unwrap();
+        assert_eq!(processes.active_commands(), vec![slow_printer().to_string()]);
+        processes.stop_all_now();
+        assert!(processes.active_commands().is_empty());
         assert_eq!(processes.running(), 0);
     }
 

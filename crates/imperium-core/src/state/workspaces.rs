@@ -104,6 +104,22 @@ impl DaemonState {
             .collect()
     }
 
+    /// `session: command` for every background command still running in the given sessions.
+    fn background_commands(&self, affected: &[(String, SessionStatus)]) -> Vec<String> {
+        affected
+            .iter()
+            .filter_map(|(id, _)| self.session(id).map(|session| (id, session)))
+            .flat_map(|(id, session)| {
+                session
+                    .workspace()
+                    .processes()
+                    .active_commands()
+                    .into_iter()
+                    .map(move |command| format!("{id}: `{command}`"))
+            })
+            .collect()
+    }
+
     /// Moves the working folders to `target` (empty: the default) and makes it
     /// `workspaces.root`: the same as changing that setting.
     ///
@@ -163,6 +179,18 @@ impl DaemonState {
                      for them to finish or stop them, then move the folders",
                     busy.join(", ")
                 ));
+            }
+            // A background command an agent started may be running in a scratch folder, which
+            // keeps the folder from being moved (Windows) and would be cut off by the restart
+            // below: say which and leave them running.
+            if new != old {
+                let running = self.background_commands(&affected);
+                if !running.is_empty() {
+                    return Err(format!(
+                        "these sessions have background commands running: {}. Stop them (ask the agent, or stop the session), then move the folders",
+                        running.join("; ")
+                    ));
+                }
             }
             // Code mode: no worker starts from here until the new place is labelled (Windows);
             // dropped if the move fails.

@@ -276,7 +276,9 @@ impl DaemonState {
         }
         meta["pull_request_url"] = summary.pull_request_url.clone().into();
         write_meta(&path, &meta.to_string())?;
-        session.stop_processes();
+        // Finished before the scratch folder is deleted below: a command still running in it
+        // would keep the folder from being removed.
+        session.stop_processes_now();
         // Dropping the daemon's handle stops the session once its current step ends.
         self.sessions
             .lock()
