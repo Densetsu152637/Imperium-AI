@@ -667,6 +667,17 @@ impl DaemonState {
             result.nothing_to_sync = Some(nothing.into());
             return Ok(result);
         };
+        // The files the merge was worked out from must be HEAD's: an edit made since the
+        // uncommitted check above would otherwise be merged.
+        let edited = plan.uncommitted()?;
+        if !edited.is_empty() {
+            return Err(format!(
+                "the worktree changed while the sync was worked out ({} not as committed); \
+                 commit them first, since only a worktree whose work is committed is brought up \
+                 to date",
+                edited.join(", ")
+            ));
+        }
         if params.dry_run {
             return Ok(result);
         }

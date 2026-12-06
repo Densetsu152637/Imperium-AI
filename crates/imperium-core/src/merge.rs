@@ -132,6 +132,62 @@ pub(crate) fn uncommitted(top: &Path) -> Result<Vec<String>, String> {
     Ok(status_paths(&out))
 }
 
+/// The paths where the snapshot `files` of the working tree at `top` is not what its HEAD
+/// commits: a file added, removed, or with other content. Content is compared as git would
+/// commit it: a file whose bytes differ from HEAD's blob only by the repository's own
+/// conversions (line endings) is the same when the file on disk is still the bytes the
+/// snapshot took and git, applying those conversions, hashes it to HEAD's blob. Empty when the
+/// snapshot is HEAD's state, so only committed work is merged.
+pub(crate) fn differs_from_head(top: &Path, files: &Files) -> Result<Vec<String>, String> {
+    let head = checkpoints::commit_files(top, "HEAD")?;
+    let mut differ: Vec<String> = Vec::new();
+    let mut convert: Vec<(&String, &str, &str)> = Vec::new();
+    let paths: BTreeSet<&String> = head.keys().chain(files.keys()).collect();
+    for path in paths {
+        match (head.get(path), files.get(path)) {
+            (Some(committed), Some(taken)) if committed.sha == taken.sha => {}
+            (Some(committed), Some(taken)) => {
+                convert.push((path, committed.sha.as_str(), taken.sha.as_str()))
+            }
+            _ => differ.push(path.clone()),
+        }
+    }
+    for batch in convert.chunks(256) {
+        let mut input = Vec::new();
+        for (path, ..) in batch {
+            input.extend_from_slice(path.as_bytes());
+            input.push(b'\n');
+        }
+        let hash = |filters: bool| -> Result<Vec<String>, String> {
+            let mut git = command(top);
+            git.arg("hash-object");
+            if !filters {
+                git.arg("--no-filters");
+            }
+            let out = safe_git::run_with_input(git.arg("--stdin-paths"), input.clone())?;
+            let shas: Vec<String> = String::from_utf8_lossy(&out)
+                .lines()
+                .map(str::to_string)
+                .collect();
+            if shas.len() == batch.len() {
+                Ok(shas)
+            } else {
+                Err("git hash-object returned the wrong number of ids".into())
+            }
+        };
+        let (raw, committed) = (hash(false)?, hash(true)?);
+        for ((path, head_sha, taken_sha), (raw, converted)) in
+            batch.iter().zip(raw.iter().zip(&committed))
+        {
+            if raw != taken_sha || converted != head_sha {
+                differ.push((*path).clone());
+            }
+        }
+    }
+    differ.sort();
+    Ok(differ)
+}
+
 /// The paths of `git status --porcelain=v1 -z --no-renames` output (`XY path`, NUL-separated).
 fn status_paths(out: &[u8]) -> Vec<String> {
     let paths: BTreeSet<String> = out

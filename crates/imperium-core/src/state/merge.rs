@@ -45,6 +45,14 @@ pub(super) struct Plan {
     tree: String,
 }
 
+impl Plan {
+    /// The paths where the files the merge was worked out from are not the worktree's HEAD
+    /// ([`merge::differs_from_head`]).
+    pub(super) fn uncommitted(&self) -> Result<Vec<String>, String> {
+        merge::differs_from_head(&self.top, &self.ours)
+    }
+}
+
 impl DaemonState {
     /// `session.merge`.
     pub(crate) fn merge_branch(
@@ -303,6 +311,13 @@ impl DaemonState {
         // Only the branch's commits are merged: work left uncommitted, or inside a checked-out
         // submodule, would silently be left out.
         let root = Path::new(&writer.root);
+        if crate::worktrees::has_populated_submodule(root) {
+            return Err(
+                "the writer's worktree has a checked-out submodule, whose changes merging its \
+                 branch would leave out; merge it by hand with git"
+                    .into(),
+            );
+        }
         let dirty = merge::uncommitted(root)?;
         if !dirty.is_empty() {
             return Err(format!(
@@ -310,13 +325,6 @@ impl DaemonState {
                  would leave out; commit or discard them first",
                 dirty.join(", ")
             ));
-        }
-        if crate::worktrees::has_populated_submodule(root) {
-            return Err(
-                "the writer's worktree has a checked-out submodule, whose changes merging its \
-                 branch would leave out; merge it by hand with git"
-                    .into(),
-            );
         }
         merge::require_git(&top)?;
         // Refused before a dry run answers too, so a merge that would be refused is not offered.

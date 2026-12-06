@@ -527,6 +527,40 @@ async fn a_writers_conflicting_or_unfinished_work_is_not_merged() {
 }
 
 #[tokio::test]
+async fn a_writers_worktree_with_a_checked_out_submodule_is_not_merged() {
+    let mut world = world("").await;
+    let repo = world.repo.path().to_path_buf();
+    let writer_tree = world.writer("t1", &[("w.txt", "new\n")]);
+    // A gitlink is all `git ls-files` needs to list a submodule; a folder with files in it is a
+    // checked-out one, whose changes merging the branch would leave out.
+    let head = git(&writer_tree, &["rev-parse", "HEAD"]);
+    git(
+        &writer_tree,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head},sub"),
+        ],
+    );
+    git(&writer_tree, &["commit", "-q", "-m", "sub"]);
+    std::fs::create_dir_all(writer_tree.join("sub")).unwrap();
+    std::fs::write(writer_tree.join("sub").join("x.txt"), "x\n").unwrap();
+
+    for dry_run in [true, false] {
+        let refused = world
+            .rows(
+                "worktrees.merge",
+                json!({"path": writer_tree, "dry_run": dry_run}),
+            )
+            .await
+            .unwrap_err();
+        assert!(refused.contains("submodule"), "{refused}");
+    }
+    assert!(!repo.join("w.txt").exists(), "nothing was merged");
+}
+
+#[tokio::test]
 async fn on_merge_removes_a_merged_writers_worktree_and_keeps_its_branch() {
     let mut world = world("[worktrees]\ncleanup = \"on-merge\"\n").await;
     let repo = world.repo.path().to_path_buf();
