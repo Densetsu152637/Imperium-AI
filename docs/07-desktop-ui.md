@@ -461,8 +461,7 @@ has no code that names `plugins.approve` or `plugins.approval_challenge` (a test
   name: the app lists it from the daemon's `plugins.list` and asks `plugins.inspect_folder`, and only
   *approve* is accepted for it (the folder is the content, so there is nothing to install or update).
 - **Environment.** At start the app reads its own environment. If it sets any `WEBVIEW2_*`,
-  `DYLD_*`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `WEBKIT_INSPECTOR_SERVER` or
-  `WEBKIT_INSPECTOR_HTTP_SERVER` (the daemon's own list,
+  `DYLD_*`, `LD_PRELOAD`, `LD_LIBRARY_PATH` or `LD_AUDIT` (the daemon's own list,
   `imperium_ipc::refused_variable`, the same function the daemon uses on a peer), `plugin_approve`
   answers `approved: false` with the variable's name and sends nothing. The daemon reads no peer
   environment on Windows, so this is the check there.
@@ -510,8 +509,10 @@ socket with a token any mod's page could also open, so the app's native side
 - **Connection.** One, opened on first use over the daemon's local socket (never loopback TCP; with
   no local socket the commands say so) and opened again after a daemon restart. It takes no lease:
   the app's own already holds the daemon. The start-up environment check of
-  [Plugin approval](#plugin-approval-implemented) applies. The relay logs terminal ids and sizes,
-  never bytes.
+  [Plugin approval](#plugin-approval-implemented) applies, and the relay also refuses `WEBKIT_INSPECTOR_SERVER` and
+  `WEBKIT_INSPECTOR_HTTP_SERVER` (WebKitGTK's remote inspector, which would let another process drive
+  the window that types into terminals) on its own, not through the shared list; `GTK_MODULES` is not
+  refused. The relay logs terminal ids and sizes, never bytes.
 - **Main-context mods.** A trusted mod that runs in the app's own window could type into a terminal,
   so the relay calls `mods.list` on its own connection and refuses while any installed mod has
   `main_context` and `trusted` and is not `modified`, deciding from that install state alone and

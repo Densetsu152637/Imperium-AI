@@ -199,6 +199,21 @@ impl Link for SocketLink {
     }
 }
 
+/// The first of WebKitGTK's remote-inspector variables in `names`. They would let another
+/// process drive the window that types into terminals, so the relay refuses them on top of the
+/// shared list (`Guard`); the shared list leaves them alone, as the plugin approval does.
+fn inspector_variable<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    names
+        .into_iter()
+        .find(|name| {
+            matches!(
+                *name,
+                "WEBKIT_INSPECTOR_SERVER" | "WEBKIT_INSPECTOR_HTTP_SERVER"
+            )
+        })
+        .map(str::to_string)
+}
+
 /// Whether `url` is the app's own page: the app's protocol, or the dev server's in a debug build.
 fn own_origin(url: &tauri::Url) -> bool {
     let address = (url.scheme(), url.host_str(), url.port());
@@ -475,6 +490,8 @@ struct Inner {
     /// Why terminals are refused until the app restarts, once a main-context mod was seen.
     latched: Mutex<Option<String>>,
     last_clear: Mutex<Option<Instant>>,
+    /// The remote-inspector variable the app was started with, if any (see [`inspector_variable`]).
+    inspector: Option<String>,
 }
 
 /// The relay, managed by the app: one per process, so a latched refusal lasts until it restarts.
@@ -483,16 +500,30 @@ pub struct Relay(Arc<Inner>);
 
 impl Relay {
     pub fn new() -> Self {
-        Self::with(
+        let names: Vec<String> = std::env::vars_os()
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        Self::with_environment(
             Arc::new(Local),
             Timing {
                 mods_every: MODS_EVERY,
             },
+            names.iter().map(String::as_str),
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn with(connector: Arc<dyn Connector>, timing: Timing) -> Self {
+        Self::with_environment(connector, timing, [])
+    }
+
+    pub(crate) fn with_environment<'a>(
+        connector: Arc<dyn Connector>,
+        timing: Timing,
+        environment: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
         Relay(Arc::new(Inner {
+            inspector: inspector_variable(environment),
             connector,
             timing,
             connection: tokio::sync::Mutex::new(None),
@@ -523,6 +554,11 @@ impl Relay {
             return Err(format!(
                 "{variable} is set in this app's environment, which could change what the app \
                  loads: start Imperium without it. Terminals are off."
+            ));
+        }
+        if let Some(variable) = &self.0.inspector {
+            return Err(format!(
+                "{variable} is set in this app's environment, which lets another process drive                  the window that types into terminals: start Imperium without it. Terminals are off."
             ));
         }
         self.0.refusal()?;
@@ -1463,12 +1499,36 @@ mod tests {
                     .contains("own windows")
             );
         }
-        let refused = Guard::from_names(["WEBKIT_INSPECTOR_SERVER"]);
+        // Each remote-inspector variable refuses the relay alone; GTK_MODULES does not.
+        for variable in ["WEBKIT_INSPECTOR_SERVER", "WEBKIT_INSPECTOR_HTTP_SERVER"] {
+            let refusing = Relay::with_environment(
+                Arc::new(fake()),
+                Timing {
+                    mods_every: MODS_EVERY,
+                },
+                ["PATH", variable],
+            );
+            let error = refusing
+                .gate("main", Some(&page()), &none(), &guard, URL)
+                .unwrap_err();
+            assert!(error.contains(variable), "{variable}: {error}");
+        }
+        let fine = Relay::with_environment(
+            Arc::new(fake()),
+            Timing {
+                mods_every: MODS_EVERY,
+            },
+            ["GTK_MODULES", "PATH"],
+        );
         assert!(
-            relay
-                .gate("main", Some(&page()), &none(), &refused, URL)
-                .unwrap_err()
-                .contains("WEBKIT_INSPECTOR_SERVER")
+            fine.gate("main", Some(&page()), &none(), &guard, URL)
+                .is_ok()
+        );
+        // The shared list is not widened: the inspector variables alone do not refuse it.
+        assert!(
+            Guard::from_names(["WEBKIT_INSPECTOR_SERVER"])
+                .refused()
+                .is_none()
         );
     }
 
