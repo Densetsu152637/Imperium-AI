@@ -540,7 +540,6 @@ mode = "per-session"
 location = "data"
 
 [policy]
-pack = "builtin:imperium-doctrine"
 personality = "marcus_aurelius"   # the default; "none" turns personalities off
 
 [telemetry]
