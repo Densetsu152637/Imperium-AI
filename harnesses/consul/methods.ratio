@@ -257,17 +257,35 @@ fn plain(s: Untrusted<Str>) -> Untrusted<Str> {
   re.replace(r"\$", squash(s), "")
 }
 
+/// Whether the text ends in a `-` or `*` list bullet that starts a new item: the bullet is alone
+/// on its line, and the last non-blank line before it is absent, ends in `:` or is a bullet line.
+/// Otherwise the operator continues the sum on the line before.
+fn bullet_start(before: Untrusted<Str>) -> Bool {
+  let bullet = r"(?:^|\n)[ \t]*[-*][ \t]*$"
+  if not re.is_match(bullet, before) {
+    return false
+  }
+  let head = re.replace(r"\s+$", re.replace(bullet, before, ""), "")
+  if text.is_empty(head) {
+    return true
+  }
+  let last = text.trim(re.find(r"[^\n]*$", head).map(|m| m.text).unwrap_or(""))
+  text.ends_with(last, ":") or re.is_match(r"^[-*]\s", last)
+}
+
 /// The arithmetic claims in the artifact, found by Ratio alone. A match is a whole claim only when
 /// nothing joins it to more arithmetic: the regex has no look-around, so the text around each match
 /// is inspected. A match is dropped when an operator comes before it (the middle of a chain such
-/// as `900 - 500 - 100 = 300`; a list bullet is not an operator), when a digit, letter or `.`
-/// touches it (`1e3 - 1 = 999`), or when more number or another operator follows its result.
+/// as `900 - 500 - 100 = 300`; a `-` or `*` list bullet is not an operator, but only when the
+/// line before it is absent, ends in `:` or is a bullet itself, else the line continues the sum), when a digit, letter or `.`
+/// touches it (`1e3 - 1 = 999`), or when more number or another operator follows its result (so a claim with an operator after
+/// its result is not rechecked).
 fn claims_in(artifact: Untrusted<Str>) -> [Parts] {
   var out: [Parts] = []
   for m in re.find_all(ARITHMETIC_CLAIM, artifact) {
     let before = text.slice(artifact, 0, m.start)
     let after = text.slice(artifact, m.end, m.end + 8)
-    let chained = re.is_match(r"[-+*/×÷−]\s*$", before) and not re.is_match(r"(?:^|\n)[ \t]*[-*+][ \t]*$", before)
+    let chained = re.is_match(r"[-+*/×÷−]\s*$", before) and not bullet_start(before)
     let joined = re.is_match(r"[0-9A-Za-z.]$", before) or re.is_match(r"^(?:[0-9]|[.,][0-9]|[ \t]*[-+*/×÷−])", after)
     if not chained and not joined {
       if let c = re.captures(ARITHMETIC_CLAIM, m.text) {
@@ -652,4 +670,12 @@ test "claims_in reads no part of a chain or of a number as a claim and keeps uns
   let bullet = claims_in("Notes:\n- 900 ms - 500 ms = 400 ms\n- next")
   assert_eq(list.len(bullet), 1)
   assert_eq(bullet[0].claimed, "400")
+}
+
+test "a bullet starts a new item only after a heading line or another bullet" {
+  assert_eq(list.len(claims_in("900\n- 500 - 100 = 300")), 0)
+  assert_eq(list.len(claims_in("2 × 3\n+ 4 = 10")), 0)
+  assert_eq(list.len(claims_in("Totals:\n- 900 - 500 = 400")), 1)
+  assert_eq(list.len(claims_in("- 900 - 500 = 400\n- 800 - 300 = 500")), 2)
+  assert_eq(list.len(claims_in("Résumé − 1: 900 - 500 = 400 ms")), 1)
 }
