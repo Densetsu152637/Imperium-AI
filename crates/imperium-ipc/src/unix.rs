@@ -165,19 +165,27 @@ fn open_folder(folder: &Path) -> io::Result<std::fs::File> {
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(folder)
-        .map_err(|error| match error.raw_os_error() {
-            Some(code) if code == libc::ELOOP || code == libc::EMLINK => io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "the socket folder {} is a symbolic link; use the real folder",
-                    folder.display()
+        .map_err(|error| {
+            // Opening a link with `O_NOFOLLOW|O_DIRECTORY` fails with ENOTDIR on Linux and ELOOP
+            // elsewhere, so what the path is decides the message, not the code.
+            let is_link = std::fs::symlink_metadata(folder)
+                .is_ok_and(|metadata| metadata.file_type().is_symlink());
+            if is_link {
+                return io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "the socket folder {} is a symbolic link; use the real folder",
+                        folder.display()
+                    ),
+                );
+            }
+            match error.raw_os_error() {
+                Some(code) if code == libc::ENOTDIR => io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("the socket folder {} is not a folder", folder.display()),
                 ),
-            ),
-            Some(code) if code == libc::ENOTDIR => io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("the socket folder {} is not a folder", folder.display()),
-            ),
-            _ => error,
+                _ => error,
+            }
         })
 }
 
@@ -320,8 +328,8 @@ mod tests {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
-    #[test]
-    fn a_chosen_folder_is_created_private_and_used_again_when_it_exists() {
+    #[tokio::test]
+    async fn a_chosen_folder_is_created_private_and_used_again_when_it_exists() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("run");
 
@@ -407,8 +415,8 @@ mod tests {
         assert!(!elsewhere.join(SOCKET).exists());
     }
 
-    #[test]
-    fn a_folder_swapped_after_the_bind_is_caught_by_verify_folder() {
+    #[tokio::test]
+    async fn a_folder_swapped_after_the_bind_is_caught_by_verify_folder() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("run");
         let listener = Listener::bind_in(&folder).unwrap();
