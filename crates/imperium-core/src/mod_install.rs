@@ -374,6 +374,7 @@ pub(crate) async fn install(
     let mods_dir = ExtensionKind::Mod.dir(&config_dir);
     let dest = mods_dir.join(&id);
     let previous = installed(state, &id);
+    let existed = dest.exists();
     // Something at the destination that is not this mod is never written over or merged into.
     if dest.exists() && previous.is_none() {
         return Err(format!(
@@ -432,7 +433,15 @@ pub(crate) async fn install(
     // Last check before anything is recorded, so the user never answers an OS prompt for a
     // request that then errors. It names the staged mod, and what is installed is that copy.
     let confirmed = if params.trusted {
-        Some(confirm_trust(state, &id, &staged.sha256).await?)
+        let confirmed = confirm_trust(state, &id, &staged.sha256).await?;
+        // The prompt can wait minutes; another install of this id may have happened meanwhile,
+        // and moving the staged copy would merge into it. Nothing is recorded or moved then.
+        if installed(state, &id) != previous || dest.exists() != existed {
+            return Err(format!(
+                "another install of {id} happened while waiting for confirmation; try again"
+            ));
+        }
+        Some(confirmed)
     } else {
         None
     };
@@ -1156,6 +1165,8 @@ mod tests {
     struct Stub {
         answer: imperium_ipc::Presence,
         asked: Mutex<Vec<(String, String)>>,
+        /// Runs while the stub "prompts", as another caller would.
+        meanwhile: Option<Box<dyn Fn() + Send + Sync>>,
     }
 
     impl Stub {
@@ -1163,6 +1174,7 @@ mod tests {
             Arc::new(Self {
                 answer,
                 asked: Mutex::default(),
+                meanwhile: None,
             })
         }
     }
@@ -1177,6 +1189,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((id.to_string(), content.to_string()));
+            if let Some(meanwhile) = &self.meanwhile {
+                meanwhile();
+            }
             self.answer.clone()
         }
     }
@@ -1236,6 +1251,40 @@ mod tests {
             Some(TrustKind::Os)
         );
         assert!(listed(&state).mods[0].trusted);
+    }
+
+    #[tokio::test]
+    async fn an_install_of_the_same_id_during_the_prompt_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let state = state(home.path());
+        let other = state.mods_dir().join("demo");
+        let writer = other.clone();
+        state.set_trust_presence(Arc::new(Stub {
+            answer: imperium_ipc::Presence::Passed,
+            asked: Mutex::default(),
+            meanwhile: Some(Box::new(move || {
+                std::fs::create_dir_all(&writer).unwrap();
+                std::fs::write(writer.join("index.js"), "export default 'other';").unwrap();
+            })),
+        }));
+        write_main_context_mod(source.path(), "1.0.0", "export default 1;");
+        let preview = inspect(&state, inspect_params(source.path()))
+            .await
+            .unwrap();
+        let mut yes = install_params(&preview, source.path(), false);
+        yes.trusted = true;
+        let error = install(&state, yes).await.unwrap_err();
+        assert!(
+            error.contains("another install of demo happened while waiting"),
+            "{error}"
+        );
+        assert!(approval(&state, "demo").is_none());
+        assert_eq!(
+            std::fs::read_to_string(other.join("index.js")).unwrap(),
+            "export default 'other';"
+        );
+        assert!(!other.join("mod.json").exists());
     }
 
     #[tokio::test]
