@@ -1,0 +1,38 @@
+/* Contextual first-use tips: a small note in the corner that never blocks the workspace. */
+.first-use-tip {
+  position: fixed;
+  right: var(--sp-4);
+  bottom: var(--sp-4);
+  z-index: var(--z-popover);
+  width: min(320px, calc(100vw - 2 * var(--sp-4)));
+  box-shadow: var(--elev-2);
+  color: var(--text);
+}
+
+.first-use-tip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+
+.first-use-tip p {
+  margin: var(--sp-2) 0;
+  font-size: var(--fs-md);
+  line-height: 1.45;
+}
+
+.first-use-tip-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--sp-1);
+  background: transparent;
+  border: 0;
+  color: inherit;
+}
+
+.first-use-tip-hint {
+  font-size: var(--fs-sm);
+  color: var(--text-muted);
+}

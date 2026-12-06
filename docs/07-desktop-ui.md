@@ -1037,6 +1037,16 @@ title at `--fs-lg`; the highlight is a `--radius` ring in `--focus` and the dimm
 Sequencing, skipping missing targets, the persisted outcome, and card placement are pure functions
 tested in `test/tourSteps.test.ts`.
 
+**Contextual first-use tips.** The first time a feature is on screen (the composer, the Approvals,
+Review, Agents, Browser or Preview panel), a small note appears in the bottom-right corner and says
+what it is for. Each tip shows once: it is recorded in the app setting `tipsSeen` as it appears and
+kept by *Reset app settings*, like the tour. A tip waits until its feature has been on screen for
+a moment, steps aside while a dialog is open, and does not show during the tour or in a panel
+window. It never takes focus or blocks input; it is a polite live region (`role="status"`), has a
+Dismiss button reachable with Tab, and Esc dismisses it when focus is in the tip or on nothing, so
+Esc in the composer or a menu keeps its own meaning. Tips are declarative (`FIRST_USE_TIPS` in
+`src/tour/tips.ts`, drawn by `src/tour/FirstUseTips.tsx`) and tested in `test/tips.test.ts`.
+
 ## Accessibility (implemented)
 
 - **Keyboard:** every control is reachable with Tab and works with Enter, Space, arrows and Esc
