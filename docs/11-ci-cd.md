@@ -22,10 +22,19 @@ updates.
 Jobs run only when the code they check exists (detected by `scripts/ci/detect.sh`), and the
 always-running `CI gate` job fails if any job failed, so it can be the single required check.
 
-**Documentation-only changes skip the build and test jobs.** `detect.sh` lists the paths a pull
-request or merge group changes against its base (the same comparison the presence check uses) and
-sets `code=false` when every one is under `docs/`, is a Markdown file in the repository root, is a
-`LICENSE*` file in the root, or is under `.github/ISSUE_TEMPLATE/`. Then `rust`, `deny`,
+**Documentation-only changes on a green base skip the build and test jobs.** `detect.sh` lists
+the paths a pull request or merge group changes against its base (the same comparison the presence
+check uses) and sets `docs_only=true` when every one is under `docs/`, is a Markdown file in the
+repository root other than `AGENTS.md` and `CLAUDE.md` (Imperium reads those as project notes), is
+a `LICENSE*` file in the root, or is under `.github/ISSUE_TEMPLATE/`. It then asks
+`scripts/ci/base-green.sh` whether the commit the change branched from (the merge base of the base
+branch and the head, from GitHub's compare API) passed CI: `base_green=true` only when that commit
+has a successful `CI gate` check run, every check run on it completed as success, skipped or
+neutral, and its commit statuses, if any, are success. The job reads these with the default token
+and `checks: read` and `statuses: read`. A run still in progress, a cancelled or failed one, no
+runs at all and any API error give `base_green=false`. Only `docs_only=true` with
+`base_green=true` sets `code=false`; any other docs-only change runs the full checks.
+Then `rust`, `deny`,
 `script-worker`, `limits`, `limits-dbus`, `web`, `python`, `python-cas`, `harnesses` and `presence-e2e` do not run; `docs`,
 `workflows`, `source branch` and the `CI gate` always do. Other Markdown is code, not
 documentation: `policy/` is compiled into crates (`include_str!`), `crates/*/schemas/prompts/` is

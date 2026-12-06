@@ -17,6 +17,12 @@ jobs:
   detect:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # checks and statuses: base-green.sh reads the CI result of the commit a docs-only change
+    # branched from (read only).
+    permissions:
+      contents: read
+      checks: read
+      statuses: read
     outputs:
       rust: ${{ steps.detect.outputs.rust }}
       web: ${{ steps.detect.outputs.web }}
@@ -24,6 +30,9 @@ jobs:
       python_cas: ${{ steps.detect.outputs.python_cas }}
       presence: ${{ steps.detect.outputs.presence }}
       harnesses: ${{ steps.detect.outputs.harnesses }}
+      docs_only: ${{ steps.detect.outputs.docs_only }}
+      base_green: ${{ steps.detect.outputs.base_green }}
+      # false only for a docs-only change whose base passed CI; the build and test jobs gate on it.
       code: ${{ steps.detect.outputs.code }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -36,6 +45,9 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+          GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci/detect.sh
 
   docs:

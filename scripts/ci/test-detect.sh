@@ -6,7 +6,46 @@ set -euo pipefail
 
 detect="$(cd "$(dirname "$0")" && pwd)/detect.sh"
 repo="$(mktemp -d)"
-trap 'rm -rf "$repo"' EXIT
+stub="$(mktemp -d)"
+trap 'rm -rf "$repo" "$stub"' EXIT
+
+# A stand-in for gh, for base-green.sh: STUB_BASE says how the merge base's CI went. Green unless a
+# test says otherwise.
+cat > "$stub/gh" <<'STUB'
+#!/usr/bin/env bash
+if [ "${STUB_BASE:-green}" = api-error ]; then exit 1; fi
+case "$*" in
+  *"/compare/"*) echo 1111111111111111111111111111111111111111 ;;
+  *"/check-runs"*)
+    case "${STUB_BASE:-green}" in
+      green | status-failed) printf 'rust	completed	success
+web	completed	skipped
+CI gate	completed	success
+' ;;
+      red) printf 'rust	completed	failure
+CI gate	completed	failure
+' ;;
+      other-red) printf 'build	completed	cancelled
+CI gate	completed	success
+' ;;
+      pending) printf 'rust	in_progress	null
+CI gate	queued	null
+' ;;
+      nogate) printf 'docs	completed	success
+' ;;
+      none) ;;
+    esac
+    ;;
+  *"/status"*)
+    if [ "${STUB_BASE:-green}" = status-failed ]; then echo "1 failure"; else echo "0 pending"; fi
+    ;;
+  *) exit 1 ;;
+esac
+STUB
+chmod +x "$stub/gh"
+export GH="$stub/gh" GITHUB_REPOSITORY=owner/repo
+export BASE_SHA=2222222222222222222222222222222222222222 HEAD_SHA=3333333333333333333333333333333333333333
+
 cd "$repo"
 git init -q
 git config user.email ci@example.invalid
@@ -110,6 +149,15 @@ changes "a crate readme" true pull_request crates/imperium-core/README.md
 changes "a non-ASCII path git quotes" true pull_request "docs/café.md"
 changes "a workflow notes file is not an issue template" true pull_request .github/workflows/notes.txt
 changes "a text file at the top" true pull_request notes.txt
+changes "a root AGENTS.md, read as project notes" true pull_request AGENTS.md
+changes "a root CLAUDE.md, read as project notes" true pull_request CLAUDE.md
+# A docs-only change skips only when the commit it branched from passed CI.
+for base_ci in red other-red pending nogate none status-failed api-error; do
+  STUB_BASE="$base_ci" changes "docs only on a base whose CI is $base_ci" true pull_request docs/a.md
+done
+STUB_BASE=green changes "docs only on a green base" false pull_request docs/a.md
+BASE_SHA="" changes "docs only with no base commit for the API" true pull_request docs/a.md
+GITHUB_REPOSITORY="" changes "docs only with no repository for the API" true pull_request docs/a.md
 expect "docs only with an unreadable base" true "$(code deadbeefdeadbeefdeadbeefdeadbeefdeadbeef pull_request)"
 expect "docs only with no base" true "$(code "" pull_request)"
 expect "an empty diff" true "$(code "$(git rev-parse HEAD)" pull_request)"
