@@ -38,11 +38,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # detect.sh's change detection, tested on a scratch repository (a rename of a watched file),
-      # and the CI gate's verdict on hand-made results.
+      # detect.sh's change detection and its bootstrap, tested on scratch repositories, and the CI
+      # gate's verdict on hand-made results.
       - name: Test the change detection and the gate
         run: |
           bash scripts/ci/test-detect.sh
+          bash scripts/ci/test-detect-bootstrap.sh
           bash scripts/ci/test-gate.sh
       - id: detect
         env:
@@ -52,23 +53,10 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
           BASE_REF: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}
           GH_TOKEN: ${{ github.token }}
-        # A pull request or merge group is classified by the base commit's detect.sh and
-        # base-green.sh, so a change cannot rewrite its own classification. A base without
-        # base-green.sh predates the fast path: the change's own detect.sh then runs without a base
-        # commit for the API, which gives code=true (the full checks).
-        run: |
-          if [ "$EVENT_NAME" = pull_request ] || [ "$EVENT_NAME" = merge_group ]; then
-            dir="$RUNNER_TEMP/base-ci"
-            mkdir -p "$dir"
-            if { git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null || git fetch -q --no-tags --depth=1 origin "$BASE_SHA"; } &&
-              git show "$BASE_SHA:scripts/ci/detect.sh" > "$dir/detect.sh" &&
-              git show "$BASE_SHA:scripts/ci/base-green.sh" > "$dir/base-green.sh"; then
-              exec bash "$dir/detect.sh"
-            fi
-            echo "The base commit has no base-green.sh: classifying for the full checks." >&2
-            BASE_SHA='' exec bash scripts/ci/detect.sh
-          fi
-          exec bash scripts/ci/detect.sh
+        # On a pull request or merge group the change's own detect.sh reports what exists and the
+        # presence answer, and the base commit's detect.sh and base-green.sh decide code, docs_only
+        # and base_green, so a change cannot rewrite its own classification (detect-bootstrap.sh).
+        run: bash scripts/ci/detect-bootstrap.sh
 
   docs:
     runs-on: ubuntu-latest

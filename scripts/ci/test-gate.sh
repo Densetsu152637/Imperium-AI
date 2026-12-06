@@ -65,3 +65,29 @@ expect "an unknown job skipped off the fast path" fail true false false success 
 expect "an unknown job skipped on the fast path" pass false true true skipped extra=skipped
 expect "an unknown job failed on the fast path" fail false true true skipped extra=failure
 expect "an unknown job passed" pass true false false success extra=success
+
+# gate.sh's list of build and test jobs matches ci.yml: every job whose `if:` asks for
+# needs.detect.outputs.code == 'true' is listed, with the other detect output its `if:` asks for.
+# A pull request that adds such a job without listing it fails here, by name.
+ci="$(cd "$(dirname "$0")/../.." && pwd)/.github/workflows/ci.yml"
+from_ci="$(awk '
+  /^jobs:/ { in_jobs = 1; next }
+  in_jobs && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { job = $1; sub(/:$/, "", job); next }
+  in_jobs && /^    if:/ && /needs\.detect\.outputs\.code == .true./ {
+    line = $0; outputs = ""
+    while (match(line, /needs\.detect\.outputs\.[a-z_]+ == .true./)) {
+      name = substr(line, RSTART + 21, RLENGTH - 21)
+      sub(/ == .true.$/, "", name)
+      if (name != "code") outputs = outputs (outputs == "" ? "" : ",") name
+      line = substr(line, RSTART + RLENGTH)
+    }
+    print job ":" outputs
+  }' "$ci" | sort)"
+# The heavy= assignment (and the known= line after it) in gate.sh, which are plain strings.
+from_gate="$(bash -c 'eval "$(sed -n "/^heavy=/,/^known=/p" "$1")"; printf "%s\n" $heavy' _ "$gate" | sort)"
+if [ -z "$from_ci" ] || [ "$from_ci" != "$from_gate" ]; then
+  echo "FAILED: gate.sh's heavy list and ci.yml's build and test jobs differ (< ci.yml, > gate.sh):" >&2
+  diff <(printf '%s\n' "$from_ci") <(printf '%s\n' "$from_gate") >&2 || true
+  exit 1
+fi
+echo "ok: gate.sh lists every build and test job of ci.yml: $(tr '\n' ' ' <<< "$from_ci")"

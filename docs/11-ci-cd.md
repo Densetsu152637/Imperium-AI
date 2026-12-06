@@ -42,18 +42,24 @@ none, one still running, or only cancelled ones. Pushes to `experimental` do not
 CI (`cancel-in-progress` is false), but a queued run is cancelled when a newer push supersedes it,
 and a gate that was only cancelled never reached a verdict, so the pull request's gate decides.
 Only `CI gate` counts, so an informational check such as `github live check` cannot force a full
-run. A gate that failed or timed out (even beside a passed one), a pull request gate that was
-cancelled or still runs, no single matching pull request and any API error give
+run. A gate with any run not yet completed counts as pending (no verdict). A gate that failed or
+timed out (even beside a passed one), a pull request gate that was cancelled or still runs, no single matching pull request and any API error give
 `base_green=false`. The job reads these with the default token and `checks: read` and
 `pull-requests: read`. Only `docs_only=true` with `base_green=true` sets `code=false`; any other
 docs-only change runs the full checks. Before this rule docs-only changes always skipped; the
 base-green condition is the owner's: a docs-only change is green because the code it sits on is.
 
-On a pull request or merge group the classification runs from the base commit: the `detect` step
-takes `scripts/ci/detect.sh` and `scripts/ci/base-green.sh` from `BASE_SHA` (`git show`), so a
-change cannot rewrite its own classification. A base without `base-green.sh` predates this rule,
-and its changes get the full checks. A push to `main` or `experimental`, a base that cannot be read,
-an empty diff and a path git has to quote (a non-ASCII name) all give `code=true`: the rule fails
+On a pull request or merge group the `detect` step runs `scripts/ci/detect-bootstrap.sh`. The
+change's own `detect.sh` reports which parts exist and whether the presence test applies, so a
+change that adds a part or widens the presence paths gets its own answer; it runs without a base
+commit for the API and so says `code=true`. Then `detect.sh` and `base-green.sh` from `BASE_SHA`
+(`git show`) decide `code`, `docs_only` and `base_green`, and only those three lines are appended
+(GitHub Actions keeps the last value of a repeated output), so a change cannot rewrite its own
+classification; a change to `detect.sh` is not documentation under the base's rules either. When
+the base commit cannot be read, has no `base-green.sh` (it predates this rule), or its `detect.sh`
+fails or leaves one of the three out, the appended lines are `code=true`, `docs_only=false` and
+`base_green=false`: the full checks. `scripts/ci/test-detect-bootstrap.sh` tests this. A push to
+`main` or `experimental`, a base that cannot be read, an empty diff and a path git has to quote (a non-ASCII name) all give `code=true`: the rule fails
 open to more checks. `detect` prints the classification and the first non-docs change in the log
 and the step summary.
 
@@ -67,7 +73,8 @@ does not list must succeed, or be skipped on the fast path. `scripts/ci/test-det
 classification on a scratch repository against a stand-in for `gh` whose JSON goes through the real
 `jq`, and `scripts/ci/test-gate.sh` checks the gate; both need `jq`. Any new job that builds or
 tests code must gate on `needs.detect.outputs.code == 'true'` and be added to the list in
-`gate.sh` with the `detect` output that says its code exists.
+`gate.sh` with the `detect` output that says its code exists: `test-gate.sh` reads each one-line
+`if:` of `ci.yml` that asks for `code == 'true'` and fails, naming the job, when the two differ.
 
 | Job         | Runs when            | Does                                                          |
 | ----------- | -------------------- | ------------------------------------------------------------- |

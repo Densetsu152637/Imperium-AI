@@ -195,6 +195,9 @@ STUB_OWN=completed:timed_out changes "docs only on a base whose own gate timed o
 changes "docs only on a base whose pull request passed its gate" false pull_request docs/a.md
 STUB_OWN=completed:cancelled changes "docs only on a base whose own gate was cancelled, its pull request's passed" false pull_request docs/a.md
 STUB_OWN=in_progress:null changes "docs only on a base whose own gate runs, its pull request's passed" false pull_request docs/a.md
+STUB_OWN="completed:failure in_progress:null" changes "docs only on a base with a failed and a running gate, its pull request's passed" false pull_request docs/a.md
+STUB_OWN="completed:success in_progress:null" STUB_PR=none changes "docs only on a base with a passed and a running gate, no pull request gate" true pull_request docs/a.md
+STUB_PR="completed:success in_progress:null" changes "docs only on a base whose pull request has a passed and a running gate" true pull_request docs/a.md
 STUB_PR=completed:failure changes "docs only on a base whose pull request's gate failed" true pull_request docs/a.md
 STUB_PR=completed:cancelled changes "docs only on a base whose pull request's gate was cancelled" true pull_request docs/a.md
 STUB_PR=in_progress:null changes "docs only on a base whose pull request's gate runs" true pull_request docs/a.md
