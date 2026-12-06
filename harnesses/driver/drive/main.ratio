@@ -73,6 +73,15 @@ const NUMBERS_UNSPACED = """
   Claim 1: Start-up went from 900 ms to 500 ms: 900-500=400 ms.
   """
 
+const NUMBERS_TWO = """
+  Brief: Speed up start-up.
+  Report from the subagent:
+
+  Summary: two latencies fell.
+
+  Claim 1: 900 ms - 500 ms = 300 ms. Claim 2: 800 ms - 300 ms = 400 ms.
+  """
+
 const NUMBERS_PROSE = """
   Brief: Speed up start-up.
   Report from the subagent:
@@ -257,6 +266,10 @@ pub fn numbers_chain() -> Untrusted<Str> {
 
 pub fn numbers_unspaced() -> Untrusted<Str> {
   show(consul(NUMBERS_UNSPACED, Kind.report, "Brief: Speed up start-up.", sources: ""))
+}
+
+pub fn numbers_two() -> Untrusted<Str> {
+  show(consul(NUMBERS_TWO, Kind.report, "Brief: Speed up start-up.", sources: ""))
 }
 
 pub fn numbers_prose() -> Untrusted<Str> {

@@ -120,10 +120,9 @@ const IMPROVE_SYSTEM = """
 
 const REPRODUCE_SYSTEM = """
   You are one of Consul's reviewers. Do not judge anything. Copy out what can be re-checked: each
-  arithmetic statement as its two operands, the operation, the result the artifact claims, and
-  where it is (Step 4, Claim 2). Every operand and result is a quote: copy its text from the
-  artifact character for character, never compute or correct a number. If there is none, return an
-  empty list.
+  arithmetic statement as one quote, the whole `a op b = c` copied from the artifact character
+  for character, with the operation it uses (add, sub, mul or div) and where it is (Step 4,
+  Claim 2). Never compute or correct a number. If there is none, return an empty list.
   """
 
 /// Runs one model-pass method: the method's system prompt, its question and the brief.
@@ -230,9 +229,12 @@ fn structural(location: Untrusted<Str>, impact: Untrusted<Str>, fix: Str) -> Fin
 }
 
 enum Op { add, sub, mul, div }
-/// What the model copies: the operands and the result as the artifact writes them, never numbers.
-type Quoted = { left: Untrusted<Str>, op: Op, right: Untrusted<Str>, claimed: Untrusted<Str>, location: Untrusted<Str> }
-type Rechecks = { arithmetic: [Quoted] }
+/// What the model copies: one whole `a op b = c` statement as a `Quote` (Ratio found it in the
+/// artifact, or the reply has none) with the operation the model says it uses, never numbers. This
+/// is `Quoted<Op>` with the quote optional: in a `Quoted<Op>` a quote Ratio does not find is a
+/// `SchemaMismatch` that fails the whole reply, where a fabricated quote must only drop its item.
+type Recheck = { op: Op, quote?: Quote, location: Untrusted<Str> }
+type Rechecks = { arithmetic: [Recheck] }
 type Arithmetic = { left: Untrusted<Float>, op: Op, right: Untrusted<Float>, claimed: Untrusted<Float>, location: Untrusted<Str> }
 
 /// A number as an artifact writes it: an optional minus sign (`-` or `−`) and `$`, thousands
@@ -245,8 +247,9 @@ const NUMBER_TEXT = r"[-−]?\$?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
 /// so such a claim is never rechecked here.
 const ARITHMETIC_CLAIM = r"([-−]?\$?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*[A-Za-z%]*\s*([-+*/×÷−])\s*([-−]?\$?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*[A-Za-z%]*\s*=\s*([-−]?\$?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
 
-/// One claim the artifact makes, as it writes it.
-type Parts = { left: Untrusted<Str>, op: Untrusted<Str>, right: Untrusted<Str>, claimed: Untrusted<Str> }
+/// One claim the artifact makes, as it writes it, and where it is: the characters
+/// `[start, end)` of the artifact, from the left operand to the end of the result.
+type Parts = { left: Untrusted<Str>, op: Untrusted<Str>, right: Untrusted<Str>, claimed: Untrusted<Str>, start: Int, end: Int }
 
 fn squash(s: Untrusted<Str>) -> Untrusted<Str> {
   re.replace(r"\s+", text.trim(s), " ")
@@ -294,6 +297,8 @@ fn claims_in(artifact: Untrusted<Str>) -> [Parts] {
           op: c.groups[2].unwrap_or(""),
           right: c.groups[3].unwrap_or(""),
           claimed: c.groups[4].unwrap_or(""),
+          start: m.start,
+          end: m.end,
         })
       }
     }
@@ -315,18 +320,22 @@ fn number_of(written: Untrusted<Str>) -> Untrusted<Float>? {
   text.parse_float(re.replace(r"[,$]", re.replace("−", written, "-"), ""))
 }
 
-/// The model's copy as numbers, or nothing. All three quotes must be the left operand, the right
-/// operand and the result of one and the same claim the artifact makes, and the operation must be
-/// that claim's own, so real numbers taken from different places, or a flipped operation, never
-/// reach a finding. The model's copy only picks a claim; the numbers come from the artifact text
-/// and the parse and the recomputation are Ratio's.
-fn checked(q: Quoted, claims: [Parts]) -> Arithmetic? {
-  for p in claims {
-    if plain(q.left) == plain(p.left) and plain(q.right) == plain(p.right) and plain(q.claimed) == plain(p.claimed) and op_of(p.op) == q.op {
-      if let l = number_of(p.left) {
-        if let r = number_of(p.right) {
-          if let c = number_of(p.claimed) {
-            return { left: l, op: q.op, right: r, claimed: c, location: q.location }
+/// The model's copy as numbers, or nothing. Its quote must hold exactly one claim the artifact
+/// makes (and no other arithmetic, chained or not), and the operation it names must be that
+/// claim's own, so numbers taken from different places, the middle of a chain, or a flipped
+/// operation never reach a finding. The quote only picks a claim; the numbers come from the
+/// artifact text and the parse and the recomputation are Ratio's.
+fn checked(q: Recheck, claims: [Parts]) -> Arithmetic? {
+  if let k = q.quote {
+    let inside = [p for p in claims if k.start <= p.start and p.end <= k.end]
+    if list.len(inside) == 1 and list.len(re.find_all(ARITHMETIC_CLAIM, k.text)) == 1 {
+      let p = inside[0]
+      if op_of(p.op) == q.op {
+        if let l = number_of(p.left) {
+          if let r = number_of(p.right) {
+            if let d = number_of(p.claimed) {
+              return { left: l, op: q.op, right: r, claimed: d, location: q.location }
+            }
           }
         }
       }
@@ -336,10 +345,20 @@ fn checked(q: Quoted, claims: [Parts]) -> Arithmetic? {
 }
 
 /// Reproduce: Ratio finds the arithmetic claims (`a op b = c`) with a regex, so an artifact with
-/// none costs no model call. The model only copies each claim's operands and result as quotes,
-/// a quote that is not part of one claim the artifact makes is dropped, and Ratio parses and recomputes the rest, so
-/// the model never produces a number and nothing rests on its word. The calculator call, when one
-/// is configured, only ever receives numbers that passed the quote check. Re-running the artifact's commands waits for a sandbox (see counter-model).
+/// none costs no model call. The model only copies each claim as one `Quote` (a `Quoted<Op>` whose
+/// quote is optional, with the operation it names), Ratio drops a quote it does not find in the artifact, and `checked` drops one
+/// that is not exactly one claim the artifact makes or names another operation. Ratio parses and
+/// recomputes the rest, so the model never produces a number and nothing rests on its word. The
+/// calculator call, when one is configured, only ever receives numbers that passed the quote
+/// check. Re-running the artifact's commands waits for a sandbox (see counter-model).
+///
+/// Fail-safe limits: a claim is rechecked only when it is a whole `a op b = c` that nothing joins to
+/// more arithmetic. So a claim is dropped, never guessed at, when it is the middle of a chain, when a
+/// digit, letter or `.` touches it, when more number or another operator follows its result, when it
+/// is a `-` or `*` bullet item under a heading line that does not end in `:`, when its lead-in is a
+/// sentence without `:` after a blank line (the last non-blank line before the bullet decides, see
+/// `bullet_start`), and when it is written in **bold** or other `*` markup, since the `*` reads as an
+/// operator. `x` as multiply and "900 minus 500 is 400" are not detected at all.
 @allow(model_guard)
 pub harness reproduce(b: Brief) -> [Finding]
   with {
@@ -356,7 +375,7 @@ pub harness reproduce(b: Brief) -> [Finding]
     system REPRODUCE_SYSTEM
     data b.artifact as "artifact"
     format Rechecks
-  })
+  }, { quote: { ground: ["artifact"], repair: false } })
   let claims = claims_in(b.artifact)
   var out: [Finding] = []
   for q in r.arithmetic {
@@ -646,14 +665,45 @@ test "claims_in reads each claim as written and a comma after a number is not pa
   assert_eq(tail, ["300", "900", "500"])
 }
 
-test "checked takes a quote set from one claim only and keeps the claim's own operation" {
-  let cs = claims_in("Claim 1: 900 - 500 = 400, so we win.")
-  let ok: Quoted = { left: "900", op: Op.sub, right: "500", claimed: "400", location: "Claim 1" }
-  assert(checked(ok, cs) != none, "a faithful copy is checked")
-  let mixed: Quoted = { left: "900", op: Op.sub, right: "400", claimed: "300", location: "Claim 1" }
-  assert(checked(mixed, cs) == none, "numbers from different places are dropped")
-  let flipped: Quoted = { left: "900", op: Op.add, right: "500", claimed: "400", location: "Claim 1" }
-  assert(checked(flipped, cs) == none, "a flipped operation is dropped")
+/// A reproduce reply item: `quote` located in `art` (as Ratio does for the model's copy), with `op`.
+fn copied(art: Untrusted<Str>, quote: Untrusted<Str>, op: Op) -> Recheck {
+  if let k = text.locate(art, quote, label: "artifact") {
+    { op: op, quote: k, location: "Claim 1" }
+  } else {
+    { op: op, quote: none, location: "Claim 1" }
+  }
+}
+
+test "checked takes one whole claim and keeps the claim's own operation" {
+  let art = "Claim 1: 900 ms - 500 ms = 400 ms, so we win."
+  let cs = claims_in(art)
+  assert(checked(copied(art, "900 ms - 500 ms = 400 ms", Op.sub), cs) != none, "a faithful copy is checked")
+  assert(checked(copied(art, "900 ms - 500 ms = 400", Op.sub), cs) != none, "a copy without the last unit is checked")
+  assert(checked(copied(art, "900 ms - 500 ms = 400 ms", Op.add), cs) == none, "a flipped operation is dropped")
+  assert(checked(copied(art, "900 ms - 500 ms = 40", Op.sub), cs) == none, "a copy cut inside the result is dropped")
+  assert(checked(copied(art, "00 ms - 500 ms = 400", Op.sub), cs) == none, "a copy cut inside the first operand is dropped")
+  assert(checked(copied(art, "500 ms = 400 ms", Op.sub), cs) == none, "part of a claim is dropped")
+  assert(checked(copied(art, "we win", Op.sub), cs) == none, "a quote that is no claim is dropped")
+  assert(checked(copied(art, "900 ms - 600 ms = 300 ms", Op.sub), cs) == none, "a quote that is not in the artifact has no claim")
+}
+
+test "checked drops a quote that holds two claims or only the tail of a chain" {
+  let two = "900 - 500 = 400 and 800 - 300 = 500"
+  assert(checked(copied(two, "900 - 500 = 400 and 800 - 300 = 500", Op.sub), claims_in(two)) == none, "two claims in one quote")
+  assert(checked(copied(two, "800 - 300 = 500", Op.sub), claims_in(two)) != none, "the second claim alone")
+  let chain = "900 - 500 - 100 = 300"
+  assert(checked(copied(chain, "500 - 100 = 300", Op.sub), claims_in(chain)) == none, "the tail of a chain")
+  assert(checked(copied(chain, "900 - 500 - 100 = 300", Op.sub), claims_in(chain)) == none, "the whole chain")
+  let mixed = "900 - 500 - 100 = 300; 2 * 3 = 6"
+  assert(checked(copied(mixed, "900 - 500 - 100 = 300; 2 * 3 = 6", Op.mul), claims_in(mixed)) == none, "a chain beside a claim")
+  assert(checked(copied(mixed, "2 * 3 = 6", Op.mul), claims_in(mixed)) != none, "the claim beside the chain alone")
+}
+
+test "claims_in keeps the characters of each claim" {
+  let art = "Résumé: 900 - 500 = 400."
+  let cs = claims_in(art)
+  assert_eq(list.len(cs), 1)
+  assert_eq(text.slice(art, cs[0].start, cs[0].end), "900 - 500 = 400")
 }
 
 test "claims_in reads no part of a chain or of a number as a claim and keeps unspaced and bulleted claims" {
@@ -678,4 +728,18 @@ test "a bullet starts a new item only after a heading line or another bullet" {
   assert_eq(list.len(claims_in("Totals:\n- 900 - 500 = 400")), 1)
   assert_eq(list.len(claims_in("- 900 - 500 = 400\n- 800 - 300 = 500")), 2)
   assert_eq(list.len(claims_in("Résumé − 1: 900 - 500 = 400 ms")), 1)
+}
+
+test "claims_in drops, and never guesses at, the claims the doc comment of reproduce lists as limits" {
+  // A bulleted claim under a heading that does not end in `:`, with or without a blank line.
+  assert_eq(list.len(claims_in("Totals\n- 900 - 500 = 400")), 0)
+  assert_eq(list.len(claims_in("# Totals\n\n- 900 - 500 = 400")), 0)
+  // A bulleted claim after a lead-in sentence without `:` that a blank line separates.
+  assert_eq(list.len(claims_in("Intro text.\n\n- 900 - 500 = 400")), 0)
+  // A **bold** claim, bare or bulleted.
+  assert_eq(list.len(claims_in("**900 - 500 = 400**")), 0)
+  assert_eq(list.len(claims_in("Totals:\n- **900 - 500 = 400**")), 0)
+  // The same bullets under a heading that ends in `:` are kept, blank lines or not.
+  assert_eq(list.len(claims_in("Totals:\n\n- 900 - 500 = 400")), 1)
+  assert_eq(list.len(claims_in("Totals:\n\n\n* 900 - 500 = 400")), 1)
 }

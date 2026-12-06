@@ -158,24 +158,25 @@ fn a_claim_its_own_source_refutes_is_a_source_finding() {
 
 const REPORT_ORDER: [&str; 5] = ["grounding", "reproduce", "warrant", "coherence", "defeaters"];
 
-/// What the model copies: quoted text only, never numbers.
-fn copy(left: &str, op: &str, right: &str, claimed: &str) -> String {
-    format!(
-        r#"{{"arithmetic": [{{"left": "{left}", "op": "{op}", "right": "{right}", "claimed": "{claimed}", "location": "Claim 1"}}]}}"#
-    )
+/// What the model copies: one whole claim as a quote, and the operation it names; never numbers.
+fn copy(quote: &str, op: &str) -> String {
+    format!(r#"{{"arithmetic": [{{"op": "{op}", "quote": "{quote}", "location": "Claim 1"}}]}}"#)
 }
 
-/// What the model copies for `900 ms - 500 ms = N ms`.
-fn copied(left: &str, claimed: &str) -> String {
-    copy(left, "sub", "500", claimed)
+fn reproduced(scenario: &str, reply: &str) -> Value {
+    let ran = run(scenario, &[NO_CLAIMS, reply, EMPTY, EMPTY, EMPTY]);
+    assert_eq!(order(&ran), REPORT_ORDER);
+    ran.json()
+}
+
+fn assert_no_finding(c: &Value) {
+    assert_eq!(c["failed"], serde_json::json!([]), "the method ran, it did not fail: {c}");
+    assert!(findings(c).is_empty(), "{c}");
 }
 
 #[test]
 fn wrong_arithmetic_is_recomputed_not_taken_on_trust() {
-    let arithmetic = copied("900", "300");
-    let ran = run("numbers", &[NO_CLAIMS, &arithmetic, EMPTY, EMPTY, EMPTY]);
-    assert_eq!(order(&ran), REPORT_ORDER);
-    let c = ran.json();
+    let c = reproduced("numbers", &copy("900 ms - 500 ms = 300 ms", "sub"));
     let f = &findings(&c)[0];
     assert_eq!(f["method"], "reproduce");
     assert_eq!(f["location"], "Claim 1");
@@ -184,78 +185,51 @@ fn wrong_arithmetic_is_recomputed_not_taken_on_trust() {
 
 #[test]
 fn correct_arithmetic_is_confirmed() {
-    let arithmetic = copied("900", "400");
-    let ran = run("numbers_right", &[NO_CLAIMS, &arithmetic, EMPTY, EMPTY, EMPTY]);
-    assert_eq!(order(&ran), REPORT_ORDER);
-    let c = ran.json();
-    assert_eq!(c["failed"], serde_json::json!([]), "the method ran, it did not fail");
-    assert!(findings(&c).is_empty());
+    assert_no_finding(&reproduced("numbers_right", &copy("900 ms - 500 ms = 400", "sub")));
 }
 
 #[test]
-fn an_operand_the_model_invents_is_dropped_not_recomputed() {
-    // 950 is not in the artifact: the quote check drops the item, so nothing is reported even
-    // though 950 - 500 differs from the claimed 300.
-    let arithmetic = copied("950", "300");
-    let ran = run("numbers", &[NO_CLAIMS, &arithmetic, EMPTY, EMPTY, EMPTY]);
-    assert_eq!(order(&ran), REPORT_ORDER);
-    let c = ran.json();
-    assert_eq!(c["failed"], serde_json::json!([]), "the method ran, it did not fail");
-    assert!(findings(&c).is_empty());
+fn a_quote_that_is_not_in_the_artifact_is_dropped_not_recomputed() {
+    // 950 is not in the artifact: Ratio drops the quote, so nothing is reported even though
+    // 950 - 500 differs from the claimed 300, and the method does not fail.
+    assert_no_finding(&reproduced("numbers", &copy("950 ms - 500 ms = 300 ms", "sub")));
 }
 
 #[test]
-fn real_numbers_from_different_places_are_dropped() {
-    // 900, 400 and 300 all occur in the artifact, but never as one claim: only 900 - 500 = 400 is.
-    let arithmetic = copy("900", "sub", "400", "300");
-    let ran = run("numbers_right", &[NO_CLAIMS, &arithmetic, EMPTY, EMPTY, EMPTY]);
-    let c = ran.json();
-    assert_eq!(c["failed"], serde_json::json!([]));
-    assert!(findings(&c).is_empty(), "{c}");
+fn a_quote_that_holds_two_claims_is_dropped() {
+    // Both claims are wrong; a quote that spans them is neither.
+    let both = copy("900 ms - 500 ms = 300 ms. Claim 2: 800 ms - 300 ms = 400 ms", "sub");
+    assert_no_finding(&reproduced("numbers_two", &both));
+    // Each claim alone is rechecked.
+    let second = copy("800 ms - 300 ms = 400 ms", "sub");
+    assert_eq!(findings(&reproduced("numbers_two", &second)).len(), 1);
 }
 
 #[test]
 fn a_flipped_operation_on_a_genuine_claim_is_dropped() {
-    let arithmetic = copy("900", "add", "500", "400");
-    let ran = run("numbers_right", &[NO_CLAIMS, &arithmetic, EMPTY, EMPTY, EMPTY]);
-    let c = ran.json();
-    assert_eq!(c["failed"], serde_json::json!([]));
-    assert!(findings(&c).is_empty(), "{c}");
+    assert_no_finding(&reproduced("numbers_right", &copy("900 ms - 500 ms = 400", "add")));
 }
 
 #[test]
 fn the_middle_of_a_chain_is_not_read_as_a_claim() {
-    // `500 - 100 = 300` is the tail of `900 - 500 - 100 = 300`: quoting it gives no finding.
-    let arithmetic = copy("500", "sub", "100", "300");
-    let ran = run("numbers_chain", &[NO_CLAIMS, &arithmetic, EMPTY, EMPTY, EMPTY]);
-    assert_eq!(order(&ran), REPORT_ORDER);
-    let c = ran.json();
-    assert_eq!(c["failed"], serde_json::json!([]));
-    assert!(findings(&c).is_empty(), "{c}");
+    // `500 - 100 = 300` is the tail of `900 - 500 - 100 = 300`: quoting it gives no finding, nor
+    // does quoting the whole chain.
+    assert_no_finding(&reproduced("numbers_chain", &copy("500 - 100 = 300", "sub")));
+    assert_no_finding(&reproduced("numbers_chain", &copy("900 - 500 - 100 = 300", "sub")));
 }
 
 #[test]
 fn an_unspaced_claim_is_still_read() {
-    let ok = copy("900", "sub", "500", "400");
-    let ran = run("numbers_unspaced", &[NO_CLAIMS, &ok, EMPTY, EMPTY, EMPTY]);
-    assert_eq!(order(&ran), REPORT_ORDER);
-    let c = ran.json();
-    assert_eq!(c["failed"], serde_json::json!([]));
-    assert!(findings(&c).is_empty(), "{c}");
-    // The same text with a wrong figure is a finding: the claim was found and recomputed.
-    let wrong = copy("900", "sub", "500", "400");
-    let ran = run("numbers", &[NO_CLAIMS, &wrong.replace("400", "300"), EMPTY, EMPTY, EMPTY]);
-    assert_eq!(findings(&ran.json())[0]["method"], "reproduce");
+    assert_no_finding(&reproduced("numbers_unspaced", &copy("900-500=400", "sub")));
+    // The same kind of text with a wrong figure is a finding: the claim was found and recomputed.
+    let wrong = copy("900 ms - 500 ms = 300 ms", "sub");
+    assert_eq!(findings(&reproduced("numbers", &wrong))[0]["method"], "reproduce");
 }
 
 #[test]
 fn a_quote_that_is_only_part_of_a_number_is_dropped() {
-    // "90" occurs inside "900" but is not a number the artifact writes.
-    let arithmetic = copied("90", "300");
-    let ran = run("numbers", &[NO_CLAIMS, &arithmetic, EMPTY, EMPTY, EMPTY]);
-    let c = ran.json();
-    assert_eq!(c["failed"], serde_json::json!([]), "the method ran, it did not fail");
-    assert!(findings(&c).is_empty());
+    // "00 ms - 500 ms = 300 ms" is in the artifact but starts inside "900".
+    assert_no_finding(&reproduced("numbers", &copy("00 ms - 500 ms = 300 ms", "sub")));
 }
 
 #[test]
