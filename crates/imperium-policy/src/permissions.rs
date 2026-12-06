@@ -756,6 +756,14 @@ const FLOOR_PATHS: &[&str] = &[
     "secrets.backend",
 ];
 
+/// The file-name patterns the safety floor guards as secrets (`.env`, `*.pem`, `id_rsa*`, the
+/// daemon's own record and secret files, and the like), for code that must leave the same files
+/// out, such as a copy of a workspace.
+#[must_use]
+pub fn floor_path_patterns() -> &'static [&'static str] {
+    FLOOR_PATHS
+}
+
 /// Whether the built-in safety floor covers a call: a destructive command (see
 /// [`crate::floor`]) or one that names a folder of [`refuse_access_under`] (the browser
 /// profile), or writing a file that holds secrets or lies under any `.git` folder (a

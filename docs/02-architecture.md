@@ -316,6 +316,7 @@ Core method groups: `session.*`, `agent.*`, `task.*`, `model.*`, `runtime.*`, `t
 | `imperium-client`     | The client of the daemon protocol, used by the CLI and the tests (implemented) |
 | `imperium-ipc`        | Same-user local sockets: Unix domain socket, Windows named pipe (the one crate that allows `unsafe`, for the pipe's ACL and the pipe client's process handle) |
 | `imperium-limits`     | Cap units for the processes Imperium starts: a Job Object per unit nested under session and total jobs (Windows), a cgroup v2 child of a delegated subtree or rlimits and a tree poll (Linux), a tree poll (macOS); the Linux launcher, and the code-mode worker's cgroup and watchdog; `unsafe` only in its Windows and macOS modules and the Linux inotify registration. No spawn site uses it yet |
+| `imperium-sandbox`    | The core of the throwaway sandbox for headless runs, with no OS backend yet and no caller: a run folder (workspace copy, empty home and temporary folder, lock and stale-run sweep), the link-safe workspace copy and its manifest, result extraction (changes, refusals, apply with conflict detection, unified diff), the workspace and read-grant checks, the clean environment, the disk cap's size poll, and the `Backend` trait; no `unsafe` |
 | `imperium-protocol`   | Wire types, method/event definitions, TS export                        |
 | `imperium-engine`     | Agent engine library: sessions, agent loop, delegation, task graph, event bus |
 | `imperium-models`     | Endpoint clients behind `ChatClient`, model registry, router, cost accounting |
