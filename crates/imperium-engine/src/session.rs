@@ -139,6 +139,9 @@ pub struct SessionOptions {
     pub tool_watch: Option<Arc<dyn crate::ToolWatch>>,
     /// Runs the root agent's turns as this Ratio harness instead of the native loop.
     pub ratio_harness: Option<Arc<crate::ratio::Harness>>,
+    /// Starts the programs of `run_script` (code mode). Without one the tool is never offered,
+    /// whatever `harness.code_mode` says: an evaluation session, for one, is given none.
+    pub script: Option<Arc<dyn imperium_script::ScriptRunner>>,
     /// Held by every read a step runs ahead together before it reads (tests only).
     #[cfg(feature = "testing")]
     pub read_gate: Option<Arc<dyn crate::ReadGate>>,
@@ -377,6 +380,7 @@ impl Session {
                 tool_edits: options.tool_edits,
                 tool_watch: options.tool_watch,
                 ratio_harness: options.ratio_harness,
+                script: options.script,
                 #[cfg(feature = "testing")]
                 read_gate: options.read_gate,
             },
@@ -857,6 +861,15 @@ impl Session {
             .map_err(|_| SessionClosed)
     }
 
+    /// Whether the daemon took the permission request back unanswered (`permission_withdrawn`):
+    /// an answer to it is refused as expired.
+    pub fn request_expired(&self, request_id: u64) -> bool {
+        self.shared
+            .0
+            .get()
+            .is_some_and(|shared| shared.broker.expired(request_id))
+    }
+
     /// Starts a tool call for an outside caller (the MCP bridge) and returns its id at once;
     /// the call runs between turns, through the checks and approval a model's call goes
     /// through, and [`Session::tool_result`] collects what it returned. Calls run one at a
@@ -986,6 +999,8 @@ pub(crate) struct Shared {
     pub replay: Option<Arc<dyn crate::SubagentReplay>>,
     /// The Ratio harness the root agent's turns run, when set.
     pub ratio_harness: Option<Arc<crate::ratio::Harness>>,
+    /// Starts the programs of `run_script`; `None` when code mode is not available.
+    pub script: Option<Arc<dyn imperium_script::ScriptRunner>>,
     /// Held by every read of a parallel run before it reads (tests only).
     #[cfg(feature = "testing")]
     pub read_gate: Option<Arc<dyn crate::ReadGate>>,
@@ -1135,6 +1150,7 @@ struct Started {
     tool_edits: imperium_protocol::methods::ToolEdits,
     tool_watch: Option<Arc<dyn crate::ToolWatch>>,
     ratio_harness: Option<Arc<crate::ratio::Harness>>,
+    script: Option<Arc<dyn imperium_script::ScriptRunner>>,
     #[cfg(feature = "testing")]
     read_gate: Option<Arc<dyn crate::ReadGate>>,
 }
@@ -1159,6 +1175,7 @@ async fn run(
         tool_edits,
         tool_watch,
         ratio_harness,
+        script,
         #[cfg(feature = "testing")]
         read_gate,
     } = started;
@@ -1239,6 +1256,7 @@ async fn run(
         knowledge: crate::knowledge::Knowledge::new(config.knowledge),
         replay,
         ratio_harness,
+        script,
         #[cfg(feature = "testing")]
         read_gate,
         tool_edits: (tool_watch.is_some()
@@ -1960,6 +1978,8 @@ pub(crate) struct PermissionBroker {
     next_id: AtomicU64,
     denying: AtomicBool,
     pending: Mutex<HashMap<u64, oneshot::Sender<PermissionDecision>>>,
+    /// Requests taken back unanswered ([`PermissionBroker::cancel`]): an answer to one is expired.
+    withdrawn: Mutex<HashSet<u64>>,
 }
 
 impl PermissionBroker {
@@ -1980,6 +2000,19 @@ impl PermissionBroker {
         if let Some(answer) = lock(&self.pending).remove(&id) {
             let _ = answer.send(decision);
         }
+    }
+
+    /// Takes a pending request back without an answer (a program waited too long for it); an
+    /// answer that arrives later is ignored and [`PermissionBroker::expired`] says so.
+    pub(crate) fn cancel(&self, id: u64) {
+        if lock(&self.pending).remove(&id).is_some() {
+            lock(&self.withdrawn).insert(id);
+        }
+    }
+
+    /// Whether the request was taken back unanswered.
+    pub(crate) fn expired(&self, id: u64) -> bool {
+        lock(&self.withdrawn).contains(&id)
     }
 
     /// Denies the requests pending now; later ones are asked as usual.
@@ -2382,6 +2415,7 @@ mod tests {
                 tool: "run_command".into(),
                 summary: format!("curl -H 'Authorization: Bearer {KEY}'"),
                 arguments: Some(format!("{{\"command\":\"echo {KEY}\"}}")),
+                parent_call_id: None,
             },
             SessionEvent::PermissionRequested {
                 request_id: 1,

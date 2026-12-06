@@ -74,6 +74,7 @@ pub fn all() -> Vec<ToolDefinition> {
         uninstall_extension(),
         tool_search(),
         call_tool(),
+        run_script(),
     ]
 }
 
@@ -430,6 +431,19 @@ pub fn call_tool() -> ToolDefinition {
             "name": {"type": "string", "description": "The tool's exact name"},
             "arguments": {"type": "object", "description": "The tool's arguments, as its parameters describe them"}
         }, "required": ["name", "arguments"]}),
+        status: ToolStatus::Available,
+    }
+}
+
+/// Run a short Python program in a sandbox whose functions are the agent's own tools (code mode;
+/// offered only with `harness.code_mode`).
+pub fn run_script() -> ToolDefinition {
+    ToolDefinition {
+        name: "run_script",
+        description: "Run a short Python program in a sandbox. Each of your tools is a Python function there: call it with keyword arguments named as in its parameters, and it returns the tool's text. Only what the program prints comes back to you, so use it to count, filter, compute or combine results instead of reading them all. The program has no files, network or modules except through your tools; json, re, math, statistics, csv and datetime are built in.",
+        parameters: json!({"type": "object", "properties": {
+            "code": {"type": "string", "description": "The Python program. Print what you need back; nothing else is returned."}
+        }, "required": ["code"]}),
         status: ToolStatus::Available,
     }
 }

@@ -802,6 +802,12 @@ impl Agent {
                 {
                     touched.push(dir);
                 }
+                // The folders a program's file calls worked in count as the turn's own.
+                for dir in self.take_program_touched() {
+                    if !touched.contains(&dir) {
+                        touched.push(dir);
+                    }
+                }
                 // The schemas in a `tool_search` result are counted by their tools' sources.
                 if searched && let Some(parts) = self.search_result_spans(&output) {
                     self.spans.insert(self.messages.len(), parts);
@@ -1121,10 +1127,13 @@ impl Agent {
     /// the system message, after the harness paragraph.
     pub(super) fn refresh_loader_text(&mut self) {
         let text = self.loader_prompt();
-        if text == self.loader_text {
+        // The code-mode sentence follows the mode and the model the same way, in the same tail.
+        let script = self.script_prompt();
+        if text == self.loader_text && script == self.script_text {
             return;
         }
         self.loader_text = text;
+        self.script_text = script;
         self.set_tail();
     }
 
@@ -1152,7 +1161,7 @@ impl Agent {
                 content,
                 spans,
                 fixed,
-                &[&self.harness_text, &self.loader_text],
+                &[&self.harness_text, &self.loader_text, &self.script_text],
             );
         }
     }

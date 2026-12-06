@@ -523,7 +523,19 @@ impl Connection {
                     if params.decision != imperium_protocol::session::PermissionDecision::Deny {
                         self.user_only_widening(false, "allow a permission request")?;
                     }
-                    self.session(&params.session_id)?
+                    let session = self.session(&params.session_id)?;
+                    // A request a program waited too long for was taken back (it was denied
+                    // and a `permission_withdrawn` event said so): the answer comes too late.
+                    if session.request_expired(params.request_id) {
+                        return Err(ErrorObject::new(
+                            codes::INVALID_PARAMS,
+                            format!(
+                                "permission request {} expired: it was withdrawn before it was answered",
+                                params.request_id
+                            ),
+                        ));
+                    }
+                    session
                         .respond(params.request_id, params.decision)
                         .map_err(stopped)?;
                     Ok(Accepted {})

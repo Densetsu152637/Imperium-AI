@@ -429,6 +429,67 @@ the rest is by construction:
 loader did; see [harness variants](#harness-variants) and the output keys under
 [running evals](#running-evals-through-the-harness-implemented).
 
+## Programs (code mode)
+
+**Implemented behind `harness.code_mode` (off by default; the tool, driver and dispatch; not yet
+in the settings list, the forks, reviews or the desktop's program card).** A small local model
+computes in its head and aggregates by reading rows. With code mode on, the agent is offered one
+more tool, `run_script(code)`, whose argument is a short Python program. Inside the program every
+tool the agent may use is a Python function: call it with keyword arguments named as in its
+parameters, with one dict, or with positional values that fill the tool's required parameters in
+order; `tool("name", **arguments)` reaches any name. A call returns the tool's text as a `str`,
+and a failed call raises `RuntimeError` whose message is the tool's own output (cut to 2,000
+characters), which the program may catch. Intermediate results stay in the program's variables;
+only the printed output (at most `harness.script_output_chars`, 6,000, with the first two thirds
+and the last third kept past it), a traceback of at most 2,000 characters when the program
+failed, and a summary line ("(12 tool calls: read_file ×10, grep ×2; 1 failed: grep, #7)") go back
+to the model. `eval` and `exec` are refused before the program starts.
+
+**Every call is a real call.** The driver (`agent/script.rs`) builds each call of the program
+into an ordinary tool call with the id `<program call id>:<n>` and runs it through the same path
+as a direct call, so the fork, launcher, named-agent, profile and universe refusals, `tool.before`
+and `tool.after` hooks (a hook on `run_script` gates the program as a whole; the calls it makes
+reach hooks one at a time with `parent_call_id` and `from_program: true` in the payload), the
+permission rules and the safety floor, approval and plan mode all apply, and each emits
+`tool_started` (with `parent_call_id` set to the program's call) and `tool_finished`. Calls are
+sequential. The worker is untrusted, so every call it reports is admitted again against the
+tools the program may call at that moment, and the dispatch checks the effective name once more
+before anything else looks at it.
+
+**What a program may not call.** `run_script` itself, `tool_search` and `call_tool`; the
+delegation family and everything that waits on another agent or a person (`spawn_agent`,
+`await_tasks`, `steer_agent`, `queue_agent`, `list_agents`, `resume_agent`, `delegate_chunks`,
+`keep_as_knowledge`, `ask_agent`, `list_knowledge_agents`, `ask_user`, `request_clarification`,
+`start_session`); tools that change the agent's own conversation or tool list (`update_plan`,
+`update_state`, `load_skill`, `activate_plugin`, `context_load`); and memory writes
+(`memory_remember`, `memory_edit`, `memory_forget`). A program that names one gets
+`RuntimeError("<name> cannot be called from a program; call it directly")`; any other name that
+is not one of the agent's tools is a `NameError`.
+
+**Budgets** (all per program; `[harness]`): `script_calls` (40 tool calls, past which the program
+is stopped), `script_suspensions` (200 requests of any kind), `script_approval_wait_secs` (600 s
+in total waiting for the user's approvals: past it the pending request is taken back with a
+`permission_withdrawn` event and denied, a late answer is refused as expired, and every later
+approval the program needs is denied without a request), `script_exec_secs` (10 s of interpreter
+time), `script_wall_secs` (300 s, not counting waits for approvals, and counting the wait for a
+free worker), `script_memory_mb` (256), `script_workers` (8 at once across the daemon),
+`script_output_chars` (6,000) and `script_code_chars` (20,000). A stopped session ends the
+program at its next call with the output so far. A program ending for any reason leaves the agent
+able to carry on, and no worker outlives its program.
+
+**Who is offered it.** `harness.code_mode` is `off` (the default), `on`, or `auto`, which is on
+for an agent whose own model runs on this machine (the root and subagents, following the model at
+turn boundaries) and off for a hosted one. Nothing is offered unless the daemon has a runner: the
+worker `imperium-script` must sit beside the daemon (or `IMPERIUM_SCRIPT_WORKER` names it), an
+evaluation session is never given one, and a workspace that starts no process on this machine
+(`without_host_processes`) is never offered the tool. `run_script` follows `run_command` in the
+full list and is a core tool while reactive tool loading is on. Its sentence ("For counting,
+filtering, arithmetic or combining many results, write a run_script program ...") is its own
+region of the swappable tail of the system message, after the loader sentence. Its results are not
+saved to a file (the output is already capped), and the folders the file calls of a program worked
+in load their instruction files after the program, as for direct calls. With the setting off the
+tool list, the prompts and the dispatch are byte for byte what they were.
+
 ## Planning
 
 **Implemented (phase 3):** the `update_plan` tool (a goal and steps with `pending`,

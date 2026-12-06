@@ -788,6 +788,7 @@ mod tests {
                     tool: "read_file".into(),
                     summary: "read a.txt".into(),
                     arguments: None,
+                    parent_call_id: None,
                 },
             ),
             event(

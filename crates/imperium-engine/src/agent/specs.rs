@@ -121,6 +121,10 @@ pub(super) fn tool_spec(definition: contract::ToolDefinition) -> ToolSpec {
     }
 }
 
+pub(super) fn run_script_spec() -> ToolSpec {
+    tool_spec(contract::run_script())
+}
+
 pub(super) fn update_plan_spec() -> ToolSpec {
     tool_spec(contract::update_plan())
 }

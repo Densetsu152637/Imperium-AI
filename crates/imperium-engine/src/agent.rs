@@ -51,6 +51,7 @@ mod memory;
 mod parallel;
 mod prompts;
 mod sampling;
+mod script;
 mod specs;
 mod tools;
 mod turn;
@@ -258,6 +259,9 @@ pub(crate) struct Agent {
     /// The loader sentence in the system prompt while reactive tool loading is on (its own
     /// swappable region, beside `harness_text`, in the same tail).
     loader_text: String,
+    /// The code-mode sentence of the system prompt while `run_script` is offered (its own
+    /// swappable region, after `loader_text`, in the same tail).
+    script_text: String,
     /// Where the system message's fixed part ends. What follows is the swappable tail (the
     /// harness paragraph, then the loader sentence), so a swap changes only the end of the
     /// prompt and the prefix a provider or a local runtime has cached stays as it was.
@@ -300,6 +304,11 @@ pub(crate) struct Agent {
     /// `with_schema_advice`.
     call_started: std::sync::atomic::AtomicBool,
     call_args_failed: std::sync::atomic::AtomicBool,
+    /// The `run_script` program running now, if any (see [`script`]).
+    program: Mutex<Option<script::Program>>,
+    /// The folders the file calls of the latest program worked in, which the turn loop loads
+    /// instruction files for once the program's own call is done.
+    program_touched: Mutex<Vec<PathBuf>>,
 }
 
 impl Agent {
@@ -519,6 +528,7 @@ impl Agent {
             plan: Mutex::new(None),
             harness_text: String::new(),
             loader_text: String::new(),
+            script_text: String::new(),
             fixed_len,
             can_ask: true,
             kind: AgentKind::Ordinary,
@@ -534,6 +544,8 @@ impl Agent {
             reported_tools: Mutex::new(HashSet::new()),
             call_started: std::sync::atomic::AtomicBool::new(false),
             call_args_failed: std::sync::atomic::AtomicBool::new(false),
+            program: Mutex::new(None),
+            program_touched: Mutex::new(Vec::new()),
         }
     }
 
@@ -701,6 +713,7 @@ impl Agent {
         self.spans = HashMap::from([(0, spans)]);
         self.harness_text.clear();
         self.loader_text.clear();
+        self.script_text.clear();
         self.single_call = true;
         self.can_ask = false;
         self.kind = AgentKind::SingleCall;

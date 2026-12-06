@@ -15,7 +15,10 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use imperium_config::Paths;
@@ -32,6 +35,50 @@ pub fn label_targets(paths: &Paths, workspaces_root: &Path) -> Vec<PathBuf> {
         }
     }
     targets
+}
+
+/// The daemon's one launcher of `run_script` programs, built the first time a session needs it:
+/// its worker slots (`harness.script_workers`) are shared by every session. `None` inside means
+/// the worker is not installed, and code mode is unavailable.
+static RUNNER: OnceLock<Option<Arc<imperium_script::Launcher>>> = OnceLock::new();
+
+/// The runner a session of a daemon with `harness` settings is given: `None` when code mode is
+/// `off`, or when the worker binary is not installed beside the daemon (the reason is logged,
+/// once). The first call that finds code mode on [`enable`]s it, so the daemon's folders carry
+/// their label (Windows) before a program runs. `IMPERIUM_SCRIPT_WORKER` names the worker
+/// binary instead of the one beside the daemon (tests).
+#[must_use]
+pub fn runner(
+    paths: &Paths,
+    workspaces_root: &Path,
+    harness: &imperium_config::HarnessSettings,
+) -> Option<Arc<dyn imperium_script::ScriptRunner>> {
+    if harness.code_mode == imperium_config::HarnessMode::Off {
+        return None;
+    }
+    let launcher = RUNNER
+        .get_or_init(|| {
+            let worker = std::env::var_os("IMPERIUM_SCRIPT_WORKER")
+                .map(PathBuf::from)
+                .filter(|worker| worker.is_file())
+                .or_else(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|exe| imperium_script::worker_beside(&exe))
+                });
+            let Some(worker) = worker else {
+                tracing::warn!(
+                    "code mode is unavailable: the worker (imperium-script) is not installed \
+                     beside the daemon"
+                );
+                return None;
+            };
+            enable(paths, workspaces_root);
+            let workers = (harness.script_workers as usize).max(1);
+            Some(Arc::new(imperium_script::Launcher::new(worker, workers)))
+        })
+        .clone()?;
+    Some(launcher)
 }
 
 /// Whether code mode was enabled in this daemon, so its labels must follow the working folders.
@@ -115,6 +162,14 @@ fn label_folders(paths: &Paths, workspaces_root: &Path, labelling: Labelling) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_code_mode_off_no_runner_is_made() {
+        let paths = Paths::under(Path::new("/home/user/.imperium"));
+        let harness = imperium_config::HarnessSettings::default();
+        assert_eq!(harness.code_mode, imperium_config::HarnessMode::Off);
+        assert!(runner(&paths, Path::new("/work"), &harness).is_none());
+    }
 
     #[test]
     fn the_data_and_config_folders_are_labelled_and_working_folders_only_when_elsewhere() {
