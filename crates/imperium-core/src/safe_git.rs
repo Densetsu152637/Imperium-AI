@@ -3,10 +3,22 @@
 //! off on every call, contents are hashed and read without filters (`hash-object
 //! --no-filters`, `cat-file blob`), no diff driver, pager, or editor is used, nothing prompts,
 //! and git's own environment variables from the daemon's surroundings are dropped.
+//!
+//! The programs a repository's `.gitattributes` can pick (filter drivers, diff textconv and
+//! external diff commands, merge drivers) are neutralised on every call ([`drivers`]): each
+//! such key the repository's own config (local, worktree, and what they include) sets is
+//! overridden for that call with the user's own value from their global or system config, or
+//! with nothing. A filter with no command passes contents through unchanged; a diff or merge
+//! driver with no command makes git fail rather than run anything, so a diff the daemon reads
+//! passes `--no-textconv --no-ext-diff`. The user's own drivers (git-lfs) keep working: they are
+//! programs the user installed and chose for every repository, and the user's own git would run
+//! them in the same checkout. Submodules are never entered ([`check_submodules`]).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+use imperium_github::git::{DRIVER_LISTING, driver_overrides};
 
 /// A hooks folder that holds no hooks.
 #[cfg(windows)]
@@ -30,6 +42,9 @@ pub(crate) const DROPPED_ENV: &[&str] = &[
     "GIT_SSH",
     "GIT_SSH_COMMAND",
     "GIT_ASKPASS",
+    // `git config` reads only this file when it is set, so the driver listing would miss the
+    // repository's own config.
+    "GIT_CONFIG",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
     "GIT_GLOB_PATHSPECS",
@@ -37,9 +52,151 @@ pub(crate) const DROPPED_ENV: &[&str] = &[
     "GIT_ICASE_PATHSPECS",
 ];
 
-/// A git command in `dir` with hooks and fsmonitor off, no pager, no prompts, and no console
-/// window.
+/// A git command in `dir` with hooks and fsmonitor off, the repository's own filter, diff and
+/// merge drivers neutralised ([`drivers`]), no pager, no prompts, and no console window.
 pub(crate) fn command(dir: &Path) -> Command {
+    let overrides = drivers(dir);
+    let mut command = base(dir);
+    // Command-line config (`-c`), which git reads after every config file, in every git version
+    // the listing works in.
+    // The call fails instead of running with drivers it could not neutralise.
+    match overrides {
+        None => refuse(&mut command, Refusal::Unreadable),
+        // `-c` would split the name at its `=`.
+        Some(overrides) if overrides.iter().any(|(key, _)| key.contains('=')) => {
+            refuse(&mut command, Refusal::EqualsInName);
+        }
+        Some(overrides) => {
+            for (key, value) in overrides {
+                command.arg("-c").arg(format!("{key}={value}"));
+            }
+        }
+    }
+    command
+}
+
+/// Why [`command`] made a call fail.
+#[derive(Clone, Copy)]
+enum Refusal {
+    Unreadable,
+    EqualsInName,
+}
+
+/// What a refused key starts with; git names the key when it rejects it.
+const REFUSED: &str = "imperium-refused:";
+
+impl Refusal {
+    /// The `-c` key: without a dot, so git rejects it ("key does not contain a section")
+    /// before it does anything.
+    fn key(self) -> &'static str {
+        match self {
+            Refusal::Unreadable => "imperium-refused:driver-list-unreadable",
+            Refusal::EqualsInName => "imperium-refused:driver-name-holds-equals",
+        }
+    }
+
+    /// The reason, for the error message.
+    fn reason(self) -> &'static str {
+        match self {
+            Refusal::Unreadable => {
+                "the repository's filter, diff and merge drivers could not be listed (git 2.26 \
+                 or newer is needed), so git was not run"
+            }
+            Refusal::EqualsInName => {
+                "the repository's config names a filter, diff or merge driver with an `=` in \
+                 its name, which Imperium cannot turn off, so git was not run"
+            }
+        }
+    }
+}
+
+/// Makes `command` fail before git does anything, with `why` in its error.
+fn refuse(command: &mut Command, why: Refusal) {
+    command.args(["-c", why.key()]);
+}
+
+/// The overrides that neutralise the drivers the repository at `dir` sets in its own config
+/// (as git sees it in `dir`: conditional includes follow its folder and branch), or `None` when
+/// they could not be read. The keys and the reading are shared with the auto-fix git
+/// ([`imperium_github::git::driver_overrides`]).
+fn drivers(dir: &Path) -> Option<Vec<(String, String)>> {
+    let output = base(dir).args(DRIVER_LISTING).output().ok()?;
+    match output.status.code() {
+        Some(0) => driver_overrides(&output.stdout),
+        // Nothing matched.
+        Some(1) => Some(Vec::new()),
+        _ => None,
+    }
+}
+
+/// The repository's own merge drivers (`merge.<name>.driver`) that [`command`] turns off in
+/// `dir`: a merge that reaches a file using one fails ("cannot spawn") instead of running it.
+pub(crate) fn neutralised_merge_drivers(dir: &Path) -> Vec<String> {
+    drivers(dir)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(key, value)| {
+            key.starts_with("merge.") && key.ends_with(".driver") && value.is_empty()
+        })
+        .map(|(key, _)| key)
+        .collect()
+}
+
+/// How deep [`check_submodules`] follows submodules of submodules before it refuses.
+const SUBMODULE_DEPTH: usize = 8;
+
+/// Refuses (with what it found) when a populated submodule of the repository at `top`, or one
+/// of theirs, sets a driver in its own config (`.git/modules/<name>/config`), or when that
+/// cannot be told. `status`, `diff`, `add` and `commit` in the repository run git inside a
+/// populated submodule, which reads that config; the overrides [`command`] sets are the
+/// repository's own and do not name the submodule's drivers. The daemon's status calls pass
+/// `--ignore-submodules=all`; a commit's `add` and `commit` check here first.
+pub(crate) fn check_submodules(top: &Path) -> Result<(), String> {
+    check_submodules_in(top, "", 0)
+}
+
+fn check_submodules_in(top: &Path, prefix: &str, depth: usize) -> Result<(), String> {
+    // `ls-files --stage` reads only the index (no file contents), so it runs no driver.
+    let listed = run(base(top).args(["ls-files", "-z", "--stage"]))
+        .map_err(|error| format!("its submodules could not be listed ({error})"))?;
+    for record in listed.split(|byte| *byte == 0).filter(|r| !r.is_empty()) {
+        let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
+            continue;
+        };
+        // A gitlink: `160000 <sha> <stage> TAB <path>`.
+        if !record.starts_with(b"160000 ") {
+            continue;
+        }
+        let Ok(path) = std::str::from_utf8(&record[tab + 1..]) else {
+            return Err("a submodule's path is not UTF-8, so its config could not be read".into());
+        };
+        let shown = format!("{prefix}{path}");
+        let folder = top.join(path);
+        // Not populated: git has nothing inside it to run.
+        if !folder.join(".git").exists() {
+            continue;
+        }
+        if depth >= SUBMODULE_DEPTH {
+            return Err(format!("the submodule {shown} is nested too deep to check"));
+        }
+        match drivers(&folder) {
+            Some(overrides) if overrides.is_empty() => {}
+            Some(overrides) => {
+                let keys: Vec<&str> = overrides.iter().map(|(key, _)| key.as_str()).collect();
+                return Err(format!(
+                    "the submodule {shown}'s own config sets {}",
+                    keys.join(", ")
+                ));
+            }
+            None => return Err(format!("the submodule {shown}'s config could not be read")),
+        }
+        check_submodules_in(&folder, &format!("{shown}/"), depth + 1)?;
+    }
+    Ok(())
+}
+
+/// The command every daemon git call starts from, before the drivers are neutralised.
+fn base(dir: &Path) -> Command {
     let mut command = Command::new("git");
     command
         .arg("--no-pager")
@@ -50,6 +207,10 @@ pub(crate) fn command(dir: &Path) -> Command {
             NO_HOOKS,
             "-c",
             "core.fsmonitor=false",
+            // Submodules are never entered: git run inside one reads that submodule's own config
+            // (its drivers), which these overrides do not cover.
+            "-c",
+            "submodule.recurse=false",
             "-c",
             "gc.auto=0",
             "-c",
@@ -134,10 +295,23 @@ fn failure(command: &Command, stderr: &[u8]) -> String {
         .flatten()
         .next()
         .unwrap_or_default();
-    format!(
-        "git {sub} failed: {}",
-        String::from_utf8_lossy(stderr).trim()
-    )
+    let stderr = String::from_utf8_lossy(stderr);
+    if stderr.contains(REFUSED)
+        && let Some(why) = [Refusal::Unreadable, Refusal::EqualsInName]
+            .into_iter()
+            .find(|why| args.iter().any(|arg| arg == why.key()))
+    {
+        return format!("git {sub} refused: {}", why.reason());
+    }
+    format!("git {sub} failed: {}", stderr.trim())
+}
+
+/// `git status --porcelain` in `dir`, submodules left out: git run inside a populated submodule
+/// reads that submodule's own config, and so its drivers.
+pub(crate) fn status(dir: &Path) -> Command {
+    let mut command = command(dir);
+    command.args(["status", "--porcelain", "--ignore-submodules=all"]);
+    command
 }
 
 /// Output as trimmed text.
@@ -167,5 +341,533 @@ pub(crate) fn plain(path: &Path) -> PathBuf {
     match shown.strip_prefix(r"\\?\") {
         Some(rest) if !rest.starts_with("UNC") => PathBuf::from(rest),
         _ => path.to_path_buf(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checkpoints::{self, HashCache};
+
+    /// git as a person runs it, with every driver the repository names.
+    fn plain_git(dir: &Path, args: &[&str]) -> std::process::Output {
+        Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn set(dir: &Path, args: &[&str]) {
+        let out = plain_git(dir, args);
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// The daemon's git, with an identity for commits.
+    fn daemon(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+        run(command(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args))
+    }
+
+    struct Evil {
+        _dir: tempfile::TempDir,
+        top: PathBuf,
+        marker: PathBuf,
+        spare: PathBuf,
+    }
+
+    impl Evil {
+        fn ran(&self) -> Option<String> {
+            std::fs::read_to_string(&self.marker).ok()
+        }
+
+        fn assert_nothing_ran(&self, step: &str) {
+            assert_eq!(self.ran(), None, "{step}: a repository's driver ran");
+        }
+    }
+
+    /// Where [`evil_repo`] writes the drivers: which of the repository's own config files.
+    #[derive(Clone, Copy)]
+    enum Place {
+        /// `.git/config`.
+        Local,
+        /// A file `.git/config` includes (`include.path`).
+        Included,
+        /// The worktree's own `config.worktree` (`extensions.worktreeConfig`).
+        Worktree,
+    }
+
+    /// A driver program that appends `name` to `marker` (filters and textconv then pass the
+    /// contents through).
+    fn program(marker: &Path, key: &str, name: &str) -> String {
+        let shown = marker.display().to_string().replace('\\', "/");
+        let passes = [".clean", ".smudge", ".textconv"]
+            .iter()
+            .any(|end| key.ends_with(end));
+        format!(
+            "echo {name} >> \"{shown}\"{}",
+            if passes { "; cat" } else { "" }
+        )
+    }
+
+    /// A repository on `main` (and a branch `other` changing the same line) whose
+    /// `.gitattributes` holds `attributes`, and whose own config then names `drivers` (`(key,
+    /// name)`, each a [`program`]). The working tree has an uncommitted change.
+    fn evil_repo(attributes: &str, drivers: &[(&str, &str)]) -> Evil {
+        evil_repo_in(attributes, drivers, Place::Local)
+    }
+
+    fn evil_repo_in(attributes: &str, drivers: &[(&str, &str)], place: Place) -> Evil {
+        let dir = tempfile::tempdir().unwrap();
+        let spare = plain(&dir.path().canonicalize().unwrap());
+        let top = spare.join("repo");
+        std::fs::create_dir(&top).unwrap();
+        let marker = spare.join("marker");
+        set(&top, &["init", "-q"]);
+        set(&top, &["config", "core.autocrlf", "false"]);
+        std::fs::write(top.join(".gitattributes"), format!("{attributes}\n")).unwrap();
+        std::fs::write(top.join("a.txt"), "base\n").unwrap();
+        set(&top, &["add", "-A"]);
+        set(&top, &["commit", "-q", "-m", "base"]);
+        set(&top, &["checkout", "-q", "-b", "other"]);
+        std::fs::write(top.join("a.txt"), "other\n").unwrap();
+        set(&top, &["commit", "-q", "-am", "other"]);
+        set(&top, &["checkout", "-q", "main"]);
+        std::fs::write(top.join("a.txt"), "main\n").unwrap();
+        set(&top, &["commit", "-q", "-am", "main"]);
+        // The drivers only now, so setting the repository up ran none of them.
+        let included = spare.join("included.config");
+        let included_shown = included.display().to_string();
+        let scope: Vec<&str> = match place {
+            Place::Local => Vec::new(),
+            Place::Included => vec!["--file", included_shown.as_str()],
+            Place::Worktree => {
+                set(&top, &["config", "core.repositoryFormatVersion", "1"]);
+                set(&top, &["config", "extensions.worktreeConfig", "true"]);
+                vec!["--worktree"]
+            }
+        };
+        for (key, name) in drivers {
+            let program = program(&marker, key, name);
+            let mut args = vec!["config"];
+            args.extend(scope.iter().copied());
+            args.push(key);
+            args.push(&program);
+            set(&top, &args);
+        }
+        if let Place::Included = place {
+            let path = included_shown.replace('\\', "/");
+            set(&top, &["config", "include.path", &path]);
+        }
+        std::fs::write(top.join("a.txt"), "changed in the working tree\n").unwrap();
+        Evil {
+            _dir: dir,
+            top,
+            marker,
+            spare,
+        }
+    }
+
+    const FILTERS: &[(&str, &str)] = &[
+        ("filter.evil.clean", "clean"),
+        ("filter.evil.smudge", "smudge"),
+    ];
+
+    #[test]
+    fn a_repositorys_filter_drivers_never_run_in_the_daemons_git() {
+        filters_never_run(&evil_repo("* filter=evil", FILTERS));
+    }
+
+    #[test]
+    fn filter_drivers_in_an_included_config_never_run_in_the_daemons_git() {
+        filters_never_run(&evil_repo_in("* filter=evil", FILTERS, Place::Included));
+    }
+
+    #[test]
+    fn filter_drivers_in_the_worktrees_own_config_never_run_in_the_daemons_git() {
+        filters_never_run(&evil_repo_in("* filter=evil", FILTERS, Place::Worktree));
+    }
+
+    #[test]
+    fn a_long_running_filter_process_never_runs_in_the_daemons_git() {
+        filters_never_run(&evil_repo(
+            "* filter=evil",
+            &[("filter.evil.process", "process")],
+        ));
+    }
+
+    /// Every daemon git path through the repository `evil`, whose attributes send every file to
+    /// a required filter its own config names, runs no filter.
+    fn filters_never_run(evil: &Evil) {
+        let top = &evil.top;
+        set(top, &["config", "filter.evil.required", "true"]);
+
+        // The drivers are real: git as a person runs it runs them (a filter process that does
+        // not speak git's protocol fails the call too).
+        let _ = plain_git(top, &["hash-object", "a.txt"]);
+        assert!(evil.ran().is_some(), "the test's filter runs");
+        std::fs::remove_file(&evil.marker).unwrap();
+
+        // Checkpoint: the files, a tree and a commit.
+        let mut cache = HashCache::default();
+        let files = checkpoints::working_files(top, &mut cache).unwrap();
+        let tree = checkpoints::write_tree(top, &files, &evil.spare.join("index.tmp")).unwrap();
+        let parent = head(top).unwrap();
+        let checkpoint = checkpoints::commit_tree(top, &tree, Some(&parent), "checkpoint").unwrap();
+        evil.assert_nothing_ran("checkpoint");
+
+        // Rewind: the working tree back to the checkpoint after another change.
+        std::fs::write(top.join("a.txt"), "later\n").unwrap();
+        let target = checkpoints::commit_files(top, &checkpoint).unwrap();
+        checkpoints::restore(top, &target, &mut cache).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(top.join("a.txt")).unwrap(),
+            "changed in the working tree\n"
+        );
+        evil.assert_nothing_ran("rewind");
+
+        // Status, diff, add and commit, as the review and writers run them; the review and
+        // writers refuse to commit in such a repository at all.
+        let refused =
+            crate::review::check_repository_config(top, crate::review::Step::Commit, "commit it");
+        assert!(
+            refused.is_err(),
+            "a repository with filters is not committed in"
+        );
+        daemon(top, &["status", "--porcelain", "--untracked-files=all"]).unwrap();
+        daemon(top, &["diff", "--no-ext-diff", "--no-textconv", "--stat"]).unwrap();
+        daemon(top, &["add", "-A"]).unwrap();
+        daemon(
+            top,
+            &["diff", "--cached", "-z", "--name-only", "--no-ext-diff"],
+        )
+        .unwrap();
+        daemon(top, &["commit", "--no-verify", "-q", "-m", "kept"]).unwrap();
+        evil.assert_nothing_ran("status, diff, add and commit");
+
+        // Stash, commit -a, reset and checkout (smudge).
+        std::fs::write(top.join("a.txt"), "stashed\n").unwrap();
+        daemon(top, &["stash", "push", "-q"]).unwrap();
+        daemon(top, &["stash", "pop", "-q"]).unwrap();
+        daemon(top, &["commit", "--no-verify", "-q", "-am", "stashed"]).unwrap();
+        daemon(top, &["reset", "-q", "--hard", "HEAD~1"]).unwrap();
+        daemon(top, &["checkout", "-q", "other"]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(top.join("a.txt")).unwrap(),
+            "other\n"
+        );
+        daemon(top, &["checkout", "-q", "main"]).unwrap();
+        evil.assert_nothing_ran("stash, commit -a, reset and checkout");
+
+        // Worktrees: the session's are refused outright; a worktree checked out anyway runs no
+        // smudge filter either.
+        let folders = [top.display().to_string()];
+        let refused = crate::worktrees::create(&folders, "session", Some(&evil.spare));
+        assert!(
+            refused.is_err(),
+            "a repository with filters is not checked out"
+        );
+        let tree = evil.spare.join("tree");
+        let shown = tree.display().to_string();
+        daemon(
+            top,
+            &["worktree", "add", "-q", "-b", "writer", "--", &shown],
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tree.join("a.txt")).unwrap(),
+            "changed in the working tree\n"
+        );
+        evil.assert_nothing_ran("worktree");
+    }
+
+    /// A repository whose `.gitattributes` sends every file to `filter.evil`, whose smudge
+    /// command only a file `.git/config` includes under `condition` (`includeIf`) names: the
+    /// repository's main checkout never sees it.
+    fn conditional_evil(condition: &str) -> Evil {
+        let evil = evil_repo("* filter=evil", &[]);
+        let included = evil.spare.join("conditional.config");
+        let shown = included.display().to_string().replace('\\', "/");
+        let key = "filter.evil.smudge";
+        let program = program(&evil.marker, key, "smudge");
+        set(&evil.top, &["config", "--file", &shown, key, &program]);
+        set(
+            &evil.top,
+            &["config", &format!("includeIf.{condition}.path"), &shown],
+        );
+        evil
+    }
+
+    /// A session worktree of `evil` on `branch` runs no smudge filter that a conditional include
+    /// names, whether the repository's own git would see it there or not.
+    fn conditional_filter_never_runs(evil: &Evil, branch: &str, probe: &str) {
+        // The driver is real: git as a person runs it, in a linked worktree on such a branch.
+        let shown = evil.spare.join("probe").display().to_string();
+        let _ = plain_git(
+            &evil.top,
+            &["worktree", "add", "-q", "-b", probe, "--", &shown],
+        );
+        assert!(evil.ran().is_some(), "the test's conditional filter runs");
+        std::fs::remove_file(&evil.marker).unwrap();
+
+        let folders = [evil.top.display().to_string()];
+        let result = crate::worktrees::create(&folders, branch, Some(&evil.spare.join("trees")));
+        evil.assert_nothing_ran("a session worktree");
+        let refused = result.unwrap_err();
+        assert!(refused.contains("includeif."), "{refused}");
+
+        // Past that refusal, as the session worktree is made: added with nothing checked out,
+        // then checked and checked out inside it, where git sees the conditional include.
+        let tree = evil.spare.join("unchecked");
+        let shown = tree.display().to_string();
+        set(
+            &evil.top,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--no-checkout",
+                "-b",
+                branch,
+                "--",
+                &shown,
+            ],
+        );
+        evil.assert_nothing_ran("a worktree added with nothing checked out");
+        let refused = crate::review::check_repository_config(
+            &tree,
+            crate::review::Step::Checkout,
+            "add the worktree",
+        )
+        .unwrap_err();
+        assert!(refused.contains("filter.evil.smudge"), "{refused}");
+        daemon(&tree, &["reset", "-q", "--hard", "HEAD"]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tree.join("a.txt")).unwrap(),
+            "main\n"
+        );
+        evil.assert_nothing_ran("the checkout inside the worktree");
+    }
+
+    #[test]
+    fn a_filter_a_gitdir_conditional_include_names_never_runs_in_a_session_worktree() {
+        let evil = conditional_evil("gitdir:**/worktrees/**");
+        conditional_filter_never_runs(&evil, "imperium/session", "probe");
+    }
+
+    #[test]
+    fn a_filter_an_onbranch_conditional_include_names_never_runs_in_a_session_worktree() {
+        let evil = conditional_evil("onbranch:imperium/**");
+        conditional_filter_never_runs(&evil, "imperium/session", "imperium/probe");
+    }
+
+    #[test]
+    fn a_submodules_own_filter_drivers_never_run_in_the_daemons_git() {
+        let evil = evil_repo("", &[]);
+        let top = &evil.top;
+        // A submodule whose files go to a filter its own config (`.git/modules/sub/config`)
+        // names.
+        let source = evil.spare.join("source");
+        std::fs::create_dir(&source).unwrap();
+        set(&source, &["init", "-q"]);
+        set(&source, &["config", "core.autocrlf", "false"]);
+        std::fs::write(source.join(".gitattributes"), "* filter=evil\n").unwrap();
+        std::fs::write(source.join("b.txt"), "b\n").unwrap();
+        set(&source, &["add", "-A"]);
+        set(&source, &["commit", "-q", "-m", "sub"]);
+        let url = source.display().to_string().replace('\\', "/");
+        set(
+            top,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &url,
+                "sub",
+            ],
+        );
+        set(top, &["commit", "-q", "-m", "submodule"]);
+        let sub = top.join("sub");
+        set(&sub, &["config", "core.autocrlf", "false"]);
+        for (key, name) in FILTERS {
+            set(&sub, &["config", key, &program(&evil.marker, key, name)]);
+        }
+        std::fs::write(sub.join("b.txt"), "changed in the submodule\n").unwrap();
+
+        // The drivers are real: git's status in the repository runs the submodule's.
+        let _ = plain_git(top, &["status", "--porcelain"]);
+        assert!(evil.ran().is_some(), "the test's submodule filter runs");
+        std::fs::remove_file(&evil.marker).unwrap();
+
+        // The daemon's status (as the writers run it), its index diffs and a checkpoint enter
+        // no submodule.
+        run(status(top).arg("--untracked-files=all")).unwrap();
+        run(&mut status(top)).unwrap();
+        daemon(
+            top,
+            &["diff", "--cached", "-z", "--name-only", "--no-ext-diff"],
+        )
+        .unwrap();
+        checkpoints::working_files(top, &mut HashCache::default()).unwrap();
+        evil.assert_nothing_ran("status, diff and checkpoint");
+
+        // A commit (whose `add` and `commit` would enter it) is refused, naming the submodule.
+        let refused =
+            crate::review::check_repository_config(top, crate::review::Step::Commit, "commit it")
+                .unwrap_err();
+        assert!(refused.contains("submodule sub"), "{refused}");
+        assert!(refused.contains("filter.evil.clean"), "{refused}");
+        evil.assert_nothing_ran("the commit check");
+
+        // Without drivers of its own, the submodule does not stop a commit.
+        for (key, _) in FILTERS {
+            set(&sub, &["config", "--unset", key]);
+        }
+        crate::review::check_repository_config(top, crate::review::Step::Commit, "commit it")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_config_file_named_by_the_surroundings_is_dropped() {
+        // `GIT_CONFIG` makes `git config` read only that file, so the driver listing would miss
+        // the repository's own config.
+        assert!(DROPPED_ENV.contains(&"GIT_CONFIG"));
+        let dir = tempfile::tempdir().unwrap();
+        let git = command(dir.path());
+        assert!(
+            git.get_envs()
+                .any(|(key, value)| key == "GIT_CONFIG" && value.is_none()),
+            "GIT_CONFIG is removed"
+        );
+    }
+
+    #[test]
+    fn a_repositorys_diff_and_merge_drivers_never_run_in_the_daemons_git() {
+        let evil = evil_repo(
+            "* diff=evil merge=evil",
+            &[
+                ("diff.evil.textconv", "textconv"),
+                ("diff.evil.command", "command"),
+                ("diff.external", "external"),
+                ("merge.evil.driver", "merge"),
+            ],
+        );
+        let top = &evil.top;
+
+        // The drivers are real: git as a person runs them (the external diff may fail).
+        let _ = plain_git(top, &["diff"]);
+        assert!(evil.ran().is_some(), "the test's diff driver runs");
+        std::fs::remove_file(&evil.marker).unwrap();
+
+        // The diffs the daemon reads turn drivers off and see the contents as stored.
+        let diff = daemon(top, &["diff", "--no-ext-diff", "--no-textconv"]).unwrap();
+        assert!(text(&diff).contains("+changed in the working tree"));
+        daemon(
+            top,
+            &["diff", "--no-ext-diff", "--name-status", "HEAD~1", "HEAD"],
+        )
+        .unwrap();
+        // Any other diff fails rather than run the repository's program.
+        for args in [
+            &["diff"][..],
+            &["log", "-p", "-1"],
+            &["show", "HEAD"],
+            &["blame", "a.txt"],
+        ] {
+            let _ = daemon(top, args);
+        }
+        evil.assert_nothing_ran("diff, log -p, show and blame");
+
+        // A merge (in memory, as the writers' outlook) uses no merge driver of the repository's.
+        let _ = command(top)
+            .args(["merge-tree", "--write-tree", "--name-only", "main", "other"])
+            .output()
+            .unwrap();
+        evil.assert_nothing_ran("merge-tree");
+    }
+
+    fn overrides_of(listing: &str) -> Option<Vec<(String, String)>> {
+        driver_overrides(listing.as_bytes())
+    }
+
+    #[test]
+    fn the_users_own_drivers_stay_and_the_repositorys_are_neutralised() {
+        let listing = [
+            "system\0filter.lfs.clean\ngit-lfs clean -- %f",
+            "global\0filter.lfs.process\ngit-lfs filter-process",
+            "global\0filter.lfs.required\ntrue",
+            "local\0filter.lfs.process\nevil",
+            "worktree\0filter.Evil.clean\nevil",
+            "local\0filter.Evil.required\ntrue",
+            "local\0diff.evil.textconv\nevil",
+            "local\0diff.external\nevil",
+            "local\0merge.evil.driver\nevil",
+            "local\0merge.evil.driver\nagain",
+            "",
+        ]
+        .join("\0");
+        let expected = [
+            // The repository's value for the user's driver gives way to the user's.
+            ("filter.lfs.process", "git-lfs filter-process"),
+            ("filter.Evil.clean", ""),
+            ("filter.Evil.required", "false"),
+            ("diff.evil.textconv", ""),
+            ("diff.external", ""),
+            ("merge.evil.driver", ""),
+        ];
+        assert_eq!(
+            overrides_of(&listing),
+            Some(
+                expected
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect()
+            )
+        );
+        // Only the user's own drivers: nothing to override.
+        assert_eq!(
+            overrides_of("global\0filter.lfs.clean\ngit-lfs clean -- %f\0"),
+            Some(Vec::new())
+        );
+        // A listing cut short is not trusted.
+        assert_eq!(overrides_of("local"), None);
+        assert_eq!(overrides_of("local\0\nvalue\0"), None);
+    }
+
+    #[test]
+    fn a_driver_list_that_cannot_be_read_fails_the_call() {
+        let dir = tempfile::tempdir().unwrap();
+        set(dir.path(), &["init", "-q"]);
+        run(base(dir.path()).arg("status")).unwrap();
+        let mut git = base(dir.path());
+        refuse(&mut git, Refusal::Unreadable);
+        git.arg("status");
+        let error = run(&mut git).unwrap_err();
+        assert_eq!(
+            error,
+            format!("git status refused: {}", Refusal::Unreadable.reason())
+        );
+        assert!(error.contains("could not be listed"), "{error}");
+        // A driver whose name holds an `=`, which `-c` cannot name, refuses the call too.
+        set(dir.path(), &["config", "filter.a=b.clean", "echo never"]);
+        let error = run(command(dir.path()).arg("status")).unwrap_err();
+        assert!(error.starts_with("git status refused: "), "{error}");
+        assert!(error.contains("with an `=` in its name"), "{error}");
     }
 }
