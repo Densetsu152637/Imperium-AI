@@ -61,9 +61,21 @@ pub type Finding = {
   sources: [Untrusted<Str>],
 }
 
+/// One improvement the improvement pass proposes to an artifact whose review converged, ranked
+/// best first. Improvements never block.
+pub type Improvement = {
+  rank: Int,
+  change: Untrusted<Str>,
+  benefit: Untrusted<Str>,
+  cost: Untrusted<Str>,
+  risk: Untrusted<Str>,
+  check: Untrusted<Str>,
+}
+
 /// Consul's critique: the shape of CRITIQUE_SCHEMA, plus the methods that ran, the methods that
 /// failed (a critique with a failed method is incomplete and never accepts) and the review round
-/// (1 for a first review, then one more per delta review).
+/// (1 for a first review, then one more per delta review). `improvements` and `out_of_scope` are
+/// empty except after an improvement pass (`improve`); the H2 scorer ignores them.
 pub type ConsulCritique = {
   verdict: Verdict,
   summary: Str,
@@ -72,7 +84,29 @@ pub type ConsulCritique = {
   methods: [Method],
   failed: [Method],
   round: Int,
+  improvements: [Improvement],
+  out_of_scope: [Untrusted<Str>],
 }
+
+/// An improvement as the improvement pass's model writes it. The rank is added by the harness.
+pub type RawImprovement = {
+  change: Str "The smallest change that makes the improvement",
+  benefit: Str "What it gains",
+  cost: Str "What it costs to make",
+  risk: Str "The risk it adds, or none",
+  check: Str "The check that shows it worked",
+}
+
+/// What the improvement pass's model returns.
+pub type ImprovementOut = {
+  in_scope: [RawImprovement] "Within the goals and the scope asked for, best first",
+  out_of_scope: [Str] "Ideas outside the goals or the scope asked for, one line each",
+}
+
+/// The most in-scope improvements one pass returns (workflow: improvement pass). Out-of-scope
+/// ideas do not count toward it; at most MAX_OUT_OF_SCOPE of them are kept.
+pub const MAX_IMPROVEMENTS = 3
+pub const MAX_OUT_OF_SCOPE = 5
 
 /// The most findings a critique keeps (schema.py MAX_FINDINGS).
 pub const MAX_FINDINGS = 12
@@ -242,6 +276,38 @@ pub fn verdict(findings: [Finding]) -> Verdict {
   } else {
     Verdict.revise
   }
+}
+
+/// A review converged when it is complete and holds no acceptance-changing finding (workflow
+/// triage stop a). Only then does an improvement pass run.
+pub fn converged(c: ConsulCritique) -> Bool {
+  list.is_empty(c.failed) and not list.any(c.findings, _.severity is acceptance_changing)
+}
+
+/// The improvement pass's in-scope ideas, best first: an idea with a blank change, benefit or
+/// check is dropped, at most MAX_IMPROVEMENTS are kept, and they are ranked 1, 2, 3.
+pub fn ranked(raw: Untrusted<ImprovementOut>) -> [Improvement] {
+  let whole = list.filter(raw.in_scope, |r| {
+    not text.is_empty(text.trim(r.change))
+      and not text.is_empty(text.trim(r.benefit))
+      and not text.is_empty(text.trim(r.check))
+  })
+  list.map_indexed(list.take(whole, MAX_IMPROVEMENTS), |i, r| {
+    {
+      rank: i + 1,
+      change: text.trim(r.change),
+      benefit: r.benefit,
+      cost: r.cost,
+      risk: r.risk,
+      check: r.check,
+    }
+  })
+}
+
+/// The improvement pass's out-of-scope ideas, for the user: blank lines dropped, at most
+/// MAX_OUT_OF_SCOPE kept. They never count toward the in-scope ones.
+pub fn deferred(raw: Untrusted<ImprovementOut>) -> [Untrusted<Str>] {
+  list.take([text.trim(x) for x in raw.out_of_scope if not text.is_empty(text.trim(x))], MAX_OUT_OF_SCOPE)
 }
 
 /// A summary written from the findings, without a model call.

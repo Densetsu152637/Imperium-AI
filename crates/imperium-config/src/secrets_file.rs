@@ -26,9 +26,8 @@ use std::sync::{Arc, Mutex};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use chacha20poly1305::aead::rand_core::RngCore;
-use chacha20poly1305::aead::{Aead, OsRng, Payload};
-use chacha20poly1305::{Key, KeyInit, XChaCha20Poly1305, XNonce};
+use chacha20poly1305::aead::{Aead, Payload};
+use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use zeroize::Zeroizing;
 
 use crate::paths::Paths;
@@ -305,9 +304,11 @@ impl FileSecrets {
         }
         let key = self.key_for(&envelope.kdf, false)?;
         let aad = Envelope::associated_data(envelope.version, &envelope.kdf);
-        let plain = XChaCha20Poly1305::new(Key::from_slice(&key[..]))
+        let plain = XChaCha20Poly1305::new_from_slice(&key[..])
+            .map_err(|_| file_error("the secret file's key is the wrong length"))?
             .decrypt(
-                XNonce::from_slice(&nonce),
+                &XNonce::try_from(&nonce[..])
+                    .map_err(|_| file_error("the secret file's nonce is the wrong length"))?,
                 Payload {
                     msg: &ciphertext,
                     aad: &aad,
@@ -343,11 +344,13 @@ impl FileSecrets {
         );
         // A fresh random nonce per write; 192 bits make a repeat negligible.
         let mut nonce = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce);
+        fill_random(&mut nonce)?;
         let aad = Envelope::associated_data(FORMAT_VERSION, &kdf);
-        let ciphertext = XChaCha20Poly1305::new(Key::from_slice(&key[..]))
+        let ciphertext = XChaCha20Poly1305::new_from_slice(&key[..])
+            .map_err(|_| file_error("the secret file's key is the wrong length"))?
             .encrypt(
-                XNonce::from_slice(&nonce),
+                &XNonce::try_from(&nonce[..])
+                    .map_err(|_| file_error("the secret file's nonce is the wrong length"))?,
                 Payload {
                     msg: &plain,
                     aad: &aad,
@@ -380,7 +383,7 @@ impl FileSecrets {
             KeySource::KeyFile(_) => KdfHeader::Keyfile,
             KeySource::Passphrase(_) => {
                 let mut salt = [0u8; SALT_LEN];
-                OsRng.fill_bytes(&mut salt);
+                fill_random(&mut salt)?;
                 KdfHeader::Argon2id {
                     salt: BASE64.encode(salt),
                     cost: self.cost,
@@ -503,7 +506,7 @@ fn read_key_file(path: &Path, may_create: bool) -> Result<Zeroizing<[u8; KEY_LEN
         ))),
         None => {
             let mut key = Zeroizing::new([0u8; KEY_LEN]);
-            OsRng.fill_bytes(&mut key[..]);
+            fill_random(&mut key[..])?;
             if let Some(parent) = path.parent() {
                 create_private_dir(parent)?;
             }
@@ -616,7 +619,7 @@ fn open_private(path: &Path) -> std::io::Result<fs::File> {
 /// syncs the folder so the rename survives a crash.
 fn write_private_atomically(path: &Path, bytes: &[u8]) -> Result<(), SecretError> {
     let mut suffix = [0u8; 8];
-    OsRng.fill_bytes(&mut suffix);
+    fill_random(&mut suffix)?;
     let suffix: String = suffix.iter().map(|byte| format!("{byte:02x}")).collect();
     let temp = path.with_extension(format!("{suffix}.tmp"));
     let write = || -> std::io::Result<()> {
@@ -657,6 +660,12 @@ fn decode(text: &str, what: &str) -> Result<Vec<u8>, SecretError> {
     BASE64
         .decode(text)
         .map_err(|_| file_error(format!("the secret file's {what} is not valid base64")))
+}
+
+/// Fills `buffer` from the operating system's random source.
+fn fill_random(buffer: &mut [u8]) -> Result<(), SecretError> {
+    getrandom::fill(buffer)
+        .map_err(|error| file_error(format!("the system's random source failed: {error}")))
 }
 
 fn file_error(message: impl Into<String>) -> SecretError {
@@ -791,6 +800,42 @@ fn write_backend_record(path: &Path, backend: SecretBackend) -> Result<(), Secre
     // Not a secret, but written like one: a new owner-only temporary file renamed into place,
     // which replaces a symbolic link at the path instead of following it.
     write_private_atomically(path, text.as_bytes())
+}
+
+/// The record's text when the daemon reads secrets from the read-only directory store
+/// (`secrets.store = "directory"`).
+const DIRECTORY_RECORD: &str = "directory";
+
+/// Records in the data folder (`secrets.backend`) that the daemon uses the read-only directory
+/// store, so `imperium secret` follows it and refuses writes instead of opening the keychain or
+/// the encrypted file. Called by the daemon at start.
+pub fn record_directory_backend(paths: &Paths) -> Result<(), SecretError> {
+    let path = paths.data_dir().join("secrets.backend");
+    if let Some(parent) = path.parent() {
+        create_private_dir(parent)?;
+    }
+    write_private_atomically(
+        &path,
+        format!(
+            "{DIRECTORY_RECORD}
+"
+        )
+        .as_bytes(),
+    )
+}
+
+/// Whether the daemon recorded the read-only directory store.
+pub fn directory_backend_recorded(paths: &Paths) -> bool {
+    fs::read_to_string(paths.data_dir().join("secrets.backend"))
+        .is_ok_and(|text| text.trim() == DIRECTORY_RECORD)
+}
+
+/// Removes a record of the directory store, when the daemon starts with another store (so the CLI
+/// does not keep following a record that is no longer true).
+pub fn forget_directory_backend(paths: &Paths) {
+    if directory_backend_recorded(paths) {
+        let _ = fs::remove_file(paths.data_dir().join("secrets.backend"));
+    }
 }
 
 impl AutoSecrets {
@@ -1539,5 +1584,71 @@ mod tests {
         assert_eq!(auto.load(&name("a")).unwrap().as_deref(), Some("new"));
         assert!(auto.delete(&name("a")).unwrap());
         assert_eq!(auto.load(&name("a")).unwrap(), None);
+    }
+
+    // Written by the code before argon2 0.6 and chacha20poly1305 0.11 (experimental at f8b01894),
+    // holding the secret `alpha` = "first value". A secrets file made by an earlier build has to
+    // keep opening after the dependency bump.
+    const OLD_PASSPHRASE_FILE: &str = r#"{
+  "version": 1,
+  "kdf": {
+    "kind": "argon2id",
+    "salt": "6ACETbmjn95KEAHi0bYl2g==",
+    "memory_kib": 8192,
+    "iterations": 1,
+    "lanes": 1
+  },
+  "nonce": "7tpxxz4otxxi3CikV1W7/Kjs//BagHNl",
+  "ciphertext": "s9mlicmgsyrMDfWr4sAr5cctlMew/4Kvr/ETJ6SRVH7PGz74phus"
+}"#;
+    const OLD_KEY_FILE: &str = r#"{
+  "version": 1,
+  "kdf": {
+    "kind": "keyfile"
+  },
+  "nonce": "EE//c0uEMI4TpBDneFFkcxD1o6eXAS8/",
+  "ciphertext": "tUR7dmHz0X7Q7Oj3dRYVdWLD8H858u0nZzcoRVnDXSpp8JSOJu4T"
+}"#;
+
+    #[test]
+    fn a_passphrase_file_made_before_the_dependency_bump_still_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        write_private(
+            &dir.path().join("secrets.enc"),
+            OLD_PASSPHRASE_FILE.as_bytes(),
+        );
+        let store = passphrase_store(dir.path(), "fixture passphrase");
+        assert_eq!(
+            store.load(&name("alpha")).unwrap().as_deref(),
+            Some("first value")
+        );
+        let error = passphrase_store(dir.path(), "wrong")
+            .load(&name("alpha"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("wrong passphrase"), "{error}");
+    }
+
+    #[test]
+    fn a_key_file_secret_file_made_before_the_dependency_bump_still_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        write_private(&dir.path().join("secrets.key"), &[7u8; KEY_LEN]);
+        write_private(&dir.path().join("secrets.enc"), OLD_KEY_FILE.as_bytes());
+        assert_eq!(
+            key_file_store(dir.path())
+                .load(&name("alpha"))
+                .unwrap()
+                .as_deref(),
+            Some("first value")
+        );
+    }
+
+    fn write_private(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
     }
 }

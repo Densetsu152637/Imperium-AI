@@ -540,6 +540,9 @@ fn start<R: Runtime>(app: &AppHandle<R>, daemon: &Path) -> Result<Child, String>
     if let Ok(resources) = app.path().resource_dir() {
         command.env("IMPERIUM_RESOURCE_DIR", resources);
     }
+    // Neither where the units live nor their caps come from this app's environment, whether the
+    // daemon is started persistent or on demand.
+    imperium_client::launch::withhold_limit_settings(&mut command);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

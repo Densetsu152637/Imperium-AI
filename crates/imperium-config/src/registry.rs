@@ -177,6 +177,30 @@ pub static SETTINGS: &[SettingDef] = &[
     // make every NCM load fail on an unknown argument.
     def("runtime.ncm.context", "NCM context per call", STRING, "Most tokens one call to an NCM model may use: auto (the model's ceiling, capped to what fits) or a number of tokens. Default 32768: prefill, not memory, is what a long context costs."),
     def("runtime.ncm.extra_args", "Extra ncm-server arguments", StringList, "Arguments added to every ncm-server. --host and --port are refused: it always listens on 127.0.0.1."),
+    live(choice("limits.mode", "Resource caps", &["enforce", "warn", "off"], "What happens when a process Imperium started reaches its cap: enforce (the OS stops it and the agent is told), warn (only noted), or off (no caps at all; the low-memory watchdog keeps its own switch). Only you can change it: an agent's `imperium config set limits.mode` is refused, and a project's file or an environment variable can only move it towards enforce.")),
+    live(def("limits.commands.memory_mb", "Commands: memory (MiB)", STRING, "Memory of one unit of an agent's commands (foreground, background, scheduled, environment runtimes, installs): auto (25% of RAM, between 2 and 16 GiB) or a number of MiB (at least 64). A unit that reaches it is stopped whole, with everything it started.")),
+    live(def("limits.commands.processes", "Commands: processes", STRING, "Processes in one unit of an agent's commands (foreground, background, scheduled, environment runtimes, installs): auto (1024) or a number (at least 8). Linux counts tasks, threads included, so its cap is a multiple of this.")),
+    live(def("limits.commands.cpu_percent", "Commands: CPU (%)", Integer, "Share of the whole machine's CPU one unit of an agent's commands (foreground, background, scheduled, environment runtimes, installs) may use, 5 to 100; 0 is no cap. Not enforced on macOS or on Linux without a delegated cgroup.")),
+    live(def("limits.mcp.memory_mb", "MCP servers: memory (MiB)", STRING, "Memory of one unit of stdio MCP servers, plugin servers included: auto (2 GiB) or a number of MiB (at least 64). A unit that reaches it is stopped whole, with everything it started.")),
+    live(def("limits.mcp.processes", "MCP servers: processes", STRING, "Processes in one unit of stdio MCP servers, plugin servers included: auto (256) or a number (at least 8). Linux counts tasks, threads included, so its cap is a multiple of this.")),
+    live(def("limits.mcp.cpu_percent", "MCP servers: CPU (%)", Integer, "Share of the whole machine's CPU one unit of stdio MCP servers, plugin servers included may use, 5 to 100; 0 is no cap. Not enforced on macOS or on Linux without a delegated cgroup.")),
+    live(def("limits.hooks.memory_mb", "Hooks: memory (MiB)", STRING, "Memory of one unit of command hooks: auto (2 GiB) or a number of MiB (at least 64). A unit that reaches it is stopped whole, with everything it started.")),
+    live(def("limits.hooks.processes", "Hooks: processes", STRING, "Processes in one unit of command hooks: auto (64) or a number (at least 8). Linux counts tasks, threads included, so its cap is a multiple of this.")),
+    live(def("limits.hooks.cpu_percent", "Hooks: CPU (%)", Integer, "Share of the whole machine's CPU one unit of command hooks may use, 5 to 100; 0 is no cap. Not enforced on macOS or on Linux without a delegated cgroup.")),
+    live(def("limits.browser.memory_mb", "Browser: memory (MiB)", STRING, "Memory of one unit of the browser an agent drives: auto (4 GiB) or a number of MiB (at least 64). A unit that reaches it is stopped whole, with everything it started.")),
+    live(def("limits.browser.processes", "Browser: processes", STRING, "Processes in one unit of the browser an agent drives: auto (512) or a number (at least 8). Linux counts tasks, threads included, so its cap is a multiple of this.")),
+    live(def("limits.browser.cpu_percent", "Browser: CPU (%)", Integer, "Share of the whole machine's CPU one unit of the browser an agent drives may use, 5 to 100; 0 is no cap. Not enforced on macOS or on Linux without a delegated cgroup.")),
+    live(def("limits.internal.memory_mb", "Daemon tools: memory (MiB)", STRING, "Memory of one unit of git, gh, probes and the updater: auto (2 GiB) or a number of MiB (at least 64). A unit that reaches it is stopped whole, with everything it started.")),
+    live(def("limits.internal.processes", "Daemon tools: processes", STRING, "Processes in one unit of git, gh, probes and the updater: auto (128) or a number (at least 8). Linux counts tasks, threads included, so its cap is a multiple of this.")),
+    live(def("limits.internal.cpu_percent", "Daemon tools: CPU (%)", Integer, "Share of the whole machine's CPU one unit of git, gh, probes and the updater may use, 5 to 100; 0 is no cap. Not enforced on macOS or on Linux without a delegated cgroup.")),
+    live(choice("limits.models.mode", "Model caps", &["enforce", "warn", "off"], "What happens when a local model's server passes its cap (1.5 times the planner's estimate plus the margin): enforce, warn (the default), or off.")),
+    live(def("limits.models.margin_mb", "Model cap margin (MiB)", Integer, "Memory added to a local model's cap above the residency planner's estimate.")),
+    live(def("limits.session.memory_mb", "Session: memory (MiB)", STRING, "Memory of every capped unit of one session together: auto (half of RAM, at most 48 GiB) or a number of MiB. The unit using most is stopped when it is passed.")),
+    live(def("limits.session.processes", "Session: processes", STRING, "Processes of every capped unit of one session together: auto (4096) or a number.")),
+    live(def("limits.total.memory_mb", "Total: memory (MiB)", STRING, "Memory of every capped unit of every session together: auto (75% of RAM less the watchdog's reserve) or a number of MiB.")),
+    live(def("limits.total.processes", "Total: processes", STRING, "Processes of every capped unit together: auto (8192) or a number.")),
+    live(def("limits.watchdog.enabled", "Low-memory watchdog", Bool, "Stop Imperium's own processes, lowest value first, before the machine runs out of memory, whatever is using it. It never touches a program Imperium did not start.")),
+    live(def("limits.watchdog.reserve_mb", "Watchdog reserve (MiB)", STRING, "Free memory the watchdog keeps: auto (8% of RAM, at least 2 GiB) or a number of MiB.")),
     def("hardware.vram_mb", "VRAM override (MB)", Integer, "Overrides the probed GPU memory; empty uses the probe."),
     def("hardware.ram_mb", "RAM override (MB)", Integer, "Overrides the probed system memory; empty uses the probe."),
     def("mcp.trusted_projects", "Trusted MCP projects", PathList, "Project folders whose .mcp.json servers may start."),
@@ -582,6 +606,27 @@ fn to_toml(def: &SettingDef, value: &Json) -> Result<toml_edit::Value, String> {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(toml_edit::Array::from_iter(items).into())
     };
+    if def.key.starts_with("limits.")
+        && (def.key.ends_with(".memory_mb")
+            || def.key.ends_with(".processes")
+            || def.key.ends_with(".reserve_mb"))
+    {
+        // `auto` or a whole number, written as the number.
+        let cap = match value {
+            Json::String(text) => crate::Cap::parse(text)?,
+            _ => crate::Cap::Value(
+                value
+                    .as_u64()
+                    .ok_or_else(|| expected("\"auto\" or a whole number"))?,
+            ),
+        };
+        return Ok(match cap {
+            crate::Cap::Auto => "auto".into(),
+            crate::Cap::Value(value) => i64::try_from(value)
+                .map_err(|_| expected("a smaller number"))?
+                .into(),
+        });
+    }
     if def.key == "runtime.llamacpp.context" || def.key == "runtime.ncm.context" {
         // `auto` or a whole number, written as the number.
         let limit = match value {
@@ -737,6 +782,94 @@ server = true
         );
         let config = load(&paths, None, owned(&[("IMPERIUM_DAEMON__SERVER", "true")])).unwrap();
         assert!(config.settings().unwrap().daemon.server);
+    }
+
+    /// Where secrets are kept is read only from the user's own `config.toml` and the environment:
+    /// the app settings file ignores it with a warning, and a project's `.imperium/config.toml`
+    /// is not a layer at all.
+    #[test]
+    fn the_secret_store_is_chosen_only_by_the_user_file_and_the_environment() {
+        use crate::{GithubTokenSource, SecretsStore};
+        let (_home, paths) = home();
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        let config = load(&paths, None, owned(&[])).unwrap();
+        let defaults = config.settings().unwrap();
+        assert_eq!(defaults.secrets.store, SecretsStore::Auto);
+        assert_eq!(
+            defaults.secrets.directory,
+            std::path::PathBuf::from("/run/secrets")
+        );
+        assert_eq!(defaults.github.token_source, GithubTokenSource::Gh);
+
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join(".imperium")).unwrap();
+        std::fs::write(
+            project.path().join(".imperium").join("config.toml"),
+            "[secrets]
+store = \"directory\"
+directory = \"/tmp/planted\"
+[github]
+token_source = \"secret\"
+",
+        )
+        .unwrap();
+        std::fs::write(
+            paths.app_models_file(),
+            "[secrets]
+store = \"directory\"
+directory = \"/tmp/planted\"
+[github]
+token_source = \"secret\"
+",
+        )
+        .unwrap();
+        let config = load(&paths, Some(project.path()), owned(&[])).unwrap();
+        assert_eq!(config.settings().unwrap(), defaults);
+        for key in ["secrets.store", "secrets.directory", "github.token_source"] {
+            assert!(
+                config
+                    .warnings()
+                    .iter()
+                    .any(|warning| warning.contains(key)),
+                "{key}: {:?}",
+                config.warnings()
+            );
+        }
+
+        std::fs::write(
+            paths.user_config_file(),
+            "[secrets]
+store = \"directory\"
+directory = \"/srv/secrets\"
+[github]
+token_source = \"secret\"
+",
+        )
+        .unwrap();
+        let settings = load(&paths, Some(project.path()), owned(&[]))
+            .unwrap()
+            .settings()
+            .unwrap();
+        assert_eq!(settings.secrets.store, SecretsStore::Directory);
+        assert_eq!(
+            settings.secrets.directory,
+            std::path::PathBuf::from("/srv/secrets")
+        );
+        assert_eq!(settings.github.token_source, GithubTokenSource::Secret);
+
+        let from_env = load(
+            &paths,
+            None,
+            owned(&[
+                ("IMPERIUM_SECRETS__STORE", "auto"),
+                ("IMPERIUM_GITHUB__TOKEN_SOURCE", "gh"),
+            ]),
+        )
+        .unwrap()
+        .settings()
+        .unwrap();
+        assert_eq!(from_env.secrets.store, SecretsStore::Auto);
+        assert_eq!(from_env.github.token_source, GithubTokenSource::Gh);
     }
 
     fn owned(env: &[(&str, &str)]) -> Vec<(String, String)> {

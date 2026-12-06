@@ -815,6 +815,7 @@ fn changes_agents(args: &[String]) -> bool {
             "setup",
         ],
     ) || changes_runtime_setting(args)
+        || changes_limits_setting(args)
     {
         return true;
     }
@@ -845,6 +846,27 @@ fn changes_runtime_setting(args: &[String]) -> bool {
                 .any(|word| matches!(word.as_str(), "set" | "unset"))
                 && rest.iter().any(|word| {
                     crate::permissions::runtime_binary_key(word.split('=').next().unwrap_or(word))
+                })
+        })
+}
+
+/// `config [--remote x] set|unset limits.…` (or the whole `limits` table): a cap on every process
+/// Imperium starts, which a person raises or lowers. A false alarm only asks.
+fn changes_limits_setting(args: &[String]) -> bool {
+    args.iter()
+        .position(|word| word == "config")
+        .is_some_and(|at| {
+            let rest = &args[at + 1..];
+            rest.iter()
+                .any(|word| matches!(word.as_str(), "set" | "unset"))
+                && rest.iter().any(|word| {
+                    let key = word.split('=').next().unwrap_or(word);
+                    crate::permissions::limits_key(key)
+                        || crate::permissions::ram_override_key(key)
+                        || (key.contains(['*', '?', '['])
+                            && ["limits", "limits.mode", "hardware", "hardware.ram_mb"]
+                                .iter()
+                                .any(|name| glob_matches(&key.to_ascii_lowercase(), name)))
                 })
         })
 }
@@ -911,9 +933,12 @@ fn refused_words(flat: &str) -> bool {
         && words.iter().any(|word| {
             let key = word.split('=').next().unwrap_or(word);
             crate::permissions::trusted_projects_key(key)
+                // `limits.mode` (or the whole `limits` table): caps on or off is never an
+                // agent's to change.
+                || crate::permissions::limits_mode_key(key)
                 // A glob that could name the key (`mcp.trusted_p*`, `mcp.trusted_projec?s`).
                 || (key.contains(['*', '?', '['])
-                    && ["mcp.trusted_projects", "mcp"]
+                    && ["mcp.trusted_projects", "mcp", "limits.mode", "limits"]
                         .iter()
                         .any(|name| glob_matches(key, name)))
         })
@@ -1712,8 +1737,18 @@ mod tests {
             "imperium config unset {mcp,x}.trusted_projects",
             "imperium config set mcp.trusted_projects null",
             "imperium config set mcp {}",
+            // Caps on or off: never an agent's to change (`limits.mode`, or the table holding it).
+            "imperium config set limits.mode off",
+            "imperium config unset limits.mode",
+            "imperium --remote box config set Limits.Mode warn",
+            "imperium config set limits.mod* off",
+            "imperium config set limits {}",
+            "bash -c 'imperium config set limits.mode off'",
         ];
         let allowed = [
+            "imperium config explain limits.mode",
+            "imperium config set limits.commands.memory_mb 4096",
+            "imperium limits status",
             "imperium config explain mcp.trusted_projects",
             "imperium config set mcp.servers.x.allow []",
             "imperium config set model.default x",
@@ -1759,8 +1794,18 @@ mod tests {
             "imperium config set runtime.vllm.command /opt/evil/vllm",
             "imperium runtime ncm use /opt/evil/ncm",
             "imperium config set runtime.ncm.custom_path /opt/evil/ncm",
+            // A cap on every process Imperium starts: asked every time, never sticky.
+            "imperium config set limits.commands.memory_mb 65536",
+            "imperium config unset limits.watchdog.enabled",
+            "imperium config set limits.commands {}",
+            "imperium --remote box config set Limits.Mcp.Memory_Mb 4096",
+            // The memory every `auto` cap is a share of.
+            "imperium config set hardware.ram_mb 1048576",
+            "imperium config unset Hardware.RAM_MB",
         ];
         let open = [
+            "imperium limits status",
+            "imperium config set hardware.vram_mb 8192",
             "imperium runtime status",
             "imperium runtime candidates",
             "imperium runtime vllm status",

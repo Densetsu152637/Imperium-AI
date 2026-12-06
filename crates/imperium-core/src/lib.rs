@@ -31,6 +31,7 @@ pub mod harnesses;
 mod initiative;
 mod knowledge;
 mod lifetime;
+pub mod limits;
 mod llama_runtime;
 mod load;
 mod local;
@@ -84,7 +85,7 @@ pub use bench::Bench;
 pub use downloads::Downloads;
 pub use endpoint::EndpointFile;
 pub use environments::{EnvironmentError, Environments};
-pub use github_token::{EnvToken, GhThenEnv, daemon_github};
+pub use github_token::{EnvToken, GhThenEnv, SecretToken, daemon_github};
 pub use initiative::{InitiativeBook, Outcome as InitiativeOutcome};
 pub use load::{LoadMonitor, ManualLoad, Sample, classify};
 pub use local::LocalRuntime;
@@ -127,5 +128,19 @@ pub fn run_pty_supervisor_if_asked() {
         {
             std::process::exit(imperium_pty::supervisor::run(args));
         }
+    }
+}
+
+/// The hidden `limit` subcommand: `imperium-core limit --memory 4G -- <command>` runs one command
+/// in a cap unit and returns its exit code, and on Linux it is also the launcher every unit
+/// starts through (`--cgroup`, `--rlimit-data`). Call it first thing in `main`, before a runtime,
+/// logging or configuration exist; it never returns when asked, and does nothing otherwise.
+pub fn run_limit_if_asked() {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|argument| argument == "limit") {
+        std::process::exit(imperium_limits::cli::run(
+            args.collect(),
+            &[std::ffi::OsString::from("limit")],
+        ));
     }
 }

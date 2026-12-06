@@ -9,6 +9,7 @@ mod cloud;
 mod env;
 mod initiative;
 mod lifetime;
+mod limits;
 mod local;
 mod mcp_login;
 mod memory;
@@ -163,6 +164,11 @@ enum Command {
     Daemon {
         #[command(subcommand)]
         command: DaemonCommand,
+    },
+    /// Resource caps on every process Imperium starts.
+    Limits {
+        #[command(subcommand)]
+        command: LimitsCommand,
     },
     /// Environments: named sets of folders sessions work in.
     Env {
@@ -368,6 +374,17 @@ enum MemoryCommand {
         /// Only global is listed here; environment memory is the environment's Memory.md file.
         #[arg(long)]
         scope: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum LimitsCommand {
+    /// How the caps are enforced here (`cgroup`, `rlimit + poll`, `job` or `poll`), the caps in
+    /// force, and any cap that was raised since the last start.
+    Status {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1296,6 +1313,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             "disable" => autostart::disable(),
             _ => autostart::status(),
         },
+        Command::Limits {
+            command: LimitsCommand::Status { json },
+        } => limits::status(json),
         Command::Project { command } => match command {
             ProjectCommand::List => project::list(),
             ProjectCommand::Tell { text, project } => project::tell(text, project),
@@ -1592,9 +1612,27 @@ fn warn_if_weaker(secrets: &imperium_config::AutoSecrets) {
     }
 }
 
+/// Fails, naming the secret and never a value, when the daemon keeps secrets as Docker secrets
+/// (`secrets.store = "directory"`, or the daemon's record says so): `imperium secret` follows the
+/// daemon's store, which nothing writes, and never falls back to the keychain or the encrypted
+/// file.
+fn refuse_on_read_only_store(name: &SecretName) -> anyhow::Result<()> {
+    let paths = Paths::from_env()?;
+    let configured = imperium_config::load(&paths, None, std::env::vars())
+        .ok()
+        .and_then(|config| config.settings().ok())
+        .is_some_and(|settings| settings.secrets.store == imperium_config::SecretsStore::Directory);
+    if configured || imperium_config::directory_backend_recorded(&paths) {
+        return Err(imperium_config::SecretError::ReadOnly(name.to_string()).into());
+    }
+    Ok(())
+}
+
 /// Stores a secret. `name` was parsed, which refuses Imperium's own names (`imperium.…`,
 /// `api.openai-token`), so this command cannot overwrite them.
 fn set_secret(name: &SecretName) -> anyhow::Result<()> {
+    // Before the value is read: on a server nothing is stored, so none is asked for.
+    refuse_on_read_only_store(name)?;
     let value = if std::io::stdin().is_terminal() {
         rpassword::prompt_password(format!("Value for {name}: "))
             .context("could not read the value")?
@@ -1613,6 +1651,7 @@ fn set_secret(name: &SecretName) -> anyhow::Result<()> {
 }
 
 fn delete_secret(name: &SecretName) -> anyhow::Result<()> {
+    refuse_on_read_only_store(name)?;
     if open_secrets()?.delete(name)? {
         println!("deleted {name}");
     } else {

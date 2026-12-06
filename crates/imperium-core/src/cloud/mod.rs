@@ -81,12 +81,30 @@ pub trait OpenUrl: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Default)]
 pub struct SystemBrowser;
 
+/// Whether `url` may go to the system opener: `https`, or `http` to exactly `127.0.0.1` with a
+/// port, and in either case no user name or password (`http://127.0.0.1:x@evil.com/` is a
+/// request to evil.com) and nothing a shell or an argument parser could take for more.
+fn is_openable(url: &str) -> bool {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    match parsed.scheme() {
+        "https" => parsed.host_str().is_some(),
+        "http" => parsed.host_str() == Some("127.0.0.1") && parsed.port().is_some(),
+        _ => false,
+    }
+}
+
 impl OpenUrl for SystemBrowser {
     fn open(&self, url: &str) -> Result<(), String> {
         // Only a web address goes to the operating system's opener, as one argument (no shell).
-        if !(url.starts_with("https://") || url.starts_with("http://127.0.0.1:"))
-            || url.chars().any(|c| c.is_whitespace() || c.is_control())
-        {
+        if !is_openable(url) {
             return Err(format!("not a web address: {url}"));
         }
         let mut command = if cfg!(windows) {
@@ -1007,6 +1025,29 @@ fn poll_result(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_https_or_a_plain_loopback_address_without_credentials_is_opened() {
+        for good in [
+            "https://example.com/authorize?x=1",
+            "http://127.0.0.1:8252/callback",
+        ] {
+            assert!(super::is_openable(good), "{good}");
+        }
+        for bad in [
+            "http://127.0.0.1:x@evil.com/",
+            "http://127.0.0.1:80@evil.com/",
+            "http://user@127.0.0.1:8252/",
+            "https://user:pw@example.com/",
+            "http://localhost:8252/",
+            "http://127.0.0.1/",
+            "http://127.0.0.1.evil.com:8252/",
+            "file:///etc/passwd",
+            "https://exa mple.com/",
+        ] {
+            assert!(!super::is_openable(bad), "{bad}");
+        }
+    }
+
     use super::*;
 
     /// A daemon that stops while a sign-in waits for its confirmation keeps the minted key only
