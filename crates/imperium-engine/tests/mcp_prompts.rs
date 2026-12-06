@@ -359,6 +359,13 @@ async fn a_message_the_user_did_not_type_is_sent_as_written() {
     assert!(!said.contains("untrusted prompt content"), "{said}");
     assert!(!said.contains("<mcp-prompt"), "{said}");
     assert_eq!(count(&asked, "prompts/get"), 0);
+    // The server was connected and offered the prompt, so only the origin kept it unexpanded.
+    assert!(
+        session
+            .slash_prompts()
+            .iter()
+            .any(|p| p.command == "mcp__docs__review")
+    );
 }
 
 #[tokio::test]

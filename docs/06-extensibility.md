@@ -635,7 +635,8 @@ characters a model API rejects replaced by `_`, the whole name cut at 64 charact
 
 - **Listing.** When a server connects, its `prompts/list` is read page by page (at most 20 pages,
   200 prompts per server, 32 arguments per prompt, descriptions cut at 300 characters); a prompt
-  with no name, or whose command name an earlier prompt has, is left out, and a listing that fails
+  with no name, or whose command name an earlier prompt has, is left out, as is one that would
+  lose a required argument (to an unusable name or the 32-argument cap), and a listing that fails
   costs the commands, not the server. The list is read once per session start, so a server that
   changes its prompts needs a reconnect. `session.skills` returns them beside the skills, each
   with `kind: "mcp_prompt"`, `origin: "mcp:<server>"` and the declared arguments as its hint
@@ -651,7 +652,8 @@ characters a model API rejects replaced by `_`, the whole name cut at 64 charact
   over 10,000 characters is refused with a notice that names the argument and the usage
   (`/mcp__docs__review <path> [depth]`) before anything is sent to the server or the model. The
   messages `prompts/get` returns become the user's turn: the line the user typed, then the server's
-  text.
+  text. When the server refuses, the notice shows its error cut to 500 characters, and no turn
+  starts.
 - **Untrusted.** What the server returns is data from outside, framed like everything else an MCP
   server returns (the same `<mcp-prompt server=... name=...>` frame, a closing tag inside the text
   cannot end it, at most 60,000 characters). The frame's header says the user chose to run the

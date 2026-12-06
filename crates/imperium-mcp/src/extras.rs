@@ -120,11 +120,15 @@ pub(crate) fn frame_invoked(server: &str, prompt: &str, body: &str) -> String {
 
 /// The prompts of one `prompts/list` page as slash commands, with the limits that keep a
 /// server's listing from flooding the picker: a bounded number of arguments, descriptions cut,
-/// and a prompt or argument with no name or a name over `MAX_PROMPT_NAME_CHARS` left out.
+/// and a prompt or argument with no name or a name over `MAX_PROMPT_NAME_CHARS` left out. A
+/// prompt that would lose a required argument (to its name or to the argument cap) is left out
+/// whole, since the user could never fill that argument in.
 pub(crate) fn prompt_infos(page: &Value, server: &str) -> Vec<PromptInfo> {
     let usable = |name: &str| {
         !name.is_empty() && name.chars().count() <= crate::servers::MAX_PROMPT_NAME_CHARS
     };
+    let required =
+        |argument: &Value| argument.get("required").and_then(Value::as_bool) == Some(true);
     page.get("prompts")
         .and_then(Value::as_array)
         .into_iter()
@@ -134,22 +138,28 @@ pub(crate) fn prompt_infos(page: &Value, server: &str) -> Vec<PromptInfo> {
             if !usable(name) {
                 return None;
             }
-            let arguments = prompt
+            let mut arguments = Vec::new();
+            for argument in prompt
                 .get("arguments")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter(|argument| usable(field(argument, "name")))
-                .take(crate::servers::MAX_PROMPT_ARGUMENTS)
-                .map(|argument| PromptArgument {
-                    name: field(argument, "name").to_string(),
-                    description: truncate_chars(
-                        field(argument, "description"),
-                        crate::servers::MAX_DESCRIPTION_CHARS,
-                    ),
-                    required: argument.get("required").and_then(Value::as_bool) == Some(true),
-                })
-                .collect();
+            {
+                let kept = usable(field(argument, "name"))
+                    && arguments.len() < crate::servers::MAX_PROMPT_ARGUMENTS;
+                if kept {
+                    arguments.push(PromptArgument {
+                        name: field(argument, "name").to_string(),
+                        description: truncate_chars(
+                            field(argument, "description"),
+                            crate::servers::MAX_DESCRIPTION_CHARS,
+                        ),
+                        required: required(argument),
+                    });
+                } else if required(argument) {
+                    return None;
+                }
+            }
             Some(PromptInfo {
                 command: crate::servers::qualified_name(server, name),
                 server: server.to_string(),
@@ -436,7 +446,7 @@ mod tests {
             &json!({"prompts": [
                 {"name": long},
                 {"name": "review", "arguments": [
-                    {"name": long, "required": true},
+                    {"name": long},
                     {"name": edge},
                     {"name": ""},
                     {"name": "path", "required": true}]}]}),
@@ -446,5 +456,30 @@ mod tests {
         assert_eq!(names, ["review"]);
         let arguments: Vec<_> = infos[0].arguments.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(arguments, [edge.as_str(), "path"]);
+    }
+
+    #[test]
+    fn a_prompt_that_would_lose_a_required_argument_is_left_out() {
+        let long = "n".repeat(crate::servers::MAX_PROMPT_NAME_CHARS + 1);
+        let many = |last_required: bool| -> Vec<Value> {
+            let mut arguments: Vec<Value> = (0..crate::servers::MAX_PROMPT_ARGUMENTS)
+                .map(|i| json!({"name": format!("a{i}")}))
+                .collect();
+            arguments.push(json!({"name": "last", "required": last_required}));
+            arguments
+        };
+        let infos = prompt_infos(
+            &json!({"prompts": [
+                {"name": "long_required", "arguments": [{"name": long, "required": true}]},
+                {"name": "capped_required", "arguments": many(true)},
+                {"name": "capped_optional", "arguments": many(false)}]}),
+            "docs",
+        );
+        let names: Vec<_> = infos.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["capped_optional"]);
+        assert_eq!(
+            infos[0].arguments.len(),
+            crate::servers::MAX_PROMPT_ARGUMENTS
+        );
     }
 }

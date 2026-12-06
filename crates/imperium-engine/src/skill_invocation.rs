@@ -34,7 +34,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use imperium_api::{PermissionRule, PromptInfo, RuleAction, ToolProvider};
+use imperium_api::{PermissionRule, PromptInfo, RuleAction, ToolProvider, truncate_chars};
 use imperium_extensions::agents::claude_tool_names;
 use imperium_extensions::skills::{self, AllowedTool, Skill};
 use imperium_policy::permissions::{self, COMMAND_TOOL, Target};
@@ -584,9 +584,18 @@ pub(crate) async fn invoked_prompt(
             .get_prompt(name, given)
             .await
             .map(|framed| format!("{}\n\n{framed}", format!("/{name} {arguments}").trim_end()))
-            .map_err(|error| format!("/{name}: {error}")),
+            // The server's error text is its own: cut it so it cannot flood the notice.
+            .map_err(|error| {
+                format!(
+                    "/{name}: {}",
+                    truncate_chars(&error, MAX_PROMPT_ERROR_CHARS)
+                )
+            }),
     )
 }
+
+/// Most characters of an MCP server's error shown in the notice of a prompt it refused.
+const MAX_PROMPT_ERROR_CHARS: usize = 500;
 
 impl Shared {
     /// The user's `/<skill>` message is about to start the root agent's turn: its instructions
