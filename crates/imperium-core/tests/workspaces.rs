@@ -967,3 +967,37 @@ async fn a_move_is_refused_while_a_session_has_a_background_command_running() {
         .move_workspaces(&target.display().to_string())
         .unwrap();
 }
+
+#[tokio::test]
+async fn deleting_a_session_ends_its_background_command_and_removes_the_scratch_folder() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let url = fake_model(Arc::clone(&prompts)).await;
+    let state = daemon(home.path(), &url);
+    let env = environment(&state, "Work", project.path());
+    let (session, _events) = state
+        .create_in_environment(&env, None, SessionOptions::default())
+        .unwrap();
+    let id = session.id().to_string();
+    let folder = scratch(home.path(), &env, &id);
+    assert!(folder.is_dir());
+    let command = if cfg!(windows) {
+        "ping -n 30 127.0.0.1 > NUL"
+    } else {
+        "sleep 30"
+    };
+    session
+        .workspace()
+        .processes()
+        .start(session.workspace(), command)
+        .unwrap();
+    assert_eq!(session.workspace().processes().active_commands().len(), 1);
+
+    state.delete_session(&id, false).unwrap();
+    assert!(!folder.exists(), "the scratch folder is gone");
+    assert!(
+        session.workspace().processes().active_commands().is_empty(),
+        "the command is gone"
+    );
+}

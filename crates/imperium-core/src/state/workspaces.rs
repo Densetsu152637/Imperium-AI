@@ -42,9 +42,11 @@ impl DaemonState {
 
     /// Deletes the session's scratch folder.
     pub(super) fn remove_session_scratch(&self, environment: &str, session: &str) {
-        if let Err(error) =
-            workspaces::remove_session_dir(&self.workspaces_root(), environment, session)
-        {
+        // The removal may retry with sleeps (Windows): off the async workers.
+        let root = self.workspaces_root();
+        if let Err(error) = super::archive::run_blocking(|| {
+            workspaces::remove_session_dir(&root, environment, session)
+        }) {
             tracing::warn!(%environment, %session, %error, "could not delete the session's scratch folder");
         }
     }

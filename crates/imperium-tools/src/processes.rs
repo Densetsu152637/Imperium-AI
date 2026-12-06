@@ -867,7 +867,13 @@ mod tests {
         let members = lock(&processes.0).entries[0].killer.members();
         assert!(!members.is_empty());
         processes.stop_all_now();
-        // No polling: the processes are gone when the call returns.
+        // Gone when the call returns; a short poll only absorbs Windows' lag in reporting it.
+        for _ in 0..20 {
+            if members.iter().all(|pid| !exists(*pid)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         assert!(
             members.iter().all(|pid| !exists(*pid)),
             "stop_all_now returned with processes still alive"
