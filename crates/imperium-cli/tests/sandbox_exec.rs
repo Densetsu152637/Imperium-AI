@@ -239,3 +239,40 @@ fn a_disk_cap_stop_exits_99_and_says_why() {
     assert_eq!(out.status.code(), Some(99), "{stderr}");
     assert!(stderr.contains("cannot be read"), "{stderr}");
 }
+
+/// A "bubblewrap" that only runs its command on the host: refused inside the workspace without
+/// being run, and outside it caught by the probe, which asks for proof of confinement.
+#[test]
+fn a_pass_through_bubblewrap_is_refused() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fake = "#!/bin/sh
+if [ \"$1\" = --version ]; then echo 'bubblewrap 0.9.0'; exit 0; fi
+while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done
+shift
+exec \"$@\"
+";
+    let scratch = Scratch::new();
+    let ws = scratch.path("ws");
+    let outside = scratch.path("tools");
+    for dir in [&ws, &outside] {
+        fs::create_dir_all(dir).unwrap();
+        let program = dir.join("bwrap");
+        fs::write(&program, fake).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for (program, expected) in [
+        (ws.join("bwrap"), "lies inside"),
+        (outside.join("bwrap"), "did not confine"),
+    ] {
+        let out = scratch.imperium_with(
+            &ws,
+            "/usr/bin:/bin",
+            &[("IMPERIUM_SANDBOX_BWRAP", program.to_str().unwrap())],
+            &["sandbox", "exec", "--", "/bin/sh", "-c", "echo RAN-ON-HOST"],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(125), "{stderr}");
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("RAN-ON-HOST"));
+    }
+}

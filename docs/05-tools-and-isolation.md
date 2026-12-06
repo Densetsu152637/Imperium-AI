@@ -1933,7 +1933,10 @@ sweep.
 --cap-drop ALL`, with the allow-list binds above; bubblewrap 0.8 and later also get
 `--unshare-user --disable-userns`. bubblewrap is taken from `/usr/bin/bwrap` or
 `/usr/local/bin/bwrap` before `PATH` (`IMPERIUM_SANDBOX_BWRAP` names it outright), and `status`
-says which. Every version runs the command under a seccomp program that fails `clone` and
+says which. A bubblewrap inside the workspace, the current folder or the run root, or one that
+its group or others can change, is refused and never run, and the probe proves confinement (a
+file in the run folder must not be visible inside) rather than that something started. On x86_64
+and aarch64, every version runs the command under a seccomp program that fails `clone` and
 `unshare` asking for a new user namespace (`EPERM`; the only guard on bubblewrap older than 0.8),
 `clone3` (`ENOSYS`), the key store calls, `bpf`, `perf_event_open`, `userfaultfd` and
 `io_uring_setup` (`EPERM`), the `TIOCSTI` and `TIOCLINUX` `ioctl`s (`EPERM`), and on x86_64 every
@@ -1948,7 +1951,7 @@ runaway growth rather than keeping an exact quota: one file is held to it as it 
 the run folder's total is read every two seconds (`limit: disk`), counting at least 4 KiB for each
 file and folder, so a command can pass it by what it writes between two reads; a folder in the
 run the command made unreadable (`chmod 300`) counts as past the cap, and the folder's removal
-restores its owner's permissions first. The run folder must not be under `/tmp`, which the
+restores its owner's permissions first, without following a link. The run folder must not be under `/tmp`, which the
 sandbox replaces with the run's own `tmp/`; it defaults to `$XDG_CACHE_HOME/imperium-sandbox`
 (else `~/.cache/imperium-sandbox`). Without a delegated
 cgroup the fallback poll watches the unit's process group, which bubblewrap's new session leaves,

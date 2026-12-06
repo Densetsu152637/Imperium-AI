@@ -160,7 +160,11 @@ pub fn exec(args: ExecArgs) -> anyhow::Result<i32> {
     let paths = Paths::from_env()?;
     let root = run_root()?;
     let _ = sweep(&root);
-    let backend = Bubblewrap::discover(root.clone());
+    let cwd = std::env::current_dir().context("reading the current folder")?;
+    let workspace = args.workspace.clone().unwrap_or_else(|| cwd.clone());
+    // A bubblewrap the project could have put there is never run.
+    let backend =
+        Bubblewrap::discover_excluding(root.clone(), &[workspace.as_path(), cwd.as_path()]);
     let (BackendChoice::Auto | BackendChoice::Bwrap) = args.backend;
     if let Probe::Unavailable(reason) = backend.probe() {
         return Ok(could_not_make(format!(
@@ -176,8 +180,6 @@ pub fn exec(args: ExecArgs) -> anyhow::Result<i32> {
         ));
     }
 
-    let cwd = std::env::current_dir().context("reading the current folder")?;
-    let workspace = args.workspace.clone().unwrap_or_else(|| cwd.clone());
     let prepared = match imperium_sandbox::prepare(&PrepareOptions {
         host: host_paths(&paths, &root),
         workspace,

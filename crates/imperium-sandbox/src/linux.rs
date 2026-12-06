@@ -98,6 +98,8 @@ pub struct Bubblewrap {
     system_folders: Vec<PathBuf>,
     /// Where the probe makes its scratch run.
     root: RunRoot,
+    /// Why the program found is not used, when it is not (see [`untrusted_reason`]).
+    refused: Option<String>,
 }
 
 fn find_program(name: &str, search: &OsStr) -> Option<PathBuf> {
@@ -107,18 +109,55 @@ fn find_program(name: &str, search: &OsStr) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+/// Why `program` must not be run as bubblewrap: it lies inside one of `untrusted` (a folder a
+/// sandboxed command or the project can write), or a user other than its owner can change it.
+fn untrusted_reason(program: &Path, untrusted: &[&Path]) -> Option<String> {
+    let resolved = fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
+    for place in untrusted {
+        let place = fs::canonicalize(place).unwrap_or_else(|_| place.to_path_buf());
+        if resolved.starts_with(&place) {
+            return Some(format!(
+                "{} lies inside {}, which a sandboxed command or the project can write",
+                resolved.display(),
+                place.display()
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Ok(meta) = fs::metadata(&resolved)
+            && meta.permissions().mode() & 0o022 != 0
+        {
+            return Some(format!(
+                "{} is writable by its group or by others",
+                resolved.display()
+            ));
+        }
+    }
+    None
+}
+
 impl Bubblewrap {
     /// Takes the program [`BWRAP_ENV`] names, else looks for `bwrap` at
     /// [`BWRAP_FIXED_PATHS`], else on `PATH`.
     #[must_use]
     pub fn discover(root: RunRoot) -> Self {
+        Self::discover_excluding(root, &[])
+    }
+
+    /// As [`Bubblewrap::discover`], refusing a program inside one of `untrusted` (the workspace
+    /// and the current folder, say) as well as inside the run root, or one a user other than its
+    /// owner can change. A refused program is never run; the probe says why.
+    #[must_use]
+    pub fn discover_excluding(root: RunRoot, untrusted: &[&Path]) -> Self {
         match std::env::var_os(BWRAP_ENV) {
             Some(named) => {
                 let named = PathBuf::from(named);
                 let program = (named.is_absolute() && named.is_file()).then_some(named);
-                Self::with_program(root, program)
+                Self::with_program(root, program, untrusted)
             }
-            None => Self::discover_in(root, None),
+            None => Self::discover_in_excluding(root, None, untrusted),
         }
     }
 
@@ -127,6 +166,16 @@ impl Bubblewrap {
     /// is not installed".
     #[must_use]
     pub fn discover_in(root: RunRoot, search: Option<&OsStr>) -> Self {
+        Self::discover_in_excluding(root, search, &[])
+    }
+
+    /// [`Bubblewrap::discover_in`] with the refusals of [`Bubblewrap::discover_excluding`].
+    #[must_use]
+    pub fn discover_in_excluding(
+        root: RunRoot,
+        search: Option<&OsStr>,
+        untrusted: &[&Path],
+    ) -> Self {
         let program = match search {
             Some(search) => find_program("bwrap", search),
             None => BWRAP_FIXED_PATHS
@@ -135,17 +184,34 @@ impl Bubblewrap {
                 .find(|path| path.is_file())
                 .or_else(|| find_program("bwrap", &std::env::var_os("PATH")?)),
         };
-        Self::with_program(root, program)
+        Self::with_program(root, program, untrusted)
     }
 
-    fn with_program(root: RunRoot, program: Option<PathBuf>) -> Self {
-        let version = program.as_deref().and_then(read_version);
+    fn with_program(root: RunRoot, program: Option<PathBuf>, untrusted: &[&Path]) -> Self {
+        let mut places = vec![root.path()];
+        places.extend_from_slice(untrusted);
+        let refused = program
+            .as_deref()
+            .and_then(|program| untrusted_reason(program, &places));
+        // A refused program is not even asked for its version.
+        let version = if refused.is_none() {
+            program.as_deref().and_then(read_version)
+        } else {
+            None
+        };
         Self {
             program,
             version,
             system_folders: system_program_folders(),
             root,
+            refused,
         }
+    }
+
+    fn refusal(&self) -> Option<ProbeReason> {
+        self.refused
+            .as_ref()
+            .map(|reason| ProbeReason::Other(format!("bubblewrap refused: {reason}")))
     }
 
     #[must_use]
@@ -356,15 +422,9 @@ impl Backend for Bubblewrap {
         if self.program.is_none() {
             return Probe::Unavailable(ProbeReason::BubblewrapMissing);
         }
-        let Some(truth) = ["/usr/bin/true", "/bin/true"]
-            .iter()
-            .map(PathBuf::from)
-            .find(|path| path.exists())
-        else {
-            return Probe::Unavailable(ProbeReason::Other(
-                "no `true` program in the system folders".to_owned(),
-            ));
-        };
+        if let Some(reason) = self.refusal() {
+            return Probe::Unavailable(reason);
+        }
         let run = match Run::create(&self.root) {
             Ok(run) => run,
             Err(error) => {
@@ -373,7 +433,25 @@ impl Backend for Bubblewrap {
                 )));
             }
         };
-        let mut spec = SandboxSpec::new(run.paths().clone(), truth.into(), Vec::new());
+        // The probe proves confinement rather than that something ran: a file in the run folder,
+        // which the sandbox never binds, must not be visible inside it. A program that only
+        // passes its command through (no sandbox) sees it and fails.
+        let marker = run.paths().folder.join("probe-marker");
+        if let Err(error) = fs::write(&marker, b"") {
+            return Probe::Unavailable(ProbeReason::Other(format!(
+                "cannot write the probe's marker: {error}"
+            )));
+        }
+        let mut spec = SandboxSpec::new(
+            run.paths().clone(),
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                r#"test ! -e "$1""#.into(),
+                "sh".into(),
+                marker.into_os_string(),
+            ],
+        );
         spec.disk_cap_bytes = 1 << 20;
         let outcome = self
             .command(&spec)
@@ -390,6 +468,15 @@ impl Backend for Bubblewrap {
                 backend: self.name().to_owned(),
                 version: self.version.map(|version| version.to_string()),
             },
+            // `test` failed and said nothing: the marker was visible, so nothing was confined.
+            Ok(output)
+                if output.status.code() == Some(1)
+                    && String::from_utf8_lossy(&output.stderr).trim().is_empty() =>
+            {
+                Probe::Unavailable(ProbeReason::Other(
+                    "bubblewrap did not confine the probe: it saw the run folder".to_owned(),
+                ))
+            }
             Ok(output) => Probe::Unavailable(classify(&String::from_utf8_lossy(&output.stderr))),
             Err(reason) => Probe::Unavailable(reason),
         }
@@ -399,6 +486,9 @@ impl Backend for Bubblewrap {
         let Some(bwrap) = &self.program else {
             return Err(SandboxError::Unavailable(ProbeReason::BubblewrapMissing));
         };
+        if let Some(reason) = self.refusal() {
+            return Err(SandboxError::Unavailable(reason));
+        }
         let mut args = self.arguments(spec)?;
         // Where the filter's numbers are not known, a version that cannot refuse nested user
         // namespaces by itself is refused; one that can runs without the filter's second line.
@@ -494,6 +584,7 @@ mod tests {
             version: version.and_then(BubblewrapVersion::parse),
             system_folders: vec![PathBuf::from("/usr"), PathBuf::from("/etc")],
             root: RunRoot::new(PathBuf::from("/var/empty")),
+            refused: None,
         }
     }
 
@@ -730,6 +821,76 @@ mod tests {
             none.command(&spec("/cache/sb")),
             Err(SandboxError::Unavailable(ProbeReason::BubblewrapMissing))
         ));
+    }
+
+    /// A "bubblewrap" that answers `--version` and then runs its command on the host as it is.
+    const PASS_THROUGH: &str = "#!/bin/sh
+if [ \"$1\" = --version ]; then echo 'bubblewrap 0.9.0'; exit 0; fi
+while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done
+shift
+exec \"$@\"
+";
+
+    fn fake_bwrap(dir: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join("bwrap");
+        fs::write(&path, PASS_THROUGH).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pass_through_bubblewrap_fails_the_probe() {
+        let base = scratch();
+        let bin = base.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fake_bwrap(&bin, 0o755);
+        let root = RunRoot::new(base.path().join("runs"));
+        let fake = Bubblewrap::discover_in(root, Some(bin.as_os_str()));
+        assert!(fake.refused.is_none());
+        match fake.probe() {
+            Probe::Unavailable(ProbeReason::Other(reason)) => {
+                assert!(reason.contains("did not confine"), "{reason}");
+            }
+            other => panic!("a pass-through program was taken for bubblewrap: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_bubblewrap_others_can_change_or_inside_the_project_is_refused() {
+        let base = scratch();
+        let root = RunRoot::new(base.path().join("runs"));
+        // Writable by others.
+        let shared = base.path().join("shared");
+        fs::create_dir_all(&shared).unwrap();
+        fake_bwrap(&shared, 0o777);
+        let found = Bubblewrap::discover_in(root.clone(), Some(shared.as_os_str()));
+        let reason = found.refused.clone().expect("refused");
+        assert!(reason.contains("writable"), "{reason}");
+        assert!(found.version().is_none(), "a refused program was run");
+        assert!(matches!(
+            found.command(&spec("/cache/sb")),
+            Err(SandboxError::Unavailable(_))
+        ));
+        if cfg!(target_os = "linux") {
+            assert!(
+                matches!(found.probe(), Probe::Unavailable(ProbeReason::Other(r)) if r.contains("refused"))
+            );
+        }
+        // Inside the workspace (or the current folder, or the run root).
+        let project = base.path().join("project");
+        let bin = project.join("node_modules/.bin");
+        fs::create_dir_all(&bin).unwrap();
+        fake_bwrap(&bin, 0o755);
+        let found =
+            Bubblewrap::discover_in_excluding(root.clone(), Some(bin.as_os_str()), &[&project]);
+        let reason = found.refused.clone().expect("refused");
+        assert!(reason.contains("lies inside"), "{reason}");
+        let in_root = base.path().join("runs/bin");
+        fs::create_dir_all(&in_root).unwrap();
+        fake_bwrap(&in_root, 0o755);
+        let found = Bubblewrap::discover_in(root, Some(in_root.as_os_str()));
+        assert!(found.refused.is_some());
     }
 
     #[test]
