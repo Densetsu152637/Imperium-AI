@@ -1,3 +1,5 @@
+use imperium_protocol::subagent_result::ResultLesson;
+
 use super::*;
 
 impl Agent {
@@ -297,6 +299,62 @@ impl Agent {
             done.push_str(LEGACY_SCOPE_NOTE);
         }
         Ok(done)
+    }
+
+    /// Proposes the lessons a finished subagent reported as `lesson` memories. Each is shown to
+    /// the user as it would be saved and written only if they approve: whatever the scope's
+    /// write policy (`auto` included), because the text came from a model. A trigger that an
+    /// existing lesson or an earlier proposal of this session has is not proposed again. Nothing
+    /// is asked when memory is off for the scope or in plan mode.
+    pub(super) async fn propose_lessons(&self, lessons: &[ResultLesson]) {
+        let Some(memory) = self.shared.memory.as_ref() else {
+            return;
+        };
+        let environment = memory.environment.as_ref();
+        let scope = imperium_memory::lessons::target(environment);
+        if lessons.is_empty()
+            || memory.policy(scope) == WritePolicy::Off
+            || self.workspace.permissions().mode() == PermissionMode::Plan
+        {
+            return;
+        }
+        let from = format!("subagent {}", self.id);
+        let source = format!("session {}, subagent {}", self.shared.session_id, self.id);
+        for proposal in self
+            .shared
+            .lesson_proposals
+            .plan(lessons, &memory.store, environment)
+        {
+            // What would be refused is not proposed, so the user never approves one that fails.
+            if proposal.check(scope, environment).is_err() {
+                continue;
+            }
+            let summary = proposal.summary(scope, &from);
+            // Never pre-approved or allowed for the session: each lesson is the user's to answer.
+            if !self
+                .approve_full(
+                    "memory_lesson",
+                    &Target::Other,
+                    &summary,
+                    None,
+                    false,
+                    true,
+                    true,
+                )
+                .await
+            {
+                continue;
+            }
+            match proposal.save(scope, &memory.store, environment, &source) {
+                Ok(()) => self.emit(SessionEvent::MemorySaved {
+                    name: proposal.name.clone(),
+                    scope: scope.as_str().into(),
+                }),
+                Err(error) => self.emit(SessionEvent::Notice {
+                    message: format!("The lesson {} was not saved: {error}", proposal.name),
+                }),
+            }
+        }
     }
 
     /// The scope's write policy for a change to an existing memory: `off` refuses, `ask` shows
