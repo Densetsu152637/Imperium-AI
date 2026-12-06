@@ -17,8 +17,9 @@ use std::process::ExitStatus;
 
 use crate::{Caps, Class, Config, Ending, Limit, Limits, UnitSpec};
 
-/// The exit code of a command a cap stopped (as if it had been killed).
-pub const LIMITED: i32 = 137;
+/// The exit code of a command a cap stopped. Not 137 (128 + SIGKILL): a command a person killed
+/// must not read as one a cap stopped, and the notice on stderr says which cap.
+pub const LIMITED: i32 = 99;
 
 /// What the command line asked for.
 #[derive(Debug, PartialEq, Eq)]
@@ -166,20 +167,35 @@ fn exit_code(status: ExitStatus) -> i32 {
     }
 }
 
+/// Waits for a signal that ends the launcher (Ctrl+C, and on Unix SIGTERM, SIGHUP and SIGQUIT)
+/// and returns its number.
 #[cfg(unix)]
-async fn terminated() {
+async fn interrupted() -> i32 {
     use tokio::signal::unix::{SignalKind, signal};
-    match signal(SignalKind::terminate()) {
-        Ok(mut stream) => {
-            stream.recv().await;
+    let mut term = signal(SignalKind::terminate());
+    let mut hup = signal(SignalKind::hangup());
+    let mut quit = signal(SignalKind::quit());
+    let mut int = signal(SignalKind::interrupt());
+    async fn next(stream: &mut std::io::Result<tokio::signal::unix::Signal>) {
+        match stream {
+            Ok(stream) => {
+                stream.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
         }
-        Err(_) => std::future::pending::<()>().await,
+    }
+    tokio::select! {
+        () = next(&mut term) => 15,
+        () = next(&mut hup) => 1,
+        () = next(&mut quit) => 3,
+        () = next(&mut int) => 2,
     }
 }
 
 #[cfg(not(unix))]
-async fn terminated() {
-    std::future::pending::<()>().await;
+async fn interrupted() -> i32 {
+    let _ = tokio::signal::ctrl_c().await;
+    2
 }
 
 async fn standalone(options: Standalone, launcher_args: &[OsString]) -> i32 {
@@ -262,11 +278,14 @@ async fn standalone(options: Standalone, launcher_args: &[OsString]) -> i32 {
     for note in &notes {
         eprintln!("imperium limit: no cgroup unit ({note})");
     }
-    let mut interrupted = false;
+    let mut interrupted_by = None;
     let ending = tokio::select! {
         ending = unit.ended() => ending,
-        _ = tokio::signal::ctrl_c() => { interrupted = true; unit.stop(); unit.ended().await }
-        () = terminated() => { interrupted = true; unit.stop(); unit.ended().await }
+        signal = interrupted() => {
+            interrupted_by = Some(signal);
+            unit.stop();
+            unit.ended().await
+        }
     };
     // Whatever the command left running goes with it.
     unit.stop();
@@ -277,13 +296,8 @@ async fn standalone(options: Standalone, launcher_args: &[OsString]) -> i32 {
             LIMITED
         }
         Ending::Exited(status) => exit_code(status),
-        Ending::Stopped(status) => {
-            if interrupted {
-                130
-            } else {
-                exit_code(status)
-            }
-        }
+        // Stopped by a signal to the launcher: 128 plus its number, as a shell reports it.
+        Ending::Stopped(status) => interrupted_by.map_or_else(|| exit_code(status), |n| 128 + n),
     }
 }
 

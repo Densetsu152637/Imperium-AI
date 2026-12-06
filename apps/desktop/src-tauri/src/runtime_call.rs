@@ -131,6 +131,7 @@ fn user_only_setting(key: &str) -> bool {
             "harness.offered",
             "harness.settings",
             "limits",
+            "hardware.ram_mb",
         ]
         .iter()
         .any(|group| {

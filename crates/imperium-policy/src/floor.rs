@@ -862,8 +862,9 @@ fn changes_limits_setting(args: &[String]) -> bool {
                 && rest.iter().any(|word| {
                     let key = word.split('=').next().unwrap_or(word);
                     crate::permissions::limits_key(key)
+                        || crate::permissions::ram_override_key(key)
                         || (key.contains(['*', '?', '['])
-                            && ["limits", "limits.mode"]
+                            && ["limits", "limits.mode", "hardware", "hardware.ram_mb"]
                                 .iter()
                                 .any(|name| glob_matches(&key.to_ascii_lowercase(), name)))
                 })
@@ -1798,9 +1799,13 @@ mod tests {
             "imperium config unset limits.watchdog.enabled",
             "imperium config set limits.commands {}",
             "imperium --remote box config set Limits.Mcp.Memory_Mb 4096",
+            // The memory every `auto` cap is a share of.
+            "imperium config set hardware.ram_mb 1048576",
+            "imperium config unset Hardware.RAM_MB",
         ];
         let open = [
             "imperium limits status",
+            "imperium config set hardware.vram_mb 8192",
             "imperium runtime status",
             "imperium runtime candidates",
             "imperium runtime vllm status",

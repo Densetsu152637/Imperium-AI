@@ -458,6 +458,13 @@ pub fn limits_key(key: &str) -> bool {
     key == "limits" || key.starts_with("limits.")
 }
 
+/// Whether a settings key is `hardware.ram_mb` (or the table holding it): the memory every `auto`
+/// cap is a share of, so a larger value raises them all. Case-insensitive.
+pub fn ram_override_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key == "hardware" || key == "hardware.ram_mb"
+}
+
 /// Whether a settings key is `limits.mode` (or the whole `limits` table, which holds it): caps
 /// on or off. An agent never changes it, so the command-line floor refuses outright.
 pub fn limits_mode_key(key: &str) -> bool {

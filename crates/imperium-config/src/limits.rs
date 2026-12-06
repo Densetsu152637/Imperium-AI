@@ -1136,4 +1136,38 @@ commands.memory_mb = 4096
         let after = std::fs::read_to_string(paths.user_config_file()).unwrap();
         assert_eq!(after, text, "a refused value leaves the file as it was");
     }
+
+    #[test]
+    fn an_environment_variable_may_only_lower_the_memory_the_caps_are_a_share_of() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::Paths::under(dir.path());
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(
+            paths.user_config_file(),
+            "[hardware]
+ram_mb = 16384
+",
+        )
+        .unwrap();
+        let load = |value: &str| {
+            crate::load(
+                &paths,
+                None,
+                [("IMPERIUM_HARDWARE__RAM_MB".to_owned(), value.to_owned())],
+            )
+            .unwrap()
+        };
+        let higher = load("1048576");
+        assert_eq!(higher.settings().unwrap().hardware.ram_mb, Some(16384));
+        assert!(
+            higher
+                .warnings()
+                .join(
+                    "
+"
+                )
+                .contains("IMPERIUM_HARDWARE__RAM_MB")
+        );
+        assert_eq!(load("8192").settings().unwrap().hardware.ram_mb, Some(8192));
+    }
 }

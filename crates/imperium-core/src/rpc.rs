@@ -1193,6 +1193,11 @@ mod tests {
                 ConfigSet::NAME,
                 json!({"key": "limits.watchdog.enabled", "value": false}),
             ),
+            // Every `auto` cap is a share of this memory.
+            (
+                ConfigSet::NAME,
+                json!({"key": "hardware.ram_mb", "value": 1_048_576}),
+            ),
             (
                 EnvironmentCreate::NAME,
                 json!({"name": "Wide", "permissions": {"grants": [], "rules": []}}),

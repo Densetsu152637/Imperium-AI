@@ -359,7 +359,13 @@ fn read_layers(
 /// environment of whatever started it (an `.mcp.json` `env` block, an agent's command), so a
 /// higher value is dropped and named in `warnings`, as `config explain` shows them.
 fn narrow_limits(user_layers: &[Layer], env: Vec<Layer>, warnings: &mut Vec<String>) -> Vec<Layer> {
-    if !env.iter().any(|layer| layer.table.contains_key("limits")) {
+    let sets_ram = |layer: &Layer| {
+        section(&layer.table, &["hardware"]).is_some_and(|hardware| hardware.contains_key("ram_mb"))
+    };
+    if !env
+        .iter()
+        .any(|layer| layer.table.contains_key("limits") || sets_ram(layer))
+    {
         return env;
     }
     let merged = Config::from_layers(user_layers.to_vec()).merged;
@@ -376,6 +382,25 @@ fn narrow_limits(user_layers: &[Layer], env: Vec<Layer>, warnings: &mut Vec<Stri
     env.into_iter()
         .map(|mut layer| {
             if let Source::Environment(name) = layer.source.clone() {
+                // `hardware.ram_mb` is the memory every `auto` cap is a share of: a variable may
+                // only say there is less of it.
+                if let Some(hardware) = section_mut(&mut layer.table, &["hardware"])
+                    && let Some(value) = hardware.get("ram_mb")
+                {
+                    let lower = value
+                        .as_integer()
+                        .and_then(|mb| u64::try_from(mb).ok())
+                        .is_some_and(|mb| mb.saturating_mul(1 << 20) <= ram);
+                    if !lower {
+                        hardware.remove("ram_mb");
+                        warnings.push(format!(
+                            "environment variable {name}: hardware.ram_mb was ignored: a                              variable may only lower the memory the caps are a share of"
+                        ));
+                    }
+                    if hardware.is_empty() {
+                        layer.table.remove("hardware");
+                    }
+                }
                 crate::limits::narrow_environment(&base, ram, &mut layer.table, &name, warnings);
             }
             layer

@@ -1898,13 +1898,25 @@ but not yet applied to them; those spawn sites follow.
   enforce, and the effective caps; `--json` prints the same as data.
 - **The launcher.** `imperium-core limit --memory 4G [--processes N] [--tasks N] [--cpu P] --
   <command>` (and the small `imperium-limit` binary of `imperium-limits`) runs one command in a
-  unit and returns its exit code, 137 when a cap stopped it, 125 when it could not start inside
+  unit and returns its exit code, 99 when a cap stopped it (not 137, which is a command that was killed), 128 plus the number of a signal that ended the launcher, 125 when it could not start inside
   its unit. It does not `exec`: it stays as the parent (so the poll has something to run in) and
   forwards Ctrl+C and termination. `scripts/limited.sh` wraps it for the repository's own checks:
   the pytest runs of `scripts/check-python.sh` get 4 GiB (`IMPERIUM_TEST_MEMORY_MB`), and
   `scripts/check-rust.sh` runs in half of RAM, at most 32 GiB, outside CI
   (`IMPERIUM_RUST_MEMORY_MB`; CI sets none). A unit cannot exceed the unit it runs in, so an
-  agent running a script gets the smaller cap of its command.
+  agent running a script gets the smaller cap of its command. On Linux the launcher looks for its
+  cgroup the way the daemon does, so it honours `IMPERIUM_CGROUP_ROOT` (it is never started on
+  demand).
+- **Known escapes.** The caps guard against accidents and processes not written to evade them.
+  A command with your own rights can reach your systemd user bus (`systemd-run --user` starts a
+  process outside every unit) and can write the unit's cgroup files, and it can edit
+  `config.toml`; the last is recorded, the others are not prevented. The OS and container tiers
+  hide the bus and mount the cgroup tree read-only, which is what makes the caps a boundary
+  there. On a server (`daemon.server`) nobody can be told from a person, so the token holder
+  changes `limits.*` and `hardware.ram_mb` like any other widening setting.
+- **`hardware.ram_mb`** is the memory every `auto` cap is a share of, so a larger value raises
+  them all: it is user-only like `limits.*`, and an `IMPERIUM_HARDWARE__RAM_MB` variable may only
+  lower it.
 
 ## SSH hosts
 

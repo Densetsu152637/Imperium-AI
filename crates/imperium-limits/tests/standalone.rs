@@ -61,7 +61,7 @@ fn an_allocation_bomb_is_stopped_at_its_cap() {
     );
     assert_ne!(out.status.code(), Some(0), "{out:?}");
     // Where the unit stops the tree (a job, a cgroup, the poll) the launcher says which cap and
-    // returns 137; an rlimit that refuses the allocation ends the probe on its own instead.
+    // returns `cli::LIMITED`; an rlimit that refuses the allocation ends the probe on its own instead.
     if out.status.code() == Some(imperium_limits::cli::LIMITED) {
         assert!(stderr.contains("memory limit"), "{stderr}");
     }
@@ -85,4 +85,33 @@ fn a_program_that_cannot_start_is_refused() {
     let out = limit(&["--memory", "256M", "--", "imperium-no-such-program"]);
     // Refused at the spawn (Windows, macOS), or by the Linux launcher's `exec` (127).
     assert!(matches!(out.status.code(), Some(125 | 127)), "{out:?}");
+}
+
+/// A signal to the launcher stops the unit and is reported as a shell would: 128 plus its number.
+#[cfg(unix)]
+#[test]
+fn a_signal_stops_the_unit_and_is_reported_as_128_plus_its_number() {
+    use std::io::{BufRead as _, BufReader};
+    for (name, number) in [("TERM", 15), ("HUP", 1), ("QUIT", 3)] {
+        let mut child = Command::new(LIMIT)
+            .args(["--memory", "256M", "--", "sleep", "30"])
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run imperium-limit");
+        // The banner is printed once the unit runs; the handlers are installed just after it.
+        let mut banner = String::new();
+        // Kept open to the end: a launcher that prints to a closed pipe would panic.
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        stderr.read_line(&mut banner).unwrap();
+        assert!(banner.contains("imperium limit:"), "{banner}");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let sent = Command::new("kill")
+            .args(["-s", name, &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(128 + number), "SIG{name}: {status:?}");
+        drop(stderr);
+    }
 }

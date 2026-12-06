@@ -11,6 +11,7 @@
 //! - `limits-journal.json`: one entry for every start and every announced change, with its source.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -120,20 +121,65 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &std::path::Path) -> Option<T> 
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-fn write_json<T: Serialize>(path: &std::path::Path, value: &T) {
+/// Makes each write's temporary file its own.
+static WRITES: AtomicU64 = AtomicU64::new(0);
+/// Serialises every read-modify-write of the journal.
+static JOURNAL: Mutex<()> = Mutex::new(());
+
+/// Writes `value` through a temporary file of its own, flushed to disk before it replaces
+/// `path`, so a reader (or a crash) never sees half a file and two writers never share one.
+fn write_json<T: Serialize>(path: &std::path::Path, value: &T) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let temp = path.with_extension(format!(
+        "json.{}.{}.tmp",
+        std::process::id(),
+        WRITES.fetch_add(1, Ordering::Relaxed)
+    ));
+    let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
     let write = || -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let temp = path.with_extension("json.tmp");
-        std::fs::write(
-            &temp,
-            serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?,
-        )?;
+        let mut file = std::fs::File::create(&temp)?;
+        std::io::Write::write_all(&mut file, &bytes)?;
+        file.sync_all()?;
         std::fs::rename(&temp, path)
     };
-    if let Err(error) = write() {
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })
+}
+
+fn write_or_log<T: Serialize>(path: &std::path::Path, value: &T) {
+    if let Err(error) = write_json(path, value) {
         tracing::warn!(path = %path.display(), %error, "could not write a limits file");
+    }
+}
+
+/// The journal's entries. A file that is not there is an empty journal; one that cannot be read
+/// or parsed is kept as `.bak` and not overwritten blind (`None`: the caller writes nothing).
+fn read_journal(path: &std::path::Path) -> Option<Vec<Entry>> {
+    match std::fs::read(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "the limits journal could not be read; not written");
+            None
+        }
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(entries) => Some(entries),
+            Err(error) => {
+                let backup = path.with_extension("json.bak");
+                match std::fs::copy(path, &backup) {
+                    Ok(_) => {
+                        tracing::warn!(path = %path.display(), %error, backup = %backup.display(), "the limits journal is unreadable; kept as a backup and started again");
+                        Some(Vec::new())
+                    }
+                    Err(copy) => {
+                        tracing::warn!(path = %path.display(), %error, %copy, "the limits journal is unreadable and could not be backed up; not written");
+                        None
+                    }
+                }
+            }
+        },
     }
 }
 
@@ -150,7 +196,10 @@ impl LimitsState {
     fn journal(&self, kind: &str, source: &str, summary: String) {
         tracing::warn!(kind, source, "resource caps: {summary}");
         let path = self.journal_path();
-        let mut entries: Vec<Entry> = read_json(&path).unwrap_or_default();
+        let _guard = JOURNAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(mut entries) = read_journal(&path) else {
+            return;
+        };
         entries.push(Entry {
             at_unix_ms: unix_ms(),
             kind: kind.to_owned(),
@@ -160,7 +209,7 @@ impl LimitsState {
         if entries.len() > KEEP {
             entries.drain(..entries.len() - KEEP);
         }
-        write_json(&path, &entries);
+        write_or_log(&path, &entries);
     }
 
     fn load(paths: &Paths) -> Option<(Effective, u64)> {
@@ -196,7 +245,7 @@ impl LimitsState {
             not_enforced: gaps(self.outcome.mechanism),
             effective: inner.effective.clone(),
         };
-        write_json(
+        write_or_log(
             &imperium_config::limits_status_file(self.paths.data_dir()),
             &status,
         );
@@ -257,7 +306,7 @@ impl LimitsState {
                 );
             }
         }
-        write_json(
+        write_or_log(
             &state.seen_path(),
             &Seen {
                 mechanism,
@@ -293,7 +342,7 @@ impl LimitsState {
         let raised = effective.raised_over(&inner.effective);
         inner.effective = effective.clone();
         inner.ram_bytes = ram_bytes;
-        write_json(
+        write_or_log(
             &self.seen_path(),
             &Seen {
                 mechanism: self.outcome.mechanism.as_str().to_owned(),
@@ -369,5 +418,64 @@ pub(crate) fn config_changed(key: &str, peer: Option<u32>) {
 /// The journal, oldest first.
 #[must_use]
 pub fn journal(paths: &Paths) -> Vec<Entry> {
-    read_json(&paths.data_dir().join("limits-journal.json")).unwrap_or_default()
+    read_journal(&paths.data_dir().join("limits-journal.json")).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(n: u64) -> Entry {
+        Entry {
+            at_unix_ms: n,
+            kind: "raised".into(),
+            source: "test".into(),
+            summary: n.to_string(),
+        }
+    }
+
+    #[test]
+    fn an_unreadable_journal_is_kept_as_a_backup_and_never_overwritten_blind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("limits-journal.json");
+        assert!(
+            read_journal(&path).unwrap().is_empty(),
+            "no file, no entries"
+        );
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(read_journal(&path).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(path.with_extension("json.bak")).unwrap(),
+            "{ not json",
+            "the old content is kept"
+        );
+        // A path that is a folder cannot be read: nothing is written over it.
+        let folder = dir.path().join("folder.json");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(read_journal(&folder).is_none());
+    }
+
+    #[test]
+    fn concurrent_writers_each_use_a_file_of_their_own_and_leave_valid_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.json");
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let path = &path;
+                scope.spawn(move || {
+                    for m in 0..20 {
+                        // A rename over a file another writer has just replaced may be refused on Windows.
+                        let _ = write_json(path, &vec![entry(n * 100 + m)]);
+                    }
+                });
+            }
+        });
+        let entries: Vec<Entry> = read_json(&path).unwrap();
+        assert_eq!(entries.len(), 1);
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left.len(), 1, "no temporary file is left: {left:?}");
+    }
 }
