@@ -419,7 +419,8 @@ async fn run(
             },
             None => action.project.clone(),
         };
-        return match run_command(command, &dir, timeout).await {
+        let environment = environment.as_ref().map(|env| env.id.clone());
+        return match run_command(command, &dir, environment, timeout).await {
             Ok((ok, output)) => (ok, output, None),
             Err(error) => (false, error, None),
         };
@@ -454,24 +455,40 @@ async fn run(
 async fn run_command(
     command: &str,
     project: &Path,
+    environment: Option<String>,
     timeout: Duration,
 ) -> Result<(bool, String), String> {
-    let child = imperium_tools::shell(command)
-        .current_dir(project)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| format!("could not start the command: {error}"))?;
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
+    let mut process = imperium_tools::shell(command);
+    process.current_dir(project);
+    // A scheduled command runs under the command caps like an agent's, with no session; in an
+    // environment, under the environment's own command cap.
+    let scope = imperium_tools::CapScope {
+        session: None,
+        environment,
+    };
+    let spec =
+        imperium_tools::RunSpec::new(imperium_tools::CapClass::Command, command, &scope, None);
+    let output = imperium_tools::run_capped(process, spec, None, timeout)
         .await
-        .map_err(|_| format!("timed out after {} s", timeout.as_secs()))?
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| match error {
+            imperium_tools::ToolError::Timeout(secs) => format!("timed out after {secs} s"),
+            other => other.to_string(),
+        })?;
+    // What it left running keeps going in its unit, capped; a scheduled run has no session to
+    // end it with, so it is stopped now.
+    if let Some(left) = &output.lingering {
+        left.stop();
+    }
+    let success = output.limited.is_none() && output.code == Some(0);
     let text = format!(
-        "{}{}",
+        "{}{}{}",
         String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&output.stderr),
+        output
+            .limited
+            .as_deref()
+            .map(|limited| format!("\nstopped: {limited}"))
+            .unwrap_or_default()
     );
     // Keep the end, where results and errors usually are.
     let tail: String = text
@@ -483,7 +500,7 @@ async fn run_command(
         .into_iter()
         .rev()
         .collect();
-    Ok((output.status.success(), tail))
+    Ok((success, tail))
 }
 
 fn truncate(text: &str) -> String {

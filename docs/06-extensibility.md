@@ -513,7 +513,7 @@ You review code. Report only problems you can point to ...
   for the user's and enabled plugins' agents (protocol 0.42); a project's are loaded per session, for
   trusted projects only. `imperium agents list` prints them. The desktop's Connectors window has an
   *Agents* tab to list, view, create, edit and delete the user's and a project's files ([07](07-desktop-ui.md#connectors-implemented)),
-  through `agent_files.list`, `agent_files.save` and `agent_files.delete` (protocol 0.83). Listing is open to every
+  through `agent_files.list`, `agent_files.save` and `agent_files.delete` (protocol 0.84). Listing is open to every
   client but a paired phone, as `mcp.list` is, and shows a project's files with `loaded` false until the folder is in
   `mcp.trusted_projects`, so the app can say that sessions skip them. Saving and deleting are the user's own
   calls (`-32005` to an agent's command, a mod's page, a paired phone or a plain token holder, and to
