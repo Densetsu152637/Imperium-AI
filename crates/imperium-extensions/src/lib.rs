@@ -625,7 +625,12 @@ body
         let sources = sources(config.path(), project.path(), true, &[]);
         let refused = load_with(&sources, &|plugin| plugin != "lint");
         assert!(refused.hooks.is_empty());
-        assert!(refused.index().unwrap().contains("- style: House style"));
+        assert!(
+            refused
+                .index()
+                .unwrap()
+                .contains("- lint:style: House style")
+        );
         assert!(!load_with(&sources, &|_| true).hooks.is_empty());
     }
 
@@ -690,7 +695,7 @@ body
             index.contains("- pdf: Fill PDF forms (use when: a form arrives as a PDF)"),
             "{index}"
         );
-        assert!(index.contains("- style: House style"), "{index}");
+        assert!(index.contains("- lint:style: House style"), "{index}");
         assert!(
             index.contains("- lint: Linters (servers: lint_server)"),
             "{index}"
@@ -713,8 +718,8 @@ body
         ));
         let index = extensions.index().unwrap();
         assert!(!index.contains("- pdf:"), "{index}");
-        assert!(!index.contains("- lint:"), "{index}");
-        assert!(index.contains("- style:"), "{index}");
+        assert!(!index.contains("- lint: "), "{index}");
+        assert!(index.contains("- lint:style:"), "{index}");
         let eager = skills::eager_instructions(&extensions.skills).unwrap();
         assert!(eager.contains("SECRET PDF STEPS"), "{eager}");
         assert!(!eager.contains("SECRET STYLE RULES"), "{eager}");

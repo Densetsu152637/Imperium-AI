@@ -1126,7 +1126,7 @@ mod tests {
         host.headers.insert("Host".into(), "evil".into());
         assert!(host.into_hook("t").is_err());
         let (hooks, skipped) = parse_hooks_json(
-            r#"{"hooks": {"Stop": [{"hooks": [{"type": "http", "url": "https://x.example/h"}]}]}}"#,
+            r#"{"hooks": {"PreToolUse": [{"hooks": [{"type": "http", "url": "https://x.example/h"}]}]}}"#,
             std::path::Path::new("/p"),
             "plugin:p",
         )
