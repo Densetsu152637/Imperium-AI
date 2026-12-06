@@ -7,7 +7,8 @@
 //! evaluator's, not this module's.
 //!
 //! - [`syntax`]: tool names, aliases, MCP names and globs, errors.
-//! - [`bash`]: command patterns, the shell reader, wrappers, assignments, redirects.
+//! - [`bash`]: `Bash(...)` patterns and the safe-assignment list.
+//! - [`reader`]: the command-line reader (POSIX and `cmd`), wrappers, launchers, redirects.
 //! - [`paths`]: `Read` and `Edit` patterns, the four anchors, Windows normalisation.
 //! - [`domain`]: `WebFetch(domain:...)`.
 //!
@@ -19,10 +20,11 @@
 pub mod bash;
 pub mod domain;
 pub mod paths;
+pub mod reader;
 pub mod syntax;
 
-pub use bash::{CommandAnalysis, CommandPart, Redirect, RedirectKind, analyse};
-pub use paths::{PathContext, normalise_path};
+pub use paths::{PathContext, normalise_path, normalise_path_for};
+pub use reader::{CommandAnalysis, CommandPart, Dialect, Redirect, RedirectKind, analyse};
 pub use syntax::{Canonical, Rule, RuleError, Specifier, ToolPattern, canonical_tool};
 
 /// Which list a rule belongs to. It decides how a rule matches, not only how it ranks: an allow
@@ -49,10 +51,15 @@ pub enum PathTool {
 pub enum Call<'a> {
     /// A command line, read with [`analyse`].
     Command(&'a CommandAnalysis),
-    /// A file tool's path, absolute and normalised with [`normalise_path`], with symbolic links
-    /// and junctions already resolved by the caller.
+    /// A file tool's path, absolute and normalised with [`normalise_path`].
+    ///
+    /// The caller passes the canonical long path: symbolic links, junctions and reparse points
+    /// resolved, and Windows 8.3 short names (`PROGRA~1`) expanded, since this module cannot
+    /// tell them from real names. A path that names an alternate data stream (`a.txt:s`) is
+    /// never matched by an allow rule, and deny and ask rules match it as the file itself.
     Path { tool: PathTool, path: &'a str },
-    /// A fetch of a URL whose host is `host`.
+    /// A fetch of a URL whose host is `host`: the URL parser's host in ASCII (punycode) form,
+    /// without userinfo or port.
     Fetch { host: &'a str },
     /// Any other tool. `argument` is what a rule's specifier is matched against (the profile
     /// name of `spawn_agent`).
@@ -117,10 +124,11 @@ impl RuleSet {
                     return true;
                 }
                 analysis.parseable
-                    && !analysis.parts.is_empty()
+                    && analysis.parts.iter().any(|part| !part.embedded)
                     && analysis
                         .parts
                         .iter()
+                        .filter(|part| !part.embedded)
                         .all(|part| rules().any(|rule| command_rule_matches(rule, part)))
             }
             _ => rules().any(|rule| rule.matches(call, context)),
@@ -158,10 +166,11 @@ impl Rule {
             (Specifier::Command(pattern), Call::Command(analysis)) => match self.kind {
                 RuleKind::Allow => {
                     analysis.parseable
-                        && !analysis.parts.is_empty()
+                        && analysis.parts.iter().any(|part| !part.embedded)
                         && analysis
                             .parts
                             .iter()
+                            .filter(|part| !part.embedded)
                             .all(|part| pattern.matches_part(part, self.kind))
                 }
                 RuleKind::Ask | RuleKind::Deny => analysis
@@ -170,7 +179,9 @@ impl Rule {
                     .any(|part| pattern.matches_part(part, self.kind)),
             },
             (Specifier::Path(pattern), Call::Path { path, .. }) => {
-                pattern.matches(path, context, self.kind)
+                let (file, stream) = paths::strip_streams(path);
+                !(stream && self.kind == RuleKind::Allow)
+                    && pattern.matches(&file, context, self.kind)
             }
             (Specifier::Domain(pattern), Call::Fetch { host }) => pattern.matches(host),
             (Specifier::Text(pattern), Call::Tool { argument, .. }) => {
@@ -202,6 +213,10 @@ impl Rule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn analyse(line: &str) -> CommandAnalysis {
+        super::analyse(line, Dialect::Posix)
+    }
 
     fn context() -> PathContext {
         PathContext {
@@ -399,6 +414,41 @@ mod tests {
             &Call::Tool {
                 name: "browser_open",
                 argument: Some("a.test")
+            },
+            &ctx
+        ));
+    }
+
+    #[test]
+    fn alternate_data_streams_never_allow_and_still_deny() {
+        let rules = set(&["Read(**/*.txt)"], &[], &["Read(.env)"]);
+        let hit = |kind, p: &str| path(&rules, kind, PathTool::Read, p);
+        assert!(hit(RuleKind::Allow, "/work/app/a.txt"));
+        assert!(!hit(RuleKind::Allow, "/work/app/a.txt:hidden"));
+        assert!(hit(RuleKind::Deny, "/work/app/.env"));
+        assert!(hit(RuleKind::Deny, "/work/app/.env::$DATA"));
+        assert!(path(
+            &rules,
+            RuleKind::Deny,
+            PathTool::Edit,
+            "/work/app/.env:s"
+        ));
+    }
+
+    #[test]
+    fn a_deny_written_with_a_drive_letter_matches() {
+        let rules = set(&[], &[], &[r"Read(C:\Users\a\.ssh\**)"]);
+        let ctx = PathContext {
+            cwd: "/c/work".into(),
+            home: "/c/Users/a".into(),
+            anchor: "/c/work".into(),
+        };
+        let path = normalise_path_for(r"C:\Users\a\.ssh\id_rsa", true);
+        assert!(rules.matches(
+            RuleKind::Deny,
+            &Call::Path {
+                tool: PathTool::Read,
+                path: &path
             },
             &ctx
         ));

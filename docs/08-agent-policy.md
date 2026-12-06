@@ -131,12 +131,17 @@ stays in `imperium-engine`, where it is tied to the agent's state. The
 **Rule strings (parser and matcher built, not yet used by evaluation).** The `rules` module of
 `imperium-policy` reads Claude Code's rule syntax: `Tool` or `Tool(specifier)` in `allow`, `ask`
 and `deny` lists. `Bash(...)` is a whole-text wildcard (`*` matches any text including spaces;
-a trailing ` *` or `:*` also matches the bare command); a command line is read into its parts
+a trailing space and star, or a trailing colon and star, also matches the bare command); a command line is read into its parts
 (`&&`, `||`, `;`, `|`, `|&`, `&`, newline, and commands inside `$( )`, backticks, `<( )`, groups and
 loop bodies) and its redirect targets, fixed wrappers (`timeout`, `time`, `nice`, `nohup`,
 `stdbuf`, `command`, `builtin`, `noglob`, bare `xargs`) and leading assignments are stripped before
 matching, and an allow rule matches past only a short list of safe variables. A line that cannot be
-read in full, or ends in a dangling `&&`, `||` or `|`, is never allowed by a rule. `Read` and
+read in full, or ends in a dangling `&&`, `||` or `|`, is never allowed by a rule: the reader fails
+closed on `$'...'`, `${` other than `${NAME}`, nested backticks, unclear arithmetic and here-document
+delimiters, and bare carriage returns, and it reads Windows `cmd /C` lines with their own rules.
+Deny and ask rules also see through quotes in a program name, a path, case, launchers (`sudo`,
+`env`, `exec`), `sh -c`, `eval`, `xargs` and `find -exec`; a program the reader cannot name matches
+every deny and ask rule. `Read` and
 `Edit` take gitignore-style paths with four anchors (`//` root, `~/` home, `/` the scope's folder,
 and relative to the working directory) and a `Read` deny also covers `Edit`. `WebFetch` takes
 `domain:` patterns, and MCP rules take `mcp__<server>`, `mcp__<server>__*` or a tool glob (an allow

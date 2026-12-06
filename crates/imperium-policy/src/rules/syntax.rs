@@ -323,7 +323,10 @@ impl ToolPattern {
                 tool.as_deref().is_none_or(|glob| star_match(glob, rest))
             }
             Self::Glob(glob) => {
-                let shown = canonical_tool(name).map_or(name, Canonical::name);
+                let shown: &str = match canonical_tool(name) {
+                    Some(canonical) => canonical.name(),
+                    None => name,
+                };
                 star_match(glob, shown) || star_match(glob, name)
             }
         }
@@ -373,7 +376,8 @@ mod tests {
             ("web_search", Canonical::WebSearch),
             ("spawn_agent", Canonical::Agent),
         ] {
-            let rule = parse(&format!("{alias}(x)"), RuleKind::Ask).unwrap();
+            let specifier = if canonical == Canonical::WebFetch { "domain:a.test" } else { "x" };
+            let rule = parse(&format!("{alias}({specifier})"), RuleKind::Ask).unwrap();
             assert_eq!(rule.tool(), &ToolPattern::Canonical(canonical), "{alias}");
         }
         assert_eq!(

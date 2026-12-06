@@ -34,6 +34,8 @@ pub struct PathContext {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Anchor {
     Root,
+    /// A Windows network path (`\\server\share\...`).
+    Unc,
     Home,
     Scope,
     Cwd,
@@ -56,7 +58,23 @@ impl PathPattern {
     ///
     /// Returns a message when the pattern is empty.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let text = text.trim().replace('\\', "/");
+        let raw = text.trim();
+        // A Windows path (`C:\Users\a`, `\\?\C:\a`, `\\server\share`) is written in the form a
+        // call's path is normalised to, so that a deny written that way matches.
+        let bytes = raw.as_bytes();
+        let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        if drive || raw.starts_with("\\\\") {
+            let normal = normalise_path_for(raw, true);
+            let (anchor, body) = match normal.strip_prefix("//") {
+                Some(rest) => (Anchor::Unc, rest),
+                None => (Anchor::Root, normal.trim_start_matches('/')),
+            };
+            return Ok(Self {
+                anchor,
+                body: body.trim_end_matches('/').to_string(),
+            });
+        }
+        let text = raw.replace('\\', "/");
         let (anchor, body) = if let Some(rest) = text.strip_prefix("//") {
             (Anchor::Root, rest)
         } else if text == "~" {
@@ -89,6 +107,7 @@ impl PathPattern {
         let base = |dir: &str| dir.trim_end_matches('/').to_string();
         let candidates: Vec<String> = match self.anchor {
             Anchor::Root => vec![format!("/{}", self.body)],
+            Anchor::Unc => vec![format!("//{}", self.body)],
             Anchor::Home => vec![join(&base(&context.home), &self.body)],
             Anchor::Scope => vec![join(&base(&context.anchor), &self.body)],
             Anchor::CwdExplicit => vec![join(&base(&context.cwd), &self.body)],
@@ -103,8 +122,16 @@ impl PathPattern {
             }
         };
         candidates.iter().any(|pattern| {
-            let pattern = pattern.replace("//", "/");
-            glob(&pattern, path, fold) || glob(&format!("{pattern}/**"), path, fold)
+            let pattern = if self.anchor == Anchor::Unc {
+                pattern.clone()
+            } else {
+                pattern.replace("//", "/")
+            };
+            glob(&pattern, path, fold)
+                || glob(&format!("{pattern}/**"), path, fold)
+                || pattern
+                    .strip_suffix("/**")
+                    .is_some_and(|folder| glob(folder, path, fold))
         })
     }
 
@@ -128,22 +155,48 @@ fn join(base: &str, rest: &str) -> String {
 
 /// `path` in POSIX form: `/` separators, a Windows drive as `/c/...`, and `.` and `..`
 /// segments folded away without touching the disk (resolving symbolic links is the caller's
-/// job). A relative path stays relative.
+/// job). A relative path stays relative. On Windows the `\\?\` and `\\.\` prefixes go,
+/// `\\?\UNC\server\share` and `\\server\share` become `//server/share`, and the trailing dots
+/// and spaces of each segment are dropped, as Windows drops them.
 #[must_use]
 pub fn normalise_path(path: &str) -> String {
-    let path = path.trim().replace('\\', "/");
-    let bytes = path.as_bytes();
+    normalise_path_for(path, cfg!(windows))
+}
+
+/// [`normalise_path`] for a chosen platform: `windows` applies the Windows-only rules.
+#[must_use]
+pub fn normalise_path_for(path: &str, windows: bool) -> String {
+    let mut text = path.trim().replace('\\', "/");
+    let mut unc = false;
+    if windows {
+        for prefix in ["//?/", "//./"] {
+            if let Some(rest) = text.strip_prefix(prefix) {
+                text = rest.to_string();
+                if text.len() >= 4 && text[..4].eq_ignore_ascii_case("unc/") {
+                    text = format!("//{}", &text[4..]);
+                }
+                break;
+            }
+        }
+        unc = text.starts_with("//") && !text.starts_with("///");
+    }
+    let bytes = text.as_bytes();
     let (prefix, rest) = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         (
             format!("/{}", (bytes[0] as char).to_ascii_lowercase()),
-            path[2..].to_string(),
+            text[2..].to_string(),
         )
     } else {
-        (String::new(), path.clone())
+        (String::new(), text.clone())
     };
     let absolute = !prefix.is_empty() || rest.starts_with('/');
     let mut segments: Vec<&str> = Vec::new();
     for segment in rest.split('/') {
+        let segment = if windows && segment != "." && segment != ".." {
+            segment.trim_end_matches(['.', ' '])
+        } else {
+            segment
+        };
         match segment {
             "" | "." => {}
             ".." => {
@@ -157,11 +210,28 @@ pub fn normalise_path(path: &str) -> String {
         }
     }
     let body = segments.join("/");
-    if absolute {
+    if unc {
+        format!("//{body}")
+    } else if absolute {
         format!("{prefix}/{body}")
     } else {
         body
     }
+}
+
+/// `path` without alternate data streams (`a.txt:stream:$DATA` is `a.txt`), and whether it
+/// named one. Windows opens the stream's file, so deny and ask rules match the file, and an
+/// allow rule never matches a path that names a stream.
+#[must_use]
+pub fn strip_streams(path: &str) -> (String, bool) {
+    if !path.contains(':') {
+        return (path.to_string(), false);
+    }
+    let segments: Vec<&str> = path
+        .split('/')
+        .map(|segment| segment.split(':').next().unwrap_or(segment))
+        .collect();
+    (segments.join("/"), true)
 }
 
 #[cfg(test)]
@@ -286,5 +356,57 @@ mod tests {
     fn an_empty_pattern_is_an_error() {
         assert!(PathPattern::parse("  ").is_err());
         assert!(PathPattern::parse("./").is_err());
+    }
+
+    #[test]
+    fn windows_prefixes_unc_and_trailing_dots() {
+        let n = |p: &str| normalise_path_for(p, true);
+        assert_eq!(n(r"\\?\C:\Users\a\x"), "/c/Users/a/x");
+        assert_eq!(n(r"\\.\C:\Users\a"), "/c/Users/a");
+        assert_eq!(n(r"\\?\UNC\server\share\f"), "//server/share/f");
+        assert_eq!(n(r"\\server\share\dir\..\f"), "//server/share/f");
+        assert_eq!(n(r"C:\Users\a\.ssh. \id_rsa."), "/c/Users/a/.ssh/id_rsa");
+        assert_eq!(n(r"C:\a\...\b"), "/c/a/b");
+        assert_eq!(n(r"C:\a\..\b"), "/c/b");
+        // Off Windows these are ordinary characters.
+        assert_eq!(normalise_path_for("/a/b./c", false), "/a/b./c");
+    }
+
+    #[test]
+    fn streams_are_stripped_for_matching_and_flagged() {
+        assert_eq!(
+            strip_streams("/c/a/.env::$DATA"),
+            ("/c/a/.env".to_string(), true)
+        );
+        assert_eq!(
+            strip_streams("/c/a/b.txt:s"),
+            ("/c/a/b.txt".to_string(), true)
+        );
+        assert_eq!(
+            strip_streams("/c/a/b.txt"),
+            ("/c/a/b.txt".to_string(), false)
+        );
+        assert_eq!(strip_streams("/c/a:s/b"), ("/c/a/b".to_string(), true));
+    }
+
+    #[test]
+    fn drive_letter_and_unc_patterns_match_normalised_paths() {
+        let ctx = PathContext {
+            cwd: "/c/work".into(),
+            home: "/c/Users/alice".into(),
+            anchor: "/c/work".into(),
+        };
+        let deny = PathPattern::parse(r"C:\Users\a\.ssh\**").unwrap();
+        assert!(deny.matches("/c/Users/a/.ssh/id_rsa", &ctx, RuleKind::Deny));
+        assert!(deny.matches("/c/Users/a/.ssh", &ctx, RuleKind::Deny));
+        assert!(!deny.matches("/c/Users/b/.ssh/id_rsa", &ctx, RuleKind::Deny));
+        let lower = PathPattern::parse("c:/Users/a/.env").unwrap();
+        assert!(lower.matches("/c/Users/a/.env", &ctx, RuleKind::Deny));
+        let verbatim = PathPattern::parse(r"\\?\C:\Users\a\k").unwrap();
+        assert!(verbatim.matches("/c/Users/a/k", &ctx, RuleKind::Deny));
+        let unc = PathPattern::parse(r"\\server\share\**").unwrap();
+        assert!(unc.matches("//server/share/x/y", &ctx, RuleKind::Deny));
+        assert!(!unc.matches("/server/share/x", &ctx, RuleKind::Deny));
+        assert!(!unc.matches("//server/other/x", &ctx, RuleKind::Deny));
     }
 }
