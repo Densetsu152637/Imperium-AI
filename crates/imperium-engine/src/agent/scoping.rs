@@ -96,16 +96,27 @@ impl Agent {
     }
 
     /// Rebuilds the ids and scopes of a restored conversation. Scopes that were open are not
-    /// brought back; a plan step in progress gets a new scope starting here.
+    /// brought back; a plan step in progress gets a new scope starting here, with an id above
+    /// every id the store and the conversation hold. The scope index is read back from the
+    /// conversation's index and summary blocks.
     pub(super) fn restore_scopes(&mut self) {
         let enabled = self.scopes.enabled();
         self.plan_ids = PlanIds::replay(&self.messages, self.plan_ids.max_id());
+        let floor = if enabled {
+            self.scopes.last_id().max(self.ejected_floor())
+        } else {
+            self.scopes.last_id()
+        };
         self.scopes = ScopeBook::restore(
             enabled,
             scope::default_policies(),
             &self.plan_ids,
-            self.scopes.last_id(),
+            floor,
             self.messages.len(),
         );
+        if enabled {
+            self.scopes
+                .set_index(crate::scope_eject::index_from(&self.messages));
+        }
     }
 }

@@ -73,6 +73,10 @@ pub(crate) struct StoredPart {
     pub(crate) label: Label,
     /// Whether the text may carry instructions from someone other than the user.
     pub(crate) untrusted: bool,
+    /// Whether only a model that runs on this machine may read it (it came from a conversation
+    /// holding labelled data). Files written before this field read as `false`.
+    #[serde(default)]
+    pub(crate) local_only: bool,
 }
 
 /// A scope as it is kept on disk.
@@ -602,6 +606,7 @@ mod tests {
             category: "tool_results".into(),
             label,
             untrusted,
+            local_only: false,
         }
     }
 

@@ -501,6 +501,8 @@ impl Agent {
                 });
                 return self.outcome(message, false, total);
             }
+            // Finished work leaves first: it is lossless, and cheaper than a compaction.
+            self.eject_closed_scopes().await;
             self.compact_near_limit(&tool_texts).await;
             let mut waits = 0;
             let mut waited = std::time::Duration::ZERO;

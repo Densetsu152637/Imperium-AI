@@ -597,6 +597,7 @@ pub(crate) fn stale_results(messages: &[ChatMessage], keep_turns: usize) -> Vec<
                     || content.len() < MIN_CLEAR_CHARS
                     || content.starts_with("error")
                     || content.starts_with(CLEARED_PREFIX)
+                    || crate::scope_eject::is_ejected(content)
                     || crate::spill::is_notice(content)
                     || OFFLOAD_MARKERS
                         .iter()

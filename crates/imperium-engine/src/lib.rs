@@ -38,6 +38,11 @@ mod sampling_summary;
 mod scope;
 #[allow(
     dead_code,
+    reason = "the recall and pin stages use what ejection only records"
+)]
+mod scope_eject;
+#[allow(
+    dead_code,
     reason = "the ejection stage uses what this stage only stores"
 )]
 mod scope_store;
@@ -68,11 +73,11 @@ pub use quiet::{Background, RunNow, Waited, wait_for_quiet};
 pub use read_gate::ReadGate;
 pub use replay::{ReplayAnswer, ReplayRequest, ReplayRole, SubagentReplay};
 pub use review::{ReviewArgs, ReviewEffort, ReviewKind, ReviewTarget, review_prompt};
+pub use scope_store::{inherit_scopes, scopes_dir};
 pub use session::{
     BridgeError, Session, SessionClosed, SessionConfig, SessionMemory, SessionOptions,
     new_session_id,
 };
-pub use scope_store::{inherit_scopes, scopes_dir};
 pub use spill::{RESULT_LIKE_DIRS, SAVED_TO, SPILL_MARKER, is_result_like, results_dir};
 pub use status::next_attempt;
 pub use title::task_title;

@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 
 use crate::plan::{PlanIds, StepId};
+use crate::scope_eject::{self, IndexLine};
 use imperium_protocol::session::StepStatus;
 
 /// A scope's id. `0` is [`UNSCOPED`].
@@ -252,6 +253,10 @@ pub(crate) struct ScopeBook {
     /// The largest id given so far.
     last_id: ScopeId,
     policies: Vec<Box<dyn ScopePolicy>>,
+    /// Closed scopes not to eject: until the conversation is this long, or for good (`None`).
+    held: HashMap<ScopeId, Option<usize>>,
+    /// The scope index: a line per ejected scope, oldest first.
+    index: Vec<IndexLine>,
 }
 
 impl ScopeBook {
@@ -265,6 +270,8 @@ impl ScopeBook {
             part_scope: HashMap::new(),
             last_id: UNSCOPED,
             policies,
+            held: HashMap::new(),
+            index: Vec::new(),
         }
     }
 
@@ -457,6 +464,88 @@ impl ScopeBook {
     /// The largest scope id given: a store scan raises the floor of a restored book from here.
     pub(crate) fn last_id(&self) -> ScopeId {
         self.last_id
+    }
+
+    /// The messages tagged with `id`, in order.
+    pub(crate) fn tagged(&self, id: ScopeId) -> Vec<usize> {
+        let mut tagged: Vec<usize> = self
+            .scope_of
+            .iter()
+            .filter(|(_, scope)| **scope == id)
+            .map(|(index, _)| *index)
+            .collect();
+        tagged.sort_unstable();
+        tagged
+    }
+
+    pub(crate) fn set_state(&mut self, id: ScopeId, state: ScopeState) {
+        if let Some(scope) = self.scopes.iter_mut().find(|scope| scope.id == id) {
+            scope.state = state;
+        }
+    }
+
+    /// Keeps closed scope `id` from being ejected: until the conversation is `until` messages
+    /// long (a failed summary is tried again once it has grown), or for good with `None`.
+    pub(crate) fn hold(&mut self, id: ScopeId, until: Option<usize>) {
+        self.held.insert(id, until);
+    }
+
+    /// Whether `id` is held back while the conversation is `len` messages long.
+    pub(crate) fn is_held(&self, id: ScopeId, len: usize) -> bool {
+        match self.held.get(&id) {
+            None => false,
+            Some(None) => true,
+            Some(Some(until)) => len < *until,
+        }
+    }
+
+    /// Moves the tags after a compaction replaced `messages[1..cut]` with a summary
+    /// ([`crate::compact::rebuild`]): a message kept moves down to its new index, and one that
+    /// was summarised loses its tag (it is gone). `merged`: the summary went into the first
+    /// kept message, `messages[cut]`, which is the user's and so carries no tag of its own; its
+    /// parts' tags are dropped, since the summary's parts now come before them. A scope that
+    /// straddles the cut keeps the tags of what is left of it.
+    pub(crate) fn rebuilt(&mut self, cut: usize, merged: bool) {
+        // The first message copied as it was, and where it lands (after the system prompt and
+        // the summary's message).
+        let first = if merged { cut + 1 } else { cut };
+        let moved = move |index: usize| index.checked_sub(first).map(|offset| offset + 2);
+        self.scope_of = std::mem::take(&mut self.scope_of)
+            .into_iter()
+            .filter_map(|(index, id)| moved(index).map(|index| (index, id)))
+            .collect();
+        self.part_scope = std::mem::take(&mut self.part_scope)
+            .into_iter()
+            .filter_map(|((index, part), id)| moved(index).map(|index| ((index, part), id)))
+            .collect();
+        // Positions are conversation lengths: one in the summarised part is now the summary.
+        let length = move |at: usize| moved(at).unwrap_or(2);
+        for scope in &mut self.scopes {
+            scope.opened_at_message = length(scope.opened_at_message);
+            scope.closed_at_message = scope.closed_at_message.map(length);
+        }
+        for until in self.held.values_mut().flatten() {
+            *until = length(*until);
+        }
+    }
+
+    /// Adds a line to the scope index (the newest [`scope_eject::MAX_INDEX`] are kept).
+    pub(crate) fn record_index(&mut self, line: IndexLine) {
+        if self.enabled {
+            scope_eject::record(&mut self.index, line);
+        }
+    }
+
+    /// The scope index, oldest first.
+    pub(crate) fn index(&self) -> &[IndexLine] {
+        &self.index
+    }
+
+    /// The scope index a restored conversation holds.
+    pub(crate) fn set_index(&mut self, lines: Vec<IndexLine>) {
+        if self.enabled {
+            self.index = lines;
+        }
     }
 }
 
@@ -767,6 +856,34 @@ mod tests {
                 .scopes()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_compaction_moves_the_tags_of_what_it_keeps_and_drops_the_rest() {
+        let mut book = ScopeBook::new(true, default_policies());
+        book.handle(&ScopeEvent::BeginTask { title: "t".into() }, 3);
+        // 4 and 6 are summarised away; 9 and 10 are kept. The scope straddles the cut.
+        for index in [4, 6, 9, 10] {
+            book.tag(index);
+        }
+        book.tag_part(8, 1);
+        book.hold(1, Some(12));
+        // The summary went into message 8 (a user message), so 9 is now 2.
+        book.rebuilt(8, true);
+        assert_eq!(book.tagged(1), [2, 3]);
+        assert_eq!(book.part_scope(1, 1), UNSCOPED);
+        assert_eq!(book.scope(1).unwrap().opened_at_message, 2);
+        assert!(book.is_held(1, 4) && !book.is_held(1, 5));
+        // Without a merge, the first kept message is 2.
+        let mut book = ScopeBook::new(true, default_policies());
+        book.handle(&ScopeEvent::BeginTask { title: "t".into() }, 1);
+        book.tag(5);
+        book.tag_part(5, 0);
+        book.rebuilt(5, false);
+        assert_eq!((book.tagged(1), book.part_scope(2, 0)), (vec![2], 1));
+        assert!(!book.is_held(1, 0));
+        book.hold(1, None);
+        assert!(book.is_held(1, 1_000));
     }
 
     #[test]
