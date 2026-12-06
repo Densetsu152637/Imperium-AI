@@ -65,7 +65,7 @@ fn text_files<P: AsRef<str>, T: AsRef<str>>(files: &[(P, T)]) -> Files {
 // ---------------------------------------------------------------------------------- fixtures
 
 fn wordnet_files() -> Files {
-    let header = "  1 This software and database is being provided to you, the LICENSEE, by\n  2 Princeton University under the following license.\n  3 WordNet 3.1 Copyright 2011 by Princeton University.  All rights reserved.\n  4 THIS SOFTWARE AND DATABASE IS PROVIDED \"AS IS\" AND PRINCETON UNIVERSITY MAKES NO\n  5 REPRESENTATIONS OR WARRANTIES.\n";
+    let header = "  1 This software and database is being provided to you, the LICENSEE, by\n  2 Princeton University under the following license.\n  3 Permission to use, copy, modify and distribute this software and database.\n  4 WordNet 3.1 Copyright 2011 by Princeton University.  All rights reserved.\n  5 THIS SOFTWARE AND DATABASE IS PROVIDED \"AS IS\" AND PRINCETON UNIVERSITY MAKES NO\n  6 REPRESENTATIONS OR WARRANTIES.\n";
     let index_noun = format!(
         "{header}bank n 2 2 @ ~ 2 1 00000100 00000200  \ninstitution n 1 1 @ 1 0 00000400  \nslope n 1 1 @ 1 0 00000300  \n"
     );
@@ -322,6 +322,10 @@ fn rust_files_with(alloc: &Value, core: &Value, std: &Value) -> Files {
         (format!("{dir}/proc_macro.json"), b"{}".to_vec()),
         (format!("{top}/LICENSE-MIT"), MIT.as_bytes().to_vec()),
         (format!("{top}/LICENSE-APACHE"), APACHE.as_bytes().to_vec()),
+        (
+            format!("{top}/COPYRIGHT"),
+            b"Third-party notices (fixture).\n".to_vec(),
+        ),
     ]
 }
 
@@ -1066,6 +1070,8 @@ fn licence_expectations(pack: &str) -> &'static [&'static str] {
             "Apache License\nVersion 2.0, January 2004",
             "== LICENSE-MIT ==",
             "Permission is hereby granted, free of charge",
+            "== COPYRIGHT ==",
+            "Third-party notices (fixture).",
         ],
         other => panic!("no expectation for {other}"),
     }
@@ -1101,6 +1107,7 @@ fn the_wordnet_licence_is_the_archives_header_without_its_line_numbers() {
         std::fs::read_to_string(&built.licence_path).unwrap(),
         "This software and database is being provided to you, the LICENSEE, by\n\
          Princeton University under the following license.\n\
+         Permission to use, copy, modify and distribute this software and database.\n\
          WordNet 3.1 Copyright 2011 by Princeton University.  All rights reserved.\n\
          THIS SOFTWARE AND DATABASE IS PROVIDED \"AS IS\" AND PRINCETON UNIVERSITY MAKES NO\n\
          REPRESENTATIONS OR WARRANTIES.\n"
@@ -1366,4 +1373,30 @@ fn a_const_fn_whose_const_stability_is_unstable_is_shown_without_const() {
             .body
             .starts_with("pub const fn push(")
     );
+}
+
+#[test]
+fn wordnet_headers_that_disagree_are_refused_and_only_real_line_numbers_are_stripped() {
+    let mut files = wordnet_files();
+    for (name, bytes) in &mut files {
+        if name.ends_with("index.adv") {
+            let text = String::from_utf8(bytes.clone()).unwrap();
+            *bytes = text
+                .replace("REPRESENTATIONS", "REPRESENTATION")
+                .into_bytes();
+        }
+    }
+    let error = wordnet::licence(&members(&files)).unwrap_err();
+    assert!(error.to_string().contains("differ"), "{error}");
+
+    // Only the line number is stripped; a number-like word after it stays.
+    let mut files = wordnet_files();
+    for (_, bytes) in &mut files {
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        *bytes = text
+            .replace("  6 REPRESENTATIONS", "  6 1990s REPRESENTATIONS")
+            .into_bytes();
+    }
+    let text = wordnet::licence(&members(&files)).unwrap();
+    assert!(text.contains("1990s REPRESENTATIONS"), "{text}");
 }

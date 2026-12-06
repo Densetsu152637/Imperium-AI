@@ -33,7 +33,7 @@ Nothing is written when an artifact is refused.
 Each pack ships its licence text next to `pack.db`, read from the upstream archive at build time
 and never written from memory: WordNet's copyright notice and disclaimer (the header of its data
 and index files), the Python documentation's copyright page and PSF licence (`copyright.txt` and
-`license.txt`), and the Apache-2.0 and MIT texts of the Rust distribution. An archive that does
+`license.txt`), and the Apache-2.0 and MIT texts of the Rust distribution (with its COPYRIGHT third-party notices when the archive has them). An archive that does
 not hold the text stops the build before anything is written. An archive is read member by
 member into memory, never extracted; links, directories and members whose names leave the archive
 (`../x`, `/x`) are skipped, and the size of one member and of all members is capped.

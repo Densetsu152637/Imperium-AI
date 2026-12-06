@@ -34,10 +34,15 @@ const DOC_SITE: &str = "https://doc.rust-lang.org/std/";
 /// The licence texts of the Rust distribution, in the order they are written.
 const LICENCE_FILES: [&str; 2] = ["LICENSE-APACHE", "LICENSE-MIT"];
 
+/// The distribution's third-party notices, included in the licence text when the archive has
+/// them (the layout of the tarball does not promise it, so its absence is not an error).
+const NOTICES_FILE: &str = "COPYRIGHT";
+
 /// True for the members this builder reads.
 pub fn wants(member: &str) -> bool {
     let file = member.rsplit('/').next().unwrap_or(member);
     LICENCE_FILES.contains(&file)
+        || file == NOTICES_FILE
         || CRATES.iter().any(|name| {
             let json = format!("{name}.json");
             member == json || member.ends_with(&format!("/{json}"))
@@ -57,6 +62,14 @@ pub fn licence(members: &Members) -> Result<String> {
         };
         crate::artifact::require_marks(text, file, marks)?;
         parts.push(format!("== {file} ==\n\n{}\n", text.trim_end()));
+    }
+    let notices = members
+        .iter()
+        .find(|(path, _)| path.rsplit('/').next() == Some(NOTICES_FILE));
+    if let Some((path, bytes)) = notices {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| Error::new(format!("{path} is not UTF-8 text")))?;
+        parts.push(format!("== {NOTICES_FILE} ==\n\n{}\n", text.trim_end()));
     }
     Ok(parts.join("\n"))
 }

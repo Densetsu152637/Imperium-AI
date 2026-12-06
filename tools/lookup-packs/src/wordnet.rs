@@ -76,10 +76,19 @@ fn header_notice(text: &str) -> String {
         if !line.starts_with(' ') {
             break;
         }
-        let body = line
-            .trim_start()
-            .trim_start_matches(|c: char| c.is_ascii_digit());
-        lines.push(body.strip_prefix(' ').unwrap_or(body).trim_end().to_owned());
+        // Only a leading run of digits followed by a space (or ending the line) is a line number.
+        let text = line.trim_start();
+        let rest = text.trim_start_matches(|c: char| c.is_ascii_digit());
+        let body = if rest.len() == text.len() {
+            text
+        } else if let Some(after) = rest.strip_prefix(' ') {
+            after
+        } else if rest.is_empty() {
+            rest
+        } else {
+            text
+        };
+        lines.push(body.trim_end().to_owned());
     }
     while lines.last().is_some_and(String::is_empty) {
         lines.pop();
@@ -91,7 +100,7 @@ fn header_notice(text: &str) -> String {
 /// header of every data and index file. It is read from the archive; an archive whose headers
 /// lack it stops the build.
 pub fn licence(members: &Members) -> Result<String> {
-    let mut notice = None;
+    let mut notice: Option<(String, String)> = None;
     for pos in Pos::ALL {
         for kind in ["data", "index"] {
             let name = format!("{kind}.{}", pos.suffix());
@@ -99,12 +108,26 @@ pub fn licence(members: &Members) -> Result<String> {
             crate::artifact::require_marks(
                 &found,
                 &format!("the header of {name}"),
-                &["Princeton University", "Copyright", "AS IS"],
+                &[
+                    "Princeton University",
+                    "Copyright",
+                    "Permission to use, copy, modify",
+                    "AS IS",
+                ],
             )?;
-            notice.get_or_insert(found);
+            match &notice {
+                None => notice = Some((name, found)),
+                Some((first, text)) if *text != found => {
+                    return Err(Error::new(format!(
+                        "the licence headers of {first} and {name} differ; the pack is not \
+                         built from an archive whose notices disagree"
+                    )));
+                }
+                Some(_) => {}
+            }
         }
     }
-    let notice = notice.ok_or_else(|| Error::new("the archive has no WordNet data files"))?;
+    let (_, notice) = notice.ok_or_else(|| Error::new("the archive has no WordNet data files"))?;
     Ok(format!("{notice}\n"))
 }
 
