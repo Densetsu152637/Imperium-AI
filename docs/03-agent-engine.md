@@ -140,14 +140,19 @@ conversation with the innermost open scope. Nothing is removed yet; with the set
 conversation is unchanged.
 
 The full material of a scope has a place to live before anything uses it: the scope store,
-`<data>/sessions/<session id>.scopes/`, beside the results folder. It holds one `<scope id>.json`
+`<data>/sessions/<session id>.scopes/`, beside the results folder. Each agent of the session has a
+folder of its own in it (`root/` for the root agent, `agent-<key>/` for a subagent, the key being
+its task id cut down to letters, digits, `_` and `-`, with a hash of the original added when that
+changed it), because every agent numbers its scopes from 1. A folder holds one `<scope id>.json`
 per scope (its messages, the category and a source label of every part, and an untrusted flag set
 from the parts) and an `index.json` that is rebuilt from the files when it is missing or does not
-match them. A file is written whole to a `.tmp` and renamed over its name, so a crash leaves the
+match them. A scope is named by its agent and id: `[ejected: scope <agent>/<N>]` and
+`<scope-summary id="<agent>/<N>"`; a bare `<N>` names the root agent's scope, so a stub written
+without an agent keeps its meaning. A file is written whole to a `.tmp` and renamed over its name, so a crash leaves the
 old state and a stray `.tmp` that the next write replaces. Like the results folder it must be a
 real folder (a link is refused and never followed), it is deleted with the session and kept when
-the session is archived, and it counts against the same 512 MiB budget as the saved results (one
-scope is also bounded in size). A branch gets its own copy of the scopes its conversation names,
+the session is archived, and it counts against the same 512 MiB budget as the saved results, all agents together (one
+scope is also bounded in size). A branch gets its own copy of the scopes its conversation names, each into the same agent's folder,
 with the paths in them pointing at the branch's own results folder. The folders beside a journal
 that hold what a conversation once held (`results` and `scopes`) are on one list, which an export,
 a share or a sync must leave out; an export is safe by construction (it is built from the journal's
