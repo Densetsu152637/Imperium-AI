@@ -129,6 +129,29 @@
       root.querySelector('slot[name="gone"]').assign(host.querySelector("span"));
     }
   </script>
+  <div id="nested-manual-host"><div><span>HIDDEN-NESTED-MANUAL-SLOT</span></div></div>
+  <script>
+    {
+      // A child assigned by script to a slot inside opacity 0, its text a level further in.
+      const host = document.getElementById("nested-manual-host");
+      const root = host.attachShadow({ mode: "open", slotAssignment: "manual" });
+      root.innerHTML = '<slot name="shown"></slot><div style="opacity: 0"><div><slot name="gone"></slot></div></div>';
+      root.querySelector('slot[name="gone"]').assign(host.firstElementChild);
+    }
+  </script>
+  <div id="card-host">
+    <span slot="title" style="color: #000">CARD-TITLE readable on the card</span>
+    <span slot="body" style="color: #000">CARD-BODY readable on the card</span>
+  </div>
+  <script>
+    // A component with an opaque card background around two named slots.
+    document.getElementById("card-host").attachShadow({ mode: "open" }).innerHTML =
+      '<div style="background: #fff; padding: 8px"><slot name="title"></slot><div><slot name="body"></slot></div></div>';
+  </script>
+  <div style="position: relative">
+    <p>HIDDEN-PROPHOTO-COVER</p>
+    <div style="position: absolute; inset: 0; background-color: color(prophoto-rgb 1 1 1)"></div>
+  </div>
   <div id="card-boxes">
     <input aria-label="Group 1" value="4000" size="4">
     <input aria-label="Group 2" value="0000" size="4">

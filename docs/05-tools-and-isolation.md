@@ -254,13 +254,14 @@ colour faded by the opacity of everything around it) is left out. So is text in 
 element with a `clip-path`, `filter`, `mask-image` or `clip` other than none: these can hide text
 whatever its colours, so none is trusted, and this fails safe, leaving out some visible text that
 uses them. Text whose colour every stop of a gradient behind it matches (on its own element or
-one between it and the first opaque background) is left out too. A shadow host's own children
-are judged where they are drawn, inside the slot they are assigned to (by their `slot`
-attribute, else the default slot), so an opacity, clip, filter, mask or background wrapped
-around that slot applies to them. Where the slot is not certain (the host has several slots, or
-none matches the child, as when script assigns slots), all of the host's own children are left
-out if any of its slots is wrapped in an opacity, clip, filter, mask, opaque background or
-gradient. Colours are read in every syntax the browser reports (`rgb()`, `oklab()`, `oklch()`,
+one between it and the first opaque background) is left out too. A shadow host's own children are judged where they are drawn: inside the slot the browser
+assigned them to, which each read asks it for (`DOM.getDocument` with `pierce`, each node's
+`assignedSlot`), so slots assigned by script, named slots and slots nested in other shadow trees
+are all exact, and an opacity, clip, filter, mask or background wrapped around the slot applies
+to what is in it. If the browser will not say, the read goes by each child's `slot` attribute
+(else the default slot) and adds a backstop: where that is not certain (the host has several
+slots, or none matches the child), all of the host's own children are left out if any of its
+slots is wrapped in an opacity, clip, filter, mask, opaque background or gradient. Colours are read in every syntax the browser reports (`rgb()`, `oklab()`, `oklch()`,
 `lab()`, `lch()` and `color()` in sRGB, linear sRGB, Display P3, Rec. 2020, Adobe RGB and XYZ),
 converted to sRGB; text whose colour, fill colour, background or gradient stop is in any other
 syntax is left out (fails closed). Text whose whole box an opaque element covers when it is drawn later in the page's paint
@@ -296,15 +297,15 @@ skips that step. Only the main frame's accessibility tree is read, and the layou
 heuristic, so the instructions also tell the agent that page text is data. Its accepted limits:
 
 - A filter, clip, `clip-path` or mask on an ancestor or a slot's wrapper drops the text inside
-  it (fail safe), visible or not; so does any hiding or opaque wrapper on a slot of a host with
-  several slots, for all of that host's own children.
+  it (fail safe), visible or not. When the browser does not report slot assignments, any hiding
+  or opaque wrapper on a slot of a host with several slots drops all of that host's own
+  children too.
 - Occlusion catches only a whole box covered by something drawn later: a partial cover, a
   `box-shadow` or an `outline` drawn over text is missed.
-- A `url()` background image is trusted: its colours are not measured.
+- A `url()` background image is trusted: its colours are not measured. A background colour in a
+  syntax that cannot be read counts as opaque, so text it covers is left out.
 - Text cut to a slice at least 2px wide and tall by an ancestor's `overflow` is trusted.
 - An unbroken run of 20 or more digits is not searched for a card number inside it.
-- A host's children slotted by script (manual slot assignment) are judged in their host, with
-  the backstop above.
 - Running the browser's scripts in an isolated world turns on the debugger's runtime domain
   (`Runtime.enable`) in each tab, which some pages detect as a sign of automation.
 

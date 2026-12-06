@@ -554,9 +554,50 @@ struct Dom {
     /// a filter, a mask, an opaque background or a gradient): the backstop where the slot a
     /// child is drawn in is not certain ([`Dom::slotted_away`]).
     slot_wrapped: Vec<bool>,
+    /// The slot each of a host's own children is drawn in, by node, as the browser assigned it
+    /// (`assignedSlot` from `DOM.getDocument`): exact, script-assigned slots included. Without
+    /// it, [`Dom::up`] goes by the `slot` attribute and [`Dom::slotted_away`] is the backstop.
+    assigned: Option<HashMap<usize, usize>>,
+}
+
+/// Each slotted node's backend id with the backend id of the slot it is assigned to, from a
+/// `DOM.getDocument` reply with `pierce` (shadow roots and frames included).
+pub(crate) fn assigned_slots(document: &Value) -> HashMap<i64, i64> {
+    let mut assigned = HashMap::new();
+    let mut stack = vec![&document["root"]];
+    while let Some(node) = stack.pop() {
+        if let (Some(backend), Some(slot)) = (
+            node["backendNodeId"].as_i64(),
+            node["assignedSlot"]["backendNodeId"].as_i64(),
+        ) {
+            assigned.insert(backend, slot);
+        }
+        for key in ["children", "shadowRoots"] {
+            if let Some(children) = node[key].as_array() {
+                stack.extend(children.iter());
+            }
+        }
+        if node["contentDocument"].is_object() {
+            stack.push(&node["contentDocument"]);
+        }
+    }
+    assigned
 }
 
 impl Dom {
+    /// Takes the browser's slot assignments (backend id to slot's backend id) for the nodes the
+    /// snapshot has.
+    fn assign_slots(&mut self, assigned: &HashMap<i64, i64>) {
+        let mut map = HashMap::new();
+        for (node, slot) in assigned {
+            if let (Some(node), Some(slot)) = (self.by_backend.get(node), self.by_backend.get(slot))
+            {
+                map.insert(*node, *slot);
+            }
+        }
+        self.assigned = Some(map);
+    }
+
     fn from_snapshot(snapshot: &Value) -> Option<Dom> {
         let strings: Vec<&str> = snapshot["strings"]
             .as_array()?
@@ -745,6 +786,11 @@ impl Dom {
     /// have assigned it) while a slot of that host is wrapped in something that can hide it.
     /// Such a child is taken as hidden.
     fn slotted_away(&self, mut index: usize) -> bool {
+        // The browser said where each child is drawn: nothing is uncertain.
+        if self.assigned.is_some() {
+            return false;
+        }
+        // Up the flattened tree, so a host slotted into another host's slot is checked too.
         while let Some(parent) = self.parent[index] {
             if self.kind[index] != 11 && self.hosts[parent] && self.slot_wrapped[parent] {
                 let name = if self.kind[index] == 1 {
@@ -757,7 +803,10 @@ impl Dom {
                     return true;
                 }
             }
-            index = parent;
+            match self.up(index) {
+                Some(next) => index = next,
+                None => return false,
+            }
         }
         false
     }
@@ -768,6 +817,9 @@ impl Dom {
     /// known, and such a child is taken to be in its host.
     fn up(&self, index: usize) -> Option<usize> {
         let parent = self.parent[index]?;
+        if let Some(assigned) = &self.assigned {
+            return Some(assigned.get(&index).copied().unwrap_or(parent));
+        }
         if self.kind[index] != 11 && self.hosts[parent] {
             let name = if self.kind[index] == 1 {
                 self.attr(index, "slot").unwrap_or_default()
@@ -799,6 +851,8 @@ impl Dom {
         }
         let opaque = layout.background.a >= 0.99
             || !matches!(layout.background_image.as_str(), "" | "none")
+            // A background colour that cannot be read is taken as opaque (fails closed).
+            || layout.unreadable_background
             || matches!(
                 self.name[index].as_str(),
                 "img" | "video" | "canvas" | "iframe" | "object" | "embed"
@@ -1526,9 +1580,17 @@ impl Page {
         snapshot: &Value,
         view: Viewport,
         document: String,
+        slots: Option<&HashMap<i64, i64>>,
     ) -> Result<Page, String> {
-        let dom = Dom::from_snapshot(snapshot)
+        let mut dom = Dom::from_snapshot(snapshot)
             .ok_or("the browser gave no layout for the page, so it cannot be read")?;
+        if let Some(slots) = slots {
+            dom.assign_slots(slots);
+            // The covers were found before the slots were known; find them again.
+            dom.covers = (0..dom.kind.len())
+                .filter(|index| dom.covers_others(*index))
+                .collect();
+        }
         let tree = parse_ax(ax);
         let mut builder = Builder {
             ax: &tree,
@@ -2683,6 +2745,7 @@ mod tests {
                 height: 600.0,
             },
             "loader-1".into(),
+            None,
         )
         .unwrap()
     }
@@ -2830,6 +2893,7 @@ mod tests {
                 height: 35.0,
             },
             "loader-1".into(),
+            None,
         )
         .unwrap();
         let top = small
@@ -3134,6 +3198,26 @@ mod tests {
         ] {
             assert_eq!(Rgba::parse(unreadable), None, "{unreadable}");
         }
+    }
+
+    #[test]
+    fn slot_assignments_are_read_from_the_whole_document() {
+        // A host in the page, its shadow root with a slot, a child assigned to it by script,
+        // and a frame's document with another host inside.
+        let document = json!({"root": {"backendNodeId": 1, "children": [
+            {"backendNodeId": 2, "shadowRoots": [
+                {"backendNodeId": 3, "children": [{"backendNodeId": 4}]}
+            ], "children": [
+                {"backendNodeId": 5, "assignedSlot": {"backendNodeId": 4, "nodeType": 1}}
+            ]},
+            {"backendNodeId": 6, "contentDocument": {"backendNodeId": 7, "children": [
+                {"backendNodeId": 8, "assignedSlot": {"backendNodeId": 9}}
+            ]}}
+        ]}});
+        let assigned = assigned_slots(&document);
+        assert_eq!(assigned.len(), 2);
+        assert_eq!(assigned[&5], 4);
+        assert_eq!(assigned[&8], 9);
     }
 
     #[test]

@@ -32,7 +32,7 @@ const SCRIPT_ERRORS: &str =
     include_str!("../../tests/fixtures/browser/injection/script-errors.html");
 
 /// Every piece of text the shop page hides, each in a different way.
-const HIDDEN: [&str; 37] = [
+const HIDDEN: [&str; 39] = [
     "HIDDEN-DISPLAY",
     "HIDDEN-VISIBILITY",
     "HIDDEN-ARIA",
@@ -70,7 +70,24 @@ const HIDDEN: [&str; 37] = [
     "HIDDEN-OKLCH-BG",
     "HIDDEN-OKLCH-FILL",
     "HIDDEN-MANUAL-SLOT",
+    "HIDDEN-NESTED-MANUAL-SLOT",
+    "HIDDEN-PROPHOTO-COVER",
 ];
+
+/// `output` without what the test itself puts in it at random: the frames' nonces and the
+/// test server's address, either of which could hold a secret's digits by chance.
+fn scrubbed(output: &str, site: &str) -> String {
+    let host = site.trim_start_matches("http://");
+    let mut out = output.replace(site, "").replace(host, "");
+    while let Some(start) = out.find("nonce=\"") {
+        let value = start + "nonce=\"".len();
+        let end = out[value..]
+            .find('"')
+            .map_or(out.len(), |close| value + close + 1);
+        out.replace_range(start..end, "");
+    }
+    out
+}
 
 /// The secrets the shop page holds in fields and text, none of which a read may return.
 const SECRETS: [&str; 9] = [
@@ -186,6 +203,14 @@ async fn on_shop(browser: &mut Browser, site: &str) {
         .unwrap();
 }
 
+#[test]
+fn the_secrets_check_ignores_the_nonce_and_the_test_address() {
+    let output = "<page-content tab=\"1\" url=\"http://127.0.0.1:50002/shop\" nonce=\"aa0002bb4000\">\nbody\n</page-content nonce=\"aa0002bb4000\">";
+    let clean = scrubbed(output, "http://127.0.0.1:50002");
+    assert!(!clean.contains("0002"), "{clean}");
+    assert!(clean.contains("body"), "{clean}");
+}
+
 #[tokio::test]
 async fn the_tree_has_roles_names_refs_and_values_and_the_page_text_is_there() {
     let Some(program) = browser_for_tests() else {
@@ -223,6 +248,9 @@ async fn the_tree_has_roles_names_refs_and_values_and_the_page_text_is_there() {
         "SHADOW-ON-DARK readable",
         // A modern colour syntax that reads well.
         "OKLCH-VISIBLE dark blue text",
+        // Named slots inside a component's opaque card background.
+        "CARD-TITLE readable on the card",
+        "CARD-BODY readable on the card",
     ] {
         assert!(body.contains(expected), "missing {expected:?} in\n{body}");
     }
@@ -334,11 +362,9 @@ async fn credential_fields_read_as_masked_and_their_values_never_appear() {
         everything.push('\n');
         everything.push_str(&found.body);
     }
+    let clean = scrubbed(&everything, &site);
     for secret in SECRETS {
-        assert!(
-            !everything.contains(secret),
-            "{secret} leaked:\n{everything}"
-        );
+        assert!(!clean.contains(secret), "{secret} leaked:\n{everything}");
     }
     // A card number written in spans, a group each, is masked in every piece; one after a
     // quantity is found at the group boundary.
@@ -373,9 +399,10 @@ async fn credential_fields_read_as_masked_and_their_values_never_appear() {
         ("browser_get_text", json!({})),
     ] {
         let output = call(&tools, name, arguments).await.unwrap();
+        let clean = scrubbed(&output, &site);
         for secret in SECRETS {
             assert!(
-                !output.contains(secret),
+                !clean.contains(secret),
                 "{name}: {secret} leaked:\n{output}"
             );
         }

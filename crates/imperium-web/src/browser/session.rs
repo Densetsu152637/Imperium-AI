@@ -934,11 +934,24 @@ impl Browser {
                 )
                 .await?;
             let metrics = self.call("Page.getLayoutMetrics", json!({})).await?;
+            // Which slot each shadow host's child is drawn in, as the browser assigned it; if
+            // the browser will not say, the page model falls back to its backstop.
+            let slots = self
+                .call("DOM.getDocument", json!({"depth": -1, "pierce": true}))
+                .await
+                .map(|document| page_model::assigned_slots(&document))
+                .ok();
             if self.loader().await? != before {
                 continue;
             }
             let nodes = tree["nodes"].as_array().cloned().unwrap_or_default();
-            return Page::build(&nodes, &snapshot, Viewport::from_metrics(&metrics), before);
+            return Page::build(
+                &nodes,
+                &snapshot,
+                Viewport::from_metrics(&metrics),
+                before,
+                slots.as_ref(),
+            );
         }
         Err("the page kept navigating while it was being read; read it again".into())
     }
