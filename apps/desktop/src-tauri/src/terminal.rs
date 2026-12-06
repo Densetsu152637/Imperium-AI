@@ -199,24 +199,58 @@ impl Link for SocketLink {
     }
 }
 
-/// `Ok` unless the request says it comes from a page that is not the app's own (an `Origin` that
-/// is not the app's protocol, or the dev server's in a debug build). A request that carries no
-/// `Origin` (the postMessage path) is the access control list's to judge.
-fn own_page(headers: &tauri::http::HeaderMap) -> Result<(), String> {
+/// Whether `url` is the app's own page: the app's protocol, or the dev server's in a debug build.
+fn own_origin(url: &tauri::Url) -> bool {
+    let address = (url.scheme(), url.host_str(), url.port());
+    matches!(
+        address,
+        ("tauri", Some("localhost"), None) | ("http" | "https", Some("tauri.localhost"), None)
+    ) || (cfg!(debug_assertions) && matches!(address, ("http", Some("localhost"), Some(1420))))
+}
+
+/// `Ok` when the window holds the app's own page, by the address Tauri recorded for it (not
+/// anything the page says), and any `Origin` the request carries is that page's. The access
+/// control list treats a page on the app's registered `imperium-mod` protocol as local to the
+/// window that holds it, so this is what keeps a mod's page out.
+fn own_page(
+    window_url: Option<&tauri::Url>,
+    headers: &tauri::http::HeaderMap,
+) -> Result<(), String> {
+    let refused = || Err("terminals are used only from the app's own pages".to_string());
+    let Some(page) = window_url.filter(|url| own_origin(url)) else {
+        return refused();
+    };
     let Some(origin) = headers.get("origin") else {
         return Ok(());
     };
-    let origin = origin.to_str().unwrap_or_default();
-    let own = [
-        "tauri://localhost",
-        "http://tauri.localhost",
-        "https://tauri.localhost",
-    ];
-    if own.contains(&origin) || (cfg!(debug_assertions) && origin == "http://localhost:1420") {
-        Ok(())
-    } else {
-        Err("terminals are used only from the app's own pages".into())
+    match origin
+        .to_str()
+        .ok()
+        .and_then(|text| text.parse::<tauri::Url>().ok())
+    {
+        Some(origin)
+            if origin.scheme() == page.scheme()
+                && origin.host_str() == page.host_str()
+                && origin.port() == page.port() =>
+        {
+            Ok(())
+        }
+        _ => refused(),
     }
+}
+
+/// Whether the window `label` may navigate its top level to `url`: the app's own windows only
+/// ever show the app's own pages, never a mod's protocol or anything else.
+pub(crate) fn allow_navigation(label: &str, url: &tauri::Url) -> bool {
+    !own_window(label) || own_origin(url) || url.as_str() == "about:blank"
+}
+
+/// A plugin that refuses top-level navigations of `main` and `panel-*` away from the app's own
+/// pages (a mod's frame is an iframe and is not affected).
+pub fn navigation_guard<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    tauri::plugin::Builder::new("imperium-navigation")
+        .on_navigation(|webview, url| allow_navigation(webview.label(), url))
+        .build()
 }
 
 /// Whether two daemon URLs are the same one (a trailing slash does not matter).
@@ -342,6 +376,12 @@ struct Routes {
     opening: u32,
     orphans: HashMap<String, Vec<Chunk>>,
     orphan_bytes: usize,
+    /// How many times each window was forgotten: a command that began before and ends after
+    /// one belongs to a window that has closed.
+    forgets: HashMap<String, u64>,
+    /// Terminals whose last sink was dropped because its window was gone: the connection is
+    /// still attached to them, and the relay detaches it.
+    dead: Vec<String>,
 }
 
 impl Routes {
@@ -365,9 +405,22 @@ impl Routes {
         }
     }
 
+    fn forgets(&self, window: &str) -> u64 {
+        self.forgets.get(window).copied().unwrap_or(0)
+    }
+
+    /// Drops a terminal's entry once no sink is left, noting it for a detach.
+    fn note_if_empty(&mut self, terminal: &str) {
+        if self.sinks.get(terminal).is_some_and(Vec::is_empty) {
+            self.sinks.remove(terminal);
+            self.dead.push(terminal.to_string());
+        }
+    }
+
     fn output(&mut self, terminal: &str, chunk: Chunk) {
         if let Some(sinks) = self.sinks.get_mut(terminal) {
             sinks.retain_mut(|sink| sink.deliver(terminal, chunk.clone()));
+            self.note_if_empty(terminal);
         } else if self.opening > 0 && self.orphan_bytes + chunk.data.len() <= HELD_BYTES {
             self.orphan_bytes += chunk.data.len();
             self.orphans
@@ -380,12 +433,14 @@ impl Routes {
     fn broadcast(&mut self, terminal: &str, event: &TerminalEvent) {
         if let Some(sinks) = self.sinks.get_mut(terminal) {
             sinks.retain(|sink| sink.events.send(event.clone()));
+            self.note_if_empty(terminal);
         }
     }
 
     fn lagged(&mut self, terminal: &str) {
         if let Some(sinks) = self.sinks.get_mut(terminal) {
             sinks.retain_mut(|sink| sink.lose(terminal));
+            self.note_if_empty(terminal);
         }
     }
 
@@ -462,14 +517,14 @@ impl Relay {
         }))
     }
 
-    /// The checks every command makes before anything is sent. `headers` are the request's:
-    /// the access control list treats a page on the `imperium-mod` protocol, which the app
-    /// registers, as local to the window that holds it, so the page's own `Origin` is checked
-    /// here as well (a mod's frame is also sandboxed to an opaque origin, which Tauri's IPC
-    /// refuses before this point).
+    /// The checks every command makes before anything is sent. `window_url` is the address
+    /// Tauri recorded for the window and `headers` are the request's (see [`own_page`]). The
+    /// `url` match (step 3) is a usability guard that tells a user their window is attached to
+    /// another daemon; it is not the security boundary, which is the daemon's own identity check.
     fn gate(
         &self,
         window: &str,
+        window_url: Option<&tauri::Url>,
         headers: &tauri::http::HeaderMap,
         guard: &Guard,
         url: &str,
@@ -477,7 +532,7 @@ impl Relay {
         if !own_window(window) {
             return Err("terminals are used only from the app's own windows".into());
         }
-        own_page(headers)?;
+        own_page(window_url, headers)?;
         if let Some(variable) = guard.refused() {
             return Err(format!(
                 "{variable} is set in this app's environment, which could change what the app \
@@ -501,6 +556,7 @@ impl Relay {
     pub async fn forget_window(&self, window: &str) {
         let idle: Vec<String> = {
             let mut routes = self.0.lock_routes();
+            *routes.forgets.entry(window.to_string()).or_default() += 1;
             let mut idle = Vec::new();
             for (terminal, sinks) in &mut routes.sinks {
                 let before = sinks.len();
@@ -532,7 +588,11 @@ impl Relay {
         rows: u16,
     ) -> Result<TerminalInfo, String> {
         self.0.ensure_clear(true).await?;
-        self.0.lock_routes().opening += 1;
+        let forgets = {
+            let mut routes = self.0.lock_routes();
+            routes.opening += 1;
+            routes.forgets(window)
+        };
         let answer = self
             .0
             .call::<TerminalOpen>(TerminalOpenParams {
@@ -541,23 +601,46 @@ impl Relay {
                 rows,
             })
             .await;
-        let mut routes = self.0.lock_routes();
-        routes.opening -= 1;
-        let held = match &answer {
-            Ok(info) => routes.orphans.remove(&info.terminal_id).unwrap_or_default(),
-            Err(_) => Vec::new(),
+        let gone = {
+            let mut routes = self.0.lock_routes();
+            routes.opening -= 1;
+            let held = match &answer {
+                Ok(info) => routes.orphans.remove(&info.terminal_id).unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
+            if routes.opening == 0 {
+                routes.orphans.clear();
+                routes.orphan_bytes = 0;
+            }
+            let info = answer.as_ref().map_err(Clone::clone)?;
+            // A new terminal's output starts at 0. A window that closed while the terminal
+            // opened is not registered: nothing would ever detach it.
+            let mut sink = Sink::waiting(window, events, held);
+            let alive = routes.forgets(window) == forgets && sink.start(&info.terminal_id, 0);
+            if alive {
+                routes.register(&info.terminal_id, sink);
+                tracing::debug!(terminal = %info.terminal_id, cols = info.cols, rows = info.rows, "terminal opened");
+            }
+            !alive
         };
-        if routes.opening == 0 {
-            routes.orphans.clear();
-            routes.orphan_bytes = 0;
-        }
         let info = answer?;
-        // A new terminal's output starts at 0.
-        let mut sink = Sink::waiting(window, events, held);
-        sink.start(&info.terminal_id, 0);
-        routes.register(&info.terminal_id, sink);
-        tracing::debug!(terminal = %info.terminal_id, cols = info.cols, rows = info.rows, "terminal opened");
+        if gone {
+            self.detach_unwatched(&info.terminal_id).await;
+            return Err("the window closed while the terminal opened; it was detached".into());
+        }
         Ok(info)
+    }
+
+    /// Detaches the connection from a terminal nothing is attached to.
+    async fn detach_unwatched(&self, terminal: &str) {
+        if !self.0.lock_routes().sinks.contains_key(terminal) {
+            let _ = self
+                .0
+                .call::<TerminalDetach>(TerminalRef {
+                    terminal_id: terminal.to_string(),
+                })
+                .await;
+        }
     }
 
     pub(crate) async fn attach(
@@ -569,9 +652,11 @@ impl Relay {
     ) -> Result<TerminalAttachResult, String> {
         self.0.ensure_clear(true).await?;
         // Registered before asking, so output sent right after the daemon attaches is kept.
-        self.0
-            .lock_routes()
-            .register(&terminal_id, Sink::waiting(window, events, Vec::new()));
+        let forgets = {
+            let mut routes = self.0.lock_routes();
+            routes.register(&terminal_id, Sink::waiting(window, events, Vec::new()));
+            routes.forgets(window)
+        };
         let answer = self
             .0
             .call::<TerminalAttach>(TerminalAttachParams {
@@ -579,31 +664,41 @@ impl Relay {
                 since,
             })
             .await;
-        let mut routes = self.0.lock_routes();
-        match answer {
-            Ok(result) => {
-                let next = result.seq + decoded_len(&result.replay);
-                if let Some(sink) = routes
-                    .sinks
-                    .get_mut(&terminal_id)
-                    .and_then(|sinks| sinks.iter_mut().find(|sink| sink.window == window))
-                    && !sink.start(&terminal_id, next)
-                {
-                    routes.remove(&terminal_id, window);
+        let gone = {
+            let mut routes = self.0.lock_routes();
+            match &answer {
+                Ok(result) => {
+                    // A window that closed meanwhile has no sink left (`forget_window` took it).
+                    let next = result.seq + decoded_len(&result.replay);
+                    let alive = routes.forgets(window) == forgets
+                        && routes
+                            .sinks
+                            .get_mut(&terminal_id)
+                            .and_then(|sinks| sinks.iter_mut().find(|sink| sink.window == window))
+                            .is_some_and(|sink| sink.start(&terminal_id, next));
+                    if alive {
+                        tracing::debug!(
+                            terminal = %terminal_id,
+                            replay_bytes = decoded_len(&result.replay),
+                            truncated = result.truncated,
+                            "terminal attached"
+                        );
+                    } else {
+                        routes.remove(&terminal_id, window);
+                    }
+                    !alive
                 }
-                tracing::debug!(
-                    terminal = %terminal_id,
-                    replay_bytes = decoded_len(&result.replay),
-                    truncated = result.truncated,
-                    "terminal attached"
-                );
-                Ok(result)
+                Err(_) => {
+                    routes.remove(&terminal_id, window);
+                    false
+                }
             }
-            Err(error) => {
-                routes.remove(&terminal_id, window);
-                Err(error)
-            }
+        };
+        if gone {
+            self.detach_unwatched(&terminal_id).await;
+            return Err("the window closed while the terminal attached; it was detached".into());
         }
+        answer
     }
 
     pub(crate) async fn detach(&self, window: &str, terminal_id: String) -> Result<(), String> {
@@ -796,6 +891,22 @@ impl Inner {
         }
     }
 
+    /// Detaches the connection from terminals whose last window's channel failed to send.
+    fn detach_dead(self: &Arc<Self>) {
+        let dead = std::mem::take(&mut self.lock_routes().dead);
+        for terminal in dead {
+            let inner = Arc::clone(self);
+            tokio::spawn(async move {
+                tracing::debug!(terminal = %terminal, "terminal detached: no window receives it");
+                let _ = inner
+                    .call::<TerminalDetach>(TerminalRef {
+                        terminal_id: terminal,
+                    })
+                    .await;
+            });
+        }
+    }
+
     fn on_notification(&self, notification: &Notification) {
         match notification.method.as_str() {
             TERMINAL_OUTPUT => {
@@ -839,6 +950,7 @@ async fn route(inner: Weak<Inner>, epoch: u64, mut inbound: mpsc::UnboundedRecei
             return;
         };
         inner.on_notification(&notification);
+        inner.detach_dead();
     }
     if let Some(inner) = inner.upgrade() {
         // The connection is gone: drop it, so the next command makes another. Dropping it aborts
@@ -898,7 +1010,13 @@ pub async fn terminal_open<R: Runtime>(
     rows: u16,
     on_event: Channel<TerminalEvent>,
 ) -> Result<TerminalInfo, String> {
-    relay.gate(window.label(), request.headers(), &guard, &url)?;
+    relay.gate(
+        window.label(),
+        window.url().ok().as_ref(),
+        request.headers(),
+        &guard,
+        &url,
+    )?;
     require_plain(&[("session_id", &session_id)])?;
     relay
         .open(window.label(), Arc::new(on_event), session_id, cols, rows)
@@ -918,7 +1036,13 @@ pub async fn terminal_attach<R: Runtime>(
     since: Option<u64>,
     on_event: Channel<TerminalEvent>,
 ) -> Result<TerminalAttachResult, String> {
-    relay.gate(window.label(), request.headers(), &guard, &url)?;
+    relay.gate(
+        window.label(),
+        window.url().ok().as_ref(),
+        request.headers(),
+        &guard,
+        &url,
+    )?;
     require_plain(&[("terminal_id", &terminal_id)])?;
     relay
         .attach(window.label(), Arc::new(on_event), terminal_id, since)
@@ -935,7 +1059,13 @@ pub async fn terminal_detach<R: Runtime>(
     url: String,
     terminal_id: String,
 ) -> Result<(), String> {
-    relay.gate(window.label(), request.headers(), &guard, &url)?;
+    relay.gate(
+        window.label(),
+        window.url().ok().as_ref(),
+        request.headers(),
+        &guard,
+        &url,
+    )?;
     require_plain(&[("terminal_id", &terminal_id)])?;
     relay.detach(window.label(), terminal_id).await
 }
@@ -951,7 +1081,13 @@ pub async fn terminal_input<R: Runtime>(
     terminal_id: String,
     data: String,
 ) -> Result<(), String> {
-    relay.gate(window.label(), request.headers(), &guard, &url)?;
+    relay.gate(
+        window.label(),
+        window.url().ok().as_ref(),
+        request.headers(),
+        &guard,
+        &url,
+    )?;
     require_plain(&[("terminal_id", &terminal_id)])?;
     relay.input(terminal_id, data).await
 }
@@ -968,7 +1104,13 @@ pub async fn terminal_resize<R: Runtime>(
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
-    relay.gate(window.label(), request.headers(), &guard, &url)?;
+    relay.gate(
+        window.label(),
+        window.url().ok().as_ref(),
+        request.headers(),
+        &guard,
+        &url,
+    )?;
     require_plain(&[("terminal_id", &terminal_id)])?;
     relay.resize(terminal_id, cols, rows).await
 }
@@ -983,7 +1125,13 @@ pub async fn terminal_close<R: Runtime>(
     url: String,
     terminal_id: String,
 ) -> Result<(), String> {
-    relay.gate(window.label(), request.headers(), &guard, &url)?;
+    relay.gate(
+        window.label(),
+        window.url().ok().as_ref(),
+        request.headers(),
+        &guard,
+        &url,
+    )?;
     require_plain(&[("terminal_id", &terminal_id)])?;
     relay.close(window.label(), terminal_id).await
 }
@@ -998,7 +1146,13 @@ pub async fn terminal_list<R: Runtime>(
     url: String,
     session_id: String,
 ) -> Result<TerminalListResult, String> {
-    relay.gate(window.label(), request.headers(), &guard, &url)?;
+    relay.gate(
+        window.label(),
+        window.url().ok().as_ref(),
+        request.headers(),
+        &guard,
+        &url,
+    )?;
     require_plain(&[("session_id", &session_id)])?;
     relay.list(session_id).await
 }
@@ -1039,6 +1193,8 @@ mod tests {
         connects: AtomicUsize,
         closed: AtomicBool,
         inbound: Mutex<Option<mpsc::UnboundedSender<Notification>>>,
+        /// Runs when `terminal.open` or `terminal.attach` is answered (a window closing then).
+        during: Mutex<Option<Box<dyn Fn() + Send>>>,
     }
 
     #[derive(Clone)]
@@ -1065,6 +1221,9 @@ mod tests {
                     return Ok(json!({"mods": *lock(&fake.mods), "problems": []}));
                 }
                 if matches!(method, "terminal.attach" | "terminal.open") {
+                    if let Some(hook) = &*lock(&fake.during) {
+                        hook();
+                    }
                     let pushed: Vec<_> = lock(&fake.on_answer).drain(..).collect();
                     if let Some(sender) = &*lock(&fake.inbound) {
                         for notification in pushed {
@@ -1129,6 +1288,10 @@ mod tests {
     }
 
     const URL: &str = "ws://127.0.0.1:52011/rpc";
+
+    fn page() -> tauri::Url {
+        own_origin_url()
+    }
 
     fn none() -> tauri::http::HeaderMap {
         tauri::http::HeaderMap::new()
@@ -1270,7 +1433,7 @@ mod tests {
             ..Fake::default()
         }));
         let error = relay(&handle)
-            .gate("main", &none(), &Guard::from_names([]), URL)
+            .gate("main", Some(&page()), &none(), &Guard::from_names([]), URL)
             .unwrap_err();
         assert!(error.contains("no local socket"));
     }
@@ -1279,10 +1442,20 @@ mod tests {
     fn a_window_connected_elsewhere_is_refused() {
         let relay = relay(&fake());
         let guard = Guard::from_names([]);
-        assert!(relay.gate("main", &none(), &guard, URL).is_ok());
         assert!(
             relay
-                .gate("panel-1", &none(), &guard, "ws://127.0.0.1:52011/rpc/")
+                .gate("main", Some(&page()), &none(), &guard, URL)
+                .is_ok()
+        );
+        assert!(
+            relay
+                .gate(
+                    "panel-1",
+                    Some(&page()),
+                    &none(),
+                    &guard,
+                    "ws://127.0.0.1:52011/rpc/"
+                )
                 .is_ok()
         );
         for url in [
@@ -1291,13 +1464,15 @@ mod tests {
             "ws://example.com/rpc",
             "wss://127.0.0.1:52011/rpc",
         ] {
-            let error = relay.gate("main", &none(), &guard, url).unwrap_err();
+            let error = relay
+                .gate("main", Some(&page()), &none(), &guard, url)
+                .unwrap_err();
             assert!(error.contains("local only"), "{url}: {error}");
         }
         for window in ["mod-frame", "panel-", "other"] {
             assert!(
                 relay
-                    .gate(window, &none(), &guard, URL)
+                    .gate(window, Some(&page()), &none(), &guard, URL)
                     .unwrap_err()
                     .contains("own windows")
             );
@@ -1305,7 +1480,7 @@ mod tests {
         let refused = Guard::from_names(["WEBKIT_INSPECTOR_SERVER"]);
         assert!(
             relay
-                .gate("main", &none(), &refused, URL)
+                .gate("main", Some(&page()), &none(), &refused, URL)
                 .unwrap_err()
                 .contains("WEBKIT_INSPECTOR_SERVER")
         );
@@ -1567,7 +1742,7 @@ mod tests {
         assert_eq!(called(&daemon, "mods.list"), asked);
         assert!(
             relay
-                .gate("main", &none(), &Guard::from_names([]), URL)
+                .gate("main", Some(&page()), &none(), &Guard::from_names([]), URL)
                 .is_err()
         );
 
@@ -1710,6 +1885,10 @@ mod tests {
     // app registers them, with requests from origins a page, a frame or a mod could have.
 
     /// The page's own origin: what the app's windows load.
+    fn own_origin_url() -> tauri::Url {
+        own_origin().parse().unwrap()
+    }
+
     fn own_origin() -> &'static str {
         if cfg!(windows) {
             "http://tauri.localhost"
@@ -1739,17 +1918,19 @@ mod tests {
     }
 
     fn request(command: &str, origin: &str, body: Value) -> InvokeRequest {
+        let mut request = request_without_origin(command, origin, body);
+        request.headers.insert("origin", origin.parse().unwrap());
+        request
+    }
+
+    fn request_without_origin(command: &str, origin: &str, body: Value) -> InvokeRequest {
         InvokeRequest {
             cmd: command.into(),
             callback: tauri::ipc::CallbackFn(0),
             error: tauri::ipc::CallbackFn(1),
             url: origin.parse().unwrap(),
             body: tauri::ipc::InvokeBody::Json(body),
-            headers: {
-                let mut headers = tauri::http::HeaderMap::new();
-                headers.insert("origin", origin.parse().unwrap());
-                headers
-            },
+            headers: tauri::http::HeaderMap::new(),
             invoke_key: INVOKE_KEY.to_string(),
         }
     }
@@ -1824,15 +2005,17 @@ mod tests {
 
         // From the app's own origin in `main` it is accepted: it reaches the relay, which asks
         // the fake daemon, and for the two that take a channel it gets as far as reading it.
+        // The page's own origin, as the window recorded it (the dev server's in a debug build).
+        let page = main.url().unwrap().origin().ascii_serialization();
         lock(&daemon.0.answers).insert("terminal.list".into(), json!({"terminals": []}));
         let listed = tauri::test::get_ipc_response(
             &main,
-            request("terminal_list", own_origin(), arguments()),
+            request("terminal_list", page.as_str(), arguments()),
         );
         assert!(listed.is_ok(), "{listed:?}");
         for command in COMMANDS {
             if let Err(error) =
-                tauri::test::get_ipc_response(&main, request(command, own_origin(), arguments()))
+                tauri::test::get_ipc_response(&main, request(command, page.as_str(), arguments()))
             {
                 assert!(
                     !error.to_string().contains("not allowed"),
@@ -1865,5 +2048,151 @@ mod tests {
         }
         assert_eq!(capability["windows"], json!(["main", "panel-*"]));
         assert!(capability.get("remote").is_none());
+    }
+
+    #[test]
+    fn a_window_holding_a_mod_page_is_refused_with_or_without_an_origin() {
+        let daemon = fake();
+        let app = app(&daemon);
+        // Windows whose recorded address is a mod's page, as if the window had navigated there.
+        for (label, address) in [
+            ("main", "imperium-mod://frame/index.html"),
+            ("panel-mod", "http://imperium-mod.localhost/index.html"),
+            ("panel-ext", "https://example.com/"),
+        ] {
+            let url: tauri::Url = address.parse().unwrap();
+            let window = tauri::WebviewWindowBuilder::new(
+                &app,
+                label,
+                tauri::WebviewUrl::External(url.clone()),
+            )
+            .build()
+            .unwrap();
+            assert_eq!(window.url().unwrap(), url);
+            for command in COMMANDS {
+                // No `Origin` header at all, and a request URL that claims the app's own.
+                for origin in [own_origin(), address] {
+                    let answer = tauri::test::get_ipc_response(
+                        &window,
+                        request_without_origin(command, origin, arguments()),
+                    );
+                    let error = answer.expect_err(&format!("{command} from {label} at {address}"));
+                    let text = error.to_string();
+                    assert!(
+                        text.contains("not allowed") || text.contains("app's own pages"),
+                        "{command} {label} {address}: {text}"
+                    );
+                }
+            }
+            assert_eq!(called(&daemon, "terminal.list"), 0);
+        }
+    }
+
+    #[test]
+    fn an_origin_other_than_the_pages_is_refused() {
+        let page = own_origin_url();
+        let mut headers = none();
+        assert!(own_page(Some(&page), &headers).is_ok());
+        assert!(own_page(None, &headers).is_err());
+        for origin in [
+            "imperium-mod://frame",
+            "http://imperium-mod.localhost",
+            "null",
+            "https://example.com",
+            "",
+        ] {
+            headers.insert("origin", origin.parse().unwrap());
+            assert!(own_page(Some(&page), &headers).is_err(), "{origin}");
+        }
+        headers.insert("origin", own_origin().parse().unwrap());
+        assert!(own_page(Some(&page), &headers).is_ok());
+    }
+
+    #[test]
+    fn the_app_windows_cannot_navigate_to_a_mod_or_anything_else() {
+        let url = |text: &str| text.parse::<tauri::Url>().unwrap();
+        for label in ["main", "panel-1"] {
+            assert!(allow_navigation(label, &own_origin_url()));
+            assert!(allow_navigation(label, &url("about:blank")));
+            for refused in [
+                "imperium-mod://frame/index.html",
+                "http://imperium-mod.localhost/",
+                "https://imperium-mod.localhost/",
+                "https://example.com/",
+                "http://localhost:3000/",
+                "file:///etc/passwd",
+                "data:text/html,x",
+                "javascript:alert(1)",
+            ] {
+                assert!(!allow_navigation(label, &url(refused)), "{label} {refused}");
+            }
+        }
+        // Other webviews (a mod's frame is no window of its own) are not this guard's.
+        assert!(allow_navigation("mod-frame", &url("imperium-mod://frame/")));
+        // The app registers the guard.
+        assert!(include_str!("main.rs").contains("terminal::navigation_guard()"));
+    }
+
+    #[tokio::test]
+    async fn a_window_that_is_gone_is_detached_after_a_failed_send_and_late_commands() {
+        struct Gone;
+        impl Events for Gone {
+            fn send(&self, _: TerminalEvent) -> bool {
+                false
+            }
+        }
+        let daemon = fake();
+        let relay = relay(&daemon);
+        lock(&daemon.0.answers).insert("terminal.open".into(), info("t1"));
+        relay
+            .open("main", Arc::new(Gone), "s1".into(), 80, 24)
+            .await
+            .unwrap();
+        // The first output the dead window cannot take drops its sink and detaches the daemon.
+        push(&daemon, output("t1", 0, "aGk="));
+        settle().await;
+        assert_eq!(called(&daemon, "terminal.detach"), 1);
+        assert!(!lock(&relay.0.routes).sinks.contains_key("t1"));
+
+        // A window forgotten while its open is in flight: the answer detaches at once.
+        let daemon = fake();
+        let relay = self::relay(&daemon);
+        lock(&daemon.0.answers).insert("terminal.open".into(), info("t2"));
+        let inner = Arc::clone(&relay.0);
+        *lock(&daemon.0.during) = Some(Box::new(move || {
+            *inner
+                .lock_routes()
+                .forgets
+                .entry("panel-1".into())
+                .or_default() += 1;
+        }));
+        let answer = relay
+            .open(
+                "panel-1",
+                Arc::new(Recorder::default()),
+                "s1".into(),
+                80,
+                24,
+            )
+            .await;
+        assert!(answer.unwrap_err().contains("window closed"));
+        assert_eq!(called(&daemon, "terminal.detach"), 1);
+        assert!(!lock(&relay.0.routes).sinks.contains_key("t2"));
+
+        // The same for an attach.
+        let daemon = fake();
+        let relay = self::relay(&daemon);
+        let inner = Arc::clone(&relay.0);
+        *lock(&daemon.0.during) = Some(Box::new(move || {
+            let mut routes = inner.lock_routes();
+            *routes.forgets.entry("panel-1".into()).or_default() += 1;
+            routes.remove("t3", "panel-1");
+        }));
+        let answer = relay
+            .attach("panel-1", Arc::new(Recorder::default()), "t3".into(), None)
+            .await;
+        assert!(answer.unwrap_err().contains("window closed"));
+        assert_eq!(called(&daemon, "terminal.detach"), 1);
+        assert!(!lock(&relay.0.routes).sinks.contains_key("t3"));
     }
 }

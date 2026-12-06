@@ -503,7 +503,11 @@ socket with a token any mod's page could also open, so the app's native side
   that skips ahead of the sequence number a window expects is reported as `lagged`, and the window
   attaches again with `since`.
   The access control list treats a page on the app's own `imperium-mod` protocol as local to the window
-  that holds it, so each command also refuses a request whose `Origin` is not the app's own.
+  that holds it, so each command also requires the window's recorded address (not anything the page
+  says) to be the app's own, and refuses a request whose `Origin` differs from it; a navigation guard
+  keeps `main` and `panel-*` from moving their top level to the `imperium-mod` protocol or any other
+  non-app address. The `url` match is a usability guard that tells a user their window is attached to
+  another daemon; it is not the boundary, which is the daemon's own identity check.
 - **Connection.** One, opened on first use over the daemon's local socket (never loopback TCP; with
   no local socket the commands say so) and opened again after a daemon restart. It takes no lease:
   the app's own already holds the daemon. The start-up environment check of

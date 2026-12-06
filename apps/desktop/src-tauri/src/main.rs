@@ -47,6 +47,8 @@ fn main() {
     }
     let background = update::background();
     tauri::Builder::default()
+        // The app's own windows never navigate away from the app's own pages.
+        .plugin(terminal::navigation_guard())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
