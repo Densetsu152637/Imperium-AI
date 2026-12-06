@@ -466,6 +466,7 @@ impl Agent {
             content,
             images: rendered.images,
         });
+        self.scope_user_parts(self.messages.len() - 1);
         self.checkpoint();
         self.refresh_loader_text();
         let (mut tools, mut tool_texts) = self.offered_tools();
@@ -886,13 +887,20 @@ impl Agent {
                 if searched && let Some(parts) = self.search_result_spans(&output) {
                     self.spans.insert(self.messages.len(), parts);
                 }
+                let planned = Self::plan_set_by(call, &output);
                 self.messages.push(ChatMessage::Tool {
                     tool_call_id: call.id.clone(),
                     content: output,
                 });
+                self.scope_tool_result(planned);
+                if effective_call(call).function.name == "await_tasks" {
+                    self.scope_reports();
+                }
             }
             self.clear_prefetched();
+            let before_files = self.messages.len();
             self.load_instruction_files(&touched);
+            self.scope_messages_from(before_files);
             // A plugin activated in this round offers its tools from the next call.
             if activates {
                 (tools, tool_texts) = self.offered_tools();

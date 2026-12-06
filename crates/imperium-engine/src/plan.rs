@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use imperium_api::ChatMessage;
+use imperium_api::{ChatMessage, ToolCall};
 use imperium_protocol::session::{Plan, PlanStep, StepStatus};
 use serde::Deserialize;
 
@@ -178,6 +178,20 @@ fn succeeded(later: &[ChatMessage], id: &str) -> bool {
         })
 }
 
+/// The plan an `update_plan` call set, when `call` is one (directly or through `call_tool`)
+/// and `output` is its successful result.
+pub(crate) fn plan_from_result(call: &ToolCall, output: &str) -> Option<Plan> {
+    let call = effective_call(call);
+    if call.function.name != UPDATE_PLAN_TOOL {
+        return None;
+    }
+    let output = output.strip_prefix(HOOK_PREFIX).unwrap_or(output);
+    if !output.trim_start().starts_with(PLAN_RESULT_PREFIX) {
+        return None;
+    }
+    from_arguments(&call.function.arguments).ok()
+}
+
 /// The newest plan in a conversation: the arguments of the latest `update_plan` call that
 /// succeeded, or a block a compaction carried, whichever is later.
 pub(crate) fn latest_plan(messages: &[ChatMessage]) -> Option<Plan> {
@@ -213,7 +227,7 @@ pub(crate) type StepId = u32;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(
     dead_code,
-    reason = "read by the scope bookkeeping once the agent wires it in"
+    reason = "the ejection and pin stages read what this stage only records"
 )]
 pub(crate) struct IdStep {
     pub(crate) id: StepId,
@@ -231,7 +245,7 @@ pub(crate) struct IdStep {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[allow(
     dead_code,
-    reason = "read by the scope bookkeeping once the agent wires it in"
+    reason = "the ejection and pin stages read what this stage only records"
 )]
 pub(crate) struct PlanIds {
     next: StepId,
@@ -242,7 +256,7 @@ pub(crate) struct PlanIds {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[allow(
     dead_code,
-    reason = "read by the scope bookkeeping once the agent wires it in"
+    reason = "the ejection and pin stages read what this stage only records"
 )]
 pub(crate) struct Ingested {
     /// `(step title, depends_on title)` pairs whose dependency matched no step; dropped.
@@ -251,7 +265,7 @@ pub(crate) struct Ingested {
 
 #[allow(
     dead_code,
-    reason = "read by the scope bookkeeping once the agent wires it in"
+    reason = "the ejection and pin stages read what this stage only records"
 )]
 impl PlanIds {
     /// The ids of the steps of the newest plan, in plan order.

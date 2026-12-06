@@ -385,6 +385,8 @@ impl Agent {
                 let summarised_messages = u32::try_from(cut - 1).unwrap_or(u32::MAX);
                 self.messages = messages;
                 self.spans = spans;
+                // The tags were by message index, which the rebuild moved.
+                self.scopes.truncate(0);
                 self.last_reported = None;
                 self.last_call = None;
                 // The earlier `tool_search` results are gone: parameters are advised again.

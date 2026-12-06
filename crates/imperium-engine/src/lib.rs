@@ -33,7 +33,7 @@ mod review;
 mod sampling_summary;
 #[allow(
     dead_code,
-    reason = "the agent's tagging hooks use it once they are wired in"
+    reason = "the ejection and pin stages use what this stage only records"
 )]
 mod scope;
 mod session;

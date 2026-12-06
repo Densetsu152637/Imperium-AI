@@ -124,7 +124,7 @@ pub(crate) enum Boundary {
 
 /// Finds where scopes begin and end. A policy reads an event and the scopes open now and says
 /// what to close and open; the [`ScopeBook`] applies it. Closes come before opens.
-pub(crate) trait ScopePolicy: Send {
+pub(crate) trait ScopePolicy: Send + Sync {
     fn boundaries(&self, event: &ScopeEvent, open: &[Scope]) -> Vec<Boundary>;
 }
 

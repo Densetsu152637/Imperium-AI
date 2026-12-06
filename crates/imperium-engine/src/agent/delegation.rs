@@ -1046,6 +1046,9 @@ impl Agent {
             }
             reports.push(match joined {
                 Ok(task) => {
+                    if !task.paused {
+                        self.finished_tasks.push(task.task_id.clone());
+                    }
                     let mut text = task.render(usize::MAX);
                     // A subagent that read a lot may be worth keeping for the tasks after it.
                     if task.ok
