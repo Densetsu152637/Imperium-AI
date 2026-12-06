@@ -117,6 +117,8 @@ impl RuleSet {
     pub fn matches(&self, kind: RuleKind, call: &Call<'_>, context: &PathContext) -> bool {
         let rules = || self.rules.iter().filter(|rule| rule.kind == kind);
         match (kind, call) {
+            // A device path (`GLOBALROOT`, `Volume{GUID}`) cannot be read from its text: it asks.
+            (RuleKind::Ask, Call::Path { path, .. }) if paths::is_device(path) => true,
             (RuleKind::Allow, Call::Command(analysis)) => {
                 if rules().any(|rule| {
                     rule.tool.names("Bash") && matches!(rule.specifier, Specifier::None)
@@ -161,6 +163,13 @@ impl Rule {
         if !self.applies_to(call) {
             return false;
         }
+        // What a network or device path names cannot be told from its text: no allow rule
+        // covers it.
+        if self.kind == RuleKind::Allow
+            && matches!(call, Call::Path { path, .. } if paths::is_network_or_device(path))
+        {
+            return false;
+        }
         match (&self.specifier, call) {
             (Specifier::None, _) => true,
             (Specifier::Command(pattern), Call::Command(analysis)) => match self.kind {
@@ -181,7 +190,9 @@ impl Rule {
             (Specifier::Path(pattern), Call::Path { path, .. }) => {
                 let (file, stream) = paths::strip_streams(path);
                 !(stream && self.kind == RuleKind::Allow)
-                    && pattern.matches(&file, context, self.kind)
+                    && (pattern.matches(&file, context, self.kind)
+                        || paths::admin_share_target(&file)
+                            .is_some_and(|local| pattern.matches(&local, context, self.kind)))
             }
             (Specifier::Domain(pattern), Call::Fetch { host }) => pattern.matches(host),
             (Specifier::Text(pattern), Call::Tool { argument, .. }) => {
@@ -452,5 +463,57 @@ mod tests {
             },
             &ctx
         ));
+    }
+
+    #[test]
+    fn admin_shares_and_device_paths_dodge_neither_deny_nor_ask() {
+        let rules = set(&["Read"], &[], &[r"Read(C:\Users\u\.ssh\**)"]);
+        let ctx = PathContext {
+            cwd: "/c/work".into(),
+            home: "/c/Users/u".into(),
+            anchor: "/c/work".into(),
+        };
+        for raw in [
+            r"\\localhost\c$\Users\u\.ssh\id_rsa",
+            r"\\127.0.0.1\C$\Users\u\.ssh\id_rsa",
+            r"\\SOMEHOST\c$\Users\u\.ssh\id_rsa",
+            r"\\?\UNC\localhost\c$\Users\u\.ssh\id_rsa",
+        ] {
+            let path = normalise_path_for(raw, true);
+            let call = Call::Path {
+                tool: PathTool::Read,
+                path: &path,
+            };
+            assert!(
+                rules.matches(RuleKind::Deny, &call, &ctx),
+                "{raw} -> {path}"
+            );
+            assert!(
+                !rules.matches(RuleKind::Allow, &call, &ctx),
+                "{raw} -> {path}"
+            );
+        }
+        for raw in [
+            r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1\Users\u\.ssh\id_rsa",
+            r"\\?\Volume{0123-4567}\Users\u\.ssh\id_rsa",
+        ] {
+            let path = normalise_path_for(raw, true);
+            assert!(path.starts_with("//?/"), "{path}");
+            let call = Call::Path {
+                tool: PathTool::Read,
+                path: &path,
+            };
+            assert!(rules.matches(RuleKind::Ask, &call, &ctx), "{raw}");
+            assert!(!rules.matches(RuleKind::Allow, &call, &ctx), "{raw}");
+        }
+        // An ordinary drive path is untouched by any of this.
+        let plain = normalise_path_for(r"\\?\C:\work\a.txt", true);
+        let call = Call::Path {
+            tool: PathTool::Read,
+            path: &plain,
+        };
+        assert!(rules.matches(RuleKind::Allow, &call, &ctx));
+        assert!(!rules.matches(RuleKind::Ask, &call, &ctx));
+        assert!(!rules.matches(RuleKind::Deny, &call, &ctx));
     }
 }

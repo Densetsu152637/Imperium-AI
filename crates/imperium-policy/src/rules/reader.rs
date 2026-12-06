@@ -22,6 +22,9 @@ use super::bash::SAFE_ASSIGNMENTS;
 /// The longest command line a part is read from; a longer line is unparseable.
 pub const MAX_LINE: usize = 10_000;
 
+/// How many substitutions, groups and backticks may nest before a line is not read.
+const MAX_NEST: usize = 64;
+
 /// How deep `sh -c`, `eval`, `xargs`, `find -exec` and the like are read.
 const MAX_DEPTH: usize = 3;
 
@@ -131,10 +134,12 @@ fn analyse_at(line: &str, dialect: Dialect, depth: usize) -> CommandAnalysis {
 }
 
 fn analyse_posix(line: &str, depth: usize) -> CommandAnalysis {
-    let mut scanner = Scanner::new(line, depth);
+    // A longer line is read only as far as the limit and is never allowed.
+    let too_long = line.chars().count() > MAX_LINE;
+    let head: String = line.chars().take(MAX_LINE).collect();
+    let mut scanner = Scanner::new(&head, depth);
     let closed = scanner.list(Close::Eof);
-    let parseable =
-        scanner.ok && closed && scanner.heredocs.is_empty() && line.chars().count() <= MAX_LINE;
+    let parseable = scanner.ok && closed && scanner.heredocs.is_empty() && !too_long;
     finish(scanner.parts, parseable, scanner.redirects)
 }
 
@@ -289,7 +294,10 @@ fn options_end(words: &[String], value_flags: &[&str]) -> usize {
 /// The wrapper or launcher `words` starts with, if it runs something after itself.
 fn wrapper_step(words: &[String]) -> Option<Step> {
     let name = program_name(words.first()?);
-    match name.as_str() {
+    // A wrapper written with a path, quotes, another case or `.exe` is still a wrapper for
+    // deny and ask rules, but an allow rule must not look past it: `./nohup` is not `nohup`.
+    let bare = words.first().is_some_and(|word| *word == name);
+    let step = match name.as_str() {
         "timeout" => Step::of(
             options_end(words, &["-k", "-s", "--kill-after", "--signal"]) + 1,
             words,
@@ -401,7 +409,11 @@ fn wrapper_step(words: &[String]) -> Option<Step> {
         "exec" => Step::launcher(options_end(words, &["-a"]), words),
         "coproc" => Step::launcher(1, words),
         _ => None,
-    }
+    };
+    step.map(|step| Step {
+        launcher: step.launcher || !bare,
+        ..step
+    })
 }
 
 /// `NAME` of a leading `NAME=value` or `NAME+=value` word.
@@ -660,6 +672,8 @@ struct Scanner {
     ok: bool,
     heredocs: Vec<Heredoc>,
     depth: usize,
+    /// How many `list` calls are open: a line that nests deeper is not read.
+    nest: usize,
 }
 
 impl Scanner {
@@ -672,6 +686,7 @@ impl Scanner {
             ok: true,
             heredocs: Vec::new(),
             depth,
+            nest: 0,
         }
     }
 
@@ -686,6 +701,18 @@ impl Scanner {
     /// Reads commands until `close` (consumed) or the end. Returns whether `close` was found
     /// (always true for `Eof`).
     fn list(&mut self, close: Close) -> bool {
+        if self.nest >= MAX_NEST {
+            self.ok = false;
+            self.pos = self.chars.len();
+            return false;
+        }
+        self.nest += 1;
+        let found = self.list_inner(close);
+        self.nest -= 1;
+        found
+    }
+
+    fn list_inner(&mut self, close: Close) -> bool {
         let mut cmd = Cmd::default();
         // The last separator needs a command after it (`&&`, `||`, `|`, `|&`).
         let mut dangling = false;
@@ -1333,8 +1360,8 @@ fn env_scripts(words: &[String]) -> Vec<String> {
 /// start another shell (`cmd`, `powershell`, `pwsh`, `wsl`, `bash`, `sh`) are not read through:
 /// they match every deny and ask rule.
 fn analyse_cmd(line: &str) -> CommandAnalysis {
-    let chars: Vec<char> = line.chars().collect();
-    let mut ok = chars.len() <= MAX_LINE;
+    let mut ok = line.chars().count() <= MAX_LINE;
+    let chars: Vec<char> = line.chars().take(MAX_LINE).collect();
     let mut parts = Vec::new();
     let mut redirects = Vec::new();
     let mut words: Vec<String> = Vec::new();
@@ -1482,7 +1509,18 @@ fn analyse_cmd(line: &str) -> CommandAnalysis {
 
 /// A part of a `cmd` line: no wrappers or assignments, and the program compared without case,
 /// folder or extension.
-fn cmd_part(words: &[String]) -> CommandPart {
+fn cmd_part(original: &[String]) -> CommandPart {
+    // `@del`, `del,/q` and `rd/s/q` all run `del` and `rd`: the program ends at the first
+    // `,`, `;`, `=` or `/`, and a leading `@` only silences echo.
+    let first = original[0].trim_start_matches('@');
+    let end = first.find([',', ';', '=', '/']).unwrap_or(first.len());
+    let tail = first[end..].trim_start_matches([',', ';', '=']);
+    let mut words: Vec<String> = vec![first[..end].to_string()];
+    if !tail.is_empty() {
+        words.push(tail.to_string());
+    }
+    words.extend(original[1..].iter().cloned());
+    let words = &words[..];
     let text = words.join(" ");
     let name = name_of(&words[0].replace('"', ""));
     let named = std::iter::once(name.as_str())
@@ -1491,7 +1529,21 @@ fn cmd_part(words: &[String]) -> CommandPart {
         .join(" ");
     let launches_shell = matches!(
         name.as_str(),
-        "cmd" | "powershell" | "pwsh" | "wsl" | "bash" | "sh" | "start" | "call"
+        "cmd"
+            | "powershell"
+            | "pwsh"
+            | "wsl"
+            | "bash"
+            | "sh"
+            | "start"
+            | "call"
+            | "forfiles"
+            | "wscript"
+            | "cscript"
+            | "mshta"
+            | "rundll32"
+            | "schtasks"
+            | "runas"
     );
     CommandPart {
         text: text.clone(),

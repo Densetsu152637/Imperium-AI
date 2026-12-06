@@ -688,6 +688,10 @@ mod hardening {
             .output()
             .is_ok_and(|out| out.status.success());
         if !available {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "bash must be installed where CI is set: the differential test cannot be skipped"
+            );
             eprintln!("bash is not installed: differential test skipped");
             return;
         }
@@ -878,5 +882,80 @@ mod hardening {
             assert_eq!(analysis.redirects.len(), 1, "{line}");
             assert_eq!(analysis.redirects[0].target, "a", "{line}");
         }
+    }
+
+    fn denies_cmd(rule: &str, line: &str) -> bool {
+        let pattern = CommandPattern::parse(rule).unwrap();
+        analyse(line, Dialect::Cmd)
+            .parts
+            .iter()
+            .any(|part| pattern.matches_part(part, RuleKind::Deny))
+    }
+
+    #[test]
+    fn a_wrapper_with_a_path_or_quotes_is_not_stripped_for_allow() {
+        for line in [
+            "./nohup npm test",
+            "/tmp/x/timeout 5 npm test",
+            "\"./nice\" npm test",
+            "'timeout' 5 npm test",
+            "NOHUP npm test",
+            "nohup.exe npm test",
+            "./time npm test",
+        ] {
+            assert!(!allows("npm test *", line), "{line}");
+            assert!(denies("npm test *", line), "{line}");
+        }
+        assert!(allows("npm test *", "nohup npm test"));
+        assert!(allows("npm test *", "timeout 5 npm test"));
+        assert!(allows("npm test *", "nice -n 5 npm test"));
+    }
+
+    #[test]
+    fn cmd_programs_are_read_past_echo_switches_and_separators() {
+        for line in [
+            "@del /q x",
+            "@@del /q x",
+            "del,/q x",
+            "del;/q x",
+            "del=/q x",
+            "DEL /q x",
+        ] {
+            assert!(denies_cmd("del *", line), "{line}");
+        }
+        assert!(denies_cmd("rd *", r"rd/s/q C:\x"));
+        assert!(denies_cmd("rd *", r"@RD/S \tmp"));
+        assert!(!denies_cmd("del *", "echo del"));
+        for line in [
+            "forfiles /c \"cmd /c del @file\"",
+            "wscript x.vbs",
+            "cscript x.vbs",
+            "mshta x.hta",
+            "rundll32 a,b",
+            "schtasks /create",
+            "runas /user:a b",
+        ] {
+            assert!(denies_cmd("del *", line), "{line}");
+            assert!(!allows_with(&["*"], line, Dialect::Cmd), "{line}");
+        }
+    }
+
+    #[test]
+    fn deep_nesting_and_huge_lines_fail_closed() {
+        for count in [100_000usize, 20_000, 9_000, 200] {
+            let line = "(".repeat(count);
+            assert!(!read(&line).parseable, "{count} parens");
+            let line = "$(".repeat(count / 2);
+            assert!(!read(&line).parseable, "{count} substitutions");
+            let line = "`".repeat(count / 2);
+            let _ = read(&line);
+            let line = "(".repeat(count);
+            assert!(!analyse(&line, Dialect::Cmd).parseable, "{count} cmd");
+        }
+        // A padded line is read as far as the limit: deny still sees the command.
+        let padded = format!("rm x{}", " ".repeat(20_000));
+        assert!(!read(&padded).parseable);
+        assert!(denies("rm *", &padded));
+        assert!(!allows("rm *", &padded));
     }
 }

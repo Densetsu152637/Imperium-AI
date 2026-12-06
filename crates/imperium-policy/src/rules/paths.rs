@@ -174,6 +174,13 @@ pub fn normalise_path_for(path: &str, windows: bool) -> String {
                 text = rest.to_string();
                 if text.len() >= 4 && text[..4].eq_ignore_ascii_case("unc/") {
                     text = format!("//{}", &text[4..]);
+                } else if !(text.len() >= 2
+                    && text.as_bytes()[0].is_ascii_alphabetic()
+                    && text.as_bytes()[1] == b':')
+                {
+                    // `GLOBALROOT`, `Volume{GUID}` and other device paths: kept apart, under
+                    // `//?/`, where no allow rule matches and every call asks.
+                    return format!("//?/{}", text.trim_start_matches('/'));
                 }
                 break;
             }
@@ -217,6 +224,41 @@ pub fn normalise_path_for(path: &str, windows: bool) -> String {
     } else {
         body
     }
+}
+
+/// Whether a normalised path is a UNC path (`//server/share/...`) or a device path
+/// (`//?/...`). An allow rule never matches one.
+#[must_use]
+pub fn is_network_or_device(path: &str) -> bool {
+    path.starts_with("//")
+}
+
+/// Whether a normalised path is a device path (`//?/GLOBALROOT/...`, `//?/Volume{...}/...`):
+/// what it names cannot be told from the text, so a call on it asks.
+#[must_use]
+pub fn is_device(path: &str) -> bool {
+    path.starts_with("//?/")
+}
+
+/// The local path a UNC administrative share names: `//localhost/c$/Users/a` and
+/// `//127.0.0.1/C$/Users/a` are `/c/Users/a` on this machine, whatever the host is called.
+/// Deny and ask rules try this form too.
+#[must_use]
+pub fn admin_share_target(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("//")?;
+    let mut segments = rest.split('/');
+    let _host = segments.next()?;
+    let share = segments.next()?;
+    let letter = share.strip_suffix('$')?;
+    if letter.len() != 1 || !letter.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let tail: Vec<&str> = segments.collect();
+    Some(format!(
+        "/{}/{}",
+        letter.to_ascii_lowercase(),
+        tail.join("/")
+    ))
 }
 
 /// `path` without alternate data streams (`a.txt:stream:$DATA` is `a.txt`), and whether it
@@ -408,5 +450,23 @@ mod tests {
         assert!(unc.matches("//server/share/x/y", &ctx, RuleKind::Deny));
         assert!(!unc.matches("/server/share/x", &ctx, RuleKind::Deny));
         assert!(!unc.matches("//server/other/x", &ctx, RuleKind::Deny));
+    }
+
+    #[test]
+    fn device_paths_and_admin_shares() {
+        let n = |p: &str| normalise_path_for(p, true);
+        assert_eq!(n(r"\\?\GLOBALROOT\Device\x"), "//?/GLOBALROOT/Device/x");
+        assert!(is_device(&n(r"\\?\Volume{1}\x")));
+        assert!(!is_device(&n(r"\\?\C:\x")));
+        assert!(is_network_or_device("//server/share"));
+        assert!(!is_network_or_device("/c/x"));
+        assert_eq!(
+            admin_share_target("//localhost/c$/Users/a").as_deref(),
+            Some("/c/Users/a")
+        );
+        assert_eq!(admin_share_target("//h/D$/").as_deref(), Some("/d/"));
+        assert_eq!(admin_share_target("//h/share/x"), None);
+        assert_eq!(admin_share_target("//h/cc$/x"), None);
+        assert_eq!(admin_share_target("/c/x"), None);
     }
 }

@@ -376,7 +376,11 @@ mod tests {
             ("web_search", Canonical::WebSearch),
             ("spawn_agent", Canonical::Agent),
         ] {
-            let specifier = if canonical == Canonical::WebFetch { "domain:a.test" } else { "x" };
+            let specifier = if canonical == Canonical::WebFetch {
+                "domain:a.test"
+            } else {
+                "x"
+            };
             let rule = parse(&format!("{alias}({specifier})"), RuleKind::Ask).unwrap();
             assert_eq!(rule.tool(), &ToolPattern::Canonical(canonical), "{alias}");
         }
