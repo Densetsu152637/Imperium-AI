@@ -1702,7 +1702,7 @@ fn luhn(digits: &[u32]) -> bool {
             }
         })
         .sum();
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 /// `text` with every run of 13 to 19 digits (single spaces or hyphens between them allowed, as
