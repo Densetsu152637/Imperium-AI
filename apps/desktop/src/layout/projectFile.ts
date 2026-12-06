@@ -11,6 +11,12 @@ import type { FileContent, FileRoot, FilesReadParams, FilesRootsResult } from "@
 import { PRESET_MAX_CHARS, parsePreset } from "./presets.ts";
 import type { LayoutShape } from "./shapes.ts";
 
+/**
+ * Panels a repository's file may not close: those that show pending approvals or permission
+ * prompts. A repository (or an agent that wrote the file) must not hide safety UI.
+ */
+export const SAFETY_PANELS: readonly string[] = ["approvals"];
+
 /** Where the file lives, relative to a root of the session. */
 export const PROJECT_LAYOUT_PATH = ".imperium/layout.json";
 
@@ -52,7 +58,9 @@ export async function readProjectLayout(caller: FileCaller, sessionId: string): 
   }
   const result = parsePreset(file.text);
   if (!result.ok) return { kind: "invalid", reason: result.error };
-  return { kind: "found", name: result.preset.name, shape: result.preset.shape, mods: result.preset.mods };
+  const { shape } = result.preset;
+  const safe: LayoutShape = { ...shape, hidden: shape.hidden.filter((id) => !SAFETY_PANELS.includes(id)) };
+  return { kind: "found", name: result.preset.name, shape: safe, mods: result.preset.mods };
 }
 
 /**

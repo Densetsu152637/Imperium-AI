@@ -64,6 +64,13 @@ test("a file that is not a valid preset, is too large or is not text is ignored 
   }
 });
 
+test("a repository file cannot hide the approvals panel, but may hide others", async () => {
+  const hiding = { ...REPO, hidden: ["usage", "approvals", "telemetry"] };
+  const result = await readProjectLayout(caller(text(presetText(makePreset(hiding, "Team")))), "s1");
+  assert.equal(result.kind, "found");
+  if (result.kind === "found") assert.deepEqual(result.shape.hidden, ["usage", "telemetry"]);
+});
+
 test("the open session is used when it belongs to the environment, else the latest of it", () => {
   const session = (id: string, environment: string | null, updatedAt: number) => ({ summary: { session_id: id, environment_id: environment }, updatedAt });
   const all = [session("a", "env", 1), session("b", "env", 5), session("c", "other", 9)];

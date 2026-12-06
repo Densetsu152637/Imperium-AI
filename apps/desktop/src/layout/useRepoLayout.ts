@@ -22,7 +22,12 @@ export function useRepoLayout(
   const [state, setState] = useState<RepoLayoutState>(null);
   const sessionId = sessionFor(environment, selected, sessions);
   useEffect(() => {
-    if (!client || !environment || !sessionId) return;
+    if (!client || !environment || !sessionId) {
+      // Nothing to read it through (disconnected, or no session yet): drop what an earlier read left.
+      setState(null);
+      if (environment) setShapes((all) => withRepoLayout(all, environment, null));
+      return;
+    }
     let current = true;
     // `files.*` are the user's own calls: inside the app they go through its own connection.
     const caller: FileCaller = { call: (method, params) => callAsUser(client, method, params) };
