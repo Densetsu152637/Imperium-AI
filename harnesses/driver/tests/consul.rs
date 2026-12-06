@@ -3,7 +3,7 @@
 //! Model calls are answered in call order. Each test first asserts that order through each call's
 //! system prompt, then gives the replies in that order.
 
-use harness_driver::{Ran, run, run_when};
+use harness_driver::{Ran, run, run_denied, run_when};
 use serde_json::Value;
 
 const EMPTY: &str = r#"{"findings": []}"#;
@@ -628,6 +628,69 @@ fn a_blocker_that_rests_on_judgement_or_low_confidence_is_kept_as_an_improvement
     let c = run_when("clean_plan", &plan_replies(&[(WARRANT, &f), (VERIFY, SUPPORTED)])).json();
     assert_eq!(findings(&c)[0]["severity"], "acceptance_changing", "{c}");
     assert_eq!(c["verdict"], "revise");
+}
+
+/// One acceptance-changing finding that cites the given source `https://docs.example/a`.
+fn sourced_finding() -> String {
+    format!(
+        r#"{{"findings": [{{"severity": "acceptance_changing", "location": "Step 2",
+            "impact": "The copy loses rows.", "confidence": "high", "basis": "source",
+            "fix_or_check": "Freeze writes first.", "sources": ["https://docs.example/a"], {REAL_QUOTE}}}]}}"#
+    )
+}
+
+#[test]
+fn a_medium_confidence_check_and_a_cited_source_finding_still_block() {
+    for f in [weighed_finding("medium", "check"), sourced_finding()] {
+        let c = run_when("clean_plan", &plan_replies(&[(WARRANT, &f), (VERIFY, SUPPORTED)])).json();
+        assert_eq!(findings(&c).len(), 1, "{c}");
+        assert_eq!(findings(&c)[0]["severity"], "acceptance_changing", "{c}");
+        assert_eq!(c["verdict"], "revise", "{c}");
+    }
+}
+
+#[test]
+fn a_source_finding_the_merge_relabels_as_judgement_is_demoted_too() {
+    // No given source is cited, so `merge` labels the finding judgement; it must not block.
+    let f = weighed_finding("high", "source");
+    let c = run_when("clean_plan", &plan_replies(&[(WARRANT, &f), (VERIFY, SUPPORTED)])).json();
+    assert_eq!(findings(&c).len(), 1, "{c}");
+    assert_eq!(findings(&c)[0]["basis"], "judgement", "{c}");
+    assert_eq!(findings(&c)[0]["severity"], "improvement", "{c}");
+    assert_eq!(c["verdict"], "accept", "{c}");
+}
+
+#[test]
+fn a_lost_rival_debate_is_an_improvement_and_never_acceptance_changing() {
+    // The rival is named, both sides argue two rounds, and the judge says the rival is better.
+    let judged = r#"{"verdict": "fail", "score": 0.1, "reasons": "The rival is clearly better."}"#;
+    let ran = run_when(
+        "clean_plan",
+        &plan_replies(&[
+            (RIVAL, "Use logical replication."),
+            ("You argue one side", "An argument."),
+            ("You argue one side", "An argument."),
+            ("You argue one side", "An argument."),
+            ("You argue one side", "An argument."),
+            ("Pass when the artifact's own approach", judged),
+        ]),
+    );
+    let c = ran.json();
+    assert_eq!(c["failed"], serde_json::json!([]), "{c}");
+    let rivals: Vec<&Value> = findings(&c).iter().filter(|f| f["method"] == "rivals").collect();
+    assert_eq!(rivals.len(), 1, "{c}");
+    assert!(rivals.iter().all(|f| f["severity"] != "acceptance_changing"), "{c}");
+    assert_eq!(c["verdict"], "accept", "{c}");
+}
+
+#[test]
+fn a_method_that_is_refused_is_not_retried() {
+    // `Denied` would fail the same way again: the warrant method is called once, and fails the review.
+    let ran = run_denied("clean_plan", &plan_replies(&[]), &[WARRANT]);
+    assert_eq!(order(&ran).iter().filter(|m| **m == "warrant").count(), 1, "{:?}", order(&ran));
+    let c = ran.json();
+    assert_eq!(c["failed"], serde_json::json!(["warrant"]), "{c}");
+    assert_ne!(c["verdict"], "accept");
 }
 
 #[test]

@@ -86,17 +86,18 @@ pub harness consul(
   }
   let b: m.Brief = { artifact: artifact, kind: kind, goals: goals, sources: sources, persona: persona }
 
-  // Each method in its own frame, in parallel within the width. A method that fails is tried once
-  // more in a fresh frame, a little warmer (`RETRY_TEMPERATURE`). One that fails twice is logged and
-  // listed in `failed`: the critique is then incomplete, and no caller may take it as an accept. The
-  // exception is a method that can only add improvements (`advisory`): its loss changes no verdict,
-  // so it is logged and named in the summary, and the critique stays complete.
+  // Each method in its own frame, in parallel within the width. A method that failed for a transient
+  // reason (`transient`) is tried once more in a fresh frame, a little warmer (`RETRY_TEMPERATURE`);
+  // one that was refused, was malformed or ran out of budget would fail the same way again, so it is
+  // not retried. A method that is lost is logged and listed in `failed`: the critique is then
+  // incomplete, and no caller may take it as an accept. The exception is a method that can only add
+  // improvements (`advisory`): its loss changes no verdict, so it is logged and named in the summary,
+  // and the critique stays complete.
   let first = [x for x in methods if not (x is delta)]
   let settled = par_map_settled(first, run(_, b), limit: METHOD_WIDTH)
   var found: [Finding] = []
   var dropped = 0
-  var failed: [Method] = []
-  var lost: [Method] = []
+  var gone: [Method] = []
   var again: [Method] = []
   for (x, r) in list.zip(first, settled) {
     match r {
@@ -105,9 +106,14 @@ pub harness consul(
         dropped = dropped + value.dropped
       },
       Err { error } => {
-        again = list.push(again, x)
-        log.warn("consul method {method_name(x)} failed; trying once more", data: text.show(error))
-        eval.metric("consul_method_retry", 1.0, tags: { method: method_name(x) })
+        if transient(error) {
+          again = list.push(again, x)
+          log.warn("consul method {method_name(x)} failed; trying once more", data: text.show(error))
+          eval.metric("consul_method_retry", 1.0, tags: { method: method_name(x) })
+        } else {
+          gone = list.push(gone, x)
+          log.warn("consul method {method_name(x)} failed and is not retried", data: text.show(error))
+        }
       },
     }
   }
@@ -119,15 +125,20 @@ pub harness consul(
         dropped = dropped + value.dropped
       },
       Err { error } => {
-        if advisory(x) {
-          lost = list.push(lost, x)
-        } else {
-          failed = list.push(failed, x)
-        }
-        log.warn("consul method {method_name(x)} failed", data: text.show(error))
-        eval.metric("consul_method_failed", 1.0, tags: { method: method_name(x) })
+        gone = list.push(gone, x)
+        log.warn("consul method {method_name(x)} failed again", data: text.show(error))
       },
     }
+  }
+  var failed: [Method] = []
+  var lost: [Method] = []
+  for x in gone {
+    if advisory(x) {
+      lost = list.push(lost, x)
+    } else {
+      failed = list.push(failed, x)
+    }
+    eval.metric("consul_method_failed", 1.0, tags: { method: method_name(x) })
   }
 
   // Delta review (plan-gate rule 6): the earlier findings the revision does not resolve still
@@ -151,27 +162,27 @@ pub harness consul(
     standing = [x for x in p.findings if not list.contains(resolved, x.id)]
   }
 
-  // Stop rule (design.md, flow step 4), version 1: every chosen method runs once. Evidence over
-  // opinion: a finding that rests on judgement alone, or that its own author holds with low
-  // confidence, cannot block. It is kept, as an improvement.
-  let weighed = list.map(found, |x| {
-    if x.severity is acceptance_changing and (x.basis is judgement or x.confidence is low) {
-      { ..x, severity: Severity.improvement }
-    } else {
-      x
-    }
-  })
-  let fresh = [x for x in weighed if not list.any(standing, same_finding(x, _))]
-  let findings = cap(list.concat(standing, merge(fresh, round: round)))
+  // Stop rule (design.md, flow step 4), version 2: a method that failed is tried once more, and
+  // otherwise every chosen method runs once. Evidence over opinion: a finding that rests on
+  // judgement alone, or that its own author holds with low confidence, cannot block. It is kept, as
+  // an improvement. The rule runs after `merge`, which labels a `source` finding with no given source
+  // as judgement, so that finding is demoted too. The cap of three findings per method is the
+  // prompt's alone: no call limit may hide a blocker.
+  let fresh = [x for x in found if not list.any(standing, same_finding(x, _))]
+  let merged = merge(fresh, round: round)
+  let demoting = list.count(merged, demotable)
+  let weighed = list.map(merged, |x| if demotable(x) { { ..x, severity: Severity.improvement } } else { x })
+  let findings = cap(list.concat(standing, weighed))
+  eval.metric("consul_demoted", math.to_float(demoting))
   eval.metric("consul_methods", math.to_float(list.len(methods)))
   eval.metric("consul_findings", math.to_float(list.len(findings)))
   {
     // An incomplete critique never accepts: a review whose methods failed did not happen.
     verdict: if list.is_empty(failed) { verdict(findings) } else { Verdict.revise },
     summary: if list.is_empty(failed) {
-      "{summary(kind, findings, methods)}{audit_note(dropped)}{lost_note(lost)}"
+      "{summary(kind, findings, [x for x in methods if not list.contains(lost, x)])}{audit_note(dropped)}{lost_note(lost)}"
     } else {
-      "Incomplete: {list.len(failed)} of {list.len(methods)} methods failed; this is not a review."
+      "Incomplete: {list.len(failed)} of {list.len(methods)} methods failed; this is not a review.{lost_note(lost)}"
     },
     findings: findings,
     resolved: resolved,
@@ -193,6 +204,18 @@ fn audit_note(dropped: Int) -> Str {
 fn lost_note(lost: [Method]) -> Str {
   let names = text.join([method_name(x) for x in lost], ", ")
   if list.is_empty(lost) { "" } else { " Advisory pass not run: {names}." }
+}
+
+/// A blocker that rests on judgement alone or that its author holds with low confidence.
+fn demotable(x: Finding) -> Bool {
+  x.severity is acceptance_changing and (x.basis is judgement or x.confidence is low)
+}
+
+/// Whether a method's failure is worth a second try: an endpoint error, a reply that did not match
+/// its schema, a timeout, or a usage limit. A refusal (`Denied`), a bad argument (`Invalid`), an
+/// exhausted budget and a cancelled session fail the same way again, so they are not retried.
+fn transient(e: Error) -> Bool {
+  e.kind is ModelFailed or e.kind is SchemaMismatch or e.kind is Timeout or e.kind is RateLimited
 }
 
 /// A method that can only add improvements, never a blocker (a lost debate is `improvement`
