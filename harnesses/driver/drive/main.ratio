@@ -43,6 +43,24 @@ const NUMBERS = """
 
   Summary: latency fell by 300 ms.
 
+  Claim 1: Start-up went from 900 ms to 500 ms, so 900 ms - 500 ms = 300 ms.
+  """
+
+const NUMBERS_RIGHT = """
+  Brief: Speed up start-up.
+  Report from the subagent:
+
+  Summary: latency fell by 400 ms.
+
+  Claim 1: Start-up went from 900 ms to 500 ms, so 900 ms - 500 ms = 400 ms.
+  """
+
+const NUMBERS_PROSE = """
+  Brief: Speed up start-up.
+  Report from the subagent:
+
+  Summary: latency fell by 300 ms.
+
   Claim 1: Start-up went from 900 ms to 500 ms, a saving of 300 ms.
   """
 
@@ -209,6 +227,14 @@ pub fn report() -> Untrusted<Str> {
 
 pub fn numbers() -> Untrusted<Str> {
   show(consul(NUMBERS, Kind.report, "Brief: Speed up start-up.", sources: ""))
+}
+
+pub fn numbers_right() -> Untrusted<Str> {
+  show(consul(NUMBERS_RIGHT, Kind.report, "Brief: Speed up start-up.", sources: ""))
+}
+
+pub fn numbers_prose() -> Untrusted<Str> {
+  show(consul(NUMBERS_PROSE, Kind.report, "Brief: Speed up start-up.", sources: ""))
 }
 
 pub fn delta() -> Untrusted<Str> {

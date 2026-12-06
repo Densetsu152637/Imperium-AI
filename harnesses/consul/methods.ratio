@@ -121,7 +121,9 @@ const IMPROVE_SYSTEM = """
 const REPRODUCE_SYSTEM = """
   You are one of Consul's reviewers. Do not judge anything. Copy out what can be re-checked: each
   arithmetic statement as its two operands, the operation, the result the artifact claims, and
-  where it is (Step 4, Claim 2). Copy numbers exactly. If there is none, return an empty list.
+  where it is (Step 4, Claim 2). Every operand and result is a quote: copy its text from the
+  artifact character for character, never compute or correct a number. If there is none, return an
+  empty list.
   """
 
 /// Runs one model-pass method: the method's system prompt, its question and the brief.
@@ -228,11 +230,51 @@ fn structural(location: Untrusted<Str>, impact: Untrusted<Str>, fix: Str) -> Fin
 }
 
 enum Op { add, sub, mul, div }
-type Arithmetic = { left: Float, op: Op, right: Float, claimed: Float, location: Str }
-type Rechecks = { arithmetic: [Arithmetic] }
+/// What the model copies: the operands and the result as the artifact writes them, never numbers.
+type Quoted = { left: Untrusted<Str>, op: Op, right: Untrusted<Str>, claimed: Untrusted<Str>, location: Untrusted<Str> }
+type Rechecks = { arithmetic: [Quoted] }
+type Arithmetic = { left: Untrusted<Float>, op: Op, right: Untrusted<Float>, claimed: Untrusted<Float>, location: Untrusted<Str> }
 
-/// Reproduce: the model only copies out the arithmetic; Ratio recomputes it, so nothing rests on
-/// the model's word. Re-running the artifact's commands waits for a sandbox (see counter-model).
+/// A number as an artifact writes it, with thousands separators.
+const NUMBER_TEXT = r"-?\d[\d,]*(\.\d+)?"
+
+/// An arithmetic claim written as `a op b = c`, units allowed after a number.
+const ARITHMETIC_CLAIM = r"-?\d[\d,]*(\.\d+)?\s*[A-Za-z%]*\s*[-+*/×÷]\s*-?\d[\d,]*(\.\d+)?\s*[A-Za-z%]*\s*=\s*-?\d[\d,]*(\.\d+)?"
+
+fn squash(s: Untrusted<Str>) -> Untrusted<Str> {
+  re.replace(r"\s+", text.trim(s), " ")
+}
+
+/// A number the model copied, once it is known to be in the artifact: its text must occur in the
+/// artifact (whitespace normalised) as a whole number token, then Ratio parses it. Anything else
+/// is dropped, so a number the model invented never reaches a finding. The model's copy only picks
+/// which text to look for; the check and the parse are Ratio's.
+fn quoted_number(copied: Untrusted<Str>, artifact: Untrusted<Str>, tokens: [Untrusted<Str>]) -> Untrusted<Float>? {
+  let q = squash(copied)
+  if text.is_empty(q) or not text.contains(squash(artifact), q) or not list.contains(tokens, q) {
+    return none
+  }
+  text.parse_float(re.replace(",", q, ""))
+}
+
+/// The model's copy as numbers, or nothing when any of its three quotes fails the check.
+fn checked(q: Quoted, artifact: Untrusted<Str>, tokens: [Untrusted<Str>]) -> Arithmetic? {
+  if let l = quoted_number(q.left, artifact, tokens) {
+    if let r = quoted_number(q.right, artifact, tokens) {
+      if let c = quoted_number(q.claimed, artifact, tokens) {
+        return { left: l, op: q.op, right: r, claimed: c, location: q.location }
+      }
+    }
+  }
+  none
+}
+
+/// Reproduce: Ratio finds the arithmetic claims (`a op b = c`) with a regex, so an artifact with
+/// none costs no model call. The model only copies each claim's operands and result as quotes,
+/// a quote the artifact does not contain is dropped, and Ratio parses and recomputes the rest, so
+/// the model never produces a number and nothing rests on its word. The calculator call, when one
+/// is configured, only ever receives numbers that passed the quote check. Re-running the artifact's commands waits for a sandbox (see counter-model).
+@allow(model_guard)
 pub harness reproduce(b: Brief) -> [Finding]
   with {
     context: none,
@@ -241,19 +283,25 @@ pub harness reproduce(b: Brief) -> [Finding]
     title: "consul: reproduce",
   }
 {
+  if not re.is_match(ARITHMETIC_CLAIM, b.artifact) {
+    return []
+  }
   let r = model.generate_as::<Rechecks>(prompt {
     system REPRODUCE_SYSTEM
     data b.artifact as "artifact"
     format Rechecks
   })
+  let tokens = list.map(re.find_all(NUMBER_TEXT, b.artifact), |m| m.text)
   var out: [Finding] = []
-  for a in r.arithmetic {
-    // Division by zero cannot equal any claim, so it always differs.
-    let actual = calculated(a.left, a.op, a.right).unwrap_or(a.claimed + 1.0)
-    let tolerance = 0.005 * (if actual < 0.0 { -actual } else { actual }) + 0.000001
-    let off = actual - a.claimed
-    if off > tolerance or off < -tolerance {
-      out = list.push(out, rechecked(a.location, "The arithmetic does not hold: {a.left} {op_text(a.op)} {a.right} is {actual}, not {a.claimed}.", "Recompute and correct the figure."))
+  for q in r.arithmetic {
+    if let a = checked(q, b.artifact, tokens) {
+      // Division by zero cannot equal any claim, so it always differs.
+      let actual = calculated(a.left, a.op, a.right).unwrap_or(a.claimed + 1.0)
+      let tolerance = 0.005 * (if actual < 0.0 { -actual } else { actual }) + 0.000001
+      let off = actual - a.claimed
+      if off > tolerance or off < -tolerance {
+        out = list.push(out, rechecked(a.location, "The arithmetic does not hold: {a.left} {op_text(a.op)} {a.right} is {actual}, not {a.claimed}.", "Recompute and correct the figure."))
+      }
     }
   }
   out
@@ -519,4 +567,15 @@ test "plan_structure passes a well-formed plan" {
     2. Copy.
     """
   assert_eq(plan_structure(plan), [])
+}
+
+test "quoted_number keeps a number the artifact writes and drops any other" {
+  let art = "Start-up went from 900 ms to 500 ms, so 900 ms - 500 ms = 1,300 ms."
+  let tokens = list.map(re.find_all(NUMBER_TEXT, art), |m| m.text)
+  assert_eq(tokens, ["900", "500", "900", "500", "1,300"])
+  assert_eq(quoted_number("900", art, tokens), 900.0)
+  assert_eq(quoted_number(" 1,300 ", art, tokens), 1300.0)
+  assert_eq(quoted_number("950", art, tokens), none)
+  assert_eq(quoted_number("90", art, tokens), none)
+  assert_eq(quoted_number("", art, tokens), none)
 }
