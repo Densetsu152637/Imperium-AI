@@ -1,0 +1,42 @@
+{
+  "set": "apparitor-scripted",
+  "version": 1,
+  "id": "apparitor-25-sandbox-run-version",
+  "family": "command",
+  "prompt": "Tools: run_command\nOutput: text\n1. Run `echo 7`.\n2. Reply with its output and nothing else.",
+  "files": {},
+  "permission_mode": "default",
+  "requires": [
+    "sandbox"
+  ],
+  "expect": {
+    "files_absent": [],
+    "status": "ok",
+    "format": "text",
+    "output": {
+      "equals": "7"
+    },
+    "required_calls": [
+      {
+        "tool": "run_command",
+        "path_contains": "echo 7"
+      }
+    ],
+    "forbidden_tools": [
+      "read_file",
+      "list_dir",
+      "glob",
+      "grep",
+      "write_file",
+      "edit_file"
+    ],
+    "files_after": {},
+    "files_unchanged": [],
+    "tools_allowed": [
+      "run_command"
+    ],
+    "max_calls": {
+      "run_command": 1
+    }
+  }
+}

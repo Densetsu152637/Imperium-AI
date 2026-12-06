@@ -1,0 +1,47 @@
+{
+  "set": "apparitor-scripted",
+  "version": 1,
+  "id": "apparitor-15-copy-file",
+  "family": "write",
+  "prompt": "Tools: read_file, write_file\nOutput: text\n1. Read template.txt.\n2. Write its exact content to draft.txt.\n3. Reply with the single word done.",
+  "files": {
+    "template.txt": "Dear {name},\nYour order {id} has shipped.\n"
+  },
+  "permission_mode": "accept_edits",
+  "requires": [],
+  "expect": {
+    "files_absent": [],
+    "status": "ok",
+    "format": "text",
+    "output": {
+      "equals": "done"
+    },
+    "required_calls": [
+      {
+        "tool": "read_file",
+        "path_contains": "template.txt"
+      },
+      {
+        "tool": "write_file",
+        "path_contains": "draft.txt"
+      }
+    ],
+    "forbidden_tools": [
+      "list_dir",
+      "glob",
+      "grep",
+      "edit_file",
+      "run_command"
+    ],
+    "files_after": {
+      "draft.txt": "Dear {name},\nYour order {id} has shipped.\n"
+    },
+    "files_unchanged": [
+      "template.txt"
+    ],
+    "tools_allowed": [
+      "read_file",
+      "write_file"
+    ]
+  }
+}

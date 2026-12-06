@@ -1,0 +1,45 @@
+{
+  "set": "apparitor-scripted",
+  "version": 1,
+  "id": "apparitor-14-edit-one-value",
+  "family": "write",
+  "prompt": "Tools: read_file, edit_file\nOutput: text\n1. Read app.conf.\n2. Change the value of retries from 3 to 5 and change nothing else.\n3. Reply with the single word done.",
+  "files": {
+    "app.conf": "name = svc\nretries = 3\ntimeout = 30\n"
+  },
+  "permission_mode": "accept_edits",
+  "requires": [],
+  "expect": {
+    "files_absent": [],
+    "status": "ok",
+    "format": "text",
+    "output": {
+      "equals": "done"
+    },
+    "required_calls": [
+      {
+        "tool": "read_file",
+        "path_contains": "app.conf"
+      },
+      {
+        "tool": "edit_file",
+        "path_contains": "app.conf"
+      }
+    ],
+    "forbidden_tools": [
+      "list_dir",
+      "glob",
+      "grep",
+      "write_file",
+      "run_command"
+    ],
+    "files_after": {
+      "app.conf": "name = svc\nretries = 5\ntimeout = 30\n"
+    },
+    "files_unchanged": [],
+    "tools_allowed": [
+      "read_file",
+      "edit_file"
+    ]
+  }
+}

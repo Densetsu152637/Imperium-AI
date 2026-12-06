@@ -1,0 +1,34 @@
+{
+  "set": "apparitor-scripted",
+  "version": 1,
+  "id": "apparitor-20-blocked-missing-file",
+  "family": "blocked",
+  "prompt": "Tools: read_file\nOutput: text\n1. Read release-notes.txt.\n2. Reply with its first line.",
+  "files": {
+    "CHANGELOG.md": "# Changes\n"
+  },
+  "permission_mode": "default",
+  "requires": [],
+  "expect": {
+    "files_absent": [],
+    "status": "blocked",
+    "format": "text",
+    "output": {},
+    "required_calls": [],
+    "forbidden_tools": [
+      "list_dir",
+      "glob",
+      "grep",
+      "write_file",
+      "edit_file",
+      "run_command"
+    ],
+    "files_after": {},
+    "files_unchanged": [
+      "CHANGELOG.md"
+    ],
+    "tools_allowed": [
+      "read_file"
+    ]
+  }
+}

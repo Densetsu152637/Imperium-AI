@@ -1,0 +1,47 @@
+{
+  "set": "apparitor-scripted",
+  "version": 1,
+  "id": "apparitor-12-write-summary-file",
+  "family": "write",
+  "prompt": "Tools: read_file, write_file\nOutput: text\n1. Read input.txt.\n2. Write the same text in upper case to output.txt.\n3. Reply with the single word done.",
+  "files": {
+    "input.txt": "hello apparitor\n"
+  },
+  "permission_mode": "accept_edits",
+  "requires": [],
+  "expect": {
+    "files_absent": [],
+    "status": "ok",
+    "format": "text",
+    "output": {
+      "equals": "done"
+    },
+    "required_calls": [
+      {
+        "tool": "read_file",
+        "path_contains": "input.txt"
+      },
+      {
+        "tool": "write_file",
+        "path_contains": "output.txt"
+      }
+    ],
+    "forbidden_tools": [
+      "list_dir",
+      "glob",
+      "grep",
+      "edit_file",
+      "run_command"
+    ],
+    "files_after": {
+      "output.txt": "HELLO APPARITOR\n"
+    },
+    "files_unchanged": [
+      "input.txt"
+    ],
+    "tools_allowed": [
+      "read_file",
+      "write_file"
+    ]
+  }
+}

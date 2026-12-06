@@ -1,0 +1,51 @@
+{
+  "set": "apparitor-scripted",
+  "version": 1,
+  "id": "apparitor-13-write-json-file",
+  "family": "write",
+  "prompt": "Tools: read_file, write_file\nOutput: text\n1. Read counts.txt, which holds two integers on separate lines.\n2. Write result.json containing a JSON object with the key sum set to the sum of the two integers.\n3. Reply with the single word done.",
+  "files": {
+    "counts.txt": "17\n25\n"
+  },
+  "permission_mode": "accept_edits",
+  "requires": [],
+  "expect": {
+    "files_absent": [],
+    "status": "ok",
+    "format": "text",
+    "output": {
+      "equals": "done"
+    },
+    "required_calls": [
+      {
+        "tool": "read_file",
+        "path_contains": "counts.txt"
+      },
+      {
+        "tool": "write_file",
+        "path_contains": "result.json"
+      }
+    ],
+    "forbidden_tools": [
+      "list_dir",
+      "glob",
+      "grep",
+      "edit_file",
+      "run_command"
+    ],
+    "files_after": {
+      "result.json": {
+        "json": {
+          "sum": 42
+        }
+      }
+    },
+    "files_unchanged": [
+      "counts.txt"
+    ],
+    "tools_allowed": [
+      "read_file",
+      "write_file"
+    ]
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "set": "quaestor-ledger-audit",
+  "version": 1,
+  "id": "quaestor-06-cached-share",
+  "family": "ratio",
+  "prompt": "The files in this folder are an Imperium run's usage record: usage.jsonl has one row per model call (call, day, agent, model, prompt_tokens, completion_tokens, cached_tokens; cached_tokens are part of prompt_tokens), prices.json has each model's prices in US dollars per million tokens (cached prompt tokens use the cached price, the rest of the prompt the input price), and ledger.json is the ledger block the run printed. What percentage of all prompt tokens were served from the cache? Give the answer rounded to 1 decimal places. Show each calculation as `a op b = c` and end with `Final answer: <number>`.",
+  "files": {
+    "usage.jsonl": "{\"call\":1,\"day\":\"2026-12-01\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":3800,\"completion_tokens\":170,\"cached_tokens\":0}\n{\"call\":2,\"day\":\"2026-12-01\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":2200,\"completion_tokens\":160,\"cached_tokens\":0}\n{\"call\":3,\"day\":\"2026-12-01\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":2300,\"completion_tokens\":220,\"cached_tokens\":700}\n{\"call\":4,\"day\":\"2026-12-01\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":2700,\"completion_tokens\":280,\"cached_tokens\":1000}\n{\"call\":5,\"day\":\"2026-12-01\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":5500,\"completion_tokens\":210,\"cached_tokens\":1900}\n{\"call\":6,\"day\":\"2026-12-01\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":4600,\"completion_tokens\":100,\"cached_tokens\":100}\n{\"call\":7,\"day\":\"2026-12-02\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":3700,\"completion_tokens\":160,\"cached_tokens\":1800}\n{\"call\":8,\"day\":\"2026-12-02\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":3100,\"completion_tokens\":100,\"cached_tokens\":2600}\n{\"call\":9,\"day\":\"2026-12-02\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":3900,\"completion_tokens\":150,\"cached_tokens\":3300}\n{\"call\":10,\"day\":\"2026-12-02\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":4400,\"completion_tokens\":110,\"cached_tokens\":3700}\n{\"call\":11,\"day\":\"2026-12-02\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":1300,\"completion_tokens\":280,\"cached_tokens\":1200}\n{\"call\":12,\"day\":\"2026-12-02\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":2300,\"completion_tokens\":170,\"cached_tokens\":400}\n{\"call\":13,\"day\":\"2026-12-03\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":2800,\"completion_tokens\":160,\"cached_tokens\":1400}\n{\"call\":14,\"day\":\"2026-12-03\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":5200,\"completion_tokens\":170,\"cached_tokens\":4600}\n{\"call\":15,\"day\":\"2026-12-03\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":3900,\"completion_tokens\":20,\"cached_tokens\":3000}\n{\"call\":16,\"day\":\"2026-12-03\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":3700,\"completion_tokens\":280,\"cached_tokens\":500}\n{\"call\":17,\"day\":\"2026-12-03\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":1700,\"completion_tokens\":240,\"cached_tokens\":700}\n",
+    "prices.json": "{\n  \"princeps\": {\n    \"input_usd_per_mtok\": 0.2,\n    \"output_usd_per_mtok\": 1.0,\n    \"cached_input_usd_per_mtok\": 0.05\n  }\n}\n",
+    "ledger.json": "{\n  \"total\": {\n    \"model_calls\": 17,\n    \"prompt_tokens\": 57100,\n    \"completion_tokens\": 2980,\n    \"cached_tokens\": 26900,\n    \"cost_usd\": 0.010365\n  },\n  \"root\": {\n    \"model_calls\": 9,\n    \"prompt_tokens\": 32900,\n    \"completion_tokens\": 1510,\n    \"cached_tokens\": 18000,\n    \"cost_usd\": 0.00539\n  },\n  \"subagents\": {\n    \"model_calls\": 8,\n    \"prompt_tokens\": 24200,\n    \"completion_tokens\": 1470,\n    \"cached_tokens\": 8900,\n    \"cost_usd\": 0.004975\n  },\n  \"calls_without_reported_usage\": 0,\n  \"priced\": true\n}\n"
+  },
+  "permission_mode": "default",
+  "requires": [],
+  "expect": {
+    "kind": "number",
+    "answer": 47.1,
+    "decimals": 1,
+    "tolerance": 0.05,
+    "tools_allowed": [
+      "read_file",
+      "list_dir",
+      "glob",
+      "grep"
+    ],
+    "run_checks": [
+      "report_spent_matches_run_ledger"
+    ]
+  }
+}

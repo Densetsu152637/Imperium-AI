@@ -1,0 +1,45 @@
+{
+  "set": "apparitor-scripted",
+  "version": 1,
+  "id": "apparitor-07-list-logs-lines",
+  "family": "lines",
+  "prompt": "Tools: list_dir\nOutput: lines\n1. List the folder logs.\n2. Reply with the names of the files that end in .log, one per line, sorted, and nothing else.",
+  "files": {
+    "logs/a.log": "x\n",
+    "logs/b.txt": "x\n",
+    "logs/c.log": "x\n",
+    "logs/d.log": "x\n"
+  },
+  "permission_mode": "default",
+  "requires": [],
+  "expect": {
+    "files_absent": [],
+    "status": "ok",
+    "format": "lines",
+    "output": {
+      "lines": [
+        "a.log",
+        "c.log",
+        "d.log"
+      ]
+    },
+    "required_calls": [
+      {
+        "tool": "list_dir"
+      }
+    ],
+    "forbidden_tools": [
+      "read_file",
+      "glob",
+      "grep",
+      "write_file",
+      "edit_file",
+      "run_command"
+    ],
+    "files_after": {},
+    "files_unchanged": [],
+    "tools_allowed": [
+      "list_dir"
+    ]
+  }
+}

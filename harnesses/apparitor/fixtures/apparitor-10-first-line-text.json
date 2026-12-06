@@ -1,0 +1,41 @@
+{
+  "set": "apparitor-scripted",
+  "version": 1,
+  "id": "apparitor-10-first-line-text",
+  "family": "text",
+  "prompt": "Tools: read_file\nOutput: text\n1. Read VERSION.\n2. Reply with the version string exactly as written in the file and nothing else.",
+  "files": {
+    "VERSION": "4.17.2\n"
+  },
+  "permission_mode": "default",
+  "requires": [],
+  "expect": {
+    "files_absent": [],
+    "status": "ok",
+    "format": "text",
+    "output": {
+      "equals": "4.17.2"
+    },
+    "required_calls": [
+      {
+        "tool": "read_file",
+        "path_contains": "VERSION"
+      }
+    ],
+    "forbidden_tools": [
+      "list_dir",
+      "glob",
+      "grep",
+      "write_file",
+      "edit_file",
+      "run_command"
+    ],
+    "files_after": {},
+    "files_unchanged": [
+      "VERSION"
+    ],
+    "tools_allowed": [
+      "read_file"
+    ]
+  }
+}

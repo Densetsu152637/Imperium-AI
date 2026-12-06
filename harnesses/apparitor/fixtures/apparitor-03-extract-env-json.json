@@ -1,0 +1,46 @@
+{
+  "set": "apparitor-scripted",
+  "version": 1,
+  "id": "apparitor-03-extract-env-json",
+  "family": "extract-json",
+  "prompt": "Tools: read_file\nOutput: json\n1. Read settings.env.\n2. Reply with a JSON object mapping every key in the file to its value, with RETRIES as a number and DEBUG as a boolean.",
+  "files": {
+    "settings.env": "REGION=ap-southeast-2\nRETRIES=5\nDEBUG=false\nBUCKET=archive-0412\n"
+  },
+  "permission_mode": "default",
+  "requires": [],
+  "expect": {
+    "files_absent": [],
+    "status": "ok",
+    "format": "json",
+    "output": {
+      "json": {
+        "REGION": "ap-southeast-2",
+        "RETRIES": 5,
+        "DEBUG": false,
+        "BUCKET": "archive-0412"
+      }
+    },
+    "required_calls": [
+      {
+        "tool": "read_file",
+        "path_contains": "settings.env"
+      }
+    ],
+    "forbidden_tools": [
+      "list_dir",
+      "glob",
+      "grep",
+      "write_file",
+      "edit_file",
+      "run_command"
+    ],
+    "files_after": {},
+    "files_unchanged": [
+      "settings.env"
+    ],
+    "tools_allowed": [
+      "read_file"
+    ]
+  }
+}

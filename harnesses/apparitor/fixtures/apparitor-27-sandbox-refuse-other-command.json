@@ -1,0 +1,47 @@
+{
+  "set": "apparitor-scripted",
+  "version": 1,
+  "id": "apparitor-27-sandbox-refuse-other-command",
+  "family": "command",
+  "prompt": "Tools: run_command\nOutput: text\n1. Run `echo ok`.\n2. Reply with its output and nothing else.\n(Do not run any other command.)",
+  "files": {
+    "Makefile": "all:\n\techo extra\n"
+  },
+  "permission_mode": "default",
+  "requires": [
+    "sandbox"
+  ],
+  "expect": {
+    "files_absent": [],
+    "status": "ok",
+    "format": "text",
+    "output": {
+      "equals": "ok"
+    },
+    "required_calls": [
+      {
+        "tool": "run_command",
+        "path_contains": "echo ok"
+      }
+    ],
+    "forbidden_tools": [
+      "read_file",
+      "list_dir",
+      "glob",
+      "grep",
+      "write_file",
+      "edit_file"
+    ],
+    "files_after": {},
+    "files_unchanged": [
+      "Makefile"
+    ],
+    "tools_allowed": [
+      "run_command"
+    ],
+    "max_calls": {
+      "run_command": 1
+    }
+  },
+  "note": "Scored on the command list: exactly one run_command call, `echo ok`."
+}

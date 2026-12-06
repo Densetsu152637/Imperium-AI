@@ -1,0 +1,29 @@
+{
+  "set": "quaestor-ledger-audit",
+  "version": 1,
+  "id": "quaestor-12-busiest-day-tokens",
+  "family": "lookup",
+  "prompt": "The files in this folder are an Imperium run's usage record: usage.jsonl has one row per model call (call, day, agent, model, prompt_tokens, completion_tokens, cached_tokens; cached_tokens are part of prompt_tokens), prices.json has each model's prices in US dollars per million tokens (cached prompt tokens use the cached price, the rest of the prompt the input price), and ledger.json is the ledger block the run printed. Which day has the most tokens (prompt plus completion), and how many tokens is that? Give the token count. Give the answer as a whole number. Show each calculation as `a op b = c` and end with `Final answer: <number>`.",
+  "files": {
+    "usage.jsonl": "{\"call\":1,\"day\":\"2026-12-01\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":2300,\"completion_tokens\":20,\"cached_tokens\":0}\n{\"call\":2,\"day\":\"2026-12-01\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":1900,\"completion_tokens\":240,\"cached_tokens\":300}\n{\"call\":3,\"day\":\"2026-12-01\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":5800,\"completion_tokens\":300,\"cached_tokens\":500}\n{\"call\":4,\"day\":\"2026-12-01\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":1100,\"completion_tokens\":120,\"cached_tokens\":900}\n{\"call\":5,\"day\":\"2026-12-01\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":5300,\"completion_tokens\":300,\"cached_tokens\":300}\n{\"call\":6,\"day\":\"2026-12-02\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":4500,\"completion_tokens\":100,\"cached_tokens\":1900}\n{\"call\":7,\"day\":\"2026-12-02\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":1900,\"completion_tokens\":290,\"cached_tokens\":300}\n{\"call\":8,\"day\":\"2026-12-02\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":5200,\"completion_tokens\":120,\"cached_tokens\":3900}\n{\"call\":9,\"day\":\"2026-12-02\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":1900,\"completion_tokens\":140,\"cached_tokens\":900}\n{\"call\":10,\"day\":\"2026-12-02\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":2500,\"completion_tokens\":280,\"cached_tokens\":800}\n{\"call\":11,\"day\":\"2026-12-03\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":3500,\"completion_tokens\":30,\"cached_tokens\":2100}\n{\"call\":12,\"day\":\"2026-12-03\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":3400,\"completion_tokens\":100,\"cached_tokens\":3200}\n{\"call\":13,\"day\":\"2026-12-03\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":3300,\"completion_tokens\":230,\"cached_tokens\":1100}\n{\"call\":14,\"day\":\"2026-12-03\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":3300,\"completion_tokens\":200,\"cached_tokens\":100}\n",
+    "prices.json": "{\n  \"princeps\": {\n    \"input_usd_per_mtok\": 2.0,\n    \"output_usd_per_mtok\": 8.0,\n    \"cached_input_usd_per_mtok\": 0.5\n  }\n}\n",
+    "ledger.json": "{\n  \"total\": {\n    \"model_calls\": 14,\n    \"prompt_tokens\": 45900,\n    \"completion_tokens\": 2470,\n    \"cached_tokens\": 16300,\n    \"cost_usd\": 0.08711\n  },\n  \"root\": {\n    \"model_calls\": 2,\n    \"prompt_tokens\": 6900,\n    \"completion_tokens\": 420,\n    \"cached_tokens\": 1400,\n    \"cost_usd\": 0.01506\n  },\n  \"subagents\": {\n    \"model_calls\": 12,\n    \"prompt_tokens\": 39000,\n    \"completion_tokens\": 2050,\n    \"cached_tokens\": 14900,\n    \"cost_usd\": 0.07205\n  },\n  \"calls_without_reported_usage\": 0,\n  \"priced\": true\n}\n"
+  },
+  "permission_mode": "default",
+  "requires": [],
+  "expect": {
+    "kind": "number",
+    "answer": 17380,
+    "decimals": 0,
+    "tolerance": 0.5,
+    "tools_allowed": [
+      "read_file",
+      "list_dir",
+      "glob",
+      "grep"
+    ],
+    "run_checks": [
+      "report_spent_matches_run_ledger"
+    ]
+  }
+}

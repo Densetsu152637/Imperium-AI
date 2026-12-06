@@ -1,0 +1,45 @@
+{
+  "set": "apparitor-scripted",
+  "version": 1,
+  "id": "apparitor-02-extract-package-json",
+  "family": "extract-json",
+  "prompt": "Tools: read_file\nOutput: json\n1. Read package.json.\n2. Reply with a JSON object with the keys name, version and dependency_count, taken from the file.",
+  "files": {
+    "package.json": "{\n  \"name\": \"ledger-sync\",\n  \"version\": \"2.3.1\",\n  \"license\": \"MIT\",\n  \"dependencies\": {\n    \"serde\": \"1.0\",\n    \"tokio\": \"1.38\",\n    \"uuid\": \"1.8\"\n  }\n}\n"
+  },
+  "permission_mode": "default",
+  "requires": [],
+  "expect": {
+    "files_absent": [],
+    "status": "ok",
+    "format": "json",
+    "output": {
+      "json": {
+        "name": "ledger-sync",
+        "version": "2.3.1",
+        "dependency_count": 3
+      }
+    },
+    "required_calls": [
+      {
+        "tool": "read_file",
+        "path_contains": "package.json"
+      }
+    ],
+    "forbidden_tools": [
+      "list_dir",
+      "glob",
+      "grep",
+      "write_file",
+      "edit_file",
+      "run_command"
+    ],
+    "files_after": {},
+    "files_unchanged": [
+      "package.json"
+    ],
+    "tools_allowed": [
+      "read_file"
+    ]
+  }
+}

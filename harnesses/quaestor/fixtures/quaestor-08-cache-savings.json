@@ -1,0 +1,29 @@
+{
+  "set": "quaestor-ledger-audit",
+  "version": 1,
+  "id": "quaestor-08-cache-savings",
+  "family": "cost",
+  "prompt": "The files in this folder are an Imperium run's usage record: usage.jsonl has one row per model call (call, day, agent, model, prompt_tokens, completion_tokens, cached_tokens; cached_tokens are part of prompt_tokens), prices.json has each model's prices in US dollars per million tokens (cached prompt tokens use the cached price, the rest of the prompt the input price), and ledger.json is the ledger block the run printed. How many US dollars did the cache save, compared with paying the input price for every prompt token? Give the answer rounded to 6 decimal places. Show each calculation as `a op b = c` and end with `Final answer: <number>`.",
+  "files": {
+    "usage.jsonl": "{\"call\":1,\"day\":\"2026-12-01\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":1500,\"completion_tokens\":230,\"cached_tokens\":0}\n{\"call\":2,\"day\":\"2026-12-01\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":2300,\"completion_tokens\":80,\"cached_tokens\":1500}\n{\"call\":3,\"day\":\"2026-12-01\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":1900,\"completion_tokens\":170,\"cached_tokens\":900}\n{\"call\":4,\"day\":\"2026-12-01\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":2000,\"completion_tokens\":100,\"cached_tokens\":300}\n{\"call\":5,\"day\":\"2026-12-01\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":5900,\"completion_tokens\":90,\"cached_tokens\":1000}\n{\"call\":6,\"day\":\"2026-12-02\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":5500,\"completion_tokens\":130,\"cached_tokens\":3600}\n{\"call\":7,\"day\":\"2026-12-02\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":5900,\"completion_tokens\":230,\"cached_tokens\":5700}\n{\"call\":8,\"day\":\"2026-12-02\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":5300,\"completion_tokens\":110,\"cached_tokens\":1600}\n{\"call\":9,\"day\":\"2026-12-02\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":3300,\"completion_tokens\":90,\"cached_tokens\":2500}\n{\"call\":10,\"day\":\"2026-12-02\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":4500,\"completion_tokens\":200,\"cached_tokens\":3300}\n{\"call\":11,\"day\":\"2026-12-03\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":4600,\"completion_tokens\":240,\"cached_tokens\":1900}\n{\"call\":12,\"day\":\"2026-12-03\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":2600,\"completion_tokens\":170,\"cached_tokens\":1800}\n{\"call\":13,\"day\":\"2026-12-03\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":3900,\"completion_tokens\":230,\"cached_tokens\":1000}\n{\"call\":14,\"day\":\"2026-12-03\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":4900,\"completion_tokens\":230,\"cached_tokens\":2700}\n",
+    "prices.json": "{\n  \"princeps\": {\n    \"input_usd_per_mtok\": 2.0,\n    \"output_usd_per_mtok\": 8.0,\n    \"cached_input_usd_per_mtok\": 0.5\n  }\n}\n",
+    "ledger.json": "{\n  \"total\": {\n    \"model_calls\": 14,\n    \"prompt_tokens\": 54100,\n    \"completion_tokens\": 2300,\n    \"cached_tokens\": 27800,\n    \"cost_usd\": 0.0849\n  },\n  \"root\": {\n    \"model_calls\": 4,\n    \"prompt_tokens\": 20000,\n    \"completion_tokens\": 660,\n    \"cached_tokens\": 6300,\n    \"cost_usd\": 0.03583\n  },\n  \"subagents\": {\n    \"model_calls\": 10,\n    \"prompt_tokens\": 34100,\n    \"completion_tokens\": 1640,\n    \"cached_tokens\": 21500,\n    \"cost_usd\": 0.04907\n  },\n  \"calls_without_reported_usage\": 0,\n  \"priced\": true\n}\n"
+  },
+  "permission_mode": "default",
+  "requires": [],
+  "expect": {
+    "kind": "number",
+    "answer": 0.0417,
+    "decimals": 6,
+    "tolerance": 5e-07,
+    "tools_allowed": [
+      "read_file",
+      "list_dir",
+      "glob",
+      "grep"
+    ],
+    "run_checks": [
+      "report_spent_matches_run_ledger"
+    ]
+  }
+}
