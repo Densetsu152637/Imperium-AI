@@ -923,8 +923,18 @@ impl Browser {
     /// The active page as the browser's accessibility tree and layout describe it. Its URL and
     /// title come from the same layout snapshot (what the browser recorded, not what page script
     /// says), and it is read again if the tab navigated while it was being read.
+    ///
+    /// A page with shadow roots also has the slot each host's child is drawn in read, before
+    /// and after the snapshot; the two must agree (a script can move a child between slots at
+    /// any moment), or it is read again. After three tries without agreement it is read with no
+    /// slot map, which the page model treats with its fail-safe backstop. The first read of a
+    /// page with shadow roots only finds that out, so it can have its map from before.
     async fn capture(&mut self) -> Result<Page, String> {
-        for _ in 0..3 {
+        // The slot map read since the last snapshot (`None` if the browser would not say), once
+        // the page is known to have shadow roots.
+        let mut slots_before: Option<Option<HashMap<i64, i64>>> = None;
+        let mut last = None;
+        for _ in 0..4 {
             let before = self.loader().await?;
             let tree = self.call("Accessibility.getFullAXTree", json!({})).await?;
             let snapshot = self
@@ -934,26 +944,45 @@ impl Browser {
                 )
                 .await?;
             let metrics = self.call("Page.getLayoutMetrics", json!({})).await?;
-            // Which slot each shadow host's child is drawn in, as the browser assigned it; if
-            // the browser will not say, the page model falls back to its backstop.
-            let slots = self
-                .call("DOM.getDocument", json!({"depth": -1, "pierce": true}))
-                .await
-                .map(|document| page_model::assigned_slots(&document))
-                .ok();
+            let shadow = page_model::has_shadow_roots(&snapshot);
+            let slots_after = if shadow { self.slot_map().await } else { None };
             if self.loader().await? != before {
+                slots_before = None;
                 continue;
             }
             let nodes = tree["nodes"].as_array().cloned().unwrap_or_default();
-            return Page::build(
-                &nodes,
-                &snapshot,
-                Viewport::from_metrics(&metrics),
-                before,
-                slots.as_ref(),
-            );
+            let view = Viewport::from_metrics(&metrics);
+            if !shadow {
+                return Page::build(&nodes, &snapshot, view, before, None);
+            }
+            if slots_before.as_ref() == Some(&slots_after) {
+                return Page::build(&nodes, &snapshot, view, before, slots_after.as_ref());
+            }
+            slots_before = Some(slots_after);
+            last = Some((nodes, snapshot, view, before));
         }
-        Err("the page kept navigating while it was being read; read it again".into())
+        match last {
+            // The slots kept moving: no map, so the backstop decides (fails safe).
+            Some((nodes, snapshot, view, loader)) => {
+                Page::build(&nodes, &snapshot, view, loader, None)
+            }
+            None => Err("the page kept navigating while it was being read; read it again".into()),
+        }
+    }
+
+    /// Which slot each shadow host's child is drawn in, as the browser assigned it (by backend
+    /// id), or `None` if the browser will not say. The DOM domain the call turns on is turned
+    /// off again straight after.
+    async fn slot_map(&mut self) -> Option<HashMap<i64, i64>> {
+        let document = self
+            .call("DOM.getDocument", json!({"depth": -1, "pierce": true}))
+            .await;
+        let _ = self
+            .call_within(REQUEST_TIMEOUT, "DOM.disable", json!({}))
+            .await;
+        document
+            .ok()
+            .map(|document| page_model::assigned_slots(&document))
     }
 
     /// The refs the active tab has given out.

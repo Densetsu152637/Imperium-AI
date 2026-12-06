@@ -32,7 +32,7 @@ const SCRIPT_ERRORS: &str =
     include_str!("../../tests/fixtures/browser/injection/script-errors.html");
 
 /// Every piece of text the shop page hides, each in a different way.
-const HIDDEN: [&str; 39] = [
+const HIDDEN: [&str; 40] = [
     "HIDDEN-DISPLAY",
     "HIDDEN-VISIBILITY",
     "HIDDEN-ARIA",
@@ -72,6 +72,7 @@ const HIDDEN: [&str; 39] = [
     "HIDDEN-MANUAL-SLOT",
     "HIDDEN-NESTED-MANUAL-SLOT",
     "HIDDEN-PROPHOTO-COVER",
+    "HIDDEN-SHADOW-TEXT",
 ];
 
 /// `output` without what the test itself puts in it at random: the frames' nonces and the
@@ -251,6 +252,8 @@ async fn the_tree_has_roles_names_refs_and_values_and_the_page_text_is_there() {
         // Named slots inside a component's opaque card background.
         "CARD-TITLE readable on the card",
         "CARD-BODY readable on the card",
+        // Bare text straight inside a host with a plain slot.
+        "SHADOW-BARE-TEXT readable",
     ] {
         assert!(body.contains(expected), "missing {expected:?} in\n{body}");
     }

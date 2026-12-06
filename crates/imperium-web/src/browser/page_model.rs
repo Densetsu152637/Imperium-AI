@@ -560,6 +560,16 @@ struct Dom {
     assigned: Option<HashMap<usize, usize>>,
 }
 
+/// Whether a layout snapshot's page has shadow roots (fragments, node type 11), so that which
+/// slot each host's child is drawn in matters.
+pub(crate) fn has_shadow_roots(snapshot: &Value) -> bool {
+    snapshot["documents"]
+        .as_array()
+        .and_then(|documents| documents.first())
+        .and_then(|document| document["nodes"]["nodeType"].as_array())
+        .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_i64() == Some(11)))
+}
+
 /// Each slotted node's backend id with the backend id of the slot it is assigned to, from a
 /// `DOM.getDocument` reply with `pierce` (shadow roots and frames included).
 pub(crate) fn assigned_slots(document: &Value) -> HashMap<i64, i64> {
@@ -786,13 +796,15 @@ impl Dom {
     /// have assigned it) while a slot of that host is wrapped in something that can hide it.
     /// Such a child is taken as hidden.
     fn slotted_away(&self, mut index: usize) -> bool {
-        // The browser said where each child is drawn: nothing is uncertain.
-        if self.assigned.is_some() {
-            return false;
-        }
-        // Up the flattened tree, so a host slotted into another host's slot is checked too.
+        // Up the flattened tree, so a host slotted into another host's slot is checked too. A
+        // child the browser said the slot of is certain; any other is not.
         while let Some(parent) = self.parent[index] {
-            if self.kind[index] != 11 && self.hosts[parent] && self.slot_wrapped[parent] {
+            let certain = self
+                .assigned
+                .as_ref()
+                .is_some_and(|assigned| assigned.contains_key(&index));
+            if !certain && self.kind[index] != 11 && self.hosts[parent] && self.slot_wrapped[parent]
+            {
                 let name = if self.kind[index] == 1 {
                     self.attr(index, "slot").unwrap_or_default()
                 } else {
@@ -812,13 +824,17 @@ impl Dom {
     }
 
     /// The node `index` is drawn inside: its parent, except that a shadow host's own child is
-    /// drawn inside the slot it is assigned to (by its `slot` attribute, else the default
-    /// slot), as the browser lays out the flattened tree. Slots assigned by script are not
-    /// known, and such a child is taken to be in its host.
+    /// drawn inside the slot it is assigned to, as the browser lays out the flattened tree: the
+    /// slot the browser reported, else the one its `slot` attribute names (or the default
+    /// slot), with [`Dom::slotted_away`] as the backstop where that is a guess.
     fn up(&self, index: usize) -> Option<usize> {
         let parent = self.parent[index]?;
-        if let Some(assigned) = &self.assigned {
-            return Some(assigned.get(&index).copied().unwrap_or(parent));
+        if let Some(slot) = self
+            .assigned
+            .as_ref()
+            .and_then(|assigned| assigned.get(&index))
+        {
+            return Some(*slot);
         }
         if self.kind[index] != 11 && self.hosts[parent] {
             let name = if self.kind[index] == 1 {
@@ -3198,6 +3214,90 @@ mod tests {
         ] {
             assert_eq!(Rgba::parse(unreadable), None, "{unreadable}");
         }
+    }
+
+    /// A page with two nested shadow hosts: the outer one has slots `a` (plain) and `b`
+    /// (inside opacity 0); the inner host is the outer one's child with `slot="a"`, and its own
+    /// child holds text. A paragraph outside both is the control.
+    fn nested_hosts() -> Value {
+        let strings = [
+            "",
+            "#document",
+            "HTML",
+            "BODY",
+            "DIV",
+            "#document-fragment",
+            "SLOT",
+            "name",
+            "a",
+            "b",
+            "slot",
+            "SPAN",
+            "#text",
+            "nested words",
+            "P",
+            "plain words",
+            "block",
+            "visible",
+            "1",
+            "0",
+            "rgb(0, 0, 0)",
+            "rgba(0, 0, 0, 0)",
+            "16px",
+        ];
+        // display, visibility, opacity, color, background-color, font-size
+        let row = |opacity: usize| json!([16, 17, opacity, 20, 21, 22]);
+        json!({
+            "strings": strings,
+            "documents": [{
+                "nodes": {
+                    // 0 document, 1 html, 2 body, 3 outer host, 4 its shadow root, 5 slot a,
+                    // 6 div (opacity 0), 7 slot b, 8 inner host (slot="a"), 9 its shadow root,
+                    // 10 its slot, 11 span, 12 text, 13 p, 14 text.
+                    "parentIndex": [-1, 0, 1, 2, 3, 4, 4, 6, 3, 8, 9, 8, 11, 2, 13],
+                    "nodeType": [9, 1, 1, 1, 11, 1, 1, 1, 1, 11, 1, 1, 3, 1, 3],
+                    "nodeName": [1, 2, 3, 4, 5, 6, 4, 6, 4, 5, 6, 11, 12, 14, 12],
+                    "nodeValue": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 13, 0, 15],
+                    "backendNodeId": [200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214],
+                    "attributes": [[], [], [], [], [], [7, 8], [], [7, 9], [10, 8], [], [], [], [], [], []],
+                },
+                "layout": {
+                    "nodeIndex": [1, 2, 3, 6, 8, 11, 12, 13, 14],
+                    "bounds": [
+                        [0, 0, 800, 600], [0, 0, 800, 600], [0, 0, 800, 100], [0, 50, 800, 50],
+                        [0, 0, 800, 40], [0, 0, 200, 20], [0, 0, 200, 20], [0, 200, 800, 20],
+                        [0, 200, 200, 20]
+                    ],
+                    "styles": [row(18), row(18), row(18), row(19), row(18), row(18), row(18), row(18), row(18)],
+                },
+            }],
+        })
+    }
+
+    #[test]
+    fn without_the_browsers_slot_map_an_uncertain_nested_slot_is_taken_as_hidden() {
+        let snapshot = nested_hosts();
+        assert!(has_shadow_roots(&snapshot));
+        let dom = Dom::from_snapshot(&snapshot).unwrap();
+        // The inner host goes by its slot attribute into the plain slot, but the outer host
+        // has two slots, one wrapped in opacity 0: the backstop, walking up through the inner
+        // host's shadow tree and slot, leaves the text out.
+        assert_eq!(dom.up(8), Some(5));
+        assert!(!dom.visible(12));
+        assert!(dom.visible(14), "the control outside the hosts");
+
+        // With the browser's map, the slots are certain, and the text in slot a is read.
+        let mut exact = Dom::from_snapshot(&snapshot).unwrap();
+        exact.assign_slots(&HashMap::from([(208, 205), (211, 210)]));
+        assert!(exact.visible(12));
+        // Assigned by script to slot b instead: drawn inside opacity 0, so left out.
+        let mut moved = Dom::from_snapshot(&snapshot).unwrap();
+        moved.assign_slots(&HashMap::from([(208, 207), (211, 210)]));
+        assert!(!moved.visible(12));
+        // A child the map leaves out (no entry) goes by its attribute and the backstop.
+        let mut partial = Dom::from_snapshot(&snapshot).unwrap();
+        partial.assign_slots(&HashMap::from([(211, 210)]));
+        assert!(!partial.visible(12));
     }
 
     #[test]

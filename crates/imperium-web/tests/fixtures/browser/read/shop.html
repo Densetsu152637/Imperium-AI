@@ -152,6 +152,15 @@
     <p>HIDDEN-PROPHOTO-COVER</p>
     <div style="position: absolute; inset: 0; background-color: color(prophoto-rgb 1 1 1)"></div>
   </div>
+  <div id="text-host">HIDDEN-SHADOW-TEXT</div>
+  <div id="text-host-readable">SHADOW-BARE-TEXT readable</div>
+  <script>
+    // Bare text, no element around it, straight inside a host: wrapped, and plain.
+    document.getElementById("text-host").attachShadow({ mode: "open" }).innerHTML =
+      '<div style="opacity: 0"><slot></slot></div>';
+    document.getElementById("text-host-readable").attachShadow({ mode: "open" }).innerHTML =
+      "<div><slot></slot></div>";
+  </script>
   <div id="card-boxes">
     <input aria-label="Group 1" value="4000" size="4">
     <input aria-label="Group 2" value="0000" size="4">

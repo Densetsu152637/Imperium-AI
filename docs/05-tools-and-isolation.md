@@ -258,10 +258,13 @@ one between it and the first opaque background) is left out too. A shadow host's
 assigned them to, which each read asks it for (`DOM.getDocument` with `pierce`, each node's
 `assignedSlot`), so slots assigned by script, named slots and slots nested in other shadow trees
 are all exact, and an opacity, clip, filter, mask or background wrapped around the slot applies
-to what is in it. If the browser will not say, the read goes by each child's `slot` attribute
-(else the default slot) and adds a backstop: where that is not certain (the host has several
-slots, or none matches the child), all of the host's own children are left out if any of its
-slots is wrapped in an opacity, clip, filter, mask, opaque background or gradient. Colours are read in every syntax the browser reports (`rgb()`, `oklab()`, `oklch()`,
+to what is in it. The map is read before and after the layout snapshot and must agree (a script
+can move a child between slots), else the page is read again; after three tries it is read
+without the map. It is not read at all for a page with no shadow roots. A child the browser
+gives no slot for, or every child when there is no map, goes by its `slot` attribute (else the
+default slot) with a backstop: where that is not certain (the host has several slots, or none
+matches the child), all of the host's own children are left out if any of its slots is wrapped
+in an opacity, clip, filter, mask, opaque background or gradient. Colours are read in every syntax the browser reports (`rgb()`, `oklab()`, `oklch()`,
 `lab()`, `lch()` and `color()` in sRGB, linear sRGB, Display P3, Rec. 2020, Adobe RGB and XYZ),
 converted to sRGB; text whose colour, fill colour, background or gradient stop is in any other
 syntax is left out (fails closed). Text whose whole box an opaque element covers when it is drawn later in the page's paint
