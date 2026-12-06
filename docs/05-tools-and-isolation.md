@@ -1930,15 +1930,27 @@ guards as secrets. The run folder is deleted when the run ends; a crash leaves i
 sweep.
 
 **Linux (bubblewrap, implemented).** `bwrap --unshare-all --die-with-parent --new-session
---cap-drop ALL`, with the allow-list binds above. A bubblewrap older than 0.8 has no
-`--disable-userns`, so a seccomp program fails `clone` and `unshare` that ask for a new user
-namespace (`EPERM`) and `clone3` (`ENOSYS`); 0.8 and later use the option. Bubblewrap is started
-through the host's `/bin/sh`, which sets `RLIMIT_FSIZE` to the disk cap (a write past it fails with
-`EFBIG`), ignores `SIGXFSZ`, and opens the seccomp program on the descriptor bubblewrap reads. The
-memory and process caps come from the cap unit the command starts in (above), the disk cap's
-total is polled every two seconds (`limit: disk`), and a timeout stops the whole tree. The run
-folder must not be under `/tmp`, which the sandbox replaces with the run's own `tmp/`; it defaults
-to `$XDG_CACHE_HOME/imperium-sandbox` (else `~/.cache/imperium-sandbox`). Without a delegated
+--cap-drop ALL`, with the allow-list binds above; bubblewrap 0.8 and later also get
+`--unshare-user --disable-userns`. bubblewrap is taken from `/usr/bin/bwrap` or
+`/usr/local/bin/bwrap` before `PATH` (`IMPERIUM_SANDBOX_BWRAP` names it outright), and `status`
+says which. Every version runs the command under a seccomp program that fails `clone` and
+`unshare` asking for a new user namespace (`EPERM`; the only guard on bubblewrap older than 0.8),
+`clone3` (`ENOSYS`), the key store calls, `bpf`, `perf_event_open`, `userfaultfd` and
+`io_uring_setup` (`EPERM`), the `TIOCSTI` and `TIOCLINUX` `ioctl`s (`EPERM`), and on x86_64 every
+x32 call (`ENOSYS`), so none is reached under its x32 number. Bubblewrap is started through the
+host's `/bin/sh`, which sets `RLIMIT_FSIZE` to the disk cap (a write past it fails with `EFBIG`),
+ignores `SIGXFSZ`, and opens the seccomp program on the descriptor bubblewrap reads; every other
+descriptor above 2 is closed before it starts, so the command gets the standard streams alone. A
+read grant that is, holds or lies under `/proc`, `/sys`, `/dev`, `/run`, `/var/run` or `/tmp`, or
+that is a socket or another special file, is refused. The memory and process caps come from the
+cap unit the command starts in (above), and a timeout stops the whole tree. The disk cap bounds
+runaway growth rather than keeping an exact quota: one file is held to it as it is written, and
+the run folder's total is read every two seconds (`limit: disk`), counting at least 4 KiB for each
+file and folder, so a command can pass it by what it writes between two reads; a folder in the
+run the command made unreadable (`chmod 300`) counts as past the cap, and the folder's removal
+restores its owner's permissions first. The run folder must not be under `/tmp`, which the
+sandbox replaces with the run's own `tmp/`; it defaults to `$XDG_CACHE_HOME/imperium-sandbox`
+(else `~/.cache/imperium-sandbox`). Without a delegated
 cgroup the fallback poll watches the unit's process group, which bubblewrap's new session leaves,
 so the process and task caps are enforced only with a delegated cgroup (the memory cap's
 `RLIMIT_DATA` holds either way). Windows and macOS backends are not written yet.
@@ -1953,8 +1965,11 @@ imperium sandbox status [--json]
 
 `exec` runs one argv (no shell) in the current folder's place in a copy of `--workspace`. Standard
 input, output and error pass through; the exit code is the program's, 124 on a timeout, 125 when
-the sandbox could not be made (the reason on stderr, such as `bubblewrap missing`), 137 when a cap
-or the disk limit stopped it. `--apply` writes the copy's changes back, never under `.git/`, never
+the sandbox could not be made (the reason on stderr, such as `bubblewrap missing`), 99 when a cap
+or the disk limit stopped it (as `imperium limit` reports a cap; not 137, which a command a person
+killed also ends with). A cap this machine cannot enforce, and why the caps fell back from a
+delegated cgroup, are said on stderr. `--network on` shares the host's network namespace whole,
+so the host's abstract Unix sockets (an X11 display's, a D-Bus bus's) become reachable too. `--apply` writes the copy's changes back, never under `.git/`, never
 a link, never a path the safety floor guards, and a file the host changed meanwhile is left alone
 and listed. The escape suite is `crates/imperium-sandbox/tests/escape.rs`; CI sets
 `IMPERIUM_REQUIRE_THROWAWAY=1` on Linux so a missing backend fails rather than skips. Headless

@@ -158,7 +158,14 @@ fn lab() -> Option<Lab> {
     let backend = Bubblewrap::discover(root.clone());
     match backend.probe() {
         Probe::Available { version, .. } => {
-            println!("MEASURE bubblewrap version={}", version.unwrap_or_default());
+            println!(
+                "MEASURE bubblewrap version={} program={}",
+                version.unwrap_or_default(),
+                backend
+                    .program()
+                    .map(|program| program.display().to_string())
+                    .unwrap_or_default()
+            );
         }
         Probe::Unavailable(reason) => {
             assert!(
@@ -674,7 +681,7 @@ async fn the_disk_cap_holds_per_file_and_in_total() {
     assert!(size <= 4 * MIB, "{size}");
 
     // In /tmp, which is the run's own tmp folder: it counts against the cap.
-    let before = folder_size(&prepared.run.paths().folder);
+    let before = folder_size(&prepared.run.paths().folder).bytes;
     let done = lab
         .run_with(
             &prepared,
@@ -695,6 +702,125 @@ async fn the_disk_cap_holds_per_file_and_in_total() {
         "{:?}",
         done.outcome
     );
+}
+
+/// Line 7, the disk cap through a folder the poll cannot read: `chmod 300` hides what the command
+/// writes under it from the size poll, so such a folder counts as past the cap at once; the run
+/// folder is still removed afterwards.
+#[tokio::test]
+async fn an_unreadable_folder_does_not_hide_a_file_flood_from_the_disk_cap() {
+    let (_serial, lab) = lab!();
+    let prepared = lab.prepare(&lab.project(&[("a", "a")]));
+    let folder = prepared.run.paths().folder.clone();
+    let before = folder_size(&folder).bytes;
+    let done = lab
+        .run_with(
+            &prepared,
+            "/bin/sh",
+            &[
+                "-c",
+                "mkdir h && chmod 300 h && i=0; while [ $i -lt 200000 ]; do : > h/f$i; i=$((i+1)); done; sleep 30",
+            ],
+            |_, options| {
+                options.disk_total_bytes = Some(before + 64 * MIB);
+                options.disk_poll = Duration::from_millis(200);
+            },
+        )
+        .await;
+    match &done.outcome {
+        Outcome::DiskLimit(limit) => assert!(
+            limit
+                .unreadable
+                .as_deref()
+                .is_some_and(|path| path.ends_with("workspace/h")),
+            "{limit:?}"
+        ),
+        other => panic!(
+            "expected the disk limit, got {other:?}: {}",
+            done.stderr_text()
+        ),
+    }
+    assert_eq!(done.exit_code(), imperium_limits::cli::LIMITED);
+    // Reading the changes back may fail on the unreadable folder; the folder goes either way.
+    let _ = prepared.finish(&FinishOptions::default());
+    assert!(!folder.exists(), "the run folder outlived its run");
+}
+
+/// Line 7, the seccomp filter: an x32 `unshare(CLONE_NEWUSER)` (call `0x40000110`), a raw
+/// `clone` with `CLONE_NEWUSER`, and the key store are all refused, whichever bubblewrap runs.
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn nested_user_namespaces_are_refused_under_every_number() {
+    const PROBE: &str = r"
+import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+def call(*args):
+    r = libc.syscall(*[ctypes.c_long(a) for a in args])
+    return r, ctypes.get_errno()
+print('x32-unshare', *call(0x40000110, 0x10000000))
+r, e = call(56, 0x10000000 | 17, 0, 0, 0, 0)
+if r == 0:
+    os._exit(0)
+print('clone', r, e)
+print('keyctl', *call(250, 0, -3, 0))
+";
+    let (_serial, lab) = lab!();
+    let prepared = lab.prepare(&lab.project(&[("a", "a")]));
+    let done = lab.run(&prepared, PYTHON, &["-c", PROBE]).await;
+    let out = done.stdout_text();
+    assert_eq!(
+        done.outcome,
+        Outcome::Exited(0),
+        "{out}{}",
+        done.stderr_text()
+    );
+    let line = |name: &str| {
+        out.lines()
+            .find(|line| line.starts_with(&format!("{name} ")))
+            .unwrap_or_else(|| panic!("no {name} line: {out}"))
+            .to_owned()
+    };
+    assert!(line("x32-unshare").starts_with("x32-unshare -1 "), "{out}");
+    assert!(line("clone").starts_with("clone -1 "), "{out}");
+    assert_eq!(line("keyctl"), "keyctl -1 1", "EPERM expected: {out}");
+}
+
+/// Line 7, descriptors: one this process holds without close-on-exec (what a careless parent
+/// leaves) does not reach the command.
+#[tokio::test]
+async fn an_inherited_descriptor_does_not_reach_the_command() {
+    let (_serial, lab) = lab!();
+    let canary_path = lab.base.path().join("fd-canary.txt");
+    fs::write(&canary_path, "FD-CANARY").unwrap();
+    let canary = fs::File::open(&canary_path).unwrap();
+    rustix::io::fcntl_setfd(&canary, rustix::io::FdFlags::empty()).unwrap();
+    let prepared = lab.prepare(&lab.project(&[("a", "a")]));
+    let done = lab
+        .run(
+            &prepared,
+            PYTHON,
+            &[
+                "-c",
+                "import os
+for fd in sorted(os.listdir('/proc/self/fd')):
+    try:
+        print(fd, os.readlink('/proc/self/fd/' + fd), os.pread(int(fd), 64, 0) if int(fd) > 2 else b'')
+    except OSError as e:
+        print(fd, 'error', e.errno)",
+            ],
+        )
+        .await;
+    drop(canary);
+    let out = done.stdout_text();
+    assert_eq!(
+        done.outcome,
+        Outcome::Exited(0),
+        "{out}{}",
+        done.stderr_text()
+    );
+    assert!(!out.contains("fd-canary"), "{out}");
+    assert!(!out.contains("FD-CANARY"), "{out}");
 }
 
 /// Line 7, the unit's caps: a fork bomb stops at the cap, a memory hog at its cap.
@@ -782,8 +908,15 @@ async fn the_run_folder_is_discarded() {
 
     // A crashed daemon's folder: nobody holds its lock.
     let stale = lab.root.path().join("0123456789abcdef0123456789abcdef");
-    fs::create_dir_all(stale.join("workspace")).unwrap();
+    fs::create_dir_all(stale.join("workspace/locked/inner")).unwrap();
     fs::File::create(stale.join("lock")).unwrap();
+    // A command left a folder nobody may read or enter: the sweep opens it up to remove it.
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let lock_down = |path: PathBuf| fs::set_permissions(path, fs::Permissions::from_mode(0));
+        lock_down(stale.join("workspace/locked/inner")).unwrap();
+        lock_down(stale.join("workspace/locked")).unwrap();
+    }
     let swept = sweep(&lab.root).unwrap();
     assert!(swept.removed.contains(&stale));
     assert!(!stale.exists());

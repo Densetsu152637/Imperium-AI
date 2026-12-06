@@ -32,8 +32,19 @@ impl Scratch {
     }
 
     fn imperium(&self, cwd: &Path, search_path: &str, args: &[&str]) -> Output {
+        self.imperium_with(cwd, search_path, &[], args)
+    }
+
+    fn imperium_with(
+        &self,
+        cwd: &Path,
+        search_path: &str,
+        env: &[(&str, &str)],
+        args: &[&str],
+    ) -> Output {
         Command::new(env!("CARGO_BIN_EXE_imperium"))
             .env_clear()
+            .envs(env.iter().copied())
             .env("PATH", search_path)
             .env("HOME", self.path("home"))
             .env("IMPERIUM_HOME", self.path("imperium"))
@@ -71,9 +82,12 @@ fn without_bubblewrap_it_exits_125_and_says_why() {
     let scratch = Scratch::new();
     let ws = scratch.path("ws");
     fs::create_dir_all(&ws).unwrap();
-    let out = scratch.imperium(
+    // bubblewrap's system paths come before `PATH`, so the seam names a program that is not
+    // there.
+    let out = scratch.imperium_with(
         &ws,
         "/nonexistent-dir",
+        &[("IMPERIUM_SANDBOX_BWRAP", "/nonexistent-dir/bwrap")],
         &["sandbox", "exec", "--", "/bin/true"],
     );
     assert_eq!(out.status.code(), Some(125));
@@ -181,4 +195,47 @@ fn home_is_the_runs_own_and_its_manifest_and_lock_are_not_visible() {
         .skip(1)
         .collect();
     assert_eq!(siblings, ["home", "workspace"], "{text}");
+}
+
+#[test]
+fn status_names_the_bubblewrap_it_uses() {
+    let scratch = Scratch::new();
+    if !works(&scratch) {
+        return;
+    }
+    let out = scratch.imperium(
+        &scratch.path("home"),
+        "/usr/bin:/bin",
+        &["sandbox", "status", "--json"],
+    );
+    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let program = status["program"].as_str().unwrap_or_default();
+    assert!(program.ends_with("/bwrap"), "{status}");
+}
+
+#[test]
+fn a_disk_cap_stop_exits_99_and_says_why() {
+    let scratch = Scratch::new();
+    if !works(&scratch) {
+        return;
+    }
+    let ws = scratch.path("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let out = scratch.imperium(
+        &ws,
+        "/usr/bin:/bin",
+        &[
+            "sandbox",
+            "exec",
+            "--disk-mb",
+            "1",
+            "--",
+            "/bin/sh",
+            "-c",
+            "mkdir h && chmod 300 h && sleep 30",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(99), "{stderr}");
+    assert!(stderr.contains("cannot be read"), "{stderr}");
 }

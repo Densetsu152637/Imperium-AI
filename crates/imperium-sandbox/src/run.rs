@@ -224,11 +224,46 @@ impl Drop for Run {
 }
 
 fn remove_folder(folder: &Path) -> io::Result<()> {
+    open_up(folder);
     match fs::remove_dir_all(folder) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         other => other,
     }
 }
+
+/// Gives the owner read, write and search permission on every folder under `folder` (and on
+/// `folder`), so that a command that ran `chmod 000` on a folder in its copy cannot keep the run
+/// folder from being removed. Links are never followed: only a path that is a folder itself is
+/// changed. It runs once the command tree is gone, so nothing swaps a folder for a link meanwhile.
+#[cfg(unix)]
+fn open_up(folder: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut pending = vec![folder.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let mode = meta.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(mode | 0o700));
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            // The entry's own type: a link to a folder is not a folder here.
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                pending.push(entry.path());
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn open_up(_folder: &Path) {}
 
 /// What a sweep did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

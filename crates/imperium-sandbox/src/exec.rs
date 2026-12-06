@@ -86,14 +86,15 @@ pub struct Executed {
 }
 
 impl Executed {
-    /// The exit code a wrapper reports: the program's, 124 for a timeout, 137 for a cap or the
-    /// disk limit.
+    /// The exit code a wrapper reports: the program's, 124 for a timeout, and
+    /// [`imperium_limits::cli::LIMITED`] (99) for a cap or the disk limit, as `imperium limit`
+    /// reports a cap: not 137, which a command killed by a person also ends with.
     #[must_use]
     pub fn exit_code(&self) -> i32 {
         match &self.outcome {
             Outcome::Exited(code) => *code,
             Outcome::TimedOut => 124,
-            Outcome::Limited { .. } | Outcome::DiskLimit(_) => 137,
+            Outcome::Limited { .. } | Outcome::DiskLimit(_) => imperium_limits::cli::LIMITED,
         }
     }
 
@@ -222,6 +223,9 @@ pub async fn execute(
         .command(unit_spec, built.get_program())
         .map_err(|error| SandboxError::Invalid(error.to_string()))?;
     carry_over(&built, &mut command);
+    // The launcher, and so the sandbox, starts with the standard streams alone: a descriptor
+    // this process inherited without close-on-exec never reaches the command.
+    imperium_ipc::close_inherited_on_exec(command.as_std_mut());
     if options.capture {
         command
             .stdin(Stdio::null())

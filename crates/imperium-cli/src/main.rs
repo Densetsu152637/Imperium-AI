@@ -398,8 +398,9 @@ enum LimitsCommand {
 enum SandboxCommand {
     /// Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean
     /// environment, caps and a timeout. The copy is deleted afterwards; the exit code is the
-    /// program's, 124 on a timeout, 125 when the sandbox could not be made, 137 when a cap
-    /// stopped it.
+    /// program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the
+    /// disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from
+    /// /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright.
     Exec(sandbox::ExecArgs),
     /// Which sandbox backend this machine has, and why not when it has none.
     Status {

@@ -265,6 +265,33 @@ jobs:
         shell: bash
         run: grep MEASURE limits.log | tee -a "$GITHUB_STEP_SUMMARY" || true
 
+  # The throwaway sandbox on Ubuntu 24.04, whose bubblewrap (0.9) takes --disable-userns (with
+  # --unshare-user), where the `rust` job's 22.04 has 0.6. The suite must run here, not skip.
+  sandbox-noble:
+    needs: detect
+    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - run: bash scripts/ci/install-linux-deps.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Host facts
+        shell: bash
+        run: |
+          bwrap --version
+          sysctl kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true
+      - name: Throwaway sandbox tests
+        shell: bash
+        env:
+          IMPERIUM_REQUIRE_THROWAWAY: "1"
+        run: cargo test --locked -p imperium-sandbox -- --nocapture --test-threads=1
+
   # The daemon's cgroup setup against a real systemd user manager: a transient scope over D-Bus
   # from a root-owned cgroup, an already delegated cgroup, a root-owned scope with --uid, and no
   # bus at all (the fallback, which still starts once).
@@ -354,7 +381,7 @@ jobs:
   gate:
     name: CI gate
     if: always()
-    needs: [detect, docs, workflows, rust, deny, script-worker, limits, limits-dbus, web, python, python-cas, presence-e2e, harnesses, source]
+    needs: [detect, docs, workflows, rust, deny, script-worker, limits, limits-dbus, sandbox-noble, web, python, python-cas, presence-e2e, harnesses, source]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

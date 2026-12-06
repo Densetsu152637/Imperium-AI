@@ -11,8 +11,13 @@
 //! cannot do without `unsafe`: set `RLIMIT_FSIZE` (so one file cannot pass the disk cap and the
 //! write fails with `EFBIG`, not a signal), open the seccomp program on a descriptor bubblewrap
 //! reads, and leave bubblewrap a child rather than the group leader (it cannot `setsid` as one).
-//! The memory and process caps come from the `imperium-limits` unit the caller starts this
-//! command in, and the cgroup it joins is inherited by everything in the sandbox.
+//! Every descriptor above 2 the wrapper inherits is marked close-on-exec as it starts, so only
+//! the standard streams and the seccomp program reach bubblewrap, and only the streams the
+//! command. The memory and process caps come from the `imperium-limits` unit the caller starts
+//! this command in, and the cgroup it joins is inherited by everything in the sandbox.
+//!
+//! bubblewrap is looked for at `/usr/bin/bwrap` and `/usr/local/bin/bwrap` before `PATH`, so a
+//! folder a project puts first on `PATH` cannot supply it; [`BWRAP_ENV`] names it outright.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -28,6 +33,18 @@ use crate::{
 
 /// The descriptor bubblewrap reads its seccomp program from.
 const SECCOMP_FD: &str = "9";
+
+/// Where bubblewrap is looked for first, in order, before `PATH`.
+pub const BWRAP_FIXED_PATHS: [&str; 2] = ["/usr/bin/bwrap", "/usr/local/bin/bwrap"];
+
+/// Names the bubblewrap program outright (an absolute path), in place of the search; a path that
+/// is not an absolute path to a file leaves the sandbox without one (`bubblewrap missing`).
+pub const BWRAP_ENV: &str = "IMPERIUM_SANDBOX_BWRAP";
+
+/// Grants the Linux backend refuses when they are, hold or lie under one of these: the kernel's
+/// and the session's live interfaces (`/proc`, `/sys`, `/dev`), the runtime folders that hold
+/// sockets to the user's services (`/run`, `/var/run`), and `/tmp`, which the sandbox replaces.
+const NEVER_GRANTED: [&str; 6] = ["/proc", "/sys", "/dev", "/run", "/var/run", "/tmp"];
 
 /// The shell wrapper's script. Arguments: the file-size limit in 512-byte blocks (`0`: none), the
 /// seccomp program's path (`-`: none), then bubblewrap and its arguments. A limit that cannot be
@@ -83,28 +100,45 @@ pub struct Bubblewrap {
     root: RunRoot,
 }
 
-fn find_program(name: &str, search: Option<&OsStr>) -> Option<PathBuf> {
-    let search = search
-        .map(OsStr::to_owned)
-        .or_else(|| std::env::var_os("PATH"))?;
-    std::env::split_paths(&search)
+fn find_program(name: &str, search: &OsStr) -> Option<PathBuf> {
+    std::env::split_paths(search)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(name))
         .find(|candidate| candidate.is_file())
 }
 
 impl Bubblewrap {
-    /// Looks for `bwrap` on `PATH`.
+    /// Takes the program [`BWRAP_ENV`] names, else looks for `bwrap` at
+    /// [`BWRAP_FIXED_PATHS`], else on `PATH`.
     #[must_use]
     pub fn discover(root: RunRoot) -> Self {
-        Self::discover_in(root, None)
+        match std::env::var_os(BWRAP_ENV) {
+            Some(named) => {
+                let named = PathBuf::from(named);
+                let program = (named.is_absolute() && named.is_file()).then_some(named);
+                Self::with_program(root, program)
+            }
+            None => Self::discover_in(root, None),
+        }
     }
 
-    /// Looks for `bwrap` on `search` (a `PATH`-shaped list; the process's own `PATH` when
-    /// `None`). A test seam for "bubblewrap is not installed".
+    /// Looks for `bwrap` on `search` alone (a `PATH`-shaped list), or, when `None`, at
+    /// [`BWRAP_FIXED_PATHS`] and then on the process's own `PATH`. A test seam for "bubblewrap
+    /// is not installed".
     #[must_use]
     pub fn discover_in(root: RunRoot, search: Option<&OsStr>) -> Self {
-        let program = find_program("bwrap", search);
+        let program = match search {
+            Some(search) => find_program("bwrap", search),
+            None => BWRAP_FIXED_PATHS
+                .iter()
+                .map(PathBuf::from)
+                .find(|path| path.is_file())
+                .or_else(|| find_program("bwrap", &std::env::var_os("PATH")?)),
+        };
+        Self::with_program(root, program)
+    }
+
+    fn with_program(root: RunRoot, program: Option<PathBuf>) -> Self {
         let version = program.as_deref().and_then(read_version);
         Self {
             program,
@@ -117,6 +151,23 @@ impl Bubblewrap {
     #[must_use]
     pub fn version(&self) -> Option<BubblewrapVersion> {
         self.version
+    }
+
+    /// The bubblewrap program in use, if one was found.
+    #[must_use]
+    pub fn program(&self) -> Option<&Path> {
+        self.program.as_deref()
+    }
+
+    /// Whether the program in use was found on `PATH` (or named by [`BWRAP_ENV`]) rather than
+    /// at one of [`BWRAP_FIXED_PATHS`].
+    #[must_use]
+    pub fn program_is_from_path(&self) -> bool {
+        self.program.as_deref().is_some_and(|program| {
+            !BWRAP_FIXED_PATHS
+                .iter()
+                .any(|fixed| program == Path::new(fixed))
+        })
     }
 
     /// The system program folders bound read-only (a test seam).
@@ -133,7 +184,9 @@ impl Bubblewrap {
     ///
     /// A spec bubblewrap cannot express: a relative path, a grant that is or holds the run folder,
     /// a run folder under `/tmp` (the run's own `tmp/` is mounted over `/tmp`, which would hide
-    /// the workspace and home bound beneath it).
+    /// the workspace and home bound beneath it). A grant that is, holds or lies under `/proc`,
+    /// `/sys`, `/dev`, `/run`, `/var/run` or `/tmp`, or that is a socket or another special file
+    /// (a binding of it would let the command talk to whatever listens there).
     pub fn arguments(&self, spec: &SandboxSpec) -> Result<Vec<OsString>, SandboxError> {
         let run = &spec.run;
         for path in [&run.folder, &run.workspace, &run.home, &run.tmp, &spec.cwd] {
@@ -170,6 +223,7 @@ impl Bubblewrap {
                     reason: "it is or holds a run folder".to_owned(),
                 });
             }
+            refuse_live_grant(grant)?;
         }
 
         let mut args: Vec<OsString> = Vec::new();
@@ -184,11 +238,9 @@ impl Bubblewrap {
             "--cap-drop".as_ref(),
             "ALL".as_ref(),
         ]);
-        if self
-            .version
-            .is_some_and(BubblewrapVersion::has_disable_userns)
-        {
-            push(&["--disable-userns".as_ref()]);
+        if self.disables_userns() {
+            // `--unshare-all` only tries a user namespace; `--disable-userns` needs one made.
+            push(&["--unshare-user".as_ref(), "--disable-userns".as_ref()]);
         }
         push(&["--clearenv".as_ref()]);
         for (name, value) in &spec.env {
@@ -229,6 +281,50 @@ impl Bubblewrap {
         push(&["--chdir".as_ref(), spec.cwd.as_ref()]);
         Ok(args)
     }
+}
+
+impl Bubblewrap {
+    fn disables_userns(&self) -> bool {
+        self.version
+            .is_some_and(BubblewrapVersion::has_disable_userns)
+    }
+}
+
+/// Refuses a grant of the kernel's or the session's live places, or of a special file.
+fn refuse_live_grant(grant: &Path) -> Result<(), SandboxError> {
+    let refuse = |reason: String| SandboxError::GrantRefused {
+        path: grant.to_path_buf(),
+        reason,
+    };
+    for place in NEVER_GRANTED {
+        let place = Path::new(place);
+        if grant.starts_with(place) || place.starts_with(grant) {
+            return Err(refuse(format!(
+                "it is, holds or lies under {}, which the sandbox never binds",
+                place.display()
+            )));
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(meta) = fs::metadata(grant) {
+        use std::os::unix::fs::FileTypeExt as _;
+        let kind = meta.file_type();
+        let special = if kind.is_socket() {
+            Some("a socket")
+        } else if kind.is_fifo() {
+            Some("a pipe")
+        } else if kind.is_char_device() || kind.is_block_device() {
+            Some("a device")
+        } else {
+            None
+        };
+        if let Some(what) = special {
+            return Err(refuse(format!(
+                "it is {what}; only files and folders are granted"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn read_version(program: &Path) -> Option<BubblewrapVersion> {
@@ -304,25 +400,26 @@ impl Backend for Bubblewrap {
             return Err(SandboxError::Unavailable(ProbeReason::BubblewrapMissing));
         };
         let mut args = self.arguments(spec)?;
-        // A version that cannot refuse nested user namespaces by itself needs the filter.
+        // Where the filter's numbers are not known, a version that cannot refuse nested user
+        // namespaces by itself is refused; one that can runs without the filter's second line.
         let mut filter = OsString::from("-");
-        if !self
-            .version
-            .is_some_and(BubblewrapVersion::has_disable_userns)
-        {
-            let Some(program) = seccomp::nested_userns_filter() else {
+        match seccomp::filter() {
+            Some(program) => {
+                // In the run folder, outside every bound folder.
+                let path = spec.run.folder.join("filter.bpf");
+                fs::write(&path, program)
+                    .map_err(|error| SandboxError::io("writing the seccomp program", error))?;
+                filter = path.into_os_string();
+                args.splice(0..0, ["--seccomp".into(), SECCOMP_FD.into()]);
+            }
+            None if self.disables_userns() => {}
+            None => {
                 return Err(SandboxError::Unavailable(ProbeReason::Other(
                     "this bubblewrap has no --disable-userns and the seccomp filter is not \
                      written for this architecture"
                         .to_owned(),
                 )));
-            };
-            // In the run folder, outside every bound folder.
-            let path = spec.run.folder.join("userns.bpf");
-            fs::write(&path, program)
-                .map_err(|error| SandboxError::io("writing the seccomp program", error))?;
-            filter = path.into_os_string();
-            args.splice(0..0, ["--seccomp".into(), SECCOMP_FD.into()]);
+            }
         }
         let mut command = Command::new("/bin/sh");
         command
@@ -335,6 +432,7 @@ impl Backend for Bubblewrap {
             .arg("--")
             .arg(&spec.program)
             .args(&spec.args);
+        imperium_ipc::close_inherited_on_exec(&mut command);
         Ok(command)
     }
 }
@@ -378,6 +476,16 @@ mod tests {
             ("TMPDIR".into(), "/anywhere".into()),
         ];
         spec
+    }
+
+    /// A scratch folder next to the test binary: not under `/tmp`, which the backend refuses for
+    /// a run folder and a grant alike.
+    fn scratch() -> tempfile::TempDir {
+        let exe = std::env::current_exe().unwrap();
+        tempfile::Builder::new()
+            .prefix("linux-backend-")
+            .tempdir_in(exe.parent().unwrap())
+            .unwrap()
     }
 
     fn backend(version: Option<&str>) -> Bubblewrap {
@@ -462,7 +570,15 @@ mod tests {
                 .unwrap(),
         );
         assert!(args.starts_with("--unshare-all --share-net --die-with-parent"));
-        assert!(args.contains("--disable-userns"));
+        // bubblewrap 0.8 and later refuse `--disable-userns` without a user namespace made.
+        assert!(args.contains("--cap-drop ALL --unshare-user --disable-userns --clearenv"));
+        let old = text(
+            &backend(Some("bubblewrap 0.6.1"))
+                .arguments(&shared)
+                .unwrap(),
+        );
+        assert!(!old.contains("--unshare-user"));
+        assert!(!old.contains("--disable-userns"));
     }
 
     #[test]
@@ -488,6 +604,50 @@ mod tests {
     }
 
     #[test]
+    fn a_grant_of_a_live_system_place_is_refused() {
+        for refused in [
+            "/proc",
+            "/proc/self",
+            "/sys/fs/cgroup",
+            "/dev",
+            "/dev/shm",
+            "/run",
+            "/run/user/1000",
+            "/var/run",
+            "/var/run/dbus",
+            "/var",
+            "/tmp",
+            "/tmp/.X11-unix",
+            "/",
+        ] {
+            let mut bad = spec("/cache/sb");
+            bad.read_grants = vec![PathBuf::from(refused)];
+            assert!(
+                matches!(
+                    backend(None).arguments(&bad),
+                    Err(SandboxError::GrantRefused { .. })
+                ),
+                "{refused}"
+            );
+        }
+        // Neighbours by name only are fine.
+        let mut fine = spec("/cache/sb");
+        fine.read_grants = vec![PathBuf::from("/opt/procedures"), PathBuf::from("/devtools")];
+        assert!(backend(None).arguments(&fine).is_ok());
+    }
+
+    #[test]
+    fn a_grant_of_a_socket_is_refused() {
+        let dir = scratch();
+        let socket = dir.path().join("agent.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let mut bad = spec("/cache/sb");
+        bad.read_grants = vec![socket];
+        let error = backend(None).arguments(&bad).unwrap_err();
+        assert!(error.to_string().contains("a socket"), "{error}");
+    }
+
+    #[test]
     fn a_run_folder_under_tmp_or_a_relative_path_is_refused() {
         assert!(backend(None).arguments(&spec("/tmp/sb")).is_err());
         assert!(backend(None).arguments(&spec("relative/sb")).is_err());
@@ -498,24 +658,62 @@ mod tests {
 
     #[test]
     fn the_command_is_the_wrapper_around_bubblewrap_and_never_the_program_itself() {
-        let command = backend(Some("bubblewrap 0.6.1")).command(&spec("/cache/sb"));
-        // The run folder does not exist, so the filter file cannot be written here.
-        assert!(command.is_err());
-        let command = backend(Some("bubblewrap 0.8.0"))
-            .command(&spec("/cache/sb"))
-            .unwrap();
-        assert_eq!(command.get_program(), "/bin/sh");
-        let args: Vec<_> = command
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(&args[0..3], ["-c", WRAPPER, "sh"]);
-        // No disk cap: no limit asked for beyond the default of zero blocks.
-        assert_eq!(args[3], "0");
-        assert_eq!(args[4], "-");
-        assert_eq!(args[5], "/usr/bin/bwrap");
-        assert!(args.ends_with(&["--".into(), "sh".into(), "-c".into(), "true".into()]));
-        assert_eq!(command.get_envs().count(), 0);
+        // The run folder does not exist, so the filter file cannot be written there.
+        if seccomp::filter().is_some() {
+            assert!(
+                backend(Some("bubblewrap 0.8.0"))
+                    .command(&spec("/nonexistent-root/sb"))
+                    .is_err()
+            );
+        }
+        let base = scratch();
+        let root = base.path().join("sb");
+        fs::create_dir_all(root.join("abc")).unwrap();
+        let root = root.to_str().unwrap().to_owned();
+        for version in ["bubblewrap 0.6.1", "bubblewrap 0.8.0"] {
+            let command = backend(Some(version)).command(&spec(&root)).unwrap();
+            assert_eq!(command.get_program(), "/bin/sh");
+            let args: Vec<_> = command
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(&args[0..3], ["-c", WRAPPER, "sh"]);
+            // No disk cap: no limit asked for beyond the default of zero blocks.
+            assert_eq!(args[3], "0");
+            assert_eq!(args[5], "/usr/bin/bwrap");
+            if seccomp::filter().is_some() {
+                // The filter on every version, as bubblewrap's first option.
+                assert!(args[4].ends_with("/abc/filter.bpf"), "{args:?}");
+                assert_eq!(args[6..8], ["--seccomp", SECCOMP_FD]);
+                assert!(Path::new(&args[4]).is_file());
+            } else {
+                assert_eq!(args[4], "-");
+            }
+            assert!(args.ends_with(&["--".into(), "sh".into(), "-c".into(), "true".into()]));
+            assert_eq!(command.get_envs().count(), 0);
+        }
+    }
+
+    #[test]
+    fn fixed_paths_are_preferred_to_path() {
+        let mut found = backend(None);
+        assert!(!found.program_is_from_path());
+        found.program = Some(PathBuf::from("/home/me/project/bin/bwrap"));
+        assert!(found.program_is_from_path());
+        assert_eq!(
+            found.program(),
+            Some(Path::new("/home/me/project/bin/bwrap"))
+        );
+        // With no search list given, a fixed path that exists wins over anything on `PATH`.
+        let discovered = Bubblewrap::discover_in(RunRoot::new(PathBuf::from("/var/empty")), None);
+        if let Some(fixed) = BWRAP_FIXED_PATHS
+            .iter()
+            .map(PathBuf::from)
+            .find(|path| path.is_file())
+        {
+            assert_eq!(discovered.program(), Some(fixed.as_path()));
+            assert!(!discovered.program_is_from_path());
+        }
     }
 
     #[test]

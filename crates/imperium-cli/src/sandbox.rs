@@ -20,7 +20,7 @@ use imperium_limits::Caps;
 use imperium_sandbox::{
     ApplyOptions, Backend, Bubblewrap, CopyOptions, EnvSpec, ExecOptions, FinishOptions, HostPaths,
     Outcome, PrepareOptions, Probe, RunRoot, SandboxSpec, build_environment, default_path_dirs,
-    execute, host_limits, sweep,
+    execute, folder_size, host_limits, sweep,
 };
 use serde::Serialize;
 
@@ -45,7 +45,9 @@ pub struct ExecArgs {
     /// must be inside it.
     #[arg(long)]
     workspace: Option<PathBuf>,
-    /// Share the host's network whole (off by default).
+    /// Share the host's network whole (off by default). With it on, the host's abstract Unix
+    /// sockets (an X11 display's, a D-Bus bus's) become reachable too, since they belong to the
+    /// network namespace rather than to a file.
     #[arg(long, value_enum, default_value = "off")]
     network: Switch,
     /// A read-only grant for a tool chain (repeatable). Floored paths are refused.
@@ -63,7 +65,11 @@ pub struct ExecArgs {
     /// Refuse a larger workspace, in MiB.
     #[arg(long, default_value_t = 2048)]
     max_copy_mb: u64,
-    /// How far the run folder may grow past the copy, in MiB.
+    /// How far the run folder may grow past its size after the copy, in MiB. One file is held to
+    /// it as it is written (`RLIMIT_FSIZE`); the folder's total is read every two seconds,
+    /// counting at least 4 KiB for each file and folder, so a command can pass it by what it
+    /// writes in between. A folder in the run the command made unreadable stops it as past the
+    /// cap.
     #[arg(long, default_value_t = 4096)]
     disk_mb: u64,
     /// Narrow the memory cap, in MiB (never raised past the user's `limits.commands`).
@@ -118,17 +124,23 @@ fn caps(memory_mb: Option<u64>, processes: Option<u32>) -> Caps {
         .and_then(|paths| {
             let config = imperium_config::load(paths, None, std::env::vars()).ok()?;
             let settings = config.settings().ok()?;
-            Some(settings.limits.effective(imperium_config::ram_for(settings.hardware.ram_mb)))
+            Some(
+                settings
+                    .limits
+                    .effective(imperium_config::ram_for(settings.hardware.ram_mb)),
+            )
         })
         .unwrap_or_else(|| {
-            imperium_config::LimitsSettings::default()
-                .effective(imperium_config::ram_for(None))
+            imperium_config::LimitsSettings::default().effective(imperium_config::ram_for(None))
         })
         .commands;
     let memory = memory_mb
         .map(|mb| mb.saturating_mul(1 << 20))
-        .map_or(effective.memory_bytes, |asked| asked.min(effective.memory_bytes));
-    let processes_now = processes.map_or(effective.processes, |asked| asked.min(effective.processes));
+        .map_or(effective.memory_bytes, |asked| {
+            asked.min(effective.memory_bytes)
+        });
+    let processes_now =
+        processes.map_or(effective.processes, |asked| asked.min(effective.processes));
     let tasks = if processes_now < effective.processes {
         // `pids.max` counts threads: sixteen to a process, as the settings' default does.
         processes_now.saturating_mul(16).min(effective.tasks)
@@ -149,11 +161,19 @@ pub fn exec(args: ExecArgs) -> anyhow::Result<i32> {
     let root = run_root()?;
     let _ = sweep(&root);
     let backend = Bubblewrap::discover(root.clone());
-    let BackendChoice::Auto | BackendChoice::Bwrap = args.backend;
+    let (BackendChoice::Auto | BackendChoice::Bwrap) = args.backend;
     if let Probe::Unavailable(reason) = backend.probe() {
         return Ok(could_not_make(format!(
             "no sandbox is available here: {reason}"
         )));
+    }
+    if backend.program_is_from_path()
+        && let Some(program) = backend.program()
+    {
+        say(format!(
+            "using bubblewrap at {}, not at a system path",
+            program.display()
+        ));
     }
 
     let cwd = std::env::current_dir().context("reading the current folder")?;
@@ -176,10 +196,11 @@ pub fn exec(args: ExecArgs) -> anyhow::Result<i32> {
 
     let run_paths = prepared.run.paths().clone();
     // The current folder, mapped to the same place in the copy.
-    let relative = match std::fs::canonicalize(&cwd)
-        .ok()
-        .and_then(|cwd| cwd.strip_prefix(&prepared.workspace).map(Path::to_path_buf).ok())
-    {
+    let relative = match std::fs::canonicalize(&cwd).ok().and_then(|cwd| {
+        cwd.strip_prefix(&prepared.workspace)
+            .map(Path::to_path_buf)
+            .ok()
+    }) {
         Some(relative) => relative,
         None => {
             return Ok(could_not_make(format!(
@@ -220,14 +241,25 @@ pub fn exec(args: ExecArgs) -> anyhow::Result<i32> {
     let launcher = std::env::current_exe()
         .ok()
         .map(|exe| (exe, vec![OsString::from("limit")]));
-    let (limits, _) = match host_limits(launcher) {
+    let (limits, notes) = match host_limits(launcher) {
         Ok(limits) => limits,
         Err(error) => return Ok(could_not_make(error)),
     };
+    for note in notes {
+        say(format!("caps: {note}"));
+    }
+    // The poll's own count of the copy, so the growth allowed is measured the way it is polled.
+    let start = folder_size(&spec.run.folder);
+    if let Some(unreadable) = &start.unreadable {
+        return Ok(could_not_make(format!(
+            "the run folder cannot be measured: {} is unreadable",
+            unreadable.display()
+        )));
+    }
     let options = ExecOptions {
         caps: caps(args.memory_mb, args.processes),
         timeout: Duration::from_secs(args.timeout_s),
-        disk_total_bytes: Some(prepared.copy.copy_bytes.saturating_add(spec.disk_cap_bytes)),
+        disk_total_bytes: Some(start.bytes.saturating_add(spec.disk_cap_bytes)),
         label: spec.program.to_string_lossy().into_owned(),
         ..ExecOptions::default()
     };
@@ -239,16 +271,30 @@ pub fn exec(args: ExecArgs) -> anyhow::Result<i32> {
         Ok(executed) => executed,
         Err(error) => return Ok(could_not_make(error)),
     };
+    if !executed.not_enforced.is_empty() {
+        say(format!(
+            "caps not enforced on this machine: {}",
+            executed.not_enforced.join(", ")
+        ));
+    }
     match &executed.outcome {
         Outcome::Exited(_) => {}
         Outcome::TimedOut => say(format!("stopped: it ran past {} s", args.timeout_s)),
         Outcome::Limited { limit, value, peak } => {
-            say(format!("stopped: the {limit} cap ({value}) was reached (peak {peak})"));
+            say(format!(
+                "stopped: the {limit} cap ({value}) was reached (peak {peak})"
+            ));
         }
-        Outcome::DiskLimit(limit) => say(format!(
-            "stopped: the run folder grew past its disk cap ({} bytes)",
-            limit.value_bytes
-        )),
+        Outcome::DiskLimit(limit) => match &limit.unreadable {
+            Some(unreadable) => say(format!(
+                "stopped: {} in the run folder cannot be read, so the disk cap cannot be held",
+                unreadable.display()
+            )),
+            None => say(format!(
+                "stopped: the run folder grew past its disk cap ({} bytes)",
+                limit.value_bytes
+            )),
+        },
     }
 
     let finished = prepared.finish(&FinishOptions {
@@ -263,12 +309,19 @@ pub fn exec(args: ExecArgs) -> anyhow::Result<i32> {
                 say(format!(
                     "{changes} changed, {} refused{}",
                     finished.extraction.refused.len(),
-                    if args.apply { "" } else { " (not applied; use --apply)" }
+                    if args.apply {
+                        ""
+                    } else {
+                        " (not applied; use --apply)"
+                    }
                 ));
             }
             if let Some(applied) = finished.applied {
                 for conflict in &applied.conflicts {
-                    say(format!("conflict, left alone: {} ({})", conflict.path, conflict.reason));
+                    say(format!(
+                        "conflict, left alone: {} ({})",
+                        conflict.path, conflict.reason
+                    ));
                 }
                 say(format!("applied {} paths", applied.applied.len()));
             }
@@ -283,6 +336,8 @@ struct Status {
     os: &'static str,
     run_root: Option<PathBuf>,
     backend: &'static str,
+    /// The bubblewrap program in use.
+    program: Option<PathBuf>,
     available: bool,
     version: Option<String>,
     reason: Option<String>,
@@ -296,7 +351,8 @@ pub fn status(json: bool) -> anyhow::Result<()> {
         .as_ref()
         .and_then(|root| sweep(root).ok())
         .map_or(0, |swept| swept.removed.len());
-    let backend = Bubblewrap::discover(root.clone().unwrap_or_else(|| RunRoot::new(PathBuf::new())));
+    let backend =
+        Bubblewrap::discover(root.clone().unwrap_or_else(|| RunRoot::new(PathBuf::new())));
     let probe = if root.is_some() {
         backend.probe()
     } else {
@@ -312,6 +368,7 @@ pub fn status(json: bool) -> anyhow::Result<()> {
         os: std::env::consts::OS,
         run_root: root.map(|root| root.path().to_path_buf()),
         backend: backend.name(),
+        program: backend.program().map(Path::to_path_buf),
         available,
         version,
         reason,
@@ -331,12 +388,19 @@ pub fn status(json: bool) -> anyhow::Result<()> {
     );
     match (&status.reason, status.available) {
         (None, true) => println!(
-            "backend: {} {}",
+            "backend: {} {} ({})",
             status.backend,
-            status.version.as_deref().unwrap_or("")
+            status.version.as_deref().unwrap_or(""),
+            status
+                .program
+                .as_ref()
+                .map_or_else(String::new, |program| program.display().to_string())
         ),
         (reason, _) => {
-            println!("backend: none ({})", reason.as_deref().unwrap_or("unavailable"));
+            println!(
+                "backend: none ({})",
+                reason.as_deref().unwrap_or("unavailable")
+            );
             if !status.available {
                 bail_hint();
             }
