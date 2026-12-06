@@ -587,10 +587,9 @@ pub(crate) fn save(
         secrets.push((reference.secret, value));
     }
     for (name, value) in secrets {
-        state
-            .secrets()
-            .store(&name, value)
-            .map_err(|error| ErrorObject::new(codes::INTERNAL_ERROR, error.to_string()))?;
+        state.secrets().store(&name, value).map_err(|error| {
+            crate::rpc::errors::secret_failure(&error, "could not store the secret")
+        })?;
     }
     let saved =
         imperium_config::save_mcp_server(state.paths(), &params.name, &server, std::env::vars())
@@ -607,6 +606,14 @@ pub(crate) fn install(
     state: &DaemonState,
     params: McpInstallParams,
 ) -> Result<McpSaveResult, ErrorObject> {
+    save(state, plan_install(state, params)?)
+}
+
+/// What `mcp.install` would save: the catalogue entry filled in, with the secrets it stores.
+pub(crate) fn plan_install(
+    state: &DaemonState,
+    params: McpInstallParams,
+) -> Result<McpSaveParams, ErrorObject> {
     let catalog = catalog(state);
     let entry = catalog
         .entries
@@ -624,15 +631,12 @@ pub(crate) fn install(
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| entry.id.clone());
     let (config, secrets) = expand(entry, &name, &params.values).map_err(invalid)?;
-    save(
-        state,
-        McpSaveParams {
-            name,
-            config,
-            secrets,
-            create: true,
-        },
-    )
+    Ok(McpSaveParams {
+        name,
+        config,
+        secrets,
+        create: true,
+    })
 }
 
 /// `mcp.set_enabled`.
@@ -689,7 +693,11 @@ pub(crate) fn remove(
             tracing::warn!(server = %params.name, %error, "could not delete a connector's sign-in");
         }
     }
-    if params.forget_secrets {
+    if params.forget_secrets && state.secrets().read_only() {
+        // Docker secrets are the stack's files, not the daemon's: the server is removed from the
+        // config and its secret files are left for the operator to remove.
+        tracing::info!(server = %params.name, "the removed server's secrets are Docker secrets and were left in place");
+    } else if params.forget_secrets {
         for reference in secrets {
             if let Err(error) = state.secrets().delete(&reference.secret) {
                 tracing::warn!(secret = %reference.secret, %error, "could not delete a connector's secret");
@@ -804,6 +812,13 @@ pub(crate) async fn login(
     state: Arc<DaemonState>,
     params: McpLoginParams,
 ) -> Result<McpLoginResult, ErrorObject> {
+    // Sign-in needs a store the daemon can write its tokens to, and a redirect a browser on this
+    // machine can reach; a server has neither.
+    if state.settings().daemon.server || state.secrets().read_only() {
+        return Err(crate::rpc::errors::unavailable_on_server(
+            imperium_protocol::jsonrpc::server_features::MCP_LOGIN,
+        ));
+    }
     let url = sign_in_url(&state, &params.name)?;
     let store: Arc<dyn CredentialStore> =
         Arc::new(crate::mcp::KeychainCredentials(Arc::clone(state.secrets())));
@@ -860,6 +875,15 @@ pub(crate) async fn logout(
         return Err(invalid(format!("{:?} is not a server name", params.name)));
     }
     let cancelled = state.connector_status().cancel_sign_in(&params.name);
+    // A read-only store never held a sign-in (`mcp.login` is refused there), so there is nothing
+    // to revoke and no delete to attempt.
+    if state.secrets().read_only() {
+        state.connector_status().forget(&params.name);
+        state.connector_status().forget_signed_in(&params.name);
+        return Ok(McpLogoutResult {
+            signed_out: cancelled,
+        });
+    }
     // The same source the sessions use, so a refresh in progress finishes before the tokens go.
     let source = state
         .connector_status()

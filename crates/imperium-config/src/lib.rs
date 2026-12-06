@@ -17,6 +17,7 @@ mod cloud_endpoint;
 mod endpoints;
 mod environment;
 mod layers;
+mod limits;
 mod local_models;
 mod marketplaces;
 mod mcp_servers;
@@ -25,6 +26,7 @@ mod permissions;
 mod registry;
 mod secret_owners;
 mod secrets;
+mod secrets_dir;
 mod secrets_file;
 mod settings;
 
@@ -43,6 +45,12 @@ pub use environment::{
 };
 pub use layers::{
     Config, ConfigError, Explained, Layer, Source, load, load_layers, replace_app_layer,
+};
+pub use limits::{
+    Cap, ClassCaps, ClassLimits, Effective, EnvironmentLimits, GroupCaps, GroupLimits, LimitMode,
+    LimitsSettings, LimitsStatus, MIN_CPU_PERCENT, MIN_MEMORY_MB, MIN_PROCESSES, McpLimits,
+    ModelLimits, NamedLimits, WatchdogLimits, physical_memory, ram_for, size as limits_size,
+    status_file as limits_status_file,
 };
 pub use local_models::{
     CACHE_TYPES, CPU_LANE_MAX_WAIT_S, CPU_LANE_SLOTS, ContextLimit, DEFAULT_SLOTS, DraftLaunch,
@@ -70,8 +78,10 @@ pub use secrets::{
     CloudSecret, CloudSecrets, KeychainSecrets, MemorySecrets, SecretError, SecretName,
     SecretStore, Unguarded, delete_secret, load_secret, store_secret,
 };
+pub use secrets_dir::{DirectorySecrets, MAX_SECRET_FILE_BYTES};
 pub use secrets_file::{
     AutoSecrets, FileSecrets, KeySource, MigrationReport, PASSPHRASE_FILE_ENV, SecretBackend,
+    directory_backend_recorded, forget_directory_backend, record_directory_backend,
 };
 pub use settings::CONTAINER_TIER_ON_SERVER;
 pub use settings::{
@@ -91,4 +101,5 @@ pub use settings::{
     WorkspacesSettings, WritePolicy, default_workspaces_root, is_local_endpoint, moves_listener,
     same_marketplace_source,
 };
+pub use settings::{GITHUB_TOKEN_SECRET, GithubTokenSource, SecretsSettings, SecretsStore};
 pub use settings::{SuggestionCandidate, default_suggestions, is_local_spec};

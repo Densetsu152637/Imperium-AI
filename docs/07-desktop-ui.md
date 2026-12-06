@@ -1606,10 +1606,10 @@ in a terminal, and `imperium pr automerge status|off SESSION` shows or turns off
   title, `owner/repo#12`, an *Open* button and a *Details* disclosure; then one line of facts, each
   with words as well as colour: the checks (a `ToolState` icon for running, passed or failed, and
   `N failing`, `N running`, `All N passing` or `No checks`), the review decision, conflicts and
-  GitHub's merge state (*In the merge queue*, *Behind its base branch*, and so on). Failing checks
+  GitHub's merge state (a mergeability GitHub has not worked out yet keeps what the card showed for a poll or two instead of flapping) (*In the merge queue*, *Behind its base branch*, and so on). Failing checks
   are listed under it (five, then *and N more*). A merged or closed pull request keeps only its
   checks line.
-- **Details:** the branches, the *Fix CI and review comments* and *Auto-merge* switches, the merge
+- **Details:** the branches, the *Fix CI, review comments and conflicts* and *Auto-merge* switches, the merge
   method picker and *Stop following this pull request* (`pull_requests.unbind`; while auto-merge is on the button reads *Stop following and turn auto-merge off*, because unbinding turns it off first and, if GitHub refuses, keeps the binding and says why). The auto-fix
   switch is an ordinary `pull_requests.set_monitor` call: it can be turned on while the pull
   request is open (the daemon refuses a pull request the signed-in account did not open and says

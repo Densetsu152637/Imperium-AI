@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use imperium_config::{AutoSecrets, Paths, SecretBackend, SecretStore};
+use imperium_config::{
+    AutoSecrets, DirectorySecrets, Paths, SecretBackend, SecretStore, SecretsStore, Settings,
+};
 use imperium_core::{AccessToken, DaemonState, EndpointFile};
 use imperium_protocol::PROTOCOL_VERSION;
 use imperium_protocol::discovery::DaemonEndpoint;
@@ -29,6 +31,7 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     imperium_core::run_pty_supervisor_if_asked();
+    imperium_core::run_limit_if_asked();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_env("IMPERIUM_LOG").unwrap_or_else(|_| EnvFilter::new("info")),
@@ -68,9 +71,16 @@ async fn run() -> anyhow::Result<()> {
     // Before anything is written: a SIGTERM (`docker stop`) that arrives while the daemon starts
     // is held until the shutdown path below can run.
     let mut terminate = Terminate::listen()?;
+    // Where the units will live (a delegated cgroup on Linux), decided before the lock so a
+    // daemon that fails here has published nothing. A daemon started on demand ignores
+    // `IMPERIUM_CGROUP_ROOT`.
+    let limits_outcome = imperium_core::limits::bootstrap(idle_grace.is_some());
     std::fs::create_dir_all(paths.data_dir())
         .with_context(|| format!("could not create {}", paths.data_dir().display()))?;
     let _lock = acquire_single_instance_lock(&paths)?;
+    if let Some(limits) = imperium_core::limits::LimitsState::start(&paths, limits_outcome) {
+        imperium_core::limits::install(limits);
+    }
     end_children_with_daemon();
     // Code mode's Windows labels are set only when code mode is enabled
     // (`imperium_core::code_mode::enable`), not on every start.
@@ -118,22 +128,7 @@ async fn run() -> anyhow::Result<()> {
 
     let (stop, _) = watch::channel(false);
     let local = imperium_core::LocalRuntime::start(&paths, &settings);
-    let auto_secrets =
-        AutoSecrets::open_daemon(&paths).context("could not open the secret store")?;
-    match auto_secrets.backend() {
-        SecretBackend::Keychain => match auto_secrets.migrate() {
-            Ok(report) if report.moved > 0 => tracing::info!(
-                moved = report.moved,
-                "moved secrets from the encrypted file into the OS keychain"
-            ),
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(%error, "could not move the encrypted secret file into the keychain")
-            }
-        },
-        SecretBackend::EncryptedFile => tracing::warn!("{}", auto_secrets.fallback_warning()),
-    }
-    let secrets: Arc<dyn SecretStore> = Arc::new(auto_secrets);
+    let secrets = open_secret_store(&paths, &settings)?;
     let daemon = DaemonState::with_secrets(paths.clone(), settings, local, secrets);
     daemon.remember_config(&config);
     daemon.start_pets();
@@ -176,7 +171,10 @@ async fn run() -> anyhow::Result<()> {
     daemon.start_scheduler();
     daemon.start_cloud();
     // Pull-request data over the API with `gh`'s token; failed-check logs still through `gh`.
-    match imperium_core::daemon_github() {
+    match imperium_core::daemon_github(
+        daemon.settings().github.token_source,
+        Arc::clone(daemon.secrets()),
+    ) {
         Ok(github) => daemon.start_autofix(std::sync::Arc::new(github)),
         Err(error) => tracing::warn!(%error, "GitHub auto-fix did not start"),
     }
@@ -272,6 +270,41 @@ impl Terminate {
 }
 
 /// Resolves when the daemon is told to stop (or its sender is gone, which means the same).
+/// The store the daemon keeps secrets in: the read-only folder of Docker secrets with
+/// `secrets.store = "directory"` (recorded in the data folder for `imperium secret` to follow,
+/// and never written), else the OS keychain or, where there is none, the encrypted file.
+fn open_secret_store(paths: &Paths, settings: &Settings) -> anyhow::Result<Arc<dyn SecretStore>> {
+    if settings.secrets.store == SecretsStore::Directory {
+        let directory = &settings.secrets.directory;
+        if let Err(error) = imperium_config::record_directory_backend(paths) {
+            tracing::warn!(%error, "could not record which secret store the daemon uses; `imperium secret` will read the configuration instead");
+        }
+        if directory.is_dir() {
+            tracing::info!(directory = %directory.display(), "secrets are read from a folder of read-only files; the daemon never writes them");
+        } else {
+            tracing::warn!(directory = %directory.display(), "the secrets folder does not exist, so no secret is stored");
+        }
+        return Ok(Arc::new(DirectorySecrets::new(directory.clone())));
+    }
+    imperium_config::forget_directory_backend(paths);
+    let auto_secrets =
+        AutoSecrets::open_daemon(paths).context("could not open the secret store")?;
+    match auto_secrets.backend() {
+        SecretBackend::Keychain => match auto_secrets.migrate() {
+            Ok(report) if report.moved > 0 => tracing::info!(
+                moved = report.moved,
+                "moved secrets from the encrypted file into the OS keychain"
+            ),
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "could not move the encrypted secret file into the keychain")
+            }
+        },
+        SecretBackend::EncryptedFile => tracing::warn!("{}", auto_secrets.fallback_warning()),
+    }
+    Ok(Arc::new(auto_secrets))
+}
+
 async fn wait_for_stop(mut signal: watch::Receiver<bool>) {
     let _ = signal.wait_for(|stopping| *stopping).await;
 }

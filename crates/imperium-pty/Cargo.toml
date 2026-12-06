@@ -31,7 +31,7 @@ signal-hook = "0.4.6"
 dirs-sys = "0.5.0"
 windows-sys = { version = "0.61.2", features = ["Win32_UI_Shell"] }
 # The terminal's processes run in a Job Object that kills every process in it when closed.
-win32job = "2.0.3"
+win32job = "2.1.0"
 
 [features]
 # Fault injection for the supervisor's tests (a delayed handover of the terminal, a missing
