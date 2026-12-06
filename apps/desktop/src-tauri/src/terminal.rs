@@ -558,7 +558,8 @@ impl Relay {
         }
         if let Some(variable) = &self.0.inspector {
             return Err(format!(
-                "{variable} is set in this app's environment, which lets another process drive                  the window that types into terminals: start Imperium without it. Terminals are off."
+                "{variable} is set in this app's environment, which lets another process drive \
+                 the window that types into terminals: start Imperium without it. Terminals are off."
             ));
         }
         self.0.refusal()?;
@@ -1512,6 +1513,7 @@ mod tests {
                 .gate("main", Some(&page()), &none(), &guard, URL)
                 .unwrap_err();
             assert!(error.contains(variable), "{variable}: {error}");
+            assert!(!error.contains("  "), "{error}");
         }
         let fine = Relay::with_environment(
             Arc::new(fake()),
