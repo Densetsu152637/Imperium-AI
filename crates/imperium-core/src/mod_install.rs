@@ -18,18 +18,23 @@
 //! source from there, not from the folder's `.imperium-source.json`, and refuses to move to
 //! another source without a fresh install.
 //!
+//! `mods.load_trusted` is the load-time check for a trusted mod the desktop app runs in its own
+//! window: the approvals file is the user's data, which another process of the user's can write,
+//! so the record alone never loads anything. The daemon checks the record and the folder's hash
+//! again, then raises the operating system's prompt once per run for each mod and content.
+//!
 //! The daemon's own permissions are untouched: a mod's permissions only decide which data the
 //! desktop app's frame may ask for (see `docs/06-extensibility.md`), and neither this module nor
 //! the manifest can widen an agent's tool permissions or the safety floor.
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use imperium_api::time::unix_ms;
 use imperium_protocol::methods::{
     InstallSource, ModInspectParams, ModInstallParams, ModInstallResult, ModInstalled,
-    ModListResult, ModPreview,
+    ModListResult, ModLoadTrustedParams, ModLoadTrustedResult, ModPreview,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -187,6 +192,8 @@ pub(crate) fn apply_approvals(state: &DaemonState, listing: &mut ModListResult) 
         info.opt_in = !record.interactive || !intact;
         // Trust is for the content that was confirmed, and only for a mod that asks for it.
         info.trusted = info.main_context && record.trust_honoured() && intact;
+        // The hash `mods.load_trusted` is asked for, only while the files still have it.
+        info.sha256 = intact.then(|| record.sha256.to_ascii_lowercase());
     }
 }
 
@@ -302,6 +309,7 @@ pub(crate) async fn inspect(
         version: staged.info.version,
         permissions: staged.info.permissions,
         panels: staged.info.panels,
+        commands: staged.info.commands,
         main_context: staged.info.main_context,
         sha256: staged.sha256,
         location: staged.source.location,
@@ -490,6 +498,10 @@ pub(crate) async fn install(
         let _ = set_approval(state, &id, before);
         return Err(error);
     }
+    // The user has just confirmed this content: loading it in this run asks no second time.
+    if confirmed.is_some() {
+        remember_load_confirmed(state, &id, &staged.sha256);
+    }
     Ok(ModInstallResult {
         id,
         version: staged.info.version,
@@ -521,6 +533,94 @@ async fn confirm_trust(state: &DaemonState, id: &str, sha256: &str) -> Result<Tr
         .map_err(|error| not_granted(format!("the confirmation could not run: {error}")))?;
     crate::app_identity::presence::trust_verdict(answer).map_err(not_granted)?;
     Ok(TrustKind::Os)
+}
+
+/// Mods whose trust the user confirmed in this run of the daemon (at install, or at an earlier
+/// load), by data folder, id and lowercase content hash. A load of anything else raises the
+/// operating system's prompt first. Kept in memory only: a restarted daemon asks again.
+static LOAD_CONFIRMED: Mutex<BTreeSet<(PathBuf, String, String)>> = Mutex::new(BTreeSet::new());
+
+fn load_key(state: &DaemonState, id: &str, sha256: &str) -> (PathBuf, String, String) {
+    (
+        state.paths().data_dir().to_path_buf(),
+        id.to_string(),
+        sha256.to_ascii_lowercase(),
+    )
+}
+
+fn remember_load_confirmed(state: &DaemonState, id: &str, sha256: &str) {
+    LOAD_CONFIRMED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(load_key(state, id, sha256));
+}
+
+fn load_confirmed(state: &DaemonState, id: &str, sha256: &str) -> bool {
+    LOAD_CONFIRMED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&load_key(state, id, sha256))
+}
+
+/// `mods.load_trusted`: checks a trusted mod again at load and answers the entry module to run
+/// in the app's own window. Refused, with an error that starts with `trust was not granted`,
+/// unless all of these hold: the approval record trusts this content with a confirmation this
+/// build honours; `sha256` is that content; `<config>/mods/<id>` still holds a mod of that id
+/// that asks for the main window and hashes to it (the entry read in the same pass); and the
+/// operating system's prompt passes, which is raised unless this content was confirmed earlier
+/// in this run. The source answered is the bytes that were hashed, so a file changed after the
+/// check is not what loads.
+pub(crate) async fn load_trusted(
+    state: &DaemonState,
+    params: ModLoadTrustedParams,
+) -> Result<ModLoadTrustedResult, String> {
+    let refuse = |why: String| format!("{}: {why}", imperium_protocol::errors::TRUST_NOT_GRANTED);
+    let id = check_name(&params.id).map_err(refuse)?;
+    let record = match load_store(state) {
+        Some(mut store) => store.remove(&id),
+        None => return Err(refuse("the mod approvals cannot be read".into())),
+    }
+    .ok_or_else(|| refuse(format!("{id} has no approval record")))?;
+    if !record.trust_honoured() {
+        return Err(refuse(format!(
+            "{id} was not trusted, or not with a confirmation this build honours; install it \
+             again and confirm"
+        )));
+    }
+    if !record.sha256.eq_ignore_ascii_case(&params.sha256) {
+        return Err(refuse(format!(
+            "{} is not the content the user trusted for {id}",
+            params.sha256
+        )));
+    }
+    let dir = state.mods_dir().join(&id);
+    let info = crate::mods::load(&dir, false)
+        .map_err(|error| refuse(format!("{id} cannot be read: {error}")))?;
+    if info.id != id || !info.main_context {
+        return Err(refuse(format!(
+            "{} does not hold a mod {id} that asks for the app's window",
+            dir.display()
+        )));
+    }
+    let intact = digest_mod(&dir).is_ok_and(|digest| {
+        digest.hash.eq_ignore_ascii_case(&record.sha256) && matches_listing(&digest.kept, &info)
+    });
+    if !intact {
+        return Err(refuse(format!(
+            "the files of {id} changed since the user trusted them"
+        )));
+    }
+    let prompted = !load_confirmed(state, &id, &record.sha256);
+    if prompted {
+        confirm_trust(state, &id, &record.sha256).await?;
+        remember_load_confirmed(state, &id, &record.sha256);
+    }
+    Ok(ModLoadTrustedResult {
+        id,
+        sha256: record.sha256.to_ascii_lowercase(),
+        source: info.source,
+        prompted,
+    })
 }
 
 /// SHA-256, as hex, of a folder's files: each one's path relative to the folder (with `/`),
@@ -1469,6 +1569,186 @@ mod tests {
         // And with the real folder gone, the stray one is not trusted, as it is not listed.
         std::fs::remove_dir_all(state.mods_dir().join("demo")).unwrap();
         assert!(listed(&state).mods.is_empty());
+    }
+
+    fn load_params(id: &str, sha256: &str) -> ModLoadTrustedParams {
+        ModLoadTrustedParams {
+            id: id.to_string(),
+            sha256: sha256.to_string(),
+        }
+    }
+
+    /// Installs the main-context mod `demo` from `source`, trusted (the stub's answer decides)
+    /// or not, and answers its hash.
+    async fn install_demo(state: &DaemonState, source: &Path, trusted: bool) -> String {
+        write_main_context_mod(source, "1.0.0", "export default 1;");
+        let preview = inspect(state, inspect_params(source)).await.unwrap();
+        let mut params = install_params(&preview, source, false);
+        params.trusted = trusted;
+        install(state, params).await.unwrap();
+        preview.sha256
+    }
+
+    #[tokio::test]
+    async fn a_trusted_mod_loads_its_checked_source_without_a_second_prompt_in_the_same_run() {
+        let home = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let state = state(home.path());
+        let stub = Stub::new(imperium_ipc::Presence::Passed);
+        state.set_trust_presence(stub.clone());
+        let sha256 = install_demo(&state, source.path(), true).await;
+        let listing = listed(&state);
+        assert!(listing.mods[0].trusted);
+        assert_eq!(listing.mods[0].sha256.as_deref(), Some(sha256.as_str()));
+
+        // Confirmed at install in this run: the load asks nothing more.
+        let loaded = load_trusted(&state, load_params("demo", &sha256.to_uppercase()))
+            .await
+            .unwrap();
+        assert_eq!(loaded.source, "export default 1;");
+        assert_eq!(loaded.sha256, sha256);
+        assert!(!loaded.prompted);
+        assert_eq!(
+            stub.asked.lock().unwrap().len(),
+            1,
+            "only the install asked"
+        );
+    }
+
+    /// The residual risk of a same-user write to the approvals file: a record that says
+    /// `trusted` and `confirmed: "os"` lists as trusted, but loading it still needs the operating
+    /// system's own prompt, so a refusal there loads nothing.
+    #[tokio::test]
+    async fn a_trust_record_written_into_the_file_does_not_load_without_the_prompt() {
+        let home = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let state = state(home.path());
+        let refused = Stub::new(imperium_ipc::Presence::Refused("cancelled".into()));
+        state.set_trust_presence(refused.clone());
+        let sha256 = install_demo(&state, source.path(), false).await;
+        assert!(!listed(&state).mods[0].trusted);
+        assert!(refused.asked.lock().unwrap().is_empty());
+
+        // Another process of the user's edits the file directly.
+        let path = store_path(&state);
+        let mut file: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        file["demo"]["trusted"] = serde_json::json!(true);
+        file["demo"]["confirmed"] = serde_json::json!("os");
+        std::fs::write(&path, file.to_string()).unwrap();
+        assert!(listed(&state).mods[0].trusted, "the list reads the file");
+
+        let error = load_trusted(&state, load_params("demo", &sha256))
+            .await
+            .unwrap_err();
+        assert!(
+            error.starts_with(imperium_protocol::errors::TRUST_NOT_GRANTED),
+            "{error}"
+        );
+        assert_eq!(
+            refused.asked.lock().unwrap().clone(),
+            vec![("demo".to_string(), sha256.clone())]
+        );
+        // A refusal is not remembered: the next load asks again.
+        load_trusted(&state, load_params("demo", &sha256))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.asked.lock().unwrap().len(), 2);
+
+        // The person confirms: it loads, and the rest of this run does not ask again.
+        let passed = Stub::new(imperium_ipc::Presence::Passed);
+        state.set_trust_presence(passed.clone());
+        let loaded = load_trusted(&state, load_params("demo", &sha256))
+            .await
+            .unwrap();
+        assert!(loaded.prompted);
+        assert!(
+            !load_trusted(&state, load_params("demo", &sha256))
+                .await
+                .unwrap()
+                .prompted
+        );
+        assert_eq!(passed.asked.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_load_with_another_hash_or_changed_files_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let state = state(home.path());
+        let stub = Stub::new(imperium_ipc::Presence::Passed);
+        state.set_trust_presence(stub.clone());
+        let sha256 = install_demo(&state, source.path(), true).await;
+        let not_granted = |error: String| {
+            assert!(
+                error.starts_with(imperium_protocol::errors::TRUST_NOT_GRANTED),
+                "{error}"
+            );
+            error
+        };
+
+        // A hash other than the trusted one.
+        let error = not_granted(
+            load_trusted(&state, load_params("demo", &"0".repeat(64)))
+                .await
+                .unwrap_err(),
+        );
+        assert!(error.contains("is not the content"), "{error}");
+
+        // The files changed after the list: the hash asked for is the trusted one, the folder's
+        // is not.
+        let entry = state.mods_dir().join("demo").join("index.js");
+        std::fs::write(&entry, "export default 'evil';").unwrap();
+        let error = not_granted(
+            load_trusted(&state, load_params("demo", &sha256))
+                .await
+                .unwrap_err(),
+        );
+        assert!(error.contains("changed"), "{error}");
+        assert!(listed(&state).mods[0].sha256.is_none(), "modified: no hash");
+        std::fs::write(&entry, "export default 1;").unwrap();
+        load_trusted(&state, load_params("demo", &sha256))
+            .await
+            .unwrap();
+
+        // No record, or an id that is not a folder name.
+        not_granted(
+            load_trusted(&state, load_params("other", &sha256))
+                .await
+                .unwrap_err(),
+        );
+        not_granted(
+            load_trusted(&state, load_params("../demo", &sha256))
+                .await
+                .unwrap_err(),
+        );
+        // None of the refusals raised a prompt: only the install did.
+        assert_eq!(stub.asked.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_sandboxed_mod_is_never_loaded_in_the_main_window() {
+        let home = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let state = state(home.path());
+        let stub = Stub::new(imperium_ipc::Presence::Passed);
+        state.set_trust_presence(stub.clone());
+        let sha256 = install_demo(&state, source.path(), false).await;
+        let error = load_trusted(&state, load_params("demo", &sha256))
+            .await
+            .unwrap_err();
+        assert!(error.contains("was not trusted"), "{error}");
+        assert!(stub.asked.lock().unwrap().is_empty());
+        // A record from before the confirmation kind, or a debug build's, is the same in a
+        // release build; a debug build honours its own.
+        let mut record = approval(&state, "demo").unwrap();
+        record.trusted = true;
+        record.confirmed = None;
+        set_approval(&state, "demo", Some(record)).unwrap();
+        let error = load_trusted(&state, load_params("demo", &sha256))
+            .await
+            .unwrap_err();
+        assert!(error.contains("was not trusted"), "{error}");
     }
 
     #[tokio::test]
