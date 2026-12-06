@@ -2182,7 +2182,7 @@ async fn ratio_consul_reviews_the_h2_plan_headless() {
     let daemon = Daemon::start(RATIO_ON).await;
     let (url, seen) = endpoint_with(|_, body| consul_reply(body)).await;
     let workspace = tempfile::tempdir().unwrap();
-    let task = harnesses_dir().join("consul.fixtures/h2-plan.json");
+    let task = harnesses_dir().join("consul/fixtures/h2-plan.json");
     let outcome = daemon
         .run(&run_args(
             &task.display().to_string(),
