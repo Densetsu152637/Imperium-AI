@@ -1265,7 +1265,12 @@ and what it writes and makes belongs to that frame.
   conversation stays labelled (kept across restarts by those events), the next turn's
   conversation starts labelled, and a turn on a hosted model is refused while it is. No hosted
   model summarises it (compaction fails instead) and no task delegated from it (a subagent, a
-  chunk, an escalation retry) runs on a hosted model: a subagent inherits the label.
+  chunk, an escalation retry) runs on a hosted model: a subagent inherits the label. Nor does
+  any other path give a hosted model its text: the auto-mode permission classifier (the user is
+  asked instead), a steered or queued message to a subagent, a question to a knowledge agent, an
+  MCP server's sampling request, the session's generated title, and session search (from the
+  first labelled event on, the session's chunks are indexed by keyword only and never embedded,
+  and a query its agents write is never embedded).
 - **`model.chat`.** Sends the engine's system prompt for the conversation and its messages, streams
   the reply text of the main conversation to the client as `text_delta`, and adds the reply to
   the conversation when it is handed to the program. A call that is cut (cancelled, dropped, past

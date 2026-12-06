@@ -188,6 +188,10 @@ struct State {
     /// Chunks before this one have been embedded (or skipped as not embedded).
     #[serde(default)]
     embedded_upto: usize,
+    /// The first chunk at or after the session's first labelled (secret) conversation: it and
+    /// every later chunk are indexed by keyword only, never sent to the embedding model.
+    #[serde(default)]
+    labelled_from: Option<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -207,6 +211,8 @@ struct Indexed {
     dims: usize,
     vectors: Vec<(u32, Vec<f32>)>,
     embedded_upto: usize,
+    /// See [`State::labelled_from`].
+    labelled_from: Option<usize>,
 }
 
 impl Indexed {
@@ -236,6 +242,7 @@ impl Indexed {
             dims: self.dims,
             vectors: self.vectors.len(),
             embedded_upto: self.embedded_upto,
+            labelled_from: self.labelled_from,
         }
     }
 
@@ -306,11 +313,22 @@ fn cut(mut text: String, max: usize) -> String {
 struct Chunker {
     open: Option<Chunk>,
     out: Vec<Chunk>,
+    /// Where (in `out`, counting the open reply) the root's first `conversation_labelled`
+    /// event fell.
+    labelled_at: Option<usize>,
 }
 
 impl Chunker {
     fn take(&mut self, index: u32, at_ms: Option<u64>, event: AgentEvent) {
         let root = event.agent_id == ROOT_AGENT;
+        if let SessionEvent::ConversationLabelled { .. } = &event.event {
+            // From here on the session holds secret data: the reply being written (which then
+            // closes at `out.len()`) and everything after it is never embedded.
+            if root && self.labelled_at.is_none() {
+                self.labelled_at = Some(self.out.len());
+            }
+            return;
+        }
         if let SessionEvent::TextDelta { text } = &event.event {
             // Subagents' text is summed up by their reports.
             if !root {
@@ -442,6 +460,7 @@ impl SessionIndex {
             offset: state.offset,
             events: state.events,
             open: state.open,
+            labelled_from: state.labelled_from,
             ..Indexed::default()
         };
         for line in text.lines() {
@@ -555,6 +574,7 @@ impl SessionIndex {
         let mut chunker = Chunker {
             open,
             out: Vec::new(),
+            labelled_at: None,
         };
         for line in String::from_utf8_lossy(&bytes).lines() {
             if let Some((at_ms, event)) = parse_line(line) {
@@ -580,6 +600,11 @@ impl SessionIndex {
         } else if indexed.offset != offset {
             // Another pass got here first.
             return Ok(Progress::default());
+        }
+        if indexed.labelled_from.is_none()
+            && let Some(at) = chunker.labelled_at
+        {
+            indexed.labelled_from = Some(indexed.chunks.len() + at);
         }
         let added = chunker.out.len();
         if added > 0 {
@@ -634,7 +659,8 @@ impl SessionIndex {
                 let mut scanned = indexed.embedded_upto;
                 while scanned < indexed.chunks.len() && items.len() < batch {
                     let chunk = &indexed.chunks[scanned];
-                    if chunk.kind.embedded() {
+                    let secret = indexed.labelled_from.is_some_and(|from| scanned >= from);
+                    if chunk.kind.embedded() && !secret {
                         items.push((
                             id.clone(),
                             u32::try_from(scanned).unwrap_or(u32::MAX),

@@ -807,6 +807,7 @@ impl DaemonState {
                 daemon: self.me.clone(),
                 catalog: catalog.clone(),
                 subagents: list_models == imperium_config::ListModelsScope::All,
+                session_id: id.clone(),
             }));
         }
         // Every session may change the app config through the daemon, wherever it runs; the

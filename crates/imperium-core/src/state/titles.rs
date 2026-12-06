@@ -207,6 +207,11 @@ async fn generate(
     let session = state.session(session_id)?;
     let model = state.title_model(&session)?;
     drop(session);
+    // A first exchange that read labelled (secret) data is not sent to a hosted model; the
+    // title is then the first message's words.
+    if !model.local && state.session_labelled(session_id) {
+        return None;
+    }
     let exchange = format!(
         "User: {}\n\nAssistant: {}",
         cut(message, EXCHANGE_CHARS),

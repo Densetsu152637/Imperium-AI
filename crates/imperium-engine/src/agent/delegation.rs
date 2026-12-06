@@ -958,6 +958,19 @@ impl Agent {
                 args.agent_id
             ));
         }
+        // A message written from a labelled conversation never reaches a hosted model.
+        if self.labelled != 0
+            && self
+                .shared
+                .agents
+                .model(&args.agent_id)
+                .is_none_or(|model| !model.local)
+        {
+            return Err(format!(
+                "this conversation holds labelled (secret) data and {} runs on a hosted model, so the message was not sent",
+                args.agent_id
+            ));
+        }
         let id = self.shared.inboxes.next_id();
         let message = self
             .shared
