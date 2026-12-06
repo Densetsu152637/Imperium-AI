@@ -17,6 +17,7 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::browser::{PortGrant, PreviewPorts};
 use imperium_api::{
     ToolCheck, ToolContext, ToolEvent, ToolFuture, ToolProvider, ToolSpec, parse_arguments,
 };
@@ -64,6 +65,9 @@ struct Running {
     server: Option<(String, u16)>,
     /// The command that started it, shown with the page.
     command: Option<String>,
+    /// Lets the session's browser reach the server's port; ends with the preview, whether it is
+    /// closed, replaced, or dropped with the session's tools.
+    _grant: Option<PortGrant>,
 }
 
 /// The session's preview tools.
@@ -71,6 +75,8 @@ struct Running {
 pub struct PreviewTools {
     workspace: Workspace,
     current: Mutex<Option<Running>>,
+    /// The loopback ports the browser may reach, when the session has a browser.
+    ports: Option<PreviewPorts>,
 }
 
 #[derive(Deserialize)]
@@ -88,7 +94,17 @@ impl PreviewTools {
         PreviewTools {
             workspace,
             current: Mutex::default(),
+            ports: None,
         }
+    }
+
+    /// The preview's own server port is granted to the browser while the preview runs (the
+    /// proxy refuses every other loopback port). Scoped to the service `ports` belong to, not
+    /// to this session alone.
+    #[must_use]
+    pub fn with_ports(mut self, ports: PreviewPorts) -> Self {
+        self.ports = Some(ports);
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<Running>> {
@@ -219,10 +235,17 @@ impl PreviewTools {
             },
         };
         let new_id = server.as_ref().map(|(id, _)| id.clone());
+        // Granted before the previous preview's grant ends, so a kept server is never closed to
+        // the browser in between.
+        let grant = match (&self.ports, &server) {
+            (Some(ports), Some((_, port))) => Some(ports.grant(*port)),
+            _ => None,
+        };
         let previous = self.lock().replace(Running {
             url: url.clone(),
             server,
             command: shown_command.clone(),
+            _grant: grant,
         });
         if let Some(Running {
             server: Some((id, _)),
@@ -643,6 +666,32 @@ mod tests {
                 .unwrap()
                 .ask
         );
+    }
+
+    #[tokio::test]
+    async fn the_servers_port_is_open_to_the_browser_only_while_the_preview_runs() {
+        let (dir, tools, port, command) = served();
+        let ports = PreviewPorts::default();
+        let tools = tools.with_ports(ports.clone());
+        let (port, result, _) = open_served(dir.path(), &tools, &command, port).await;
+        result.unwrap();
+        assert!(ports.contains(port), "the preview's port is granted");
+        assert!(!ports.contains(port ^ 1), "no other port is");
+        // The same server shown again keeps the grant.
+        let own = format!("http://localhost:{port}/other");
+        open(&tools, json!({"url": own})).await.0.unwrap();
+        assert!(ports.contains(port));
+        assert!(tools.close().await);
+        assert!(!ports.contains(port), "the grant ended with the preview");
+
+        // A preview dropped with the session's tools ends its grant too.
+        let (dir, tools, port, command) = served();
+        let tools = tools.with_ports(ports.clone());
+        let (port, result, _) = open_served(dir.path(), &tools, &command, port).await;
+        result.unwrap();
+        assert!(ports.contains(port));
+        drop(tools);
+        assert!(!ports.contains(port));
     }
 
     #[tokio::test]

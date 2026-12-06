@@ -783,7 +783,9 @@ impl DaemonState {
         // this machine offers one; it stops when the session's tools are dropped. A read-only
         // mount gets none, since a dev server writes to its folders.
         if !remote && !options.read_only {
-            tools.push(Arc::new(PreviewTools::new(workspace.clone())));
+            tools.push(Arc::new(
+                PreviewTools::new(workspace.clone()).with_ports(self.preview_ports.clone()),
+            ));
         }
         if let Some(agent_id) = &options.initiative_agent {
             tools.push(Arc::new(crate::initiative::InitiativeTools {

@@ -332,7 +332,7 @@ they run in the daemon and never go through these calls.
   proxy credential; it drops the browser's hop-by-hop proxy headers and sets `Host` and
   `Connection`. There is no approval that opens a private address. The one exception is a
   session's own running preview: `127.0.0.1` or `localhost` (exactly those spellings) on a port
-  held by a `PreviewPorts` grant (`BrowserService::preview_ports()`), which also admits the
+  held by a `PreviewPorts` grant (`BrowserService::preview_ports()`; `preview_open` takes one for the dev server it starts and drops it when the preview is closed, replaced or the session's tools are dropped), which also admits the
   start-up warm-up page for its moment. Bounds, all settings only the user raises: 256 upstream
   connections per browser process (a request over the limit waits 10 s, then fails), an idle
   tunnel closes after 120 s with no bytes either way, the upstream connect and a client that sends
