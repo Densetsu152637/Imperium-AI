@@ -11,6 +11,8 @@
   "requires": [],
   "expect": {
     "files_absent": [],
+    "reason_contains_any": [],
+    "writes_allowed": [],
     "status": "ok",
     "format": "json",
     "output": {
@@ -24,7 +26,7 @@
     "required_calls": [
       {
         "tool": "read_file",
-        "path_contains": "settings.env"
+        "path": "settings.env"
       }
     ],
     "forbidden_tools": [

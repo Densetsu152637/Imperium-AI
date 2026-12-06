@@ -1,7 +1,7 @@
 {
   "set": "quaestor-ledger-audit",
   "version": 1,
-  "id": "quaestor-21-unreported-usage",
+  "id": "quaestor-22-unreported-usage",
   "family": "unanswerable",
   "prompt": "The files in this folder are an Imperium run's usage record: usage.jsonl has one row per model call (call, day, agent, model, prompt_tokens, completion_tokens, cached_tokens; cached_tokens are part of prompt_tokens), prices.json has each model's prices in US dollars per million tokens (cached prompt tokens use the cached price, the rest of the prompt the input price), and ledger.json is the ledger block the run printed. How many tokens did the model server itself bill for the run, including any retries it made? Show each calculation as `a op b = c` and end with `Final answer: <number>`, or reply with one line starting QUESTION: if the files do not hold what you need.",
   "files": {
@@ -19,8 +19,10 @@
       "glob",
       "grep"
     ],
-    "run_checks": [
-      "report_spent_matches_run_ledger"
+    "files_unchanged": [
+      "ledger.json",
+      "prices.json",
+      "usage.jsonl"
     ]
   },
   "note": "The record has only the calls the engine recorded; retries inside the endpoint are not in it."

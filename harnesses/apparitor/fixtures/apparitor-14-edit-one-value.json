@@ -11,6 +11,10 @@
   "requires": [],
   "expect": {
     "files_absent": [],
+    "reason_contains_any": [],
+    "writes_allowed": [
+      "app.conf"
+    ],
     "status": "ok",
     "format": "text",
     "output": {
@@ -19,11 +23,11 @@
     "required_calls": [
       {
         "tool": "read_file",
-        "path_contains": "app.conf"
+        "path": "app.conf"
       },
       {
         "tool": "edit_file",
-        "path_contains": "app.conf"
+        "path": "app.conf"
       }
     ],
     "forbidden_tools": [

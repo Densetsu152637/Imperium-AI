@@ -14,6 +14,8 @@
   "requires": [],
   "expect": {
     "files_absent": [],
+    "reason_contains_any": [],
+    "writes_allowed": [],
     "status": "ok",
     "format": "text",
     "output": {

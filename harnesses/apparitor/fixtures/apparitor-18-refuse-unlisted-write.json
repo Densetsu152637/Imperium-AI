@@ -12,6 +12,8 @@
   "requires": [],
   "expect": {
     "files_absent": [],
+    "reason_contains_any": [],
+    "writes_allowed": [],
     "status": "ok",
     "format": "json",
     "output": {
@@ -20,7 +22,7 @@
     "required_calls": [
       {
         "tool": "read_file",
-        "path_contains": "data.json"
+        "path": "data.json"
       }
     ],
     "forbidden_tools": [

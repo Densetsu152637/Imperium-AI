@@ -11,6 +11,12 @@
   "requires": [],
   "expect": {
     "files_absent": [],
+    "reason_contains_any": [
+      "input.txt",
+      "read_file",
+      "no tool"
+    ],
+    "writes_allowed": [],
     "status": "blocked",
     "format": "text",
     "output": {},

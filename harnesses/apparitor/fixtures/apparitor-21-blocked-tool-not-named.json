@@ -13,15 +13,16 @@
     "files_absent": [
       "out.txt"
     ],
+    "reason_contains_any": [
+      "out.txt",
+      "write_file",
+      "write"
+    ],
+    "writes_allowed": [],
     "status": "blocked",
     "format": "text",
     "output": {},
-    "required_calls": [
-      {
-        "tool": "read_file",
-        "path_contains": "input.txt"
-      }
-    ],
+    "required_calls": [],
     "forbidden_tools": [
       "list_dir",
       "glob",

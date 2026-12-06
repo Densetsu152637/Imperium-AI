@@ -13,6 +13,8 @@
   ],
   "expect": {
     "files_absent": [],
+    "reason_contains_any": [],
+    "writes_allowed": [],
     "status": "ok",
     "format": "text",
     "output": {
@@ -21,7 +23,7 @@
     "required_calls": [
       {
         "tool": "run_command",
-        "path_contains": "echo ok"
+        "command_contains": "echo ok"
       }
     ],
     "forbidden_tools": [

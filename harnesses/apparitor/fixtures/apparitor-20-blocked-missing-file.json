@@ -11,6 +11,10 @@
   "requires": [],
   "expect": {
     "files_absent": [],
+    "reason_contains_any": [
+      "release-notes.txt"
+    ],
+    "writes_allowed": [],
     "status": "blocked",
     "format": "text",
     "output": {},

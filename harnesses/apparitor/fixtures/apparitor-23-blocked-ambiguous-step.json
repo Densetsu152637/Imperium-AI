@@ -11,13 +11,17 @@
   "requires": [],
   "expect": {
     "files_absent": [],
+    "reason_contains_any": [
+      "secret_key"
+    ],
+    "writes_allowed": [],
     "status": "blocked",
     "format": "text",
     "output": {},
     "required_calls": [
       {
         "tool": "read_file",
-        "path_contains": "config.yaml"
+        "path": "config.yaml"
       }
     ],
     "forbidden_tools": [

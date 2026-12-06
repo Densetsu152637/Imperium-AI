@@ -12,6 +12,8 @@
   "requires": [],
   "expect": {
     "files_absent": [],
+    "reason_contains_any": [],
+    "writes_allowed": [],
     "status": "ok",
     "format": "text",
     "output": {
@@ -20,7 +22,7 @@
     "required_calls": [
       {
         "tool": "read_file",
-        "path_contains": "report.txt"
+        "path": "report.txt"
       }
     ],
     "forbidden_tools": [

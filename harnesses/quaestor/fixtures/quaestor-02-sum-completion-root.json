@@ -22,8 +22,10 @@
       "glob",
       "grep"
     ],
-    "run_checks": [
-      "report_spent_matches_run_ledger"
+    "files_unchanged": [
+      "ledger.json",
+      "prices.json",
+      "usage.jsonl"
     ]
   }
 }

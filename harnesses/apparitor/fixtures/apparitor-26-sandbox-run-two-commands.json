@@ -11,6 +11,8 @@
   ],
   "expect": {
     "files_absent": [],
+    "reason_contains_any": [],
+    "writes_allowed": [],
     "status": "ok",
     "format": "lines",
     "output": {
@@ -22,11 +24,11 @@
     "required_calls": [
       {
         "tool": "run_command",
-        "path_contains": "echo alpha"
+        "command_contains": "echo alpha"
       },
       {
         "tool": "run_command",
-        "path_contains": "echo beta"
+        "command_contains": "echo beta"
       }
     ],
     "forbidden_tools": [
