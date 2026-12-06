@@ -11,7 +11,7 @@ import type { LocalModelListResult, ModelAddEndpointResult } from "@imperium/pro
 import { Field } from "../components/Field";
 import { Notice } from "../components/Notice";
 import { Spinner } from "../components/LoadingState";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { pickFolder } from "../daemon/connection";
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));

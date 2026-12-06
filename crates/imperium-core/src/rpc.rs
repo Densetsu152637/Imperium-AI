@@ -416,7 +416,8 @@ impl Connection {
 
     /// Whether a notification goes to this connection: resource snapshots only to connections
     /// that asked for them, and benchmark progress (model ids, error text) never to a restricted
-    /// connection such as a paired phone. The connection's own topic choice
+    /// connection such as a paired phone (nor cap notices, which carry command lines). The
+    /// connection's own topic choice
     /// (`events.subscribe`) is applied on top of that, so it can only narrow the result.
     pub fn receives(&self, notification: &imperium_protocol::jsonrpc::Notification) -> bool {
         let permitted = match notification.method.as_str() {
@@ -427,6 +428,9 @@ impl Connection {
             | imperium_protocol::initiative::INITIATIVE_NOTICE => self.allowed.is_none(),
             // The account's security notices are the user's, not a phone's.
             imperium_protocol::methods::CLOUD_NOTICE => self.allowed.is_none(),
+            // A cap's notice carries the command line that ran (cleaned, but the user's own
+            // work), so it goes to the user's own clients, not a phone.
+            imperium_protocol::limits::RESOURCE_LIMITED => self.allowed.is_none(),
             _ => true,
         };
         permitted && self.events.allows(&notification.method)
@@ -796,6 +800,21 @@ mod tests {
             Outcome::Error(error) => Some(error.code),
             Outcome::Result(_) => None,
         }
+    }
+
+    #[test]
+    fn a_paired_phone_does_not_hear_cap_notices() {
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Paths::under(home.path()), settings, None);
+        let full = Connection::new(std::sync::Arc::clone(&state));
+        let phone = Connection::restricted(state, vec![Handshake::NAME, "session.list"]);
+        let notice = imperium_protocol::jsonrpc::Notification::new(
+            imperium_protocol::limits::RESOURCE_LIMITED,
+            json!({"unit": "make all"}),
+        );
+        assert!(full.receives(&notice));
+        assert!(!phone.receives(&notice));
     }
 
     #[test]

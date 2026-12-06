@@ -11,7 +11,7 @@ import type { DownloadJob, HfFilesResult } from "@imperium/protocol";
 import { Badge } from "../components/Badge";
 import { IconButton } from "../components/IconButton";
 import { Notice } from "../components/Notice";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { approxSize, downloadable, type HouseModel } from "../models/houseModels";
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));

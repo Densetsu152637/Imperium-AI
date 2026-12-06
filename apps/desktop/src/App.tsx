@@ -55,7 +55,7 @@ import type {
   SessionSubscribeResult,
 } from "@imperium/protocol";
 
-import { DaemonClient, type DaemonConnection } from "./daemon/client";
+import { DaemonClient, type DaemonConnection } from "@imperium/client";
 import { findDaemon, rememberDevConnection } from "./daemon/connection";
 import { addColumn, reconcile, removeColumn, sameArrangement, visibleColumns, type Arrangement, type DropTarget } from "./layout/arrangement";
 import { classifyColumns, foldColumns, isNarrow } from "./layout/fold";
@@ -142,6 +142,7 @@ import { bindingFor } from "./settings/shortcuts";
 import { CommandPalette, useRegisterCommands } from "./commands/CommandPalette";
 import { splashDone } from "./shared/boot";
 import { Tour } from "./tour/Tour";
+import { HelpMenu } from "./tour/HelpMenu";
 import { useTour } from "./tour/useTour";
 import { emitPanelEvent, detachedPanelId, listenPanelEvents, openPanelWindow } from "./shared/panelWindows";
 import { ConnectorsWindow } from "./connectors/ConnectorsWindow";
@@ -356,7 +357,7 @@ export function App() {
         setStatus({ kind: "failed", message: "Enter the daemon's URL and token to connect." });
         return;
       }
-      const client = await DaemonClient.connect(target);
+      const client = await DaemonClient.connect(target, { client: { name: "imperium-desktop", version: "0.2.0" } });
       if (attempt !== generation.current) {
         client.close();
         return;
@@ -1743,6 +1744,7 @@ export function App() {
           />
         )}
         <div className="titlebar-tools">
+          <HelpMenu onTour={startTour} onSettings={(section) => { setSettingsRequest({ section }); setShowSettings(true); }} />
           <IconButton
             icon={Plug}
             onClick={() => setShowConnectors((open) => !open)}

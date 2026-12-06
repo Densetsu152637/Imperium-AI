@@ -18,7 +18,7 @@ import { Menu } from "../components/Menu";
 import { Notice } from "../components/Notice";
 import { ToolGroup } from "../components/ToolGroup";
 import { WaitLine } from "../components/WaitLine";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import type { QueueChange } from "../sessions/queue";
 import { agentName, formatCost, sessionTitle, type SessionState, type TaskState } from "../sessions/sessions";
 import { useSettings } from "../settings/settings";
