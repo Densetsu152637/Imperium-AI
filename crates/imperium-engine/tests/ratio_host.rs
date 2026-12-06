@@ -541,8 +541,9 @@ fn turn_changes_answers_the_change_set_as_untrusted_text_when_the_scope_allows_i
 fn turn_changes_is_refused_outside_the_scope_and_without_a_change_set() {
     let rt = runtime();
     let cancel = CancelToken::new();
-    // The scope has no tools: attenuation refuses it.
-    let scope = session_scope();
+    // The scope has no tools: attenuation refuses it. (A session's own scope allows every tool.)
+    let mut scope = session_scope();
+    scope.tools = ratio::frame::ToolSet::none();
     let host = changes_host(&rt, scope.clone(), true);
     let refused = ratio::block_on(Arc::clone(&host).call_tool(
         root_frame(&scope),
