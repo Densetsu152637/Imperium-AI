@@ -20,6 +20,10 @@ pub enum LinkError {
     Timeout,
     #[error("the computer refused this device")]
     Unauthorized,
+    /// The computer answered the upgrade request with an HTTP 4xx that asking again will not
+    /// change (for example 421), other than the refusals of this device.
+    #[error("the computer refused the request (HTTP {0})")]
+    Refused(u16),
     #[error("the credential store failed: {0}")]
     Credential(String),
     #[error("this device is not paired with that computer")]

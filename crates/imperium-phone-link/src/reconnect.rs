@@ -40,7 +40,9 @@ impl Backoff {
             .initial
             .saturating_mul(1u32 << retry.min(31))
             .min(self.cap);
-        let shaved = self.jitter.clamp(0.0, 1.0) * unit.clamp(0.0, 1.0);
+        // A NaN or infinite jitter or random value would panic in `mul_f64`: treat it as none.
+        let finite = |value: f64| if value.is_finite() { value } else { 0.0 };
+        let shaved = finite(self.jitter).clamp(0.0, 1.0) * finite(unit).clamp(0.0, 1.0);
         doubled.mul_f64(1.0 - shaved)
     }
 }
