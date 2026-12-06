@@ -12,8 +12,9 @@
 //! from `/trusted/` on this protocol, nothing else. A module is served there only after
 //! [`mod_load_trusted`] had the daemon check it at load (`mods.load_trusted`: the approval record,
 //! the folder's hash, and the operating system's prompt), and only the source the daemon answered,
-//! at `/trusted/<id>/<sha256>.js` for exactly that hash. A mod the daemon did not vouch for in
-//! this run of the app gets a 404, so no other mod's code reaches the main window by this path,
+//! at `/trusted/<id>/<sha256>.js` for exactly that hash, and only until a later check of that mod
+//! fails or is refused. A mod the daemon did not vouch for in this run of the app (or has since
+//! refused) gets a 404, so no other mod's code reaches the main window by this path,
 //! and the module is answered with CORS only to the app's own origin, so a sandboxed frame (whose
 //! origin is opaque) cannot fetch it either.
 
@@ -21,7 +22,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use imperium_protocol::methods::{ModLoadTrusted, ModLoadTrustedParams};
+use imperium_protocol::methods::{ModLoadTrusted, ModLoadTrustedParams, ModLoadTrustedResult};
 use tauri::http::{Request, Response, StatusCode, header};
 use tauri::{AppHandle, Runtime, WebviewWindow};
 
@@ -66,6 +67,38 @@ impl TrustedMods {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.to_string(), (sha256.to_ascii_lowercase(), source));
+    }
+
+    /// Stops serving mod `id`: a later check refused it, so what an earlier one vouched for is
+    /// no longer the daemon's word.
+    fn remove(&self, id: &str) {
+        self.modules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+    }
+
+    /// Records the outcome of a load check of `id` at `sha256`: a module the daemon vouched for
+    /// (an answer for that mod and content) is kept and its path answered; any failure or
+    /// refusal drops whatever was kept for `id`, so the app's window cannot import it again.
+    fn settle(
+        &self,
+        id: &str,
+        sha256: &str,
+        answer: Result<ModLoadTrustedResult, String>,
+    ) -> Result<String, String> {
+        let checked = answer
+            .and_then(|answer| vouched(&answer.id, &answer.sha256, id, sha256).map(|()| answer));
+        match checked {
+            Ok(answer) => {
+                self.insert(id, sha256, answer.source);
+                Ok(module_path(id, sha256))
+            }
+            Err(error) => {
+                self.remove(id);
+                Err(error)
+            }
+        }
     }
 
     /// The source for `/trusted/<id>/<sha256>.js`, if that is what the daemon vouched for.
@@ -181,28 +214,37 @@ pub async fn mod_load_trusted<R: Runtime>(
     if !own_window(window.label()) {
         return Err("mods are loaded only into the app's own windows".into());
     }
+    let answer = check_at_daemon(&app, &guard, &id, &sha256, &daemon).await;
+    trusted.settle(&id, &sha256, answer)
+}
+
+/// Asks the daemon on this computer's local socket to check mod `id` at `sha256`.
+async fn check_at_daemon<R: Runtime>(
+    app: &AppHandle<R>,
+    guard: &Guard,
+    id: &str,
+    sha256: &str,
+    daemon: &str,
+) -> Result<ModLoadTrustedResult, String> {
     if let Some(variable) = guard.refused() {
         return Err(format!(
             "{variable} is set in this app's environment, which could change what the app loads: \
              start Imperium without it. Nothing was loaded."
         ));
     }
-    attached_daemon_is_local(&daemon)?;
+    attached_daemon_is_local(daemon)?;
     let mut client = connect(app.package_info().version.to_string()).await?;
     // The daemon's answer can wait on the operating system's prompt.
-    let answer = tokio::time::timeout(
+    tokio::time::timeout(
         std::time::Duration::from_secs(300),
         client.call::<ModLoadTrusted>(ModLoadTrustedParams {
-            id: id.clone(),
-            sha256: sha256.clone(),
+            id: id.to_string(),
+            sha256: sha256.to_string(),
         }),
     )
     .await
     .map_err(|_| format!("the check of {id} did not answer in time"))?
-    .map_err(|error| error.to_string())?;
-    vouched(&answer.id, &answer.sha256, &id, &sha256)?;
-    trusted.insert(&id, &sha256, answer.source);
-    Ok(module_path(&id, &sha256))
+    .map_err(|error| error.to_string())
 }
 
 /// `Ok` when the daemon's answer is for the mod and content that were asked about.
@@ -287,6 +329,43 @@ mod tests {
                 .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
                 .is_none()
         );
+    }
+
+    /// A module stays servable only while the daemon still vouches for it: a later check that
+    /// fails, refuses, or answers for other content drops it.
+    #[test]
+    fn a_later_refusal_drops_a_module_vouched_for_earlier() {
+        let trusted = TrustedMods::default();
+        let path = format!("/trusted/demo/{HASH}.js");
+        let answer = |id: &str, sha256: &str| ModLoadTrustedResult {
+            id: id.into(),
+            sha256: sha256.into(),
+            source: "export default 1;".into(),
+            prompted: true,
+        };
+        let refusals: [Result<ModLoadTrustedResult, String>; 2] = [
+            Err("trust was not granted: cancelled".into()),
+            Ok(answer("demo", &"f".repeat(64))),
+        ];
+        for refusal in refusals {
+            assert_eq!(
+                trusted.settle("demo", HASH, Ok(answer("demo", HASH))),
+                Ok(module_path("demo", HASH))
+            );
+            assert_eq!(trusted.source(&path).as_deref(), Some("export default 1;"));
+            assert!(trusted.settle("demo", HASH, refusal).is_err());
+            assert_eq!(trusted.source(&path), None, "no longer served");
+        }
+        // Another mod's refusal leaves this one alone.
+        trusted
+            .settle("demo", HASH, Ok(answer("demo", HASH)))
+            .unwrap();
+        assert!(
+            trusted
+                .settle("other", HASH, Err("refused".into()))
+                .is_err()
+        );
+        assert!(trusted.source(&path).is_some());
     }
 
     #[test]

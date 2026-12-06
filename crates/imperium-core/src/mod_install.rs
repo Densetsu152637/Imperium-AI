@@ -21,7 +21,9 @@
 //! `mods.load_trusted` is the load-time check for a trusted mod the desktop app runs in its own
 //! window: the approvals file is the user's data, which another process of the user's can write,
 //! so the record alone never loads anything. The daemon checks the record and the folder's hash
-//! again, then raises the operating system's prompt once per run for each mod and content.
+//! again, then raises the operating system's prompt once per run for each mod and content; any
+//! install, update, uninstall or undo of the mod forgets that, so only a confirmed install skips
+//! the next prompt.
 //!
 //! The daemon's own permissions are untouched: a mod's permissions only decide which data the
 //! desktop app's frame may ask for (see `docs/06-extensibility.md`), and neither this module nor
@@ -453,6 +455,10 @@ pub(crate) async fn install(
     } else {
         None
     };
+    // What this run remembered for the id goes with the old approval: only a confirmation of
+    // this install lets a load skip the prompt, so a later record written into the file by
+    // another process never inherits an earlier one.
+    forget_load_confirmed(state, &id);
     // The approval is recorded before the folder appears, so no list ever shows the new files
     // without it.
     let before = approval(state, &id);
@@ -537,7 +543,9 @@ async fn confirm_trust(state: &DaemonState, id: &str, sha256: &str) -> Result<Tr
 
 /// Mods whose trust the user confirmed in this run of the daemon (at install, or at an earlier
 /// load), by data folder, id and lowercase content hash. A load of anything else raises the
-/// operating system's prompt first. Kept in memory only: a restarted daemon asks again.
+/// operating system's prompt first. Kept in memory only: a restarted daemon asks again. An
+/// entry lasts only as long as the install it was confirmed for (see
+/// [`forget_load_confirmed`]).
 static LOAD_CONFIRMED: Mutex<BTreeSet<(PathBuf, String, String)>> = Mutex::new(BTreeSet::new());
 
 fn load_key(state: &DaemonState, id: &str, sha256: &str) -> (PathBuf, String, String) {
@@ -553,6 +561,19 @@ fn remember_load_confirmed(state: &DaemonState, id: &str, sha256: &str) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(load_key(state, id, sha256));
+}
+
+/// Forgets every confirmation remembered in this run for mod `id` (any content) in this data
+/// folder. Called whenever the mod's approval or folder is replaced or removed (an install or
+/// update, an uninstall, an undo of either, an agent's install), so the next load of that id
+/// raises the operating system's prompt unless that install itself was confirmed. The id is
+/// matched without regard to letter case, as folder names are on Windows and macOS.
+pub(crate) fn forget_load_confirmed(state: &DaemonState, id: &str) {
+    let data_dir = state.paths().data_dir();
+    LOAD_CONFIRMED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(dir, key, _)| !(dir.as_path() == data_dir && key.eq_ignore_ascii_case(id)));
 }
 
 fn load_confirmed(state: &DaemonState, id: &str, sha256: &str) -> bool {
@@ -1669,6 +1690,89 @@ mod tests {
                 .prompted
         );
         assert_eq!(passed.asked.lock().unwrap().len(), 1);
+    }
+
+    /// Writes `trusted: true, confirmed: "os"` into the approvals file for `demo`, as another
+    /// process of the user's could.
+    fn forge_trust(state: &DaemonState) {
+        let path = store_path(state);
+        let mut file: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        file["demo"]["trusted"] = serde_json::json!(true);
+        file["demo"]["confirmed"] = serde_json::json!("os");
+        std::fs::write(&path, file.to_string()).unwrap();
+    }
+
+    /// A confirmation lasts only as long as the install it was given for: once the same content
+    /// is installed again without one (as an update, or after an uninstall), a trust record
+    /// written into the file does not load without a fresh prompt.
+    #[tokio::test]
+    async fn a_reinstall_without_confirmation_forgets_the_earlier_one() {
+        for uninstall_first in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let source = tempfile::tempdir().unwrap();
+            let state = state(home.path());
+            let stub = Stub::new(imperium_ipc::Presence::Passed);
+            state.set_trust_presence(stub.clone());
+            let sha256 = install_demo(&state, source.path(), true).await;
+            assert_eq!(stub.asked.lock().unwrap().len(), 1);
+
+            let preview = inspect(&state, inspect_params(source.path()))
+                .await
+                .unwrap();
+            assert_eq!(preview.sha256, sha256, "the same content");
+            if uninstall_first {
+                crate::config_changes::uninstall(&state, None, ExtensionKind::Mod, "demo").unwrap();
+                assert!(!state.mods_dir().join("demo").exists());
+            }
+            install(
+                &state,
+                install_params(&preview, source.path(), !uninstall_first),
+            )
+            .await
+            .unwrap();
+            assert!(!listed(&state).mods[0].trusted, "back in the sandbox");
+
+            forge_trust(&state);
+            assert!(listed(&state).mods[0].trusted, "the list reads the file");
+            let loaded = load_trusted(&state, load_params("demo", &sha256))
+                .await
+                .unwrap();
+            assert!(loaded.prompted, "uninstall first: {uninstall_first}");
+            assert_eq!(stub.asked.lock().unwrap().len(), 2);
+        }
+    }
+
+    /// An uninstall forgets the confirmation too, so the same files put back by hand under the
+    /// old record still need the user's own confirmation to load.
+    #[tokio::test]
+    async fn an_uninstall_forgets_the_confirmation_of_the_mod() {
+        let home = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let state = state(home.path());
+        let passed = Stub::new(imperium_ipc::Presence::Passed);
+        state.set_trust_presence(passed.clone());
+        let sha256 = install_demo(&state, source.path(), true).await;
+        assert_eq!(passed.asked.lock().unwrap().len(), 1);
+        crate::config_changes::uninstall(&state, None, ExtensionKind::Mod, "demo").unwrap();
+
+        // The prompt now refuses, so a load can only succeed by skipping it.
+        let refused = Stub::new(imperium_ipc::Presence::Refused("cancelled".into()));
+        state.set_trust_presence(refused.clone());
+        write_main_context_mod(&state.mods_dir().join("demo"), "1.0.0", "export default 1;");
+        forge_trust(&state);
+        assert!(listed(&state).mods[0].trusted);
+        let error = load_trusted(&state, load_params("demo", &sha256))
+            .await
+            .unwrap_err();
+        assert!(
+            error.starts_with(imperium_protocol::errors::TRUST_NOT_GRANTED),
+            "{error}"
+        );
+        assert_eq!(
+            refused.asked.lock().unwrap().clone(),
+            vec![("demo".to_string(), sha256)]
+        );
     }
 
     #[tokio::test]

@@ -70,8 +70,18 @@ export class ModCommands {
 export const modCommands = new ModCommands();
 
 /**
+ * A mod command's title as the palette shows it: the mod's title is free text, so it is labelled
+ * with the word `Mod` and the mod's name (`Mod Counter: Reset the count`). No built-in command's
+ * title starts with `Mod `, so a mod cannot pose as one.
+ */
+export function modCommandTitle(modName: string, title: string): string {
+  return `Mod ${modName}: ${title}`;
+}
+
+/**
  * The palette entries of mods that are on (`enabled`) and running: each command as
- * `mod:<mod>:<command>` under Actions, with the mod's name beside it.
+ * `mod:<mod>:<command>` under Actions, titled with its mod's name ({@link modCommandTitle}) and
+ * the mod's id beside it.
  */
 export function modCommandEntries<M extends CommandMod>(
   mods: readonly M[],
@@ -84,8 +94,8 @@ export function modCommandEntries<M extends CommandMod>(
       (mod.commands ?? []).map((command) => ({
         id: `mod:${mod.id}:${command.id}`,
         group: "actions" as const,
-        title: command.title,
-        subtitle: mod.name,
+        title: modCommandTitle(mod.name, command.title),
+        subtitle: `Mod ${mod.id}`,
         keywords: ["mod", mod.id],
         run: () => {
           commands.run(mod.id, command.id);

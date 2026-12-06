@@ -928,7 +928,8 @@ or a policy of their own first, and are later work.
   shows them before an install (`imperium mods install` prints them, as does the desktop's
   install dialog).
 - **Offered while the mod runs.** The palette lists each command as `mod:<mod>:<id>` under
-  Actions, with the mod's name beside it, while the mod is on and something of it is running:
+  Actions, titled `Mod <mod name>: <title>` with the mod's id beside it (a title is the mod's
+  free text, and no built-in command's title starts with `Mod `, so a mod cannot pose as one), while the mod is on and something of it is running:
   one of its panels' frames, or the mod itself in the app's window. A command a mod declares
   but whose panels are all closed is not offered.
 - **Run where the mod runs.** `ctx.commands.onRun(id, handler)` registers the handler (no
@@ -1172,8 +1173,11 @@ sandbox exists to stop, so the manifest alone never grants it:
   `main_context` is installed sandboxed: trusting it takes a fresh install.
 - It is revocable: turning the mod off in Settings → Mods stops it (its panels, its commands and
   what it subscribed to through its context; a timer it started itself runs until the window
-  reloads, since code in the window cannot be unloaded), and installing it afresh without
-  confirming returns it to the sandbox. The app's first gate is `mayRunInMainContext`
+  reloads, since code in the window cannot be unloaded), and installing it again without
+  confirming (afresh, or as an update of the same content) returns it to the sandbox. That
+  reinstall, like an uninstall, an undo of either, or an agent's install of the same id, also
+  forgets any confirmation the user gave for the id earlier in the daemon's run, so a trust
+  record then written into the approvals file still needs the user's own confirmation to load. The app's first gate is `mayRunInMainContext`
   (`apps/desktop/src/settings/modTrust.ts`): asked, trusted, intact, and on.
 - The warning says, in plain words: it runs inside the app's own window, where it can read and
   change everything the app can, including the daemon connection and its token, and act as
@@ -1192,11 +1196,12 @@ sandbox exists to stop, so the manifest alone never grants it:
      that content; `mods/<id>` still holds a mod of that id that asks for the main window; and
      the folder still hashes to it, reading the entry in the same pass. Then it raises the
      **operating system's prompt** for the id and hash, unless the user confirmed this content
-     earlier in the same run of the daemon (at install, or at an earlier load). Any failure is
+     earlier in the same run of the daemon (at install, or at an earlier load) and the mod has
+     not been installed, updated, uninstalled or restored since. Any failure is
      an error starting with `trust was not granted`, and nothing loads.
   3. It answers the entry module's source, the bytes it hashed. The native side keeps it and
      serves it on the `imperium-mod:` protocol at `/trusted/<id>/<sha256>.js`, for exactly that
-     hash; every other path under `/trusted/` is a 404. The app's content security policy names
+     hash, until a later check of that mod fails or is refused, which drops it; every other path under `/trusted/` is a 404. The app's content security policy names
      only that path besides its own origin (`script-src 'self' imperium-mod://localhost/trusted/`
      and the `http(s)://imperium-mod.localhost/trusted/` form Windows uses), so a mod page on the
      protocol still cannot run in the window, and the module is shared (CORS) only with the app's
@@ -1292,8 +1297,10 @@ asking**, using what the operating system says about the caller.
   raises the operating system's prompt again before the first load of each mod and content in a
   run of the daemon ([the loader](#trusted-main-context-mods-implemented)). A forged record
   therefore still needs the user's own confirmation, for that id and hash, before anything of
-  the mod runs in the window. What remains: the confirmation is remembered in the daemon's
-  memory for the rest of its run, so a mod confirmed once and then edited is caught by the hash
+  the mod runs in the window; this holds after a reinstall too, since every install, update,
+  uninstall or undo of the id forgets what the run remembered for it, and only a confirmed
+  install remembers again. What remains: the confirmation is remembered in the daemon's
+  memory for the rest of its run (while that install stands), so a mod confirmed once and then edited is caught by the hash
   check, not by a new prompt; the prompt shows no details under polkit; same-user input
   automation could click the prompt (a secure desktop or an input-authenticity check would
   close that); and a Windows job object (breakaway disallowed) or Linux

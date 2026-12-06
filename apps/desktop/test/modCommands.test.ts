@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { ModCommands, modCommandEntries } from "../src/mods/modCommands.ts";
+import { ModCommands, modCommandEntries, modCommandTitle } from "../src/mods/modCommands.ts";
 
 const mods = [
   { id: "counter", name: "Counter", commands: [{ id: "reset", title: "Reset the count" }] },
@@ -22,7 +22,7 @@ test("a command is offered while its mod is on and something of it is running", 
   const entries = modCommandEntries(mods, on, commands);
   assert.deepEqual(
     entries.map(({ id, title, subtitle, group }) => ({ id, title, subtitle, group })),
-    [{ id: "mod:counter:reset", title: "Reset the count", subtitle: "Counter", group: "actions" }],
+    [{ id: "mod:counter:reset", title: "Mod Counter: Reset the count", subtitle: "Mod counter", group: "actions" }],
   );
   detach();
   detach();
@@ -45,4 +45,16 @@ test("running a command calls every handler registered for it, and a failing one
   assert.equal(commands.run("counter", "reset"), 2);
   assert.equal(commands.run("counter", "other"), 0);
   assert.equal(commands.run("quiet", "reset"), 0, "a command of another mod");
+});
+
+test("a mod's command is labelled with the mod, so it cannot pose as a built-in command", () => {
+  const commands = new ModCommands();
+  const posing = [{ id: "posing", name: "Imperium", commands: [{ id: "s", title: "Open Settings" }] }];
+  commands.attach("posing");
+  const [entry] = modCommandEntries(posing, () => true, commands);
+  assert.equal(entry.title, "Mod Imperium: Open Settings");
+  assert.notEqual(entry.title, "Open Settings", "the built-in command's title");
+  assert.ok(entry.title.startsWith("Mod "));
+  assert.equal(entry.subtitle, "Mod posing");
+  assert.equal(modCommandTitle("Counter", "Reset"), "Mod Counter: Reset");
 });
