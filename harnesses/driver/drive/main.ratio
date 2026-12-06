@@ -259,6 +259,11 @@ pub fn plan_no_acceptance() -> Untrusted<Str> {
   show(consul(PLAN_NO_ACCEPTANCE, Kind.plan, "Goal: Move the report data with no data loss.", sources: SOURCES))
 }
 
+/// A review with a model-call budget far too small for its methods.
+pub fn tight_budget() -> Untrusted<Str> {
+  show(consul(PLAN, Kind.plan, "Goal: Move the report data with no data loss.", sources: SOURCES) with { budget: { tokens: 1000000, model_calls: 3 } })
+}
+
 pub fn clean_plan_no_persona() -> Untrusted<Str> {
   show(consul(PLAN, Kind.plan, "Goal: Move the report data with no data loss.", sources: SOURCES, persona: false))
 }

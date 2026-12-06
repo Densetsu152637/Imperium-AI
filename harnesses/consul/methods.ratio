@@ -7,7 +7,7 @@
 // override (eval H3) moves every method to that model.
 
 import "./review.ratio" {
-  ArtifactKind, Severity, Confidence, Basis, Method, RawFinding, MethodFindings, Finding,
+  ArtifactKind, Severity, Confidence, Basis, Method, RawFinding, MethodFindings, Finding, Reviewed,
   ConsulCritique, Improvement, ImprovementOut, tag, kind_name, source_urls, cited_urls, location_of,
   ranked, deferred
 }
@@ -38,9 +38,11 @@ const FINDING_RULES = """
   "judgement" is opinion with neither. acceptance_changing means the artifact would fail its own
   goal or acceptance criteria, or a claim in it is false; improvements never block. Every
   finding quotes the words of the artifact the defect is in: copy them exactly, character for
-  character, into "quote". A finding whose quote is not in the artifact is thrown away. A defect
+  character, into "quote": one sentence, at most 300 characters. A finding whose quote is not in
+  the artifact is thrown away. A defect
   that is something the artifact lacks (a missing step, a missing criterion, a missing check) has
-  nothing to quote: set "absent" to true instead and name where it should be. If your question
+  nothing to quote: set "absent" to true instead and name where it should be (it is noted, never
+  reported on your word). If your question
   finds nothing, return no findings. Never pad.
   """
 
@@ -130,7 +132,7 @@ const REPRODUCE_SYSTEM = """
   """
 
 /// Runs one model-pass method: the method's system prompt, its question and the brief.
-fn ask(m: Method, system: Str, b: Brief) -> [Finding] {
+fn ask(m: Method, system: Str, b: Brief) -> Reviewed {
   let out = model.generate_as::<MethodFindings>(prompt {
     system system
     system FINDING_RULES
@@ -141,71 +143,69 @@ fn ask(m: Method, system: Str, b: Brief) -> [Finding] {
     data b.sources as "sources you may cite"
     format MethodFindings
   }, { quote: { ground: ["artifact"], repair: false } })
-  settle(m, out, b, source_urls(b.sources))
+  settle(m, out, source_urls(b.sources))
 }
 
 /// The most findings of one method that get a `think.verify` pass (each costs a model call).
 const MAX_VERIFIED = 3
 
-/// A method's raw findings as findings of that method. Each finding that quotes the artifact is
-/// checked against its own quote with `think.verify`, and one the quote refutes is dropped; one the
-/// quote neither supports nor refutes stays, since a defect is often an inference from the words,
-/// not what they say. An absence defect goes to the deterministic granularity check instead.
-fn settle(m: Method, raw: Untrusted<MethodFindings>, b: Brief, given: [Untrusted<Str>]) -> [Finding] {
-  let kept = verified([x for x in raw.findings if not x.absent.unwrap_or(false)])
-  let found = tag(m, { findings: kept }, given)
-  if m is granularity {
-    found
-  } else {
-    list.concat(found, route_absence(b, [x for x in raw.findings if x.absent.unwrap_or(false)]))
-  }
+/// A method's raw findings as findings of that method, and how many a verify pass dropped. The
+/// model's absence findings (`absent`) are dropped here: an absence has no quote to check, and a
+/// missing step or criterion is found only by the plan-structure check (`plan_structure`), which
+/// runs on its own in `granularity` and does not read what the model said.
+fn settle(m: Method, raw: Untrusted<MethodFindings>, given: [Untrusted<Str>]) -> Reviewed {
+  let (kept, dropped) = verified([x for x in raw.findings if not x.absent.unwrap_or(false)])
+  { findings: tag(m, { findings: kept }, given), dropped: dropped }
 }
 
-/// The findings whose quote the claim they make survives: the finding's impact against its quote
-/// alone (`think.verify`). Findings with no quote are dropped here too, before any model call.
-fn verified(raw: [Untrusted<RawFinding>]) -> [Untrusted<RawFinding>] {
+/// The findings whose quote does not refute them, and how many it refuted. Findings with no quote
+/// are dropped without a model call. The quoted ones are ranked, acceptance-changing first, and
+/// the first `MAX_VERIFIED` get a `think.verify` pass of their impact against their own quote
+/// alone; a finding it refutes is dropped and counted. The rest stay, unverified and never
+/// dropped for the cap, so a limit on model calls cannot hide a blocker. A finding the quote
+/// neither supports nor refutes stays too: a defect is often an inference from the words. The
+/// total is bounded by the critique's own cap (`MAX_FINDINGS`, in `merge`).
+fn verified(raw: [Untrusted<RawFinding>]) -> ([Untrusted<RawFinding>], Int) {
+  let quoted = list.sort_by([x for x in raw if x.quote != none], |x| if x.severity is acceptance_changing { 0 } else { 1 })
   var out: [Untrusted<RawFinding>] = []
-  for r in list.take([x for x in raw if x.quote != none], MAX_VERIFIED) {
+  var dropped = 0
+  for r in list.take(quoted, MAX_VERIFIED) {
     if let q = r.quote {
       let v = think.verify(r.impact, [q.text])
-      if not (v.status is refuted) {
+      if v.status is refuted {
+        dropped = dropped + 1
+      } else {
         out = list.push(out, r)
       }
     }
   }
-  out
+  (list.concat(out, list.drop(quoted, MAX_VERIFIED)), dropped)
 }
 
-/// Absence defects (a missing step, criterion or check) cannot be quoted, so a model's word is not
-/// enough: they are confirmed only by the deterministic granularity check (`plan_structure`) of a
-/// plan. A model's absence finding is replaced by the structural finding of that check at the same
-/// place; one the check does not confirm, and any absence finding on a diff or a report, is dropped.
-fn route_absence(b: Brief, absent: [Untrusted<RawFinding>]) -> [Finding] {
-  if list.is_empty(absent) or not (b.kind is plan) {
-    return []
-  }
-  [s for s in plan_structure(b.artifact) if list.any(absent, |a| text.lower(text.trim(a.location)) == text.lower(s.location))]
+/// Findings that no verify pass touched.
+pub fn unchecked(found: [Finding]) -> Reviewed {
+  { findings: found, dropped: 0 }
 }
 
-pub harness critical_questions(b: Brief) -> [Finding]
+pub harness critical_questions(b: Brief) -> Reviewed
   with { context: none, tools: [], permissions: { mode: plan }, title: "consul: critical questions" }
 {
   ask(Method.critical_questions, CRITICAL_QUESTIONS_SYSTEM, b)
 }
 
-pub harness warrant(b: Brief) -> [Finding]
+pub harness warrant(b: Brief) -> Reviewed
   with { context: none, tools: [], permissions: { mode: plan }, title: "consul: warrant check" }
 {
   ask(Method.warrant, WARRANT_SYSTEM, b)
 }
 
-pub harness defeaters(b: Brief) -> [Finding]
+pub harness defeaters(b: Brief) -> Reviewed
   with { context: none, tools: [], permissions: { mode: plan }, title: "consul: defeater search" }
 {
   ask(Method.defeaters, DEFEATERS_SYSTEM, b)
 }
 
-pub harness coherence(b: Brief) -> [Finding]
+pub harness coherence(b: Brief) -> Reviewed
   with { context: none, tools: [], permissions: { mode: plan }, title: "consul: coherence" }
 {
   ask(Method.coherence, COHERENCE_SYSTEM, b)
@@ -214,18 +214,19 @@ pub harness coherence(b: Brief) -> [Finding]
 /// Counter-model: the model builds the cases in which the artifact fails. Running a case's
 /// command waits for a sandbox: headless runs are plan-only, where Imperium refuses every
 /// command, and an eval workspace is empty, so a failing run there would prove nothing.
-pub harness counter_model(b: Brief) -> [Finding]
+pub harness counter_model(b: Brief) -> Reviewed
   with { context: none, tools: [], permissions: { mode: plan }, title: "consul: counter-model" }
 {
   ask(Method.counter_model, COUNTER_MODEL_SYSTEM, b)
 }
 
 /// Granularity and order: deterministic structure checks on a plan, then one model pass.
-pub harness granularity(b: Brief) -> [Finding]
+pub harness granularity(b: Brief) -> Reviewed
   with { context: none, tools: [], permissions: { mode: plan }, title: "consul: granularity and order" }
 {
   let structural = plan_structure(b.artifact)
-  list.concat(structural, ask(Method.granularity, GRANULARITY_SYSTEM, b))
+  let asked = ask(Method.granularity, GRANULARITY_SYSTEM, b)
+  { findings: list.concat(structural, asked.findings), dropped: asked.dropped }
 }
 
 /// Words that make an acceptance criterion unmeasurable on their own.
@@ -609,7 +610,7 @@ pub harness rivals(b: Brief) -> [Finding]
 }
 
 /// Precedent: one web search on the approach, then a model pass over the results.
-pub harness precedent(b: Brief) -> [Finding]
+pub harness precedent(b: Brief) -> Reviewed
   with {
     context: none,
     tools: { need: [web_search], want: [] },
@@ -630,7 +631,7 @@ pub harness precedent(b: Brief) -> [Finding]
     data text.show(hits) as "search results"
     format MethodFindings
   }, { quote: { ground: ["artifact"], repair: false } })
-  settle(Method.precedent, out, b, list.concat(source_urls(b.sources), cited_urls(text.show(hits))))
+  settle(Method.precedent, out, list.concat(source_urls(b.sources), cited_urls(text.show(hits))))
 }
 
 /// Precedent's search results are live web pages: they are kept out of headless runs, whose
@@ -643,7 +644,7 @@ type DeltaOut = { findings: [RawFinding], resolved: [Str] "Ids of earlier findin
 
 /// Delta review: the earlier critique against the revision. Returns new findings and the ids of
 /// the earlier findings the revision resolves.
-pub harness delta(b: Brief, prior: ConsulCritique) -> ([Finding], [Untrusted<Str>])
+pub harness delta(b: Brief, prior: ConsulCritique) -> (Reviewed, [Untrusted<Str>])
   with { context: none, tools: [], permissions: { mode: plan }, title: "consul: delta review" }
 {
   let out = model.generate_as::<DeltaOut>(prompt {
@@ -655,7 +656,7 @@ pub harness delta(b: Brief, prior: ConsulCritique) -> ([Finding], [Untrusted<Str
     data b.sources as "sources you may cite"
     format DeltaOut
   }, { quote: { ground: ["the revision"], repair: false } })
-  (settle(Method.delta, { findings: out.findings }, b, source_urls(b.sources)), out.resolved)
+  (settle(Method.delta, { findings: out.findings }, source_urls(b.sources)), out.resolved)
 }
 
 /// The improvement pass (workflow: improvement pass): one model pass over an artifact whose review
@@ -789,23 +790,4 @@ test "claims_in drops, and never guesses at, the claims the doc comment of repro
   // The same bullets under a heading that ends in `:` are kept, blank lines or not.
   assert_eq(list.len(claims_in("Totals:\n\n- 900 - 500 = 400")), 1)
   assert_eq(list.len(claims_in("Totals:\n\n\n* 900 - 500 = 400")), 1)
-}
-
-test "an absence defect is replaced by the deterministic check's finding at the same place, or dropped" {
-  let no_acceptance = "Goal: Move it.\nSteps:\n1. Back up.\n2. Copy."
-  let b: Brief = { artifact: no_acceptance, kind: ArtifactKind.plan, goals: "Goal: Move it.", sources: "", persona: false }
-  let raw: RawFinding = {
-    severity: Severity.acceptance_changing,
-    location: "acceptance",
-    impact: "No acceptance criteria are stated.",
-    confidence: Confidence.high,
-    basis: Basis.check,
-    fix_or_check: "Add some.",
-  }
-  let routed = route_absence(b, [raw])
-  assert_eq(list.len(routed), 1)
-  assert(routed[0].method is granularity and routed[0].basis is check, "the check's own finding")
-  assert_eq(route_absence(b, [{ ..raw, location: "Step 3" }]), [])
-  assert_eq(route_absence({ ..b, kind: ArtifactKind.report }, [raw]), [])
-  assert_eq(route_absence({ ..b, artifact: "Acceptance:\n- Rows match\nSteps:\n1. Back up." }, [raw]), [])
 }

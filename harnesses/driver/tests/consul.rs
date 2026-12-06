@@ -489,31 +489,99 @@ fn a_finding_its_own_quote_refutes_is_dropped() {
 }
 
 #[test]
-fn an_absence_defect_takes_the_deterministic_granularity_path() {
-    // The plan has no acceptance criteria: the model's absence finding is confirmed by the
-    // structural check, and is reported as that check's own finding, not on the model's word.
+fn a_model_absence_finding_is_dropped_and_the_plan_structure_check_stands_alone() {
+    // The plan has no acceptance criteria. The plan-structure check reports that on its own (it is
+    // granularity's own, method "granularity"); the model's absence finding adds nothing and is
+    // never reported on its word.
     let absent = finding_json("Acceptance", "No acceptance criteria are stated.", r#""absent": true"#);
-    let ran = run_when("plan_no_acceptance", &plan_replies(&[(DEFEAT, &absent), (VERIFY, SUPPORTED)]));
-    assert_eq!(verify_calls(&ran), 0, "an absence defect is not verified against a quote");
+    let ran = run_when("plan_no_acceptance", &plan_replies(&[(WARRANT, &absent), (VERIFY, SUPPORTED)]));
+    assert!(order(&ran).contains(&"warrant"), "the warrant method ran: {:?}", order(&ran));
+    assert_eq!(verify_calls(&ran), 0, "an absence finding is not verified against a quote");
     let c = ran.json();
     let fs = findings(&c);
-    assert_eq!(fs.len(), 1, "the check's finding and the model's are one: {c}");
+    assert_eq!(fs.len(), 1, "{c}");
     assert_eq!(fs[0]["method"], "granularity");
-    assert_eq!(fs[0]["basis"], "check");
     assert_eq!(fs[0]["location"], "Acceptance");
     assert!(!fs[0]["impact"].as_str().unwrap().contains("No acceptance criteria are stated"), "{c}");
+    // Positive control: the same reply with a real quote and no `absent` is delivered and kept.
+    let quoted = finding_json("Acceptance", "No acceptance criteria are stated.", r#""quote": "Copy the rows to MySQL.""#);
+    let ran = run_when("plan_no_acceptance", &plan_replies(&[(WARRANT, &quoted), (VERIFY, SUPPORTED)]));
+    assert_eq!(verify_calls(&ran), 1, "{:?}", order(&ran));
+    let c = ran.json();
+    assert!(findings(&c).iter().any(|f| f["method"] == "warrant"), "the control finding is kept: {c}");
 }
 
 #[test]
-fn an_absence_defect_the_check_does_not_confirm_is_dropped() {
-    // The plan states its acceptance criteria, so the structural check finds nothing missing.
+fn a_model_absence_finding_on_a_plan_with_criteria_reports_nothing() {
     let absent = finding_json("Acceptance", "No acceptance criteria are stated.", r#""absent": true"#);
     let ran = run_when("clean_plan", &plan_replies(&[(WARRANT, &absent)]));
+    assert!(order(&ran).contains(&"warrant"), "{:?}", order(&ran));
     let c = ran.json();
     assert!(findings(&c).is_empty(), "{c}");
     assert_eq!(c["verdict"], "accept");
-    // Nor is one at a place the check does not look at.
-    let elsewhere = finding_json("Step 4", "A step to verify the copy is missing.", r#""absent": true"#);
-    let c = run_when("plan_no_acceptance", &plan_replies(&[(WARRANT, &elsewhere)])).json();
-    assert!(findings(&c).iter().all(|f| f["method"] == "granularity"), "{c}");
+}
+
+/// Four quoted findings from one method, the fourth acceptance-changing.
+fn four_findings() -> String {
+    let one = |loc: &str, sev: &str, quote: &str| {
+        format!(
+            r#"{{"severity": "{sev}", "location": "{loc}", "impact": "Problem at {loc} unlike the others.",
+            "confidence": "high", "basis": "check", "fix_or_check": "Fix {loc}.", "quote": "{quote}"}}"#
+        )
+    };
+    format!(
+        r#"{{"findings": [{}, {}, {}, {}]}}"#,
+        one("Step 1", "improvement", "Back up PostgreSQL and test a restore."),
+        one("Step 2", "improvement", "Copy the rows to MySQL."),
+        one("Step 3", "improvement", "Compare row counts."),
+        one("Acceptance", "acceptance_changing", "Row counts match for every table"),
+    )
+}
+
+#[test]
+fn findings_past_the_verify_cap_are_kept_unverified_and_a_blocker_is_verified_first() {
+    let four = four_findings();
+    let ran = run_when(
+        "clean_plan",
+        &plan_replies(&[(WARRANT, &four), (VERIFY, UNKNOWN), (VERIFY, UNKNOWN), (VERIFY, UNKNOWN), (VERIFY, UNKNOWN)]),
+    );
+    assert_eq!(verify_calls(&ran), 3, "the cap is three verify calls: {:?}", order(&ran));
+    let c = ran.json();
+    assert_eq!(findings(&c).len(), 4, "no finding is dropped for the cap: {c}");
+    assert!(findings(&c).iter().any(|f| f["location"] == "Acceptance"), "the blocker is present: {c}");
+    assert_eq!(c["verdict"], "revise");
+}
+
+#[test]
+fn a_finding_the_verify_pass_refutes_is_counted_in_the_summary() {
+    let real = finding_json("Step 2", "The copy loses rows.", REAL_QUOTE);
+    let c = run_when("clean_plan", &plan_replies(&[(WARRANT, &real), (VERIFY, REFUTED)])).json();
+    assert!(c["summary"].as_str().unwrap().contains("dropped 1 finding(s)"), "{c}");
+    let kept = run_when("clean_plan", &plan_replies(&[(WARRANT, &real), (VERIFY, SUPPORTED)])).json();
+    assert!(!kept["summary"].as_str().unwrap().contains("dropped"), "{kept}");
+}
+
+#[test]
+fn a_verify_call_that_fails_fails_its_method_and_the_review_never_accepts() {
+    // No verify reply is scripted, so the model call fails (ModelFailed) inside the warrant method.
+    let real = finding_json("Step 2", "The copy loses rows.", REAL_QUOTE);
+    let ran = run_when("clean_plan", &plan_replies(&[(WARRANT, &real)]));
+    assert_eq!(verify_calls(&ran), 1, "{:?}", order(&ran));
+    let c = ran.json();
+    assert_eq!(c["failed"], serde_json::json!(["warrant"]), "{c}");
+    assert_ne!(c["verdict"], "accept");
+    assert!(c["summary"].as_str().unwrap().starts_with("Incomplete"), "{c}");
+}
+
+#[test]
+fn running_out_of_model_calls_is_loud_never_a_quiet_accept() {
+    let ran = run_when("tight_budget", &plan_replies(&[]));
+    match &ran.outcome {
+        Err(e) => assert!(e.to_lowercase().contains("budget"), "{e}"),
+        Ok(_) => {
+            let c = ran.json();
+            assert!(!c["failed"].as_array().unwrap().is_empty(), "{c}");
+            assert_ne!(c["verdict"], "accept");
+        }
+    }
 }

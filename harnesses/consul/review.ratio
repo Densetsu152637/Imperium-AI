@@ -50,6 +50,10 @@ pub type RawFinding = {
 /// What a model-pass method returns.
 pub type MethodFindings = { findings: [RawFinding] }
 
+/// A method's findings and how many findings its verify pass dropped because their own quote
+/// refuted them (audited in the critique's summary).
+pub type Reviewed = { findings: [Finding], dropped: Int }
+
 /// One finding in Consul's critique.
 pub type Finding = {
   id: Str,
@@ -326,8 +330,9 @@ pub fn summary(kind: ArtifactKind, findings: [Finding], methods: [Method]) -> St
 /// Converts a method's raw findings into findings of that method. A finding is kept only when it
 /// quotes the artifact: Ratio checked the `quote` against the artifact when it read the reply, and
 /// replaced one it did not find with nothing, so a finding with no quote is one the artifact does
-/// not contain, and it is dropped. An absence defect (`absent`) has nothing to quote and is
-/// settled by the deterministic granularity check instead (`methods.ratio`, `route_absence`). A
+/// not contain, and it is dropped. A model's absence finding (`absent`) has nothing to quote and is
+/// dropped too: a missing step or criterion is found only by the plan-structure check, which runs on
+/// its own in `granularity` and does not read what the model said. A
 /// finding with a blank location, impact or fix is dropped (schema.py refuses blank fields); cited
 /// URLs are kept only when they are exactly one of the `given` sources, so a model can never
 /// introduce a citation. Ids are set by `merge`.
