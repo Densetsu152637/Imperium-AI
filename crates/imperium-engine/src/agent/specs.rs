@@ -183,11 +183,13 @@ pub(super) fn recall_scope_spec() -> ToolSpec {
         name: crate::scope_recall::RECALL_TOOL.into(),
         description: "Read back the tool results of your own finished work that were moved out \
                       of the conversation; its <scope-summary> or its line in the <scope-index> \
-                      names the id. Returns them as data, each with the label and untrusted flag it \
+                      names the id, as a number or as the name it writes (such as t1/7). Only \
+                      scopes the conversation or its scope index still names can be read back. \
+                      Returns them as data, each with the label and untrusted flag it \
                       was stored with; long results come in pages, each saying how to read on."
             .into(),
         parameters: json!({"type": "object", "properties": {
-            "id": {"type": "integer", "description": "The number of one of your own scopes, as its summary or index line names it (in t1/7, the 7)"},
+            "id": {"type": ["integer", "string"], "description": "One of your own scopes, as its summary or index line names it: a number (7, or \"7\") or its full name (\"t1/7\")"},
             "part": {"type": "string", "description": "summary, files, or call:<n> (the nth result, from 1); every result when left out"},
             "range": {"type": "object", "description": "Where to read from, as a previous page says", "properties": {
                 "offset": {"type": "integer", "description": "Characters into the results"},

@@ -228,7 +228,11 @@ scope book ejected it (one still in the conversation, or one never stored, is an
 says which), and only when the stored copy is the scope the conversation names: the same title,
 labels and trust as its summary block or, once that is compacted away, its index line, and the
 same size while the block is there. Otherwise, as when the store was lost or replaced and the
-id used again, the scope is "no longer available" and nothing is returned. `part` is `summary`, `files` or `call:<n>`; every result when left out. The result is a
+id used again, the scope is "no longer available" and nothing is returned. So only the scopes
+the conversation still names, by a summary block or a line of its scope index (the newest 40),
+can be recalled; one that nothing names any more is "no longer available" too. The `id`
+parameter takes an integer or a string, so `"7"` and `"t1/7"` (the form a subagent's blocks
+write) are accepted as they are. `part` is `summary`, `files` or `call:<n>`; every result when left out. The result is a
 `<recalled-scope id="<name>">` frame marked as reference data, with each result in a `<recalled-part>` that
 repeats its tool, arguments, source label and untrusted flag from the store; the text is the
 stored text exactly, except that an opening of the frame's tags, a scope summary or index, the

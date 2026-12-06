@@ -138,3 +138,38 @@ impl Agent {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scope_store::AgentKey;
+
+    #[test]
+    fn the_id_schema_takes_the_forms_a_summary_block_writes() {
+        let spec = recall_scope_spec();
+        let id = &spec.parameters["properties"]["id"];
+        assert_eq!(id["type"], serde_json::json!(["integer", "string"]));
+        // What a subagent's block says (`recall_scope(id=t1/7)`), and the number forms, all
+        // name the same scope of that subagent.
+        let t1 = AgentKey::subagent("t1");
+        let own = ScopeRef::new(t1.clone(), 7);
+        for value in [
+            serde_json::json!("t1/7"),
+            serde_json::json!(" t1/7 "),
+            serde_json::json!("7"),
+            serde_json::json!(7),
+        ] {
+            assert_eq!(
+                scope_recall::requested(&value, &t1),
+                Ok(own.clone()),
+                "{value}"
+            );
+        }
+        // The root's string form is its bare number.
+        assert_eq!(
+            scope_recall::requested(&serde_json::json!("7"), &AgentKey::Root),
+            Ok(ScopeRef::root(7))
+        );
+        assert!(scope_recall::requested(&serde_json::json!("t1/7"), &AgentKey::Root).is_err());
+    }
+}
