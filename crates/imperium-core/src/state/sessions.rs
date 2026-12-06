@@ -793,6 +793,7 @@ impl DaemonState {
         parent: &str,
         child: &str,
         referenced: &[&str],
+        max_scope: u32,
     ) -> Result<(), String> {
         let sessions = self.paths.data_dir().join("sessions");
         imperium_engine::inherit_scopes(
@@ -801,6 +802,7 @@ impl DaemonState {
             parent,
             child,
             referenced,
+            max_scope,
         )
         .map_err(|error| format!("could not copy the session's ejected scopes: {error}"))
     }
@@ -863,7 +865,9 @@ impl DaemonState {
                 referenced.push(given);
             }
             self.inherit_saved_results(id, &new_id, &referenced)?;
-            self.inherit_saved_scopes(id, &new_id, &referenced)?;
+            // Only scopes up to the highest the kept journal names (the branch point) are copied.
+            let bound = imperium_engine::highest_referenced_scope(&[kept.as_ref()]);
+            self.inherit_saved_scopes(id, &new_id, &referenced, bound)?;
             if let Some(messages) = messages {
                 let messages = match String::from_utf8(messages) {
                     Ok(text) => rewrite_results_prefix(&text, id, &new_id).into_bytes(),

@@ -241,6 +241,13 @@ fn folder_bytes(dir: &Path) -> u64 {
         .into_iter()
         .flatten()
         .flatten()
+        // A `.tmp` is a write in flight or left by a crash, and the next write replaces it.
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_none_or(|name| !name.ends_with(".tmp"))
+        })
         .filter_map(|entry| entry.metadata().ok())
         .filter(std::fs::Metadata::is_file)
         .map(|metadata| std::fs::Metadata::len(&metadata))

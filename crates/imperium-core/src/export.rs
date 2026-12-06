@@ -867,9 +867,10 @@ mod tests {
     fn an_export_never_carries_what_the_result_like_folders_hold() {
         // The folders beside a journal that hold what the conversation once held (saved tool
         // results, ejected scopes) are on one list, and an export, which is built from the
-        // journal's events alone, leaves every folder on it out. A surface that copies a
-        // session's files (item 11's share and sync, the phone replay) must consult the same
-        // list through `is_result_like`.
+        // journal's events alone, so it is safe by construction: it never reads these folders,
+        // and the check below guards that. `RESULT_LIKE_DIRS` is for future surfaces that copy a
+        // session's files (share, sync, the phone replay), which must consult the same list
+        // through `is_result_like`.
         let dir = tempfile::tempdir().unwrap();
         let journal = dir.path().join("s1.jsonl");
         let marker = "FOLDER-ONLY-SECRET";

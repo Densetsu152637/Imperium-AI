@@ -167,25 +167,36 @@ pub fn scopes_dir(journal: &Path) -> PathBuf {
     journal.with_extension(SCOPES_EXT)
 }
 
-/// The scope ids a text names through a stub or a summary block.
+/// The scope ids a text names through a stub or a summary block. The texts callers pass are
+/// often JSON (a serialized conversation or a journal), where the quote in a summary block is
+/// escaped (`\"`), so each text is also read with that escape undone.
 pub(crate) fn referenced_ids(texts: &[&str]) -> BTreeSet<ScopeId> {
     let mut ids = BTreeSet::new();
     for text in texts {
-        for marker in [EJECTED_STUB_OPEN, SUMMARY_OPEN] {
-            for (at, _) in text.match_indices(marker) {
-                let digits: String = text[at + marker.len()..]
-                    .chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect();
-                if let Ok(id) = digits.parse::<ScopeId>()
-                    && id != UNSCOPED
-                {
-                    ids.insert(id);
+        let unescaped = text.contains("\\\"").then(|| text.replace("\\\"", "\""));
+        for text in std::iter::once(*text).chain(unescaped.as_deref()) {
+            for marker in [EJECTED_STUB_OPEN, SUMMARY_OPEN] {
+                for (at, _) in text.match_indices(marker) {
+                    let digits: String = text[at + marker.len()..]
+                        .chars()
+                        .take_while(char::is_ascii_digit)
+                        .collect();
+                    if let Ok(id) = digits.parse::<ScopeId>()
+                        && id != UNSCOPED
+                    {
+                        ids.insert(id);
+                    }
                 }
             }
         }
     }
     ids
+}
+
+/// The highest scope id the texts name: the bound for [`inherit_scopes`] when the texts are the
+/// part of the conversation up to the branch point (`0` when they name none).
+pub fn highest_referenced_scope(texts: &[&str]) -> ScopeId {
+    referenced_ids(texts).into_iter().max().unwrap_or(UNSCOPED)
 }
 
 /// A session's scope store.
@@ -250,7 +261,12 @@ impl ScopeStore {
         let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
         check_budget(&dirs, size, replacing, self.cap)?;
         let tmp = write_tmp(&self.dir, &format!("{}.json", scope.id), &bytes)?;
+        // The index stops naming the id before its file changes, so a crash between the rename
+        // and the index update leaves an index that does not match the files, and the next read
+        // rebuilds it instead of trusting a stale entry.
+        self.update_index(scope.id, None);
         std::fs::rename(&tmp, &final_path)?;
+        sync_dir(&self.dir);
         self.update_index(scope.id, Some(entry_of(&scope, size)));
         Ok(())
     }
@@ -341,7 +357,11 @@ impl ScopeStore {
     /// Makes the folder if it is missing, refusing one that is a link (before and after).
     fn prepare(&self) -> std::io::Result<()> {
         refuse_link(&self.dir)?;
+        let existed = self.dir.is_dir();
         std::fs::create_dir_all(&self.dir)?;
+        if !existed && let Some(parent) = self.dir.parent() {
+            sync_dir(parent);
+        }
         refuse_link(&self.dir)
     }
 
@@ -418,6 +438,18 @@ impl ScopeStore {
     }
 }
 
+/// Flushes the folder `dir` itself, so a rename or a new entry in it survives a power loss. Done
+/// on Unix by opening the folder and syncing it; `std` cannot open a folder for sync on Windows,
+/// where this does nothing (NTFS journals the rename, but it is not forced to disk here).
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(folder) = std::fs::File::open(dir) {
+        let _ = folder.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
 fn entry_of(scope: &StoredScope, bytes: u64) -> IndexEntry {
     IndexEntry {
         id: scope.id,
@@ -457,6 +489,9 @@ fn parse(text: &str, id: ScopeId) -> std::io::Result<StoredScope> {
             scope.id
         )));
     }
+    // The flag is derived from the parts, never trusted from the file.
+    let mut scope = scope;
+    scope.untrusted = scope.parts.iter().any(|part| part.untrusted);
     Ok(scope)
 }
 
@@ -525,7 +560,8 @@ fn write_tmp(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
 /// A scope the prefix does not name (one after the branch point) is not copied. The copies are
 /// rewritten so the parent's results folder, and its scope folder, in any path they hold become
 /// the child's, whose copy of the files the paths now name; a recall in the child therefore
-/// reads the child's own `results/`. A folder that is a link, on either side, is never followed:
+/// reads the child's own `results/`. Only scopes with an id of at most `max_scope` (the highest
+/// at the branch point) are copied, so a later scope the text happens to name is not. A folder that is a link, on either side, is never followed:
 /// a parent's has nothing to copy, a child's is an error.
 pub fn inherit_scopes(
     parent_journal: &Path,
@@ -533,6 +569,7 @@ pub fn inherit_scopes(
     parent: &str,
     child: &str,
     referenced: &[&str],
+    max_scope: ScopeId,
 ) -> std::io::Result<()> {
     let from = ScopeStore::for_journal(parent_journal);
     let to = ScopeStore::for_journal(child_journal);
@@ -544,7 +581,10 @@ pub fn inherit_scopes(
             "the scope folder is a link, which is never followed",
         ));
     }
-    for id in referenced_ids(referenced) {
+    for id in referenced_ids(referenced)
+        .into_iter()
+        .filter(|id| *id <= max_scope)
+    {
         let path = from.file(id);
         if is_link(&path) {
             continue;
@@ -903,6 +943,42 @@ mod tests {
     }
 
     #[test]
+    fn ids_are_found_in_json_serialized_messages() {
+        let block =
+            format!("{SUMMARY_OPEN}7\" title=\"t\">body</scope-summary> {EJECTED_STUB_OPEN}5]");
+        let json = serde_json::to_string(&[serde_json::json!({"role": "user", "content": block})])
+            .unwrap();
+        assert!(
+            !json.contains(SUMMARY_OPEN),
+            "the quote is escaped in {json}"
+        );
+        assert_eq!(referenced_ids(&[&json]), BTreeSet::from([5, 7]));
+        assert_eq!(highest_referenced_scope(&[&json]), 7);
+        assert_eq!(highest_referenced_scope(&["none"]), 0);
+    }
+
+    #[test]
+    fn the_untrusted_flag_comes_from_the_parts_and_a_crash_leaves_no_stale_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScopeStore::at(dir.path().join("s.scopes"));
+        let mut scope = stored(1, "x");
+        scope.parts[0].untrusted = true;
+        store.put(&scope).unwrap();
+        // A file whose flag disagrees with its parts reads as the parts say.
+        let mut lie = serde_json::to_value(store.get(1).unwrap().unwrap()).unwrap();
+        lie["untrusted"] = false.into();
+        std::fs::write(store.file(1), serde_json::to_vec(&lie).unwrap()).unwrap();
+        assert!(store.get(1).unwrap().unwrap().untrusted);
+        assert!(store.index()[0].untrusted);
+        // A crash after the index was written without the id, before its file was renamed over:
+        // the index and the files disagree, so the index is rebuilt from the files.
+        store.update_index(1, None);
+        let rebuilt = store.index();
+        assert_eq!(rebuilt.len(), 1);
+        assert_eq!(rebuilt[0].id, 1);
+    }
+
+    #[test]
     fn a_branch_gets_its_own_copy_of_the_scopes_its_prefix_names() {
         let dir = tempfile::tempdir().unwrap();
         let (parent_journal, child_journal) =
@@ -928,6 +1004,7 @@ mod tests {
             "aaaa",
             "bbbb",
             &[&prefix, "x"],
+            2,
         )
         .unwrap();
 
@@ -946,7 +1023,7 @@ mod tests {
                 .contains("aaaa.results")
         );
         let none = dir.path().join("cccc.jsonl");
-        inherit_scopes(&parent_journal, &none, "aaaa", "cccc", &["no stubs"]).unwrap();
+        inherit_scopes(&parent_journal, &none, "aaaa", "cccc", &["no stubs"], 9).unwrap();
         assert!(!scopes_dir(&none).exists());
         // The parent can go: the child's copies stay.
         std::fs::remove_dir_all(parent.dir()).unwrap();
@@ -974,6 +1051,7 @@ mod tests {
             "aaaa",
             "bbbb",
             &[&prefix],
+            9,
         )
         .unwrap();
         assert!(!scopes_dir(&child).exists());
@@ -989,6 +1067,7 @@ mod tests {
             "cccc",
             "dddd",
             &[&prefix],
+            9,
         );
         assert!(result.is_err());
         assert!(names(&target).is_empty());

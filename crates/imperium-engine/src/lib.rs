@@ -72,7 +72,7 @@ pub use session::{
     BridgeError, Session, SessionClosed, SessionConfig, SessionMemory, SessionOptions,
     new_session_id,
 };
-pub use scope_store::{inherit_scopes, scopes_dir};
+pub use scope_store::{highest_referenced_scope, inherit_scopes, scopes_dir};
 pub use spill::{RESULT_LIKE_DIRS, SAVED_TO, SPILL_MARKER, is_result_like, results_dir};
 pub use status::next_attempt;
 pub use title::task_title;

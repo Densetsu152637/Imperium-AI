@@ -150,7 +150,8 @@ the session is archived, and it counts against the same 512 MiB budget as the sa
 scope is also bounded in size). A branch gets its own copy of the scopes its conversation names,
 with the paths in them pointing at the branch's own results folder. The folders beside a journal
 that hold what a conversation once held (`results` and `scopes`) are on one list, which an export,
-a share or a sync must leave out. The engine does not write to the store yet.
+a share or a sync must leave out; an export is safe by construction (it is built from the journal's
+events alone and never reads them), and the list is for surfaces that will copy a session's files. The engine does not write to the store yet.
 
 **Following the model.** `auto` follows the root's model, which can change in a session
 (escalating to a hosted model, or switching to a local one): the tools offered are chosen each
