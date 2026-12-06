@@ -19,8 +19,17 @@ test("no file in the package imports @tauri-apps or reaches into apps/", () => {
   assert.ok(files.length > 0);
   for (const file of files) {
     const text = readFileSync(file, "utf8");
-    assert.doesNotMatch(text, /@tauri-apps\//, file);
-    assert.doesNotMatch(text, /from "[^"]*\bapps\//, file);
+    // Every module specifier (static, side-effect, dynamic or require) must be relative, a
+    // node: builtin or the protocol types.
+    const specifiers = [...text.matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["']([^"']+)["']/g)].map(
+      (match) => match[1],
+    );
+    for (const specifier of specifiers) {
+      assert.ok(
+        specifier.startsWith(".") || specifier.startsWith("node:") || specifier === "@imperium/protocol",
+        `${file} imports ${specifier}`,
+      );
+    }
   }
   const manifest = readFileSync(join(root, "package.json"), "utf8");
   assert.doesNotMatch(manifest, /@tauri-apps\//);
