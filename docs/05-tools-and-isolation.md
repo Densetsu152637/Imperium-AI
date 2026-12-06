@@ -1286,7 +1286,9 @@ the class nor that list.
   [server mode](02-architecture.md#server-mode-implemented)).
 - **The same settings by other names:** `workspaces.move` (which is `config.set` of
   `workspaces.root`) and `models.set_config` (saved model settings: hidden and switched-off
-  models, a row's endpoint, context and launch settings) take the same gate and answer `-32013`;
+  models, a row's endpoint, context and launch settings), `models.use`, `models.add_folder`,
+  `models.remove_folder` and a `models.add_endpoint` that makes its model the default (they
+  write `models.default` or `models.folders`) take the same gate and answer `-32013`;
   a `models.set_config` dry run saves nothing and stays open. **Model cards are the exception:**
   an agent writes what a model is good at with its `set_model_card` tool, which asks as the
   rules say, is recorded, and is undone with `config.undo`; it does not go through

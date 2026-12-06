@@ -98,24 +98,42 @@ impl Connection {
                     Ok(self.state.local_models())
                 })
             }
+            // `models.add_folder`, `models.remove_folder` and `models.use` write `models.folders`
+            // and `models.default`, settings only the user changes: the same gate as
+            // `config.set` of them (`-32013`).
             ModelFolderAdd::NAME => {
+                let admitted = self.user_only_setting_gate("change models.folders");
                 call_later::<ModelFolderAdd, _>(c.params.take(), c.later, |params| {
-                    crate::onboarding::add_folder(Arc::clone(&self.state), params)
+                    let work = crate::onboarding::add_folder(Arc::clone(&self.state), params);
+                    async move {
+                        admitted?;
+                        work.await
+                    }
                 })
             }
             ModelFolderRemove::NAME => {
+                let admitted = self.user_only_setting_gate("change models.folders");
                 call_later::<ModelFolderRemove, _>(c.params.take(), c.later, |params| {
-                    crate::onboarding::remove_folder(Arc::clone(&self.state), params)
+                    let work = crate::onboarding::remove_folder(Arc::clone(&self.state), params);
+                    async move {
+                        admitted?;
+                        work.await
+                    }
                 })
             }
             ModelRescan::NAME => call_later::<ModelRescan, _>(c.params.take(), c.later, |_| {
                 crate::onboarding::rescan_models(Arc::clone(&self.state))
             }),
             ModelUse::NAME => call::<ModelUse>(c.params.take(), |params: ModelUseParams| {
+                self.user_only_setting_gate("change models.default")?;
                 crate::onboarding::use_model(&self.state, params)
             }),
+            // Adding an endpoint that becomes the default writes `models.default` too.
             ModelAddEndpoint::NAME => {
                 call::<ModelAddEndpoint>(c.params.take(), |params: ModelAddEndpointParams| {
+                    if params.make_default {
+                        self.user_only_setting_gate("change models.default")?;
+                    }
                     crate::onboarding::add_endpoint(&self.state, params)
                 })
             }

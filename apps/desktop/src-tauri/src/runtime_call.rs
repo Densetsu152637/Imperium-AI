@@ -30,6 +30,9 @@
 //! - the model dialog's and the Local models panel's other saved model settings
 //!   (`models.set_config`: hidden and switched-off models, a row's settings), and moving the
 //!   working folders (`workspaces.move`);
+//! - the model choices that write `models.default` or `models.folders`: `models.use`,
+//!   `models.add_folder`, `models.remove_folder`, and `models.add_endpoint` (which can make the
+//!   new endpoint's model the default);
 //! - `config.set` of every setting that is not one an agent may set ([`AGENT_SETTABLE`]): the
 //!   phone, API, terminal and runtime settings, the ones that widen what agents may do, where
 //!   files are kept, which model runs, and any setting added later, and of no other key.
@@ -44,7 +47,7 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, local_endpoint, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 41] = [
+const METHODS: [&str; 45] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
@@ -86,6 +89,10 @@ const METHODS: [&str; 41] = [
     "schedules.run",
     "projects.message",
     "workspaces.move",
+    "models.use",
+    "models.add_folder",
+    "models.remove_folder",
+    "models.add_endpoint",
 ];
 /// How long the daemon may take to answer (it starts the work and answers at once).
 const LIMIT: Duration = Duration::from_secs(60);
@@ -298,6 +305,14 @@ mod tests {
         }
         assert!(allowed("models.set_config", &serde_json::json!({})));
         assert!(allowed("workspaces.move", &serde_json::json!({})));
+        for method in [
+            "models.use",
+            "models.add_folder",
+            "models.remove_folder",
+            "models.add_endpoint",
+        ] {
+            assert!(allowed(method, &serde_json::json!({})), "{method}");
+        }
     }
 
     /// A call is made only when the window is attached to the local daemon: another daemon's

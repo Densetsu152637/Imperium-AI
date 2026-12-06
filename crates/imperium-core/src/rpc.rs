@@ -2312,6 +2312,46 @@ mod tests {
             json!({"local": [], "table": [], "hidden": ["a:b"], "dry_run": true}),
         ));
         assert_ne!(error_code(&dry), Some(codes::USER_ONLY_SETTING));
+        // The calls that write `models.default` or `models.folders` take the same gate.
+        let used = connection.handle_text(&request(7, ModelUse::NAME, json!({"model": "a:b"})));
+        assert_eq!(error_code(&used), Some(codes::USER_ONLY_SETTING));
+        let endpoint = |id: i64, make_default: bool| {
+            request(
+                id,
+                ModelAddEndpoint::NAME,
+                json!({"id": "e", "base_url": "https://example.invalid/v1", "model": "m",
+                       "make_default": make_default}),
+            )
+        };
+        assert_eq!(
+            error_code(&connection.handle_text(&endpoint(8, true))),
+            Some(codes::USER_ONLY_SETTING)
+        );
+        assert_ne!(
+            error_code(&connection.handle_text(&endpoint(9, false))),
+            Some(codes::USER_ONLY_SETTING)
+        );
+        let folder = tempfile::tempdir().unwrap();
+        for (id, method) in [(10, ModelFolderAdd::NAME), (11, ModelFolderRemove::NAME)] {
+            let handled = connection.handle_text(&request(
+                id,
+                method,
+                json!({"path": folder.path().display().to_string()}),
+            ));
+            match handled.deferred.expect("a deferred reply").await.outcome {
+                Outcome::Error(error) => {
+                    assert_eq!(error.code, codes::USER_ONLY_SETTING, "{method}");
+                }
+                other => panic!("{method}: expected a refusal, got {other:?}"),
+            }
+        }
+        assert!(
+            !Paths::under(home.path()).user_config_file().exists()
+                || !std::fs::read_to_string(Paths::under(home.path()).user_config_file())
+                    .unwrap()
+                    .contains("folders"),
+            "no folder was saved"
+        );
     }
 
     #[tokio::test]

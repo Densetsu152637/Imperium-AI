@@ -83,8 +83,10 @@ attachment-description limits. `config.set` of any other setting (what widens wh
 where files are kept, which model runs, what agents remember, how long and how widely they run,
 and `limits.*` and `hardware.*`; the full class is in
 [05](05-tools-and-isolation.md#user-only-settings)) is answered only to the user's own process,
-with `-32013` (`USER_ONLY_SETTING`) to anyone else; so are `workspaces.move` and
-`models.set_config` (model cards excepted, which agents write with `set_model_card`). A new
+with `-32013` (`USER_ONLY_SETTING`) to anyone else; so are `workspaces.move`,
+`models.set_config` (model cards excepted, which agents write with `set_model_card`),
+`models.use`, `models.add_folder`, `models.remove_folder` and a `models.add_endpoint` that makes
+its model the default. A new
 setting is user-only until it is named as one an agent may set. `workspaces.root` never names a
 folder inside, or holding, the configuration or data folder (the default
 `<data>/workspaces` excepted). A daemon or CLI started by a command an agent ran ignores

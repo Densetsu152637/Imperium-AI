@@ -615,9 +615,9 @@ function ModelTable({
   }
   const use = (row: LocalModelRow) => {
     setError(null);
-    client
-      ?.call<ModelUseResult>("models.use", { model: localSpec(row) })
-      .then(onChanged, (failure) => setError(message(failure)));
+    if (!client) return;
+    // `models.default` is the user's own setting: the app's own connection.
+    callAsUser<ModelUseResult>(client, "models.use", { model: localSpec(row) }).then(onChanged, (failure) => setError(message(failure)));
   };
   const test = async (row: LocalModelRow) => {
     if (!client) return;

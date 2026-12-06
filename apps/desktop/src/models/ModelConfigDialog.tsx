@@ -215,7 +215,7 @@ export function ModelConfigDialog({
     try {
       // The new default first: the daemon refuses to switch the old one off while it is the default.
       if (defaultOff !== null && newDefault !== "") {
-        await client.call("models.use", { model: newDefault });
+        await callAsUser(client, "models.use", { model: newDefault });
         switchedDefault = newDefault;
       }
       const result = await callAsUser<ModelConfigResult>(client, "models.set_config", params);
