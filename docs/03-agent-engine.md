@@ -1271,8 +1271,11 @@ and what it writes and makes belongs to that frame.
   MCP server's sampling request, the session's generated title, and session search (from the
   first labelled event on, the session's chunks are indexed by keyword only and never embedded,
   and a query its agents write is never embedded; an agent's search in any other session never
-  reads those chunks, while the user's own search does). A subagent a labelled conversation
-  steers or queues a message to is labelled too, and so is a retry of its task.
+  reads those chunks, while the user's own search does; a labelled session's title is always its
+  first message's words, never model-written). A subagent a labelled conversation
+  steers or queues a message to is labelled too, and so is a retry of its task. Every client of
+  the daemon's RPC counts as the user, including a mod page holding the loopback token: its
+  `session.search` sees labelled chunks as the user's own search does.
 - **`model.chat`.** Sends the engine's system prompt for the conversation and its messages, streams
   the reply text of the main conversation to the client as `text_delta`, and adds the reply to
   the conversation when it is handed to the program. A call that is cut (cancelled, dropped, past

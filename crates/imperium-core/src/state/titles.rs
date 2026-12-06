@@ -207,9 +207,9 @@ async fn generate(
     let session = state.session(session_id)?;
     let model = state.title_model(&session)?;
     drop(session);
-    // A first exchange that read labelled (secret) data is not sent to a hosted model; the
-    // title is then the first message's words.
-    if !model.local && state.session_labelled(session_id) {
+    // A first exchange that read labelled (secret) data is never written up by a model, local
+    // or hosted: the title is then the first message's words (the user's own).
+    if state.session_labelled(session_id) {
         return None;
     }
     let exchange = format!(

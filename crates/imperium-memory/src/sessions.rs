@@ -787,13 +787,29 @@ impl SessionIndex {
             })
             .collect();
         let has_title = |id: &str, term: &String| titles.get(id).is_some_and(|w| w.contains(term));
+        // The collection's statistics count visible chunks only, so hidden ones cannot be
+        // inferred from how the visible ones rank.
+        let visible = |indexed: &Indexed| {
+            indexed.chunks.len().min(
+                indexed
+                    .labelled_from
+                    .filter(|_| query.exclude.is_some())
+                    .unwrap_or(usize::MAX),
+            )
+        };
         let total: usize = candidates
             .iter()
-            .map(|(_, indexed)| indexed.chunks.len() + usize::from(indexed.open.is_some()))
+            .map(|(id, indexed)| {
+                visible(indexed) + usize::from(open_words.contains_key(id.as_str()))
+            })
             .sum();
         let words: u64 = candidates
             .iter()
-            .flat_map(|(_, indexed)| indexed.lengths.iter().map(|n| u64::from(*n)))
+            .flat_map(|(_, indexed)| {
+                indexed.lengths[..visible(indexed)]
+                    .iter()
+                    .map(|n| u64::from(*n))
+            })
             .sum::<u64>()
             + open_words.values().map(|w| w.len() as u64).sum::<u64>();
         let average = if total == 0 {
@@ -806,12 +822,16 @@ impl SessionIndex {
             let containing: usize = candidates
                 .iter()
                 .map(|(id, indexed)| {
-                    indexed.postings.get(term).map_or(0, Vec::len)
-                        + usize::from(
-                            open_words
-                                .get(id.as_str())
-                                .is_some_and(|words| words.contains(term)),
-                        )
+                    indexed.postings.get(term).map_or(0, |postings| {
+                        postings
+                            .iter()
+                            .filter(|(chunk, _)| !hidden(indexed, *chunk as usize))
+                            .count()
+                    }) + usize::from(
+                        open_words
+                            .get(id.as_str())
+                            .is_some_and(|words| words.contains(term)),
+                    )
                 })
                 .sum();
             let titled = candidates
