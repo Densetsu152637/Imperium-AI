@@ -1497,10 +1497,9 @@ async fn a_call_after_the_connection_dropped_works_again_on_a_new_one() {
         )
         .await;
     assert_eq!(started["turn"]["outcome"], "completed", "{started}");
-    assert!(
-        started["turn"]["reconnections"].as_u64().unwrap() >= 1,
-        "{started}"
-    );
+    // The dropped connection was opened again before this call (the notification stream
+    // noticed the cut), and a report counts only reconnections during its own wait.
+    assert!(started["turn"].get("reconnections").is_none(), "{started}");
 }
 
 #[tokio::test]
