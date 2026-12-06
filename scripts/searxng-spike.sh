@@ -5,6 +5,8 @@
 # loopback, and probes it.
 #
 #   searxng-spike.sh lock             print a candidate runtimes/searxng/requirements.lock
+#   searxng-spike.sh lock-check       fail unless the committed lock pins every requirement of the
+#                                     pinned commit's requirements.txt (and the servers and build tools)
 #   searxng-spike.sh run granian      install, serve under Granian, probe
 #   searxng-spike.sh run waitress     the same under waitress
 #
@@ -23,6 +25,8 @@ PY="$(command -v python3 || command -v python)"
 work="$(winpath "${SPIKE_DIR:-$(mktemp -d)}")"
 mkdir -p "$work"
 lock="$repo/runtimes/searxng/requirements.lock"
+# The lock resolves only packages published before this instant, so a fresh compile reproduces it.
+LOCK_EXCLUDE_NEWER="2026-12-05T12:00:00Z"
 launcher="$repo/runtimes/searxng/imperium_searxng.py"
 
 # Download the pinned commit's archive, log its digest and unpack it (no `..`, no absolute names).
@@ -30,26 +34,20 @@ fetch_source() {
   local archive="$work/searxng.tar.gz"
   curl -fsSL --retry 3 -o "$archive" \
     "https://api.github.com/repos/searxng/searxng/tarball/${SEARXNG_COMMIT}"
-  "$PY" - "$archive" "$work/src" "${SEARXNG_ARCHIVE_SHA256:-}" <<'PYEOF'
+  "$PY" - "$archive" "$work/src" <<'PYEOF'
 import hashlib, os, sys, tarfile
-archive, dest, want = sys.argv[1:4]
+archive, dest = sys.argv[1:3]
+# Information only: the pin is the commit, not the archive's bytes.
 digest = hashlib.sha256(open(archive, "rb").read()).hexdigest()
-print(f"SPIKE_RESULT archive_sha256={digest} archive_bytes={os.path.getsize(archive)}")
-if want and want != digest:
-    sys.exit(f"archive digest mismatch: wanted {want}")
+print(f"SPIKE_RESULT archive_sha256={digest} archive_bytes={os.path.getsize(archive)} (informational)")
 os.makedirs(dest, exist_ok=True)
 with tarfile.open(archive) as tar:
     for member in tar.getmembers():
         parts = member.name.split("/")[1:]  # drop the archive's top folder
         if not parts or ".." in parts or os.path.isabs(member.name) or not (member.isfile() or member.isdir()):
             continue
-        target = os.path.join(dest, *parts)
-        if member.isdir():
-            os.makedirs(target, exist_ok=True)
-        else:
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            with tar.extractfile(member) as src, open(target, "wb") as out:
-                out.write(src.read())
+        member.name = "/".join(parts)  # strip the top folder
+        tar.extract(member, dest, filter="data")
 PYEOF
 }
 
@@ -63,10 +61,40 @@ cmd_lock() {
     printf '%s\n' setuptools wheel pybind11 "granian==${GRANIAN_VERSION}" "waitress==${WAITRESS_VERSION}"
   } > "$work/requirements.in"
   uv --no-config pip compile --universal --generate-hashes --only-binary :all: \
-    --python-version "$SEARXNG_PYTHON" -o "$work/requirements.lock" "$work/requirements.in" >&2
+    --python-version "$SEARXNG_PYTHON" --exclude-newer "$LOCK_EXCLUDE_NEWER" -o "$work/requirements.lock" "$work/requirements.in" >&2
   echo "----- BEGIN requirements.lock -----"
   cat "$work/requirements.lock"
   echo "----- END requirements.lock -----"
+}
+
+cmd_lock_check() {
+  fetch_source
+  "$PY" - "$work/src/requirements.txt" "$lock" "$GRANIAN_VERSION" "$WAITRESS_VERSION" <<'PYEOF'
+import re, sys
+req_path, lock_path, granian, waitress = sys.argv[1:5]
+def norm(n):
+    return re.sub(r"[-_.]+", "-", n).lower()
+wanted = {}
+for line in open(req_path, encoding="utf-8"):
+    line = line.split("#")[0].strip()
+    if not line:
+        continue
+    m = re.fullmatch(r"([A-Za-z0-9._-]+)\s*==\s*([^\s;]+)", line)
+    if not m:
+        sys.exit(f"requirements.txt line is not an exact pin: {line!r}")
+    wanted[norm(m.group(1))] = m.group(2)
+wanted["granian"], wanted["waitress"] = granian, waitress
+locked = {}
+for line in open(lock_path, encoding="utf-8"):
+    m = re.match(r"([A-Za-z0-9._-]+)==([^\s;]+)", line)
+    if m:
+        locked[norm(m.group(1))] = m.group(2)
+bad = [f"{n}=={v} (lock has {locked.get(n, 'nothing')})" for n, v in sorted(wanted.items()) if locked.get(n) != v]
+bad += [f"{n} (no pinned entry)" for n in ("setuptools", "wheel", "pybind11") if n not in locked]
+if bad:
+    sys.exit("the lock does not match the pinned commit:\n  " + "\n  ".join(bad))
+print(f"lock covers all {len(wanted)} requirements of the pinned commit")
+PYEOF
 }
 
 cmd_run() {
@@ -351,15 +379,19 @@ try:
 finally:
     stop()
     if args.strace and os.path.exists(strace_log):
+        # Egress is any connect to a non-loopback address, and any connect to port 53 (a lookup,
+        # even through the local 127.0.0.53 stub, names a host and reaches a resolver).
         far = set()
         for line in open(strace_log, errors="replace"):
+            if "AF_UNIX" in line:
+                continue
+            port = re.search(r"sin6?_port=htons\((\d+)\)", line)
             for m in re.finditer(r'inet_addr\("([^"]+)"\)|inet_pton\(AF_INET6, "([^"]+)"', line):
                 a = m.group(1) or m.group(2)
-                if not (a.startswith("127.") or a in ("::1", "0.0.0.0", "::")):
-                    far.add(a)
-        line = f"SPIKE_RESULT {label} egress_non_loopback={sorted(far)}"
-        print(line, flush=True)
-        summary(line)
+                dns = bool(port) and port.group(1) == "53"
+                if dns or not (a.startswith("127.") or a in ("::1", "0.0.0.0", "::")):
+                    far.add(f"{a}:{port.group(1) if port else '?'}")
+        check("egress-none", not far, f"connects={sorted(far)}")
 
 ok = all(results)
 line = f"SPIKE_RESULT {label} passed={str(ok).lower()}"
@@ -371,6 +403,7 @@ PYEOF
 
 case "${1:-}" in
   lock) cmd_lock ;;
+  lock-check) cmd_lock_check ;;
   run) cmd_run "${2:?granian or waitress}" ;;
-  *) echo "usage: $0 lock | run granian|waitress" >&2; exit 2 ;;
+  *) echo "usage: $0 lock | lock-check | run granian|waitress" >&2; exit 2 ;;
 esac

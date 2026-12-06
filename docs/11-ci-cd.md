@@ -386,10 +386,24 @@ main release.
 ### SearXNG live check (`searxng-live.yml`)
 
 The spike of the managed local search instance. On `ubuntu`, `macos` and `windows`, under
-Granian and under waitress, `scripts/searxng-spike.sh` installs the SearXNG commit pinned in
+Granian and under waitress, `scripts/searxng-spike.sh` installs the SearXNG commit named in
 `runtimes/searxng.env` with uv and the hashed wheels-only `runtimes/searxng/requirements.lock`,
 runs `runtimes/searxng/imperium_searxng.py` against a fake engine on `127.0.0.1`, and checks:
 `/healthz`, a search through the fake, `/image` 404, a wrong token 401, a wrong `Host` 403, a
 loopback-only listener, and `/imperium/suspensions` after the fake answers 429. The job log and
 summary record install size and time and start time per cell. It never contacts a real search
 engine, is informational, and is replaced by the real workflow when the install lands.
+
+- **The pin is the commit.** GitHub's archive of that commit is what is installed; its digest is
+  logged for information and is not pinned. Changing `SEARXNG_COMMIT` needs a change to the lock
+  in the same pull request (`scripts/ci/check-searxng-pin.sh`, in the `deny` job, like the Monty
+  pin), and the `candidate lock` job fails when the lock does not pin every requirement of that
+  commit's `requirements.txt`. The lock is compiled with `--exclude-newer`, so a fresh compile
+  reproduces it.
+- **Egress check, Linux only.** The Linux cells run the launcher under `strace -f` for `connect`.
+  The job fails on any connect to a non-loopback address and on any connect to port 53, which
+  includes lookups through the local `127.0.0.53` stub. macOS and Windows have no egress check.
+- **Review.** The repository has no `CODEOWNERS` file, so `runtimes/` has no automatic reviewer;
+  a change there (a new pin, a new lock) needs the same review as any dependency change.
+- **Before the real install lands:** remove `IMPERIUM_SPIKE_NO_WORKING_DIR` from the launcher and
+  drop the `pwd` stub once the pinned commit no longer imports `pwd` at module level.

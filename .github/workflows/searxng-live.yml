@@ -32,14 +32,20 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.13"
       - name: Generate the lock from the pinned commit
         shell: bash
         run: bash scripts/searxng-spike.sh lock | tee candidate.lock.log
+      - name: The committed lock covers the pinned commit's requirements
+        shell: bash
+        run: bash scripts/searxng-spike.sh lock-check
       - name: Compare with the committed lock
         shell: bash
         run: |
-          sed -n '/BEGIN requirements.lock/,/END requirements.lock/p' candidate.lock.log | sed '1d;$d' > candidate.lock
-          if diff -q candidate.lock runtimes/searxng/requirements.lock >/dev/null 2>&1; then
+          sed -n '/BEGIN requirements.lock/,/END requirements.lock/p' candidate.lock.log | sed '1d;$d' | grep -v '^ *#' > candidate.lock
+          grep -v '^ *#' runtimes/searxng/requirements.lock > committed.lock || true
+          if diff -q candidate.lock committed.lock >/dev/null 2>&1; then
             echo "The committed lock matches a fresh compile."
           else
             echo "::warning::The committed lock differs from a fresh compile (or is missing)."
@@ -62,6 +68,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.13"
       - name: Install strace (the egress check)
         if: runner.os == 'Linux'
         run: command -v strace >/dev/null || sudo apt-get install -y --no-install-recommends strace

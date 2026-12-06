@@ -20,6 +20,10 @@ The environment supplies ``SEARXNG_SETTINGS_PATH``, ``SEARXNG_SECRET`` and
 daemon finds in the command line; the launcher accepts it and otherwise ignores it.
 
 Standard library only: it must import before SearXNG does.
+
+Before the real install lands, remove: the `IMPERIUM_SPIKE_NO_WORKING_DIR` switch in `_serve_granian`
+(the spike showed which import mechanism a worker needs), and the `pwd` stub once the pinned
+commit's `searx/valkeydb.py` no longer imports `pwd` at module level.
 """
 
 import os
@@ -140,10 +144,8 @@ class Gate:
 
 app = Gate()
 
-# A server worker imports this module by name and must be ready before its first request; the
-# main process (`__main__`) loads on demand so Granian's parent never imports SearXNG.
-if __name__ != "__main__":
-    app.load()
+# Nothing loads at import: SearXNG loads on the first request (`/healthz` included, so a healthy
+# answer means it has loaded), and Granian's parent process never imports it.
 
 
 def _serve_granian(port):
@@ -171,7 +173,6 @@ def _serve_granian(port):
 def _serve_waitress(port):
     import waitress
 
-    app.load()
     waitress.serve(app, host=LOOPBACK, port=port, threads=4)
 
 
