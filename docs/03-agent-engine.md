@@ -132,6 +132,13 @@ ambiguity. They live in the harness, not in the model, and apply to the root age
 aids: it shrinks the tool list of an agent on a small model, see [reactive tool
 loading](#reactive-tool-loading-implemented).
 
+**Task scopes (in progress).** `harness.task_scope` (default `off`) is the first part of tagging
+context by the unit of work that loaded it. The engine keeps, per agent, the scopes opened by a
+plan step going in progress or a finished subagent task (a scope closes when the step is done or
+skipped, or when the step is retitled, which makes it a new step), and tags what each adds to the
+conversation with the innermost open scope. Nothing is removed yet; with the setting off the
+conversation is unchanged.
+
 **Following the model.** `auto` follows the root's model, which can change in a session
 (escalating to a hosted model, or switching to a local one): the tools offered are chosen each
 turn, and the harness paragraph of the system prompt is rewritten when the model is switched,
@@ -1239,6 +1246,63 @@ that resumes from the copied files, and it keeps its own index, so it can be bra
 Transcripts, the subagent task tree, and the files agents attached or made export from the
 journal as Markdown or JSON, running or archived (`session.export`,
 [07](07-desktop-ui.md#exporting-transcripts-implemented)).
+
+## Ratio harness conversations (implemented)
+
+A Ratio harness (`--harness`, behind `ratio.enabled`) reaches the engine's conversations through
+handles. The session's main conversation is handle 1 and starts with what earlier turns left in it;
+a harness frame can make more (`context.new`, `fork`, `fork_at`, or its own with `context: fresh`
+or `fork`), and a conversation a frame made is discarded when the frame closes. A `fork` frame
+starts with a copy of its parent's current conversation: the main one only when the parent is an
+entry with `context: main`, an empty one when the parent's own has no messages yet or the parent has
+`context: none`. A `with` block is its nearest harness's: its `context.current()` is that frame's,
+and what it writes and makes belongs to that frame.
+
+- **One writer.** Only the frame that made a conversation appends to it, rolls it back or runs a
+  model on it. On the main conversation a rollback goes back only to a mark of the current turn.
+  The turn's message (`context.append_turn`) goes in once, before the first `model.chat`.
+- **A chained digest.** Each message has a digest of its role, text and labels, chained to the one
+  before (`d(k) = H(d(k-1), H(message k))`); the head is kept after every message, so reading it
+  is constant time and a rollback does not recompute it.
+- **Labels.** A conversation holding a labelled message is labelled, and every reply produced on it
+  is labelled too. A labelled conversation never reaches a hosted model. The first labelled
+  message of a conversation is reported once as a `conversation_labelled` event (the
+  conversation, the message's index and the label bits, never the text). The labels outlive the
+  turn: a reply is stored with its value's labels and the main conversation's, the agent's
+  conversation stays labelled (kept across restarts by those events), the next turn's
+  conversation starts labelled, and a turn on a hosted model is refused while it is. No hosted
+  model summarises it (compaction fails instead) and no task delegated from it (a subagent, a
+  chunk, an escalation retry) runs on a hosted model: a subagent inherits the label. Nor does
+  any other path give a hosted model its text: the auto-mode permission classifier (the user is
+  asked instead), a steered or queued message to a subagent, a question to a knowledge agent, an
+  MCP server's sampling request, the session's generated title, and session search (from the
+  first labelled event on, the session's chunks are indexed by keyword only and never embedded,
+  and a query its agents write is never embedded; an agent's search in any other session never
+  reads those chunks, while the user's own search does; a labelled session's title is always its
+  first message's words, never model-written). A subagent a labelled conversation
+  steers or queues a message to is labelled too, and so is a retry of its task. Every client of
+  the daemon's RPC counts as the user, including a mod page holding the loopback token: its
+  `session.search` sees labelled chunks as the user's own search does.
+- **`model.chat`.** Sends the engine's system prompt for the conversation and its messages, streams
+  the reply text of the main conversation to the client as `text_delta`, and adds the reply to
+  the conversation when it is handed to the program. A call that is cut (cancelled, dropped, past
+  its deadline, failed) adds nothing. On the main conversation, steering and background notices
+  that waited are taken in only once the call's checks have passed.
+  Deadlines are request timeouts: a call past its deadline is cut at the deadline.
+- **The main system prompt.** An entry's `system_append` puts the engine's assembled prompt
+  first, then the section, joined with a blank line. Its `system` replaces the prompt, and only a
+  package from the `std` or `user` source may set it; a plugin or project package that does fails
+  its turn before any model call, with a notice naming the package, and is never downgraded to an
+  append. Neither changes any authority: tools, mode, rules and the floor are enforced at dispatch.
+- **Harness agents.** The model calls a harness makes outside the main conversation's own chat are
+  reported as `harness_call_started` and `harness_call_completed` events (the frame's path, the
+  harness, the model, and on completion the usage, how the call ended and its duration). A
+  harness agent has no agent record of its own.
+- **Not yet.** A prompt Imperium would have to render itself (`context.append_user`, and the
+  `instructions` of `model.chat` and `model.chat_as`) answers `Unsupported` until Ratio's render
+  function is in the pin; the conversation is unchanged and no model is called. Tool calls and
+  dispatch on a conversation come with stage 3, and `context.system`, `system_default`,
+  `messages`, `tokens` and `fits` wait for Ratio to give a host a way to build their values.
 
 ## Running evals through the harness (implemented)
 

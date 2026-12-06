@@ -1012,9 +1012,12 @@ title at `--fs-lg`; the highlight is a `--radius` ring in `--focus` and the dimm
   seconds, any panel will do), and never while a dialog or a pending approval is on screen. An install
   whose settings document predates the tour is marked `existing` when loaded, so people updating
   are not shown it (they can still start it). Resetting app settings keeps the setting.
+- **Help menu.** The title bar has a *Help* menu (the info icon, before Connectors) with *Take the
+  tour*, *Keyboard shortcuts* (Settings → Keyboard) and *About Imperium* (Settings → About); its
+  entries are listed in `tour/helpMenuItems.ts`.
 - **Restartable.** *Take the tour* is a command in the palette (keywords: tutorial, help,
-  onboarding) and a button in Settings → About; both close the windows over the workspace and start
-  from the first step.
+  onboarding), an entry of the Help menu and a button in Settings → About; all close the windows
+  over the workspace and start from the first step.
 - **Accessible.** The card is a modal dialog named and described by its title and text; focus moves
   to it on each step and stays inside it (Tab and Shift+Tab wrap), Right Arrow (or Enter on the card)
   goes on, Left Arrow goes back, Esc skips, and each step after the first is announced, with its

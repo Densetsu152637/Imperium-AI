@@ -694,6 +694,9 @@ impl DaemonState {
             None => new_session_id().map_err(|error| CreateError::Start(error.to_string()))?,
         };
         let remember = options.launcher.is_none() && eval.is_none();
+        // The session's commands count against its aggregate cap, and its environment's own
+        // command cap applies to them.
+        let workspace = workspace.with_cap_scope(Some(id.clone()), options.environment_id.clone());
         // Files attached from outside the session's folders are copied into its attachments
         // folder, which its tools may read. A remote runtime cannot reach this machine's
         // folders, so it gets no grant (attached text is inlined either way).
@@ -809,6 +812,7 @@ impl DaemonState {
                 daemon: self.me.clone(),
                 catalog: catalog.clone(),
                 subagents: list_models == imperium_config::ListModelsScope::All,
+                session_id: id.clone(),
             }));
         }
         // Every session may change the app config through the daemon, wherever it runs; the

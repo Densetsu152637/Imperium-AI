@@ -116,10 +116,51 @@ impl Limits {
         Ok(())
     }
 
+    pub(crate) fn set_total(&self, caps: Caps) -> Result<(), LimitError> {
+        if let Mode::Cgroup(tree) = &self.mode {
+            tree.group("total", &caps)
+                .map_err(|err| LimitError::new("total", err))?;
+        }
+        Ok(())
+    }
+
+    /// Stops what is left in the session's cgroup and removes it once its units have cleaned
+    /// up (each removes its own cgroup when it ends), in the background.
+    pub(crate) fn remove_session(&self, session: &str) {
+        let known = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session);
+        if let (Mode::Cgroup(tree), true) = (&self.mode, known) {
+            let tree = Arc::clone(tree);
+            let rel = session_dir(session);
+            let _ = std::thread::Builder::new()
+                .name("imperium-limits-session-end".to_owned())
+                .spawn(move || tree.remove_group(&rel));
+        }
+    }
+
+    pub(crate) fn session_memory(&self, session: &str) -> Option<u64> {
+        let Mode::Cgroup(tree) = &self.mode else {
+            return None;
+        };
+        if !self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(session)
+        {
+            return None;
+        }
+        tree.group_memory(&session_dir(session))
+    }
+
     pub(crate) fn command(
         &self,
         spec: UnitSpec,
         program: &OsStr,
+        confinement: Option<&crate::confine::Confinement>,
     ) -> Result<(Command, Prepared), LimitError> {
         let mut command = Command::new(&self.launcher.program);
         command
@@ -161,6 +202,9 @@ impl Limits {
                 None
             }
         };
+        if let Some(confinement) = confinement {
+            command.args(confinement.args());
+        }
         command.arg("--").arg(program);
         let cpu = matches!(&self.mode, Mode::Cgroup(tree) if tree.cpu);
         Ok((
@@ -225,6 +269,22 @@ pub(crate) struct UnitOs {
 }
 
 impl UnitOs {
+    /// The names (`comm`) of the processes in the unit now.
+    pub(crate) fn process_names(&self) -> Vec<String> {
+        let pids: Vec<i32> = match &self.kind {
+            Kind::Cgroup(cgroup) => cgroup.procs(),
+            Kind::Fallback { pgid } => proc_table()
+                .into_iter()
+                .filter(|(_, stat)| stat.pgrp == *pgid)
+                .map(|(pid, _)| pid)
+                .collect(),
+        };
+        pids.into_iter()
+            .filter_map(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok())
+            .map(|name| name.trim().to_owned())
+            .collect()
+    }
+
     pub(crate) fn usage(&self) -> Usage {
         use std::sync::atomic::Ordering::Relaxed;
         let cpu_time = match &self.kind {
