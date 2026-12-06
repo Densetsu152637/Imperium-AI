@@ -606,13 +606,13 @@ impl Browser {
         // target id) and, where a download is waiting, the frames inside the active tab. A
         // download of any other frame is another session's or an ended one's, and is not told.
         let mut frames: Vec<String> = self.tabs.iter().map(|tab| tab.target.clone()).collect();
-        if self.conn.has_downloads() && !self.session.is_empty() {
-            if let Ok(tree) = self
+        if self.conn.has_downloads()
+            && !self.session.is_empty()
+            && let Ok(tree) = self
                 .call_within(REQUEST_TIMEOUT, "Page.getFrameTree", json!({}))
                 .await
-            {
-                frame_ids(&tree["frameTree"], &mut frames);
-            }
+        {
+            frame_ids(&tree["frameTree"], &mut frames);
         }
         let taken = self.conn.take_downloads(|params| {
             params["frameId"]
