@@ -3,6 +3,7 @@ version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
+    target-branch: experimental
     schedule:
       interval: weekly
     groups:
@@ -10,6 +11,7 @@ updates:
         patterns: ["*"]
   - package-ecosystem: cargo
     directory: /
+    target-branch: experimental
     schedule:
       interval: weekly
     groups:
