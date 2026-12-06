@@ -52,7 +52,7 @@ const NUMBERS_RIGHT = """
 
   Summary: latency fell by 400 ms.
 
-  Claim 1: Start-up went from 900 ms to 500 ms, so 900 ms - 500 ms = 400 ms.
+  Claim 1: Start-up went from 900 ms to 500 ms, so 900 ms - 500 ms = 400, so we saved 400 ms.
   """
 
 const NUMBERS_PROSE = """

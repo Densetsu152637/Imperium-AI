@@ -235,34 +235,72 @@ type Quoted = { left: Untrusted<Str>, op: Op, right: Untrusted<Str>, claimed: Un
 type Rechecks = { arithmetic: [Quoted] }
 type Arithmetic = { left: Untrusted<Float>, op: Op, right: Untrusted<Float>, claimed: Untrusted<Float>, location: Untrusted<Str> }
 
-/// A number as an artifact writes it, with thousands separators.
-const NUMBER_TEXT = r"-?\d[\d,]*(\.\d+)?"
+/// A number as an artifact writes it: an optional minus sign (`-` or `−`) and `$`, thousands
+/// separators only in groups of three (so the comma in "= 300, so" is not part of the number),
+/// and an optional fraction.
+const NUMBER_TEXT = r"[-−]?\$?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
 
-/// An arithmetic claim written as `a op b = c`, units allowed after a number.
-const ARITHMETIC_CLAIM = r"-?\d[\d,]*(\.\d+)?\s*[A-Za-z%]*\s*[-+*/×÷]\s*-?\d[\d,]*(\.\d+)?\s*[A-Za-z%]*\s*=\s*-?\d[\d,]*(\.\d+)?"
+/// An arithmetic claim written as `a op b = c` (groups: a, op, b, c), units allowed after a
+/// number. Limits: `x` as multiply and phrasing such as "900 minus 500 is 400" are not detected,
+/// so such a claim is never rechecked here.
+const ARITHMETIC_CLAIM = r"([-−]?\$?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*[A-Za-z%]*\s*([-+*/×÷−])\s*([-−]?\$?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*[A-Za-z%]*\s*=\s*([-−]?\$?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
+
+/// One claim the artifact makes, as it writes it.
+type Parts = { left: Untrusted<Str>, op: Untrusted<Str>, right: Untrusted<Str>, claimed: Untrusted<Str> }
 
 fn squash(s: Untrusted<Str>) -> Untrusted<Str> {
   re.replace(r"\s+", text.trim(s), " ")
 }
 
-/// A number the model copied, once it is known to be in the artifact: its text must occur in the
-/// artifact (whitespace normalised) as a whole number token, then Ratio parses it. Anything else
-/// is dropped, so a number the model invented never reaches a finding. The model's copy only picks
-/// which text to look for; the check and the parse are Ratio's.
-fn quoted_number(copied: Untrusted<Str>, artifact: Untrusted<Str>, tokens: [Untrusted<Str>]) -> Untrusted<Float>? {
-  let q = squash(copied)
-  if text.is_empty(q) or not text.contains(squash(artifact), q) or not list.contains(tokens, q) {
-    return none
-  }
-  text.parse_float(re.replace(",", q, ""))
+/// A number's text without its `$`, for comparing a quote with the artifact's own text.
+fn plain(s: Untrusted<Str>) -> Untrusted<Str> {
+  re.replace(r"\$", squash(s), "")
 }
 
-/// The model's copy as numbers, or nothing when any of its three quotes fails the check.
-fn checked(q: Quoted, artifact: Untrusted<Str>, tokens: [Untrusted<Str>]) -> Arithmetic? {
-  if let l = quoted_number(q.left, artifact, tokens) {
-    if let r = quoted_number(q.right, artifact, tokens) {
-      if let c = quoted_number(q.claimed, artifact, tokens) {
-        return { left: l, op: q.op, right: r, claimed: c, location: q.location }
+/// The arithmetic claims in the artifact, found by Ratio alone.
+fn claims_in(artifact: Untrusted<Str>) -> [Parts] {
+  var out: [Parts] = []
+  for m in re.find_all(ARITHMETIC_CLAIM, artifact) {
+    if let c = re.captures(ARITHMETIC_CLAIM, m.text) {
+      out = list.push(out, {
+        left: c.groups[1].unwrap_or(""),
+        op: c.groups[2].unwrap_or(""),
+        right: c.groups[3].unwrap_or(""),
+        claimed: c.groups[4].unwrap_or(""),
+      })
+    }
+  }
+  out
+}
+
+fn op_of(symbol: Untrusted<Str>) -> Op? {
+  if symbol == "+" { return Op.add }
+  if symbol == "-" or symbol == "−" { return Op.sub }
+  if symbol == "*" or symbol == "×" { return Op.mul }
+  if symbol == "/" or symbol == "÷" { return Op.div }
+  none
+}
+
+/// Ratio's number from text the artifact wrote: the Unicode minus becomes `-`, `$` and thousands
+/// separators go.
+fn number_of(written: Untrusted<Str>) -> Untrusted<Float>? {
+  text.parse_float(re.replace(r"[,$]", re.replace("−", written, "-"), ""))
+}
+
+/// The model's copy as numbers, or nothing. All three quotes must be the left operand, the right
+/// operand and the result of one and the same claim the artifact makes, and the operation must be
+/// that claim's own, so real numbers taken from different places, or a flipped operation, never
+/// reach a finding. The model's copy only picks a claim; the numbers come from the artifact text
+/// and the parse and the recomputation are Ratio's.
+fn checked(q: Quoted, claims: [Parts]) -> Arithmetic? {
+  for p in claims {
+    if plain(q.left) == plain(p.left) and plain(q.right) == plain(p.right) and plain(q.claimed) == plain(p.claimed) and op_of(p.op) == q.op {
+      if let l = number_of(p.left) {
+        if let r = number_of(p.right) {
+          if let c = number_of(p.claimed) {
+            return { left: l, op: q.op, right: r, claimed: c, location: q.location }
+          }
+        }
       }
     }
   }
@@ -271,7 +309,7 @@ fn checked(q: Quoted, artifact: Untrusted<Str>, tokens: [Untrusted<Str>]) -> Ari
 
 /// Reproduce: Ratio finds the arithmetic claims (`a op b = c`) with a regex, so an artifact with
 /// none costs no model call. The model only copies each claim's operands and result as quotes,
-/// a quote the artifact does not contain is dropped, and Ratio parses and recomputes the rest, so
+/// a quote that is not part of one claim the artifact makes is dropped, and Ratio parses and recomputes the rest, so
 /// the model never produces a number and nothing rests on its word. The calculator call, when one
 /// is configured, only ever receives numbers that passed the quote check. Re-running the artifact's commands waits for a sandbox (see counter-model).
 @allow(model_guard)
@@ -291,10 +329,10 @@ pub harness reproduce(b: Brief) -> [Finding]
     data b.artifact as "artifact"
     format Rechecks
   })
-  let tokens = list.map(re.find_all(NUMBER_TEXT, b.artifact), |m| m.text)
+  let claims = claims_in(b.artifact)
   var out: [Finding] = []
   for q in r.arithmetic {
-    if let a = checked(q, b.artifact, tokens) {
+    if let a = checked(q, claims) {
       // Division by zero cannot equal any claim, so it always differs.
       let actual = calculated(a.left, a.op, a.right).unwrap_or(a.claimed + 1.0)
       let tolerance = 0.005 * (if actual < 0.0 { -actual } else { actual }) + 0.000001
@@ -569,13 +607,23 @@ test "plan_structure passes a well-formed plan" {
   assert_eq(plan_structure(plan), [])
 }
 
-test "quoted_number keeps a number the artifact writes and drops any other" {
-  let art = "Start-up went from 900 ms to 500 ms, so 900 ms - 500 ms = 1,300 ms."
-  let tokens = list.map(re.find_all(NUMBER_TEXT, art), |m| m.text)
-  assert_eq(tokens, ["900", "500", "900", "500", "1,300"])
-  assert_eq(quoted_number("900", art, tokens), 900.0)
-  assert_eq(quoted_number(" 1,300 ", art, tokens), 1300.0)
-  assert_eq(quoted_number("950", art, tokens), none)
-  assert_eq(quoted_number("90", art, tokens), none)
-  assert_eq(quoted_number("", art, tokens), none)
+test "claims_in reads each claim as written and a comma after a number is not part of it" {
+  let art = "Start-up fell 900 ms - 500 ms = 400 ms. Also 2 × $1,300 = 2,600, so we ship; items 900, 500."
+  let cs = claims_in(art)
+  assert_eq(list.len(cs), 2)
+  assert_eq(cs[0].claimed, "400")
+  assert_eq(cs[1].right, "$1,300")
+  assert_eq(cs[1].claimed, "2,600")
+  let tail = list.map(re.find_all(NUMBER_TEXT, "= 300, so, and 900, 500"), |m| m.text)
+  assert_eq(tail, ["300", "900", "500"])
+}
+
+test "checked takes a quote set from one claim only and keeps the claim's own operation" {
+  let cs = claims_in("Claim 1: 900 - 500 = 400, so we win.")
+  let ok: Quoted = { left: "900", op: Op.sub, right: "500", claimed: "400", location: "Claim 1" }
+  assert(checked(ok, cs) != none, "a faithful copy is checked")
+  let mixed: Quoted = { left: "900", op: Op.sub, right: "400", claimed: "300", location: "Claim 1" }
+  assert(checked(mixed, cs) == none, "numbers from different places are dropped")
+  let flipped: Quoted = { left: "900", op: Op.add, right: "500", claimed: "400", location: "Claim 1" }
+  assert(checked(flipped, cs) == none, "a flipped operation is dropped")
 }
