@@ -1,4 +1,4 @@
-// The title bar's Help menu: the tour, the keyboard settings and About (entries in helpMenu.ts).
+// The title bar's Help menu: the tour, the keyboard settings and About (entries in helpMenuItems.ts).
 
 import { Info, Keyboard, Route, Settings, type LucideIcon } from "lucide-react";
 
