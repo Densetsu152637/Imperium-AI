@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use super::host::{DirectLauncher, Launcher, ProcessHost, remove_profile_dir};
+use super::proxy::{PreviewPorts, ProxyConfig};
 use super::session::Browser;
 use super::tools::{BrowserSetup, Takeover};
 
@@ -63,6 +64,9 @@ pub struct BrowserConfig {
     pub bounds: Bounds,
     /// How a process is started; the seam where a resource cap unit takes over.
     pub launcher: Arc<dyn Launcher>,
+    /// The proxy every browser process's traffic goes through: its bounds, the loopback ports a
+    /// session's preview serves on, and how it resolves and connects.
+    pub proxy: ProxyConfig,
     /// Whether an older browser still holds the profile that used to live straight under
     /// `root`. Only tests change it.
     #[doc(hidden)]
@@ -78,6 +82,7 @@ impl BrowserConfig {
             headless,
             bounds: Bounds::default(),
             launcher: Arc::new(DirectLauncher),
+            proxy: ProxyConfig::default(),
             legacy_in_use,
         }
     }
@@ -211,6 +216,12 @@ impl BrowserService {
             });
         }
         Arc::new(BrowserService { inner })
+    }
+
+    /// The loopback ports the browser may reach: a session's own running preview. Grant the
+    /// port when the preview starts serving and drop the grant when it stops.
+    pub fn preview_ports(&self) -> PreviewPorts {
+        self.inner.config.proxy.preview.clone()
     }
 
     /// The browser program this service starts.
@@ -658,6 +669,7 @@ impl Inner {
             &dir,
             settings.headless,
             matches!(key, HostKey::Overflow(_)),
+            &self.config.proxy,
         )
         .await?;
         let host = Arc::new(host);
@@ -814,6 +826,8 @@ mod tests {
     fn service(program: PathBuf, root: &std::path::Path, bounds: Bounds) -> Arc<BrowserService> {
         let mut config = BrowserConfig::new(program, root.to_path_buf(), true);
         config.bounds = bounds;
+        // The fixtures are served from loopback.
+        config.proxy.loopback_for_tests = true;
         BrowserService::new(config)
     }
 
@@ -974,12 +988,26 @@ mod tests {
         // This is why one process serves a profile and sessions get contexts in it: before the
         // service, every session started a process of its own on the same folder.
         let profile = tempfile::tempdir().unwrap();
-        let first = ProcessHost::start(&DirectLauncher, &program, profile.path(), true, false)
-            .await
-            .expect("the first process starts");
+        let first = ProcessHost::start(
+            &DirectLauncher,
+            &program,
+            profile.path(),
+            true,
+            false,
+            &ProxyConfig::default(),
+        )
+        .await
+        .expect("the first process starts");
         assert!(!first.is_dead());
-        let second =
-            ProcessHost::start(&DirectLauncher, &program, profile.path(), true, false).await;
+        let second = ProcessHost::start(
+            &DirectLauncher,
+            &program,
+            profile.path(),
+            true,
+            false,
+            &ProxyConfig::default(),
+        )
+        .await;
         let error = second.expect_err("the second process on the same profile must not start");
         eprintln!("second process on one profile: {error}");
         assert!(!first.is_dead(), "the first one was not disturbed");

@@ -7,6 +7,7 @@
 //!
 //! - [`conn`]: the process's one debugger connection, shared by every session in it;
 //! - [`host`]: starting a process through a [`Launcher`] and waiting until it is ready;
+//! - [`proxy`]: the daemon's proxy, the only way out of a process, which refuses private addresses;
 //! - [`session`]: a session's tabs and the actions on them ([`Browser`]);
 //! - [`service`]: which process a session's context goes in, and the bounds on them;
 //! - [`tools`]: the `browser_*` tools ([`BrowserTools`]) and the user's takeover.
@@ -16,6 +17,7 @@ use std::time::Duration;
 
 mod conn;
 mod host;
+mod proxy;
 mod service;
 mod session;
 #[cfg(test)]
@@ -23,6 +25,9 @@ mod testing;
 mod tools;
 
 pub use host::{DirectLauncher, Launched, Launcher};
+#[doc(hidden)]
+pub use proxy::allow_loopback_for_tests;
+pub use proxy::{PortGrant, PreviewPorts, ProxyConfig, ProxyLimits, SystemUpstream, Upstream};
 pub use service::{Bounds, BrowserConfig, BrowserService, ProfileMode};
 pub use session::Browser;
 pub(crate) use tools::escaped;

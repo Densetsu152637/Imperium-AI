@@ -306,11 +306,43 @@ they run in the daemon and never go through these calls.
   browser's creation and asserts it holds none of the three handles. Another asserts that no
   process of the browser's tree listens on a TCP port and that it writes no
   `DevToolsActivePort` file. The start-up warm-up's throwaway page loads an empty page the daemon
-  serves on a loopback port for the moment of the warm-up only.
+  serves on a loopback port for the moment of the warm-up only (the proxy admits that one
+  port for that moment).
 - **No direct WebRTC traffic.** The browser is started with
   `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`, so a page's WebRTC sends no UDP
   except through a proxy: it cannot probe the local network or learn the machine's local
   addresses.
+- **No private network (implemented).** Every browser process is started with
+  `--proxy-server=http://127.0.0.1:<port>` and `--proxy-bypass-list=<-loopback>`, naming the
+  daemon's own proxy (`crates/imperium-web/src/browser/proxy.rs`), which listens on a loopback
+  port chosen at each launch and ends with the process. A browser whose proxy cannot start is not
+  started. The proxy resolves each host itself and refuses, at connect time and for every request
+  type (documents, subresources, fetch and XHR, WebSockets, `CONNECT`), any address that is not
+  public: private (RFC 1918, ULA), loopback, link-local, CGNAT, unspecified, multicast,
+  documentation, benchmarking and reserved ranges, an IPv4 address inside an IPv6 one (judged as
+  IPv4), and the transition forms that embed one (6to4, Teredo, NAT64). The decision is on the
+  resolved addresses, never on how the host was written (`127.1`, `0x7f.1`, `2130706433`,
+  `[::ffff:7f00:1]`), and one private address among a name's answers refuses the name. The
+  connection goes to an address that was checked, so a DNS answer that changes afterwards
+  (rebinding) cannot reach a private host. A request head that does not parse exactly, a target
+  that is not an absolute `http` URL or a `host:port`, and an `Upgrade` on a plain request (a
+  browser tunnels WebSockets through `CONNECT`) are refused. A plain request is forwarded with
+  `Connection: close`, so a connection never carries a second request to a host that was not
+  checked. The proxy adds no credentials: no authentication header, cookie, client certificate or
+  proxy credential; it drops the browser's hop-by-hop proxy headers and sets `Host` and
+  `Connection`. There is no approval that opens a private address. The one exception is a
+  session's own running preview: `127.0.0.1` or `localhost` (exactly those spellings) on a port
+  held by a `PreviewPorts` grant (`BrowserService::preview_ports()`), which also admits the
+  start-up warm-up page for its moment. Bounds, all settings only the user raises: 256 upstream
+  connections per browser process (a request over the limit waits 10 s, then fails), an idle
+  tunnel closes after 120 s with no bytes either way, the upstream connect and a client that sends
+  no complete request head time out after 10 s, and a request head is at most 32 KiB. Tests: every
+  request type to every private range is refused and a listener behind each records zero
+  connections; a rebinding resolver never reaches loopback; a real page that fetches, loads,
+  frames and opens a WebSocket to private addresses reaches none of them while its preview port
+  loads; a page's WebRTC sends no datagram to a UDP listener, and does without the launch flag
+  (the control). The preview port is one set per service, not per session: a session's browser
+  can reach another session's preview port while both run.
 - **The profile is a secret path.** `<data>/browser` holds the user's sign-ins and cookies. The
   file tools refuse it, for reading as for writing, in every mode and whatever a rule or an answer
   says (`imperium_policy::permissions::refuse_access_under`, checked on the resolved path), and

@@ -1029,11 +1029,10 @@ mod tests {
         program: &std::path::Path,
         profile: &std::path::Path,
     ) -> (Arc<BrowserService>, Browser) {
-        let service = BrowserService::new(BrowserConfig::new(
-            program.to_path_buf(),
-            profile.to_path_buf(),
-            true,
-        ));
+        let mut config = BrowserConfig::new(program.to_path_buf(), profile.to_path_buf(), true);
+        // The fixtures are served from loopback.
+        config.proxy.loopback_for_tests = true;
+        let service = BrowserService::new(config);
         let browser = service.open(ProfileMode::Shared, "test").await.unwrap();
         (service, browser)
     }
