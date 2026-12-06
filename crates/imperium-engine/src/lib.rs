@@ -36,6 +36,11 @@ mod sampling_summary;
     reason = "the ejection and pin stages use what this stage only records"
 )]
 mod scope;
+#[allow(
+    dead_code,
+    reason = "the ejection stage uses what this stage only stores"
+)]
+mod scope_store;
 mod session;
 mod spill;
 mod status;
