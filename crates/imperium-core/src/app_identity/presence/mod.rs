@@ -39,9 +39,9 @@ pub(crate) trait PresenceProvider: Send + Sync {
     /// waits for the answer.
     fn check(&self, plugin: &str) -> Presence;
 
-    /// The same check before a mod is trusted to run in the app's own window; `content` names
-    /// the content hash being confirmed (shown, shortened, where the OS can show a reason).
-    fn check_trust(&self, content: &str) -> Presence;
+    /// The check before mod `id` with content hash `content` is trusted to run in the app's own
+    /// window. The prompt shows both where the OS can show a reason (polkit cannot).
+    fn check_trust(&self, id: &str, content: &str) -> Presence;
 }
 
 /// The operating system's own check.
@@ -70,26 +70,26 @@ impl PresenceProvider for System {
         }
     }
 
-    fn check_trust(&self, content: &str) -> Presence {
-        Self::trust_check(content)
+    fn check_trust(&self, id: &str, content: &str) -> Presence {
+        Self::trust_check(id, content)
     }
 }
 
 impl System {
-    fn trust_check(content: &str) -> Presence {
+    fn trust_check(id: &str, content: &str) -> Presence {
+        let id = shown(id);
         let content = shown(content);
         #[cfg(target_os = "linux")]
         {
-            // The one polkit action there is; polkit's prompt names nothing (see `linux.rs`).
-            linux::check(&format!("a mod with content {content}"), ANSWER_TIME)
+            linux::check_trust(&format!("mod {id} with content {content}"), ANSWER_TIME)
         }
         #[cfg(target_os = "macos")]
         {
-            imperium_ipc::device_owner_check(&trust_reason(&content), ANSWER_TIME)
+            imperium_ipc::device_owner_check(&trust_reason(&id, &content), ANSWER_TIME)
         }
         #[cfg(windows)]
         {
-            imperium_ipc::hello_check(&trust_reason(&content), ANSWER_TIME)
+            imperium_ipc::hello_check(&trust_reason(&id, &content), ANSWER_TIME)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
@@ -118,8 +118,8 @@ pub(crate) fn trust_verdict(presence: Presence) -> Result<(), String> {
 
 /// What the prompt says the grant is for.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
-fn trust_reason(content: &str) -> String {
-    format!("trust an Imperium mod (content {content}) to run inside the app's own window")
+fn trust_reason(id: &str, content: &str) -> String {
+    format!("trust the Imperium mod {id} (content {content}) to run inside the app's own window")
 }
 
 /// The kind a release build records for `presence`'s answer, or why nothing is recorded.
@@ -194,10 +194,12 @@ mod tests {
     }
 
     #[test]
-    fn the_trust_prompt_names_the_content() {
-        let reason = trust_reason("abc123");
+    fn the_trust_prompt_names_the_mod_and_its_content() {
+        let reason = trust_reason("demo", "abc123");
         assert!(
-            reason.contains("abc123") && reason.contains("own window"),
+            reason.contains("demo")
+                && reason.contains("abc123")
+                && reason.contains("own window"),
             "{reason}"
         );
     }

@@ -28,6 +28,9 @@ use super::Presence;
 
 /// The polkit action the package installs.
 pub(crate) const ACTION: &str = "org.imperium.plugins.approve";
+/// The polkit action for trusting a mod to run in the app's own window (`auth_self`, no `_keep`).
+/// Not registered (an AppImage, a source build) is [`Presence::Unavailable`], which grants nothing.
+pub(crate) const TRUST_ACTION: &str = "org.imperium.mods.trust";
 const POLKIT: &str = "org.freedesktop.PolicyKit1";
 const AUTHORITY_PATH: &str = "/org/freedesktop/PolicyKit1/Authority";
 const AUTHORITY: &str = "org.freedesktop.PolicyKit1.Authority";
@@ -55,6 +58,12 @@ type AuthorizationResult = (bool, bool, HashMap<String, String>);
 pub(super) fn check(plugin: &str, timeout: Duration) -> Presence {
     tracing::info!("asking polkit to authenticate the user before approving {plugin}");
     check_action(ACTION, timeout)
+}
+
+/// Asks polkit to authenticate the user for [`TRUST_ACTION`] before `what` is trusted.
+pub(super) fn check_trust(what: &str, timeout: Duration) -> Presence {
+    tracing::info!("asking polkit to authenticate the user before trusting {what}");
+    check_action(TRUST_ACTION, timeout)
 }
 
 fn check_action(action: &str, timeout: Duration) -> Presence {

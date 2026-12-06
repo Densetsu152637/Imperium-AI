@@ -67,26 +67,6 @@ pub(super) fn terminal_setting_verdict(
     }
 }
 
-/// The operating system's confirmation before a mod is trusted to run in the app's own window
-/// (`content` is the hash being confirmed). A debug build skips it, as plugin approvals do.
-async fn confirm_trust(state: &Arc<DaemonState>, content: &str) -> Result<(), String> {
-    #[cfg(debug_assertions)]
-    {
-        let _ = (state, content);
-        Ok(())
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        use crate::app_identity::presence::{PresenceProvider, System, trust_verdict};
-        let _ = state;
-        let content = content.to_string();
-        let answer = tokio::task::spawn_blocking(move || System.check_trust(&content))
-            .await
-            .map_err(|error| format!("the confirmation could not run: {error}"))?;
-        trust_verdict(answer)
-    }
-}
-
 impl Connection {
     /// Whether this connection may change the `terminal` settings (see
     /// [`terminal_setting_verdict`]).
@@ -292,23 +272,6 @@ impl Connection {
                                 }
                                 None => false,
                             };
-                            // Trust also needs the operating system's own confirmation, which
-                            // no call over the daemon's protocol can answer. A debug build, like
-                            // plugin approvals, leaves it out.
-                            let confirmed = if may && params.trusted {
-                                confirm_trust(&state, &params.sha256).await
-                            } else {
-                                Ok(())
-                            };
-                            if let Err(why) = confirmed {
-                                return Err(ErrorObject::new(
-                                    codes::INVALID_PARAMS,
-                                    format!(
-                                        "{}: {why}",
-                                        imperium_protocol::errors::TRUST_NOT_GRANTED
-                                    ),
-                                ));
-                            }
                             if !may {
                                 let why = "a grant needs a process of your own on the local socket (not one an agent ran, not over TCP or SSH): run `imperium mods install` or `update` from your own terminal";
                                 if params.trusted {

@@ -580,8 +580,8 @@ mod tests {
             self.answer.clone()
         }
 
-        fn check_trust(&self, content: &str) -> Presence {
-            self.check(content)
+        fn check_trust(&self, id: &str, _content: &str) -> Presence {
+            self.check(id)
         }
     }
 
