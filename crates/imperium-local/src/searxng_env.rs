@@ -39,6 +39,7 @@ pub const LOCK: &str = include_str!("../../../runtimes/searxng/requirements.lock
 const PINS: &str = include_str!("../../../runtimes/searxng.env");
 const ENGINES: &str = include_str!("../../../runtimes/searxng/engines.txt");
 const ENGINES_EXTRA: &str = include_str!("../../../runtimes/searxng/engines-extra.txt");
+const ENGINES_OPTIONAL: &str = include_str!("../../../runtimes/searxng/engines-optional.txt");
 const ENGINES_REFUSED: &str = include_str!("../../../runtimes/searxng/engines-refused.txt");
 
 /// Where the downloads come from, as the user is shown it.
@@ -142,27 +143,6 @@ fn valid_commit12(name: &str) -> bool {
     name.len() == 12 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// The version numbers in `text`: its leading digits and dots, such as `0.13.13`.
-fn parse_version(text: &str) -> Option<Vec<u64>> {
-    let core: String = text
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    let parts: Option<Vec<u64>> = core.split('.').map(|part| part.parse().ok()).collect();
-    parts.filter(|parts| !parts.is_empty())
-}
-
-/// Whether version `found` is at least `min`.
-pub fn version_at_least(found: &str, min: &str) -> bool {
-    let (Some(mut found), Some(mut min)) = (parse_version(found), parse_version(min)) else {
-        return false;
-    };
-    let length = found.len().max(min.len());
-    found.resize(length, 0);
-    min.resize(length, 0);
-    found >= min
-}
-
 /// The engines on by default: upstream's general-category defaults and the extras the user chose
 /// (`runtimes/searxng/engines.txt` and `engines-extra.txt`).
 pub fn default_engines() -> Vec<String> {
@@ -174,6 +154,17 @@ pub fn default_engines() -> Vec<String> {
         }
     }
     names
+}
+
+/// Engines that are off by default because their setup needs a setting the user must give (the
+/// Wikimedia ones need a contact URL, which is sent to Wikimedia). `runtimes/searxng/engines-optional.txt`.
+pub fn optional_engines() -> Vec<String> {
+    ENGINES_OPTIONAL
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_string)
+        .collect()
 }
 
 /// The engines that handle a challenge page, which are never enabled
@@ -263,7 +254,7 @@ pub struct Managed {
     pub launcher_sha256: String,
     pub lock_sha256: String,
     pub uv_version: String,
-    /// `path` (uv found on the machine) or `downloaded`.
+    /// Always `downloaded`: the pinned uv, never one found on the machine.
     pub uv_source: String,
 }
 
@@ -492,13 +483,15 @@ pub fn dropped_variables(names: impl IntoIterator<Item = String>) -> Vec<String>
 
 // ---- running commands and fetching files -----------------------------------------------------
 
-/// Runs a command without a shell, in exactly `env`, handing its output to `on_line`.
+/// Runs a command without a shell, in exactly `env` and in the folder `dir`, handing its output
+/// to `on_line`.
 pub trait Runner {
     fn run(
         &self,
         program: &str,
         args: &[String],
         env: &[(String, String)],
+        dir: &Path,
         on_line: &mut dyn FnMut(&str),
     ) -> RunResult;
 }
@@ -523,9 +516,11 @@ impl Runner for SystemRunner {
         program: &str,
         args: &[String],
         env: &[(String, String)],
+        dir: &Path,
         on_line: &mut dyn FnMut(&str),
     ) -> RunResult {
         let configure = |command: &mut Command| {
+            command.current_dir(dir);
             command.env_clear();
             command.envs(
                 env.iter()
@@ -633,7 +628,6 @@ pub struct Plan {
     pub commit: String,
     pub archive_sha256: String,
     pub python: String,
-    pub uv_min_version: String,
     pub uv_version: String,
     /// `None` where uv publishes no build for this machine.
     pub uv_asset: Option<UvAsset>,
@@ -670,7 +664,6 @@ impl Plan {
             commit: pin.to_string(),
             archive_sha256: pinned_archive_sha256().to_string(),
             python: pinned_python().to_string(),
-            uv_min_version: pinned("UV_MIN_VERSION").to_string(),
             uv_version: uv_version.to_string(),
             uv_asset,
         })
@@ -700,8 +693,8 @@ pub struct Offer {
     pub ignored_environment: Vec<String>,
 }
 
-/// The offer for `plan`; `uv_on_path` says whether a usable uv is already on this machine.
-pub fn offer(plan: &Plan, data_dir: &Path, uv_on_path: bool, ignored: Vec<String>) -> Offer {
+/// The offer for `plan`. The pinned uv is always downloaded, so its resolved path is shown.
+pub fn offer(plan: &Plan, data_dir: &Path, ignored: Vec<String>) -> Offer {
     let mut downloads = vec![
         Download {
             what: format!("SearXNG source at {}", commit12(&plan.commit)),
@@ -728,17 +721,23 @@ pub fn offer(plan: &Plan, data_dir: &Path, uv_on_path: bool, ignored: Vec<String
             sha256: None,
         },
     ];
-    if !uv_on_path {
-        downloads.insert(
-            0,
-            Download {
-                what: format!("uv {}", plan.uv_version),
-                from: "github.com/astral-sh/uv".into(),
-                approx_mib: 20,
-                sha256: plan.uv_asset.as_ref().map(|asset| asset.sha256.clone()),
-            },
-        );
-    }
+    let uv_name = plan
+        .uv_asset
+        .as_ref()
+        .map_or("uv", |asset| asset.name.as_str());
+    downloads.insert(
+        0,
+        Download {
+            what: format!(
+                "uv {} (runs the install; unpacked to {})",
+                plan.uv_version,
+                uv_dir(data_dir, plan).join(uv_name).display()
+            ),
+            from: "github.com/astral-sh/uv".into(),
+            approx_mib: 20,
+            sha256: plan.uv_asset.as_ref().map(|asset| asset.sha256.clone()),
+        },
+    );
     Offer {
         commit: plan.commit.clone(),
         licence: LICENCE.into(),
@@ -1171,54 +1170,36 @@ fn uv_program_name() -> &'static str {
     if cfg!(windows) { "uv.exe" } else { "uv" }
 }
 
-/// The `uv` to use and where it came from: the one on `PATH` when it is at least the plan's
-/// minimum version, otherwise the pinned release downloaded under `<data>/runtimes/uv/<version>`.
+/// The folder the pinned uv is unpacked in.
+pub fn uv_dir(data_dir: &Path, plan: &Plan) -> PathBuf {
+    data_dir.join("runtimes").join("uv").join(&plan.uv_version)
+}
+
+/// The pinned uv release, downloaded under `<data>/runtimes/uv/<version>` and checked against both
+/// the digest pinned here and the one GitHub publishes. A uv on `PATH` is never used: what runs
+/// the install is what was verified. Returns its path.
 fn provide_uv(
     data_dir: &Path,
     plan: &Plan,
-    env: &[(String, String)],
     tools: &Tools<'_>,
     on_event: &mut dyn FnMut(Event),
-) -> Result<(String, String, &'static str), String> {
-    on_event(Event::Step("Looking for uv".into()));
-    let mut lines = Vec::new();
-    let found = tools
-        .runner
-        .run("uv", &["--version".to_string()], env, &mut |line| {
-            lines.push(line.to_string());
-        });
-    if found == RunResult::Ok {
-        let version = lines
-            .iter()
-            .flat_map(|line| line.split_whitespace())
-            .find(|token| parse_version(token).is_some())
-            .map(str::to_string);
-        if let Some(version) = version
-            && version_at_least(&version, &plan.uv_min_version)
-        {
-            return Ok(("uv".to_string(), version, "path"));
-        }
-    }
-    let asset = plan.uv_asset.as_ref().ok_or(
-        "uv publishes no build for this machine and none on PATH is new enough; install uv \
-         yourself, then try again",
-    )?;
+) -> Result<PathBuf, String> {
+    let asset = plan
+        .uv_asset
+        .as_ref()
+        .ok_or("uv publishes no build for this machine; the install cannot run here")?;
     on_event(Event::Step(format!(
         "Downloading uv {} (github.com/astral-sh/uv)",
         plan.uv_version
     )));
-    let dir = data_dir.join("runtimes").join("uv").join(&plan.uv_version);
+    let dir = uv_dir(data_dir, plan);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let result = download_uv(&dir, plan, asset, tools);
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&dir);
     }
-    Ok((
-        result?.to_string_lossy().into_owned(),
-        plan.uv_version.clone(),
-        "downloaded",
-    ))
+    result
 }
 
 fn download_uv(
@@ -1288,9 +1269,10 @@ fn run_step(
     program: &str,
     args: &[String],
     env: &[(String, String)],
+    dir: &Path,
     on_event: &mut dyn FnMut(Event),
 ) -> Result<(), String> {
-    match tools.runner.run(program, args, env, &mut |line| {
+    match tools.runner.run(program, args, env, dir, &mut |line| {
         on_event(Event::Output(line.to_string()));
     }) {
         RunResult::Ok => Ok(()),
@@ -1326,21 +1308,12 @@ pub fn install(
         activate(data_dir, &plan.commit).map_err(|error| error.to_string())?;
         return Ok(existing);
     }
-    let (uv, uv_version, uv_source) = provide_uv(data_dir, plan, env, tools, on_event)?;
+    let uv = text(&provide_uv(data_dir, plan, tools, on_event)?);
     let dir = version_dir(data_dir, &plan.commit);
     // The leftovers of an earlier attempt that never finished.
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-    let built = build(
-        data_dir,
-        plan,
-        env,
-        tools,
-        on_event,
-        &uv,
-        &uv_version,
-        uv_source,
-    );
+    let built = build(data_dir, plan, env, tools, on_event, &uv);
     match built {
         Ok(record) => {
             activate(data_dir, &record.commit).map_err(|error| error.to_string())?;
@@ -1353,7 +1326,6 @@ pub fn install(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build(
     data_dir: &Path,
     plan: &Plan,
@@ -1361,8 +1333,6 @@ fn build(
     tools: &Tools<'_>,
     on_event: &mut dyn FnMut(Event),
     uv: &str,
-    uv_version: &str,
-    uv_source: &str,
 ) -> Result<Managed, String> {
     let dir = version_dir(data_dir, &plan.commit);
     // The source: GitHub's archive of exactly the pinned commit, unpacked only if its digest is
@@ -1376,9 +1346,10 @@ fn build(
         return Err("the source address is not a GitHub address".into());
     }
     let archive = dir.join("searxng-source.tar.gz");
+    // The tarball route of the API answers 415 to `application/octet-stream`.
     tools
         .fetch
-        .get(&url, "application/octet-stream", &archive)?;
+        .get(&url, "application/vnd.github+json", &archive)?;
     let actual = sha256_file(&archive).map_err(|error| error.to_string())?;
     if actual != plan.archive_sha256 {
         return Err(format!(
@@ -1420,12 +1391,14 @@ fn build(
     let venv_args = [
         "--no-config",
         "venv",
+        "--python-preference",
+        "only-managed",
         "--python",
         plan.python.as_str(),
         venv_text.as_str(),
     ]
     .map(str::to_string);
-    run_step(tools, uv, &venv_args, env, on_event)?;
+    run_step(tools, uv, &venv_args, env, &dir, on_event)?;
     on_event(Event::Step("Installing the locked packages".into()));
     let lock_text = text(&lock);
     let sync = [
@@ -1440,7 +1413,7 @@ fn build(
         lock_text.as_str(),
     ]
     .map(str::to_string);
-    run_step(tools, uv, &sync, env, on_event)?;
+    run_step(tools, uv, &sync, env, &dir, on_event)?;
     on_event(Event::Step("Installing SearXNG".into()));
     let src_text = text(&src);
     let install = [
@@ -1454,7 +1427,7 @@ fn build(
         src_text.as_str(),
     ]
     .map(str::to_string);
-    run_step(tools, uv, &install, env, on_event)?;
+    run_step(tools, uv, &install, env, &dir, on_event)?;
 
     // Start it under each server in turn, and keep the first that works.
     let engines = default_engines();
@@ -1495,8 +1468,8 @@ fn build(
         archive_sha256: plan.archive_sha256.clone(),
         launcher_sha256: sha256_text(LAUNCHER),
         lock_sha256: sha256_text(LOCK),
-        uv_version: uv_version.to_string(),
-        uv_source: uv_source.to_string(),
+        uv_version: plan.uv_version.clone(),
+        uv_source: "downloaded".to_string(),
     };
     // Written last: no record, no install.
     let json = serde_json::to_string_pretty(&record).map_err(|error| error.to_string())?;
@@ -1530,7 +1503,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     /// One command a fake runner saw: program, arguments, environment.
-    type Call = (String, Vec<String>, Vec<(String, String)>);
+    type Call = (String, Vec<String>, Vec<(String, String)>, PathBuf);
 
     const COMMIT_A: &str = "aaaaaaaaaaaa1111111111111111111111111111";
     const COMMIT_B: &str = "bbbbbbbbbbbb2222222222222222222222222222";
@@ -1570,8 +1543,6 @@ mod tests {
     struct FakeRunner {
         /// (program, args, env) of every command.
         calls: RefCell<Vec<Call>>,
-        /// What `uv --version` prints, when it is installed.
-        uv_version: Option<String>,
         /// A command whose second argument (after `--no-config`) is this fails.
         fail_on: Option<String>,
     }
@@ -1582,20 +1553,15 @@ mod tests {
             program: &str,
             args: &[String],
             env: &[(String, String)],
-            on_line: &mut dyn FnMut(&str),
+            dir: &Path,
+            _on_line: &mut dyn FnMut(&str),
         ) -> RunResult {
-            self.calls
-                .borrow_mut()
-                .push((program.to_string(), args.to_vec(), env.to_vec()));
-            if args.iter().map(String::as_str).eq(["--version"]) {
-                return match &self.uv_version {
-                    Some(version) => {
-                        on_line(&format!("uv {version} (abc 2026-01-01)"));
-                        RunResult::Ok
-                    }
-                    None => RunResult::Missing,
-                };
-            }
+            self.calls.borrow_mut().push((
+                program.to_string(),
+                args.to_vec(),
+                env.to_vec(),
+                dir.to_path_buf(),
+            ));
             if self
                 .fail_on
                 .as_deref()
@@ -1652,7 +1618,24 @@ mod tests {
         let mut plan = Plan::new(None).unwrap();
         plan.commit = commit.to_string();
         plan.archive_sha256 = sha(archive);
+        plan.uv_asset = Some(UvAsset {
+            name: "uv-test.tar.gz".into(),
+            sha256: sha(&uv_archive()),
+        });
         plan
+    }
+
+    /// Serves a uv release listing and its asset, as GitHub does.
+    fn add_uv(fetch: &mut FakeFetch, version: &str, published: &str, bytes: &[u8]) {
+        let asset_url = format!("{GITHUB_API}/repos/astral-sh/uv/releases/assets/77");
+        let release = serde_json::json!({
+            "assets": [{ "name": "uv-test.tar.gz", "url": asset_url, "digest": format!("sha256:{published}") }]
+        });
+        fetch.files.insert(
+            format!("{GITHUB_API}/repos/astral-sh/uv/releases/tags/{version}"),
+            release.to_string().into_bytes(),
+        );
+        fetch.files.insert(asset_url, bytes.to_vec());
     }
 
     fn source_url(commit: &str) -> String {
@@ -1662,14 +1645,18 @@ mod tests {
     fn fetch_with_source(commit: &str, archive: &[u8]) -> FakeFetch {
         let mut fetch = FakeFetch::default();
         fetch.files.insert(source_url(commit), archive.to_vec());
+        let uv = uv_archive();
+        add_uv(
+            &mut fetch,
+            &Plan::new(None).unwrap().uv_version,
+            &sha(&uv),
+            &uv,
+        );
         fetch
     }
 
     fn runner() -> FakeRunner {
-        FakeRunner {
-            uv_version: Some("0.13.13".into()),
-            ..FakeRunner::default()
-        }
+        FakeRunner::default()
     }
 
     fn env() -> Vec<(String, String)> {
@@ -1716,22 +1703,31 @@ mod tests {
     #[test]
     fn engine_lists_agree() {
         let engines = default_engines();
-        for name in ["duckduckgo", "wikipedia", "google", "bing", "brave"] {
-            assert!(engines.iter().any(|engine| engine == name), "{name}");
+        // The default engines need no setting: duckduckgo, google, bing and brave only. The
+        // Wikimedia engines return from setup() without a contact URL, so the instance would not
+        // start; they are optional, and enabling them needs that setting.
+        assert_eq!(engines, ["duckduckgo", "google", "bing", "brave"]);
+        let optional = optional_engines();
+        for name in ["wikipedia", "wikidata"] {
+            assert!(optional.iter().any(|engine| engine == name), "{name}");
+            assert!(!engines.iter().any(|engine| engine == name), "{name}");
         }
         let refused = refused_engines();
         assert!(refused.iter().any(|name| name == "startpage"));
-        assert!(engines.iter().all(|name| !refused.contains(name)));
-    }
-
-    #[test]
-    fn versions_compare_by_number() {
-        assert!(version_at_least("0.13.13", "0.13.13"));
-        assert!(version_at_least("0.14.0", "0.13.13"));
-        assert!(version_at_least("1.0", "0.13.13"));
-        assert!(!version_at_least("0.13.12", "0.13.13"));
-        assert!(!version_at_least("0.9.30", "0.13.13"));
-        assert!(!version_at_least("nonsense", "0.13.13"));
+        assert!(
+            engines
+                .iter()
+                .chain(&optional)
+                .all(|name| !refused.contains(name))
+        );
+        // The generated settings switch on every default engine and nothing that needs a setting.
+        let yaml = LocalSettings::defaults(1).yaml().unwrap();
+        for name in &engines {
+            assert!(yaml.contains(&format!("  - name: \"{name}\"\n    disabled: false\n")));
+        }
+        for name in &optional {
+            assert!(!yaml.contains(&format!("\"{name}\"")), "{name}");
+        }
     }
 
     #[test]
@@ -1815,7 +1811,7 @@ mod tests {
         let fetch = fetch_with_source(COMMIT_A, &archive);
         let record = run_install(data.path(), &plan, &runner, &fetch, &smoke).unwrap();
         assert_eq!(record.serve, Serve::Granian);
-        assert_eq!(record.uv_source, "path");
+        assert_eq!(record.uv_source, "downloaded");
         assert_eq!(record.launcher_sha256, sha256_text(LAUNCHER));
         assert_eq!(record.lock_sha256, sha256_text(LOCK));
 
@@ -1824,10 +1820,17 @@ mod tests {
         let lock = text(&version_dir(data.path(), COMMIT_A).join("requirements.lock"));
         let src = text(&src_dir(data.path(), COMMIT_A));
         let expected: Vec<Vec<String>> = vec![
-            vec!["--version".into()],
-            ["--no-config", "venv", "--python", "3.12", venv.as_str()]
-                .map(String::from)
-                .to_vec(),
+            [
+                "--no-config",
+                "venv",
+                "--python-preference",
+                "only-managed",
+                "--python",
+                "3.12",
+                venv.as_str(),
+            ]
+            .map(String::from)
+            .to_vec(),
             [
                 "--no-config",
                 "pip",
@@ -1859,7 +1862,13 @@ mod tests {
             calls.iter().map(|call| call.1.clone()).collect::<Vec<_>>(),
             expected
         );
-        assert!(calls.iter().all(|call| call.0 == "uv" && call.2 == env()));
+        // Every command runs the downloaded pinned uv, in the install's own folder, in exactly `env`.
+        let uv_folder = uv_dir(data.path(), &plan);
+        assert!(calls.iter().all(|call| {
+            Path::new(&call.0).starts_with(&uv_folder)
+                && call.2 == env()
+                && call.3 == version_dir(data.path(), COMMIT_A)
+        }));
         // The launcher and lock written are this binary's own, and the source is unpacked.
         assert_eq!(
             std::fs::read_to_string(launcher_path(data.path(), COMMIT_A)).unwrap(),
@@ -1926,8 +1935,8 @@ mod tests {
         let fetch = fetch_with_source(COMMIT_A, &archive);
         let error = run_install(data.path(), &plan, &runner, &fetch, &smoke).unwrap_err();
         assert!(error.contains("not the pinned"), "{error}");
-        // Only `uv --version` ran: no environment was made and the folder is gone.
-        assert_eq!(runner.calls.borrow().len(), 1);
+        // No command ran: no environment was made and the folder is gone.
+        assert!(runner.calls.borrow().is_empty());
         assert!(!version_dir(data.path(), COMMIT_A).exists());
         assert!(smoke.asked.borrow().is_empty());
     }
@@ -1952,7 +1961,7 @@ mod tests {
         run_install(data.path(), &plan, &runner, &fetch, &smoke).unwrap_err();
         assert!(!data.path().join("runtimes").join("escaped.tx").exists());
         assert!(!version_dir(data.path(), COMMIT_A).exists());
-        assert_eq!(runner.calls.borrow().len(), 1);
+        assert!(runner.calls.borrow().is_empty());
     }
 
     #[test]
@@ -2001,27 +2010,16 @@ mod tests {
     }
 
     /// A uv release the fake serves, and the plan that expects it.
-    fn uv_fixture(pinned: &str, published: &str, bytes: &[u8]) -> (Plan, FakeFetch, Vec<u8>) {
+    fn uv_fixture(pinned: &str, published: &str, bytes: &[u8]) -> (Plan, FakeFetch) {
         let archive = source_tarball();
         let mut plan = plan_for(COMMIT_A, &archive);
         plan.uv_asset = Some(UvAsset {
             name: "uv-test.tar.gz".into(),
             sha256: pinned.to_string(),
         });
-        let asset_url = format!("{GITHUB_API}/repos/astral-sh/uv/releases/assets/77");
-        let release = serde_json::json!({
-            "assets": [{ "name": "uv-test.tar.gz", "url": asset_url, "digest": format!("sha256:{published}") }]
-        });
         let mut fetch = fetch_with_source(COMMIT_A, &archive);
-        fetch.files.insert(
-            format!(
-                "{GITHUB_API}/repos/astral-sh/uv/releases/tags/{}",
-                plan.uv_version
-            ),
-            release.to_string().into_bytes(),
-        );
-        fetch.files.insert(asset_url, bytes.to_vec());
-        (plan, fetch, archive)
+        add_uv(&mut fetch, &plan.uv_version, published, bytes);
+        (plan, fetch)
     }
 
     fn uv_archive() -> Vec<u8> {
@@ -2029,26 +2027,19 @@ mod tests {
     }
 
     #[test]
-    fn uv_below_the_minimum_is_not_used_and_the_pinned_release_is_downloaded() {
+    fn a_uv_on_path_is_never_used_and_the_pinned_release_is_downloaded() {
         let data = tempfile::tempdir().unwrap();
         let bytes = uv_archive();
         let digest = sha(&bytes);
-        let (plan, fetch, _) = uv_fixture(&digest, &digest, &bytes);
-        let runner = FakeRunner {
-            uv_version: Some("0.1.0".into()),
-            ..FakeRunner::default()
-        };
+        let (plan, fetch) = uv_fixture(&digest, &digest, &bytes);
+        let runner = FakeRunner::default();
         let record = run_install(data.path(), &plan, &runner, &fetch, &FakeSmoke::ok()).unwrap();
         assert_eq!(record.uv_source, "downloaded");
         let calls = runner.calls.borrow();
-        // Every command after the version probe runs the downloaded uv by its path.
-        let downloaded = data
-            .path()
-            .join("runtimes")
-            .join("uv")
-            .join(&plan.uv_version);
+        let downloaded = uv_dir(data.path(), &plan);
+        assert!(!calls.is_empty());
         assert!(
-            calls[1..]
+            calls
                 .iter()
                 .all(|call| Path::new(&call.0).starts_with(&downloaded))
         );
@@ -2059,11 +2050,11 @@ mod tests {
     fn a_uv_asset_matching_github_but_not_the_pin_is_refused() {
         let data = tempfile::tempdir().unwrap();
         let bytes = uv_archive();
-        let (plan, fetch, _) = uv_fixture(&"1".repeat(64), &sha(&bytes), &bytes);
+        let (plan, fetch) = uv_fixture(&"1".repeat(64), &sha(&bytes), &bytes);
         let runner = FakeRunner::default();
         let error = run_install(data.path(), &plan, &runner, &fetch, &FakeSmoke::ok()).unwrap_err();
         assert!(error.contains("not the pinned"), "{error}");
-        assert_eq!(runner.calls.borrow().len(), 1);
+        assert!(runner.calls.borrow().is_empty());
         assert!(!version_dir(data.path(), COMMIT_A).exists());
     }
 
@@ -2071,11 +2062,11 @@ mod tests {
     fn a_uv_asset_matching_the_pin_but_not_github_is_refused() {
         let data = tempfile::tempdir().unwrap();
         let bytes = uv_archive();
-        let (plan, fetch, _) = uv_fixture(&sha(&bytes), &"2".repeat(64), &bytes);
+        let (plan, fetch) = uv_fixture(&sha(&bytes), &"2".repeat(64), &bytes);
         let runner = FakeRunner::default();
         let error = run_install(data.path(), &plan, &runner, &fetch, &FakeSmoke::ok()).unwrap_err();
         assert!(error.contains("on GitHub, not the pinned"), "{error}");
-        assert_eq!(runner.calls.borrow().len(), 1);
+        assert!(runner.calls.borrow().is_empty());
     }
 
     #[test]
@@ -2084,7 +2075,7 @@ mod tests {
         let bytes = uv_archive();
         let digest = sha(&bytes);
         // Both sources agree on the digest, but the bytes served are different.
-        let (plan, fetch, _) = uv_fixture(&digest, &digest, b"tampered");
+        let (plan, fetch) = uv_fixture(&digest, &digest, b"tampered");
         let runner = FakeRunner::default();
         let error = run_install(data.path(), &plan, &runner, &fetch, &FakeSmoke::ok()).unwrap_err();
         assert!(error.contains("the downloaded"), "{error}");
@@ -2275,18 +2266,26 @@ mod tests {
     fn the_offer_lists_every_source_and_names_ignored_variables() {
         let plan = Plan::new(None).unwrap();
         let data = Path::new("/data");
-        let with_uv = offer(&plan, data, false, vec!["UV_INDEX_URL".into()]);
-        assert_eq!(with_uv.downloads[0].what, format!("uv {}", plan.uv_version));
-        assert_eq!(with_uv.ignored_environment, ["UV_INDEX_URL"]);
-        let source = with_uv
+        let offer = offer(&plan, data, vec!["UV_INDEX_URL".into()]);
+        // The pinned uv is always downloaded, and the offer shows where it will be.
+        assert!(
+            offer.downloads[0]
+                .what
+                .starts_with(&format!("uv {}", plan.uv_version))
+        );
+        assert!(
+            offer.downloads[0]
+                .what
+                .contains(&uv_dir(data, &plan).display().to_string())
+        );
+        assert_eq!(offer.ignored_environment, ["UV_INDEX_URL"]);
+        let source = offer
             .downloads
             .iter()
             .find(|d| d.what.starts_with("SearXNG source"))
             .unwrap();
         assert_eq!(source.sha256.as_deref(), Some(pinned_archive_sha256()));
-        let without = offer(&plan, data, true, Vec::new());
-        assert_eq!(without.downloads.len(), with_uv.downloads.len() - 1);
-        assert_eq!(without.licence, "AGPL-3.0");
+        assert_eq!(offer.licence, "AGPL-3.0");
     }
 
     #[test]

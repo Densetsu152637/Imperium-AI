@@ -4,6 +4,7 @@
 #
 #   searxng-pin.sh pin <commit> [--security]   check the commit, then regenerate every pinned file
 #   searxng-pin.sh check <commit> [--security] only the ancestry and age checks
+#   searxng-pin.sh ancestry <commit>           only the ancestry check (CI runs it when the pin changes)
 #   searxng-pin.sh engines <src> <outdir>      write engines.txt and engines-refused.txt from an unpacked tree
 #   searxng-pin.sh uv <version>                print the UV_SHA256_<target> lines for a uv release
 #   searxng-pin.sh review <old> <new> [<src>]  print the review section for the pin pull request
@@ -54,11 +55,11 @@ api() {
 
 now_epoch() { "$PY" -c 'import os,time;print(int(os.environ.get("SEARXNG_PIN_NOW") or time.time()))'; }
 
-cmd_check() {
-  local commit="${1:-}" security=0
+# ancestry <commit>: compare <commit>...master is "ahead" or "identical" with behind_by 0. CI runs
+# this alone whenever SEARXNG_COMMIT changes; it never reads seen.txt.
+cmd_ancestry() {
+  local commit="${1:-}"
   [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || die "give the full 40-hex commit"
-  [ "${2:-}" = "--security" ] && security=1
-  # Ancestry: compare <commit>...master is "ahead" or "identical" with behind_by 0.
   local compare
   compare="$(api "repos/$UPSTREAM/compare/$commit...master")"
   "$PY" - "$commit" "$compare" <<'PYEOF'
@@ -69,6 +70,13 @@ if status not in ("ahead", "identical") or behind != 0:
     sys.exit(f"searxng-pin: {commit} is not an ancestor of upstream master (status={status}, behind_by={behind})")
 print(f"ancestry ok: master is {status} of {commit[:12]}")
 PYEOF
+}
+
+cmd_check() {
+  local commit="${1:-}" security=0
+  [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || die "give the full 40-hex commit"
+  [ "${2:-}" = "--security" ] && security=1
+  cmd_ancestry "$commit"
   # Age, from when the commit reached master.
   local pulls reached
   pulls="$(api "repos/$UPSTREAM/commits/$commit/pulls")"
@@ -293,6 +301,7 @@ PYEOF
 case "${1:-}" in
   pin) shift; cmd_pin "$@" ;;
   check) shift; cmd_check "$@" ;;
+  ancestry) shift; cmd_ancestry "$@" ;;
   engines) shift; cmd_engines "$@" ;;
   uv) shift; cmd_uv "$@" ;;
   review) shift; cmd_review "$@" ;;

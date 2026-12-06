@@ -1103,6 +1103,26 @@ impl<R: std::io::Read> std::io::Read for CappedReader<R> {
     }
 }
 
+/// Whether a file name means something else on Windows: a drive or alternate data stream (`:`),
+/// a trailing dot or space, or a reserved device name (`CON`, `NUL`, `COM1`, ...) with any
+/// extension. Refused in every archive, so one made on another system cannot reach a device or
+/// hide a stream on Windows.
+fn windows_unsafe_name(name: &str) -> bool {
+    if name.contains(':') || name.ends_with('.') || name.ends_with(' ') {
+        return true;
+    }
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        upper
+            .strip_prefix(prefix)
+            .is_some_and(|digit| digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit())
+    })
+}
+
 /// Refuses tar entries other than regular files, folders and links that stay inside the archive:
 /// sparse files, devices, FIFOs and unknown types (which the tar crate would write as regular
 /// files), and symlinks or hard links whose target is absolute or contains `..`.
@@ -1118,6 +1138,15 @@ fn check_tar_entry<R: std::io::Read>(entry: &tar::Entry<'_, R>) -> std::io::Resu
     // nothing for it.
     if kind.is_pax_global_extensions() {
         return Ok(());
+    }
+    if let Ok(path) = entry.path() {
+        for part in path.components() {
+            if let Component::Normal(name) = part
+                && windows_unsafe_name(&name.to_string_lossy())
+            {
+                return Err(refuse("a name Windows reads as a device or a data stream"));
+            }
+        }
     }
     if kind.is_symlink() || kind.is_hard_link() {
         let target = entry
@@ -2573,6 +2602,40 @@ echo 'version: 6000 (abc)'
         .unwrap();
         let link = root.path().join("out/lib.so");
         assert_eq!(std::fs::read_link(link).unwrap(), Path::new("lib.so.1"));
+    }
+
+    #[test]
+    fn tar_extraction_refuses_windows_device_and_stream_names() {
+        for name in [
+            "top/NUL",
+            "top/nul.txt",
+            "top/COM1",
+            "top/file.txt:stream",
+            "top/dot.",
+            "top/lpt9.log",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(1);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, name, &b"x"[..]).unwrap();
+            let bytes = builder.into_inner().unwrap();
+            std::fs::create_dir_all(root.path().join("out")).unwrap();
+            let error = extract_tar(
+                std::io::Cursor::new(bytes),
+                &root.path().join("out"),
+                LIMITS,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{name}");
+        }
+        assert!(
+            !windows_unsafe_name("console.txt")
+                && !windows_unsafe_name("com10")
+                && !windows_unsafe_name("lib.so.1")
+        );
     }
 
     #[test]

@@ -6,3 +6,7 @@ dictzone
 google cse
 lingva
 mymemory translated
+# Wikimedia engines: their setup() returns False without general.contact_url, so the instance
+# would not start. They are in engines-optional.txt instead.
+wikidata
+wikipedia

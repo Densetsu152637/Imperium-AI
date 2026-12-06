@@ -19,7 +19,7 @@ fail() {
 [[ "${SEARXNG_COMMIT:-}" =~ ^[0-9a-f]{40}$ ]] || fail "SEARXNG_COMMIT is not a 40-hex commit"
 [[ "${SEARXNG_PYTHON:-}" =~ ^3\.[0-9]+$ ]] || fail "SEARXNG_PYTHON is not a minor version"
 [[ "${SEARXNG_ARCHIVE_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || fail "SEARXNG_ARCHIVE_SHA256 is not a SHA-256"
-[[ "${UV_MIN_VERSION:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "${UV_VERSION:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "UV_MIN_VERSION or UV_VERSION is not a version"
+[[ "${UV_VERSION:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "UV_VERSION is not a version"
 for target in x86_64_pc_windows_msvc aarch64_pc_windows_msvc x86_64_apple_darwin aarch64_apple_darwin x86_64_unknown_linux_gnu aarch64_unknown_linux_gnu; do
   var="UV_SHA256_$target"
   [[ "${!var:-}" =~ ^[0-9a-f]{64}$ ]] || fail "$var is not a SHA-256"

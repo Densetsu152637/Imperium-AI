@@ -422,7 +422,7 @@ engine, is informational, and is replaced by the real workflow when the install 
   a change there (a new pin, a new lock) needs the same review as any dependency change.
 - **The real install (`install` job).** On the three operating systems it runs the ignored
   `searxng_live` test of `imperium-local`, which calls the daemon's own install code
-  (`crates/imperium-local/src/searxng_env.rs`): uv from `PATH` (or the pinned download), the
+  (`crates/imperium-local/src/searxng_env.rs`): the pinned uv (always downloaded, never one from `PATH`), the
   digest-checked source, the hashed wheels-only sync under the install environment allowlist, and a
   start under Granian, then waitress when Granian fails, that checks `/healthz` and that `/config`
   lists exactly the chosen engines and no plugin. It sends no query. It is informational until it
