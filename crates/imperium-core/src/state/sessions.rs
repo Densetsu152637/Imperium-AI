@@ -923,11 +923,9 @@ impl DaemonState {
             service.reconfigure(program, headless);
             return service;
         }
-        let service = BrowserService::new(BrowserConfig::new(
-            program,
-            self.paths.browser_profile_dir(),
-            headless,
-        ));
+        let mut config = BrowserConfig::new(program, self.paths.browser_profile_dir(), headless);
+        config.preview = self.preview_ports.clone();
+        let service = BrowserService::new(config);
         let mut slot = self
             .browser_service
             .lock()

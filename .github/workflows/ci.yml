@@ -114,6 +114,9 @@ jobs:
           IMPERIUM_REQUIRE_OS_SANDBOX: ${{ runner.os == 'Windows' && '0' || '1' }}
           # The Landlock backend's tests must run on the Linux runner, not skip.
           IMPERIUM_REQUIRE_LANDLOCK: ${{ runner.os == 'Linux' && '1' || '0' }}
+          # The real-browser tests (the proxy's, an `off` context's own proxy among them) use the
+          # Chrome the hosted runners have installed, and fail rather than skip without it.
+          IMPERIUM_REQUIRE_BROWSER: '1'
         run: bash scripts/check-rust.sh
 
   web:
