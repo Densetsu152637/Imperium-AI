@@ -33,6 +33,12 @@ pub(crate) const ANSWER_TIME: Duration = Duration::from_secs(240);
 /// The longest plugin id shown in a prompt.
 const MAX_SHOWN: usize = 120;
 
+impl std::fmt::Debug for dyn PresenceProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PresenceProvider")
+    }
+}
+
 /// Raises the OS presence check. Production uses [`System`]; tests inject their own.
 pub(crate) trait PresenceProvider: Send + Sync {
     /// Asks the user at this machine to prove they are there before `plugin` is approved, and

@@ -260,13 +260,16 @@ fn installed(state: &DaemonState, id: &str) -> Option<ModInstalled> {
         .ok()
         .filter(|info| info.id == id)?;
     Some(match approval(state, id) {
-        Some(record) => ModInstalled {
-            version: record.version,
-            permissions: record.permissions,
-            trusted: record.trust_honoured()
-                && tree_sha256(&dir).is_ok_and(|hash| hash.eq_ignore_ascii_case(&record.sha256)),
-            sha256: Some(record.sha256),
-        },
+        Some(record) => {
+            let trusted = record.trust_honoured()
+                && tree_sha256(&dir).is_ok_and(|hash| hash.eq_ignore_ascii_case(&record.sha256));
+            ModInstalled {
+                version: record.version,
+                permissions: record.permissions,
+                trusted,
+                sha256: Some(record.sha256),
+            }
+        }
         None => ModInstalled {
             version: info.version,
             permissions: info.permissions,
