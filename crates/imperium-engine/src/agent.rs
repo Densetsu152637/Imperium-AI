@@ -50,6 +50,7 @@ mod fork;
 mod memory;
 mod parallel;
 mod prompts;
+mod result;
 mod sampling;
 mod specs;
 mod tools;

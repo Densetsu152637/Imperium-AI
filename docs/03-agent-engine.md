@@ -741,6 +741,35 @@ next to the exported schemas (not generated).
 context size. The model delegates and chunks earlier on small budgets. Engine support for
 adding the line is planned; the form is fixed now so training data matches.
 
+### Structured subagent results (implemented)
+
+A subagent's final message may end with one fenced `json` block of the `doctrine-result/1`
+schema: `schema`, `task_id`, `status` (`ready for review` or `blocked`), `verdicts` (`goal`,
+`pass` true, false or null, `evidence`), `commits`, `paths`, `next_action` (`action`, `owner`)
+and `lessons` (at most five, each `trigger`, `lesson` and optional `evidence`), plus optional
+`loading`, `gaps` and `processes`. The block is an optional, versioned field of the report, not
+a replacement for its text. The schema is the Doctrine template's, copied unchanged to
+[`crates/imperium-protocol/schemas/results/doctrine-result-1.schema.json`](../crates/imperium-protocol/schemas/results/doctrine-result-1.schema.json)
+beside the tool schemas, and the engine checks a block against it (`subagent_result` in
+`imperium-protocol`; no schema library).
+
+- A valid block is carried parsed as `result` on `task_finished` and appended to the report
+  `await_tasks` returns (`result (doctrine-result/1): {...}`), beside the unchanged text. A
+  protocol client that does not know the field ignores it.
+- A block that ends the message but is not valid JSON or breaks the schema is asked for again:
+  the subagent gets one more turn naming what is wrong, at most twice, and the task then
+  finishes with no `result` and a notice. A message with no trailing block is asked for again
+  the same way only when the brief names `doctrine-result/1` (the subagent's base instruction
+  says to end with the block then); otherwise it finishes as before, with no `result`. A
+  single-call agent is never asked again.
+- The harness workers' text contract (`Status: ready`, `partial` or `blocked`, then `Done:` and
+  `Not done:` lines, [harnesses](../harnesses/README.md)) is unchanged. `ready for review`
+  matches `Status: ready` and `blocked` matches `Status: blocked`; a worker's `Status: partial`
+  has no counterpart (the schema has two statuses), so its block says `blocked` with a
+  verdict whose `pass` is false or null for what is left. A block that says `ready for review`
+  beside a report whose text says `Status: blocked` or `partial` is not carried, with a notice.
+- Nothing acts on `lessons` here: they are carried and validated only.
+
 ## Budgets and limits
 
 - Budgets are hierarchical: a child's budget is carved from its parent's.

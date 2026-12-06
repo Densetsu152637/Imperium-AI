@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::subagent_result::SubagentResult;
+
 /// Notification method carrying [`SessionEventParams`].
 pub const SESSION_EVENT: &str = "session.event";
 
@@ -187,6 +189,11 @@ pub enum SessionEvent {
         report: String,
         usage: TokenUsage,
         cost_usd: Option<f64>,
+        /// The structured result (`doctrine-result/1`) its final message ended with, when it
+        /// held a valid one; absent otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        result: Option<SubagentResult>,
         /// When it happened, in milliseconds since the Unix epoch; absent in older journals.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(as = "Option<f64>", optional)]

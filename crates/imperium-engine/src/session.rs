@@ -1325,6 +1325,7 @@ async fn run(
                         .into(),
                     usage: Default::default(),
                     cost_usd: None,
+                    result: None,
                     at_ms: Some(imperium_api::time::unix_ms()),
                 },
             );

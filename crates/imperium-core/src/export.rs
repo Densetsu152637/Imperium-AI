@@ -820,6 +820,7 @@ mod tests {
                     report: "found it".into(),
                     usage: TokenUsage::default(),
                     cost_usd: None,
+                    result: None,
                     at_ms: None,
                 },
             ),

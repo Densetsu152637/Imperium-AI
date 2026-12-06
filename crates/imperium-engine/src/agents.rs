@@ -770,6 +770,7 @@ mod tests {
                     report: "read".into(),
                     usage: TokenUsage::default(),
                     cost_usd: None,
+                    result: None,
                     at_ms: None,
                 },
             ),
