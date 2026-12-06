@@ -652,19 +652,22 @@ impl RatioHost {
     /// other than the temperature and log probabilities.
     fn notice_dropped(&self, frame: &FrameCtx, req: &ModelRequest) {
         let opts = options_of(&req.options);
-        let in_opts = |field: &str| opts.as_ref().and_then(|o| o.field(field)).is_some();
+        // A field present with no value (`none`) asks for nothing.
+        let in_opts = |field: &str| {
+            opts.as_ref()
+                .and_then(|o| o.field(field))
+                .is_some_and(|v| !v.is_none())
+        };
+        let set = |value: &Option<Value>| value.as_ref().is_some_and(|v| !v.is_none());
         let other_sampling = ["top_p", "top_k", "seed", "min_p", "frequency_penalty"]
             .iter()
             .any(|f| sampling_value(frame, opts.as_ref(), f).is_some());
         let asked = [
             ("sampling other than the temperature", other_sampling),
-            (
-                "effort",
-                frame.settings.effort.is_some() || in_opts("effort"),
-            ),
+            ("effort", set(&frame.settings.effort) || in_opts("effort")),
             (
                 "thinking",
-                frame.settings.thinking.is_some() || in_opts("thinking"),
+                set(&frame.settings.thinking) || in_opts("thinking"),
             ),
         ];
         for (what, set) in asked {

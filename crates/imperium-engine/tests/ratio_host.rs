@@ -269,12 +269,22 @@ fn consul_reviews_the_h2_plan_on_ratio_host() {
     assert_eq!(program.version.as_deref(), Some("0.1.0"));
     assert_eq!(program.hash.len(), 64);
     let outcome = run(&host, &program, &h2_plan_message());
-    // Consul's `sampling` is its temperature, which is sent now: nothing it asked for was dropped.
+    // What Consul asked for and the call went without is said, and nothing else is: its
+    // temperature, which this scripted client does not apply (it implements none of the request
+    // seam). Consul sets no effort or thinking.
     assert!(
-        !outcome
+        outcome
             .notices
             .iter()
-            .any(|n| n.contains("does not send yet")),
+            .any(|n| n.contains("a temperature") && n.contains("does not apply it")),
+        "{:?}",
+        outcome.notices
+    );
+    assert!(
+        outcome
+            .notices
+            .iter()
+            .all(|n| n.contains("a temperature") && n.contains("does not apply it")),
         "{:?}",
         outcome.notices
     );
