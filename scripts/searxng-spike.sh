@@ -151,7 +151,7 @@ results = []
 
 def check(name, ok, detail=""):
     results.append(ok)
-    line = f"SPIKE_CHECK {label} {name} {'PASS' if ok else 'FAIL'} {detail}"
+    line = f"SPIKE_CHECK {label} {time.strftime('%H:%M:%S', time.gmtime())}Z {name} {'PASS' if ok else 'FAIL'} {detail}"
     print(line, flush=True)
     summary(line)
 
@@ -279,7 +279,7 @@ def stop():
 
 def tail():
     with open(log_path, "rb") as fh:
-        return fh.read()[-3000:].decode("utf-8", "replace")
+        return fh.read()[-6000:].decode("utf-8", "replace")
 
 
 def req(path, host=None, headers=None, tok=True, method="GET"):
@@ -390,6 +390,8 @@ finally:
         for line in open(strace_log, errors="replace"):
             if "AF_UNIX" in line:
                 continue
+            if re.match(r"\d+\s+[\d:.]+\s+(sendto|sendmsg|sendmmsg)\(", line) and "127.0.0.1" not in line:
+                evidence.append(line.strip()[:700])  # a DNS query's payload names the host
             port = re.search(r"sin6?_port=htons\((\d+)\)", line)
             for m in re.finditer(r'inet_addr\("([^"]+)"\)|inet_pton\(AF_INET6, "([^"]+)"', line):
                 a = m.group(1) or m.group(2)
@@ -398,8 +400,11 @@ finally:
                     far.add(f"{a}:{port.group(1) if port else '?'}")
                     evidence.append(line.strip()[:420])
         check("egress-none", not far, f"destinations={sorted(far)}")
-        for line in evidence[:40]:
+        for line in evidence[:60]:
             print("SPIKE_EGRESS", label, line, flush=True)
+        if far:
+            print("---- launcher log (egress) ----
+" + tail(), flush=True)
 
 ok = all(results)
 line = f"SPIKE_RESULT {label} passed={str(ok).lower()}"
