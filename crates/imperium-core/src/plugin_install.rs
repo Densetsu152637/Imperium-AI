@@ -137,6 +137,10 @@ async fn fetch_git(
     staging: &Path,
     out: &Path,
 ) -> Result<String, String> {
+    // Refuse a bad folder before anything is cloned.
+    if let Some(subdir) = subdir {
+        imperium_extensions::marketplace::check_subdir(subdir)?;
+    }
     let fetched = staging.join("fetched");
     let commit = extension_install::git_fetch(url, revision, &fetched).await?;
     if let Some(pinned) = pinned
@@ -420,10 +424,7 @@ fn preview(state: &DaemonState, staged: &Staged, installed_at: &Path) -> PluginP
         marketplace_commit: staged.located.commit.clone(),
         source_kind: staged.source_kind.to_string(),
         // A folder of a repository is shown with the repository, so the trust view names both.
-        source: match (staged.source_kind, &staged.subdir) {
-            ("git-subdir", Some(folder)) => format!("{} ({folder})", staged.source),
-            _ => staged.source.clone(),
-        },
+        source: record_source(staged),
         commit: staged.commit.clone(),
         description: plugin.description.clone(),
         version: plugin.version.clone(),
@@ -845,6 +846,19 @@ fn claim(dest: &Path) -> Result<(), String> {
     })
 }
 
+/// The source a record keeps and an update compares: the folder of a marketplace, the git URL, or
+/// for a `git-subdir` source the URL with its folder, so a changed folder is a changed source.
+fn record_source(staged: &Staged) -> String {
+    source_text(staged.source_kind, &staged.source, staged.subdir.as_deref())
+}
+
+fn source_text(kind: &str, source: &str, subdir: Option<&str>) -> String {
+    match (kind, subdir) {
+        ("git-subdir", Some(folder)) => format!("{source} ({folder})"),
+        _ => source.to_string(),
+    }
+}
+
 /// What `.imperium-source.json` records for a staged plugin.
 fn install_source(staged: &Staged) -> InstallSource {
     InstallSource {
@@ -936,7 +950,7 @@ fn place(
                 name: name.clone(),
                 origin,
                 id: Some(id.clone()),
-                source: Some(staged.source.clone()),
+                source: Some(record_source(&staged)),
                 commit: staged.commit.clone(),
                 hash: staged.hash.clone(),
                 runs: plugins::runs(&staged.plugin).digest(),
@@ -1552,10 +1566,10 @@ pub(crate) async fn update(
             staged.plugin.name, record.name
         ));
     }
-    if record.source.as_deref() != Some(staged.source.as_str()) {
+    if record.source.as_deref() != Some(record_source(&staged).as_str()) {
         return Err(format!(
             "the marketplace now lists {} as {}'s source (installed from {}): it is not updated; uninstall and install it again",
-            staged.source,
+            record_source(&staged),
             record.name,
             record.source.as_deref().unwrap_or("an unknown source")
         ));
@@ -1584,7 +1598,7 @@ pub(crate) async fn update(
         name: record.name.clone(),
         origin: Origin::Marketplace,
         id: Some(id),
-        source: Some(staged.source.clone()),
+        source: Some(record_source(&staged)),
         commit: staged.commit.clone(),
         hash: staged.hash.clone(),
         runs: plugins::runs(&staged.plugin).digest(),
@@ -2333,6 +2347,38 @@ mod tests {
         assert!(error.contains("has no folder"), "{error}");
         let error = subdir_of(&clone, "afile", "u").unwrap_err();
         assert!(error.contains("has no folder"), "{error}");
+    }
+
+    #[test]
+    fn a_changed_git_subdir_folder_is_a_changed_source() {
+        let url = "https://x.test/r.git";
+        let a = source_text("git-subdir", url, Some("plugins/a"));
+        let b = source_text("git-subdir", url, Some("plugins/b"));
+        assert_ne!(a, b);
+        assert_eq!(a, "https://x.test/r.git (plugins/a)");
+        // Other kinds record the source as before.
+        assert_eq!(source_text("url", url, None), url);
+        assert_eq!(source_text("path", "tools/x", Some("tools/x")), "tools/x");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_reached_through_a_junction_is_refused() {
+        let base = tempfile::tempdir().unwrap();
+        let clone = base.path().join("clone");
+        write(&clone.join("plugins/p/x.txt"), "x");
+        write(&base.path().join("outside/y.txt"), "y");
+        let made = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(clone.join("escape"))
+            .arg(base.path().join("outside"))
+            .output();
+        if !made.is_ok_and(|output| output.status.success()) {
+            return;
+        }
+        for bad in ["escape", "escape/y.txt"] {
+            assert!(subdir_of(&clone, bad, "u").is_err(), "{bad}");
+        }
     }
 
     #[cfg(unix)]
