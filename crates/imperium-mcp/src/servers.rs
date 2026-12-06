@@ -217,11 +217,16 @@ impl McpServers {
             .collect()
     }
 
-    /// The prompts of every connected server, for slash commands.
+    /// The prompts of every connected server, for slash commands. Two servers' prompts can end
+    /// up with the same command name once their names are cleaned and cut (`a.b` and `a_b`);
+    /// the first server's keeps it, as [`get_prompt`](Self::get_prompt) finds that one.
     pub fn prompts(&self) -> Vec<PromptInfo> {
+        let mut seen = std::collections::HashSet::new();
         self.servers
             .iter()
-            .flat_map(|server| server.prompts.iter().cloned())
+            .flat_map(|server| server.prompts.iter())
+            .filter(|prompt| seen.insert(prompt.command.as_str()))
+            .cloned()
             .collect()
     }
 
@@ -674,20 +679,33 @@ pub(crate) const MAX_PROMPT_ARGUMENTS: usize = 32;
 /// Most characters kept of a prompt's or argument's description (it is shown in a picker).
 pub(crate) const MAX_DESCRIPTION_CHARS: usize = 300;
 
+/// Longest name of a prompt or argument kept; a longer one is left out, not cut, so two long
+/// names cannot become one.
+pub(crate) const MAX_PROMPT_NAME_CHARS: usize = 128;
+
 /// Every prompt of `server` (following `nextCursor`), as slash commands named
 /// `mcp__<server>__<prompt>`. A prompt with no name, one whose command name another prompt
-/// already has, and anything past the limits is left out.
+/// already has, and anything past the limits is left out; no further page is asked for once
+/// [`MAX_PROMPTS_PER_SERVER`] prompts are held.
 async fn list_prompts(client: &Client, server: &str) -> Vec<PromptInfo> {
     let mut prompts: Vec<PromptInfo> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut cursor: Option<String> = None;
-    for _ in 0..MAX_PROMPT_PAGES {
+    'pages: for _ in 0..MAX_PROMPT_PAGES {
         let params = cursor
             .as_ref()
             .map_or_else(|| json!({}), |c| json!({"cursor": c}));
         let Ok(page) = client.request("prompts/list", params).await else {
             break;
         };
-        prompts.extend(extras::prompt_infos(&page, server));
+        for prompt in extras::prompt_infos(&page, server) {
+            if seen.insert(prompt.command.clone()) {
+                prompts.push(prompt);
+                if prompts.len() >= MAX_PROMPTS_PER_SERVER {
+                    break 'pages;
+                }
+            }
+        }
         cursor = page
             .get("nextCursor")
             .and_then(Value::as_str)
@@ -696,9 +714,6 @@ async fn list_prompts(client: &Client, server: &str) -> Vec<PromptInfo> {
             break;
         }
     }
-    let mut seen = std::collections::HashSet::new();
-    prompts.retain(|prompt| seen.insert(prompt.command.clone()));
-    prompts.truncate(MAX_PROMPTS_PER_SERVER);
     prompts
 }
 

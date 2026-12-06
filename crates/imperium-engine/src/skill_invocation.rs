@@ -16,8 +16,9 @@
 //! arguments in order (quotes group words); a missing required argument, or more words than the
 //! prompt declares, is refused with its usage before anything is sent. The server's `prompts/get`
 //! reply becomes the user's turn, framed as untrusted server content (see
-//! [`invoked_prompt`]), and never runs a tool by itself. A built-in command and a skill keep
-//! their names over a prompt of the same one.
+//! [`invoked_prompt`]), and never runs a tool by itself. As for a skill, only a message the user
+//! typed invokes a prompt: from any other, `prompts/get` is never called. A built-in command and
+//! a skill the user may invoke keep their names over a prompt of the same one.
 //!
 //! **Tool limits.** Claude Code is the reference for when a skill's `allowed-tools` applies:
 //! from the moment the skill is invoked (by the user or the model) until the end of that turn.
@@ -467,21 +468,26 @@ pub(crate) fn slash_skills(all: &[Skill]) -> Vec<Skill> {
 const MAX_PROMPT_ARGUMENT_CHARS: usize = 10_000;
 
 /// The MCP prompts the user may invoke as slash commands, for completion: not one whose name a
-/// built-in command or a skill already has (those keep it).
+/// built-in command or a skill the user may invoke already has (those keep it), and only the
+/// first of several with one name ([`invoked_prompt`] runs that one).
 pub(crate) fn slash_prompts(tools: &[Arc<dyn ToolProvider>], all: &[Skill]) -> Vec<PromptInfo> {
+    let mut seen = std::collections::HashSet::new();
     tools
         .iter()
         .flat_map(|provider| provider.prompts())
         .filter(|prompt| !name_taken(all, &prompt.command))
+        .filter(|prompt| seen.insert(prompt.command.clone()))
         .collect()
 }
 
-/// Whether a built-in command or a skill (invocable or not) has `name`.
+/// Whether a built-in command or a skill the user may invoke has `name`. A skill hidden from
+/// `/` (`user-invocable: false`) does not take the name: [`invoked`] passes over it, so the
+/// prompt is what `/<name>` runs.
 fn name_taken(all: &[Skill], name: &str) -> bool {
     BUILTIN_SLASH_COMMANDS.contains(&name)
         || all
             .iter()
-            .any(|skill| skill.name == name || skill.full_name() == name)
+            .any(|skill| skill.user_invocable && (skill.name == name || skill.full_name() == name))
 }
 
 /// What the words after `/<prompt>` give the prompt's declared arguments, in order. A required
@@ -764,6 +770,9 @@ mod tests {
         assert!(name_taken(&found, "mcp__docs__review"));
         assert!(!name_taken(&found, "mcp__docs__other"));
         assert!(name_taken(&[], "init"));
+        // A skill hidden from `/` leaves the name to the prompt.
+        let (_hidden_root, hidden) = skill("mcp__docs__review", "user-invocable: false\n");
+        assert!(!name_taken(&hidden, "mcp__docs__review"));
     }
 
     #[test]

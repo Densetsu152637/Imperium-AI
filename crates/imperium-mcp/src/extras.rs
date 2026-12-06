@@ -119,15 +119,19 @@ pub(crate) fn frame_invoked(server: &str, prompt: &str, body: &str) -> String {
 }
 
 /// The prompts of one `prompts/list` page as slash commands, with the limits that keep a
-/// server's listing from flooding the picker: a bounded number of arguments, and descriptions cut.
+/// server's listing from flooding the picker: a bounded number of arguments, descriptions cut,
+/// and a prompt or argument with no name or a name over `MAX_PROMPT_NAME_CHARS` left out.
 pub(crate) fn prompt_infos(page: &Value, server: &str) -> Vec<PromptInfo> {
+    let usable = |name: &str| {
+        !name.is_empty() && name.chars().count() <= crate::servers::MAX_PROMPT_NAME_CHARS
+    };
     page.get("prompts")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(|prompt| {
             let name = field(prompt, "name");
-            if name.is_empty() {
+            if !usable(name) {
                 return None;
             }
             let arguments = prompt
@@ -135,7 +139,7 @@ pub(crate) fn prompt_infos(page: &Value, server: &str) -> Vec<PromptInfo> {
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter(|argument| !field(argument, "name").is_empty())
+                .filter(|argument| usable(field(argument, "name")))
                 .take(crate::servers::MAX_PROMPT_ARGUMENTS)
                 .map(|argument| PromptArgument {
                     name: field(argument, "name").to_string(),
@@ -422,5 +426,25 @@ mod tests {
                 "resource": {"uri": "file:///c", "text": "inline"}}}]}));
         assert!(got.contains("[user]\ndo it"));
         assert!(got.contains("--- file:///c ---\ninline"));
+    }
+
+    #[test]
+    fn prompts_and_arguments_with_overlong_names_are_left_out() {
+        let long = "n".repeat(crate::servers::MAX_PROMPT_NAME_CHARS + 1);
+        let edge = "e".repeat(crate::servers::MAX_PROMPT_NAME_CHARS);
+        let infos = prompt_infos(
+            &json!({"prompts": [
+                {"name": long},
+                {"name": "review", "arguments": [
+                    {"name": long, "required": true},
+                    {"name": edge},
+                    {"name": ""},
+                    {"name": "path", "required": true}]}]}),
+            "docs",
+        );
+        let names: Vec<_> = infos.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["review"]);
+        let arguments: Vec<_> = infos[0].arguments.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(arguments, [edge.as_str(), "path"]);
     }
 }

@@ -1,6 +1,7 @@
 //! A server's prompts as slash commands: listed with pagination when it connects, filled in
 //! with `prompts/get`, and framed as untrusted.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -137,6 +138,92 @@ async fn a_prompt_is_filled_in_and_framed_as_untrusted() {
             .is_err()
     );
     assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+/// A server whose `prompts/list` never ends: each page has 150 new prompts and a next cursor.
+/// `pages` counts the pages asked for.
+async fn endless_server(pages: Arc<AtomicUsize>) -> String {
+    serve(Router::new().route(
+        "/mcp",
+        post(move |axum::Json(request): axum::Json<Value>| {
+            let pages = Arc::clone(&pages);
+            async move {
+                let Some(id) = request.get("id").cloned() else {
+                    return axum::http::StatusCode::ACCEPTED.into_response();
+                };
+                let result = match request["method"].as_str() {
+                    Some("initialize") => json!({"protocolVersion": "2025-06-18",
+                        "capabilities": {"prompts": {}}}),
+                    Some("tools/list") => json!({"tools": []}),
+                    Some("prompts/list") => {
+                        let page = pages.fetch_add(1, Ordering::SeqCst);
+                        let prompts: Vec<Value> = (0..150)
+                            .map(|i| json!({"name": format!("p{page}_{i}")}))
+                            .collect();
+                        json!({"prompts": prompts, "nextCursor": format!("c{}", page + 1)})
+                    }
+                    _ => json!({}),
+                };
+                axum::Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+            }
+        }),
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn listing_stops_once_the_prompt_limit_is_held() {
+    let pages = Arc::new(AtomicUsize::new(0));
+    let url = endless_server(Arc::clone(&pages)).await;
+    let tools = McpTools::new(vec![spec("docs", url)]);
+    assert!(tools.start().await.is_empty());
+    assert_eq!(tools.prompts().len(), 200);
+    // The second page reached the limit, so no third was asked for.
+    assert_eq!(pages.load(Ordering::SeqCst), 2);
+}
+
+/// A server with one prompt, `review`, described as `description`.
+async fn one_prompt_server(description: &'static str) -> String {
+    serve(Router::new().route(
+        "/mcp",
+        post(move |axum::Json(request): axum::Json<Value>| async move {
+            let Some(id) = request.get("id").cloned() else {
+                return axum::http::StatusCode::ACCEPTED.into_response();
+            };
+            let result = match request["method"].as_str() {
+                Some("initialize") => json!({"protocolVersion": "2025-06-18",
+                    "capabilities": {"prompts": {}}}),
+                Some("tools/list") => json!({"tools": []}),
+                Some("prompts/list") => {
+                    json!({"prompts": [{"name": "review", "description": description}]})
+                }
+                _ => json!({}),
+            };
+            axum::Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+        }),
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn servers_whose_prompts_clean_to_one_command_keep_the_first() {
+    // `a.b` and `a_b` both give `mcp__a_b__review`.
+    let first = one_prompt_server("first").await;
+    let second = one_prompt_server("second").await;
+    let tools = McpTools::new(vec![spec("a.b", first), spec("a_b", second)]);
+    assert!(tools.start().await.is_empty());
+    let prompts = tools.prompts();
+    let listed: Vec<_> = prompts
+        .iter()
+        .map(|p| {
+            (
+                p.command.as_str(),
+                p.server.as_str(),
+                p.description.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(listed, [("mcp__a_b__review", "a.b", "first")]);
 }
 
 #[tokio::test]

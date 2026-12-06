@@ -642,7 +642,10 @@ characters a model API rejects replaced by `_`, the whole name cut at 64 charact
   (`<required> [optional]`); the desktop `/` picker shows them after
   the skills, found by the full name or by the prompt's own name (`rev` finds
   `mcp__docs__review`).
-- **Invoking.** The message is sent as written, as for a skill. The words after the name (quotes
+- **Invoking.** The message is sent as written, as for a skill, and as for a skill only a message
+  the user typed (`session.send` with `typed: true`) invokes a prompt: a message an agent or the
+  daemon wrote that starts with `/mcp__...` reaches the model as written, and the server is not
+  asked for anything. The words after the name (quotes
   group words, as in a shell) fill the prompt's declared arguments in order, then the daemon calls
   `prompts/get`. A missing required argument, more words than the prompt declares, or an argument
   over 10,000 characters is refused with a notice that names the argument and the usage
@@ -658,9 +661,14 @@ characters a model API rejects replaced by `_`, the whole name cut at 64 charact
   by itself: a tool it names is called only if the model calls it, through the usual permission
   profile, rules, safety floor and approval. A `prompt.submit` hook sees the framed turn and may
   rewrite or block it like any other.
-- **Precedence.** A built-in slash command keeps its name, then a skill (a skill named
-  `mcp__docs__review` is invoked instead of that prompt, which is then not offered), then the
-  prompt, then a command file.
+- **Precedence.** A built-in slash command keeps its name, then a skill the user may invoke (a
+  skill named `mcp__docs__review` is invoked instead of that prompt, which is then not offered;
+  one marked `user-invocable: false` is passed over, and the prompt keeps the name), then the
+  prompt, then a command file. When two servers' prompts end up with one command name after
+  cleaning and the cut (`a.b` and `a_b`), the first server's keeps it and the other is not
+  offered.
+- **Names.** A prompt or argument whose name is over 128 characters is left out, not cut, and
+  listing stops asking for pages once 200 prompts are held.
 
 Not built: prompts that change while a server is connected (`notifications/prompts/list_changed`),
 `name=value` arguments, and completion of an argument's value (`completion/complete`).

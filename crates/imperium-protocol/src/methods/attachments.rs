@@ -179,11 +179,12 @@ pub struct SessionBuiltinParams {
 ///
 /// Since 0.84 the list also holds the prompts of the session's connected MCP servers, each named
 /// `mcp__<server>__<prompt>` with `kind` `mcp_prompt` and its declared arguments as the hint
-/// (`<required> [optional]`). A message that starts with one is sent as written too, and the
-/// daemon asks the server for the prompt (`prompts/get`), filling its arguments from the words
-/// that follow in order; what the server returns is the user's turn, framed as untrusted server
-/// content. A built-in command and a skill keep their names over a prompt of the same one, so
-/// that prompt is left out.
+/// (`<required> [optional]`). A message that starts with one is sent as written too, and when
+/// the user typed it (`typed`, as for a skill) the daemon asks the server for the prompt
+/// (`prompts/get`), filling its arguments from the words that follow in order; what the server
+/// returns is the user's turn, framed as untrusted server content. A message not marked `typed`
+/// reaches the model as written and the server is not asked. A built-in command and a skill the
+/// user may invoke keep their names over a prompt of the same one, so that prompt is left out.
 #[derive(Debug)]
 pub struct SessionSkills;
 

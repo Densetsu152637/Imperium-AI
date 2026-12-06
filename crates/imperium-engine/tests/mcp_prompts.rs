@@ -1,7 +1,8 @@
 //! An MCP server's prompts as slash commands: `/mcp__<server>__<prompt> [arguments]` asks the
 //! server for the prompt with the arguments in order and sends what it returns as the user's turn,
 //! framed as untrusted. A missing argument is refused before anything is sent, nothing the
-//! prompt says runs a tool, and a skill keeps its name over a prompt.
+//! prompt says runs a tool, and a skill keeps its name over a prompt. Only a message the user
+//! typed is read this way: one an agent or the daemon wrote reaches the model as written.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,7 +16,7 @@ use imperium_engine::{ResolvedModel, Session, SessionConfig};
 use imperium_extensions::Sources;
 use imperium_mcp::{Launch, McpTools, ServerSpec};
 use imperium_models::Endpoint;
-use imperium_protocol::session::SessionEvent;
+use imperium_protocol::session::{AgentEvent, SessionEvent};
 use imperium_tools::Workspace;
 use serde_json::{Value, json};
 
@@ -192,10 +193,15 @@ fn count(asked: &Asked, method: &str) -> usize {
         .count()
 }
 
-/// Sends `text` and waits for the turn to end.
+/// Sends `text` as the user typed it and waits for the turn to end.
 async fn turn(session: &Session, text: &str) -> Vec<SessionEvent> {
     let mut events = session.subscribe();
-    session.send(text.into()).unwrap();
+    session.send_typed(text.into()).unwrap();
+    finish(&mut events).await
+}
+
+/// The events until the turn ends.
+async fn finish(events: &mut tokio::sync::broadcast::Receiver<AgentEvent>) -> Vec<SessionEvent> {
     let mut seen = Vec::new();
     loop {
         let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
@@ -275,7 +281,7 @@ async fn a_missing_required_argument_is_refused_before_anything_is_sent() {
         mcp(mcp_server(Arc::clone(&asked)).await),
     );
     let mut events = session.subscribe();
-    session.send("/mcp__docs__review".into()).unwrap();
+    session.send_typed("/mcp__docs__review".into()).unwrap();
     let notice = loop {
         let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
             .await
@@ -329,4 +335,68 @@ async fn a_skill_keeps_its_name_over_a_prompt() {
         .map(|p| p.command)
         .collect();
     assert_eq!(names, ["mcp__docs__review"]);
+}
+
+#[tokio::test]
+async fn a_message_the_user_did_not_type_is_sent_as_written() {
+    let config = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let asked = Asked::default();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let url = model(vec![None], Arc::clone(&seen)).await;
+    let session = start(
+        config.path(),
+        project.path(),
+        url,
+        mcp(mcp_server(Arc::clone(&asked)).await),
+    );
+    // As an agent's brief or a daemon wake-up is sent: not marked as typed.
+    let mut events = session.subscribe();
+    session.send("/mcp__docs__review x".into()).unwrap();
+    finish(&mut events).await;
+    let said = seen.lock().unwrap()[0].conversation.clone();
+    assert!(said.contains("/mcp__docs__review x"), "{said}");
+    assert!(!said.contains("untrusted prompt content"), "{said}");
+    assert!(!said.contains("<mcp-prompt"), "{said}");
+    assert_eq!(count(&asked, "prompts/get"), 0);
+}
+
+#[tokio::test]
+async fn a_skill_hidden_from_slash_does_not_take_a_prompts_name() {
+    let config = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let dir = config.path().join("skills").join("mcp__docs__deploy");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---
+name: mcp__docs__deploy
+description: The skill
+user-invocable: false
+---
+Skill body.
+",
+    )
+    .unwrap();
+    let asked = Asked::default();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let url = model(vec![None], Arc::clone(&seen)).await;
+    let session = start(
+        config.path(),
+        project.path(),
+        url,
+        mcp(mcp_server(Arc::clone(&asked)).await),
+    );
+    // The user cannot invoke the skill, so `/mcp__docs__deploy` is the server's prompt.
+    let names: Vec<_> = session
+        .slash_prompts()
+        .into_iter()
+        .map(|p| p.command)
+        .collect();
+    assert_eq!(names, ["mcp__docs__review", "mcp__docs__deploy"]);
+    turn(&session, "/mcp__docs__deploy").await;
+    let said = seen.lock().unwrap()[0].conversation.clone();
+    assert!(said.contains("untrusted prompt content"), "{said}");
+    assert!(!said.contains("Skill body."), "{said}");
+    assert_eq!(count(&asked, "prompts/get"), 1);
 }
