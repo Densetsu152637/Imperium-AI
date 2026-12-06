@@ -13,7 +13,7 @@
 //! - the Connectors window's changes (`mcp.save`, `mcp.install`, `mcp.set_enabled`, `mcp.remove`,
 //!   `mcp.test`, `mcp.login`, `mcp.logout`): a connector is a command the daemon runs or a URL it
 //!   sends a keychain secret to;
-//! - the Agent files window's saves and deletes (`agent_files.save`, `agent_files.delete`): an agent
+//! - the Connectors window's Agents tab saves and deletes (`agent_files.save`, `agent_files.delete`): an agent
 //!   file shapes what a subagent is told and may use;
 //! - a plugin's secrets (`plugins.set_secret`, `plugins.delete_secret`);
 //! - every answer or change that approves, escalates or widens what agents may do: allowing a

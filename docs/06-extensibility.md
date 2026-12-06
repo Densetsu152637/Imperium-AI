@@ -522,8 +522,11 @@ You review code. Report only problems you can point to ...
   folder with the name) and answers `saved: false` with the problems, writing nothing; the write is a sibling
   file renamed over the target. Only the user's `agents` folder and a project's `.claude/agents` and
   `.imperium/agents` can be written, file names are plain (up to three folders deep, ending in `.md`), and
-  nothing is written or removed through a symbolic link or over anything but a regular file. Editing a
-  project's file does not trust the folder.
+  nothing is listed, written or removed through a symbolic link or over anything but a regular file (a symlinked
+  agent file in the user's own `agents` folder still loads in sessions, but is not listed, so the app cannot
+  edit or delete it). The temporary file of a save has a unique name and is created without following a link.
+  Windows device names (`con`, `nul`, `com1`, ...) and names ending in a dot are refused for writing; a file
+  already so named is listed with `editable: false`. Editing a project's file does not trust the folder.
 
 ### Lazy skills and plugins (implemented)
 

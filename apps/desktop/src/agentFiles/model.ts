@@ -47,6 +47,9 @@ export function checkFileName(file: string): string | null {
   if (!parts.every((part) => FILE_PART.test(part))) {
     return "Use letters, digits, '.', '_' and '-' in the file name (not starting with '.'), with '/' between folders.";
   }
+  if (parts.some((part) => /^(con|prn|aux|nul|com\d|lpt\d)$/i.test(part.split(".")[0]) || part.endsWith("."))) {
+    return "That name is reserved on Windows.";
+  }
   const last = parts[parts.length - 1];
   if (last.length <= ".md".length || !last.endsWith(".md")) return "The file name must end in .md.";
   return null;
@@ -175,6 +178,7 @@ export class AgentFilesModel {
   }
 
   open(entry: AgentFileEntry): void {
+    if (!entry.editable) return;
     this.set({
       confirming: null,
       editor: { existing: entry, scope: entry.scope, file: entry.file, text: entry.text, original: entry.text, problems: [], busy: false, saved: false },
@@ -229,6 +233,7 @@ export class AgentFilesModel {
 
   /** Asks to delete `entry`; nothing is removed until `confirmDelete`. */
   askDelete(entry: AgentFileEntry): void {
+    if (!entry.editable) return;
     this.set({ confirming: keyOf(entry) });
   }
 

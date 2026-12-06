@@ -35,6 +35,7 @@ const entry = (over: Partial<AgentFileEntry>): AgentFileEntry => ({
   problem: null,
   ignored_keys: [],
   loaded: true,
+  editable: true,
   ...over,
 });
 
@@ -83,6 +84,24 @@ test("a file name is plain, shallow and ends in .md", () => {
   for (const bad of ["", ".md", "reviewer", "reviewer.txt", "../x.md", ".hidden.md", "a b.md", "a//b.md", "a/b/c/d/e.md"]) {
     assert.notEqual(checkFileName(bad), null, bad);
   }
+});
+
+test("Windows device names and trailing dots are refused", () => {
+  for (const bad of ["con.md", "CON.md", "nul.txt.md", "com1.md", "COM0.md", "lpt9.md", "a/aux.md", "a./b.md"]) {
+    assert.notEqual(checkFileName(bad), null, bad);
+  }
+  for (const good of ["com10.md", "console.md", "a.con.md"]) assert.equal(checkFileName(good), null, good);
+});
+
+test("a file whose name is not editable cannot be opened or deleted", async () => {
+  const { callers } = daemon([entry({ file: "con.md", editable: false })]);
+  const model = new AgentFilesModel(callers, null);
+  await model.load();
+  const [file] = model.state.list!.files;
+  model.open(file);
+  assert.equal(model.state.editor, null);
+  model.askDelete(file);
+  assert.equal(model.state.confirming, null);
 });
 
 test("the text is checked for a name, a description and instructions", () => {

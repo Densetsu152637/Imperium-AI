@@ -352,3 +352,55 @@ fn nothing_is_written_or_removed_through_a_symbolic_link() {
     assert!(!listed["problems"].as_array().unwrap().is_empty());
     imperium_core::treat_every_caller_as_the_user_for_tests(false);
 }
+
+/// A link planted where the save used to put its temporary file is not written through.
+#[cfg(unix)]
+#[test]
+fn a_planted_temporary_file_link_is_not_written_through() {
+    use std::os::unix::fs::symlink;
+    let _one = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|held| held.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), "");
+    let agents = state.config_dir().join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    let victim = outside.path().join("victim");
+    write(&victim, "untouched");
+    symlink(&victim, agents.join("x.md.saving")).unwrap();
+    imperium_core::treat_every_caller_as_the_user_for_tests(true);
+    let mut connection = connect(&state);
+    let saved = save(&mut connection, user("x.md"), REVIEWER, true);
+    assert_eq!(saved["saved"], true, "{saved}");
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+    assert_eq!(
+        std::fs::read_to_string(agents.join("x.md")).unwrap(),
+        REVIEWER
+    );
+    imperium_core::treat_every_caller_as_the_user_for_tests(false);
+}
+
+/// A name Windows treats as a device is refused, on every platform.
+#[test]
+fn windows_device_names_are_not_written() {
+    let _one = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|held| held.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), "");
+    imperium_core::treat_every_caller_as_the_user_for_tests(true);
+    let mut connection = connect(&state);
+    for bad in ["con.md", "NUL.md", "com1.md", "a./b.md"] {
+        assert_eq!(
+            call(
+                &mut connection,
+                "agent_files.save",
+                json!({"target": user(bad), "text": REVIEWER, "create": true})
+            ),
+            Err(codes::INVALID_PARAMS),
+            "{bad}"
+        );
+    }
+    imperium_core::treat_every_caller_as_the_user_for_tests(false);
+}

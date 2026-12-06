@@ -41,4 +41,9 @@ ignored_keys: Array<string>,
 /**
  * Whether sessions load it: always for the user's, for a project's only when trusted.
  */
-loaded: boolean, };
+loaded: boolean, 
+/**
+ * Whether `agent_files.save` and `agent_files.delete` accept its name. A file whose name
+ * they refuse (a Windows device name, say) is shown but cannot be changed from the app.
+ */
+editable: boolean, };

@@ -190,13 +190,19 @@ function FileRow({ file, model, confirming }: { file: AgentFileEntry; model: Age
         {file.tools && <Badge title={file.tools.join(", ")}>{file.tools.length === 0 ? "No tools" : `${file.tools.length} tool${file.tools.length === 1 ? "" : "s"}`}</Badge>}
       </div>
       <div className="connector-row-actions">
-        <button className="small" onClick={() => model.open(file)}>
-          <Pencil aria-hidden="true" /> {file.scope === "user" || file.problem ? "Edit" : "View and edit"}
-        </button>
-        <Menu
-          label={`More for ${shown}`}
-          items={[{ label: "Delete", icon: Trash, danger: true, onSelect: () => model.askDelete(file) }]}
-        />
+        {file.editable ? (
+          <>
+            <button className="small" onClick={() => model.open(file)}>
+              <Pencil aria-hidden="true" /> {file.scope === "user" || file.problem ? "Edit" : "View and edit"}
+            </button>
+            <Menu
+              label={`More for ${shown}`}
+              items={[{ label: "Delete", icon: Trash, danger: true, onSelect: () => model.askDelete(file) }]}
+            />
+          </>
+        ) : (
+          <Badge title="Its name is one the app does not write or delete, such as a Windows device name.">Read only</Badge>
+        )}
       </div>
       <div className="connector-row-detail">
         <p className="skill-description">{summary(file)}</p>

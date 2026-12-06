@@ -5,7 +5,10 @@
 //! Saving checks a file as a session would read it, so a file the app saves is one that loads.
 //! A project's files are repository content: they are listed and may be edited, but sessions
 //! load them only for a folder in `mcp.trusted_projects`, and `loaded` says which. Nothing here
-//! follows a symbolic link: a repository can point a folder or a file anywhere on the machine.
+//! lists, writes or removes through a symbolic link: a repository can point a folder or a file
+//! anywhere on the machine. (Sessions skip a project's links too, but they do load a symlinked
+//! file of the user's own `agents/` folder; such a file is not listed here, so it cannot be
+//! edited or deleted from the app.)
 //! The changing calls are the user's own (`rpc/agent_files.rs`).
 
 use std::io::Read;
@@ -78,6 +81,24 @@ pub(crate) fn check_file(file: &str) -> Result<(), String> {
                 "{file:?} is not a usable file name: use letters, digits, '.', '_' and '-' \
                  (not starting with '.'), with '/' between folders"
             ));
+        }
+    }
+    for part in &parts {
+        // Windows names a device, not a file, for these stems with any extension, and drops a
+        // trailing dot or space.
+        let stem = part
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let device = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+            || ["com", "lpt"].iter().any(|prefix| {
+                stem.strip_prefix(prefix).is_some_and(|digit| {
+                    digit.len() == 1 && digit.chars().all(|c| c.is_ascii_digit())
+                })
+            });
+        if device || part.ends_with('.') || part.ends_with(' ') {
+            return Err(format!("{part:?} is a reserved name on Windows"));
         }
     }
     match parts.last() {
@@ -200,21 +221,22 @@ fn read_entry(target: &Target, loaded: bool) -> AgentFileEntry {
         problem: None,
         ignored_keys: Vec::new(),
         loaded: false,
+        editable: check_file(&target.file).is_ok(),
     };
-    let mut text = String::new();
-    let read = std::fs::File::open(&target.path)
-        .and_then(|file| file.take(MAX_BYTES + 1).read_to_string(&mut text));
-    if let Err(error) = read {
-        entry.problem = Some(error.to_string());
-        return entry;
-    }
-    if text.len() as u64 > MAX_BYTES {
-        entry.problem = Some(format!(
-            "over {} KiB, so sessions skip it",
-            MAX_BYTES / 1024
-        ));
-        return entry;
-    }
+    let text = match read_capped(&target.path) {
+        Ok(Some(text)) => text,
+        Ok(None) => {
+            entry.problem = Some(format!(
+                "over {} KiB, so sessions skip it",
+                MAX_BYTES / 1024
+            ));
+            return entry;
+        }
+        Err(error) => {
+            entry.problem = Some(error.to_string());
+            return entry;
+        }
+    };
     entry.text = text;
     match agents::parse(&entry.text, origin, &target.path) {
         Ok((agent, ignored)) => {
@@ -353,8 +375,9 @@ pub(crate) fn save(
         files_below(&target.root, "", 0, &mut found);
         for other in found.iter().filter(|other| **other != target.file) {
             let other_path = target.root.join(other);
-            let same = std::fs::read_to_string(&other_path)
+            let same = read_capped(&other_path)
                 .ok()
+                .flatten()
                 .and_then(|text| agents::parse(&text, origin, &other_path).ok())
                 .is_some_and(|(agent, _)| agent.name == *name);
             if same {
@@ -408,16 +431,50 @@ pub(crate) fn delete(
 /// Writes `text` to `path` through a sibling file that is renamed over it, so a failed write
 /// leaves the old file whole. The sibling does not end in `.md`, so no session reads it.
 fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    // A name nobody planted, created only if nothing is there (`create_new` opens with O_EXCL
+    // and never follows a link), so a link left as `<name>.saving` is not written through.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
     let mut temp = path.as_os_str().to_owned();
-    temp.push(".saving");
+    temp.push(format!(
+        ".{}-{nanos:x}-{}.saving",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
     let temp = PathBuf::from(temp);
-    std::fs::write(&temp, text)?;
-    std::fs::rename(&temp, path).inspect_err(|_| {
+    let cleanup = |error: std::io::Error| {
         let _ = std::fs::remove_file(&temp);
-    })
+        error
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    file.write_all(text.as_bytes()).map_err(cleanup)?;
+    drop(file);
+    let regular = std::fs::symlink_metadata(&temp).is_ok_and(|meta| meta.file_type().is_file());
+    if !regular {
+        return Err(cleanup(std::io::Error::other(
+            "the temporary file is not a regular file",
+        )));
+    }
+    std::fs::rename(&temp, path).map_err(cleanup)
+}
+
+/// The file's text, read through the size cap: `None` when it is over [`MAX_BYTES`].
+fn read_capped(path: &Path) -> std::io::Result<Option<String>> {
+    let mut text = String::new();
+    std::fs::File::open(path)?
+        .take(MAX_BYTES + 1)
+        .read_to_string(&mut text)?;
+    Ok((text.len() as u64 <= MAX_BYTES).then_some(text))
 }
 
 /// `problem` with a capital first letter and a final full stop, as the form lists it.
@@ -466,6 +523,39 @@ mod tests {
             "a/b/c/d/e.md",
         ] {
             assert!(check_file(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn windows_device_names_and_trailing_dots_are_refused() {
+        for bad in [
+            "con.md",
+            "CON.md",
+            "prn.md",
+            "aux.md",
+            "nul.md",
+            "Nul.txt.md",
+            "com1.md",
+            "COM9.md",
+            "com0.md",
+            "lpt1.md",
+            "LPT0.md",
+            "a/aux.md",
+            "con/a.md",
+            "a./b.md",
+            "con.x.md",
+        ] {
+            assert!(check_file(bad).is_err(), "{bad}");
+        }
+        for good in [
+            "com10.md",
+            "console.md",
+            "comx.md",
+            "lpt.md",
+            "a.con.md",
+            "auxiliary.md",
+        ] {
+            assert_eq!(check_file(good), Ok(()), "{good}");
         }
     }
 
