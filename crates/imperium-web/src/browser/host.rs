@@ -419,10 +419,7 @@ impl ProcessHost {
 
 /// Tells the browser to refuse every download of a browser context (the default one when
 /// `context` is `None`).
-pub(crate) async fn refuse_downloads_in(
-    conn: &Conn,
-    context: Option<&str>,
-) -> Result<(), String> {
+pub(crate) async fn refuse_downloads_in(conn: &Conn, context: Option<&str>) -> Result<(), String> {
     let mut params = json!({"behavior": "deny", "eventsEnabled": true});
     if let Some(context) = context {
         params["browserContextId"] = json!(context);
@@ -548,4 +545,282 @@ pub(crate) async fn wait_for_page(
     Err(format!(
         "the browser did not answer on its debugging pipe ({last_error})"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::testing::{LISTENING, Reply, Seen, answering, lines, mock_pipe};
+
+    /// A host talking to a stand-in instead of a process, whose first page is `T0`, with `log`
+    /// as the browser's output, and what the stand-in was sent.
+    fn mock_host(
+        log: &str,
+        chatty: bool,
+        answer: impl FnMut(&Value) -> Reply + Send + 'static,
+    ) -> (ProcessHost, tempfile::TempDir, Seen) {
+        let (pipe, seen) = mock_pipe(chatty, answer);
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("imperium-browser.log");
+        std::fs::write(&log_path, log).unwrap();
+        let first = FirstPage {
+            id: "T0".into(),
+            context: "C0".into(),
+        };
+        let host = ProcessHost::assemble(Conn::new(pipe, log_path), None, first, dir.path());
+        (host, dir, seen)
+    }
+
+    #[test]
+    fn the_debugger_is_on_the_pipe_never_a_port_and_webrtc_sends_no_direct_udp() {
+        let profile = Path::new("/data/browser");
+        for headless in [true, false] {
+            let args: Vec<String> = launch_args(profile, headless)
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                args.iter().any(|arg| arg == "--remote-debugging-pipe"),
+                "{args:?}"
+            );
+            assert!(
+                !args
+                    .iter()
+                    .any(|arg| arg.starts_with("--remote-debugging-port")
+                        || arg.starts_with("--remote-debugging-address")),
+                "{args:?}"
+            );
+            assert!(
+                args.iter()
+                    .any(|arg| arg == "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"),
+                "{args:?}"
+            );
+            assert_eq!(
+                args.iter().any(|arg| arg == "--headless=new"),
+                headless,
+                "{args:?}"
+            );
+            assert!(args.contains(&format!("--user-data-dir={}", profile.display())));
+            assert_eq!(args.last().map(String::as_str), Some("about:blank"));
+            // The browser's own sandbox stays on.
+            assert!(
+                !args.iter().any(|arg| arg.contains("no-sandbox")
+                    || arg.contains("disable-setuid-sandbox")
+                    || arg.contains("disable-gpu-sandbox")
+                    || arg.contains("disable-web-security")),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_warm_up_limit_is_on_the_whole_wait_not_on_silence() {
+        // Events every 50 ms keep a silence timer from ever firing; the limit must still hold.
+        let (mut host, _dir, _) = mock_host(LISTENING, true, |_| Reply::Silent);
+        let started = Instant::now();
+        let error = host
+            .warm_up_within(Duration::from_millis(400))
+            .await
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(error.contains("did not finish starting"), "{error}");
+        assert!(
+            !error.contains("ws://") && !error.contains("secret"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_warm_up_that_times_out_stops_serving_its_page() {
+        // The throwaway page is opened and attached, then its load never answers; events keep
+        // the connection busy, so only the warm-up's own limit ends it.
+        let (mut host, _dir, seen) = mock_host("", true, |command| {
+            if command["method"] == "Page.navigate" {
+                Reply::Silent
+            } else {
+                answering(command)
+            }
+        });
+        let error = host
+            .warm_up_within(Duration::from_millis(400))
+            .await
+            .unwrap_err();
+        assert!(error.contains("did not finish starting"), "{error}");
+        let navigations = lines(&seen, |line| line.starts_with("Page.navigate"));
+        let address = navigations
+            .first()
+            .and_then(|line| line.split("http://").nth(1))
+            .map(|rest| rest.trim_end_matches('/').to_string())
+            .unwrap_or_else(|| panic!("no warm-up navigation in {navigations:?}"));
+        // The abort lands at the server task's next turn.
+        let mut refused = false;
+        for _ in 0..50 {
+            if tokio::net::TcpStream::connect(&address).await.is_err() {
+                refused = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(refused, "the warm-up page is still served at {address}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_warm_up_navigation_is_not_a_failure() {
+        let (mut host, _dir, seen) = mock_host("", false, |command| {
+            if command["method"] == "Page.navigate" {
+                Reply::Refuse("Cannot navigate")
+            } else {
+                answering(command)
+            }
+        });
+        host.warm_up_within(Duration::from_secs(10)).await.unwrap();
+        assert_eq!(
+            lines(&seen, |line| line.starts_with("Page.navigate")).len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn the_warm_up_uses_a_throwaway_page_and_leaves_the_pages_alone() {
+        let (mut host, _dir, seen) = mock_host("", false, answering);
+        host.warm_up_within(Duration::from_secs(10)).await.unwrap();
+        assert!(host.warmed);
+        // The page the browser opened by itself was not touched.
+        assert!(lines(&seen, |line| line.contains(" S0")).is_empty());
+        // The throwaway page loaded a page served on loopback for the moment, and was closed.
+        let navigations = lines(&seen, |line| line.starts_with("Page.navigate"));
+        assert_eq!(navigations.len(), 1, "{navigations:?}");
+        assert!(
+            navigations[0].starts_with("Page.navigate S1 http://127.0.0.1:"),
+            "{navigations:?}"
+        );
+        assert_eq!(
+            lines(&seen, |line| line.starts_with("Target.closeTarget")),
+            ["Target.closeTarget browser T1"]
+        );
+        // Neither page is ever a tab of a session.
+        assert_eq!(host.ignored, ["T0", "T1"]);
+    }
+
+    #[tokio::test]
+    async fn a_browser_that_cannot_open_a_page_does_not_fail_the_start() {
+        let (mut host, _dir, seen) = mock_host("", false, |command| {
+            if command["method"] == "Target.createTarget" {
+                Reply::Refuse("Not supported")
+            } else {
+                answering(command)
+            }
+        });
+        host.warm_up_within(Duration::from_secs(10)).await.unwrap();
+        assert!(lines(&seen, |line| line.contains(" S0")).is_empty());
+        assert!(!host.warmed);
+    }
+
+    #[tokio::test]
+    async fn a_browser_that_never_answers_is_given_up_on_at_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pipe, _) = mock_pipe(false, |_| Reply::Silent);
+        let conn = Conn::new(pipe, dir.path().join("log"));
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(3);
+        let error = wait_for_page(&conn, deadline, || false).await.unwrap_err();
+        assert!(error.contains("debugging pipe"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(6));
+    }
+
+    #[tokio::test]
+    async fn the_first_page_the_browser_lists_is_the_one_it_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut asked = 0;
+        let (pipe, _) = mock_pipe(false, move |_| {
+            asked += 1;
+            // No page yet the first time; then a worker and the page.
+            if asked == 1 {
+                Reply::Answer(json!({"targetInfos": []}))
+            } else {
+                Reply::Answer(json!({"targetInfos": [
+                    {"targetId": "W1", "type": "service_worker", "url": "https://a/sw.js"},
+                    {"targetId": "P1", "type": "page", "url": "about:blank", "title": "",
+                     "browserContextId": "CTX"}
+                ]}))
+            }
+        });
+        let conn = Conn::new(pipe, dir.path().join("log"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert_eq!(
+            wait_for_page(&conn, deadline, || false).await.unwrap(),
+            FirstPage {
+                id: "P1".into(),
+                context: "CTX".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_browser_that_closes_its_pipe_while_starting_fails_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pipe, remote) = Pipe::pair();
+        drop(remote);
+        let conn = Conn::new(pipe, dir.path().join("log"));
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(30);
+        let error = wait_for_page(&conn, deadline, || false).await.unwrap_err();
+        assert!(error.contains("closed its debugging pipe"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn a_browser_that_will_not_refuse_downloads_does_not_start() {
+        let (host, _dir, _) = mock_host("", false, |_| Reply::Refuse("Not allowed"));
+        let error = host.refuse_downloads().await.unwrap_err();
+        assert!(
+            error.contains("could not make the browser refuse downloads"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_context_of_its_own_is_told_to_refuse_downloads_by_name() {
+        let (pipe, seen_params) = {
+            let seen = std::sync::Arc::new(Mutex::new(Vec::<Value>::new()));
+            let noted = std::sync::Arc::clone(&seen);
+            let (pipe, _) = mock_pipe(false, move |command| {
+                noted.lock().unwrap().push(command["params"].clone());
+                answering(command)
+            });
+            (pipe, seen)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Conn::new(pipe, dir.path().join("log"));
+        refuse_downloads_in(&conn, Some("CTX")).await.unwrap();
+        refuse_downloads_in(&conn, None).await.unwrap();
+        let params = seen_params.lock().unwrap().clone();
+        assert_eq!(params[0]["browserContextId"], "CTX");
+        assert_eq!(params[0]["behavior"], "deny");
+        assert_eq!(params[0]["eventsEnabled"], true);
+        assert!(params[1].get("browserContextId").is_none(), "{params:?}");
+    }
+
+    #[test]
+    fn the_profile_sends_stray_downloads_to_an_empty_folder() {
+        let profile = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(profile.path().join("Default")).unwrap();
+        let path = profile.path().join("Default").join("Preferences");
+        std::fs::write(&path, r#"{"keep":1,"download":{"other":true}}"#).unwrap();
+        set_download_prefs(profile.path()).unwrap();
+        let prefs: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(prefs["keep"], 1);
+        assert_eq!(prefs["download"]["other"], true);
+        assert_eq!(prefs["download"]["prompt_for_download"], true);
+        let folder = prefs["download"]["default_directory"].as_str().unwrap();
+        assert!(folder.ends_with("blocked-downloads"), "{folder}");
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
+        // A damaged file is replaced, not fatal.
+        std::fs::write(&path, "not json").unwrap();
+        set_download_prefs(profile.path()).unwrap();
+    }
 }

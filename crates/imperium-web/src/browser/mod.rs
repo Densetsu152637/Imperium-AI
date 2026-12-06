@@ -18,15 +18,17 @@ mod conn;
 mod host;
 mod service;
 mod session;
+#[cfg(test)]
+mod testing;
 mod tools;
 
 pub use host::{DirectLauncher, Launched, Launcher};
 pub use service::{Bounds, BrowserConfig, BrowserService, ProfileMode};
 pub use session::Browser;
-pub use tools::{BrowserSetup, BrowserTools, Takeover, USER_DRIVING};
 pub(crate) use tools::escaped;
 #[cfg(test)]
 pub(crate) use tools::{BROWSER_TOOLS, render_notices, render_tabs};
+pub use tools::{BrowserSetup, BrowserTools, Takeover, USER_DRIVING};
 
 /// Longest one quick request to the browser's debugger (listing or closing tabs) may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);

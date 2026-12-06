@@ -858,3 +858,508 @@ fn key_parts(key: &str) -> Option<(&'static str, u32, &'static str)> {
         _ => return None,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::browser_for_tests;
+    use crate::browser::host::FirstPage;
+    use crate::browser::service::{BrowserConfig, BrowserService, ProfileMode};
+    use crate::browser::testing::{LISTENING, Reply, Seen, answering, lines, mock_pipe};
+
+    use axum::Router;
+    use axum::routing::get;
+
+    /// A browser talking to a stand-in instead of a process, driving the page `T0` through
+    /// session `S0`, with `log` as the browser's output, and what the stand-in was sent.
+    fn mock_browser(
+        log: &str,
+        chatty: bool,
+        answer: impl FnMut(&Value) -> Reply + Send + 'static,
+    ) -> (Browser, tempfile::TempDir, Seen) {
+        let (pipe, seen) = mock_pipe(chatty, answer);
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("imperium-browser.log");
+        std::fs::write(&log_path, log).unwrap();
+        let conn = Conn::new(pipe, log_path);
+        let first = FirstPage {
+            id: "T9".into(),
+            context: String::new(),
+        };
+        let host = Arc::new(ProcessHost::assemble(conn, None, first, dir.path()));
+        let live = host.conn.enter();
+        let mut browser = Browser::assemble(host, String::new(), false, live);
+        browser.tabs.push(TabRec {
+            label: 1,
+            target: "T0".into(),
+        });
+        browser.active = 1;
+        browser.next_tab = 2;
+        browser.session = "S0".into();
+        (browser, dir, seen)
+    }
+
+    /// A session's browser in a service of its own, whose one process uses `profile`.
+    async fn launch_for_tests(
+        program: &std::path::Path,
+        profile: &std::path::Path,
+    ) -> (Arc<BrowserService>, Browser) {
+        let service = BrowserService::new(BrowserConfig::new(
+            program.to_path_buf(),
+            profile.to_path_buf(),
+            true,
+        ));
+        let browser = service.open(ProfileMode::Shared, "test").await.unwrap();
+        (service, browser)
+    }
+
+    #[tokio::test]
+    async fn a_call_the_browser_never_answers_times_out_with_its_output_but_not_its_endpoint() {
+        let log = format!("{LISTENING}\nboom happened\n");
+        let (mut browser, _dir, _) = mock_browser(&log, false, |_| Reply::Silent);
+        let started = Instant::now();
+        let error = browser
+            .call_within(Duration::from_millis(200), "Page.navigate", json!({}))
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(error.starts_with("Page.navigate timed out"), "{error}");
+        assert!(error.contains("boom happened"), "{error}");
+        assert!(
+            !error.contains("ws://") && !error.contains("secret"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn commands_go_to_the_active_tabs_session_and_tab_commands_to_the_browser() {
+        let (mut browser, _dir, seen) = mock_browser("", false, answering);
+        browser.call("Page.reload", json!({})).await.unwrap();
+        browser.create_tab().await.unwrap();
+        browser.call("Page.reload", json!({})).await.unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "Page.reload S0",
+                "Target.createTarget browser about:blank",
+                "Target.attachToTarget browser T1",
+                // The old tab's session is let go once the new one is attached.
+                "Target.detachFromTarget browser",
+                "Page.enable S1",
+                "Page.bringToFront S1",
+                "Page.reload S1",
+            ]
+        );
+        assert_eq!(browser.active, 2);
+    }
+
+    #[tokio::test]
+    async fn a_download_reported_while_another_answer_was_awaited_is_not_lost() {
+        let (mut browser, _dir, _) = mock_browser("", false, |command| {
+            if command["method"] == "Runtime.evaluate" {
+                Reply::EventThen(
+                    json!({"method": "Browser.downloadWillBegin", "params": {
+                        "url": "https://example.com/report.bin",
+                        "suggestedFilename": "report.bin"
+                    }}),
+                    json!({"result": {"value": "complete"}}),
+                )
+            } else {
+                answering(command)
+            }
+        });
+        browser.wait_until_loaded().await.unwrap();
+        let fresh = browser.collect_downloads().await;
+        assert_eq!(
+            fresh,
+            [PendingDownload {
+                url: "https://example.com/report.bin".into(),
+                filename: "report.bin".into(),
+            }]
+        );
+        assert!(!browser.refusal_lost());
+        assert!(browser.collect_downloads().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_lost_download_refusal_is_remembered_so_the_browser_is_replaced() {
+        let (mut browser, _dir, _) = mock_browser("", false, |_| Reply::AnswerThenClose(json!({})));
+        browser.host.refuse_downloads().await.unwrap();
+        assert!(!browser.refusal_lost());
+        // The stand-in closed the pipe after its one answer.
+        browser.collect_downloads().await;
+        assert!(browser.refusal_lost());
+    }
+
+    #[tokio::test]
+    async fn a_download_belongs_to_the_session_whose_tab_started_it() {
+        // Two sessions on one process: a download from frame T0 is the first's, not the second's.
+        let (mut first, _dir, _) = mock_browser("", false, |command| {
+            if command["method"] == "Runtime.evaluate" {
+                Reply::EventThen(
+                    json!({"method": "Browser.downloadWillBegin", "params": {
+                        "frameId": "T0", "url": "https://example.com/a.bin",
+                        "suggestedFilename": "a.bin"
+                    }}),
+                    json!({"result": {"value": "complete"}}),
+                )
+            } else {
+                answering(command)
+            }
+        });
+        let live = first.conn.enter();
+        let mut second = Browser::assemble(Arc::clone(&first.host), String::new(), false, live);
+        second.tabs.push(TabRec {
+            label: 1,
+            target: "T5".into(),
+        });
+        first.wait_until_loaded().await.unwrap();
+        assert!(second.collect_downloads().await.is_empty());
+        let fresh = first.collect_downloads().await;
+        assert_eq!(fresh.len(), 1, "{fresh:?}");
+        assert_eq!(fresh[0].filename, "a.bin");
+    }
+
+    #[tokio::test]
+    async fn a_session_sees_only_its_own_pages_of_a_shared_context() {
+        let (mut browser, _dir, _) = mock_browser("", false, |_| Reply::Silent);
+        let infos = json!([
+            {"targetId": "T0", "type": "page", "browserContextId": "C"},
+            // Another session's page, and its popup.
+            {"targetId": "T7", "type": "page", "browserContextId": "C"},
+            {"targetId": "T8", "type": "page", "browserContextId": "C", "openerId": "T7"},
+            // A popup of ours, and a popup of that popup.
+            {"targetId": "T2", "type": "page", "browserContextId": "C", "openerId": "T0"},
+            {"targetId": "T3", "type": "page", "browserContextId": "C", "openerId": "T2"},
+            // Another context's page that names one of ours as its opener.
+            {"targetId": "T4", "type": "page", "browserContextId": "D", "openerId": "T0"},
+        ]);
+        browser.context = "C".into();
+        let mine: Vec<String> = browser
+            .mine(&infos)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|info| info["targetId"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(mine, ["T0", "T2", "T3"]);
+        // A context of the session's own holds nothing else, popups included.
+        browser.isolated = true;
+        let mine: Vec<String> = browser
+            .mine(&infos)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|info| info["targetId"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(mine, ["T0", "T7", "T8", "T2", "T3"]);
+    }
+
+    /// Runs where Chrome, Chromium, or Edge is installed; skipped elsewhere.
+    #[tokio::test]
+    async fn the_browser_listens_on_no_tcp_port() {
+        let Some(program) = browser_for_tests() else {
+            return;
+        };
+        // The listing sees a port this process holds, so an empty answer below means something.
+        let own = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(
+            crate::browser::testing::listening_pids().contains(&std::process::id()),
+            "the listing does not see this test's own port"
+        );
+        drop(own);
+
+        let profile = tempfile::tempdir().unwrap();
+        let (_service, mut browser) = launch_for_tests(&program, profile.path()).await;
+        // It answers on its pipe, and has finished starting (the warm-up ran).
+        assert!(browser.view().await.unwrap().screenshot.len() > 100);
+        let tree = crate::browser::testing::process_tree(
+            browser.process_id().expect("the browser's process id"),
+        );
+        let listening: Vec<u32> = crate::browser::testing::listening_pids()
+            .into_iter()
+            .filter(|pid| tree.contains(pid))
+            .collect();
+        assert!(
+            listening.is_empty(),
+            "the browser's processes {listening:?} listen on a TCP port (of {tree:?})"
+        );
+        // A browser with a debugging port writes it here; this one has none to write.
+        assert!(
+            !profile
+                .path()
+                .join("shared")
+                .join("DevToolsActivePort")
+                .exists()
+        );
+    }
+
+    /// Runs where Chrome, Chromium, or Edge is installed; skipped elsewhere.
+    #[tokio::test]
+    async fn the_browser_opens_reads_clicks_types_and_screenshots() {
+        let Some(program) = browser_for_tests() else {
+            return;
+        };
+        let page = r#"<html><head><title>Counter</title></head><body>
+            <p id="count">0 clicks</p>
+            <button id="add" onclick="document.getElementById('count').textContent = '1 click'">Add</button>
+            <input id="name" oninput="document.title = 'Hello ' + this.value">
+            </body></html>"#;
+        let app = Router::new().route("/", get(move || async move { axum::response::Html(page) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let profile = tempfile::tempdir().unwrap();
+        let (_service, mut browser) = launch_for_tests(&program, profile.path()).await;
+        // A browser that stops opening pages with Target.createTarget would quietly skip the
+        // warm-up.
+        assert!(browser.warmed(), "the start-up warm-up did not run");
+        let text = browser.open(&url, false).await.unwrap();
+        assert!(text.starts_with("Counter\nURL: http://127.0.0.1"), "{text}");
+        assert!(text.contains("0 clicks"), "{text}");
+        browser.click("#add").await.unwrap();
+        assert!(browser.read().await.unwrap().contains("1 click"));
+        browser.type_text("#name", "Ada", false).await.unwrap();
+        let view = browser.view().await.unwrap();
+        assert_eq!(view.title, "Hello Ada");
+        assert!(view.screenshot.len() > 100);
+        assert!(
+            browser
+                .click("#missing")
+                .await
+                .unwrap_err()
+                .contains("no element matches")
+        );
+        assert!(browser.open("file:///etc/passwd", false).await.is_err());
+    }
+
+    /// Runs where Chrome, Chromium, or Edge is installed; skipped elsewhere.
+    #[tokio::test]
+    async fn the_user_clicks_types_presses_keys_and_navigates() {
+        let Some(program) = browser_for_tests() else {
+            return;
+        };
+        // A page that is one big button, then a field to type in, then a second page.
+        let first = r#"<html><head><title>First</title></head><body style="margin:0">
+            <button style="position:fixed;inset:0;width:100%;height:100%"
+              onclick="document.title = 'Clicked'">Big</button></body></html>"#;
+        let second = r#"<html><head><title>Second</title></head><body>
+            <input id="f" autofocus oninput="document.title = 'Typed ' + this.value"
+              onkeydown="if (event.key === 'Enter') document.title += ' Enter'"></body></html>"#;
+        let app = Router::new()
+            .route("/", get(move || async move { axum::response::Html(first) }))
+            .route(
+                "/second",
+                get(move || async move { axum::response::Html(second) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let profile = tempfile::tempdir().unwrap();
+        let (_service, mut browser) = launch_for_tests(&program, profile.path()).await;
+        let navigate = BrowserAction::Navigate {
+            url: format!("{base}/"),
+        };
+        browser.act(&navigate).await.unwrap();
+        browser
+            .act(&BrowserAction::Click { x: 0.5, y: 0.5 })
+            .await
+            .unwrap();
+        assert_eq!(browser.view().await.unwrap().title, "Clicked");
+
+        let second_page = BrowserAction::Navigate {
+            url: format!("{base}/second"),
+        };
+        browser.act(&second_page).await.unwrap();
+        browser
+            .evaluate("document.getElementById('f').focus()")
+            .await
+            .unwrap();
+        browser
+            .act(&BrowserAction::Type { text: "Ada".into() })
+            .await
+            .unwrap();
+        browser
+            .act(&BrowserAction::Key {
+                key: "Enter".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(browser.view().await.unwrap().title, "Typed Ada Enter");
+
+        browser.act(&BrowserAction::Back).await.unwrap();
+        assert!(browser.view().await.unwrap().url.ends_with('/'));
+        browser.act(&BrowserAction::Forward).await.unwrap();
+        assert!(browser.view().await.unwrap().url.ends_with("/second"));
+        browser
+            .act(&BrowserAction::Scroll { dy: 10.0 })
+            .await
+            .unwrap();
+        browser.act(&BrowserAction::Reload).await.unwrap();
+
+        let file = BrowserAction::Navigate {
+            url: "file:///etc/passwd".into(),
+        };
+        assert!(browser.act(&file).await.is_err());
+        let bad_key = BrowserAction::Key { key: "F13".into() };
+        assert!(browser.act(&bad_key).await.is_err());
+    }
+
+    /// Runs where Chrome, Chromium, or Edge is installed; skipped elsewhere.
+    #[tokio::test]
+    async fn tabs_open_switch_list_close_and_are_bounded() {
+        let Some(program) = browser_for_tests() else {
+            return;
+        };
+        let page = |title: &'static str, body: &'static str| {
+            get(move || async move {
+                axum::response::Html(format!(
+                    "<html><head><title>{title}</title></head><body>{body}</body></html>"
+                ))
+            })
+        };
+        let app = Router::new()
+            .route(
+                "/a",
+                page("Page A", r#"<a id="pop" target="_blank" href="/c">pop</a>"#),
+            )
+            .route("/b", page("Page B", "second"))
+            .route("/c", page("Page C", "popup"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let profile = tempfile::tempdir().unwrap();
+        let (_service, mut browser) = launch_for_tests(&program, profile.path()).await;
+        browser.open(&format!("{base}/a"), false).await.unwrap();
+        let text = browser.open(&format!("{base}/b"), true).await.unwrap();
+        assert!(text.starts_with("Page B\nURL:"), "{text}");
+
+        let tabs = browser.tabs().await.unwrap();
+        assert_eq!(tabs.len(), 2, "{tabs:?}");
+        assert_eq!(
+            (tabs[0].id.as_str(), tabs[0].title.as_str()),
+            ("1", "Page A")
+        );
+        assert_eq!(
+            (tabs[1].id.as_str(), tabs[1].title.as_str()),
+            ("2", "Page B")
+        );
+        assert!(!tabs[0].active && tabs[1].active);
+
+        // Each tab keeps its own page; the browser's own view follows the active one.
+        browser.switch_tab("1").await.unwrap();
+        let view = browser.view().await.unwrap();
+        assert_eq!((view.tab.as_str(), view.title.as_str()), ("1", "Page A"));
+        assert!(view.screenshot.len() > 100);
+        assert_eq!(view.tabs.iter().filter(|tab| tab.active).count(), 1);
+        assert!(browser.read().await.unwrap().contains("Page A"));
+        assert!(
+            browser
+                .switch_tab("9")
+                .await
+                .unwrap_err()
+                .contains("there is no tab")
+        );
+
+        // A page that opens a window gets a tab of its own, which the agent is told about but
+        // is not switched to.
+        browser.click("#pop").await.unwrap();
+        let notices = browser.notices().await;
+        assert!(
+            notices.iter().any(|line| line.contains("opened tab 3")),
+            "{notices:?}"
+        );
+        assert_eq!(browser.tabs().await.unwrap().len(), 3);
+        assert_eq!(browser.view().await.unwrap().tab, "1");
+        browser.switch_tab("3").await.unwrap();
+        // The window the page opened may still be loading its page.
+        let mut text = String::new();
+        for _ in 0..100 {
+            text = browser.read().await.unwrap();
+            if text.contains("Page C") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(text.contains("Page C"), "{text}");
+
+        // Closing the active tab hands over to a neighbour; the last tab stays.
+        browser.close_tab("3").await.unwrap();
+        let tabs = browser.tabs().await.unwrap();
+        assert_eq!(tabs.len(), 2, "{tabs:?}");
+        assert!(tabs.iter().any(|tab| tab.active));
+        assert!(browser.read().await.is_ok());
+        browser.close_tab("2").await.unwrap();
+        assert!(
+            browser
+                .close_tab("1")
+                .await
+                .unwrap_err()
+                .contains("last tab")
+        );
+
+        // The most tabs open at once is bounded.
+        for _ in 1..MAX_TABS {
+            browser.open(&format!("{base}/b"), true).await.unwrap();
+        }
+        assert_eq!(browser.tabs().await.unwrap().len(), MAX_TABS);
+        let error = browser.open(&format!("{base}/b"), true).await.unwrap_err();
+        assert!(error.contains("the most allowed"), "{error}");
+    }
+
+    /// Runs where Chrome, Chromium, or Edge is installed; skipped elsewhere.
+    #[tokio::test]
+    async fn the_browser_refuses_downloads_and_reports_them() {
+        let Some(program) = browser_for_tests() else {
+            return;
+        };
+        let page = r#"<html><head><title>Files</title></head><body>
+            <a id="dl" href="/file.bin" download="report.bin">get</a></body></html>"#;
+        let app = Router::new()
+            .route("/", get(move || async move { axum::response::Html(page) }))
+            .route(
+                "/file.bin",
+                get(|| async {
+                    (
+                        [
+                            ("content-type", "application/octet-stream"),
+                            ("content-disposition", "attachment; filename=\"report.bin\""),
+                        ],
+                        vec![1u8; 64],
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let profile = tempfile::tempdir().unwrap();
+        let (_service, mut browser) = launch_for_tests(&program, profile.path()).await;
+        browser.open(&format!("{base}/"), false).await.unwrap();
+        assert!(browser.last_download().is_none());
+        browser.click("#dl").await.unwrap();
+        let notices = browser.notices().await;
+        assert!(
+            notices
+                .iter()
+                .any(|line| line.contains("refused it") && line.contains("/file.bin")),
+            "{notices:?}"
+        );
+        let pending = browser.last_download().expect("the download is remembered");
+        assert_eq!(pending.url, format!("{base}/file.bin"));
+        assert_eq!(pending.filename, "report.bin");
+        assert_eq!(
+            browser.suggested_name(&pending.url).as_deref(),
+            Some("report.bin")
+        );
+        // The page is still there and the browser wrote nothing into its profile's downloads.
+        assert!(browser.read().await.unwrap().contains("Files"));
+        browser.forget_download(&pending.url);
+        assert!(browser.last_download().is_none());
+        // Told once.
+        assert!(browser.notices().await.is_empty());
+    }
+}

@@ -3,9 +3,7 @@
 
 use std::path::PathBuf;
 
-use imperium_api::{
-    ToolCheck, ToolContext, ToolFuture, ToolProvider, ToolSpec, parse_arguments,
-};
+use imperium_api::{ToolCheck, ToolContext, ToolFuture, ToolProvider, ToolSpec, parse_arguments};
 use imperium_tools::Workspace;
 use serde::Deserialize;
 use url::Url;
@@ -92,7 +90,6 @@ impl WebTools {
         };
         result.map_err(|error| error.to_string())
     }
-
 
     /// The browser tools of this session, when the browser is on.
     pub fn browser_tools(&self) -> Option<BrowserTools> {
@@ -211,17 +208,17 @@ impl ToolProvider for WebTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::browser::{BROWSER_TOOLS, TabInfo, render_notices, render_tabs};
+    use imperium_api::ToolEvent;
+    use imperium_protocol::methods::BrowserAction;
+    use std::sync::Arc;
 
     fn tools(browser: bool) -> WebTools {
         WebTools {
             web: Web::new(None),
             allow_domains: vec!["docs.rs".into(), "Example.COM".into()],
-            browser: browser.then(|| BrowserSetup {
-                program: PathBuf::from("chrome"),
-                profile_dir: PathBuf::from("profile"),
-                headless: true,
-                instance: Arc::default(),
-                takeover: Arc::default(),
+            browser: browser.then(|| {
+                BrowserSetup::private(PathBuf::from("chrome"), PathBuf::from("profile"), true)
             }),
             downloads: None,
         }
@@ -342,9 +339,11 @@ mod tests {
         let mut tools = tools(true);
         // No browser can start here, so a call that is let through fails differently.
         let profile = tempfile::tempdir().unwrap();
-        let setup = tools.browser.as_mut().unwrap();
-        setup.program = PathBuf::from("imperium-no-such-browser");
-        setup.profile_dir = profile.path().join("profile");
+        tools.browser = Some(BrowserSetup::private(
+            PathBuf::from("imperium-no-such-browser"),
+            profile.path().join("profile"),
+            true,
+        ));
         let setup = tools.browser.clone().unwrap();
         assert!(!setup.takeover.user_driving());
 
@@ -638,12 +637,13 @@ mod tests {
         let tools = tools(true);
         // A page that opened a window on another site: asks. An allowed site: does not. A tab
         // nothing is known about: asks.
-        assert!(tools.tab_needs_approval(Some("https://popup.evil.example/")));
-        assert!(!tools.tab_needs_approval(Some("https://docs.rs/tokio")));
-        assert!(tools.tab_needs_approval(Some("about:blank")));
-        assert!(tools.tab_needs_approval(None));
+        let browser = tools.browser_tools().unwrap();
+        assert!(browser.tab_needs_approval(Some("https://popup.evil.example/")));
+        assert!(!browser.tab_needs_approval(Some("https://docs.rs/tokio")));
+        assert!(browser.tab_needs_approval(Some("about:blank")));
+        assert!(browser.tab_needs_approval(None));
         // No browser running: nothing to ask about (the call itself fails).
-        assert!(!tools.switch_asks("2"));
+        assert!(!browser.switch_asks("2"));
         let check = tools.check("browser_switch", r#"{"tab":"2"}"#).unwrap();
         assert!(!check.ask);
     }
