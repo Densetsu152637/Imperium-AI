@@ -432,6 +432,21 @@ impl Agent {
         let args: Args = parse(arguments)?;
         let skill = imperium_extensions::skills::find(&self.shared.extensions.skills, &args.name)?;
         let file = args.file.as_deref().filter(|file| !file.is_empty());
+        // A workflow pack the user also enabled as a plugin offers its skills here too: an agent
+        // other than the root is served them as context_load serves the pack's reference, so
+        // what is for the root agent only is withheld whichever way the skill is asked for.
+        if self.role != imperium_workflow::ROOT
+            && let Some(index) = &self.shared.context
+            && let Some(reference) = index.pack_skill(&skill.full_name(), &skill.dir)
+        {
+            let reference = match file {
+                Some(file) => format!("{reference}/{file}"),
+                None => reference,
+            };
+            return index
+                .load_as(&self.role, &reference)
+                .map_err(|error| error.to_string());
+        }
         if file.is_some() {
             return imperium_extensions::skills::load(skill, file);
         }
@@ -1180,6 +1195,17 @@ impl Agent {
             && let Err(error @ ToolError::ReadOnly(_)) = self.workspace.resolve_writable(path)
         {
             return finish(false, format!("error: {error}"));
+        }
+        // A file tool does not hand an agent other than the root a workflow pack's file that
+        // context_load would withhold from it, in whole or in part.
+        if invocation.access() == Access::Read
+            && self.role != imperium_workflow::ROOT
+            && let Some(index) = &self.shared.context
+            && let Some(path) = invocation.path()
+            && let Ok(resolved) = self.workspace.resolve(path)
+            && let Some(why) = index.withheld_file(&self.role, &resolved)
+        {
+            return finish(false, format!("error: {why}"));
         }
         let Judgement {
             decision, floored, ..

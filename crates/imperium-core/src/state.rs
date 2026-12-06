@@ -1408,9 +1408,6 @@ fn environment_text(added: &str) -> String {
     )
 }
 
-/// The bundled default workflow pack: `policy/agent-custom-workflow` in the app's resource
-/// folder, beside the daemon (or one level up, as archives lay it out), or in the source tree for
-/// development builds.
 /// The bundled packs: the default pack and the Imperium adapter pack beside it, if there.
 fn bundled_packs() -> Vec<PathBuf> {
     bundled_pack()
@@ -1418,6 +1415,9 @@ fn bundled_packs() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+/// The bundled default workflow pack: `policy/agent-custom-workflow` in the app's resource
+/// folder, beside the daemon (or one level up, as archives lay it out), or in the source tree for
+/// development builds.
 fn bundled_pack() -> Option<PathBuf> {
     let mut candidates = bundled_dirs("policy/agent-custom-workflow");
     candidates

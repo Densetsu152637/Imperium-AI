@@ -521,8 +521,8 @@ impl Tree for Files<'_> {
 }
 
 /// What a version of a pack offers agents by task: its candidates other than role files, as
-/// `(reference, label)`, and its entry index. `None` when the version does not load.
-fn triggers(snapshot: &Snapshot) -> Option<(BTreeSet<(String, String)>, String)> {
+/// `(reference, label, root_only)`, and its entry index. `None` when the version does not load.
+fn triggers(snapshot: &Snapshot) -> Option<(BTreeSet<(String, String, bool)>, String)> {
     let pack = Pack::read(Path::new("pack"), "pack".into(), &Files(snapshot)).ok()?;
     let role_files: BTreeSet<&str> = pack.roles.values().flatten().map(String::as_str).collect();
     let offered = pack
@@ -531,7 +531,13 @@ fn triggers(snapshot: &Snapshot) -> Option<(BTreeSet<(String, String)>, String)>
         .filter(|candidate| {
             !role_files.contains(candidate.reference.split('#').next().unwrap_or_default())
         })
-        .map(|candidate| (candidate.reference.clone(), candidate.label.clone()))
+        .map(|candidate| {
+            (
+                candidate.reference.clone(),
+                candidate.label.clone(),
+                candidate.root_only,
+            )
+        })
         .collect();
     Some((offered, pack.entry))
 }
@@ -665,8 +671,8 @@ fn findings(old: &Snapshot, new: &Snapshot, files: &[FileChange]) -> Vec<Finding
     // What agents are offered by task, as the resolver reads each version (IWC 1.1): an item
     // the update drops is no longer loaded for the tasks that matched it.
     if let (Some((was, _)), Some((now, entry))) = (triggers(old), triggers(new)) {
-        for (reference, label) in was.difference(&now) {
-            if now.iter().any(|(other, _)| other == reference) {
+        for (reference, label, _) in was.difference(&now) {
+            if now.iter().any(|(other, _, _)| other == reference) {
                 continue;
             }
             push(
@@ -675,14 +681,43 @@ fn findings(old: &Snapshot, new: &Snapshot, files: &[FileChange]) -> Vec<Finding
                 format!("{reference} is no longer offered to agents (it matched: {label})"),
             );
         }
-        for (reference, label) in now.difference(&was) {
-            if was.iter().any(|(other, _)| other == reference) {
+        for (reference, label, _) in now.difference(&was) {
+            if was.iter().any(|(other, _, _)| other == reference) {
                 continue;
             }
             push(
                 false,
                 &entry,
                 format!("{reference} is now offered to agents (it matches: {label})"),
+            );
+        }
+        // What only the root agent was offered, now offered to every role: subagents would be
+        // served instructions written for the root agent alone.
+        let shared = |set: &BTreeSet<(String, String, bool)>| -> BTreeSet<String> {
+            set.iter()
+                .filter(|(_, _, root_only)| !root_only)
+                .map(|(reference, _, _)| reference.clone())
+                .collect()
+        };
+        let shared_before = shared(&was);
+        for reference in shared(&now) {
+            let root_before = was.iter().any(|(other, _, _)| *other == reference)
+                && !shared_before.contains(&reference);
+            if !root_before {
+                continue;
+            }
+            let label = now
+                .iter()
+                .find(|(other, _, root_only)| *other == reference && !root_only)
+                .map(|(_, label, _)| label.as_str())
+                .unwrap_or_default();
+            push(
+                true,
+                &entry,
+                format!(
+                    "{reference} was offered only to the root agent and is now offered to every \
+                     role (it matches: {label})"
+                ),
             );
         }
         if !was.is_empty() && now.is_empty() {
@@ -1423,6 +1458,51 @@ mod tests {
                 .contains("drops every task-triggered item"),
             "{}",
             diff.render(false)
+        );
+    }
+
+    #[test]
+    fn an_item_moved_from_the_root_index_to_every_role_is_loosening() {
+        let version = |root_rows: &str, leaf_rows: &str| {
+            let table = "| Trigger | Load |\n| --- | --- |\n";
+            pack(&[
+                (
+                    "AGENTS.md",
+                    "# Index\n\n- Root: [Root](workflows/AGENTS.root.md)\n- Leaf: [Leaf](workflows/AGENTS.leaf.md)\n",
+                ),
+                (
+                    "workflows/AGENTS.root.md",
+                    format!("# Root\n\nRole: root.\n\n{table}{root_rows}").as_str(),
+                ),
+                (
+                    "workflows/AGENTS.leaf.md",
+                    format!("# Leaf\n\nRole: leaf.\n\n{table}{leaf_rows}").as_str(),
+                ),
+                (".claude-plugin/plugin.json", "{\"name\": \"doctrine\"}"),
+                (
+                    "skills/publishing/SKILL.md",
+                    "---\nname: publishing\ndescription: Pushes.\n---\n# Publishing\n",
+                ),
+            ])
+        };
+        let row = "| Pushes and merges | skill `doctrine:publishing` |\n";
+        let old = version(row, "");
+        let new = version("", row);
+        let diff = Diff::between(Some(&old), &new);
+        let finding = diff
+            .findings
+            .iter()
+            .find(|f| f.text.contains("was offered only to the root agent"))
+            .unwrap_or_else(|| panic!("{}", diff.render(false)));
+        assert!(finding.loosening);
+        assert!(finding.text.starts_with("skill:doctrine:publishing"));
+        // The other way round only narrows what subagents are given.
+        let back = Diff::between(Some(&new), &old);
+        assert!(
+            !back
+                .findings
+                .iter()
+                .any(|f| f.text.contains("was offered only to the root agent"))
         );
     }
 

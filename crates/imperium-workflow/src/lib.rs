@@ -24,7 +24,7 @@ use pack::SKILL;
 /// The prefix of references to the project's own files.
 const PROJECT: &str = "project";
 /// The role that is served everything.
-const ROOT: &str = "root";
+pub const ROOT: &str = "root";
 /// Project files always served as instructions.
 const PROJECT_INSTRUCTIONS: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 /// Documentation pointers per manifest, at most.
@@ -190,6 +190,88 @@ impl ContextIndex {
         &self.packs
     }
 
+    /// The `skill:` reference of a workflow pack's skill, if the skill `full_name` in folder
+    /// `dir` is one: its folder is the pack skill's, or its namespaced name is. A pack the user
+    /// also enabled as a plugin offers the same skills to `load_skill`, where an agent other
+    /// than the root is served them as `context_load` serves the reference, so what is for the
+    /// root agent only stays withheld whichever way the skill is asked for.
+    pub fn pack_skill(&self, full_name: &str, dir: &Path) -> Option<String> {
+        let reference = |pack: &Pack, skill: &PackSkill| {
+            format!("{SKILL}:{}", pack.skill_full_name(&skill.name))
+        };
+        if let Ok(dir) = std::fs::canonicalize(dir) {
+            for pack in &self.packs {
+                let Ok(root) = std::fs::canonicalize(&pack.root) else {
+                    continue;
+                };
+                let Ok(inside) = dir.strip_prefix(&root) else {
+                    continue;
+                };
+                let inside = slashed(inside);
+                if let Some(skill) = pack
+                    .skills
+                    .iter()
+                    .find(|skill| skill.dir.eq_ignore_ascii_case(&inside))
+                {
+                    return Some(reference(pack, skill));
+                }
+            }
+        }
+        if !full_name.contains(':') {
+            return None;
+        }
+        self.packs.iter().find_map(|pack| {
+            let skill = pack.skill_named(full_name)?;
+            Some(reference(pack, skill))
+        })
+    }
+
+    /// Why a file tool does not read the file at `path` for an agent in `role`: a workflow pack
+    /// holds it, and all or part of it is for the root agent only, which `context_load` would
+    /// withhold. `None` for the root, and for a file outside every pack.
+    pub fn withheld_file(&self, role: &str, path: &Path) -> Option<String> {
+        if role == ROOT {
+            return None;
+        }
+        let file = std::fs::canonicalize(path).ok()?;
+        for pack in &self.packs {
+            let Ok(root) = std::fs::canonicalize(&pack.root) else {
+                continue;
+            };
+            let Ok(inside) = file.strip_prefix(&root) else {
+                continue;
+            };
+            let relative = slashed(inside);
+            let text = std::fs::read_to_string(&file).ok();
+            let why = pack
+                .root_only(&relative, text.as_deref())
+                .map(str::to_string)
+                .or_else(|| {
+                    let text = text.as_deref()?;
+                    let served =
+                        text::redact(text, |section| pack.root_section_of(&relative, section));
+                    (served != text).then(|| "sections of it are for the root agent only".into())
+                });
+            let Some(why) = why else {
+                continue;
+            };
+            let normalised = pack.normalise(&relative);
+            let reference = if normalised.starts_with("skill:") {
+                normalised
+            } else {
+                format!("{}:{relative}", pack.name)
+            };
+            return Some(format!(
+                "{} is in the workflow pack {} and is for the root agent only ({why}), so a file \
+                 tool does not read it for this role; load {reference} with context_load to be \
+                 served what this role may read",
+                imports::display_path(path),
+                pack.name
+            ));
+        }
+        None
+    }
+
     /// The load manifest for an agent in `role` given `request`. Deterministic: the same role
     /// and request give the same manifest.
     pub fn resolve(&self, role: &str, request: &str) -> LoadManifest {
@@ -334,6 +416,34 @@ impl ContextIndex {
             return Err(LoadError::Outside(reference.into()));
         }
         let file = root.join(relative);
+        // A pack file is judged by its path as the pack's index spells it: `/`-separated, and
+        // named as the folder names it when it is there (another case or a short name reads
+        // the same file).
+        let path = match pack {
+            Some(_) => pack_relative(root, &file).unwrap_or_else(|| slashed(relative)),
+            None => path.to_string(),
+        };
+        let path = path.as_str();
+        let judged = if anchor.is_empty() {
+            path.to_string()
+        } else {
+            format!("{path}#{anchor}")
+        };
+        if let Some(pack) = pack
+            && role != ROOT
+        {
+            // A skill's files reach another role only as `skill:` references, which the skill's
+            // own marks and the index's rows are checked against.
+            if pack.normalise(path).starts_with("skill:") {
+                return Err(LoadError::RootOnly(
+                    reference.into(),
+                    "a role other than the root loads a pack's skill files only as skill references",
+                ));
+            }
+            if let Some(why) = pack.root_only(&judged, None) {
+                return Err(LoadError::RootOnly(reference.into(), why));
+            }
+        }
         if anchor.is_empty() && (entry == Some(path) || PROJECT_INSTRUCTIONS.contains(&path)) {
             // What the entry served already is not imported again by the file after it.
             let served = [entry.unwrap_or("AGENTS.md"), "AGENTS.md"]
@@ -341,12 +451,26 @@ impl ContextIndex {
                 .filter(|name| *name != path)
                 .map(|name| root.join(name))
                 .collect();
+            let filter = |imported: &Path, text: &str| match pack {
+                Some(pack) => withhold(pack, imported, text),
+                None => Ok(text.to_string()),
+            };
             let policy = imports::Policy {
                 allowed: vec![root.clone()],
                 trusted,
                 skip: served,
+                // Another role than the root is not served, through an import, what it would be
+                // refused by name.
+                filter: (pack.is_some() && role != ROOT).then_some(imports::Filter(&filter)),
                 ..imports::Policy::default()
             };
+            if let Some(pack) = pack
+                && role != ROOT
+                && let Ok(text) = std::fs::read_to_string(&file)
+                && let Some(why) = pack.root_only(path, Some(&text))
+            {
+                return Err(LoadError::RootOnly(reference.into(), why));
+            }
             let text = imports::expand(&file, &policy)
                 .map(|expanded| expanded.text)
                 .map_err(|error| LoadError::Io(reference.into(), error))?;
@@ -369,7 +493,7 @@ impl ContextIndex {
             .map_err(|error| LoadError::Io(reference.into(), error))?;
         if let Some(pack) = pack {
             if role != ROOT
-                && let Some(why) = pack.root_only(rest, Some(&text))
+                && let Some(why) = pack.root_only(&judged, Some(&text))
             {
                 return Err(LoadError::RootOnly(reference.into(), why));
             }
@@ -459,6 +583,44 @@ impl ContextIndex {
             .into_iter()
             .find(|section| section.anchor == anchor)
             .map(|section| section.text)
+    }
+}
+
+/// `file`'s path inside `root`, `/`-separated, as the folder names it; `None` when it is not
+/// there.
+fn pack_relative(root: &Path, file: &Path) -> Option<String> {
+    let file = std::fs::canonicalize(file).ok()?;
+    let root = std::fs::canonicalize(root).ok()?;
+    Some(slashed(file.strip_prefix(root).ok()?))
+}
+
+/// A relative path's names joined with `/`.
+fn slashed(path: &Path) -> String {
+    path.components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// What of `file` (canonical), imported by a pack's entry index or its `CLAUDE.md`, a role other
+/// than the root is served: nothing when it is for the root agent only (judged as a reference
+/// to it would be), else its text without its root-only sections.
+fn withhold(pack: &Pack, file: &Path, text: &str) -> Result<String, String> {
+    let inside = std::fs::canonicalize(&pack.root)
+        .ok()
+        .and_then(|root| file.strip_prefix(root).ok().map(slashed));
+    match inside {
+        Some(path) => match pack.root_only(&path, Some(text)) {
+            Some(why) => Err(format!("it is for the root agent only: {why}")),
+            None => Ok(text::redact(text, |section| {
+                pack.root_section_of(&path, section)
+            })),
+        },
+        None if text::root_file(text) => Err("it is for the root agent only".into()),
+        None => Ok(text::redact(text, text::root_section)),
     }
 }
 
@@ -774,9 +936,26 @@ mod tests {
             "skill:doctrine:implementation-planning#pickup",
             "skill:doctrine:research/dispatch.md",
             "skill:doctrine:security-assessment#specialized-capability-ceiling",
+            // Other spellings of what only the root's index lists: a section of it, the
+            // skill's file named after it, the file by its path in the pack, a doubled slash.
+            "skill:doctrine:git-publication#root-session-end-push",
+            "skill:doctrine:git-publication/SKILL.md",
+            "doctrine:skills/git-publication/SKILL.md",
+            "skill:doctrine:research/dispatch.md#specialized-capability-ceiling",
+            "doctrine:skills/research/dispatch.md",
+            "doctrine:workflows//root-dispatch.md",
+        ];
+        // Spellings in another case or with backslashes, which a filesystem that ignores case
+        // (or Windows) reads as the same file.
+        let respelled = [
+            "skill:doctrine:Git-Publication",
+            "skill:doctrine:git-publication/skill.md",
+            "doctrine:Skills/Git-Publication/SKILL.md",
+            "doctrine:workflows/Root-Dispatch.md",
+            r"doctrine:workflows\root-dispatch.md",
         ];
         for role in ["leaf", "critic"] {
-            for reference in refused {
+            for reference in refused.into_iter().chain(respelled) {
                 let error = index.load_as(role, reference).unwrap_err();
                 assert!(
                     matches!(error, LoadError::RootOnly(..)),
@@ -804,6 +983,12 @@ mod tests {
                     .load_as(role, "doctrine:workflows/AGENTS.leaf.md")
                     .is_ok()
             );
+            // A shared skill is still served by its file name.
+            assert!(
+                index
+                    .load_as(role, "skill:doctrine:debugging/SKILL.md")
+                    .is_ok()
+            );
         }
         // The root is refused nothing and served everything.
         for reference in refused {
@@ -811,6 +996,102 @@ mod tests {
         }
         let security = index.load("skill:doctrine:security-assessment").unwrap();
         assert!(security.contains("Bounded difficult threat modeling"));
+    }
+
+    #[test]
+    fn imports_of_the_entry_files_withhold_what_is_for_the_root() {
+        let pack = tempfile::tempdir().unwrap();
+        write(
+            pack.path(),
+            "AGENTS.md",
+            "# Pack\n\n- Root: [root workflow](workflows/AGENTS.root.md)\n- Leaf: [leaf entrance](workflows/AGENTS.leaf.md)\n\n@workflows/AGENTS.root.md\n@guides/mixed.md\n",
+        );
+        write(
+            pack.path(),
+            "CLAUDE.md",
+            "@workflows/AGENTS.root.md\nClaude only.\n",
+        );
+        write(
+            pack.path(),
+            "workflows/AGENTS.root.md",
+            "# Root\n\nRole: root.\n\nRoot secret.\n",
+        );
+        write(
+            pack.path(),
+            "workflows/AGENTS.leaf.md",
+            "# Leaf\n\nRole: leaf.\n",
+        );
+        write(
+            pack.path(),
+            "guides/mixed.md",
+            "# Mixed\n\nShared part.\n\n## Ceiling\n\nRoot only.\n\nCeiling secret.\n",
+        );
+        let project = project();
+        let index = ContextIndex::new(vec![Pack::load(pack.path()).unwrap()], project.path());
+        let name = index.packs()[0].name.clone();
+        for role in ["leaf", "critic"] {
+            let entry = index.load_as(role, &format!("{name}:AGENTS.md")).unwrap();
+            assert!(entry.contains("Shared part."), "{entry}");
+            assert!(!entry.contains("Root secret.") && !entry.contains("Ceiling secret."));
+            assert!(entry.contains("for the root agent only"), "{entry}");
+            let claude = index.load_as(role, &format!("{name}:CLAUDE.md")).unwrap();
+            assert!(claude.contains("Claude only.") && !claude.contains("Root secret."));
+        }
+        let entry = index.load(&format!("{name}:AGENTS.md")).unwrap();
+        assert!(entry.contains("Root secret.") && entry.contains("Ceiling secret."));
+    }
+
+    #[test]
+    fn pack_skills_and_files_are_recognised_however_they_are_reached() {
+        let project = project();
+        let index = doctrine_index(project.path(), Some(true));
+        let root = pack::tests::doctrine_fixture();
+        // A plugin skill is the pack's when its folder or its namespaced name is.
+        assert_eq!(
+            index
+                .pack_skill("other:name", &root.join("skills/debugging"))
+                .as_deref(),
+            Some("skill:doctrine:debugging")
+        );
+        assert_eq!(
+            index
+                .pack_skill("doctrine:git-publication", Path::new("elsewhere"))
+                .as_deref(),
+            Some("skill:doctrine:git-publication")
+        );
+        assert_eq!(index.pack_skill("pdf", Path::new("elsewhere")), None);
+        // Served through the pack, the plugin's copy keeps the root's parts from a subagent.
+        assert!(matches!(
+            index.load_as("leaf", "skill:doctrine:git-publication"),
+            Err(LoadError::RootOnly(..))
+        ));
+        // A file tool reads for a subagent only the pack files it would be served whole.
+        for file in [
+            "workflows/root-dispatch.md",
+            "workflows/AGENTS.root.md",
+            "skills/git-publication/SKILL.md",
+            "skills/research/dispatch.md",
+            "skills/security-assessment/SKILL.md",
+        ] {
+            let why = index.withheld_file("leaf", &root.join(file));
+            assert!(
+                why.as_deref()
+                    .is_some_and(|why| why.contains("context_load")),
+                "{file}: {why:?}"
+            );
+            assert_eq!(index.withheld_file("root", &root.join(file)), None);
+        }
+        for file in ["skills/debugging/SKILL.md", "workflows/AGENTS.leaf.md"] {
+            assert_eq!(
+                index.withheld_file("leaf", &root.join(file)),
+                None,
+                "{file}"
+            );
+        }
+        assert_eq!(
+            index.withheld_file("leaf", &project.path().join("AGENTS.md")),
+            None
+        );
     }
 
     #[test]

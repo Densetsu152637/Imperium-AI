@@ -255,6 +255,7 @@ impl Pack {
 
     /// Adds a list-item candidate unless one has its reference already.
     fn push(&mut self, reference: String, label: String, root_only: bool) {
+        let reference = self.normalise(&reference);
         if self.candidates.iter().any(|c| c.reference == reference) {
             return;
         }
@@ -284,7 +285,7 @@ impl Pack {
             }
             names.push(link.text.clone());
             words.push(link.text);
-            references.push(target);
+            references.push(self.normalise(&target));
         }
         for mention in text::skill_mentions(&row.load) {
             let Some(skill) = self.skill_named(&mention.name) else {
@@ -398,32 +399,51 @@ impl Pack {
 
     /// Why `reference` is for the root agent only, if it is. `text` is the text of the file or
     /// skill file it points into, when it can be read.
+    ///
+    /// The reference is first put in the form the index keeps ([`Self::normalise`]), and every
+    /// comparison ignores case, so another spelling of the same file or section (the skill's
+    /// `SKILL.md` named after it, the skill's folder path in the pack, another case) is judged as
+    /// the index's own. A reference is for the root only when it is marked so; when the index
+    /// offers exactly it to the root only; or when the index offers the file or skill it is part
+    /// of to the root only, and does not offer exactly it to every role.
     pub(crate) fn root_only(&self, reference: &str, text: Option<&str>) -> Option<&'static str> {
-        let (base, anchor) = reference.split_once('#').unwrap_or((reference, ""));
+        let reference = self.normalise(reference);
+        let (base, anchor) = reference
+            .split_once('#')
+            .unwrap_or((reference.as_str(), ""));
         if !anchor.is_empty() {
-            let marked = self.root_sections.contains(reference)
+            let marked = holds(&self.root_sections, &reference)
                 || text.is_some_and(|text| {
-                    text::sections(text)
-                        .iter()
-                        .any(|section| section.anchor == anchor && text::root_section(section))
+                    text::sections(text).iter().any(|section| {
+                        section.anchor.eq_ignore_ascii_case(anchor) && text::root_section(section)
+                    })
                 });
             if marked {
                 return Some("the section is marked for the root agent only");
             }
         }
-        if self.shared.contains(reference) {
+        if holds(&self.shared, &reference) {
             return None;
         }
-        if self.root_refs.contains(reference) {
-            return Some("only the root agent's index lists it");
+        // The reference itself, then its file (no anchor), then the skill it is in.
+        let skill = base
+            .strip_prefix("skill:")
+            .map(|rest| format!("skill:{}", rest.split('/').next().unwrap_or_default()));
+        let parts = std::iter::once(reference.as_str())
+            .chain((base != reference).then_some(base))
+            .chain(skill.as_deref().filter(|skill| *skill != base));
+        for (at, part) in parts.enumerate() {
+            if holds(&self.root_refs, part) && (at == 0 || !holds(&self.shared, part)) {
+                return Some("only the root agent's index lists it");
+            }
         }
-        let root_files = self.roles.get("root");
+        let has = |files: &Vec<String>| files.iter().any(|file| file.eq_ignore_ascii_case(base));
         let other_roles = self
             .roles
             .iter()
             .filter(|(role, _)| role.as_str() != "root")
-            .any(|(_, files)| files.iter().any(|file| file == base));
-        if root_files.is_some_and(|files| files.iter().any(|file| file == base)) && !other_roles {
+            .any(|(_, files)| has(files));
+        if self.roles.get("root").is_some_and(has) && !other_roles {
             return Some("it is the root agent's role file");
         }
         if text.is_some_and(text::root_file) {
@@ -437,9 +457,58 @@ impl Pack {
     /// what another role is served.
     pub(crate) fn root_section_of(&self, base: &str, section: &text::Section) -> bool {
         text::root_section(section)
-            || self
-                .root_sections
-                .contains(&format!("{base}#{}", section.anchor))
+            || holds(
+                &self.root_sections,
+                &format!("{}#{}", self.normalise(base), section.anchor),
+            )
+    }
+
+    /// A reference (without the pack's name) in the form the index keeps: a skill's `SKILL.md`
+    /// named after the skill (`skill:<name>/SKILL.md`) is the skill (`skill:<name>`), and a path
+    /// into a skill's folder is that skill's reference (`skills/<dir>/SKILL.md#a` is
+    /// `skill:<name>#a`, `skills/<dir>/<file>` is `skill:<name>/<file>`). Backslashes are
+    /// slashes, and empty or `.` path parts are dropped.
+    pub(crate) fn normalise(&self, reference: &str) -> String {
+        let (base, anchor) = reference.split_once('#').unwrap_or((reference, ""));
+        let tidy = |path: &str| {
+            path.split(['/', '\\'])
+                .filter(|part| !part.is_empty() && *part != ".")
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        let base = match base.strip_prefix("skill:") {
+            Some(rest) => {
+                let rest = tidy(rest);
+                match rest.split_once('/') {
+                    Some((name, file)) if file.eq_ignore_ascii_case("SKILL.md") => {
+                        format!("skill:{name}")
+                    }
+                    _ => format!("skill:{rest}"),
+                }
+            }
+            None => {
+                let path = tidy(base);
+                let in_skill = self.skills.iter().find_map(|skill| {
+                    let dir = path.get(..skill.dir.len())?;
+                    let file = path.get(skill.dir.len()..)?.strip_prefix('/')?;
+                    dir.eq_ignore_ascii_case(&skill.dir)
+                        .then_some((skill, file))
+                });
+                match in_skill {
+                    Some((skill, file)) => self.skill_reference(
+                        &skill.name,
+                        (!file.eq_ignore_ascii_case("SKILL.md")).then_some(file),
+                        None,
+                    ),
+                    None => path,
+                }
+            }
+        };
+        if anchor.is_empty() {
+            base
+        } else {
+            format!("{base}#{anchor}")
+        }
     }
 
     /// The text a reference (no anchor) points at, from the pack's files: a file, a skill's
@@ -467,14 +536,21 @@ impl Pack {
     }
 
     /// The pack's skill a full name (`<prefix>:<name>`, or a bare name when the pack has no
-    /// prefix) names.
+    /// prefix) names, case ignored (so a name in another case is still judged as the skill's).
     pub(crate) fn skill_named(&self, name: &str) -> Option<&PackSkill> {
         let bare = match (&self.skills_prefix, name.split_once(':')) {
-            (Some(prefix), Some((given, bare))) if given == prefix => bare,
+            (Some(prefix), Some((given, bare))) if given.eq_ignore_ascii_case(prefix) => bare,
             (None, None) => name,
             _ => return None,
         };
-        self.skills.iter().find(|skill| skill.name == bare)
+        self.skills
+            .iter()
+            .find(|skill| skill.name == bare)
+            .or_else(|| {
+                self.skills
+                    .iter()
+                    .find(|skill| skill.name.eq_ignore_ascii_case(bare))
+            })
     }
 
     /// A skill's full name: `<prefix>:<name>`, or the bare name.
@@ -522,6 +598,15 @@ impl Pack {
             .any(|section| section.anchor == anchor);
         Some(self.skill_reference(&skill.name, None, has.then_some(anchor)))
     }
+}
+
+/// Whether `set` holds `key`, case ignored: on a filesystem that ignores case, another case
+/// reads the same file.
+fn holds(set: &BTreeSet<String>, key: &str) -> bool {
+    set.contains(key)
+        || set
+            .iter()
+            .any(|item| item.to_lowercase() == key.to_lowercase())
 }
 
 /// The folder of a `/`-separated path, `""` at the pack root.

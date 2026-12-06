@@ -32,6 +32,24 @@ impl Agent {
         if args.brief.trim().is_empty() {
             return Err("brief must not be empty".into());
         }
+        // The root role is the top-level agent's own: a subagent given it would be served the
+        // workflow's instructions for the root agent only. Refused before anything starts.
+        let role = match args
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|role| !role.is_empty())
+        {
+            Some(role) if role.eq_ignore_ascii_case(imperium_workflow::ROOT) => {
+                return Err(
+                    "role \"root\" is the top-level agent's own; give the subagent another role, \
+                     such as leaf, or a profile name such as critic"
+                        .into(),
+                );
+            }
+            Some(role) => role.to_string(),
+            None => "leaf".to_string(),
+        };
         // A named agent (an agent file): found before anything starts, so a wrong name costs
         // nothing. Its file may narrow the tools and pick the model; it never widens either.
         let named_def = match args
@@ -323,7 +341,6 @@ impl Agent {
                 message: format!("{task_id}: {note}"),
             });
         }
-        let role = args.role.unwrap_or_else(|| "leaf".into());
         // A failed task is retried on a stronger route, except a writer: its half-finished
         // edits stay in its worktree, and a second model would start over on top of them.
         let retry = (!isolated && !writes).then(|| Retry {

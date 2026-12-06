@@ -180,15 +180,42 @@ pub(crate) fn moved_to(text: &str) -> Option<(String, Option<String>)> {
     found
 }
 
-/// Whether a file is for the root agent only: the first line after its title is a role line
-/// that says `root` (`Role: root.`), or starts with `Root only`.
+/// Whether a file is for the root agent only. Read so that a misplaced marker still counts: a
+/// role line that says `root` (`Role: root.`) or a line starting `Root only` anywhere before the
+/// file's first section (`##` or deeper), whether or not a title comes first; or front matter
+/// whose `role` is root or whose `description` starts with `Root only`. Emphasis or a quote mark
+/// around the marker (`**Role:** root`) does not hide it.
 pub(crate) fn root_file(text: &str) -> bool {
-    let (_, body) = imperium_api::markdown::front_matter(text);
-    let mut lines = body.lines().map(str::trim).filter(|line| !line.is_empty());
-    if !lines.next().is_some_and(|line| line.starts_with("# ")) {
-        return false;
+    let (fields, body) = imperium_api::markdown::front_matter(text);
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    };
+    if field("role").is_some_and(|role| root_marker(&format!("role: {role}")))
+        || field("description").is_some_and(root_marker)
+    {
+        return true;
     }
-    lines.next().is_some_and(root_marker)
+    let mut in_fence = false;
+    for line in body.lines().map(str::trim) {
+        if line.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let level = line.bytes().take_while(|&b| b == b'#').count();
+        if level >= 2 && line.as_bytes().get(level) == Some(&b' ') {
+            break;
+        }
+        if root_marker(line) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether a section (its text, heading first) is marked for the root agent only: its heading
@@ -204,24 +231,86 @@ pub(crate) fn root_section(section: &Section) -> bool {
             .is_some_and(|line| !line.starts_with('#') && root_marker(line))
 }
 
+/// Whether a line is a root marker, `Role: root` or `Root only`, emphasis and a quote mark
+/// ignored.
 fn root_marker(line: &str) -> bool {
-    let low = line.to_lowercase();
+    let low = line
+        .trim_start_matches(['>', ' '])
+        .replace(['*', '_'], "")
+        .trim()
+        .to_lowercase();
     low.starts_with("root only")
         || low
             .strip_prefix("role: root")
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', ',', ';', ' ']))
 }
 
-/// The cells of a Markdown table row, trimmed; `None` for a line that is not a row.
+/// The cells of a Markdown table row, trimmed; `None` for a line that is not a row. As GitHub
+/// reads tables, `\|` is a pipe inside a cell; a pipe inside a code span does not end its cell
+/// either, so a row's cells are never shifted where its author did not mean them to be.
 pub(crate) fn cells(line: &str) -> Option<Vec<String>> {
     let inner = line.trim().strip_prefix('|')?;
-    let inner = inner.strip_suffix('|').unwrap_or(inner);
-    Some(
-        inner
-            .split('|')
-            .map(|cell| cell.trim().to_string())
-            .collect(),
-    )
+    let code = code_spans(inner);
+    let in_code = |at: usize| code.iter().any(|span| span.contains(&at));
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    let mut closed = false;
+    let mut chars = inner.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        closed = false;
+        if c == '\\' && chars.peek().is_some_and(|(_, next)| *next == '|') {
+            chars.next();
+            cell.push('|');
+        } else if c == '|' && !in_code(at) {
+            cells.push(cell.trim().to_string());
+            cell.clear();
+            closed = true;
+        } else {
+            cell.push(c);
+        }
+    }
+    if !closed {
+        cells.push(cell.trim().to_string());
+    }
+    Some(cells)
+}
+
+/// The byte ranges of the closed code spans in `text`: a run of backticks up to the next run of
+/// the same length. A run that is never closed is literal backticks.
+fn code_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+    let bytes = text.as_bytes();
+    let run_at = |at: usize| bytes[at..].iter().take_while(|&&b| b == b'`').count();
+    let mut spans = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'`' {
+            at += 1;
+            continue;
+        }
+        let run = run_at(at);
+        let mut search = at + run;
+        let mut close = None;
+        while search < bytes.len() {
+            if bytes[search] != b'`' {
+                search += 1;
+                continue;
+            }
+            let other = run_at(search);
+            if other == run {
+                close = Some(search + other);
+                break;
+            }
+            search += other;
+        }
+        match close {
+            Some(end) => {
+                spans.push(at..end);
+                at = end;
+            }
+            None => at += run,
+        }
+    }
+    spans
 }
 
 /// Whether a row is a table's header separator (`| --- | :-: |`).
@@ -457,7 +546,18 @@ mod tests {
             "# Title\n\nRole: shared. Load when: root asks.\n"
         ));
         assert!(!root_file("# Title\n\nRole: rootish.\n"));
-        assert!(!root_file("Intro.\n\n# Title\n\nRole: root.\n"));
+        // A misplaced marker still counts: before the title, without one, emphasised, or in the
+        // front matter.
+        assert!(root_file("Intro.\n\n# Title\n\nRole: root.\n"));
+        assert!(root_file("Role: root. Load when: always.\n\n## Section\n"));
+        assert!(root_file("# Title\n\nIntro.\n\n**Role:** root\n"));
+        assert!(root_file("---\nname: x\nrole: root\n---\n\n# Title\n"));
+        assert!(root_file(
+            "---\nname: x\ndescription: Root only. Plans.\n---\n\n# Title\n"
+        ));
+        // A marker inside a section marks that section, not the file; code is not a marker.
+        assert!(!root_file("# Title\n\n## Section\n\nRole: root.\n"));
+        assert!(!root_file("# Title\n\n```\nRole: root.\n```\n"));
         let found = sections(
             "# T\n\n## Ceiling\n\nRoot only; leaves skip.\n\n## Scope (root only)\n\nx\n\n## Other\n\nThe root only reads.\n",
         );
@@ -490,6 +590,15 @@ mod tests {
         assert!(separator(&cells("| ------- | :--: |").unwrap()));
         assert!(!separator(&cells("| a | --- |").unwrap()));
         assert!(cells("not a row").is_none());
+        // Escaped pipes and pipes in code spans stay in their cell.
+        assert_eq!(
+            cells(r"| a \| b | `x | y` | ``p ` | q`` | c |").unwrap(),
+            ["a | b", "`x | y`", "``p ` | q``", "c"]
+        );
+        // An unclosed backtick is literal: the pipes after it still split.
+        assert_eq!(cells("| `a | b |").unwrap(), ["`a", "b"]);
+        assert_eq!(cells("| a | |").unwrap(), ["a", ""]);
+        assert_eq!(cells("| a | b").unwrap(), ["a", "b"]);
     }
 
     #[test]
