@@ -13,16 +13,17 @@ use std::time::Duration;
 
 use imperium_engine::ratio::{
     AgentStore, Answer, Batch, DISCARDED, Head, HostConfig, Keys, LastUsage, MAX_SETTING_BYTES,
-    MemoryJournal, ModelEntry, Program, RatioHost, StoreJournal, TurnExtras, TurnInput, UsageSink,
-    compile, run_turn, run_turn_with,
+    MemoryJournal, ModelEntry, Program, RatioHost, StoreJournal, TapeMode, TurnExtras, TurnInput,
+    UsageSink, compile, run_turn, run_turn_with,
 };
-use imperium_models::{ChatClient, ChatFuture, ChatRequest, Completion};
+use imperium_models::{ChatClient, ChatFuture, ChatRequest, Completion, TokenFuture, Tokenizer};
 use ratio::frame::{
     Card, FrameCtx, FrameKind, FrameOrigin, Ledgers, Location, Mode, Prices, Scope,
 };
 use ratio::host::{
-    DeniedBy, EffectCtx, EffectKey, Finish, Host, HostError, MAX_STREAM_BYTES, MAX_STREAM_DELTAS,
-    ModelRef, ModelRequest, OpFamily, Operation, StreamItem, ToolInvocation,
+    CountMethod, Countable, DeniedBy, EffectCtx, EffectKey, Finish, Host, HostError,
+    MAX_STREAM_BYTES, MAX_STREAM_DELTAS, ModelRef, ModelRequest, OpFamily, Operation, StreamItem,
+    ToolInvocation,
 };
 use ratio::host_tests::{Calls, Fixture};
 use ratio::interp::prompt::{Message, Part, Rendered, Role};
@@ -120,6 +121,8 @@ fn local_card() -> Card {
         window: Some(32_768),
         prices: None,
         local: true,
+        structured: ratio::host::Structured::None,
+        logprobs: false,
     }
 }
 
@@ -214,6 +217,7 @@ fn op(builtin: &str, args: Vec<(&str, Value)>) -> Operation {
         builtin: Arc::from(builtin),
         args: args.into_iter().map(|(n, v)| (Arc::from(n), v)).collect(),
         secret: false,
+        rendered: Vec::new(),
     }
 }
 
@@ -866,6 +870,7 @@ fn request(model: &str) -> ModelRequest {
         logprobs: false,
         raw: false,
         secret: false,
+        require_schema: false,
     }
 }
 
@@ -1074,6 +1079,8 @@ fn a_hosted_model_without_a_price_is_refused_under_a_cost_cap() {
         window: Some(32_768),
         prices: None,
         local: false,
+        structured: ratio::host::Structured::None,
+        logprobs: false,
     };
     let (client, seen) = scripted(|_| "yes".to_owned());
     let host = host_with(
@@ -1498,4 +1505,140 @@ fn the_store_journal_restores_what_it_held_and_nothing_once_tampered() {
     )
     .unwrap();
     assert_eq!(notice.as_deref(), Some(DISCARDED));
+}
+
+// ---- token counts and tapes (Ratio v0.6.0, HOST_API 4) ----
+
+/// A model endpoint with a tokenizer that counts words.
+struct Counting;
+
+impl std::fmt::Debug for Counting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Counting")
+    }
+}
+
+impl ChatClient for Counting {
+    fn stream<'a>(
+        &'a self,
+        _request: ChatRequest<'a>,
+        _on_text: &'a mut (dyn FnMut(&str) + Send),
+    ) -> ChatFuture<'a> {
+        Box::pin(async { Ok(Completion::default()) })
+    }
+
+    fn tokenizer(&self) -> Option<&dyn Tokenizer> {
+        Some(self)
+    }
+}
+
+impl Tokenizer for Counting {
+    fn server(&self) -> &str {
+        "counting"
+    }
+
+    fn count_tokens<'a>(&'a self, text: &'a str) -> TokenFuture<'a, u64> {
+        Box::pin(async move { Ok(text.split_whitespace().count() as u64) })
+    }
+
+    fn template_tokens<'a>(
+        &'a self,
+        _messages: &'a serde_json::Value,
+        _tools: &'a [serde_json::Value],
+    ) -> TokenFuture<'a, u64> {
+        Box::pin(async { Ok(0) })
+    }
+
+    fn context_window(&self) -> TokenFuture<'_, Option<u64>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+fn counted(rt: &tokio::runtime::Runtime, model: &str, what: Countable) -> ratio::host::TokenCount {
+    let scope = session_scope();
+    let host = host_with(
+        rt,
+        scope.clone(),
+        vec![
+            entry("probe", Arc::new(Counting), Location::Local, local_card()),
+            entry("other", Arc::new(Counting), Location::Local, local_card()),
+        ],
+    );
+    ratio::block_on(host.count_tokens(root_frame(&scope), None, ModelRef(Arc::from(model)), what))
+        .expect("a count")
+}
+
+fn text(t: &str) -> Countable {
+    Countable::Text(ratio::host::Labelled::new(t.to_owned(), Labels::NONE))
+}
+
+#[test]
+fn text_for_the_frames_own_model_is_counted_exactly() {
+    let rt = runtime();
+    let count = counted(&rt, "probe", text("one two three"));
+    assert_eq!((count.tokens, count.method), (3, CountMethod::Exact));
+}
+
+#[test]
+fn a_rendered_request_is_only_ever_estimated() {
+    let rt = runtime();
+    let rendered = Countable::Rendered(Arc::new(Rendered {
+        system: vec![Part {
+            section: "system",
+            text: "one two three".to_owned(),
+            trusted: true,
+            labels: Labels::NONE,
+        }],
+        messages: Vec::new(),
+    }));
+    let count = counted(&rt, "probe", rendered);
+    assert_eq!(count.method, CountMethod::Estimated);
+}
+
+#[test]
+fn a_count_for_another_model_is_only_an_estimate() {
+    let rt = runtime();
+    let count = counted(&rt, "other", text("one two three"));
+    assert_eq!(count.method, CountMethod::Estimated);
+    let unknown = counted(&rt, "nobody", text("one two three"));
+    assert_eq!(unknown.method, CountMethod::Estimated);
+}
+
+/// Ratio v0.6.0 reads tape version 6 only: a version 3 tape is refused, with the versions named.
+#[test]
+fn a_tape_of_an_older_version_is_refused() {
+    let rt = runtime();
+    let host = host_with(
+        &rt,
+        session_scope(),
+        vec![entry(
+            "probe",
+            Arc::new(Counting),
+            Location::Local,
+            local_card(),
+        )],
+    );
+    let input = TurnInput {
+        message: "Is it on?".to_owned(),
+        index: 0,
+        resumed: false,
+    };
+    let old = r#"{"tape":3,"ratio":"0.5.2","ir":2,"mode":"default","headless":true}"#;
+    let refused = ratio::block_on(run_turn_with(
+        &host,
+        &probe("probe", PROBE),
+        &input,
+        Limits::default(),
+        CancelToken::new(),
+        TurnExtras {
+            store: None,
+            tape: Some(TapeMode::Replay {
+                tape: old.to_owned(),
+                key: Keys::derive(&[7; 32]).tape(),
+            }),
+        },
+    ))
+    .expect_err("the old tape is refused");
+    assert!(refused.contains("the tape was refused"), "{refused}");
+    assert!(refused.contains("reads version 6"), "{refused}");
 }

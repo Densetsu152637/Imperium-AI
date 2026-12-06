@@ -9,7 +9,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use ratio::frame::{Card, Location, Scope};
+use ratio::frame::{Card, Location, Scope, Structured};
 use ratio::host::{Host, ModelCard};
 use ratio::{CancelToken, Labels, Limits, Outcome};
 
@@ -69,7 +69,14 @@ pub fn run(func: &str, replies: &[&str]) -> Ran {
         host.card(ModelCard {
             name: Arc::from(name),
             location: Location::Local,
-            card: Card { max_output: Some(4000), window: Some(32768), prices: None, local: true },
+            card: Card {
+                max_output: Some(4000),
+                window: Some(32768),
+                prices: None,
+                local: true,
+                structured: Structured::None,
+                logprobs: false,
+            },
         });
     }
     // Engine reads and effects besides model calls, answered as often as asked. No tools, and a

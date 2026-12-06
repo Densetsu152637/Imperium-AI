@@ -45,7 +45,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54dae3d1d7b8956f3506c4e999a74e77f932a59153ccf38ab8cf96db74bb9dc0"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -1663,7 +1662,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2526,7 +2525,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.61.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -4129,7 +4128,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5165,7 +5164,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5310,8 +5309,8 @@ checksum = "a611d15b50743feb4c76b7d03edcb0e64f399c26961e4efe6975bc398be6aa3d"
 
 [[package]]
 name = "ratio-check"
-version = "0.5.2"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.5.2#3b4f03322777cb8004723233bb5d916657afdc85"
+version = "0.6.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.6.0#739738f45422291da888d4b85afc8b3a19a6374f"
 dependencies = [
  "ratio-names",
  "ratio-syntax",
@@ -5319,8 +5318,8 @@ dependencies = [
 
 [[package]]
 name = "ratio-eval"
-version = "0.5.2"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.5.2#3b4f03322777cb8004723233bb5d916657afdc85"
+version = "0.6.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.6.0#739738f45422291da888d4b85afc8b3a19a6374f"
 dependencies = [
  "ratio-check",
  "ratio-ir",
@@ -5328,8 +5327,8 @@ dependencies = [
 
 [[package]]
 name = "ratio-ir"
-version = "0.5.2"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.5.2#3b4f03322777cb8004723233bb5d916657afdc85"
+version = "0.6.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.6.0#739738f45422291da888d4b85afc8b3a19a6374f"
 dependencies = [
  "ratio-check",
  "ratio-names",
@@ -5338,8 +5337,8 @@ dependencies = [
 
 [[package]]
 name = "ratio-lang"
-version = "0.5.2"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.5.2#3b4f03322777cb8004723233bb5d916657afdc85"
+version = "0.6.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.6.0#739738f45422291da888d4b85afc8b3a19a6374f"
 dependencies = [
  "ratio-check",
  "ratio-eval",
@@ -5350,16 +5349,16 @@ dependencies = [
 
 [[package]]
 name = "ratio-names"
-version = "0.5.2"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.5.2#3b4f03322777cb8004723233bb5d916657afdc85"
+version = "0.6.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.6.0#739738f45422291da888d4b85afc8b3a19a6374f"
 dependencies = [
  "ratio-syntax",
 ]
 
 [[package]]
 name = "ratio-syntax"
-version = "0.5.2"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.5.2#3b4f03322777cb8004723233bb5d916657afdc85"
+version = "0.6.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.6.0#739738f45422291da888d4b85afc8b3a19a6374f"
 
 [[package]]
 name = "raw-window-handle"
@@ -5712,7 +5711,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5770,7 +5769,7 @@ dependencies = [
  "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7019,7 +7018,7 @@ dependencies = [
  "serde_with",
  "swift-rs",
  "thiserror 2.0.21",
- "toml 0.9.12+spec-1.1.0",
+ "toml 1.2.3+spec-1.1.0",
  "url",
  "urlpattern",
  "uuid",
@@ -7055,10 +7054,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8103,7 +8102,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8632,7 +8631,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
