@@ -71,31 +71,26 @@ impl Browser {
         live: LiveGuard,
     ) -> Result<Self, String> {
         let conn = Arc::clone(&host.conn);
-        let context = if isolated {
-            let made = conn
-                .call(LOAD_TIMEOUT, None, "Target.createBrowserContext", json!({}))
-                .await
-                .map_err(|error| format!("could not open a browser context: {error}"))?;
-            let id = made["browserContextId"]
-                .as_str()
-                .filter(|id| tabs::is_target_id(id))
-                .ok_or("the browser made a context without a usable id")?
-                .to_string();
-            // A context of its own refuses downloads on its own account.
-            if let Err(error) = refuse_downloads_in(&conn, Some(&id)).await {
-                conn.fire(
-                    None,
-                    "Target.disposeBrowserContext",
-                    json!({"browserContextId": id}),
-                );
-                return Err(error);
-            }
-            id
-        } else {
-            host.default_context.clone()
-        };
-        // Dropped, and so closed, if the first tab cannot be made.
-        let mut browser = Browser::assemble(host, context, isolated, live);
+        if !isolated {
+            let context = host.default_context.clone();
+            let mut browser = Browser::assemble(host, context, false, live);
+            browser.create_tab().await?;
+            return Ok(browser);
+        }
+        let made = conn
+            .call(LOAD_TIMEOUT, None, "Target.createBrowserContext", json!({}))
+            .await
+            .map_err(|error| format!("could not open a browser context: {error}"))?;
+        let id = made["browserContextId"]
+            .as_str()
+            .filter(|id| tabs::is_target_id(id))
+            .ok_or("the browser made a context without a usable id")?
+            .to_string();
+        // From here the context is the browser's, so it is ended with it however this goes
+        // (an error, or the caller giving up and dropping this future).
+        let mut browser = Browser::assemble(host, id.clone(), true, live);
+        // A context of its own refuses downloads on its own account.
+        refuse_downloads_in(&conn, Some(&id)).await?;
         browser.create_tab().await?;
         Ok(browser)
     }
@@ -128,7 +123,17 @@ impl Browser {
     /// Closes this session's tabs, and its context if it has one of its own; nothing is
     /// awaited. A context that is ended takes its cookies, storage and cache with it.
     pub(crate) fn close_now(&mut self) {
-        if std::mem::replace(&mut self.closed, true) || self.conn.closed() {
+        if std::mem::replace(&mut self.closed, true) {
+            return;
+        }
+        // What this session's tabs started is no one else's to be told.
+        let targets: Vec<&str> = self.tabs.iter().map(|tab| tab.target.as_str()).collect();
+        self.conn.take_downloads(|params| {
+            params["frameId"]
+                .as_str()
+                .is_some_and(|frame| targets.contains(&frame))
+        });
+        if self.conn.closed() {
             return;
         }
         if self.isolated {
@@ -597,13 +602,22 @@ impl Browser {
     async fn collect_downloads(&mut self) -> Vec<PendingDownload> {
         // What the browser sent unasked is read by the connection; give the last of it a moment.
         tokio::time::sleep(DOWNLOAD_POLL).await;
-        let targets: Vec<&str> = self.tabs.iter().map(|tab| tab.target.as_str()).collect();
-        let alone = self.conn.live() <= 1;
+        // The frames that are this session's: its tabs' main frames (a frame's id is its tab's
+        // target id) and, where a download is waiting, the frames inside the active tab. A
+        // download of any other frame is another session's or an ended one's, and is not told.
+        let mut frames: Vec<String> = self.tabs.iter().map(|tab| tab.target.clone()).collect();
+        if self.conn.has_downloads() && !self.session.is_empty() {
+            if let Ok(tree) = self
+                .call_within(REQUEST_TIMEOUT, "Page.getFrameTree", json!({}))
+                .await
+            {
+                frame_ids(&tree["frameTree"], &mut frames);
+            }
+        }
         let taken = self.conn.take_downloads(|params| {
-            alone
-                || params["frameId"]
-                    .as_str()
-                    .is_some_and(|frame| targets.contains(&frame))
+            params["frameId"]
+                .as_str()
+                .is_some_and(|frame| frames.iter().any(|own| own == frame))
         });
         let mut fresh = Vec::new();
         for params in taken {
@@ -830,6 +844,16 @@ impl Browser {
     }
 }
 
+/// The ids of a frame and of every frame inside it, from a `Page.getFrameTree` answer.
+fn frame_ids(tree: &Value, out: &mut Vec<String>) {
+    if let Some(id) = tree["frame"]["id"].as_str() {
+        out.push(id.to_string());
+    }
+    for child in tree["childFrames"].as_array().into_iter().flatten() {
+        frame_ids(child, out);
+    }
+}
+
 /// `url` when it is an http or https URL the browser can open.
 fn http_url(url: &str) -> Result<String, String> {
     let url = url.trim();
@@ -959,7 +983,7 @@ mod tests {
             if command["method"] == "Runtime.evaluate" {
                 Reply::EventThen(
                     json!({"method": "Browser.downloadWillBegin", "params": {
-                        "url": "https://example.com/report.bin",
+                        "frameId": "T0", "url": "https://example.com/report.bin",
                         "suggestedFilename": "report.bin"
                     }}),
                     json!({"result": {"value": "complete"}}),

@@ -246,13 +246,19 @@ holds it). Giving the browser back restores the agent's tools. Screenshots for v
 later work.
 
 **The browser service (implemented, browser stage 1).** The daemon owns one browser service. It
-runs one browser process per profile (the shared profile is `<data>/browser/shared`) and gives
+runs one browser process per profile (the shared profile is `<data>/browser/shared`; a profile that older versions kept straight under `<data>/browser` moves
+there once, sign-ins included) and gives
 every session a browser context of its own inside it: a session's tabs, tab ids and downloads are
 its own, and it never lists, switches to or closes another session's page. All sessions in a
 process speak over its one debugger pipe, each tab a flattened session on it. The `off` mode (no
 setting selects it yet; sessions use the profile's shared cookies for now) gives a session a
 disposable in-memory context that takes its cookies with it when it closes, and the `per_session`
-mode a profile folder and process of its own that end with the session. At most four sessions
+mode a profile folder and process of its own that end with the session: the process, its helpers
+included, is ended and waited for (a process group on Unix, a job object on Windows), and the
+folder is removed after that, when the session is archived or deleted. A start also removes the
+folders no one can be using (a throwaway one left by a daemon that stopped, a per-session one of a
+deleted session). Changing `web.headless` or `web.browser_path` ends the running browsers the
+same way, and they start again under the new settings on their next use. At most four sessions
 share a process and two processes run at once; a session that finds the limit is told so, and a
 session's context closes after ten idle minutes (the next browser tool starts a new one). The
 daemon never leaves a browser behind: dropping the service ends every process. A process is

@@ -482,7 +482,7 @@ pub struct DaemonState {
     /// Each running session's browser, for the user to take over and drive.
     browsers: Mutex<HashMap<String, BrowserSetup>>,
     /// The one browser service: a process per profile, a context per session. Made when the
-    /// first session asks for a browser, and replaced if the settings name another browser.
+    /// first session asks for a browser; new browser settings reconfigure it (its browsers end).
     browser_service: Mutex<Option<Arc<BrowserService>>>,
     /// Test hook: make `session.compare` fail after creating this many branches (0: never).
     compare_fault: std::sync::atomic::AtomicUsize,

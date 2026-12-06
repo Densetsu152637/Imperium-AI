@@ -52,21 +52,58 @@ mod platform {
     use std::path::Path;
     use std::process::Stdio;
 
-    /// The browser's process; dropping it kills it.
-    pub(crate) struct Process(tokio::process::Child);
+    /// The browser's process, the leader of a process group of its own that its helper
+    /// processes share; dropping it kills the group.
+    pub(crate) struct Process {
+        child: tokio::process::Child,
+        pid: u32,
+        /// The leader was waited for, so its id may be another process's by now.
+        reaped: bool,
+    }
 
     impl Process {
         /// How it exited, once it has.
         pub(crate) fn exited(&mut self) -> Option<String> {
-            match self.0.try_wait() {
-                Ok(Some(status)) => Some(status.to_string()),
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    self.reaped = true;
+                    Some(status.to_string())
+                }
                 Ok(None) => None,
                 Err(error) => Some(format!("unknown ({error})")),
             }
         }
 
         pub(crate) fn id(&self) -> Option<u32> {
-            self.0.id()
+            Some(self.pid)
+        }
+
+        /// Kills the whole group, and waits up to `limit` for the leader to be gone, so what
+        /// the browser held (its profile folder) is let go of when this returns.
+        pub(crate) fn kill_and_wait(&mut self, limit: std::time::Duration) {
+            self.kill_group();
+            let deadline = std::time::Instant::now() + limit;
+            while self.exited().is_none() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
+        fn kill_group(&self) {
+            if self.reaped {
+                return;
+            }
+            let Ok(group) = libc::pid_t::try_from(self.pid) else {
+                return;
+            };
+            // SAFETY: a plain signal to the process group this process leads; the leader has
+            // not been waited for, so its id still names it.
+            unsafe { libc::killpg(group, libc::SIGKILL) };
+        }
+    }
+
+    impl Drop for Process {
+        fn drop(&mut self) {
+            self.kill_group();
         }
     }
 
@@ -86,6 +123,7 @@ mod platform {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log))
+            .process_group(0)
             .kill_on_drop(true);
         // SAFETY: the closure runs in the child between fork and exec and makes only
         // async-signal-safe calls (fcntl, dup2, close) on descriptors this function owns, which
@@ -95,7 +133,14 @@ mod platform {
         }
         let child = command.spawn()?;
         drop((reads, writes));
-        Ok(Process(child))
+        let pid = child
+            .id()
+            .ok_or_else(|| std::io::Error::other("the browser has no id"))?;
+        Ok(Process {
+            child,
+            pid,
+            reaped: false,
+        })
     }
 
     /// In the child: the browser's ends at fd 3 (it reads) and fd 4 (it writes). Each is first
@@ -136,19 +181,27 @@ mod platform {
     use windows_sys::Win32::Foundation::{
         DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_OBJECT_0,
     };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
+    };
     use windows_sys::Win32::System::Threading::{
         CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList,
         EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess,
         InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-        PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
-        STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute,
-        WaitForSingleObject,
+        PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, PROCESS_INFORMATION, ResumeThread,
+        STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
+        UpdateProcThreadAttribute, WaitForSingleObject,
     };
 
-    /// The browser's process; dropping it ends it.
+    /// The browser's process, in a job that ends every process in it when it is closed;
+    /// dropping this ends them.
     pub(crate) struct Process {
         handle: OwnedHandle,
         pid: u32,
+        /// `None` where the job could not be made or joined (the browser alone is ended).
+        job: Option<OwnedHandle>,
     }
 
     impl Process {
@@ -170,13 +223,30 @@ mod platform {
         pub(crate) fn id(&self) -> Option<u32> {
             Some(self.pid)
         }
+
+        /// Ends every process of the browser, and waits up to `limit` for the main one to be
+        /// gone, so what the browser held (its profile folder) is let go of when this returns.
+        pub(crate) fn kill_and_wait(&mut self, limit: std::time::Duration) {
+            self.end();
+            let millis = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX);
+            // SAFETY: a process handle this struct owns.
+            unsafe { WaitForSingleObject(self.handle.as_raw_handle(), millis) };
+        }
+
+        fn end(&self) {
+            // SAFETY: handles this struct owns; ending what already exited fails harmlessly.
+            unsafe {
+                if let Some(job) = &self.job {
+                    TerminateJobObject(job.as_raw_handle(), 1);
+                }
+                TerminateProcess(self.handle.as_raw_handle(), 1);
+            }
+        }
     }
 
     impl Drop for Process {
         fn drop(&mut self) {
-            // SAFETY: a process handle this struct owns; ending one that already exited fails
-            // harmlessly.
-            unsafe { TerminateProcess(self.handle.as_raw_handle(), 1) };
+            self.end();
         }
     }
 
@@ -224,6 +294,10 @@ mod platform {
                 OwnedHandle::from_raw_handle(info.hThread),
             )
         };
+        // In its job before it runs, so nothing it starts escapes the job.
+        let job = join_job(&process);
+        // SAFETY: the thread handle was just returned to us; it starts the suspended browser.
+        unsafe { ResumeThread(thread.as_raw_handle()) };
         drop(thread);
         // The child holds its own copies now; ending the holder closes its copies, and the
         // daemon closes its own.
@@ -232,7 +306,40 @@ mod platform {
         Ok(Process {
             handle: process,
             pid: info.dwProcessId,
+            job,
         })
+    }
+
+    /// A job that ends all its processes when its handle closes, with `process` in it; `None`
+    /// (with a warning) where that cannot be done.
+    fn join_job(process: &OwnedHandle) -> Option<OwnedHandle> {
+        // SAFETY: a new unnamed job; the handle is owned from here on.
+        let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        if raw.is_null() {
+            tracing::warn!("could not make a job for the browser");
+            return None;
+        }
+        // SAFETY: just returned to us.
+        let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `limits` is a valid structure of the size given, for the class named.
+        let limited = unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of_val(&limits) as u32,
+            )
+        };
+        // SAFETY: both handles are open and owned here.
+        let assigned =
+            unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) };
+        if limited == 0 || assigned == 0 {
+            tracing::warn!("could not put the browser in a job");
+            return None;
+        }
+        Some(job)
     }
 
     /// The browser's stand-in parent: the browser's program, created suspended (it never runs)
@@ -387,7 +494,7 @@ mod platform {
                     ptr::null(),
                     ptr::null(),
                     1,
-                    EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
+                    EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
                     ptr::null(),
                     ptr::null(),
                     (&raw const startup).cast(),

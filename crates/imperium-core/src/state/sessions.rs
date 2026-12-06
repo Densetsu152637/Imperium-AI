@@ -326,6 +326,8 @@ impl DaemonState {
             );
         }
         self.forget_session(id);
+        // A browser profile of its own goes with it.
+        self.forget_browser(id, true);
         // A pull request it had turned auto-merge on for is not watched any more: off.
         self.pr_monitor().forget(self, id);
         self.forget_eval(id);
@@ -726,7 +728,7 @@ impl DaemonState {
             .lock()
             .expect("session map lock is never poisoned by a panic while held")
             .remove(id);
-        self.forget_browser(id);
+        self.forget_browser(id, false);
         // Its background commands end with it, even while something still holds the session.
         if let Some(session) = removed {
             session.stop_processes();
@@ -880,31 +882,33 @@ impl DaemonState {
     }
 
     /// Lets go of a session's browser handle and closes its browser, so the browser ends with
-    /// the session. A profile of the session's own (a mode no setting selects yet) stays on
-    /// disk: the session's journal does too.
-    pub(crate) fn forget_browser(&self, id: &str) {
-        let setup = self
-            .browsers
+    /// the session. With `delete_profile` (the session was archived or deleted), a profile
+    /// folder of the session's own goes too; otherwise it stays for when the session resumes.
+    pub(crate) fn forget_browser(&self, id: &str, delete_profile: bool) {
+        self.browsers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(id);
-        if let Some(setup) = setup {
-            setup.service.end_session(id, false);
+        let service = self
+            .browser_service
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(service) = service {
+            service.end_session(id, delete_profile);
         }
     }
 
-    /// The browser service for `program`: the daemon's one, made first if there is none, or
-    /// replaced when the settings now name another program or window mode (the sessions of the
-    /// old one keep it until they end).
+    /// The browser service for `program`: the daemon's one, made first if there is none.
     pub(crate) fn browser_service(&self, program: PathBuf, headless: bool) -> Arc<BrowserService> {
         let mut slot = self
             .browser_service
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(service) = slot
-            .as_ref()
-            .filter(|service| service.program() == program && service.headless() == headless)
-        {
+        if let Some(service) = slot.as_ref() {
+            // New settings end the browsers that run under the old ones (they start again on
+            // their next use), so no process is left holding the profile.
+            service.reconfigure(program, headless);
             return Arc::clone(service);
         }
         let service = BrowserService::new(BrowserConfig::new(
@@ -912,6 +916,9 @@ impl DaemonState {
             self.paths.browser_profile_dir(),
             headless,
         ));
+        // A per-session profile of a session that has gone, and a throwaway one left by a
+        // daemon that stopped, are removed.
+        service.remove_orphans(&|id| self.journal_path(id).exists());
         *slot = Some(Arc::clone(&service));
         service
     }

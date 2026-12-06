@@ -125,11 +125,26 @@ impl Drop for ProcessHost {
     fn drop(&mut self) {
         self.kill();
         if self.remove_profile {
-            // The browser may still be letting go of its files; what is left is under the data
-            // folder, which the daemon cleans out on its own.
-            let _ = std::fs::remove_dir_all(&self.profile_dir);
+            remove_profile_dir(&self.profile_dir);
         }
     }
+}
+
+/// The longest ending a browser waits for it to be gone.
+const KILL_WAIT: Duration = Duration::from_secs(5);
+
+/// Removes a profile folder whose browser has been ended and waited for, so nothing writes into
+/// it any more. A few tries remain only as a fallback, for a file the operating system has not
+/// yet let go of; a folder that stays is left for the next start's sweep. Never call it for a
+/// folder a live browser uses.
+pub(crate) fn remove_profile_dir(folder: &Path) {
+    for _ in 0..20 {
+        if std::fs::remove_dir_all(folder).is_ok() || !folder.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    tracing::warn!(folder = %folder.display(), "could not remove a browser profile");
 }
 
 impl ProcessHost {
@@ -197,14 +212,16 @@ impl ProcessHost {
         }
     }
 
-    /// Ends the browser process now.
+    /// Ends the browser process, and its helpers, and waits until it is gone.
     pub(crate) fn kill(&self) {
         let process = self
             .process
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        drop(process);
+        if let Some(mut process) = process {
+            process.kill_and_wait(KILL_WAIT);
+        }
     }
 
     /// The browser's process id.

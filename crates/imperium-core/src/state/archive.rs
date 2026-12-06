@@ -285,7 +285,8 @@ impl DaemonState {
         // After the session left the map: a terminal still starting then sees it gone (see
         // `open_terminal`).
         self.end_session_terminals(id);
-        self.forget_browser(id);
+        // An archived session is over for good as far as its own browser profile goes.
+        self.forget_browser(id, true);
         self.pr_monitor().forget(self, id);
         self.placements
             .lock()

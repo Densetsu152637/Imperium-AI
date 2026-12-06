@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -22,6 +22,9 @@ use crate::cdp::{Pipe, PipeSender};
 /// Downloads the browser reported and nobody has taken yet; the oldest go first when a page
 /// floods the connection with them.
 const DOWNLOAD_EVENTS: usize = 200;
+/// How long a download nobody claimed is kept: a frame's download whose session ended has no
+/// owner, and is let go of rather than handed to another session.
+const DOWNLOAD_TTL: Duration = Duration::from_secs(60);
 
 /// What a call's answer is: the result, or why there is none.
 type Answer = Result<Value, String>;
@@ -38,7 +41,7 @@ struct Waiter {
 struct Shared {
     pending: Mutex<HashMap<u64, Waiter>>,
     /// `Browser.downloadWillBegin` events, oldest first.
-    downloads: Mutex<Vec<Value>>,
+    downloads: Mutex<Vec<(Instant, Value)>>,
     /// The browser closed the pipe: nothing it is asked is answered any more, and it can no
     /// longer be held to refusing downloads.
     closed: AtomicBool,
@@ -176,11 +179,17 @@ impl Conn {
     /// stay for the session they belong to.
     pub(crate) fn take_downloads(&self, mine: impl Fn(&Value) -> bool) -> Vec<Value> {
         let mut downloads = locked(&self.shared.downloads);
-        let (taken, kept): (Vec<Value>, Vec<Value>) = std::mem::take(&mut *downloads)
+        downloads.retain(|(at, _)| at.elapsed() < DOWNLOAD_TTL);
+        let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *downloads)
             .into_iter()
-            .partition(|params| mine(params));
+            .partition(|(_, params)| mine(params));
         *downloads = kept;
-        taken
+        taken.into_iter().map(|(_, params)| params).collect()
+    }
+
+    /// Whether any refused download waits to be claimed.
+    pub(crate) fn has_downloads(&self) -> bool {
+        !locked(&self.shared.downloads).is_empty()
     }
 }
 
@@ -226,7 +235,7 @@ async fn read_loop(mut pipe: Pipe, shared: Arc<Shared>, mut stopped: oneshot::Re
             }
         } else if value["method"] == "Browser.downloadWillBegin" {
             let mut downloads = locked(&shared.downloads);
-            downloads.push(value["params"].clone());
+            downloads.push((Instant::now(), value["params"].clone()));
             if downloads.len() > DOWNLOAD_EVENTS {
                 downloads.remove(0);
             }

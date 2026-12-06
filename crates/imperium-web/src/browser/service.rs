@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
-use super::host::{DirectLauncher, Launcher, ProcessHost};
+use super::host::{DirectLauncher, Launcher, ProcessHost, remove_profile_dir};
 use super::session::Browser;
-use super::tools::BrowserSetup;
+use super::tools::{BrowserSetup, Takeover};
 
 /// Where a session's cookies and sign-ins live.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -92,10 +92,14 @@ struct Entry {
 struct Slot {
     session: String,
     instance: Weak<tokio::sync::Mutex<Option<Browser>>>,
+    /// A browser the user has taken over is in use, whatever its clock says.
+    takeover: Weak<Takeover>,
 }
 
 struct Inner {
     config: BrowserConfig,
+    /// The program and window mode in force: `config`'s, until the settings change them.
+    settings: Mutex<(PathBuf, bool)>,
     hosts: Mutex<Vec<Entry>>,
     /// Starting a process or choosing one happens one session at a time, so two sessions never
     /// both start the process one of them could use, and the bounds hold.
@@ -125,7 +129,7 @@ pub struct BrowserService {
 impl std::fmt::Debug for BrowserService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BrowserService")
-            .field("program", &self.inner.config.program)
+            .field("program", &self.program())
             .finish_non_exhaustive()
     }
 }
@@ -134,7 +138,9 @@ impl BrowserService {
     /// A service with nothing running yet. Inside a Tokio runtime it also closes the contexts
     /// of sessions idle for [`Bounds::idle_close`].
     pub fn new(config: BrowserConfig) -> Arc<Self> {
+        migrate_legacy_profile(&config.root);
         let inner = Arc::new(Inner {
+            settings: Mutex::new((config.program.clone(), config.headless)),
             config,
             hosts: Mutex::new(Vec::new()),
             launching: tokio::sync::Mutex::new(()),
@@ -157,12 +163,83 @@ impl BrowserService {
     }
 
     /// The browser program this service starts.
-    pub fn program(&self) -> &std::path::Path {
-        &self.inner.config.program
+    pub fn program(&self) -> PathBuf {
+        locked(&self.inner.settings).0.clone()
     }
 
     pub fn headless(&self) -> bool {
-        self.inner.config.headless
+        locked(&self.inner.settings).1
+    }
+
+    /// The settings now name this program and window mode. When they differ from the ones in
+    /// force, every browser is ended and waited for (a process still holding the profile would
+    /// block the next one), and each session's browser starts again, under the new settings, on
+    /// its next use. True when anything changed.
+    pub fn reconfigure(&self, program: PathBuf, headless: bool) -> bool {
+        {
+            let mut settings = locked(&self.inner.settings);
+            if settings.0 == program && settings.1 == headless {
+                return false;
+            }
+            *settings = (program, headless);
+        }
+        self.shutdown();
+        true
+    }
+
+    /// Closes every session's browser and ends every browser process, waiting for each to be
+    /// gone. The service starts browsers again on the next `open`.
+    pub fn shutdown(&self) {
+        // One at a time with placing a session, so none is placed on a process being ended.
+        let _placing = self.inner.launching.try_lock().ok();
+        let instances: Vec<_> = locked(&self.inner.slots)
+            .iter()
+            .filter_map(|slot| slot.instance.upgrade())
+            .collect();
+        for instance in instances {
+            // A call in flight holds the browser; its next call finds the process gone and
+            // starts a new one.
+            if let Ok(mut guard) = instance.try_lock()
+                && let Some(mut browser) = guard.take()
+            {
+                browser.close_now();
+            }
+        }
+        for entry in std::mem::take(&mut *locked(&self.inner.hosts)) {
+            entry.host.kill();
+            if matches!(entry.key, HostKey::Overflow(_)) {
+                remove_profile_dir(entry.host.profile_dir());
+            }
+        }
+    }
+
+    /// Removes the profile folders nobody can be using: a throwaway one left by a daemon that
+    /// stopped, and a per-session one for a session `exists` says is gone.
+    pub fn remove_orphans(&self, exists: &dyn Fn(&str) -> bool) {
+        let root = &self.inner.config.root;
+        let running: Vec<PathBuf> = locked(&self.inner.hosts)
+            .iter()
+            .map(|entry| entry.host.profile_dir().to_path_buf())
+            .collect();
+        let mut stale: Vec<PathBuf> = Vec::new();
+        for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("off-") && entry.path().is_dir() {
+                stale.push(entry.path());
+            }
+        }
+        let sessions = root.join("sessions");
+        for entry in std::fs::read_dir(&sessions).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.path().is_dir() && !exists(&name) {
+                stale.push(entry.path());
+            }
+        }
+        for folder in stale {
+            if !running.contains(&folder) {
+                remove_profile_dir(&folder);
+            }
+        }
     }
 
     /// A session's handle to the service; its browser starts on first use.
@@ -173,6 +250,7 @@ impl BrowserService {
         slots.push(Slot {
             session: session_id.to_string(),
             instance: Arc::downgrade(&setup.instance),
+            takeover: Arc::downgrade(&setup.takeover),
         });
         setup
     }
@@ -214,14 +292,22 @@ impl BrowserService {
             *hosts = kept;
             gone
         };
+        // The process, helpers included, is gone when `kill` returns, so nothing refills the
+        // folder: it is removed here, never by something that outlives this call.
         for entry in removed {
             entry.host.kill();
-            if delete_profile {
-                // The process ends after it is told to, and its helpers keep writing into the
-                // folder until they do, so the folder goes when nothing is left to refill it.
-                let folder = entry.host.profile_dir().to_path_buf();
-                std::thread::spawn(move || remove_when_unused(&folder));
-            }
+        }
+        // Not while a session is being placed (it may be this one starting again), and not if a
+        // process of that profile is running again: its folder is then in use.
+        if delete_profile
+            && valid_session_id(session_id)
+            && self.inner.launching.try_lock().is_ok_and(|_placing| {
+                !locked(&self.inner.hosts)
+                    .iter()
+                    .any(|entry| entry.key == own)
+            })
+        {
+            remove_profile_dir(&self.inner.profile_dir(&own));
         }
     }
 
@@ -241,16 +327,38 @@ impl BrowserService {
     }
 }
 
-/// Removes `folder`, trying again for up to 20 s while a browser that was just ended still has
-/// files in it open or is still writing.
-fn remove_when_unused(folder: &std::path::Path) {
-    for _ in 0..200 {
-        if std::fs::remove_dir_all(folder).is_ok() || !folder.exists() {
+/// Whether `id` can be a folder's name under the profiles folder: letters, digits, `-` and `_`.
+fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Before the service, the one profile lived straight under `root`. If it is there and the
+/// shared profile is not, everything in `root` that is not another profile moves into
+/// `root/shared`, so the sign-ins it holds are kept.
+fn migrate_legacy_profile(root: &std::path::Path) {
+    let shared = root.join("shared");
+    if shared.exists() || !(root.join("Local State").exists() || root.join("Default").exists()) {
+        return;
+    }
+    if let Err(error) = std::fs::create_dir_all(&shared) {
+        tracing::warn!(%error, "could not make the shared browser profile's folder");
+        return;
+    }
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        if text == "shared" || text == "sessions" || text.starts_with("off-") {
+            continue;
+        }
+        if let Err(error) = std::fs::rename(entry.path(), shared.join(&name)) {
+            tracing::warn!(%error, file = %text, "could not move a file into the shared browser profile");
             return;
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
-    tracing::warn!(folder = %folder.display(), "could not remove a session's browser profile");
 }
 
 impl Inner {
@@ -314,12 +422,7 @@ impl Inner {
         }
         let key = match mode {
             ProfileMode::PerSession => {
-                if session_id.is_empty()
-                    || session_id.len() > 128
-                    || !session_id
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                {
+                if !valid_session_id(session_id) {
                     return Err("this session's id cannot name a browser profile".into());
                 }
                 HostKey::Session(session_id.to_string())
@@ -333,11 +436,12 @@ impl Inner {
             _ => HostKey::Shared,
         };
         let dir = self.profile_dir(&key);
+        let (program, headless) = locked(&self.settings).clone();
         let host = ProcessHost::start(
             self.config.launcher.as_ref(),
-            &self.config.program,
+            &program,
             &dir,
-            self.config.headless,
+            headless,
             matches!(key, HostKey::Overflow(_)),
         )
         .await?;
@@ -358,6 +462,13 @@ impl Inner {
             slots.retain(|slot| slot.instance.strong_count() > 0);
             slots
                 .iter()
+                // A browser the user has taken over is in use, whatever its clock says.
+                .filter(|slot| {
+                    !slot
+                        .takeover
+                        .upgrade()
+                        .is_some_and(|takeover| takeover.user_driving())
+                })
                 .filter_map(|slot| slot.instance.upgrade())
                 .collect()
         };
@@ -408,6 +519,29 @@ mod tests {
             )
             .route("/b", page("Page B", "second"))
             .route("/c", page("Page C", "popup"))
+            .route(
+                "/frame",
+                page("Frame", r#"<iframe src="/file.bin"></iframe>"#),
+            )
+            .route(
+                "/link",
+                page(
+                    "Link",
+                    r#"<a id="dl" href="/file.bin" download="report.bin">get</a>"#,
+                ),
+            )
+            .route(
+                "/file.bin",
+                get(|| async {
+                    (
+                        [
+                            ("content-type", "application/octet-stream"),
+                            ("content-disposition", "attachment; filename=\"report.bin\""),
+                        ],
+                        vec![1u8; 64],
+                    )
+                }),
+            )
             .route(
                 "/set",
                 get(|| async {
@@ -669,7 +803,12 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1800)).await;
         service.close_idle();
         assert!(held.is_some());
+        // A user driving it keeps it open however long it has been idle.
+        setup.takeover.set_user(true);
         drop(held);
+        service.close_idle();
+        assert!(setup.instance.lock().await.is_some());
+        setup.takeover.set_user(false);
         // The service's own sweep closes it; the next tool call would start a new one.
         for _ in 0..50 {
             if setup.instance.lock().await.is_none() {
@@ -698,15 +837,18 @@ mod tests {
         let folder = root.path().join("sessions").join("mine");
         assert!(folder.is_dir());
         drop((mine, theirs));
+        // Ending the session ends its browser and waits for it, so the folder is gone when the
+        // call returns: nothing is left to refill it.
         service.end_session("mine", true);
         assert_eq!(service.process_ids().len(), 1);
-        for _ in 0..250 {
-            if !folder.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
         assert!(!folder.exists(), "the folder ends with the session");
+        // The folder goes whether or not a process of it was running.
+        std::fs::create_dir_all(root.path().join("sessions").join("gone")).unwrap();
+        service.end_session("gone", true);
+        assert!(!root.path().join("sessions").join("gone").exists());
+        // Ending without deleting keeps it, for the session's resume.
+        service.end_session("theirs", false);
+        assert!(root.path().join("sessions").join("theirs").is_dir());
         assert!(root.path().join("sessions").join("theirs").is_dir());
     }
 
@@ -734,5 +876,128 @@ mod tests {
         }
         assert!(gone, "the browser process {} is still running", pids[0]);
         drop(browser);
+    }
+
+    #[test]
+    fn a_profile_straight_under_the_folder_moves_into_the_shared_one() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        std::fs::create_dir_all(path.join("Default")).unwrap();
+        std::fs::write(path.join("Default").join("Cookies"), "c").unwrap();
+        std::fs::write(path.join("Local State"), "s").unwrap();
+        std::fs::create_dir_all(path.join("sessions").join("one")).unwrap();
+        std::fs::create_dir_all(path.join("off-1")).unwrap();
+        migrate_legacy_profile(path);
+        assert_eq!(
+            std::fs::read_to_string(path.join("shared").join("Default").join("Cookies")).unwrap(),
+            "c"
+        );
+        assert!(path.join("shared").join("Local State").is_file());
+        assert!(!path.join("Default").exists() && !path.join("Local State").exists());
+        // The other profiles stay where they are.
+        assert!(path.join("sessions").join("one").is_dir() && path.join("off-1").is_dir());
+        // Once the shared profile exists nothing moves again.
+        std::fs::write(path.join("Local State"), "new").unwrap();
+        migrate_legacy_profile(path);
+        assert!(path.join("Local State").is_file());
+        // A folder that never held a profile gets none made.
+        let empty = tempfile::tempdir().unwrap();
+        migrate_legacy_profile(empty.path());
+        assert!(!empty.path().join("shared").exists());
+    }
+
+    #[test]
+    fn profiles_nobody_can_be_using_are_removed_at_start() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        for folder in ["sessions/alive", "sessions/ended", "off-3", "shared"] {
+            std::fs::create_dir_all(path.join(folder)).unwrap();
+        }
+        let service = service(PathBuf::from("chrome"), path, Bounds::default());
+        service.remove_orphans(&|id| id == "alive");
+        assert!(path.join("sessions").join("alive").is_dir());
+        assert!(!path.join("sessions").join("ended").exists());
+        assert!(!path.join("off-3").exists());
+        assert!(path.join("shared").is_dir());
+    }
+
+    #[tokio::test]
+    async fn new_settings_replace_the_programs_in_force_and_a_bogus_one_is_reported() {
+        let root = tempfile::tempdir().unwrap();
+        let service = service(PathBuf::from("a-browser"), root.path(), Bounds::default());
+        assert!(!service.reconfigure(PathBuf::from("a-browser"), true));
+        assert!(service.reconfigure(PathBuf::from("another"), true));
+        assert_eq!(service.program(), PathBuf::from("another"));
+        assert!(service.reconfigure(PathBuf::from("another"), false));
+        assert!(!service.headless());
+        let error = service.open(ProfileMode::Shared, "s").await.unwrap_err();
+        assert!(error.contains("another"), "{error}");
+    }
+
+    /// Runs where Chrome, Chromium, or Edge is installed; skipped elsewhere.
+    #[tokio::test]
+    async fn shutting_the_service_down_ends_its_browsers_so_the_profile_can_be_used_again() {
+        let Some(program) = browser_for_tests() else {
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let service = service(program, root.path(), Bounds::default());
+        let setup = service.session("s", ProfileMode::Shared);
+        let browser = service.open(ProfileMode::Shared, "s").await.unwrap();
+        let first = service.process_ids();
+        assert_eq!(first.len(), 1);
+        *setup.instance.lock().await = Some(browser);
+        service.shutdown();
+        // Gone when `shutdown` returns, not some time after.
+        assert!(
+            !process_exists(first[0]),
+            "the browser outlived the shutdown"
+        );
+        assert!(service.process_ids().is_empty());
+        assert!(setup.instance.lock().await.is_none());
+        // The same profile starts again: a process still holding it would have blocked this.
+        let mut again = service.open(ProfileMode::Shared, "s").await.unwrap();
+        let base = site().await;
+        assert!(
+            again
+                .open(&format!("{base}/a"), false)
+                .await
+                .unwrap()
+                .starts_with("Page A")
+        );
+        assert_ne!(service.process_ids(), first);
+    }
+
+    /// Runs where Chrome, Chromium, or Edge is installed; skipped elsewhere.
+    #[tokio::test]
+    async fn a_download_is_told_to_the_session_it_belongs_to_and_to_no_other() {
+        let Some(program) = browser_for_tests() else {
+            return;
+        };
+        let base = site().await;
+        let root = tempfile::tempdir().unwrap();
+        let service = service(program, root.path(), Bounds::default());
+        let mut a = service.open(ProfileMode::Shared, "a").await.unwrap();
+        let mut b = service.open(ProfileMode::Shared, "b").await.unwrap();
+        a.open(&format!("{base}/a"), false).await.unwrap();
+        // A frame inside B's page downloads a file, and then B ends.
+        b.open(&format!("{base}/frame"), false).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(a.notices().await.is_empty(), "A was told of B's download");
+        drop(b);
+        assert!(
+            a.notices().await.is_empty(),
+            "A was told of an ended session's"
+        );
+        // Positive control: a download A's own page starts is A's.
+        a.open(&format!("{base}/link"), false).await.unwrap();
+        a.click("#dl").await.unwrap();
+        let notices = a.notices().await;
+        assert!(
+            notices
+                .iter()
+                .any(|line| line.contains("refused it") && line.contains("/file.bin")),
+            "{notices:?}"
+        );
     }
 }
