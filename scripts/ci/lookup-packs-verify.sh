@@ -65,6 +65,8 @@ expect() {
     wordnet) echo "bank|wordnet:3.1:bank#0" ;;
     rust-std) printf '%s\n' "Vec::push|:Vec%3A%3Apush#0" "str::split|:str%3A%3Asplit#0" ;;
     python-docs) echo "os.path.join|:os.path.join#0" ;;
+    wiktionary-en) echo "ephemeral|wiktionary-en:" ;;
+    mdn) echo "Array.prototype.push|:Array.prototype.push#0" ;;
   esac
 }
 
