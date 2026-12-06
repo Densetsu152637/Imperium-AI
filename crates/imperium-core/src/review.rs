@@ -640,18 +640,24 @@ pub(crate) fn permitted(state: &DaemonState, session_id: &str, tool: &str) -> Re
 /// Keys in a repository's own config that make `git add`, `git commit`, or a checkout run a
 /// program (lower case, as git compares them). Hooks and fsmonitor are not among them: every
 /// daemon git call turns those off itself.
-pub(crate) const COMMIT_REFUSED: &str =
-    r"^(filter\..+\.(clean|smudge|process)|gpg\..*program|gpg\.ssh\.defaultkeycommand)$";
+///
+/// A conditional include (`includeIf.<condition>.path`, any condition) is refused too: git
+/// started in another folder or on another branch (the checkout `worktree add` runs in the new
+/// worktree) reads config that a listing here does not see, so what it names cannot be checked
+/// or neutralised in advance. Telling the harmless ones apart would mean resolving the included
+/// file's path as git does (relative to the including file, `~`, `%(prefix)`), and a mistake
+/// there runs a program; repositories rarely set these in their own config.
+pub(crate) const COMMIT_REFUSED: &str = r"^(filter\..+\.(clean|smudge|process)|gpg\..*program|gpg\.ssh\.defaultkeycommand|includeif\..+)$";
 
 /// Keys that also make `git push` or `gh` run a program, reach a transport, or answer for
 /// credentials: the commit keys plus these.
-pub(crate) const PUSH_REFUSED: &str = r"^(filter\..+\.(clean|smudge|process)|gpg\..*program|gpg\.ssh\.defaultkeycommand|core\.(hookspath|sshcommand|gitproxy|askpass|fsmonitor|alternaterefscommand)|credential\..*|remote\..+\.(receivepack|uploadpack|vcs|proxy|proxyauthmethod)|url\..+\.(insteadof|pushinsteadof)|protocol\..*|http\..*)$";
+pub(crate) const PUSH_REFUSED: &str = r"^(filter\..+\.(clean|smudge|process)|gpg\..*program|gpg\.ssh\.defaultkeycommand|core\.(hookspath|sshcommand|gitproxy|askpass|fsmonitor|alternaterefscommand)|credential\..*|remote\..+\.(receivepack|uploadpack|vcs|proxy|proxyauthmethod)|url\..+\.(insteadof|pushinsteadof)|protocol\..*|http\..*|includeif\..+)$";
 
 /// Keys that make the auto-fix push run a program, answer for credentials or route the transport
 /// through a place the repository chose (`http.*`, `remote.<name>.proxy`). The daemon's git
 /// calls override `core.hooksPath` and `core.fsmonitor` themselves, and the remote is the one the
 /// user's checkout names (its `insteadOf` rewrites included), so those are not refused here.
-pub(crate) const AUTOFIX_PUSH_REFUSED: &str = r"^(filter\..+\.(clean|smudge|process)|merge\..+\.driver|gpg\..*program|gpg\.ssh\.defaultkeycommand|core\.(sshcommand|gitproxy|askpass|alternaterefscommand)|credential\..*|remote\..+\.(receivepack|uploadpack|vcs|proxy|proxyauthmethod)|protocol\..*|http\..*)$";
+pub(crate) const AUTOFIX_PUSH_REFUSED: &str = r"^(filter\..+\.(clean|smudge|process)|merge\..+\.driver|gpg\..*program|gpg\.ssh\.defaultkeycommand|core\.(sshcommand|gitproxy|askpass|alternaterefscommand)|credential\..*|remote\..+\.(receivepack|uploadpack|vcs|proxy|proxyauthmethod)|protocol\..*|http\..*|includeif\..+)$";
 
 /// Which list a step checks.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -666,8 +672,9 @@ pub(crate) enum Step {
 
 /// Refuses a repository whose own config (`.git/config` with its includes, and the worktree's
 /// config) has any key the step's list names ([`COMMIT_REFUSED`], [`PUSH_REFUSED`]), or, for a
-/// commit, turns on signing that the user's global config does not: those would run programs
-/// (or reach places) a repository chose, and Imperium runs nothing a repository's config names.
+/// commit, turns on signing that the user's global config does not or has a populated
+/// submodule whose own config sets drivers ([`crate::safe_git::check_submodules`]): those would
+/// run programs (or reach places) a repository chose, and Imperium runs nothing a repository's config names.
 /// The user's global config applies as usual. `what` says what to do instead.
 pub(crate) fn check_repository_config(top: &Path, step: Step, what: &str) -> Result<(), String> {
     let pattern = match step {
@@ -708,6 +715,17 @@ pub(crate) fn check_repository_config(top: &Path, step: Step, what: &str) -> Res
         found.push("commit.gpgsign".into());
     }
     found.dedup();
+    // `add` and `commit` look into a populated submodule with git run inside it, which reads
+    // the submodule's own config and so its drivers.
+    if found.is_empty()
+        && step == Step::Commit
+        && let Err(submodule) = crate::safe_git::check_submodules(top)
+    {
+        return Err(format!(
+            "{submodule}, which could make git run programs the repository chose; Imperium \
+             does not run them, so {what} from a terminal"
+        ));
+    }
     if found.is_empty() {
         Ok(())
     } else {
