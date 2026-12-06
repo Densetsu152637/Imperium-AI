@@ -4,10 +4,12 @@
 //! - **Fetching.** Only while signed in: signed out, nothing is asked of the gateway and the
 //!   answer is empty. A caller that has just opened the Models panel or the picker passes
 //!   `opened` and the catalogue is fetched again; otherwise it is fetched at most once an hour.
-//!   Whoever asks, two fetches are never closer than [`MIN_GAP`], so a client that sends
-//!   `opened` in a loop (a paired phone may call `cloud.catalogue`) does not become a stream of
-//!   gateway calls. A failed fetch answers with the earlier catalogue, marked stale, and the
-//!   reason; a cache made under another key is never used.
+//!   Whoever asks, two fetch attempts are never closer than [`MIN_GAP`], counted from when the
+//!   last attempt began whether it worked or not (the daemon remembers it in memory), so a
+//!   client that sends `opened` in a loop (a paired phone may call `cloud.catalogue`), or a
+//!   gateway that answers an error, does not become a stream of gateway calls. A fetch that
+//!   fails, or is held back by the gap, answers with the earlier catalogue (empty if there is
+//!   none), marked stale, and the last reason; a cache made under another key is never used.
 //! - **Nothing is routable on its own.** A catalogue entry is data for the picker. Routing reads
 //!   only `[[models.catalog]]` rows, and the only way an entry becomes one is [`add_model`],
 //!   which the user's own call (the desktop app, or a process of theirs) makes, so a paid model is
@@ -40,6 +42,13 @@ use crate::DaemonState;
 
 /// The shortest wait between two catalogue fetches.
 pub(super) const MIN_GAP: Duration = Duration::from_secs(2);
+/// The last fetch attempt: when it began and what it ended in.
+#[derive(Debug)]
+pub(super) struct Attempt {
+    at: std::time::Instant,
+    error: Option<String>,
+}
+
 /// How long a fetched catalogue is used without being asked again.
 const MAX_AGE_MS: u64 = 3_600_000;
 /// The most entries kept: a catalogue is the gateway's data, and it is written to disk.
@@ -233,7 +242,7 @@ pub(crate) async fn catalogue(
         });
     };
     let hint = key.to_string();
-    let _one_fetch = state.cloud().catalogue.lock().await;
+    let mut last_attempt = state.cloud().catalogue.lock().await;
     let cached: Option<CatalogueFile> =
         read_json::<CatalogueFile>(&catalogue_file(&state)).filter(|file| file.key_hint == hint);
     let now = now_ms();
@@ -251,7 +260,20 @@ pub(crate) async fn catalogue(
     if !wanted {
         return Ok(present(&state, cached.as_ref(), false, None));
     }
-    match fetch(&state, &key).await {
+    let gap = state.cloud().timing().catalogue_gap;
+    if let Some(last) = last_attempt.as_ref()
+        && last.at.elapsed() < gap
+    {
+        let stale = cached.is_some();
+        return Ok(present(&state, cached.as_ref(), stale, last.error.clone()));
+    }
+    let began = std::time::Instant::now();
+    let outcome = fetch(&state, &key).await;
+    *last_attempt = Some(Attempt {
+        at: began,
+        error: outcome.as_ref().err().cloned(),
+    });
+    match outcome {
         Ok(models) => {
             let file = CatalogueFile {
                 fetched_at_ms: now_ms(),

@@ -218,7 +218,11 @@ async fn the_catalogue_is_cached_and_refetched_when_opened_or_after_an_hour() {
     }
     assert_eq!(fetches(), 2);
 
-    // An hour old: fetched again though not opened.
+    // An hour old: fetched again though not opened (once the gap since the last attempt is over).
+    daemon
+        .state
+        .cloud()
+        .set_catalogue_gap_for_tests(Duration::ZERO);
     let mut file: Value =
         serde_json::from_str(&std::fs::read_to_string(daemon.cache()).unwrap()).unwrap();
     let now = imperium_api::time::unix_ms();
@@ -273,6 +277,60 @@ async fn a_failed_fetch_answers_the_earlier_catalogue_as_stale() {
     assert_eq!(none["models"], json!([]));
     assert_eq!(none["stale"], false);
     assert!(none["error"].as_str().is_some(), "{none}");
+}
+
+/// A gateway that refuses is not asked again inside the gap, whoever asks: the gap counts from the
+/// last attempt, not from the last success, so a failing fetch (here a `401`; a `429` or `5xx`
+/// is the same to the daemon) with or without an earlier catalogue is not a stream of requests.
+#[tokio::test]
+async fn a_failed_fetch_is_not_retried_inside_the_gap() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let fake = start_fake(FakeConfig::default()).await;
+    let fetches = || fake.requests_to(routes::MODELS).len();
+
+    // No catalogue yet.
+    let none = daemon(Some(&fake));
+    none.state
+        .cloud()
+        .set_catalogue_gap_for_tests(Duration::from_secs(3600));
+    revoke(&fake).await;
+    let mut phone = none.phone();
+    let first = ok(&mut phone, "cloud.catalogue", json!({"opened": true})).await;
+    assert_eq!(fetches(), 1);
+    assert_eq!(first["models"], json!([]));
+    let reason = first["error"].as_str().expect("a reason").to_string();
+    let second = ok(&mut phone, "cloud.catalogue", json!({"opened": true})).await;
+    assert_eq!(fetches(), 1, "the failed fetch was repeated");
+    assert_eq!(second["error"].as_str(), Some(reason.as_str()));
+
+    // An earlier, expired catalogue: still one attempt, and it is answered stale.
+    let fake = start_fake(FakeConfig::default()).await;
+    let fetches = || fake.requests_to(routes::MODELS).len();
+    let with_cache = daemon(Some(&fake));
+    let mut app = with_cache.app();
+    ok(&mut app, "cloud.catalogue", json!({})).await;
+    assert_eq!(fetches(), 1);
+    let mut file: Value =
+        serde_json::from_str(&std::fs::read_to_string(with_cache.cache()).unwrap()).unwrap();
+    file["fetched_at_ms"] = json!(imperium_api::time::unix_ms() - 3_600_001);
+    std::fs::write(with_cache.cache(), file.to_string()).unwrap();
+    revoke(&fake).await;
+    // Gap not yet set: the expired cache is fetched again, and the gateway refuses.
+    let failed = ok(&mut app, "cloud.catalogue", json!({})).await;
+    assert_eq!(fetches(), 2, "{failed}");
+    assert_eq!(failed["stale"], true);
+    // Inside the gap: no further attempt, the same stale answer with the same reason.
+    with_cache
+        .state
+        .cloud()
+        .set_catalogue_gap_for_tests(Duration::from_secs(3600));
+    for _ in 0..3 {
+        let held = ok(&mut app, "cloud.catalogue", json!({"opened": true})).await;
+        assert_eq!(held["stale"], true, "{held}");
+        assert_eq!(held["models"].as_array().unwrap().len(), 3);
+        assert_eq!(held["error"], failed["error"]);
+    }
+    assert_eq!(fetches(), 2, "the failed fetch was repeated");
 }
 
 /// Prices are shown with the account's currency symbol, `A$` or `US$`, never a bare `$`, and the

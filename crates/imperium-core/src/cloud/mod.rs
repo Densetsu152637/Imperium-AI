@@ -168,7 +168,9 @@ pub struct Cloud {
     /// Serialises what stores or deletes the key (a confirmed sign-in, a sign-out).
     keys: tokio::sync::Mutex<()>,
     /// Serialises catalogue fetches, so two callers opening the picker together make one request.
-    catalogue: tokio::sync::Mutex<()>,
+    /// Holds the last attempt (when it began and the error it ended in, if any), so a fetch that
+    /// failed is not retried inside the gap either.
+    catalogue: tokio::sync::Mutex<Option<catalogue::Attempt>>,
 }
 
 impl Cloud {
@@ -184,7 +186,7 @@ impl Cloud {
             timing: Mutex::default(),
             usage: Mutex::default(),
             keys: tokio::sync::Mutex::new(()),
-            catalogue: tokio::sync::Mutex::new(()),
+            catalogue: tokio::sync::Mutex::new(None),
         }
     }
 }
