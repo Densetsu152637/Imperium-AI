@@ -185,7 +185,7 @@ fn the_bundled_pack_stands_in_and_is_named() {
     let env = Env::new();
     // A resource folder as the desktop lays it out: its bundled pack is found first.
     let resources = env.folders.path().join("resources");
-    let bundled = resources.join("policy/agent-custom-workflow");
+    let bundled = resources.join("policy/imperium-doctrine");
     std::fs::create_dir_all(&bundled).unwrap();
     std::fs::write(bundled.join("AGENTS.md"), "# Bundled\n").unwrap();
     let mut env = env;
@@ -193,14 +193,14 @@ fn the_bundled_pack_stands_in_and_is_named() {
     let output = env.resolve(&[]);
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert!(
-        text(&output.stdout).contains("- agent-custom-workflow:AGENTS.md (required: entry index"),
+        text(&output.stdout).contains("- imperium-doctrine:AGENTS.md (required: entry index"),
         "{}",
         text(&output.stdout)
     );
     let notes = text(&output.stderr);
     assert!(
         notes.contains("using the bundled workflow pack ")
-            && notes.contains("agent-custom-workflow"),
+            && notes.contains("imperium-doctrine"),
         "{notes}"
     );
 }
@@ -209,7 +209,7 @@ fn the_bundled_pack_stands_in_and_is_named() {
 fn a_bundled_pack_that_cannot_load_is_skipped_without_saying_it_was_not_found() {
     let mut env = Env::new();
     let resources = env.folders.path().join("resources");
-    let bundled = resources.join("policy/agent-custom-workflow");
+    let bundled = resources.join("policy/imperium-doctrine");
     std::fs::create_dir_all(&bundled).unwrap();
     std::fs::write(
         bundled.join("AGENTS.md"),

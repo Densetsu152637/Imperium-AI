@@ -193,7 +193,7 @@ fn check_one(store: &PackStore, name: &str, source: &Source) -> anyhow::Result<(
 /// The pinned version to compare with and, when there is none, what that means for the review.
 fn baseline(store: &PackStore, name: &str) -> (Option<PinnedSnapshot>, Option<String>) {
     let bundled = if store.pins().map(|pins| pins.is_empty()).unwrap_or(true) {
-        " With no folders in workflow.packs, the bundled Agent-Custom-Workflow snapshot also \
+        " With no folders in workflow.packs, the bundled Imperium Doctrine snapshot also \
          stops loading once this is the first pack pinned."
     } else {
         ""

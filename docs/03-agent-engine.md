@@ -744,7 +744,7 @@ adding the line is planned; the form is fixed now so training data matches.
 ## Budgets and limits
 
 - Budgets are hierarchical: a child's budget is carved from its parent's.
-- Limits: max depth (default 3), max concurrent agents per session (default 8, bounded by
+- Limits: max depth (planned design: today 1, as above; default 3 once deeper trees exist), max concurrent agents per session (default 8, bounded by
   available runtimes), max total cost per session.
 - Hitting a budget ends the child with a partial result and a `budget_exhausted` status.
 

@@ -60,13 +60,24 @@ pub fn resolve(inputs: &PackInputs<'_>, project_dir: &Path) -> ResolvedPacks {
     let builtin = (inputs.listed.is_empty() && pinned.packs.is_empty() && inputs.default_pack)
         .then(|| inputs.bundled.clone())
         .flatten();
-    let mut packs: Vec<Pack> = inputs
+    // A listed `builtin:` entry names the bundled pack, which stays untrusted.
+    let listed: Vec<(PathBuf, bool)> = inputs
         .listed
         .iter()
-        .chain(builtin.as_ref())
-        .filter_map(|root| match Pack::load(root) {
+        .filter_map(|root| {
+            if is_builtin_reference(root) {
+                inputs.bundled.clone().map(|bundled| (bundled, false))
+            } else {
+                Some((root.clone(), true))
+            }
+        })
+        .collect();
+    let mut packs: Vec<Pack> = listed
+        .into_iter()
+        .chain(builtin.map(|bundled| (bundled, false)))
+        .filter_map(|(root, trusted)| match Pack::load(&root) {
             // Folders the user configured are trusted; the bundled snapshot is not.
-            Ok(pack) if inputs.listed.contains(root) => Some(pack.trusted()),
+            Ok(pack) if trusted => Some(pack.trusted()),
             Ok(pack) => Some(pack),
             Err(error) => {
                 notices.push(format!("workflow pack skipped: {error}"));
@@ -99,6 +110,18 @@ pub fn resolve(inputs: &PackInputs<'_>, project_dir: &Path) -> ResolvedPacks {
     }
 }
 
+/// The names a `builtin:` entry in `workflow.packs` may use for the bundled pack. The old name
+/// stays an alias so existing configuration files keep working.
+const BUILTIN_NAMES: [&str; 2] = ["imperium-doctrine", "agent-custom-workflow"];
+
+/// Whether `entry` is `builtin:<name>` for the bundled pack.
+fn is_builtin_reference(entry: &Path) -> bool {
+    entry
+        .to_str()
+        .and_then(|text| text.strip_prefix("builtin:"))
+        .is_some_and(|name| BUILTIN_NAMES.contains(&name))
+}
+
 /// Where personalities are looked up: `<config>/personalities/`, the listed folders, the pinned
 /// packs, then the bundled pack (with the default compiled in as the last resort). The workflow
 /// switch does not matter: personalities are found either way.
@@ -109,7 +132,12 @@ pub fn personality_sources(inputs: &PackInputs<'_>) -> Sources {
 fn sources(inputs: &PackInputs<'_>, pinned: &Pinned) -> Sources {
     Sources {
         config_dir: Some(inputs.config_dir.to_path_buf()),
-        packs: inputs.listed.to_vec(),
+        packs: inputs
+            .listed
+            .iter()
+            .filter(|root| !is_builtin_reference(root))
+            .cloned()
+            .collect(),
         confined: pinned
             .packs
             .iter()
@@ -165,6 +193,42 @@ mod tests {
         inputs.listed = &[];
         inputs.bundled = None;
         assert_eq!(layers(&inputs).0, Some(vec![]));
+    }
+
+    #[test]
+    fn a_builtin_entry_names_the_bundled_pack_under_the_old_and_new_names() {
+        let base = tempfile::tempdir().unwrap();
+        let mine = pack(base.path(), "mine");
+        for name in ["builtin:imperium-doctrine", "builtin:agent-custom-workflow"] {
+            let listed = [PathBuf::from(name), mine.clone()];
+            let inputs = PackInputs {
+                enabled: true,
+                listed: &listed,
+                default_pack: false,
+                data_dir: &base.path().join("data"),
+                config_dir: &base.path().join("config"),
+                bundled: Some(pack(base.path(), "bundled")),
+            };
+            let (packs, notices) = layers(&inputs);
+            assert_eq!(
+                packs,
+                Some(vec![("bundled".into(), false), ("mine".into(), true)]),
+                "{name}"
+            );
+            assert!(notices.is_empty(), "{name}: {notices:?}");
+            assert_eq!(personality_sources(&inputs).packs, vec![mine.clone()]);
+        }
+        // An unknown name is an ordinary folder that cannot be read.
+        let listed = [PathBuf::from("builtin:other")];
+        let inputs = PackInputs {
+            enabled: true,
+            listed: &listed,
+            default_pack: false,
+            data_dir: &base.path().join("data"),
+            config_dir: &base.path().join("config"),
+            bundled: Some(pack(base.path(), "bundled")),
+        };
+        assert_eq!(layers(&inputs).1.len(), 1);
     }
 
     #[test]
