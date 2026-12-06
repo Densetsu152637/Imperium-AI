@@ -89,6 +89,10 @@ pub struct ResultLesson {
     pub evidence: Option<String>,
 }
 
+/// The longest block (in bytes) that is read: the block is untrusted subagent output, and a
+/// longer one is refused as invalid rather than parsed.
+pub const MAX_BLOCK_BYTES: usize = 16 * 1024;
+
 /// What a final message holds at its end.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Extracted {
@@ -105,6 +109,12 @@ pub fn extract(message: &str) -> Extracted {
     let Some(body) = trailing_json_block(message) else {
         return Extracted::Absent;
     };
+    if body.len() > MAX_BLOCK_BYTES {
+        return Extracted::Invalid(format!(
+            "the json block is longer than {} KiB",
+            MAX_BLOCK_BYTES / 1024
+        ));
+    }
     match serde_json::from_str::<Value>(body) {
         Err(error) => Extracted::Invalid(format!("the json block does not parse: {error}")),
         Ok(value) => match validate(&value) {
@@ -114,23 +124,40 @@ pub fn extract(message: &str) -> Extracted {
     }
 }
 
-/// The text of the fenced `json` block that ends `message`, if one does.
+/// The text of the fenced `json` block that ends `message`, if one does: from the last line that
+/// is exactly ```` ```json ```` to the final line, which must be a closing fence. Backticks inside
+/// a string are fine, since a fence is a whole line and a JSON string cannot span lines.
 fn trailing_json_block(message: &str) -> Option<&str> {
     let trimmed = message.trim_end();
-    let inner = trimmed.strip_suffix("```")?;
-    let open = inner.rfind("```")?;
-    // The fence opens a line, and its info string is `json` alone.
-    if !inner[..open].is_empty() && !inner[..open].ends_with('\n') {
+    let mut lines: Vec<(usize, &str)> = Vec::new();
+    let mut at = 0;
+    for line in trimmed.split('\n') {
+        lines.push((at, line));
+        at += line.len() + 1;
+    }
+    let (close_at, close) = *lines.last()?;
+    if lines.len() < 2 || close.trim() != "```" {
         return None;
     }
-    let after = &inner[open + 3..];
-    let (info, body) = after.split_once('\n')?;
-    (info.trim() == "json").then_some(body)
+    let open = lines[..lines.len() - 1]
+        .iter()
+        .rposition(|(_, line)| line.trim_end() == "```json")?;
+    // Another fence line between them means the block that ends the message is not this one.
+    if lines[open + 1..lines.len() - 1]
+        .iter()
+        .any(|(_, line)| line.trim() == "```")
+    {
+        return None;
+    }
+    let start = lines[open].0 + lines[open].1.len() + 1;
+    Some(trimmed.get(start..close_at).unwrap_or_default())
 }
 
 /// Checks `value` against `doctrine-result/1` and reads it.
 pub fn validate(value: &Value) -> Result<SubagentResult, String> {
-    let object = value.as_object().ok_or("the result must be a json object")?;
+    let object = value
+        .as_object()
+        .ok_or("the result must be a json object")?;
     for key in [
         "schema",
         "task_id",
@@ -149,7 +176,11 @@ pub fn validate(value: &Value) -> Result<SubagentResult, String> {
         return Err(format!("`schema` must be \"{SCHEMA_ID}\""));
     }
     text(&object["task_id"], "task_id", 1, usize::MAX)?;
-    one_of(&object["status"], "status", &["ready for review", "blocked"])?;
+    one_of(
+        &object["status"],
+        "status",
+        &["ready for review", "blocked"],
+    )?;
     let verdicts = array(&object["verdicts"], "verdicts", 1, usize::MAX)?;
     for (index, verdict) in verdicts.iter().enumerate() {
         let at = format!("verdicts[{index}]");
@@ -174,8 +205,7 @@ pub fn validate(value: &Value) -> Result<SubagentResult, String> {
     }
     for item in array(&object["commits"], "commits", 0, usize::MAX)? {
         let sha = item.as_str().unwrap_or_default();
-        let hex =
-            (7..=40).contains(&sha.len()) && sha.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let hex = (7..=40).contains(&sha.len()) && sha.bytes().all(|byte| byte.is_ascii_hexdigit());
         if !hex {
             return Err("`commits` holds only hexadecimal commit ids of 7 to 40 characters".into());
         }
@@ -245,12 +275,7 @@ fn one_of(value: &Value, name: &str, allowed: &[&str]) -> Result<(), String> {
     }
 }
 
-fn array<'a>(
-    value: &'a Value,
-    name: &str,
-    min: usize,
-    max: usize,
-) -> Result<&'a [Value], String> {
+fn array<'a>(value: &'a Value, name: &str, min: usize, max: usize) -> Result<&'a [Value], String> {
     let items = value
         .as_array()
         .ok_or_else(|| format!("`{name}` must be an array"))?;
@@ -373,6 +398,72 @@ mod tests {
             extract(&fenced(&missing)),
             Extracted::Invalid("`paths` is missing".into())
         );
+    }
+
+    #[test]
+    fn backticks_inside_a_string_do_not_end_the_block() {
+        let mut ticks = block();
+        ticks["verdicts"][0]["evidence"] = json!("ran ```the tests``` and it passed");
+        let early = "Earlier:\n```json\n{\"draft\": true}\n```\nAnd now the result.\n";
+        let message = format!("{early}{}", fenced(&ticks));
+        let Extracted::Valid(result) = extract(&message) else {
+            panic!("a valid block");
+        };
+        assert!(result.verdicts[0].evidence.contains("```the tests```"));
+        // A json block followed by another fenced block is not the result.
+        let after = format!("{}\n```rust\nfn main() {{}}\n```", fenced(&block()));
+        assert_eq!(extract(&after), Extracted::Absent);
+    }
+
+    #[test]
+    fn the_last_block_wins() {
+        let mut first = block();
+        first["task_id"] = json!("first");
+        let mut last = block();
+        last["task_id"] = json!("last");
+        let message = format!("{}\n{}", fenced(&first), fenced(&last));
+        let Extracted::Valid(result) = extract(&message) else {
+            panic!("a valid block");
+        };
+        assert_eq!(result.task_id, "last");
+        // A broken last block is not rescued by a good earlier one.
+        let broken = format!("{}\n```json\n{{nope}}\n```", fenced(&first));
+        assert!(matches!(extract(&broken), Extracted::Invalid(_)));
+    }
+
+    #[test]
+    fn a_block_over_the_size_cap_is_refused() {
+        let mut big = block();
+        big["verdicts"][0]["evidence"] = json!("x".repeat(MAX_BLOCK_BYTES));
+        let Extracted::Invalid(problem) = extract(&fenced(&big)) else {
+            panic!("refused");
+        };
+        assert!(problem.contains("16 KiB"));
+    }
+
+    #[test]
+    fn lessons_are_capped_at_five() {
+        let mut five = block();
+        five["lessons"] = Value::Array(vec![json!({"trigger": "t", "lesson": "l"}); 5]);
+        assert!(matches!(extract(&fenced(&five)), Extracted::Valid(_)));
+        let mut six = block();
+        six["lessons"] = six_lessons();
+        assert!(matches!(extract(&fenced(&six)), Extracted::Invalid(_)));
+    }
+
+    #[test]
+    fn commit_ids_are_seven_to_forty_hex_digits_of_either_case() {
+        let ok = |sha: &str| {
+            let mut value = block();
+            value["commits"] = json!([sha]);
+            matches!(extract(&fenced(&value)), Extracted::Valid(_))
+        };
+        assert!(ok(&"a".repeat(7)));
+        assert!(ok(&"a".repeat(40)));
+        assert!(ok(&"ABCDEF0".repeat(5)));
+        assert!(!ok(&"a".repeat(6)));
+        assert!(!ok(&"a".repeat(41)));
+        assert!(!ok("abcdefg"));
     }
 
     #[test]

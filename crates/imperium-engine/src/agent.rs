@@ -353,7 +353,9 @@ impl Agent {
         let mut system = if can_delegate {
             root_prompt(&root, shared.knowledge.enabled())
         } else {
-            subagent_prompt(&root)
+            let mut prompt = subagent_prompt(&root);
+            prompt.push_str(&format!(" Your task id is {id}."));
+            prompt
         };
         // An environment's further folders are also open to the tools, by absolute path.
         let others = workspace.folders_display().split_off(1);
