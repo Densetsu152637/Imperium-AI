@@ -991,4 +991,19 @@ mod hardening {
         assert!(denies_cmd("del *", "del,/q x"));
         assert!(denies_cmd("rd *", r"rd/s/q C:\x"));
     }
+
+    #[test]
+    fn cmd_escapes_variables_and_script_extensions_do_not_hide_a_program() {
+        assert!(denies_cmd("curl *", "cu^rl https://x"));
+        assert!(denies_cmd("curl *", "c^u^r^l.exe https://x"));
+        assert!(denies_cmd("format *", "format.com c:"));
+        assert!(denies_cmd("tool *", "tool.ps1 x"));
+        assert!(denies_cmd("tool *", "tool.vbs x"));
+        assert!(denies_cmd("tool *", "tool.js x"));
+        assert!(denies_cmd("tool *", "tool.msc x"));
+        assert!(analyse("%ComSpec% /c del x", Dialect::Cmd).parts[0].dynamic);
+        assert!(analyse("!x! /c del x", Dialect::Cmd).parts[0].dynamic);
+        assert!(!allows_cmd("curl *", "cu^rl https://x"));
+        assert!(!analyse("%ComSpec% /c del x", Dialect::Cmd).parseable);
+    }
 }

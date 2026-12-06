@@ -35,6 +35,11 @@ pub enum Dialect {
     Posix,
     /// `cmd /C`: where `'` and `#` are literal, `&`, `&&`, `||` and `|` separate commands, and
     /// `^`, `%` and `!` change what a line means.
+    ///
+    /// Wiring requirement: when this dialect is used, the command must run with
+    /// `NoDefaultCurrentDirectoryInExePath=1` in its environment, so that a `git.bat` in the
+    /// workspace cannot shadow `git` (cmd searches the current directory first otherwise), and
+    /// the reader's view of which program runs stays true.
     Cmd,
 }
 
@@ -177,11 +182,13 @@ fn program_name(word: &str) -> String {
 fn name_of(word: &str) -> String {
     let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
     let lower = name.to_ascii_lowercase();
-    [".exe", ".cmd", ".bat"]
-        .iter()
-        .find_map(|suffix| lower.strip_suffix(suffix))
-        .unwrap_or(&lower)
-        .to_string()
+    [
+        ".exe", ".cmd", ".bat", ".com", ".vbs", ".js", ".ps1", ".msc",
+    ]
+    .iter()
+    .find_map(|suffix| lower.strip_suffix(suffix))
+    .unwrap_or(&lower)
+    .to_string()
 }
 
 /// The files a `tee` command writes: every argument that is not an option.
@@ -1516,7 +1523,7 @@ fn cmd_part(original: &[String]) -> CommandPart {
     // Deny and ask rules see two names for the program: the file name of the whole first
     // token (`C:/Windows/System32/curl.exe` is `curl`), and the name before the first `,`, `;`,
     // `=` or `/` (`del,/q` and `rd/s/q` run `del` and `rd`). A leading `@` only silences echo.
-    let first = original[0].replace('"', "");
+    let first = original[0].replace(['"', '^'], "");
     let first = first.trim_start_matches('@');
     let whole = name_of(first);
     let end = first.find([',', ';', '=', '/']).unwrap_or(first.len());
@@ -1559,7 +1566,7 @@ fn cmd_part(original: &[String]) -> CommandPart {
         text: text.clone(),
         assigned: Vec::new(),
         core: original.to_vec(),
-        dynamic: launches_shell,
+        dynamic: launches_shell || original[0].contains(['%', '!']),
         embedded: false,
         named_forms,
         forms: vec![Form { text, allow: true }],
