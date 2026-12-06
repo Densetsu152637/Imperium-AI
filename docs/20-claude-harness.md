@@ -98,6 +98,35 @@ and the WebSocket library may close the connection when it exceeds the limit, in
 tool then reports the connection closed and the server must be restarted (`/mcp`). That size is
 not expected in practice; `get_transcript` reads a long session without fetching its history.
 
+**Streamed text.** A `tools/call` that carries a `_meta.progressToken` (a string or a number) and
+waits (`wait_for_turn`, or `start_session` and `send_message` with `wait_timeout_s`) has the
+agent's reply sent as it is written, as MCP `notifications/progress` for that token: `progress`
+rises by one with each, and `message` holds the text that arrived since the last, gathered for
+a quarter of a second and cut into pieces of at most 4,000 characters. Only the root agent's
+reply is streamed, only while the call runs (every notification is written before its result),
+and the result still holds the whole reply, so a client that ignores progress loses nothing.
+A call with no token streams nothing, and neither does one on revision `2024-11-05`, whose
+progress notifications have no `message`. Text that streamed while no wait was running is not
+replayed: read it from the next wait's report, or from `get_transcript`.
+
+**Reconnection.** The harness connects to the daemon again by itself when the connection drops
+(the daemon restarted, or the connection was cut). It reads the endpoint file again, so a
+restarted daemon's new address and token are used, and it never starts a daemon: one that was
+stopped stays stopped. It tries for 60 seconds, with pauses growing from a quarter of a second
+to four; a call made meanwhile waits for it, and after the 60 seconds every tool reports the
+connection closed as before. What follows a reconnection needs no cursor to be replayed: a
+cursor is a position in a session's event history, which the daemon keeps, so a wait carries on
+from the same `since` (the history is read again, and a permission request or answer made
+before the drop is neither lost nor shown twice; after a daemon restart the cursor is read
+against the history the restarted daemon rebuilt from its journal). A call that was in flight is sent again only
+if it reads (`session.subscribe`, `session.list`, `session.export`, `session.tools`,
+`environments.list`); one that may have acted (`session.send`, `session.respond`, a stop, a
+start) is not, and its tool says so: check the session with `get_session` before sending it
+again. A report of a wait that ran after the connection was opened again carries
+`reconnections`, how many times that happened since the server started. The MCP specification's
+resumption (`Last-Event-ID`) belongs to its Streamable HTTP transport, which this server does
+not speak; the stdio transport has no stream to resume, and the cursor does that job.
+
 ## Setting it up
 
 The daemon must be running (`imperium daemon start`, or the desktop app). Register the server in
@@ -113,8 +142,9 @@ a project's `.mcp.json` (or with `claude mcp add imperium -- imperium mcp-serve`
 
 Use the full path to the `imperium` binary if it is not on `PATH`. For a daemon on another host
 connected with `imperium remote connect`, use `"args": ["--remote", "<name>", "mcp-serve"]`. If
-the daemon restarts, the connection closes and every tool says so; reconnect the server
-(`/mcp` in Claude Code). Claude Code lists the tools as `mcp__imperium__<tool>`.
+the daemon restarts, the server connects again by itself (see Reconnection above); if it could
+not within 60 seconds, every tool says the connection is closed and the server must be
+reconnected (`/mcp` in Claude Code). Claude Code lists the tools as `mcp__imperium__<tool>`.
 
 To use a model without a cloud key, point the environment at a local or fake endpoint in the
 configuration as usual; the harness chooses nothing beyond the optional `model` argument.
@@ -290,11 +320,11 @@ user.
   the registration, and the read-only mount applies to sessions the server starts (a
   `--session` binding relies on the daemon refusing write tools).
 - Running bridged calls in parallel (they queue), cancelling a running call when the client
-  sends `notifications/cancelled`, and progress notifications.
+  sends `notifications/cancelled`, and progress notifications for the bridge's own tools.
 - Binary output (screenshots, images from `read_file`); the tools return text.
-- Automatic reconnection to a restarted daemon, and the streamable HTTP transport (stdio only).
-- Streaming a turn's text to the caller as it is written (the harness's result arrives when the
-  turn ends or the wait times out).
+- The streamable HTTP transport (stdio only).
+- Replaying reply text that streamed while no wait was running, and streaming a subagent's text
+  (only the root agent's reply is streamed).
 - In the harness: creating or configuring environments, changing models or permission modes,
   archiving, the approval queue of unattended work (`imperium approvals`), budget confirmations
   (`confirm_budget`) and attachments.

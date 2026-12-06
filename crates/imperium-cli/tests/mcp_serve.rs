@@ -9,7 +9,7 @@ use axum::Router;
 use axum::routing::post;
 use imperium_cli::client::Client;
 use imperium_cli::mcp_bridge::BridgeOptions;
-use imperium_cli::mcp_serve::{serve, serve_tools};
+use imperium_cli::mcp_serve::{Reconnect, serve, serve_reconnecting, serve_tools};
 use imperium_config::{Config, Layer, Paths, Source};
 use imperium_core::{AccessToken, DaemonState};
 use imperium_protocol::PROTOCOL_VERSION;
@@ -1173,4 +1173,239 @@ async fn the_harness_never_answers_a_request_to_install_an_extension() {
         still["pending_permissions"][0]["request_id"],
         request["request_id"]
     );
+}
+
+// Streamed text and reconnection -------------------------------------------------------------
+
+/// A TCP relay in front of the daemon whose open connections can all be cut at once, standing in
+/// for a daemon restart or a dropped connection. Connections made after a cut are unaffected.
+struct Relay {
+    endpoint: DaemonEndpoint,
+    cut: tokio::sync::watch::Sender<u64>,
+}
+
+async fn relay(daemon: &DaemonEndpoint) -> Relay {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/rpc", listener.local_addr().unwrap());
+    let upstream = daemon
+        .url
+        .trim_start_matches("ws://")
+        .split('/')
+        .next()
+        .unwrap()
+        .to_string();
+    let (cut, cuts) = tokio::sync::watch::channel(0u64);
+    tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            let upstream = upstream.clone();
+            let mut cuts = cuts.clone();
+            // Only a cut made from now on ends this connection.
+            cuts.borrow_and_update();
+            tokio::spawn(async move {
+                let Ok(mut outbound) = tokio::net::TcpStream::connect(&upstream).await else {
+                    return;
+                };
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                    _ = cuts.changed() => {}
+                }
+            });
+        }
+    });
+    Relay {
+        endpoint: DaemonEndpoint {
+            url,
+            ..daemon.clone()
+        },
+        cut,
+    }
+}
+
+fn this_peer() -> Peer {
+    Peer {
+        name: "imperium-cli".into(),
+        version: "0".into(),
+    }
+}
+
+/// A harness that connects to the daemon again by itself, behind a relay that can be cut.
+async fn reconnecting_harness() -> (Harness, Relay, tempfile::TempDir) {
+    let url = scripted_model(Vec::new()).await;
+    let data = tempfile::tempdir().unwrap();
+    let daemon = start_daemon(daemon_with(&CONFIG.replace("{URL}", &url), data.path())).await;
+    let relay = relay(&daemon).await;
+    let client = Client::connect(&relay.endpoint, this_peer()).await.unwrap();
+    let endpoint = relay.endpoint.clone();
+    let reconnect: Reconnect = Arc::new(move || {
+        let endpoint = endpoint.clone();
+        Box::pin(async move {
+            Client::connect(&endpoint, this_peer())
+                .await
+                .map_err(|error| error.to_string())
+        })
+    });
+    let (mine, theirs) = tokio::io::duplex(1 << 20);
+    let (theirs_read, theirs_write) = tokio::io::split(theirs);
+    tokio::spawn(async move {
+        serve_reconnecting(client, reconnect, BufReader::new(theirs_read), theirs_write)
+            .await
+            .unwrap();
+    });
+    let (read, writer) = tokio::io::split(mine);
+    let harness = Harness {
+        writer,
+        lines: BufReader::new(read).lines(),
+        next_id: 1,
+        token: daemon.token.clone(),
+    };
+    (initialized(harness).await, relay, data)
+}
+
+impl Harness {
+    /// Sends a tool call without waiting for its reply; returns the request id.
+    async fn begin(&mut self, name: &str, arguments: Value, meta: Value) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments, "_meta": meta}}))
+            .await;
+        id
+    }
+
+    /// Reads messages until the reply to request `id`; returns the messages before it and it.
+    async fn until_reply(&mut self, id: u64) -> (Vec<Value>, Value) {
+        let mut before = Vec::new();
+        loop {
+            let message = self.read().await;
+            if message["id"] == id {
+                return (before, message);
+            }
+            before.push(message);
+        }
+    }
+}
+
+fn tool_json(reply: &Value) -> Value {
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_wait_carries_on_after_the_daemon_connection_drops() {
+    let project = tempfile::tempdir().unwrap();
+    let (mut harness, relay, _data) = reconnecting_harness().await;
+    // The fake model takes about 2.5 s to answer this prompt.
+    let started = harness
+        .ok(
+            "start_session",
+            json!({"project_dir": project.path().to_string_lossy(),
+                   "prompt": "please answer slowly"}),
+        )
+        .await;
+    let id = harness
+        .begin(
+            "wait_for_turn",
+            json!({"session_id": started["session_id"], "since": started["cursor"],
+                   "timeout_s": 30}),
+            json!({}),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    relay.cut.send(1).unwrap();
+    let (_, reply) = harness.until_reply(id).await;
+    let report = tool_json(&reply);
+    assert_eq!(report["outcome"], "completed", "{report}");
+    assert_eq!(report["assistant_text"], "Done.");
+    assert!(report["reconnections"].as_u64().unwrap() >= 1, "{report}");
+    // The connection is usable afterwards.
+    let state = harness
+        .ok("get_session", json!({"session_id": started["session_id"]}))
+        .await;
+    assert_eq!(state["latest_turn"], "completed");
+}
+
+#[tokio::test]
+async fn a_call_after_the_connection_dropped_works_again_on_a_new_one() {
+    let project = tempfile::tempdir().unwrap();
+    let (mut harness, relay, _data) = reconnecting_harness().await;
+    let listed = harness.ok("list_environments", json!({})).await;
+    assert!(listed["environments"].is_array(), "{listed}");
+    relay.cut.send(1).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let started = harness
+        .ok(
+            "start_session",
+            json!({"project_dir": project.path().to_string_lossy(),
+                   "prompt": "hello", "wait_timeout_s": 30}),
+        )
+        .await;
+    assert_eq!(started["turn"]["outcome"], "completed", "{started}");
+    assert!(
+        started["turn"]["reconnections"].as_u64().unwrap() >= 1,
+        "{started}"
+    );
+}
+
+#[tokio::test]
+async fn reply_text_streams_as_progress_for_a_call_that_asked_for_it() {
+    let project = tempfile::tempdir().unwrap();
+    let (mut harness, _relay, _data) = reconnecting_harness().await;
+    let started = harness
+        .ok(
+            "start_session",
+            json!({"project_dir": project.path().to_string_lossy(),
+                   "prompt": "please answer slowly"}),
+        )
+        .await;
+    let id = harness
+        .begin(
+            "wait_for_turn",
+            json!({"session_id": started["session_id"], "since": started["cursor"],
+                   "timeout_s": 30}),
+            json!({"progressToken": "reply-1"}),
+        )
+        .await;
+    let (before, reply) = harness.until_reply(id).await;
+    let report = tool_json(&reply);
+    assert_eq!(report["outcome"], "completed", "{report}");
+    assert_eq!(report["assistant_text"], "Done.");
+    // Everything before the reply is progress for this call's token, rising, and together it
+    // is the reply text.
+    assert!(!before.is_empty(), "no progress was streamed");
+    let mut last = 0;
+    let mut text = String::new();
+    for message in &before {
+        assert_eq!(message["method"], "notifications/progress", "{message}");
+        assert!(message.get("id").is_none(), "{message}");
+        assert_eq!(message["params"]["progressToken"], "reply-1");
+        let progress = message["params"]["progress"].as_u64().unwrap();
+        assert!(progress > last, "{message}");
+        last = progress;
+        text.push_str(message["params"]["message"].as_str().unwrap());
+    }
+    assert_eq!(text, "Done.");
+}
+
+#[tokio::test]
+async fn nothing_streams_for_a_call_without_a_progress_token() {
+    let project = tempfile::tempdir().unwrap();
+    let (mut harness, _relay, _data) = reconnecting_harness().await;
+    let started = harness
+        .ok(
+            "start_session",
+            json!({"project_dir": project.path().to_string_lossy(),
+                   "prompt": "please answer slowly"}),
+        )
+        .await;
+    let id = harness
+        .begin(
+            "wait_for_turn",
+            json!({"session_id": started["session_id"], "since": started["cursor"],
+                   "timeout_s": 30}),
+            json!({}),
+        )
+        .await;
+    let (before, reply) = harness.until_reply(id).await;
+    assert!(before.is_empty(), "{before:?}");
+    assert_eq!(tool_json(&reply)["outcome"], "completed");
 }
