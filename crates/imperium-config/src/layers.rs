@@ -1243,11 +1243,7 @@ download_dir = \"models\"";
             off.settings().unwrap().harness.task_scope,
             crate::HarnessMode::Off
         );
-        std::fs::write(
-            paths.user_config_file(),
-            "[harness]\ntask_scope = \"on\"",
-        )
-        .unwrap();
+        std::fs::write(paths.user_config_file(), "[harness]\ntask_scope = \"on\"").unwrap();
         let on = load(&paths, Some(project.path()), []).unwrap();
         assert_eq!(
             on.settings().unwrap().harness.task_scope,
