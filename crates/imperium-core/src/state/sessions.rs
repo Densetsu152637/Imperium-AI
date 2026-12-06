@@ -140,6 +140,8 @@ impl DaemonState {
                 agent_recorded: serde_json::from_value(meta["agent_permissions"].clone()).ok(),
                 subfolder: meta["subfolder"].as_str().map(str::to_string),
                 read_only: meta["read_only"].as_bool().unwrap_or(false),
+                // An older record has none: the folders are identified again.
+                root_ids: serde_json::from_value(meta["root_ids"].clone()).unwrap_or_default(),
                 ..SessionOptions::default()
             };
             let created = match meta["environment_id"].as_str() {
@@ -244,6 +246,14 @@ impl DaemonState {
         if let Err(error) = write_meta(&path, &serde_json::Value::Object(meta).to_string()) {
             tracing::warn!(path = %path.display(), %error, "could not record the session");
         }
+    }
+
+    /// Records the file identities of a session's folders again (`root_ids`), after the file
+    /// pane found a folder replaced by a plain one at the same place.
+    pub(crate) fn record_root_ids(&self, id: &str, roots: &[crate::files::RecordedRoot]) {
+        self.update_meta(id, |meta| {
+            meta.insert("root_ids".into(), serde_json::json!(roots));
+        });
     }
 
     /// Records a session's pull-request binding (its URL, switches and last status) with the
@@ -733,8 +743,9 @@ impl DaemonState {
         if let Some(session) = removed {
             session.stop_processes();
         }
-        // So do its terminals.
+        // So do its terminals, and its file handles (before anything is removed).
         self.end_session_terminals(id);
+        self.end_session_files(id);
         self.placements
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

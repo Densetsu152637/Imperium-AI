@@ -141,6 +141,7 @@ mod config;
 mod connectors;
 mod environments;
 pub(crate) mod errors;
+mod files;
 mod models;
 mod pets;
 mod policy;
@@ -546,6 +547,9 @@ impl Connection {
             return outcome;
         }
         if let Some(outcome) = self.dispatch_pull_requests(&mut c) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_files(&mut c) {
             return outcome;
         }
         if let Some(outcome) = self.dispatch_sessions(&mut c) {
