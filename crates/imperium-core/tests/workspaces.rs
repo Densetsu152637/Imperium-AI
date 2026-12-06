@@ -926,3 +926,44 @@ async fn saved_tool_results_outlive_archiving_and_go_with_the_deleted_session() 
     state.delete_session(&id, false).unwrap();
     assert!(!results.exists(), "deleting the session deletes them");
 }
+
+#[tokio::test]
+async fn a_move_is_refused_while_a_session_has_a_background_command_running() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let url = fake_model(Arc::clone(&prompts)).await;
+    let state = daemon(home.path(), &url);
+    let env = environment(&state, "Work", project.path());
+    let (session, _events) = state
+        .create_in_environment(&env, None, SessionOptions::default())
+        .unwrap();
+    let id = session.id().to_string();
+    let command = if cfg!(windows) {
+        "ping -n 30 127.0.0.1 > NUL"
+    } else {
+        "sleep 30"
+    };
+    session
+        .workspace()
+        .processes()
+        .start(session.workspace(), command)
+        .unwrap();
+
+    let target = elsewhere.path().join("moved");
+    let error = state
+        .move_workspaces(&target.display().to_string())
+        .unwrap_err();
+    assert!(error.contains("background commands running"), "{error}");
+    assert!(error.contains(&id), "{error}");
+    assert!(error.contains(command), "{error}");
+    assert!(!target.exists(), "nothing was moved");
+    assert!(root_of(home.path()).exists(), "the folders stayed");
+
+    // Stopping them lets the move through.
+    session.stop_processes_now();
+    state
+        .move_workspaces(&target.display().to_string())
+        .unwrap();
+}

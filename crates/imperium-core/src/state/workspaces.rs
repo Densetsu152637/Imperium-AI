@@ -188,7 +188,8 @@ impl DaemonState {
                 if !running.is_empty() {
                     return Err(format!(
                         "these sessions have background commands running: {}. Stop them (ask the agent, or \
-                         stop the session), then move the folders",
+                         stop the session; archiving a session ends its commands), then move \
+                         the folders",
                         running.join("; ")
                     ));
                 }

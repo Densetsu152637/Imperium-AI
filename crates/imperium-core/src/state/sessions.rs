@@ -325,6 +325,11 @@ impl DaemonState {
                 "this is a persistent agent of its environment; delete the agent in the environment".into(),
             );
         }
+        // Its background commands end first, and the kills finish before the scratch folder is
+        // deleted below: a command still running in it would keep the folder from being removed.
+        if let Some(session) = self.session(id) {
+            super::archive::run_blocking(|| session.stop_processes_now());
+        }
         self.forget_session(id);
         // A browser profile of its own goes with it.
         self.forget_browser(id, true);

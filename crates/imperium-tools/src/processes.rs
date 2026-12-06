@@ -26,6 +26,8 @@ pub(crate) const MAX_BUFFER: usize = 1024 * 1024;
 const MAX_READ: usize = 30_000;
 /// How long `command_stop` waits for the process to end.
 const STOP_WAIT: Duration = Duration::from_secs(10);
+/// How long [`Processes::stop_all_now`] waits for the killed processes to be gone.
+const KILL_CONFIRM_WAIT: Duration = Duration::from_secs(2);
 /// Lines of a finished command's output a completion notice carries.
 const NOTICE_LINES: usize = 5;
 /// Longest line a completion notice carries, in characters.
@@ -494,8 +496,29 @@ impl Processes {
     /// about to delete or move the folder the commands may be holding open. It blocks briefly
     /// (the kill runs helper programs), so call it from a blocking context or accept the pause.
     pub fn stop_all_now(&self) {
-        for killer in self.stop_entries() {
+        let (kill, wait) = {
+            let mut table = lock(&self.0);
+            let mut kill = Vec::new();
+            let mut wait = Vec::new();
+            for entry in &mut table.entries {
+                if entry.active() {
+                    let killer = entry.stop();
+                    wait.push(killer.clone());
+                    kill.push(killer);
+                } else if entry.killed {
+                    // Stopped earlier (`command_stop`, or `stop_all`'s kill still in flight):
+                    // not killed again, but waited for.
+                    wait.push(entry.killer.clone());
+                }
+            }
+            (kill, wait)
+        };
+        for killer in &kill {
             killer.kill();
+        }
+        let deadline = Instant::now() + KILL_CONFIRM_WAIT;
+        while wait.iter().any(Killer::alive) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -835,9 +858,20 @@ mod tests {
         let workspace = Workspace::new(dir.path()).unwrap();
         let processes = workspace.processes().clone();
         assert!(processes.active_commands().is_empty());
-        processes.start(&workspace, slow_printer()).unwrap();
-        assert_eq!(processes.active_commands(), vec![slow_printer().to_string()]);
+        let id = processes.start(&workspace, slow_printer()).unwrap();
+        wait_for_output(&processes, &id, "started").await;
+        assert_eq!(
+            processes.active_commands(),
+            vec![slow_printer().to_string()]
+        );
+        let members = lock(&processes.0).entries[0].killer.members();
+        assert!(!members.is_empty());
         processes.stop_all_now();
+        // No polling: the processes are gone when the call returns.
+        assert!(
+            members.iter().all(|pid| !exists(*pid)),
+            "stop_all_now returned with processes still alive"
+        );
         assert!(processes.active_commands().is_empty());
         assert_eq!(processes.running(), 0);
     }
