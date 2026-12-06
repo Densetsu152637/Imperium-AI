@@ -38,6 +38,13 @@ fn paint_background(window: &tauri::WebviewWindow) {
     let _ = window.set_background_color(Some(color));
 }
 
+/// The app's configuration, capabilities and assets. The one place `generate_context!` is
+/// expanded: each expansion embeds the Info.plist on macOS, so a second one (a test's) would
+/// define its symbol twice and fail to link.
+pub(crate) fn context<R: tauri::Runtime>() -> tauri::Context<R> {
+    tauri::generate_context!()
+}
+
 fn main() {
     // First, before anything loads a DLL by name: search only the app directory and System32.
     // A failure is logged, not fatal: the app still runs, only without the narrower search.
@@ -144,7 +151,7 @@ fn main() {
             terminal::terminal_close,
             terminal::terminal_list,
         ])
-        .build(tauri::generate_context!())
+        .build(context())
         .expect("the Imperium window could not start")
         .run(move |app, event| {
             if let tauri::RunEvent::Exit = event {

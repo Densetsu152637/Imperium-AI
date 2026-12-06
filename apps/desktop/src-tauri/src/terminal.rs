@@ -1961,7 +1961,7 @@ mod tests {
                 terminal_close,
                 terminal_list,
             ])
-            .build(tauri::generate_context!())
+            .build(crate::context())
             .expect("the app builds with the real capability files")
     }
 
