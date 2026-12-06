@@ -239,6 +239,10 @@ search:
   formats: [json]
 valkey:
   url: false
+# `plugins` replaces upstream's whole default list. The default tracker_url_remover plugin fetches
+# ClearURLs rules from cdn.jsdelivr.net when it initialises (once, then cached), so no plugin is
+# loaded: the instance only ever contacts the engines that are on.
+plugins: {}
 outgoing:
   request_timeout: 5.0
   max_request_timeout: 8.0
@@ -354,6 +358,8 @@ try:
         cfg = json.loads(body) if status == 200 else {}
         names = sorted(e["name"] for e in cfg.get("engines", []))
         check("config", status == 200, f"status={status}")
+        plugins = sorted(p["name"] for p in cfg.get("plugins", []))
+        check("no-plugins-loaded", plugins == [], f"plugins={plugins}")
         check("only-fake-engines-loaded", names == ["imperiumfake", "imperiumfake403", "imperiumfake429"], f"engines={names}")
         check("image-404", req("/image/x")[0] == 404 and req("/preferences")[0] == 404 and req("/stats")[0] == 404)
         check("wrong-token-401", req("/search?q=a&format=json", tok="wrong")[0] == 401)

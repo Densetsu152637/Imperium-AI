@@ -410,6 +410,12 @@ engine, is informational, and is replaced by the real workflow when the install 
   It traces `connect`, `sendto`, `sendmsg` and `sendmmsg`, and the job fails on any
   destination that is non-loopback or on port 53 (which includes lookups through the local
   `127.0.0.53` stub), and when the trace log is missing or empty. macOS and Windows have no egress check.
+- **What the egress check found.** With the fake engine only, SearXNG's default
+  `tracker_url_remover` plugin still fetches ClearURLs rules from `cdn.jsdelivr.net` when it
+  initialises (the first start, then cached on disk), so a second start can hide it. The spike's
+  settings therefore set `plugins: {}`, which replaces upstream's default plugin list, and the
+  check asserts that no plugin and no engine other than the fake ones is loaded. The generated
+  settings of the real install must do the same.
 - **Review.** The repository has no `CODEOWNERS` file, so `runtimes/` has no automatic reviewer;
   a change there (a new pin, a new lock) needs the same review as any dependency change.
 - **Before the real install lands:** remove `IMPERIUM_SPIKE_NO_WORKING_DIR` from the launcher and
