@@ -451,6 +451,44 @@ impl Dom {
         }
     }
 
+    /// The visible text inside the DOM node `root` (or of it, for a text node), in document
+    /// order: what a person sees of an element that names another. Text under `aria-hidden`, and
+    /// what is typed into a field inside it, is left out.
+    fn shown_text(&self, root: usize, out: &mut Vec<String>) {
+        // The snapshot lists nodes in document order, so what is inside `root` follows it.
+        let mut at = root;
+        while at < self.kind.len() && self.contains_node(root, at) {
+            if self.kind[at] == 3 && self.visible(at) && !self.withheld(at, root) {
+                out.push(self.text[at].clone());
+            }
+            at += 1;
+        }
+    }
+
+    /// Whether the text node `index` is under `aria-hidden`, or inside a field (below `root`).
+    fn withheld(&self, index: usize, root: usize) -> bool {
+        let mut below_root = index != root;
+        let mut at = self.parent[index];
+        while let Some(ancestor) = at {
+            if self.attr(ancestor, "aria-hidden") == Some("true") {
+                return true;
+            }
+            if below_root
+                && matches!(
+                    self.name[ancestor].as_str(),
+                    "input" | "textarea" | "select"
+                )
+            {
+                return true;
+            }
+            if ancestor == root {
+                below_root = false;
+            }
+            at = self.parent[ancestor];
+        }
+        false
+    }
+
     /// Whether `ancestor` is `index` or contains it.
     fn contains_node(&self, ancestor: usize, mut index: usize) -> bool {
         loop {
@@ -467,7 +505,9 @@ impl Dom {
     /// Whether an opaque element drawn after `index` covers the whole of what is shown of it
     /// (`rect`: left, top, right, bottom).
     fn covered(&self, index: usize, rect: [f64; 4]) -> bool {
-        let Some(order) = self.layout[index].as_ref().and_then(|layout| layout.paint_order)
+        let Some(order) = self.layout[index]
+            .as_ref()
+            .and_then(|layout| layout.paint_order)
         else {
             return false;
         };
@@ -1025,8 +1065,6 @@ pub(crate) struct Page {
 
 struct Builder<'a> {
     ax: &'a [Ax],
-    /// The accessibility node of each DOM node, by backend id.
-    ax_of: HashMap<i64, usize>,
     dom: &'a Dom,
     view: Viewport,
     nodes: Vec<Node>,
@@ -1045,13 +1083,8 @@ impl Page {
         let dom = Dom::from_snapshot(snapshot)
             .ok_or("the browser gave no layout for the page, so it cannot be read")?;
         let tree = parse_ax(ax);
-        let mut ax_of = HashMap::new();
-        for (index, node) in tree.iter().enumerate() {
-            ax_of.entry(node.backend).or_insert(index);
-        }
         let mut builder = Builder {
             ax: &tree,
-            ax_of,
             dom: &dom,
             view,
             nodes: Vec::new(),
@@ -1205,11 +1238,12 @@ impl Builder<'_> {
             flatten(&pieces.join(" "))
         } else if let Some(related) = &node.related {
             // Named by other elements: only what a person sees of them, so a label kept out of
-            // sight cannot carry text into the name.
+            // sight cannot carry text into the name. Read from the DOM, as the browser leaves
+            // the text of a label it folds into a checkbox out of the accessibility tree.
             let mut pieces = Vec::new();
             for backend in related {
-                if let Some(&labeller) = self.ax_of.get(backend) {
-                    self.visible_text(labeller, &mut pieces);
+                if let Some(&labeller) = self.dom.by_backend.get(backend) {
+                    self.dom.shown_text(labeller, &mut pieces);
                 }
             }
             flatten(&pieces.join(" "))
@@ -2048,10 +2082,15 @@ mod tests {
     }
 
     fn ax_node(id: &str, role: &str, name: &str, backend: i64, children: &[&str]) -> Value {
+        // A node with a name has it from its contents; one without has no source.
+        let sources = if name.is_empty() {
+            json!([])
+        } else {
+            json!([{"type": "contents", "value": {"type": "computedString", "value": name}}])
+        };
         json!({
             "nodeId": id, "ignored": false, "role": {"type": "role", "value": role},
-            "name": {"type": "computedString", "value": name,
-                "sources": [{"type": "contents", "value": {"type": "computedString", "value": name}}]},
+            "name": {"type": "computedString", "value": name, "sources": sources},
             "backendDOMNodeId": backend, "childIds": children,
         })
     }
@@ -2156,14 +2195,19 @@ mod tests {
         let error = refs.resolve("button", &page.document).unwrap_err();
         assert!(error.contains("not a ref"), "{error}");
         let error = RefMap::default().resolve("ref_1", "loader-1").unwrap_err();
-        assert!(error.contains("nothing has been read from it yet"), "{error}");
+        assert!(
+            error.contains("nothing has been read from it yet"),
+            "{error}"
+        );
 
         // The same DOM node ids on a new document (a new process numbers its nodes afresh)
         // still restart the map: the document is told apart by the loader, not the node ids.
         let mut next = page.clone();
         next.document = "loader-2".into();
         next.tree(&mut refs, request).unwrap();
-        let error = refs.resolve(&format!("ref_{button}"), &page.document).unwrap_err();
+        let error = refs
+            .resolve(&format!("ref_{button}"), &page.document)
+            .unwrap_err();
         assert!(error.contains("earlier page"), "{error}");
     }
 
@@ -2375,9 +2419,17 @@ mod tests {
             assert_eq!(mask_card_numbers(kept), kept);
         }
         // The frame masks what it carries, and its own nonce is left alone.
-        let framed = frame_with("1", "https://e.test/?c=4111111111111111", "4111111111111111", "0123456789012345678901ab");
+        let framed = frame_with(
+            "1",
+            "https://e.test/?c=4111111111111111",
+            "4111111111111111",
+            "0123456789012345678901ab",
+        );
         assert!(!framed.contains("4111111111111111"), "{framed}");
-        assert!(framed.contains("nonce=\"0123456789012345678901ab\""), "{framed}");
+        assert!(
+            framed.contains("nonce=\"0123456789012345678901ab\""),
+            "{framed}"
+        );
     }
 
     #[test]

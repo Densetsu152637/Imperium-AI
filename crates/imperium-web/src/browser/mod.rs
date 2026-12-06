@@ -36,9 +36,9 @@ pub use session::Browser;
 pub(crate) use tools::escaped;
 #[cfg(test)]
 pub(crate) use tools::size_label;
+pub use tools::{BROWSER_INSTRUCTIONS, BrowserSetup, BrowserTools, Takeover, USER_DRIVING};
 #[cfg(test)]
 pub(crate) use tools::{BROWSER_TOOLS, render_notices, render_tabs};
-pub use tools::{BROWSER_INSTRUCTIONS, BrowserSetup, BrowserTools, Takeover, USER_DRIVING};
 
 /// Longest one quick request to the browser's debugger (listing or closing tabs) may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);

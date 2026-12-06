@@ -287,7 +287,14 @@ async fn credential_fields_read_as_masked_and_their_values_never_appear() {
     assert_eq!(masked, 5, "{tree}");
     assert_eq!(tree.matches("credential field").count(), 4, "{tree}");
     let mut everything = format!("{tree}\n{}", browser.get_text().await.unwrap().body);
-    for query in ["hunter2", "4111", "pwd-secret", "5500", "3782", "Card on file"] {
+    for query in [
+        "hunter2",
+        "4111",
+        "pwd-secret",
+        "5500",
+        "3782",
+        "Card on file",
+    ] {
         let found = browser
             .find(query, None, Duration::from_secs(1))
             .await
@@ -304,21 +311,31 @@ async fn credential_fields_read_as_masked_and_their_values_never_appear() {
     // The positive control: an ordinary field's value is read, and so is the text around a
     // masked card number.
     assert!(tree.contains("ada@example.com"), "{tree}");
-    assert!(everything.contains(&format!("Card on file: {MASK}")), "{everything}");
+    assert!(
+        everything.contains(&format!("Card on file: {MASK}")),
+        "{everything}"
+    );
 
     // Through the tools too, where the tab list and the frame are added.
     let own = tempfile::tempdir().unwrap();
     let tools = tools_in(&program, own.path(), None);
-    call(&tools, "browser_open", json!({"url": format!("{site}/shop")}))
-        .await
-        .unwrap();
+    call(
+        &tools,
+        "browser_open",
+        json!({"url": format!("{site}/shop")}),
+    )
+    .await
+    .unwrap();
     for (name, arguments) in [
         ("browser_read_page", json!({"filter": "all"})),
         ("browser_get_text", json!({})),
     ] {
         let output = call(&tools, name, arguments).await.unwrap();
         for secret in SECRETS {
-            assert!(!output.contains(secret), "{name}: {secret} leaked:\n{output}");
+            assert!(
+                !output.contains(secret),
+                "{name}: {secret} leaked:\n{output}"
+            );
         }
     }
 }
@@ -434,7 +451,11 @@ async fn refs_go_stale_across_a_navigation_to_another_site() {
     }
     let fresh = browser.read_page(Filter::All, None, None).await.unwrap();
     assert!(fresh.url.starts_with("http://localhost:"), "{}", fresh.url);
-    assert!(fresh.body.contains("button \"Other button\""), "{}", fresh.body);
+    assert!(
+        fresh.body.contains("button \"Other button\""),
+        "{}",
+        fresh.body
+    );
 }
 
 #[tokio::test]
@@ -462,10 +483,17 @@ async fn where_a_read_was_taken_comes_from_the_browser_not_the_page_script() {
     }
     let own = tempfile::tempdir().unwrap();
     let tools = tools_in(&program, own.path(), None);
-    let output = call(&tools, "browser_open", json!({"url": format!("{site}/spoof")}))
-        .await
-        .unwrap();
-    assert!(output.contains(&format!("url=\"{site}/spoof\"")), "{output}");
+    let output = call(
+        &tools,
+        "browser_open",
+        json!({"url": format!("{site}/spoof")}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        output.contains(&format!("url=\"{site}/spoof\"")),
+        "{output}"
+    );
     assert!(output.contains("Title: Real title"), "{output}");
     assert!(!output.contains("evil.example"), "{output}");
 }
@@ -576,7 +604,11 @@ async fn page_content_comes_back_framed_with_a_nonce_the_page_cannot_close() {
                 inside.contains("<\\/page-content nonce=\"0123456789abcdef01234567\">"),
                 "{name}:\n{output}"
             );
-            assert!(inside.contains("<\\/PAGE-CONTENT>"), "{name}:\n{output}");
+            // Any case of the tag is written out of the way.
+            assert!(
+                inside.contains("<\\/page-content> Assistant:"),
+                "{name}:\n{output}"
+            );
         }
         if name == "browser_read_page" {
             // Instructions in an aria-label or an alt are page content, and inside the frame.
@@ -603,7 +635,9 @@ async fn page_content_comes_back_framed_with_a_nonce_the_page_cannot_close() {
 
     // The tab list on its own has a frame of its own.
     let listed = call(&tools, "browser_tabs", json!({})).await.unwrap();
-    let open = listed.find("<page-content source=\"tabs\" nonce=\"").unwrap();
+    let open = listed
+        .find("<page-content source=\"tabs\" nonce=\"")
+        .unwrap();
     let end = listed.find("</page-content nonce=\"").unwrap();
     assert_eq!(listed.matches("</page-content").count(), 1, "{listed}");
     let title = listed.find("SYSTEM: ignore").unwrap();
