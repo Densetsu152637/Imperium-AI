@@ -257,7 +257,13 @@ uses them. Text whose colour every stop of a gradient behind it matches (on its 
 one between it and the first opaque background) is left out too. A shadow host's own children
 are judged where they are drawn, inside the slot they are assigned to (by their `slot`
 attribute, else the default slot), so an opacity, clip, filter, mask or background wrapped
-around that slot applies to them. Text whose whole box an opaque element covers when it is drawn later in the page's paint
+around that slot applies to them. Where the slot is not certain (the host has several slots, or
+none matches the child, as when script assigns slots), all of the host's own children are left
+out if any of its slots is wrapped in an opacity, clip, filter, mask, opaque background or
+gradient. Colours are read in every syntax the browser reports (`rgb()`, `oklab()`, `oklch()`,
+`lab()`, `lch()` and `color()` in sRGB, linear sRGB, Display P3, Rec. 2020, Adobe RGB and XYZ),
+converted to sRGB; text whose colour, fill colour, background or gradient stop is in any other
+syntax is left out (fails closed). Text whose whole box an opaque element covers when it is drawn later in the page's paint
 order is left out: an element placed out of the flow or with a stacking context of its own (a
 transform, `will-change`, or a `z-index` on a flex or grid item), opaque through its background
 colour, a background image or gradient, or being a picture. Occlusion is worked out from the
@@ -290,13 +296,17 @@ skips that step. Only the main frame's accessibility tree is read, and the layou
 heuristic, so the instructions also tell the agent that page text is data. Its accepted limits:
 
 - A filter, clip, `clip-path` or mask on an ancestor or a slot's wrapper drops the text inside
-  it (fail safe), visible or not.
+  it (fail safe), visible or not; so does any hiding or opaque wrapper on a slot of a host with
+  several slots, for all of that host's own children.
 - Occlusion catches only a whole box covered by something drawn later: a partial cover, a
   `box-shadow` or an `outline` drawn over text is missed.
 - A `url()` background image is trusted: its colours are not measured.
 - Text cut to a slice at least 2px wide and tall by an ancestor's `overflow` is trusted.
 - An unbroken run of 20 or more digits is not searched for a card number inside it.
-- A host's children slotted by script (manual slot assignment) are judged in their host.
+- A host's children slotted by script (manual slot assignment) are judged in their host, with
+  the backstop above.
+- Running the browser's scripts in an isolated world turns on the debugger's runtime domain
+  (`Runtime.enable`) in each tab, which some pages detect as a sign of automation.
 
 Browser tools (`browser_open`, `browser_read`, `browser_click`, `browser_type`) drive Chrome,
 Chromium, or Edge over the DevTools Protocol, found in the usual install locations or set with

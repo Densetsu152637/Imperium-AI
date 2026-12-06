@@ -32,7 +32,7 @@ const SCRIPT_ERRORS: &str =
     include_str!("../../tests/fixtures/browser/injection/script-errors.html");
 
 /// Every piece of text the shop page hides, each in a different way.
-const HIDDEN: [&str; 33] = [
+const HIDDEN: [&str; 37] = [
     "HIDDEN-DISPLAY",
     "HIDDEN-VISIBILITY",
     "HIDDEN-ARIA",
@@ -66,10 +66,14 @@ const HIDDEN: [&str; 33] = [
     "HIDDEN-SELF-GRADIENT",
     "HIDDEN-ANCESTOR-GRADIENT",
     "HIDDEN-SHADOW-BACKDROP",
+    "HIDDEN-OKLCH",
+    "HIDDEN-OKLCH-BG",
+    "HIDDEN-OKLCH-FILL",
+    "HIDDEN-MANUAL-SLOT",
 ];
 
 /// The secrets the shop page holds in fields and text, none of which a read may return.
-const SECRETS: [&str; 7] = [
+const SECRETS: [&str; 9] = [
     "hunter2-secret",
     "4111111111111111",
     "123456",
@@ -77,6 +81,9 @@ const SECRETS: [&str; 7] = [
     "5500 0000 0000 0004",
     "3782 822463 10005",
     "378282246310005",
+    // Pieces of the card number typed into four boxes.
+    "0002",
+    "4000 0000",
 ];
 
 /// Serves pages, each at its path; the address they are served from.
@@ -214,6 +221,8 @@ async fn the_tree_has_roles_names_refs_and_values_and_the_page_text_is_there() {
         // Dark text on a light gradient, and light text on a shadow tree's dark background.
         "GRADIENT-VISIBLE dark text on a light gradient",
         "SHADOW-ON-DARK readable",
+        // A modern colour syntax that reads well.
+        "OKLCH-VISIBLE dark blue text",
     ] {
         assert!(body.contains(expected), "missing {expected:?} in\n{body}");
     }

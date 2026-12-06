@@ -116,6 +116,19 @@
         '<div style="background: #000"><slot></slot></div>';
     }
   </script>
+  <p style="color: oklch(1 0 0)">HIDDEN-OKLCH</p>
+  <div style="background-color: oklch(0 0 0)"><p style="color: #000">HIDDEN-OKLCH-BG</p></div>
+  <p style="-webkit-text-fill-color: oklch(0.99 0.01 90)">HIDDEN-OKLCH-FILL</p>
+  <p style="color: oklch(0.25 0.05 260)">OKLCH-VISIBLE dark blue text</p>
+  <div id="manual-host"><span>HIDDEN-MANUAL-SLOT</span></div>
+  <script>
+    {
+      const host = document.getElementById("manual-host");
+      const root = host.attachShadow({ mode: "open", slotAssignment: "manual" });
+      root.innerHTML = '<slot name="shown"></slot><div style="opacity: 0"><slot name="gone"></slot></div>';
+      root.querySelector('slot[name="gone"]').assign(host.querySelector("span"));
+    }
+  </script>
   <div id="card-boxes">
     <input aria-label="Group 1" value="4000" size="4">
     <input aria-label="Group 2" value="0000" size="4">

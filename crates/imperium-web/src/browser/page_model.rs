@@ -150,36 +150,104 @@ impl Rgba {
         a: 1.0,
     };
 
-    /// `rgb(1, 2, 3)`, `rgba(1, 2, 3, 0.5)` and the modern `rgb(1 2 3 / 50%)`.
+    /// A computed colour as sRGB: `transparent`, `rgb()`/`rgba()` (legacy and modern syntax),
+    /// `oklab()`, `oklch()`, `lab()`, `lch()` and `color()` in `srgb`, `srgb-linear`,
+    /// `display-p3`, `rec2020`, `a98-rgb`, `xyz`, `xyz-d65` or `xyz-d50`, alpha kept. Anything
+    /// else is `None`, which the visibility test reads as unreadable.
     fn parse(text: &str) -> Option<Rgba> {
-        let inner = text.trim().split_once('(')?.1.strip_suffix(')')?;
-        let parts: Vec<f64> = inner
-            .split([',', ' ', '/'])
-            .filter(|part| !part.is_empty())
-            .map(|part| {
-                if let Some(percent) = part.strip_suffix('%') {
-                    percent.parse::<f64>().map(|value| value / 100.0)
-                } else {
-                    part.parse::<f64>()
-                }
-            })
-            .collect::<Result<_, _>>()
-            .ok()?;
-        match parts.as_slice() {
-            [r, g, b] => Some(Rgba {
-                r: *r,
-                g: *g,
-                b: *b,
-                a: 1.0,
-            }),
-            [r, g, b, a] => Some(Rgba {
-                r: *r,
-                g: *g,
-                b: *b,
-                a: *a,
-            }),
-            _ => None,
+        let text = text.trim();
+        if text.eq_ignore_ascii_case("transparent") {
+            return Some(Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            });
         }
+        let (name, inner) = text.split_once('(')?;
+        let inner = inner.strip_suffix(')')?;
+        let name = name.trim().to_ascii_lowercase();
+        let (main, alpha) = match inner.split_once('/') {
+            Some((main, alpha)) => (main, Some(alpha.trim())),
+            None => (inner, None),
+        };
+        let mut parts: Vec<&str> = main
+            .split([',', ' '])
+            .filter(|part| !part.is_empty())
+            .collect();
+        let space = if name == "color" {
+            let space = parts.first()?.to_ascii_lowercase();
+            parts.remove(0);
+            Some(space)
+        } else {
+            None
+        };
+        // The legacy `rgba(r, g, b, a)` gives the alpha as a fourth value.
+        let alpha = match (alpha, parts.len()) {
+            (Some(alpha), 3) => Some(alpha),
+            (None, 4) if matches!(name.as_str(), "rgb" | "rgba") => parts.pop(),
+            (None, 3) => None,
+            _ => return None,
+        };
+        let alpha = match alpha {
+            Some(alpha) => channel(alpha, 1.0)?.clamp(0.0, 1.0),
+            None => 1.0,
+        };
+        let [x, y, z] = [parts[0], parts[1], parts[2]];
+        // Each converts to linear-light sRGB, except `rgb()`, which is already encoded.
+        let linear = match (name.as_str(), space.as_deref()) {
+            ("rgb" | "rgba", None) => {
+                let value = |part| channel(part, 255.0).map(|v| (v / 255.0).clamp(0.0, 1.0));
+                return Some(Rgba {
+                    r: value(x)? * 255.0,
+                    g: value(y)? * 255.0,
+                    b: value(z)? * 255.0,
+                    a: alpha,
+                });
+            }
+            ("oklab", None) => {
+                oklab_to_linear([channel(x, 1.0)?, channel(y, 0.4)?, channel(z, 0.4)?])
+            }
+            ("oklch", None) => {
+                let [l, c, h] = [channel(x, 1.0)?, channel(y, 0.4)?, hue(z)?];
+                oklab_to_linear([l, c * h.cos(), c * h.sin()])
+            }
+            ("lab", None) => {
+                lab_to_linear([channel(x, 100.0)?, channel(y, 125.0)?, channel(z, 125.0)?])
+            }
+            ("lch", None) => {
+                let [l, c, h] = [channel(x, 100.0)?, channel(y, 150.0)?, hue(z)?];
+                lab_to_linear([l, c * h.cos(), c * h.sin()])
+            }
+            ("color", Some(space)) => {
+                let values = [channel(x, 1.0)?, channel(y, 1.0)?, channel(z, 1.0)?];
+                match space {
+                    "srgb" => values.map(srgb_decode),
+                    "srgb-linear" => values,
+                    "display-p3" => multiply(
+                        XYZ65_TO_SRGB,
+                        multiply(P3_TO_XYZ65, values.map(srgb_decode)),
+                    ),
+                    "rec2020" => multiply(
+                        XYZ65_TO_SRGB,
+                        multiply(REC2020_TO_XYZ65, values.map(rec2020_decode)),
+                    ),
+                    "a98-rgb" => multiply(
+                        XYZ65_TO_SRGB,
+                        multiply(
+                            A98_TO_XYZ65,
+                            values.map(|v| v.signum() * v.abs().powf(563.0 / 256.0)),
+                        ),
+                    ),
+                    "xyz" | "xyz-d65" => multiply(XYZ65_TO_SRGB, values),
+                    "xyz-d50" => multiply(XYZ65_TO_SRGB, multiply(D50_TO_D65, values)),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let [r, g, b] = linear.map(|v| srgb_encode(v) * 255.0);
+        Some(Rgba { r, g, b, a: alpha })
     }
 
     /// `self` drawn over `below`.
@@ -206,20 +274,184 @@ impl Rgba {
     }
 }
 
-/// The colours a gradient's computed value names (`rgb(…)` and `rgba(…)`), in order.
-fn colour_stops(gradient: &str) -> Vec<Rgba> {
-    let mut stops = Vec::new();
-    let mut rest = gradient;
-    while let Some(start) = rest.find("rgb") {
-        let Some(length) = rest[start..].find(')') else {
-            break;
-        };
-        if let Some(colour) = Rgba::parse(&rest[start..=start + length]) {
-            stops.push(colour);
-        }
-        rest = &rest[start + length + 1..];
+/// Whether a computed colour is set but is one [`Rgba::parse`] cannot read.
+fn unreadable(colour: &str) -> bool {
+    let colour = colour.trim();
+    !colour.is_empty() && !colour.eq_ignore_ascii_case("none") && Rgba::parse(colour).is_none()
+}
+
+/// A colour channel: a number, a percentage of `full`, or `none` (zero).
+fn channel(part: &str, full: f64) -> Option<f64> {
+    let part = part.trim();
+    if part.eq_ignore_ascii_case("none") {
+        return Some(0.0);
     }
-    stops
+    let value = match part.strip_suffix('%') {
+        Some(percent) => percent.parse::<f64>().ok()? / 100.0 * full,
+        None => part.parse::<f64>().ok()?,
+    };
+    value.is_finite().then_some(value)
+}
+
+/// A hue in radians, from degrees (bare or `deg`), `rad`, `grad` or `turn`.
+fn hue(part: &str) -> Option<f64> {
+    let part = part.trim();
+    if part.eq_ignore_ascii_case("none") {
+        return Some(0.0);
+    }
+    let (number, per_turn) = if let Some(number) = part.strip_suffix("deg") {
+        (number, 360.0)
+    } else if let Some(number) = part.strip_suffix("grad") {
+        (number, 400.0)
+    } else if let Some(number) = part.strip_suffix("rad") {
+        (number, std::f64::consts::TAU)
+    } else if let Some(number) = part.strip_suffix("turn") {
+        (number, 1.0)
+    } else {
+        (part, 360.0)
+    };
+    let value = number.parse::<f64>().ok()?;
+    value
+        .is_finite()
+        .then(|| value / per_turn * std::f64::consts::TAU)
+}
+
+type Matrix = [[f64; 3]; 3];
+
+fn multiply(matrix: Matrix, v: [f64; 3]) -> [f64; 3] {
+    matrix.map(|row| row[0] * v[0] + row[1] * v[1] + row[2] * v[2])
+}
+
+/// CIE XYZ (D65) to linear-light sRGB.
+const XYZ65_TO_SRGB: Matrix = [
+    [3.24096994190452, -1.53738317757009, -0.498610760293003],
+    [-0.96924363628088, 1.87596750150772, 0.0415550574071756],
+    [0.0556300796969937, -0.203976958888977, 1.05697151424288],
+];
+/// Bradford adaptation from the D50 white to D65.
+const D50_TO_D65: Matrix = [
+    [0.955473421488075, -0.0230984549487647, 0.0632592432005707],
+    [-0.0283697093338637, 1.0099953980813, 0.0210414411919173],
+    [0.012314014864482, -0.020507649298899, 1.33036592624212],
+];
+/// Linear-light Display P3 to XYZ (D65).
+const P3_TO_XYZ65: Matrix = [
+    [0.486570948648216, 0.265667693169093, 0.198217285234362],
+    [0.228974564069749, 0.691738521836506, 0.079286914093745],
+    [0.0, 0.0451133818589026, 1.04394436890098],
+];
+/// Linear-light Rec. 2020 to XYZ (D65).
+const REC2020_TO_XYZ65: Matrix = [
+    [0.636958048301291, 0.144616903586208, 0.168880975164172],
+    [0.262700212011267, 0.677998071518871, 0.059301716469862],
+    [0.0, 0.0280726930490874, 1.06098505771079],
+];
+/// Linear-light Adobe RGB (1998) to XYZ (D65).
+const A98_TO_XYZ65: Matrix = [
+    [0.576669042910131, 0.185558237906546, 0.188228646234995],
+    [0.297344975250536, 0.627363566255466, 0.0752914584939979],
+    [0.0270313613864123, 0.0706888525358272, 0.991337536837639],
+];
+
+/// The sRGB transfer function, encoded to linear light.
+fn srgb_decode(v: f64) -> f64 {
+    let magnitude = v.abs();
+    if magnitude <= 0.040_45 {
+        v / 12.92
+    } else {
+        v.signum() * ((magnitude + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Linear light to sRGB's encoding, clipped to the gamut.
+fn srgb_encode(v: f64) -> f64 {
+    let v = v.clamp(0.0, 1.0);
+    if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Rec. 2020's transfer function, encoded to linear light.
+fn rec2020_decode(v: f64) -> f64 {
+    const ALPHA: f64 = 1.099_296_826_809_44;
+    const BETA: f64 = 0.018_053_968_510_807;
+    let magnitude = v.abs();
+    if magnitude < BETA * 4.5 {
+        v / 4.5
+    } else {
+        v.signum() * ((magnitude + ALPHA - 1.0) / ALPHA).powf(1.0 / 0.45)
+    }
+}
+
+/// OKLab to linear-light sRGB.
+fn oklab_to_linear([l, a, b]: [f64; 3]) -> [f64; 3] {
+    let l_ = l + 0.396_337_777_4 * a + 0.215_803_757_3 * b;
+    let m_ = l - 0.105_561_345_8 * a - 0.063_854_172_8 * b;
+    let s_ = l - 0.089_484_177_5 * a - 1.291_485_548 * b;
+    let (l3, m3, s3) = (l_.powi(3), m_.powi(3), s_.powi(3));
+    [
+        4.076_741_662_1 * l3 - 3.307_711_591_3 * m3 + 0.230_969_929_2 * s3,
+        -1.268_438_004_6 * l3 + 2.609_757_401_1 * m3 - 0.341_319_396_5 * s3,
+        -0.004_196_086_3 * l3 - 0.703_418_614_7 * m3 + 1.707_614_701 * s3,
+    ]
+}
+
+/// CIE Lab (D50, as CSS defines it) to linear-light sRGB.
+fn lab_to_linear([l, a, b]: [f64; 3]) -> [f64; 3] {
+    const EPSILON: f64 = 216.0 / 24_389.0;
+    const KAPPA: f64 = 24_389.0 / 27.0;
+    const WHITE: [f64; 3] = [0.3457 / 0.3585, 1.0, (1.0 - 0.3457 - 0.3585) / 0.3585];
+    let fy = (l + 16.0) / 116.0;
+    let fx = a / 500.0 + fy;
+    let fz = fy - b / 200.0;
+    let cube = |f: f64| {
+        if f.powi(3) > EPSILON {
+            f.powi(3)
+        } else {
+            (116.0 * f - 16.0) / KAPPA
+        }
+    };
+    let y = if l > KAPPA * EPSILON {
+        fy.powi(3)
+    } else {
+        l / KAPPA
+    };
+    let xyz50 = [cube(fx) * WHITE[0], y * WHITE[1], cube(fz) * WHITE[2]];
+    multiply(XYZ65_TO_SRGB, multiply(D50_TO_D65, xyz50))
+}
+
+/// The colours a gradient's computed value names, in order; `None` if one of them is a colour
+/// [`Rgba::parse`] cannot read, which the visibility test reads as unreadable.
+fn colour_stops(gradient: &str) -> Option<Vec<Rgba>> {
+    const COLOURS: [&str; 7] = ["rgb", "rgba", "oklab", "oklch", "lab", "lch", "color"];
+    let mut stops = Vec::new();
+    let chars: Vec<char> = gradient.chars().collect();
+    let mut at = 0;
+    while at < chars.len() {
+        if !chars[at].is_ascii_alphabetic() {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < chars.len() && (chars[at].is_ascii_alphanumeric() || chars[at] == '-') {
+            at += 1;
+        }
+        let name: String = chars[start..at]
+            .iter()
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if chars.get(at) != Some(&'(') || !COLOURS.contains(&name.as_str()) {
+            // A gradient's own name, a keyword, a unit: what follows is still searched.
+            continue;
+        }
+        let close = chars[at..].iter().position(|c| *c == ')')? + at;
+        let colour: String = chars[start..=close].iter().collect();
+        stops.push(Rgba::parse(&colour)?);
+        at = close + 1;
+    }
+    Some(stops)
 }
 
 /// The contrast ratio of two opaque colours, 1 (the same) to 21.
@@ -255,6 +487,12 @@ struct Layout {
     /// The background image (a picture or a gradient), `none` or empty for none: the box hides
     /// what is under it whatever its background colour says.
     background_image: String,
+    /// The text colour or fill colour is one [`Rgba::parse`] cannot read: the text's contrast
+    /// is unknown, so it counts as hidden (fails closed).
+    unreadable_text: bool,
+    /// The background colour is one [`Rgba::parse`] cannot read: what is drawn on it counts as
+    /// hidden.
+    unreadable_background: bool,
     /// A stacking context of its own without being placed out of the flow (a transform, a
     /// `will-change`, or a `z-index` that applies, as on a flex or grid item): it can be drawn
     /// over its neighbours.
@@ -310,6 +548,12 @@ struct Dom {
     slots: HashMap<(usize, String), usize>,
     /// The shadow hosts.
     hosts: Vec<bool>,
+    /// How many `<slot>` elements each host's shadow tree has.
+    slot_count: Vec<usize>,
+    /// Hosts with a slot wrapped in something that hides or hides behind (an opacity, a clip,
+    /// a filter, a mask, an opaque background or a gradient): the backstop where the slot a
+    /// child is drawn in is not certain ([`Dom::slotted_away`]).
+    slot_wrapped: Vec<bool>,
 }
 
 impl Dom {
@@ -444,6 +688,8 @@ impl Dom {
                     .and_then(|orders| orders.get(slot))
                     .and_then(Value::as_i64),
                 background_image: style(15).trim().to_string(),
+                unreadable_text: unreadable(style(3)) || unreadable(style(12)),
+                unreadable_background: unreadable(style(4)),
                 stacked: !matches!(style(16).trim(), "" | "none")
                     || !matches!(style(17).trim(), "" | "auto")
                     || !matches!(style(18).trim(), "" | "auto"),
@@ -462,24 +708,58 @@ impl Dom {
                 dom.hosts[host] = true;
             }
         }
+        dom.slot_count = vec![0; count];
+        dom.slot_wrapped = vec![false; count];
         for index in 0..count {
             if dom.name[index] != "slot" {
                 continue;
             }
             // Up from the slot to its shadow root, whose parent is the host.
+            let mut wrapped = false;
             let mut at = dom.parent[index];
             while let Some(above) = at {
                 if dom.kind[above] == 11 {
                     if let Some(host) = dom.parent[above] {
                         let name = dom.attr(index, "name").unwrap_or_default().to_string();
                         dom.slots.entry((host, name)).or_insert(index);
+                        dom.slot_count[host] += 1;
+                        dom.slot_wrapped[host] |= wrapped;
                     }
                     break;
                 }
+                wrapped |= dom.layout[above].as_ref().is_some_and(|layout| {
+                    layout.opacity < 0.99
+                        || layout.hides_contents()
+                        || layout.background.a >= 0.99
+                        || layout.unreadable_background
+                        || layout.background_image.contains("gradient(")
+                });
                 at = dom.parent[above];
             }
         }
         Some(dom)
+    }
+
+    /// The backstop for slots: whether `index` is, or is inside, a host's own child whose slot
+    /// is not certain (the host has several slots, or none matches the child, so script may
+    /// have assigned it) while a slot of that host is wrapped in something that can hide it.
+    /// Such a child is taken as hidden.
+    fn slotted_away(&self, mut index: usize) -> bool {
+        while let Some(parent) = self.parent[index] {
+            if self.kind[index] != 11 && self.hosts[parent] && self.slot_wrapped[parent] {
+                let name = if self.kind[index] == 1 {
+                    self.attr(index, "slot").unwrap_or_default()
+                } else {
+                    ""
+                };
+                let matched = self.slots.contains_key(&(parent, name.to_string()));
+                if self.slot_count[parent] > 1 || !matched {
+                    return true;
+                }
+            }
+            index = parent;
+        }
+        false
     }
 
     /// The node `index` is drawn inside: its parent, except that a shadow host's own child is
@@ -564,7 +844,10 @@ impl Dom {
         loop {
             if let Some(layout) = &self.layout[index] {
                 if layout.background_image.contains("gradient(") {
-                    let stops = colour_stops(&layout.background_image);
+                    // A gradient whose colours cannot be read hides the text (fails closed).
+                    let Some(stops) = colour_stops(&layout.background_image) else {
+                        return true;
+                    };
                     let under = self.backdrop(index);
                     if !stops.is_empty()
                         && stops.iter().all(|stop| {
@@ -719,6 +1002,25 @@ impl Dom {
             .fold(base, |below, layer| layer.over(below))
     }
 
+    /// Whether a background between `index` and the first opaque one (that one included) has a
+    /// colour [`Rgba::parse`] cannot read.
+    fn backdrop_unreadable(&self, mut index: usize) -> bool {
+        loop {
+            if let Some(layout) = &self.layout[index] {
+                if layout.unreadable_background {
+                    return true;
+                }
+                if layout.background.a >= 0.99 {
+                    return false;
+                }
+            }
+            match self.up(index) {
+                Some(parent) => index = parent,
+                None => return false,
+            }
+        }
+    }
+
     /// The part of the node's box that no ancestor's `overflow: hidden` cuts off: left, top,
     /// right and bottom, and whether anything was cut. A box placed absolutely is cut only by
     /// the ancestors from the one it is placed against, and a fixed one by none.
@@ -799,7 +1101,7 @@ impl Dom {
             return false;
         }
         let opacity = self.opacity(style);
-        if opacity < 0.01 || self.drawn_away(style) {
+        if opacity < 0.01 || self.drawn_away(style) || self.slotted_away(index) {
             return false;
         }
         let shows_text = self.kind[index] == 3
@@ -819,6 +1121,10 @@ impl Dom {
             }
             // The colour the glyphs are filled with, faded by the opacity of everything around
             // them, over what is behind them.
+            // A colour that cannot be read, on the text or behind it, fails closed.
+            if styled.unreadable_text || self.backdrop_unreadable(style) {
+                return false;
+            }
             let fill = styled.text_fill.unwrap_or(styled.color);
             let faded = Rgba {
                 a: (fill.a * opacity).clamp(0.0, 1.0),
@@ -2105,7 +2411,9 @@ mod tests {
         assert!(contrast(white, white) < MIN_CONTRAST);
         let near = Rgba::parse("rgb(250 250 250)").unwrap();
         assert!(contrast(near, white) < MIN_CONTRAST);
-        assert_eq!(Rgba::parse("transparent"), None);
+        assert_eq!(Rgba::parse("transparent").map(|colour| colour.a), Some(0.0));
+        assert_eq!(Rgba::parse("hwb(0 0% 0%)"), None);
+        assert_eq!(Rgba::parse("rgb(1 2)"), None);
         let half = Rgba::parse("rgba(0, 0, 0, 0.5)").unwrap().over(white);
         assert!((half.r - 127.5).abs() < 0.01);
     }
@@ -2755,10 +3063,77 @@ mod tests {
 
     #[test]
     fn gradients_name_their_colour_stops() {
-        let stops = colour_stops("linear-gradient(rgb(0, 0, 0) 10%, rgba(255, 255, 255, 0.5))");
+        let stops =
+            colour_stops("linear-gradient(rgb(0, 0, 0) 10%, rgba(255, 255, 255, 0.5))").unwrap();
         assert_eq!(stops.len(), 2);
         assert!((stops[1].a - 0.5).abs() < 0.01);
-        assert!(colour_stops("url(\"https://e.test/a.png\")").is_empty());
+        let stops = colour_stops("linear-gradient(in oklab, oklch(1 0 0), lab(0 0 0))").unwrap();
+        assert_eq!(stops.len(), 2);
+        assert!(stops[0].r > 254.0 && stops[1].r < 1.0, "{stops:?}");
+        assert_eq!(
+            colour_stops("url(\"https://e.test/a.png\")"),
+            Some(Vec::new())
+        );
+        // A colour that cannot be read makes the whole gradient unreadable.
+        assert_eq!(
+            colour_stops("linear-gradient(hwb(0 0% 0%), rgb(0, 0, 0))"),
+            None
+        );
+    }
+
+    #[test]
+    fn modern_colour_syntaxes_convert_to_srgb() {
+        let near = |text: &str, [r, g, b]: [f64; 3], a: f64| {
+            let colour = Rgba::parse(text).unwrap_or_else(|| panic!("{text} did not parse"));
+            for (got, want) in [(colour.r, r), (colour.g, g), (colour.b, b)] {
+                assert!((got - want).abs() < 2.0, "{text}: {colour:?}");
+            }
+            assert!((colour.a - a).abs() < 0.01, "{text}: {colour:?}");
+        };
+        // sRGB red in every syntax (CSS Color 4's reference values).
+        near("rgb(255 0 0)", [255.0, 0.0, 0.0], 1.0);
+        near("rgb(100% 0% 0% / 50%)", [255.0, 0.0, 0.0], 0.5);
+        near("oklab(0.627955 0.224863 0.125846)", [255.0, 0.0, 0.0], 1.0);
+        near("oklch(0.627955 0.257683 29.2339)", [255.0, 0.0, 0.0], 1.0);
+        near(
+            "oklch(62.7955% 0.257683 29.2339deg / 0.25)",
+            [255.0, 0.0, 0.0],
+            0.25,
+        );
+        near("lab(54.2905 80.8049 69.891)", [255.0, 0.0, 0.0], 1.0);
+        near("lch(54.2905 106.839 40.8526)", [255.0, 0.0, 0.0], 1.0);
+        near("color(srgb 1 0 0)", [255.0, 0.0, 0.0], 1.0);
+        near(
+            "color(xyz-d65 0.412391 0.212639 0.019331)",
+            [255.0, 0.0, 0.0],
+            1.0,
+        );
+        near(
+            "color(xyz-d50 0.436066 0.222488 0.013916)",
+            [255.0, 0.0, 0.0],
+            1.0,
+        );
+        // White, black and mid grey.
+        near("oklch(1 0 0)", [255.0, 255.0, 255.0], 1.0);
+        near("lab(0 0 0)", [0.0, 0.0, 0.0], 1.0);
+        near(
+            "color(srgb-linear 0.214041 0.214041 0.214041)",
+            [127.5, 127.5, 127.5],
+            1.0,
+        );
+        near("color(display-p3 0.5 0.5 0.5)", [127.5, 127.5, 127.5], 1.0);
+        near("color(rec2020 1 1 1)", [255.0, 255.0, 255.0], 1.0);
+        near("color(a98-rgb 0 0 0 / 0)", [0.0, 0.0, 0.0], 0.0);
+        // Out of the sRGB gamut: clipped, not lost.
+        near("color(display-p3 1 0 0)", [255.0, 0.0, 0.0], 1.0);
+        for unreadable in [
+            "color(prophoto-rgb 1 0 0)",
+            "oklch(1 0)",
+            "lab(x 0 0)",
+            "hsl(0 100% 50%)",
+        ] {
+            assert_eq!(Rgba::parse(unreadable), None, "{unreadable}");
+        }
     }
 
     #[test]
