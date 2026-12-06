@@ -68,11 +68,11 @@ pub use quiet::{Background, RunNow, Waited, wait_for_quiet};
 pub use read_gate::ReadGate;
 pub use replay::{ReplayAnswer, ReplayRequest, ReplayRole, SubagentReplay};
 pub use review::{ReviewArgs, ReviewEffort, ReviewKind, ReviewTarget, review_prompt};
+pub use scope_store::{inherit_scopes, scopes_dir};
 pub use session::{
     BridgeError, Session, SessionClosed, SessionConfig, SessionMemory, SessionOptions,
     new_session_id,
 };
-pub use scope_store::{inherit_scopes, scopes_dir};
 pub use spill::{RESULT_LIKE_DIRS, SAVED_TO, SPILL_MARKER, is_result_like, results_dir};
 pub use status::next_attempt;
 pub use title::task_title;
