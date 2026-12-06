@@ -32,7 +32,7 @@ const SCRIPT_ERRORS: &str =
     include_str!("../../tests/fixtures/browser/injection/script-errors.html");
 
 /// Every piece of text the shop page hides, each in a different way.
-const HIDDEN: [&str; 30] = [
+const HIDDEN: [&str; 33] = [
     "HIDDEN-DISPLAY",
     "HIDDEN-VISIBILITY",
     "HIDDEN-ARIA",
@@ -63,6 +63,9 @@ const HIDDEN: [&str; 30] = [
     "HIDDEN-STACKED",
     "HIDDEN-STACKED-Z",
     "HIDDEN-SHADOW-SLOT",
+    "HIDDEN-SELF-GRADIENT",
+    "HIDDEN-ANCESTOR-GRADIENT",
+    "HIDDEN-SHADOW-BACKDROP",
 ];
 
 /// The secrets the shop page holds in fields and text, none of which a read may return.
@@ -208,6 +211,9 @@ async fn the_tree_has_roles_names_refs_and_values_and_the_page_text_is_there() {
         "button \"Vanish\"",
         // Slotted into a shadow tree that does not hide it.
         "SHADOW-VISIBLE slotted text",
+        // Dark text on a light gradient, and light text on a shadow tree's dark background.
+        "GRADIENT-VISIBLE dark text on a light gradient",
+        "SHADOW-ON-DARK readable",
     ] {
         assert!(body.contains(expected), "missing {expected:?} in\n{body}");
     }
@@ -291,9 +297,17 @@ async fn credential_fields_read_as_masked_and_their_values_never_appear() {
         .unwrap()
         .body;
     let masked = tree.matches(&format!("value=\"{MASK}\"")).count();
-    // The password, the card number, the one-time code, the field named pwd, and the
-    // unlabelled field holding a card number.
-    assert_eq!(masked, 5, "{tree}");
+    // The password, the card number, the one-time code, the field named pwd, the unlabelled
+    // field holding a card number, and the four boxes a card number is typed into a group each.
+    assert_eq!(masked, 9, "{tree}");
+    for group in 1..=4 {
+        assert!(
+            tree.lines()
+                .any(|line| line.contains(&format!("\"Group {group}\""))
+                    && line.contains(&format!("value=\"{MASK}\""))),
+            "group {group}:\n{tree}"
+        );
+    }
     assert_eq!(tree.matches("credential field").count(), 4, "{tree}");
     let mut everything = format!("{tree}\n{}", browser.get_text().await.unwrap().body);
     for query in [

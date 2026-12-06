@@ -52,8 +52,10 @@ pub struct Browser {
     /// made for.
     refs: HashMap<u32, RefMap>,
     /// The isolated world scripts run in, for the active tab's current document: its debugger
-    /// session, the main frame's loader id, and the execution context.
-    world: Option<(String, String, i64)>,
+    /// session, the main frame's loader id, and the execution context's never-reused id.
+    world: Option<(String, String, String)>,
+    /// The debugger sessions on which the runtime reports its execution contexts.
+    runtime_on: Vec<String>,
     /// When a tool last used this browser, for closing it when idle.
     last_used: Instant,
     /// The tabs and context are already closed.
@@ -127,6 +129,7 @@ impl Browser {
             pending_downloads: Vec::new(),
             refs: HashMap::new(),
             world: None,
+            runtime_on: Vec::new(),
             last_used: Instant::now(),
             closed: false,
             _live: live,
@@ -231,7 +234,11 @@ impl Browser {
     /// The isolated world of the active tab's main frame: scripts there share the page's DOM
     /// but none of its JavaScript, so a page that replaces `JSON.stringify`, a DOM method or a
     /// getter cannot change what they do or see. Made once per document.
-    async fn world(&mut self) -> Result<i64, String> {
+    ///
+    /// The world is named by the id the browser never reuses (`uniqueContextId`, from the
+    /// `Runtime.executionContextCreated` it reports), not by its number, which a later document
+    /// or process may give another context.
+    async fn world(&mut self) -> Result<String, String> {
         let tree = self.call("Page.getFrameTree", json!({})).await?;
         let frame = &tree["frameTree"]["frame"];
         let id = frame["id"]
@@ -243,18 +250,30 @@ impl Browser {
             && *session == self.session
             && *known == loader
         {
-            return Ok(*context);
+            return Ok(context.clone());
+        }
+        if !self.runtime_on.contains(&self.session) {
+            self.call("Runtime.enable", json!({})).await?;
+            self.runtime_on.push(self.session.clone());
+            if self.runtime_on.len() > MAX_TABS * 4 {
+                self.runtime_on.remove(0);
+            }
         }
         let made = self
             .call(
                 "Page.createIsolatedWorld",
-                json!({"frameId": id, "worldName": "imperium", "grantUniveralAccess": false}),
+                json!({"frameId": id, "worldName": WORLD_NAME, "grantUniveralAccess": false}),
             )
             .await?;
+        // The browser reports the new context before it answers, so it is known by now.
         let context = made["executionContextId"]
             .as_i64()
+            .and_then(|number| {
+                self.conn
+                    .unique_context(&self.session, number, &id, WORLD_NAME)
+            })
             .ok_or("the browser made no world to run the script in")?;
-        self.world = Some((self.session.clone(), loader, context));
+        self.world = Some((self.session.clone(), loader, context.clone()));
         Ok(context)
     }
 
@@ -273,7 +292,7 @@ impl Browser {
                     "Runtime.evaluate",
                     json!({
                         "expression": expression,
-                        "contextId": context,
+                        "uniqueContextId": context,
                         "returnByValue": true,
                         "awaitPromise": true,
                         "userGesture": gesture,
@@ -1203,6 +1222,9 @@ impl Browser {
         Ok(())
     }
 }
+
+/// The name of the isolated world the browser's own scripts run in.
+const WORLD_NAME: &str = "imperium";
 
 /// What a read of the page returned.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -106,7 +106,16 @@ mod tests {
                     "id": session.replacen('S', "T", 1), "loaderId": "L0"
                 }}}))
             }
-            "Page.createIsolatedWorld" => Reply::Answer(json!({"executionContextId": 7})),
+            // The context is reported, as a browser does, before the answer.
+            "Page.createIsolatedWorld" => Reply::EventThen(
+                json!({"method": "Runtime.executionContextCreated",
+                "sessionId": command["sessionId"],
+                "params": {"context": {
+                    "id": 7, "name": params["worldName"], "uniqueId": "U7",
+                    "auxData": {"frameId": params["frameId"]}
+                }}}),
+                json!({"executionContextId": 7}),
+            ),
             "Target.getTargets" => Reply::Answer(json!({"targetInfos": [
                 {"targetId": "T0", "type": "page", "url": "about:blank", "title": ""}
             ]})),

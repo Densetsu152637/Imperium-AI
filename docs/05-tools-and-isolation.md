@@ -253,9 +253,11 @@ below 6px, or coloured like its background (contrast below 1.1:1, measured with 
 colour faded by the opacity of everything around it) is left out. So is text in or under an
 element with a `clip-path`, `filter`, `mask-image` or `clip` other than none: these can hide text
 whatever its colours, so none is trusted, and this fails safe, leaving out some visible text that
-uses them. Text a page puts into a shadow tree through a `<slot>` that the shadow tree wraps in
-an opacity, clip, filter or mask is left out too (the snapshot does not say which slot it is drawn
-in). Text whose whole box an opaque element covers when it is drawn later in the page's paint
+uses them. Text whose colour every stop of a gradient behind it matches (on its own element or
+one between it and the first opaque background) is left out too. A shadow host's own children
+are judged where they are drawn, inside the slot they are assigned to (by their `slot`
+attribute, else the default slot), so an opacity, clip, filter, mask or background wrapped
+around that slot applies to them. Text whose whole box an opaque element covers when it is drawn later in the page's paint
 order is left out: an element placed out of the flow or with a stacking context of its own (a
 transform, `will-change`, or a `z-index` on a flex or grid item), opaque through its background
 colour, a background image or gradient, or being a picture. Occlusion is worked out from the
@@ -270,7 +272,8 @@ reads as `•••`, and nothing inside it is read. A card number anywhere read
 digits in groups separated by single spaces, hyphens, dots or slashes that pass the Luhn check,
 looked for at every group boundary of a longer run (so `Qty 2 4111 1111 1111 1111` is found) and
 across text pieces that follow each other under one parent (a number written in spans); `find`
-masks names and values before matching. All of it comes back inside a
+masks names and values before matching. A card number typed into boxes that follow each other
+under one parent, a group a box, is masked in every box. All of it comes back inside a
 `<page-content tab url nonce>` frame closed by a tag with the same random 96-bit nonce, with any
 `</page-content` in the page written as `<\/page-content`, then a line saying it is data. The tab
 list (whose titles and URLs the pages chose) is inside the same frame; `browser_tabs` and
@@ -284,8 +287,16 @@ only that the page script failed, never what the page threw. `browser_open`, `br
 `browser_switch` return the same framed text for now (they are aliases and will go).
 `browser_find`'s model comes from the host (`BrowserSetup::with_find_model`); without one it
 skips that step. Only the main frame's accessibility tree is read, and the layout test is a
-heuristic (the colours of a gradient or image behind text are not measured), so the instructions
-also tell the agent that page text is data.
+heuristic, so the instructions also tell the agent that page text is data. Its accepted limits:
+
+- A filter, clip, `clip-path` or mask on an ancestor or a slot's wrapper drops the text inside
+  it (fail safe), visible or not.
+- Occlusion catches only a whole box covered by something drawn later: a partial cover, a
+  `box-shadow` or an `outline` drawn over text is missed.
+- A `url()` background image is trusted: its colours are not measured.
+- Text cut to a slice at least 2px wide and tall by an ancestor's `overflow` is trusted.
+- An unbroken run of 20 or more digits is not searched for a card number inside it.
+- A host's children slotted by script (manual slot assignment) are judged in their host.
 
 Browser tools (`browser_open`, `browser_read`, `browser_click`, `browser_type`) drive Chrome,
 Chromium, or Edge over the DevTools Protocol, found in the usual install locations or set with

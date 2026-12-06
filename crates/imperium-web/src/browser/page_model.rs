@@ -206,6 +206,22 @@ impl Rgba {
     }
 }
 
+/// The colours a gradient's computed value names (`rgb(…)` and `rgba(…)`), in order.
+fn colour_stops(gradient: &str) -> Vec<Rgba> {
+    let mut stops = Vec::new();
+    let mut rest = gradient;
+    while let Some(start) = rest.find("rgb") {
+        let Some(length) = rest[start..].find(')') else {
+            break;
+        };
+        if let Some(colour) = Rgba::parse(&rest[start..=start + length]) {
+            stops.push(colour);
+        }
+        rest = &rest[start + length + 1..];
+    }
+    stops
+}
+
 /// The contrast ratio of two opaque colours, 1 (the same) to 21.
 fn contrast(a: Rgba, b: Rgba) -> f64 {
     let (a, b) = (a.luminance(), b.luminance());
@@ -236,9 +252,9 @@ struct Layout {
     text_fill: Option<Rgba>,
     /// Where it is in the page's paint order (later is drawn on top), when the browser said.
     paint_order: Option<i64>,
-    /// A background image (a picture or a gradient): the box hides what is under it whatever
-    /// its background colour says.
-    background_image: bool,
+    /// The background image (a picture or a gradient), `none` or empty for none: the box hides
+    /// what is under it whatever its background colour says.
+    background_image: String,
     /// A stacking context of its own without being placed out of the flow (a transform, a
     /// `will-change`, or a `z-index` that applies, as on a flex or grid item): it can be drawn
     /// over its neighbours.
@@ -288,10 +304,12 @@ struct Dom {
     title: String,
     /// Elements placed out of the flow with an opaque box: what can be drawn over text.
     covers: Vec<usize>,
-    /// Shadow hosts whose shadow tree wraps a `<slot>` in something that can hide it (an
-    /// opacity, a clip, a filter or a mask): the snapshot does not say which slot the host's
-    /// own children are drawn in, so all of them are taken as hidden.
-    slot_wrapped: Vec<bool>,
+    /// The `<slot>` elements of each shadow host's shadow tree, by host and slot name (empty
+    /// for the default slot): a host's own children are drawn inside the slot they are assigned
+    /// to, so what wraps that slot (an opacity, a clip, a background) applies to them.
+    slots: HashMap<(usize, String), usize>,
+    /// The shadow hosts.
+    hosts: Vec<bool>,
 }
 
 impl Dom {
@@ -425,7 +443,7 @@ impl Dom {
                 paint_order: paint_orders
                     .and_then(|orders| orders.get(slot))
                     .and_then(Value::as_i64),
-                background_image: !matches!(style(15).trim(), "" | "none"),
+                background_image: style(15).trim().to_string(),
                 stacked: !matches!(style(16).trim(), "" | "none")
                     || !matches!(style(17).trim(), "" | "auto")
                     || !matches!(style(18).trim(), "" | "auto"),
@@ -434,40 +452,53 @@ impl Dom {
         dom.covers = (0..count)
             .filter(|index| dom.covers_others(*index))
             .collect();
-        dom.slot_wrapped = vec![false; count];
+        dom.hosts = vec![false; count];
+        for index in 0..count {
+            // A shadow root is a fragment (node type 11) whose parent is its host.
+            if dom.kind[index] == 11
+                && let Some(host) = dom.parent[index]
+                && dom.kind[host] == 1
+            {
+                dom.hosts[host] = true;
+            }
+        }
         for index in 0..count {
             if dom.name[index] != "slot" {
                 continue;
             }
-            // Up from the slot to its shadow root (a fragment, node type 11), and its host.
-            let mut wrapped = false;
+            // Up from the slot to its shadow root, whose parent is the host.
             let mut at = dom.parent[index];
             while let Some(above) = at {
                 if dom.kind[above] == 11 {
-                    if wrapped && let Some(host) = dom.parent[above] {
-                        dom.slot_wrapped[host] = true;
+                    if let Some(host) = dom.parent[above] {
+                        let name = dom.attr(index, "name").unwrap_or_default().to_string();
+                        dom.slots.entry((host, name)).or_insert(index);
                     }
                     break;
                 }
-                wrapped |= dom.layout[above]
-                    .as_ref()
-                    .is_some_and(|layout| layout.opacity < 0.99 || layout.hides_contents());
                 at = dom.parent[above];
             }
         }
         Some(dom)
     }
 
-    /// Whether `index` is a host's own child drawn through a slot that its shadow tree wraps in
-    /// something that can hide it, or is inside such a child.
-    fn slotted_away(&self, mut index: usize) -> bool {
-        while let Some(parent) = self.parent[index] {
-            if self.kind[index] != 11 && self.slot_wrapped[parent] {
-                return true;
+    /// The node `index` is drawn inside: its parent, except that a shadow host's own child is
+    /// drawn inside the slot it is assigned to (by its `slot` attribute, else the default
+    /// slot), as the browser lays out the flattened tree. Slots assigned by script are not
+    /// known, and such a child is taken to be in its host.
+    fn up(&self, index: usize) -> Option<usize> {
+        let parent = self.parent[index]?;
+        if self.kind[index] != 11 && self.hosts[parent] {
+            let name = if self.kind[index] == 1 {
+                self.attr(index, "slot").unwrap_or_default()
+            } else {
+                ""
+            };
+            if let Some(slot) = self.slots.get(&(parent, name.to_string())) {
+                return Some(*slot);
             }
-            index = parent;
         }
-        false
+        Some(parent)
     }
 
     /// Whether an element can be drawn over other text and hide it: placed out of the flow,
@@ -487,7 +518,7 @@ impl Dom {
             return false;
         }
         let opaque = layout.background.a >= 0.99
-            || layout.background_image
+            || !matches!(layout.background_image.as_str(), "" | "none")
             || matches!(
                 self.name[index].as_str(),
                 "img" | "video" | "canvas" | "iframe" | "object" | "embed"
@@ -505,7 +536,50 @@ impl Dom {
             {
                 return true;
             }
-            match self.parent[index] {
+            match self.up(index) {
+                Some(parent) => index = parent,
+                None => return false,
+            }
+        }
+    }
+
+    /// Whether `ancestor` is `index` or is drawn around it (in the flattened tree).
+    fn drawn_inside(&self, ancestor: usize, mut index: usize) -> bool {
+        loop {
+            if index == ancestor {
+                return true;
+            }
+            match self.up(index) {
+                Some(parent) => index = parent,
+                None => return false,
+            }
+        }
+    }
+
+    /// Whether a gradient behind the text, on its element or on one between it and the first
+    /// opaque background, has every colour stop so close to the text's colour (`text`, with
+    /// its alpha) that it cannot be read on any of them. A picture (`url()`) is trusted: its
+    /// colours are not known.
+    fn gradient_hides(&self, mut index: usize, text: Rgba) -> bool {
+        loop {
+            if let Some(layout) = &self.layout[index] {
+                if layout.background_image.contains("gradient(") {
+                    let stops = colour_stops(&layout.background_image);
+                    let under = self.backdrop(index);
+                    if !stops.is_empty()
+                        && stops.iter().all(|stop| {
+                            let behind = stop.over(under);
+                            contrast(text.over(behind), behind) < MIN_CONTRAST
+                        })
+                    {
+                        return true;
+                    }
+                }
+                if layout.background.a >= 0.99 {
+                    return false;
+                }
+            }
+            match self.up(index) {
                 Some(parent) => index = parent,
                 None => return false,
             }
@@ -577,7 +651,7 @@ impl Dom {
                 return false;
             };
             if above.paint_order.is_none_or(|above| above <= order)
-                || self.contains_node(cover, index)
+                || self.drawn_inside(cover, index)
             {
                 return false;
             }
@@ -612,7 +686,7 @@ impl Dom {
             if let Some(layout) = &self.layout[index] {
                 opacity *= layout.opacity;
             }
-            match self.parent[index] {
+            match self.up(index) {
                 Some(parent) => index = parent,
                 None => return opacity,
             }
@@ -634,7 +708,7 @@ impl Dom {
                 }
                 layers.push(layout.background);
             }
-            match self.parent[index] {
+            match self.up(index) {
                 Some(parent) => index = parent,
                 None => break,
             }
@@ -658,7 +732,7 @@ impl Dom {
             "absolute" => true,
             _ => false,
         };
-        let mut at = self.parent[index];
+        let mut at = self.up(index);
         while let Some(ancestor) = at {
             if let Some(above) = &self.layout[ancestor] {
                 let positioned = !matches!(above.position.as_str(), "" | "static");
@@ -695,7 +769,7 @@ impl Dom {
                     _ => {}
                 }
             }
-            at = self.parent[ancestor];
+            at = self.up(ancestor);
         }
         Some((rect, cut))
     }
@@ -725,7 +799,7 @@ impl Dom {
             return false;
         }
         let opacity = self.opacity(style);
-        if opacity < 0.01 || self.drawn_away(style) || self.slotted_away(index) {
+        if opacity < 0.01 || self.drawn_away(style) {
             return false;
         }
         let shows_text = self.kind[index] == 3
@@ -746,13 +820,14 @@ impl Dom {
             // The colour the glyphs are filled with, faded by the opacity of everything around
             // them, over what is behind them.
             let fill = styled.text_fill.unwrap_or(styled.color);
-            let backdrop = self.backdrop(style);
-            let text = Rgba {
+            let faded = Rgba {
                 a: (fill.a * opacity).clamp(0.0, 1.0),
                 ..fill
-            }
-            .over(backdrop);
-            if contrast(text, backdrop) < MIN_CONTRAST {
+            };
+            let backdrop = self.backdrop(style);
+            if contrast(faded.over(backdrop), backdrop) < MIN_CONTRAST
+                || self.gradient_hides(style, faded)
+            {
                 return false;
             }
             if self.covered(index, rect) {
@@ -1854,17 +1929,32 @@ pub(crate) fn mask_card_numbers(text: &str) -> String {
 }
 
 /// Masks a card number split across text nodes that follow each other under one parent (a
-/// number written in spans, a group each): every piece of it reads as [`MASK`].
+/// number written in spans, a group each), or typed into fields that follow each other under
+/// one parent (a box a group): every piece of it reads as [`MASK`].
 fn mask_split_cards(nodes: &mut [Node]) {
+    mask_split_pieces(nodes, |node| node.text, |node| &mut node.name);
+    mask_split_pieces(
+        nodes,
+        |node| !node.text && node.value.as_deref().is_some_and(|value| value != MASK),
+        |node| node.value.get_or_insert_with(String::new),
+    );
+}
+
+/// [`mask_split_cards`] for one kind of piece: nodes `piece` picks, whose text `text` reaches.
+fn mask_split_pieces(
+    nodes: &mut [Node],
+    piece: impl Fn(&Node) -> bool,
+    text: impl Fn(&mut Node) -> &mut String,
+) {
     let mut first = 0;
     while first < nodes.len() {
-        if !nodes[first].text {
+        if !piece(&nodes[first]) {
             first += 1;
             continue;
         }
         let mut last = first;
         while last + 1 < nodes.len()
-            && nodes[last + 1].text
+            && piece(&nodes[last + 1])
             && nodes[last + 1].parent == nodes[first].parent
         {
             last += 1;
@@ -1873,19 +1963,19 @@ fn mask_split_cards(nodes: &mut [Node]) {
             // The pieces side by side, a space between, and which node each character is from.
             let mut joined: Vec<char> = Vec::new();
             let mut owner: Vec<Option<usize>> = Vec::new();
-            for (index, node) in nodes.iter().enumerate().take(last + 1).skip(first) {
+            for (index, node) in nodes.iter_mut().enumerate().take(last + 1).skip(first) {
                 if index > first {
                     joined.push(' ');
                     owner.push(None);
                 }
-                for c in node.name.chars() {
+                for c in text(node).chars() {
                     joined.push(c);
                     owner.push(Some(index));
                 }
             }
             for (from, to) in card_spans(&joined) {
                 for index in owner[from..to].iter().flatten() {
-                    nodes[*index].name = MASK.to_string();
+                    *text(&mut nodes[*index]) = MASK.to_string();
                 }
             }
         }
@@ -2631,6 +2721,44 @@ mod tests {
         mask_split_cards(&mut nodes);
         let names: Vec<&str> = nodes.iter().map(|node| node.name.as_str()).collect();
         assert_eq!(names, ["Card:", MASK, MASK, MASK, MASK, "Total 12", "4111"]);
+    }
+
+    #[test]
+    fn a_card_number_typed_into_boxes_side_by_side_is_masked_in_every_box() {
+        let field = |value: &str, parent: Option<usize>| Node {
+            backend: 1,
+            role: "textbox".into(),
+            name: String::new(),
+            value: Some(value.into()),
+            href: None,
+            states: Vec::new(),
+            interactive: true,
+            in_view: true,
+            parent,
+            text: false,
+        };
+        let mut nodes = vec![
+            field("4000", Some(0)),
+            field("0000", Some(0)),
+            field("0000", Some(0)),
+            field("0002", Some(0)),
+            field("Ada", Some(0)),
+            field("4000", Some(1)),
+        ];
+        mask_split_cards(&mut nodes);
+        let values: Vec<&str> = nodes
+            .iter()
+            .map(|node| node.value.as_deref().unwrap_or_default())
+            .collect();
+        assert_eq!(values, [MASK, MASK, MASK, MASK, "Ada", "4000"]);
+    }
+
+    #[test]
+    fn gradients_name_their_colour_stops() {
+        let stops = colour_stops("linear-gradient(rgb(0, 0, 0) 10%, rgba(255, 255, 255, 0.5))");
+        assert_eq!(stops.len(), 2);
+        assert!((stops[1].a - 0.5).abs() < 0.01);
+        assert!(colour_stops("url(\"https://e.test/a.png\")").is_empty());
     }
 
     #[test]
