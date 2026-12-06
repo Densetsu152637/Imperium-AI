@@ -396,11 +396,17 @@ finally:
         # even through the local 127.0.0.53 stub, names a host and reaches a resolver).
         far = set()
         evidence = []
+        flagged = set()  # (pid, fd) of sockets connected to a flagged destination
         for line in open(strace_log, errors="replace"):
             if "AF_UNIX" in line:
                 continue
-            if re.match(r"\d+\s+[\d:.]+\s+(sendto|sendmsg|sendmmsg)\(", line) and "127.0.0.1" not in line:
-                evidence.append(line.strip()[:700])  # a DNS query's payload names the host
+            head = re.match(r"(\d+)\s+[\d:.]+\s+(\w+)\((\d+),", line)
+            if head and head.group(2) in ("sendto", "sendmsg", "sendmmsg") and "inet_addr" not in line and "inet_pton" not in line:
+                # A send on a connected socket names no address: keep it (a DNS query's payload names
+                # the host) only when that socket was connected to a flagged destination.
+                if (head.group(1), head.group(3)) in flagged:
+                    evidence.append(line.strip()[:700])
+                continue
             port = re.search(r"sin6?_port=htons\((\d+)\)", line)
             for m in re.finditer(r'inet_addr\("([^"]+)"\)|inet_pton\(AF_INET6, "([^"]+)"', line):
                 a = m.group(1) or m.group(2)
@@ -408,6 +414,8 @@ finally:
                 if dns or not (a.startswith("127.") or a in ("::1", "0.0.0.0", "::")):
                     far.add(f"{a}:{port.group(1) if port else '?'}")
                     evidence.append(line.strip()[:420])
+                    if head and head.group(2) == "connect":
+                        flagged.add((head.group(1), head.group(3)))
         check("egress-none", not far, f"destinations={sorted(far)}")
         for line in evidence[:60]:
             print("SPIKE_EGRESS", label, line, flush=True)
