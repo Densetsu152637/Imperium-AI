@@ -1488,9 +1488,10 @@ pub(super) async fn run_subagent(
             at_ms: Some(imperium_api::time::unix_ms()),
         },
     );
-    // Lessons the result reports are proposed for memory, saved only if the user approves.
+    // Lessons the result reports are proposed for memory in a task of their own (the report
+    // does not wait for the user), saved only if the user approves.
     if let Some(result) = &result {
-        agent.propose_lessons(&result.lessons).await;
+        agent.propose_lessons(&result.lessons);
     }
     // A knowledge agent resumed for more work takes its new prefix, or is retired; a subagent
     // spawned with `knowledge` is kept now that its first turn succeeded.

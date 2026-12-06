@@ -255,8 +255,12 @@ user's approval.
   would be refused (a full `Memory.md`). Once saved it is an ordinary entry: read back as data
   in the index, in `Memory.md`'s data block and in recall, and it cannot grant permissions or
   override instructions. No path turns a lesson into instructions without the user's approval.
-- **When it is asked.** At the end of the subagent's task, after `task_finished` is sent, so
-  the subagent's report to its delegator waits for the user's answer.
+- **When it is asked.** After the task's result is delivered: `task_finished` is sent and the
+  report returns to the delegator first, and the proposals are raised from a task of their own,
+  so the report never waits for the user. The triggers are recorded when the proposals are
+  raised, so two results with the same trigger ask once. The task holds the session only
+  weakly: if the session ends (or is stopped) while a proposal is pending, it counts as
+  declined and nothing is saved.
 
 ## How agents use memory
 

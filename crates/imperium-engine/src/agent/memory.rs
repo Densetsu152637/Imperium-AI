@@ -304,9 +304,14 @@ impl Agent {
     /// Proposes the lessons a finished subagent reported as `lesson` memories. Each is shown to
     /// the user as it would be saved and written only if they approve: whatever the scope's
     /// write policy (`auto` included), because the text came from a model. A trigger that an
-    /// existing lesson or an earlier proposal of this session has is not proposed again. Nothing
-    /// is asked when memory is off for the scope or in plan mode.
-    pub(super) async fn propose_lessons(&self, lessons: &[ResultLesson]) {
+    /// existing lesson or an earlier proposal of this session has is not proposed again; the
+    /// triggers are recorded here, before anything is asked, so two results with the same
+    /// trigger ask once. Nothing is asked when memory is off for the scope or in plan mode.
+    ///
+    /// The asking runs in a task of its own, so the subagent's report does not wait for the
+    /// user. The task holds the session only weakly: when the session ends, a pending proposal
+    /// is answered as declined and saves nothing.
+    pub(super) fn propose_lessons(&self, lessons: &[ResultLesson]) {
         let Some(memory) = self.shared.memory.as_ref() else {
             return;
         };
@@ -319,42 +324,28 @@ impl Agent {
             return;
         }
         let from = format!("subagent {}", self.id);
-        let source = format!("session {}, subagent {}", self.shared.session_id, self.id);
-        for proposal in self
+        // What would be refused is not proposed, so the user never approves one that fails.
+        let proposals: Vec<_> = self
             .shared
             .lesson_proposals
             .plan(lessons, &memory.store, environment)
-        {
-            // What would be refused is not proposed, so the user never approves one that fails.
-            if proposal.check(scope, environment).is_err() {
-                continue;
-            }
-            let summary = proposal.summary(scope, &from);
-            // Never pre-approved or allowed for the session: each lesson is the user's to answer.
-            if !self
-                .approve_full(
-                    "memory_lesson",
-                    &Target::Other,
-                    &summary,
-                    None,
-                    false,
-                    true,
-                    true,
-                )
-                .await
-            {
-                continue;
-            }
-            match proposal.save(scope, &memory.store, environment, &source) {
-                Ok(()) => self.emit(SessionEvent::MemorySaved {
-                    name: proposal.name.clone(),
-                    scope: scope.as_str().into(),
-                }),
-                Err(error) => self.emit(SessionEvent::Notice {
-                    message: format!("The lesson {} was not saved: {error}", proposal.name),
-                }),
-            }
+            .into_iter()
+            .filter(|proposal| proposal.check(scope, environment).is_ok())
+            .collect();
+        if proposals.is_empty() {
+            return;
         }
+        let ask = LessonAsk {
+            shared: Arc::downgrade(&self.shared),
+            agent_id: self.id.clone(),
+            source: format!("session {}, subagent {}", self.shared.session_id, self.id),
+            from,
+            scope,
+            store: memory.store.clone(),
+            environment: memory.environment.clone(),
+            emitter: Arc::clone(&self.shared.emitter),
+        };
+        tokio::spawn(ask.run(proposals));
     }
 
     /// The scope's write policy for a change to an existing memory: `off` refuses, `ask` shows
@@ -556,4 +547,65 @@ fn edit_preview(text: &str) -> String {
     }
     let kept: String = text.chars().take(EDIT_PREVIEW_CHARS).collect();
     format!("{kept}… (truncated, {count} characters in all)")
+}
+
+/// What the task that asks about a subagent's lessons needs. It holds the session's shared state
+/// only weakly, so a session that ends does not wait for the answers.
+struct LessonAsk {
+    shared: std::sync::Weak<Shared>,
+    agent_id: String,
+    source: String,
+    from: String,
+    scope: Scope,
+    store: imperium_memory::Store,
+    environment: Option<imperium_memory::environment::EnvironmentMemory>,
+    emitter: Arc<crate::session::Emitter>,
+}
+
+impl LessonAsk {
+    /// Asks about each proposal in turn; saves one only when the user allows it.
+    async fn run(self, proposals: Vec<imperium_memory::lessons::Proposal>) {
+        for proposal in proposals {
+            // The request is raised while the session lives; the wait holds nothing of it, so
+            // the session's end drops the request and the answer is a decline.
+            let Some(shared) = self.shared.upgrade() else {
+                return;
+            };
+            let (request_id, answer) = shared.broker.request();
+            drop(shared);
+            self.emitter.emit(
+                &self.agent_id,
+                SessionEvent::PermissionRequested {
+                    request_id,
+                    tool: "memory_lesson".into(),
+                    summary: proposal.summary(self.scope, &self.from),
+                    suggested_rule: None,
+                    user_only: Some(true),
+                },
+            );
+            // Only an explicit allow saves; "allow for the session" covers this one lesson.
+            let allowed = matches!(
+                answer.await,
+                Ok(PermissionDecision::Allow | PermissionDecision::AllowForSession)
+            );
+            if !allowed || self.shared.strong_count() == 0 {
+                continue;
+            }
+            let event = match proposal.save(
+                self.scope,
+                &self.store,
+                self.environment.as_ref(),
+                &self.source,
+            ) {
+                Ok(()) => SessionEvent::MemorySaved {
+                    name: proposal.name.clone(),
+                    scope: self.scope.as_str().into(),
+                },
+                Err(error) => SessionEvent::Notice {
+                    message: format!("The lesson {} was not saved: {error}", proposal.name),
+                },
+            };
+            self.emitter.emit(&self.agent_id, event);
+        }
+    }
 }

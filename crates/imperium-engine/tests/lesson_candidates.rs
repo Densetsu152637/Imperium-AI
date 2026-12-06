@@ -148,12 +148,15 @@ fn start(
     .unwrap()
 }
 
-/// Delegates one task and answers every `memory_lesson` request with `decision`; returns the
-/// summaries asked about and whether a memory was saved.
+/// Delegates one task and answers every `memory_lesson` request with `decision`, but only after
+/// the root's turn has completed: the subagent's report must not wait for the user. Returns the
+/// summaries asked about and whether a memory was saved. `expect_ask` says whether a request is
+/// due, so the wait for one is long or short.
 async fn run(
     policy: WritePolicy,
     data: &std::path::Path,
     decision: PermissionDecision,
+    expect_ask: bool,
 ) -> (Vec<String>, bool) {
     let url = serve().await;
     let work = tempfile::tempdir().unwrap();
@@ -161,11 +164,14 @@ async fn run(
     let mut events = session.subscribe();
     session.send("go".into()).unwrap();
     let mut asked = Vec::new();
+    let mut waiting = Vec::new();
     let mut saved = false;
+    // Until the root's turn completes nothing is answered; a request that blocked the report
+    // would leave this loop timing out.
     loop {
         let event = tokio::time::timeout(Duration::from_secs(15), events.recv())
             .await
-            .expect("an event within 15 s")
+            .expect("the report reached the root before any answer")
             .unwrap();
         match event.event {
             SessionEvent::PermissionRequested {
@@ -176,12 +182,43 @@ async fn run(
             } => {
                 assert_eq!(tool, "memory_lesson");
                 asked.push(summary);
-                session.respond(request_id, decision).unwrap();
+                waiting.push(request_id);
             }
-            SessionEvent::MemorySaved { .. } => saved = true,
+            SessionEvent::MemorySaved { .. } => panic!("saved before any answer"),
             SessionEvent::TurnFailed { message } => panic!("{message}"),
             SessionEvent::TurnCompleted { .. } if event.agent_id == "root" => break,
             _ => {}
+        }
+    }
+    let patience = Duration::from_secs(if expect_ask { 10 } else { 1 });
+    loop {
+        for request_id in waiting.drain(..) {
+            session.respond(request_id, decision).unwrap();
+        }
+        if expect_ask && decision == PermissionDecision::Deny && !asked.is_empty() {
+            // A decline has no event: give the answer a moment to be handled, then stop.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            break;
+        }
+        match tokio::time::timeout(patience, events.recv()).await {
+            Ok(Ok(event)) => match event.event {
+                SessionEvent::PermissionRequested {
+                    request_id,
+                    tool,
+                    summary,
+                    ..
+                } => {
+                    assert_eq!(tool, "memory_lesson");
+                    asked.push(summary);
+                    waiting.push(request_id);
+                }
+                SessionEvent::MemorySaved { .. } => {
+                    saved = true;
+                    break;
+                }
+                _ => {}
+            },
+            _ => break,
         }
     }
     (asked, saved)
@@ -195,7 +232,13 @@ fn saved_lessons(data: &std::path::Path) -> Vec<imperium_memory::Entry> {
 async fn a_reported_lesson_is_proposed_and_saved_only_on_approval() {
     // A decline saves nothing, even when the write policy is auto.
     let declined = tempfile::tempdir().unwrap();
-    let (asked, saved) = run(WritePolicy::Auto, declined.path(), PermissionDecision::Deny).await;
+    let (asked, saved) = run(
+        WritePolicy::Auto,
+        declined.path(),
+        PermissionDecision::Deny,
+        true,
+    )
+    .await;
     assert_eq!(asked.len(), 1);
     assert!(asked[0].contains("Running the whole suite before a narrow check"));
     assert!(asked[0].contains("not instructions"));
@@ -203,7 +246,13 @@ async fn a_reported_lesson_is_proposed_and_saved_only_on_approval() {
 
     // An approval saves a lesson entry.
     let data = tempfile::tempdir().unwrap();
-    let (asked, saved) = run(WritePolicy::Ask, data.path(), PermissionDecision::Allow).await;
+    let (asked, saved) = run(
+        WritePolicy::Ask,
+        data.path(),
+        PermissionDecision::Allow,
+        true,
+    )
+    .await;
     assert_eq!(asked.len(), 1);
     assert!(saved);
     let entries = saved_lessons(data.path());
@@ -216,7 +265,13 @@ async fn a_reported_lesson_is_proposed_and_saved_only_on_approval() {
     assert!(entries[0].body.contains("Run the narrow check first."));
 
     // The same trigger is not proposed again.
-    let (asked, saved) = run(WritePolicy::Ask, data.path(), PermissionDecision::Allow).await;
+    let (asked, saved) = run(
+        WritePolicy::Ask,
+        data.path(),
+        PermissionDecision::Allow,
+        false,
+    )
+    .await;
     assert!(asked.is_empty() && !saved);
     assert_eq!(saved_lessons(data.path()).len(), 1);
 }
@@ -224,7 +279,13 @@ async fn a_reported_lesson_is_proposed_and_saved_only_on_approval() {
 #[tokio::test]
 async fn nothing_is_proposed_when_memory_writes_are_off() {
     let data = tempfile::tempdir().unwrap();
-    let (asked, saved) = run(WritePolicy::Off, data.path(), PermissionDecision::Allow).await;
+    let (asked, saved) = run(
+        WritePolicy::Off,
+        data.path(),
+        PermissionDecision::Allow,
+        false,
+    )
+    .await;
     assert!(asked.is_empty() && !saved);
     assert!(saved_lessons(data.path()).is_empty());
 }
