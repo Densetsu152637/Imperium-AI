@@ -233,13 +233,44 @@ impl Config {
         settings.drop_foreign_secret_references()
     }
 
+    /// What [`Self::settings`] ignores in the worktree settings because a value would be
+    /// refused (see `WorktreeSettings::drop_invalid`), one line per value. Empty when the
+    /// settings do not parse.
+    pub fn worktree_warnings(&self) -> Vec<String> {
+        let Ok(mut settings) = Value::Table(self.merged.clone()).try_into::<Settings>() else {
+            return Vec::new();
+        };
+        settings.apply_overrides();
+        let mut warnings: Vec<String> = settings
+            .sessions
+            .drop_invalid_worktree_dir()
+            .into_iter()
+            .collect();
+        warnings.extend(settings.worktrees.drop_invalid());
+        warnings
+    }
+
+    /// [`Self::settings`], except that a worktree setting that would be ignored with a warning
+    /// is an error instead: for checking a value as it is written.
+    pub fn settings_strict(&self) -> Result<Settings, ConfigError> {
+        self.settings_with(true)
+    }
+
     pub fn settings(&self) -> Result<Settings, ConfigError> {
+        self.settings_with(false)
+    }
+
+    fn settings_with(&self, strict: bool) -> Result<Settings, ConfigError> {
         let mut settings: Settings = Value::Table(self.merged.clone())
             .try_into()
             .map_err(|error| ConfigError::Invalid(Box::new(error)))?;
         settings.apply_overrides();
         // Reported once, by `load`, in `warnings`.
         let _ = settings.drop_foreign_secret_references();
+        if !strict {
+            let _ = settings.sessions.drop_invalid_worktree_dir();
+            let _ = settings.worktrees.drop_invalid();
+        }
         // `models.local.enabled` unset anywhere: off, unless local models were set up before the
         // switch existed. The built-in defaults leave it unset on purpose.
         let explicit = self
@@ -425,6 +456,7 @@ pub fn load(
     let layers = drop_invalid_app_entries(layers, &mut warnings);
     let mut config = Config::from_layers(layers);
     warnings.extend(config.secret_reference_warnings());
+    warnings.extend(config.worktree_warnings());
     config.warnings = warnings;
     Ok(config)
 }
@@ -1085,6 +1117,12 @@ max_wait_s = 9",
         }
     }
 
+    /// Settings as `config.set` checks a value being written: a bad worktree value is an error.
+    fn worktree_strict(toml: &str) -> Result<Settings, ConfigError> {
+        Config::from_layers([Layer::defaults(), layer(Source::User("u".into()), toml)])
+            .settings_strict()
+    }
+
     fn worktree_settings(toml: &str) -> Result<Settings, ConfigError> {
         Config::from_layers([Layer::defaults(), layer(Source::User("u".into()), toml)]).settings()
     }
@@ -1111,21 +1149,25 @@ max_wait_s = 9",
 
     #[test]
     fn a_sessions_worktree_dir_alone_is_the_custom_location_with_todays_layout() {
-        let settings = worktree_settings(
+        let trees = if cfg!(windows) { "C:/trees" } else { "/trees" };
+        let settings = worktree_settings(&format!(
             "[sessions]
-worktree_dir = '/trees/'",
-        )
+worktree_dir = '{trees}/'"
+        ))
         .unwrap();
         let effective = settings.worktrees.effective_location(&settings.sessions);
         assert_eq!(effective.location, WorktreeLocation::Custom);
-        assert_eq!(effective.custom_path, "/trees/{repo}/{branch}");
+        assert_eq!(
+            effective.custom_path,
+            format!("{trees}/{{repo}}/{{branch}}")
+        );
         // A location chosen on purpose is not replaced.
-        let settings = worktree_settings(
+        let settings = worktree_settings(&format!(
             "[sessions]
-worktree_dir = '/trees'
+worktree_dir = '{trees}'
 [worktrees]
-location = 'sibling'",
-        )
+location = 'sibling'"
+        ))
         .unwrap();
         let effective = settings.worktrees.effective_location(&settings.sessions);
         assert_eq!(effective.location, WorktreeLocation::Sibling);
@@ -1145,15 +1187,117 @@ worktree_dir = ''",
     }
 
     #[test]
+    fn a_bad_worktree_value_in_the_file_is_ignored_with_a_warning_not_a_failed_start() {
+        let absolute = if cfg!(windows) { "C:/trees" } else { "/trees" };
+        for toml in [
+            "[sessions]\nworktree_dir = 'relative'".to_string(),
+            format!("[sessions]\nworktree_dir = '{absolute}/{{repo}}'"),
+            "[worktrees]\nbranch_prefix = 'no-slash'".to_string(),
+            format!("[worktrees]\nlocation = 'custom'\ncustom_path = '{absolute}/fixed'"),
+            "[worktrees]\nlocation = 'custom'".to_string(),
+        ] {
+            let config =
+                Config::from_layers([Layer::defaults(), layer(Source::User("u".into()), &toml)]);
+            let settings = config
+                .settings()
+                .unwrap_or_else(|error| panic!("{toml}: {error}"));
+            assert_eq!(settings.sessions.worktree_dir, None, "{toml}");
+            assert_eq!(settings.worktrees.branch_prefix, "imperium/", "{toml}");
+            assert_eq!(
+                settings.worktrees.location,
+                WorktreeLocation::InRepo,
+                "{toml}"
+            );
+            assert!(!config.worktree_warnings().is_empty(), "{toml}");
+        }
+        // A good value is kept and says nothing.
+        let config = Config::from_layers([
+            Layer::defaults(),
+            layer(
+                Source::User("u".into()),
+                "[worktrees]\nbranch_prefix = 'team/'",
+            ),
+        ]);
+        assert_eq!(config.settings().unwrap().worktrees.branch_prefix, "team/");
+        assert!(config.worktree_warnings().is_empty());
+    }
+
+    #[test]
+    fn a_migrated_worktree_dir_must_be_absolute_and_free_of_braces() {
+        let absolute = if cfg!(windows) { "C:/trees" } else { "/trees" };
+        assert!(
+            worktree_strict(&format!("[sessions]\nworktree_dir = '{absolute}'")).is_ok(),
+            "an absolute folder is read as the custom location"
+        );
+        for dir in [
+            "trees".to_string(),
+            "./trees".to_string(),
+            format!("{absolute}/{{repo}}"),
+            format!("{absolute}/a}}b"),
+        ] {
+            let error = worktree_strict(&format!("[sessions]\nworktree_dir = '{dir}'"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("sessions.worktree_dir"), "{dir}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_custom_path_needs_a_placeholder_that_tells_worktrees_apart() {
+        let absolute = if cfg!(windows) { "C:/trees" } else { "/trees" };
+        for template in [format!("{absolute}/{{repo}}"), format!("{absolute}/fixed")] {
+            let error = worktree_strict(&format!(
+                "[worktrees]
+location = 'custom'
+custom_path = '{template}'"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("{branch}"), "{template}: {error}");
+        }
+        for template in ["{repo}/{branch}", "{session}", "{repo}/{task}"] {
+            assert!(
+                worktree_strict(&format!(
+                    "[worktrees]
+location = 'custom'
+custom_path = '{absolute}/{template}'"
+                ))
+                .is_ok(),
+                "{template}"
+            );
+        }
+    }
+
+    #[test]
     fn a_bad_branch_prefix_or_custom_path_is_a_load_error() {
         for prefix in [
-            "-x/", "a b/", "a..b/", "a~/", "a:/", "/a/", ".a/", "a//", "a.lock/", "a@{/",
+            "-x/",
+            "a b/",
+            "a..b/",
+            "a~/",
+            "a:/",
+            "/a/",
+            ".a/",
+            "a//",
+            "a.lock/",
+            "a@{/",
+            // Not valid in a Windows folder name.
+            "a\"/",
+            "a</",
+            "a>/",
+            "a|/",
+            "a./",
+            "a./b/",
+            // Not ending in `/` or `-`.
+            "a",
+            "team/agents",
+            "a.",
         ] {
             let toml = format!(
                 "[worktrees]
 branch_prefix = '{prefix}'"
             );
-            let error = worktree_settings(&toml).unwrap_err().to_string();
+            let error = worktree_strict(&toml).unwrap_err().to_string();
             assert!(error.contains("branch_prefix"), "{prefix}: {error}");
         }
         for prefix in ["", "imperium/", "team-a/agents/", "wt-"] {
@@ -1161,16 +1305,16 @@ branch_prefix = '{prefix}'"
                 "[worktrees]
 branch_prefix = '{prefix}'"
             );
-            assert!(worktree_settings(&toml).is_ok(), "{prefix}");
+            assert!(worktree_strict(&toml).is_ok(), "{prefix}");
         }
-        let error = worktree_settings(
+        let error = worktree_strict(
             "[worktrees]
 custom_path = 'trees/{repo}'",
         )
         .unwrap_err()
         .to_string();
         assert!(error.contains("custom_path"), "{error}");
-        let error = worktree_settings(
+        let error = worktree_strict(
             "[worktrees]
 location = 'custom'",
         )
@@ -1178,14 +1322,14 @@ location = 'custom'",
         .to_string();
         assert!(error.contains("custom_path"), "{error}");
         assert!(
-            worktree_settings(
+            worktree_strict(
                 "[worktrees]
 max_worktrees = 0"
             )
             .is_err()
         );
         assert!(
-            worktree_settings(
+            worktree_strict(
                 "[worktrees]
 mode = 'sometimes'"
             )

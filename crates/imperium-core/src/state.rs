@@ -449,6 +449,9 @@ pub struct DaemonState {
     pending_briefs: Mutex<Vec<PendingBrief>>,
     /// Archived sessions, which no longer run, as lists show them, by session id.
     archived: Mutex<HashMap<String, SessionSummary>>,
+    /// Archived sessions whose worktrees are queued for removal or being removed, and the one
+    /// worker that does it.
+    worktree_cleanups: Mutex<archive::Cleanups>,
     /// Who holds the daemon open, and whether it exits when nothing does.
     lifetime: Arc<crate::lifetime::Lifetime>,
     /// Signalled when a client asks the daemon to stop.
@@ -595,6 +598,7 @@ impl DaemonState {
             load_override: OnceLock::new(),
             pending_briefs: Mutex::new(Vec::new()),
             archived: Mutex::new(HashMap::new()),
+            worktree_cleanups: Mutex::new(archive::Cleanups::default()),
             lifetime: crate::lifetime::Lifetime::new(),
             shutdown: tokio::sync::Notify::new(),
             connectors: crate::connectors::StatusCache::default(),

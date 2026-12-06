@@ -24,10 +24,4 @@ reasoning?: boolean,
  * expected to have, as the model is not loaded or called until the session's next turn,
  * which measures it exactly and compacts the conversation then if it does not fit.
  */
-context: ContextFit | null, 
-/**
- * For `archive`: the worktrees that `worktrees.cleanup = "on-archive"` kept because they
- * hold uncommitted changes or commits their base lacks (`worktrees.keep_unmerged`), as
- * their folders. Empty otherwise.
- */
-kept_worktrees: Array<string>, };
+context: ContextFit | null, };

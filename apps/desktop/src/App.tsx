@@ -665,18 +665,7 @@ export function App() {
   /** Archives a session, or resumes an archived one (which this window then follows afresh). */
   const setSessionArchived = (sessionId: string, archived: boolean) => {
     if (!archived) known.current.delete(sessionId);
-    control(sessionId, { action: archived ? "archive" : "unarchive" })
-      .then((result) => {
-        // `worktrees.cleanup = "on-archive"` keeps a worktree that holds work, and says which.
-        const kept = archived ? (result.kept_worktrees ?? []) : [];
-        if (kept.length > 0) {
-          window.alert(`These worktrees were kept because they hold uncommitted changes or unmerged commits:
-${kept.join("
-")}
-The Worktrees panel lists them.`);
-        }
-      })
-      .catch(report);
+    control(sessionId, { action: archived ? "archive" : "unarchive" }).catch(report);
   };
 
   /** Starts a session on a worktree's folder (the Worktrees panel's Open); `session.created` brings it into the list. */

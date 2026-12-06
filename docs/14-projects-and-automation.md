@@ -584,16 +584,22 @@ at the recorded folder, or between it and its worktree's top, nothing is removed
 and made from, when they are removed and how many may exist are settings of the user's own
 configuration (an environment's `.imperium/config.toml` cannot change them; the environment's
 own `worktree_dir` still wins over `location`). The defaults keep the behaviour described above.
+Only the user changes them: `config.set` of `worktrees.…` or `sessions.worktree_dir`, and
+`environments.create` or `update` with `worktree_dir`, are refused to an agent's command, a mod's
+page and a paired phone (a command an agent runs can still edit `config.toml` itself, as
+[05](05-tools-and-isolation.md) says). They are read afresh for each new worktree; a session's
+writers keep the settings the session started with, so a change reaches them from the next
+session.
 
 | Key | Default | Values |
 | --- | --- | --- |
 | `mode` | `on-request` | `off`: a request for a worktree shares the environment's folders (a writer subagent shares its delegator's); `on-request`: a session asks (`worktree: true`), a writer has `access: "write"`; `per-session`: every new session in an environment with local folders starts on worktrees unless it says `worktree: false` |
 | `location` | `in-repo` | `in-repo` (`<repo>/.worktrees/<branch>`), `data` (`<data>/worktrees/<repo name>-<8 hex>/<branch>`), `sibling` (`<repo>/../<repo name>.worktrees/<branch>`), `custom` (`custom_path`) |
-| `custom_path` | empty | absolute template with `{repo}`, `{branch}`, `{session}`, `{task}` |
-| `branch_prefix` | `imperium/` | a valid start of a git branch name |
-| `base` | `head` | `head`, `default` (`refs/remotes/origin/HEAD`, else `HEAD`) or a ref name |
+| `custom_path` | empty | absolute template with `{repo}`, `{branch}`, `{session}`, `{task}`; it needs `{branch}`, `{session}` or `{task}`, and a worktree it would put inside the repository is refused |
+| `branch_prefix` | `imperium/` | empty, or ending in `/` or `-`, valid at the start of a git branch name and as a Windows folder name |
+| `base` | `head` | `head`, `default` (`refs/remotes/origin/HEAD`, else `HEAD`) or a ref name; ignored when the environment's folder is itself a linked worktree, whose `HEAD` the new one starts from |
 | `cleanup` | `manual` | `manual`, `on-archive`, `on-merge` |
-| `keep_unmerged` | `true` | automatic cleanup keeps a worktree with uncommitted changes or commits its start commit lacks |
+| `keep_unmerged` | `true` | automatic cleanup keeps a worktree with uncommitted changes, a checked-out submodule or commits its start commit lacks; ignored files are not protected, and with `false` uncommitted work is deleted with the worktree |
 | `max_worktrees`, `max_disk_gb` | `20`, `50` | per repository; a new worktree is refused above either |
 
 A set `sessions.worktree_dir` (deprecated, still live) stands in for a `location` left at
@@ -602,36 +608,61 @@ worktrees in the repository again. Each recorded worktree (`worktrees` in `sessi
 `session.create`) now also names the commit it started from (`base`), so ahead and behind need no
 guess; older records lack it, and automatic cleanup then treats every commit on the branch as
 unmerged. The `max_worktrees` and `max_disk_gb` limits count the linked worktrees of the
-repository whose branch starts with `branch_prefix`. With `on-archive`, archiving a session
-removes its worktrees (except any another session also works in) and its writers' worktrees, and
-leaves the ones that hold work when `keep_unmerged` is on; `session.control` `archive` names those
-in `kept_worktrees`. `on-merge` removes the merged worktree after a clean merge once nothing works
-in it: a branch session's own worktrees after `session.merge` (or the pane's merge) with *Archive
-the branch after merging*, since a running session is never left without its folder, and a
-writer's worktree after the pane merges it.
+repository that sit in a folder Imperium makes worktrees in (under any `location`) or that a
+session records, whatever their branches are called; a worktree you added by hand elsewhere is not
+counted. The disk figure of a worktree is reused for five minutes, and a walk that stops at its
+200,000-entry limit is logged as a warning. `mode = "off"` answers a `worktree: true` request with
+a warning in the `session.create` result (`warnings`). With `on-archive`, archiving a session
+whose turn had ended and with nothing queued removes its worktrees (except any another session
+also works in) and its writers' worktrees, on a background thread after the archive has been
+recorded, and leaves the ones that hold work when `keep_unmerged` is on; a session that was
+still working when it was archived keeps all of them. Whether a worktree holds work is asked
+only of a folder the repository lists as one of its linked worktrees whose git folder is one of the
+repository's own. Archiving answers at once, so it does not say which worktrees were kept: they
+are logged, the session's record keeps them (`SessionSummary.worktrees`, announced again once the
+cleanup is done), and the Worktrees pane lists them. `on-merge` removes the merged worktree after a
+clean merge once nothing works in it: a branch session's own worktrees after `session.merge` (or
+the pane's merge) with *Archive the branch after merging*, since a running session is never left
+without its folder, and a writer's worktree after the pane merges it. A branch's worktree that
+holds work (uncommitted changes, commits its start commit lacks, a checked-out submodule) is kept
+whatever `keep_unmerged` says, and so is every one when the merge skipped a submodule; the
+removal runs under the same lock as the archive cleanup, rechecks that the branch is still
+archived, and leaves a session the archive worker is cleaning to it.
 
 **Implemented: the Worktrees pane.** Four methods, all the user's own calls (`-32005` to a token
 holder, a phone, an agent's command and a server connection; the desktop app makes them on its own
 connection), list and act on every git worktree of the repositories the environments use:
 
-- `worktrees.list { environment_id? }`: each worktree with its owner (`session`, `writer` with the
-  task id, or `external` for one nothing recorded, such as `git worktree add` by hand), branch, the
-  commit it started from, `ahead` and `behind` its base line (`worktrees.base`, counted with
-  `git rev-list --left-right --count`), `dirty`, `bytes` (a walk that never follows links, stops
-  after 200,000 entries with `bytes_capped`, cached for a minute) and `main` for the repository's
-  main checkout. Owners come from session meta files and writers' records; git's own list supplies
-  the rest.
+- `worktrees.list { environment_id? }`: each worktree with its owners (`session`, `writer` with the
+  task id, or `external` for one nothing recorded, such as `git worktree add` by hand; the first
+  owner is shown, and every one is acted on), branch, the commit it started from, `ahead` and
+  `behind` its base line (`worktrees.base`, counted with `git rev-list --left-right --count`; both
+  0 when git cannot count them), `dirty`, `bytes` (the same figure the `max_disk_gb` limit uses: a
+  walk that never follows links, stops after 200,000 entries with `bytes_capped`, reused for five
+  minutes) and `main` for the repository's main checkout. Owners come from session meta files and
+  writers' records; git's own list supplies the rest.
 - `worktrees.remove { path, force }`: `git worktree remove` of a linked worktree, keeping its
-  branch. It refuses the main checkout, a worktree a running session works in, and, without
-  `force`, one with uncommitted changes or commits its base line lacks.
+  branch, and the record dropped from every session and writer that named it. It refuses the main
+  checkout and a worktree a running session works in. A writer's worktree is refused while its
+  delegator runs a turn or has a writer at work, even with `force`; with `force` it is otherwise
+  removed while the delegator runs. Without `force` it also refuses a worktree with uncommitted
+  changes, commits its base line lacks, or ahead and behind git could not count.
 - `worktrees.merge { path, dry_run, archive_branch }`: a branch session's worktree goes through
   `session.merge`; a writer's branch is merged three ways into its delegator's files (the writer's
-  start commit as base, the branch tip as theirs) after a checkpoint of the delegator, and nothing
-  is written on a conflict or a secret file. A writer's worktree with uncommitted changes is
+  start commit as base, the branch tip as theirs). Both take the same path as `session.merge`:
+  nothing is written on a conflict, a secret file, or a file that stands in the way on disk; the
+  delegator's checkpoint lock is held while every file is checked again and written (put back if a
+  write fails), after a `merge` checkpoint of the delegator; it is refused while a turn runs there,
+  or a command its agent started in the background. A writer's worktree with uncommitted changes is
   refused (they would be left out). A worktree nothing recorded cannot be merged here.
-- `worktrees.sync { path, dry_run }`: brings the base line's new commits into a worktree the
-  daemon made, three ways (merge base, the worktree's files, the base line's tip); the files are
-  written uncommitted, and on a conflict nothing is.
+- `worktrees.sync { path, dry_run }`: brings the base line's new commits into the worktree of a
+  session the daemon made, three ways (merge base, the worktree's files, the base line's tip),
+  with the same checks and lock as a merge. It is refused while a turn runs in any session working
+  in the folder, or a background command of one, for a writer's worktree (its branch is merged
+  into the delegator instead), and for a running session that keeps no checkpoints (the sync could
+  not be undone). The files are written uncommitted and HEAD does not move, so `behind` stays as it
+  was until the user commits or merges with git; syncing again then finds nothing to bring in. An
+  uncommitted edit of the user's own that the new commits do not touch is kept as it is.
 
 The pane (`worktrees` in Settings → Panels) groups them by repository with *Open* (a new session
 on the folder), *Sync…*, *Merge…* (dry run first, in the merge dialog) and *Remove…* (a worktree
@@ -747,32 +778,15 @@ mode, and an `access` other than `read` or `write` is an error.
   found from git's NUL-separated listing of the staged files, so a name git would quote (a
   folder such as `café/`) is checked as it is written.
 
-**Planned:** worktree behaviour as explicit configuration, set globally and overridable
-per project:
-
-```toml
-[worktrees]
-mode = "per-session"            # off | per-session | per-writer (each writing subagent gets one)
-location = "data"               # data | sibling | in-repo | custom
-custom_path = ""                # used when location = "custom"; placeholders: {project}, {repo}, {session}, {task}
-branch_prefix = "imperium/"     # branches are <prefix><session-or-task-slug>
-base = "default"                # default branch, current branch, or a named ref
-cleanup = "on-archive"          # on-archive | on-merge | manual
-keep_unmerged = true            # never delete a worktree with unmerged or uncommitted work
-max_worktrees = 20              # per project
-max_disk_gb = 50                # per project; new worktrees are refused above this
-```
-
-| `location` | Path                                                      |
-| ---------- | --------------------------------------------------------- |
-| `data`     | `<data>/worktrees/<project>/<name>` (default; outside the repo) |
-| `sibling`  | `<repo>/../<repo-name>.worktrees/<name>`                  |
-| `in-repo`  | `<repo>/.imperium/worktrees/<name>` (added to `.git/info/exclude`) |
-| `custom`   | `custom_path` with placeholders expanded                  |
+The `[worktrees]` settings that were planned here are implemented ([above](#worktrees)): `mode`
+has no `per-writer` value (a writer's worktree follows `on-request`), `location` defaults to
+`in-repo` (`<repo>/.worktrees/<branch>`, not `.imperium/worktrees`), and the limits are per
+repository, not per project; settings per project (an environment's own `.imperium/config.toml`)
+stay refused, as they would let a repository choose where the daemon writes.
 
 - The Worktrees pane lists every worktree with its branch, owning session or task, ahead/behind
   counts, dirty state, and disk use, with actions to open, sync with base, merge, or remove
-  (implemented; see above).
+  (implemented; [above](#worktrees)).
 - Merging a writer's worktree back is an explicit step (by the parent agent under policy, or by
   the user); conflicts are reported, never force-resolved.
 - On SSH hosts, worktrees are created on the host using the host's configuration.

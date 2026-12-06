@@ -653,6 +653,7 @@ impl Connection {
                 environment_id: summary.environment_id,
                 folders: summary.folders,
                 worktrees: summary.worktrees,
+                warnings: Vec::new(),
             },
             events,
         ))
@@ -753,6 +754,15 @@ impl Connection {
             ErrorObject::new(code, error.to_string())
         })?;
         let summary = self.state.summary(&session);
+        // A request the settings overrule is answered, not silently dropped.
+        let mut warnings = Vec::new();
+        if params.worktree == Some(true) && self.state.worktrees_off() {
+            warnings.push(
+                "worktrees.mode is off: the session shares the environment's folders instead of \
+                 starting on a worktree"
+                    .to_string(),
+            );
+        }
         Ok((
             SessionCreateResult {
                 session_id: session.id().to_string(),
@@ -761,6 +771,7 @@ impl Connection {
                 environment_id: summary.environment_id,
                 folders: summary.folders,
                 worktrees: summary.worktrees,
+                warnings,
             },
             events,
         ))
@@ -790,15 +801,8 @@ impl Connection {
             // Archiving works on archived sessions too (which are not running).
             match params.action.as_str() {
                 "archive" => {
-                    // `worktrees.cleanup = "on-archive"` keeps the worktrees that hold work and
-                    // says which.
-                    let (_, kept) = state
-                        .archive_keeping(&params.session_id)
-                        .map_err(archive_error)?;
-                    return Ok(SessionControlResult {
-                        kept_worktrees: kept,
-                        ..SessionControlResult::default()
-                    });
+                    state.archive(&params.session_id).map_err(archive_error)?;
+                    return Ok(SessionControlResult::default());
                 }
                 "unarchive" => {
                     state.unarchive(&params.session_id).map_err(archive_error)?;
