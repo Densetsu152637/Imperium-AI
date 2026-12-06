@@ -543,13 +543,16 @@ fn findings_past_the_verify_cap_are_kept_unverified_and_a_blocker_is_verified_fi
     let four = four_findings();
     let ran = run_when(
         "clean_plan",
-        &plan_replies(&[(WARRANT, &four), (VERIFY, UNKNOWN), (VERIFY, UNKNOWN), (VERIFY, UNKNOWN), (VERIFY, UNKNOWN)]),
+        &plan_replies(&[(WARRANT, &four), (VERIFY, REFUTED), (VERIFY, UNKNOWN), (VERIFY, UNKNOWN), (VERIFY, UNKNOWN)]),
     );
     assert_eq!(verify_calls(&ran), 3, "the cap is three verify calls: {:?}", order(&ran));
     let c = ran.json();
-    assert_eq!(findings(&c).len(), 4, "no finding is dropped for the cap: {c}");
-    assert!(findings(&c).iter().any(|f| f["location"] == "Acceptance"), "the blocker is present: {c}");
-    assert_eq!(c["verdict"], "revise");
+    // The first verify reply (refuted) went to the blocker, which is verified first, so the blocker
+    // is the one dropped; the three improvements stay, the third of them unverified.
+    assert_eq!(findings(&c).len(), 3, "only the refuted finding is dropped, none for the cap: {c}");
+    assert!(!findings(&c).iter().any(|f| f["location"] == "Acceptance"), "the blocker was verified first: {c}");
+    assert!(findings(&c).iter().any(|f| f["location"] == "Step 3"), "the finding past the cap is kept: {c}");
+    assert_eq!(c["verdict"], "accept");
 }
 
 #[test]

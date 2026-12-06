@@ -41,8 +41,8 @@ const FINDING_RULES = """
   character, into "quote": one sentence, at most 300 characters. A finding whose quote is not in
   the artifact is thrown away. A defect
   that is something the artifact lacks (a missing step, a missing criterion, a missing check) has
-  nothing to quote: set "absent" to true instead and name where it should be (it is noted, never
-  reported on your word). If your question
+  nothing to quote: set "absent" to true instead and name where it should be (it is ignored: a
+  missing step is found by a separate check, never on your word). If your question
   finds nothing, return no findings. Never pad.
   """
 
