@@ -29,6 +29,7 @@ use crate::artefacts::CHARS_PER_TOKEN;
 use crate::scope::{Scope, ScopeId, ScopeKind, ScopeState, UNSCOPED};
 use crate::spill::{
     RESULTS_EXT, SCOPES_EXT, budget_dirs, check_budget, is_link, refuse_link, shared_bytes,
+    subfolders,
 };
 
 /// The format of every file in the store.
@@ -376,25 +377,15 @@ impl ScopeStore {
     }
 
     /// The folders that share the session's size budget: the saved results, the scope folder and
-    /// the folder of every agent in it.
+    /// the folder of every agent in it. The same list a saved result is checked against
+    /// ([`budget_dirs`]), so the two cannot drift apart.
     fn budget_paths(&self) -> Vec<PathBuf> {
-        let mut dirs = budget_dirs(&self.root);
-        dirs.extend(self.agent_dirs());
-        dirs
+        budget_dirs(&self.root)
     }
 
     /// The folders of the agents in the scope folder (a link is not one).
     fn agent_dirs(&self) -> Vec<PathBuf> {
-        if is_link(&self.root) {
-            return Vec::new();
-        }
-        std::fs::read_dir(&self.root)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-            .map(|entry| entry.path())
-            .collect()
+        subfolders(&self.root)
     }
 
     /// Writes `scope`, replacing a file of the same id. Refuses a folder that is a link, a scope
@@ -1090,6 +1081,23 @@ mod tests {
             crate::spill::save_within(&results_dir(&journal), "grep", &"r".repeat(900), 2_000)
                 .unwrap_err();
         assert!(error.to_string().contains("would pass"), "{error}");
+    }
+
+    #[test]
+    fn a_subagents_scope_counts_against_a_saved_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("s.jsonl");
+        let worker = ScopeStore::for_journal(&journal)
+            .with_limits(2_000, 1_000_000)
+            .for_agent(AgentKey::subagent("t3"));
+        worker.put(&stored(1, &"s".repeat(1_200))).unwrap();
+        // Only the subagent's folder holds a scope, and it still takes from the results' room.
+        let results = results_dir(&journal);
+        let error =
+            crate::spill::save_within(&results, "grep", &"r".repeat(900), 2_000).unwrap_err();
+        assert!(error.to_string().contains("would pass"), "{error}");
+        // A result that fits the room left is saved.
+        crate::spill::save_within(&results, "grep", &"r".repeat(50), 2_000).unwrap();
     }
 
     #[test]
