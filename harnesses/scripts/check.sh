@@ -28,6 +28,12 @@ case "$out" in
   *) echo "error: warnings are not allowed in the harnesses" >&2; exit 1 ;;
 esac
 
+# The `test` blocks of the worker packages, which import no other package. Consul's and Emperor's
+# run in the driver (below), where Emperor can import Consul.
+for pkg in aedile apparitor quaestor; do
+  "$RATIO" test "$pkg" || { echo "error: $pkg's test blocks failed" >&2; exit 1; }
+done
+
 # Run the harnesses on Ratio's scripted host (the Rust driver, pinned to the same Ratio commit).
 if command -v cargo >/dev/null 2>&1; then
   cargo test --quiet --locked --manifest-path driver/Cargo.toml

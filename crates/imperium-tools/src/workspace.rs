@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use crate::caps::CapScope;
 use crate::processes::Processes;
 use crate::project_worktrees::ProjectWorktrees;
 use crate::runtime::{Remote, Runner, normalize_posix, wsl_path};
@@ -70,6 +71,9 @@ pub struct Workspace {
     /// The agent whose tool calls this workspace handle runs, so a background command it starts
     /// is reported to it (unset for the session's own workspace).
     owner: Option<String>,
+    /// The session and environment the resource caps of this workspace's commands count
+    /// against ([`Workspace::with_cap_scope`]).
+    cap_scope: CapScope,
     /// No tool may start a process on this machine ([`Workspace::without_host_processes`]).
     no_host_processes: bool,
 }
@@ -147,6 +151,7 @@ impl Workspace {
             read_only: false,
             session_gh: false,
             owner: None,
+            cap_scope: CapScope::default(),
             no_host_processes: false,
         })
     }
@@ -199,6 +204,7 @@ impl Workspace {
             read_only: false,
             session_gh: false,
             owner: None,
+            cap_scope: CapScope::default(),
             no_host_processes: false,
         })
     }
@@ -536,6 +542,23 @@ impl Workspace {
             owner: Some(owner.to_string()),
             ..self.clone()
         }
+    }
+
+    /// The same workspace with the session and environment its commands' resource caps count
+    /// against: the session's aggregate, and the environment's own command cap.
+    pub fn with_cap_scope(self, session: Option<String>, environment: Option<String>) -> Self {
+        self.processes.set_session(session.clone());
+        Workspace {
+            cap_scope: CapScope {
+                session,
+                environment,
+            },
+            ..self
+        }
+    }
+
+    pub(crate) fn cap_scope(&self) -> &CapScope {
+        &self.cap_scope
     }
 
     /// The agent a background command started through this workspace belongs to, if any.

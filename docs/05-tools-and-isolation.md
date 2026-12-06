@@ -1659,7 +1659,7 @@ command the daemon.
 | What | Where | In the OS tier |
 | --- | --- | --- |
 | Endpoint file (access token, port, socket path) | `<data>/daemon.json` | Linux: `/dev/null` bound over it; macOS: `file-read*` denied |
-| Local socket (`daemon.socket`) | `<data>/ipc/` (`daemon.sock`) | Linux: empty tmpfs over the folder; macOS: `file-read*` and `network-outbound` to a unix socket under it denied |
+| Local socket (`daemon.socket`) | `<data>/ipc/`, or the `daemon.socket_dir` folder (`daemon.sock`, `endpoint.json`) | Linux: empty tmpfs over the folder; macOS: `file-read*` and `network-outbound` to a unix socket under it denied |
 | Paired phones | `<data>/devices.json` (SHA-256 of each token) | hidden like the endpoint file |
 | Forwarded remote daemons (`imperium remote`) | `<data>/remotes/` (`<name>.json`: the remote's token and its forwarded loopback port) | hidden like the socket folder (tmpfs, or denied). The forwarded local ports are not denied on macOS: they are not known when the daemon starts, and the token is hidden |
 | Encrypted secret store and its key | `<data>/secrets.enc`, `secrets.key`, `secrets.lock`, and the file named by `IMPERIUM_SECRETS_PASSPHRASE_FILE` | hidden like the endpoint file (a keychain-backed store has no files) |
@@ -1924,10 +1924,55 @@ process cap and an optional CPU cap, enforced by the OS where the OS can (a Job 
 a delegated cgroup v2 on Linux) and by a poll of the tree where it cannot (macOS, and Linux with
 no delegated cgroup, which also sets `RLIMIT_DATA`). The crate is `imperium-limits`.
 
-**Implemented so far:** the settings, the daemon's cgroup setup, the change record and the
-standalone launcher below. The daemon does **not** yet start its own children (commands, MCP
-servers, hooks, the browser) through units, so the caps in `[limits]` are resolved and reported
-but not yet applied to them; those spawn sites follow.
+**Implemented so far:** the settings, the daemon's cgroup setup, the change record, the
+standalone launcher and **commands** (below). The daemon does **not** yet start its other
+children (MCP servers, hooks, the browser, local model servers, daemon tools) through units, so
+the caps of those classes in `[limits]` are resolved and reported but not yet applied to them;
+those spawn sites follow.
+
+- **Commands.** A foreground or background `run_command`, a scheduled command and an
+  environment runtime's client (`docker exec`, `wsl.exe`, `ssh`) start inside a unit with the
+  `commands` caps (or the environment's own, `limits.environments."<id>".commands.*`), nested
+  under the session's aggregate and the total. A runtime client counts against the session and
+  environment of the workspace that started it; a scheduled command in an environment gets the
+  environment's caps and no session. A session's units count together against
+  `limits.session.*`. A command a cap stops, and everything it started, is stopped, and the
+  agent is told which cap, its value, the peak and the setting that raises it ("it cannot be
+  raised from here"); a background command's completion notice says the same, and clients get a
+  `resource.limited` notification (protocol 0.83), also `near_limit` once a command reaches 80% of
+  its memory cap. A foreground command that times out is stopped with its whole tree. Processes a
+  foreground command leaves running stay in its unit, still capped, until the session ends, and
+  its result names them; start anything meant to outlive a command as a background command. When
+  a session ends its aggregate is removed.
+- **The OS tier.** A bubblewrap or Seatbelt command runs in its unit as any other; the unit's
+  cgroup files are read-only inside the sandbox, so the command cannot raise its own caps. With
+  the Landlock backend the unit's launcher first joins the unit and then applies the command's
+  Landlock ruleset itself before it runs the command, so the command is both capped and confined;
+  a kernel that cannot enforce the ruleset refuses the command, which never runs unconfined.
+- **Warn mode.** No enforced limit is set anywhere: the unit, the session's aggregate and the
+  total have no cap, and a container gets no cap flags. A command past its memory cap, or a
+  session's commands together past the session's, is only reported (`warned`). Switching
+  `limits.mode` applies to the aggregates at once.
+- **A session's aggregate** is removed when the session's last workspace goes away, unless the
+  session was loaded again meanwhile: the newer load owns it then.
+- **Notices.** `resource.limited` goes to the user's own clients, not to a paired phone (it
+  carries the command line).
+- **Containers.** The container tier adds `--memory`, `--memory-swap` and `--pids-limit` (and
+  `--cpus` with a CPU cap) to `docker run`. A container counts against its session at its cap
+  while it runs: one whose cap does not fit in what its session has left (its commands' use and
+  its other containers' caps) is refused (`refused_start`), and the session's own memory cap is
+  lowered by as much until it ends; a command a session cap stops is told how much of the cap
+  running containers hold. Every run writes `--cidfile`, in a folder private to the daemon
+  (0700, under `$XDG_RUNTIME_DIR` or the temporary folder); unless the client exited 0 (so
+  `--rm` ran), the container is removed by that ID (`docker rm -f`): a command that failed, timed
+  out, was stopped or hit a cap, or whose client was killed from outside. Its share of the
+  session is given back only once it is gone, and the daemon waits briefly for removals still
+  running when it shuts down. A rootless runtime that cannot apply the flags
+  (its `info` reports no memory or pids limit support) runs the container without them, the
+  result says "limits not enforced by the container runtime", and the container is polled with
+  `stats` every 10 s instead, as it is in warn mode.
+- If a unit cannot be made, the command does not run (`refused_start`); a program that cannot
+  start reports its own error.
 
 - **Settings.** A `[limits]` section of the user config ([10](10-configuration.md#implemented-settings)).
   Values are `"auto"` or a number of MiB (processes: a number); below 64 MiB, 8 processes or 5%
@@ -1999,7 +2044,7 @@ apply). With `daemon.socket` on at the host (Unix hosts), `imperium remote conne
 <destination> --socket` forwards the host's Unix socket to a local socket instead of a TCP
 port (`ssh -N -L <local>.sock:<remote>/ipc/daemon.sock`, the local end mode 0600), and the
 recorded endpoint then has no URL, only that socket
-([02](02-architecture.md#protocol)). Not yet: installing `imperium-core` on the host,
+([02](02-architecture.md#protocol)). For a server in a container, `--server-dir <host folder>` (with `--socket`) reads the folder's `endpoint.json` with `cat` and forwards its `daemon.sock`, without `imperium` on the host or anything started there. Not yet: installing `imperium-core` on the host,
 `~/.ssh/config` discovery in the app, choosing a remote in the desktop app (its connection form accepts the
 recorded URL and token), and cross-host routing. The calls the daemon answers only to a process of the user's own on its local socket (pairing a phone, the OpenAI-compatible API and its token, connectors, plugin secrets, runtime downloads, the terminal settings) are refused over `imperium --remote` and any other SSH-forwarded connection, and from the app's own Terminal pane (its shell carries the spawn mark): they need a local session on the host itself.
 
