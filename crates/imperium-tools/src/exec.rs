@@ -266,12 +266,13 @@ mod tests {
         std::fs::write(second.path().join("npx.cmd"), "").unwrap();
         std::fs::write(second.path().join("node.exe"), "").unwrap();
         let path = std::env::join_paths([first.path(), second.path()]).unwrap();
-        let found = resolve_in("npx", &path, ".COM;.EXE;.BAT;.CMD").unwrap();
+        // Lower case: the files are lower case, and Linux (where this test also runs) matches case.
+        let found = resolve_in("npx", &path, ".com;.exe;.bat;.cmd").unwrap();
         assert_eq!(found, second.path().join("npx.cmd"));
         // The first extension in PATHEXT that exists wins, and a name with an extension or a
         // folder part is left alone.
         assert_eq!(
-            resolve_in("node", &path, ".EXE;.CMD").unwrap(),
+            resolve_in("node", &path, ".exe;.cmd").unwrap(),
             second.path().join("node.exe")
         );
         assert!(resolve_in("npx.cmd", &path, ".CMD").is_none());
