@@ -187,7 +187,7 @@ fn a_push_only_guessed_asks_a_subagent_every_time_in_every_mode() {
 fn the_deny_is_the_default_of_the_setting() {
     assert_eq!(SubagentPush::default(), SubagentPush::Deny);
     assert_eq!(Caller::ROOT.subagent_push, SubagentPush::Deny);
-    assert_eq!(Caller::ROOT.subagent, false);
+    assert!(!std::hint::black_box(Caller::ROOT).subagent);
 }
 
 #[test]
