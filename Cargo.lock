@@ -3199,6 +3199,7 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "futures-util",
+ "getrandom 0.4.3",
  "imperium-api",
  "imperium-policy",
  "imperium-protocol",
