@@ -161,14 +161,13 @@ fn authorize(ctx: AuthContext<'_>) -> Authorization {
     match ctx.action {
         AuthAction::Select => Authorization::Allow,
         AuthAction::Read { table_name, .. } if schema::readable(table_name) => Authorization::Allow,
-        AuthAction::Function { function_name }
-            if matches!(
-                function_name,
-                "bm25" | "match" | "lower" | "length" | "min" | "max" | "count"
-            ) =>
-        {
-            Authorization::Allow
-        }
+        AuthAction::Function {
+            function_name: "bm25" | "match" | "lower" | "length" | "min" | "max" | "count",
+        } => Authorization::Allow,
+        AuthAction::Pragma {
+            pragma_name: "data_version",
+            ..
+        } => Authorization::Allow,
         _ => Authorization::Deny,
     }
 }
