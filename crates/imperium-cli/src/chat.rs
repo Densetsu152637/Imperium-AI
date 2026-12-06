@@ -1351,6 +1351,7 @@ fn describe_merge(result: &SessionMergeResult, dry_run: bool) -> String {
             ("changes", &repo.changed),
             ("conflicts", &repo.conflicts),
             ("secret file, never merged", &repo.skipped_secrets),
+            ("submodule, not moved", &repo.skipped_submodules),
         ] {
             for file in files {
                 out.push_str(&format!("  {label}: {file}\n"));

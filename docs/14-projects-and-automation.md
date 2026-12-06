@@ -899,16 +899,31 @@ is told instead.
 - **All or nothing.** Every repository is merged in memory first. If any file conflicts, a file
   the safety floor guards (`.env`, keys) would change, or a repository could not be merged,
   nothing is written, and the result lists `conflicts`, `skipped_secrets` and `error` per
-  repository. Conflict markers are never written into the source. Otherwise the daemon takes a
-  `merge` checkpoint of the source (so the review pane lists it and `session.rewind` of the
-  files undoes the merge), re-reads each file it is about to write and aborts before the first
-  write if any changed since the merge was worked out, then writes the changed files. The
-  source's own uncommitted edits to other files stay. `dry_run` does everything but the
-  checkpoint and the writes.
+  repository. A path the merge would write where the source has something on disk that its
+  snapshot does not include (an ignored file, or a folder holding one) is listed as a conflict
+  too: it is never written over. Conflict markers are never written into the source. A changed
+  submodule pointer is never moved; it is listed in `skipped_submodules` and does not stop the
+  merge.
+- **Check, then write.** The daemon then holds the source's checkpoint lock, so no turn starts
+  until the merge is written (a turn sent meanwhile waits, then starts from the merged files).
+  Under it, every repository is checked before any is written: each file the merge changes is
+  read again and must be as it was when the merge was worked out, and nothing may stand on disk
+  where a new file goes. Any failure writes nothing and is reported as "nothing was merged: …",
+  with no checkpoint taken. Once every check passes, the daemon takes a `merge` checkpoint of
+  the source (so the review pane lists it and `session.rewind` of the files undoes the merge;
+  none is taken when nothing would be written), then, in each repository, removes files first
+  (the deepest paths first, so a folder the branch replaced with a file is gone before the file
+  is written, and a case-only rename such as `Readme.md` to `README.md` keeps the file on a
+  case-insensitive disk) and writes the rest. A failure while writing names the files and the
+  checkpoint that undoes the merge. The source's own uncommitted edits to other files stay.
+  `dry_run` does everything but the lock, the checkpoint and the writes.
 - **Who and when.** The branch and its source must both be loaded (not archived) and idle: no
-  running turn in either. Like `session.compare`, in a session that reaches further than a plain
-  one it is the user's own call: a token holder, paired phone, agent command or server connection
-  gets `-32005`.
+  running turn in either, and no command the source's agent started in the background still
+  running. The source must keep checkpoints (`sessions.checkpoints`); without them the merge
+  could not be undone and is refused, a dry run included, so the merge is never offered. Like
+  `session.compare`, when the branch or its source reaches further than a plain session it is
+  the user's own call: a token holder, paired phone, agent command or server connection gets
+  `-32005`.
 - **Telling the source.** On success the source's journal gets a `notice` event ("Merged branch
   <title>: N files"), and the root agent's next turn starts with a `<background-notice>` block
   (the framing a finished background command uses: data, not instructions) naming the branch,

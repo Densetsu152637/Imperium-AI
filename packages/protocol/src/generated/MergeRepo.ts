@@ -13,13 +13,19 @@ repo: string,
  */
 changed: Array<string>, 
 /**
- * Files both sessions changed differently: nothing is written when there is any.
+ * Files both sessions changed differently, or that the merge would write over a file git
+ * does not see in the source (an ignored file): nothing is written when there is any.
  */
 conflicts: Array<string>, 
 /**
  * Files the safety floor covers that the branch changed: never merged, and they stop it.
  */
 skipped_secrets: Array<string>, 
+/**
+ * Submodules whose pointer the merge would move: never moved, and listed so the user
+ * updates them by hand. They do not stop the merge.
+ */
+skipped_submodules: Array<string>, 
 /**
  * Why this repository could not be merged.
  */

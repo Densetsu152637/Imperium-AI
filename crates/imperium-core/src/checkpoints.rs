@@ -793,18 +793,27 @@ impl SessionCheckpoints {
         self.keep("rewind", taken, BTreeMap::new())
     }
 
-    /// Records the files of `repos` as they are now as a `merge` checkpoint (`prompt` says which
-    /// branch is about to be merged in), so rewinding the files to it undoes the merge. Refused
-    /// while a turn is running.
-    pub(crate) fn keep_before_merge(
+    /// Merges into the session's files while holding its checkpoint lock, so no turn starts
+    /// meanwhile (one that begins waits until the merge is written, then records the merged
+    /// files). Refused while a turn is running. `check` runs first and writes nothing: an error,
+    /// or `None` (nothing to write), ends the merge with no checkpoint taken. Once it passes, the
+    /// files of `repos` are kept as a `merge` checkpoint (`prompt` says which branch is merged
+    /// in), so rewinding the files to it undoes the merge, and `write` writes. Returns the
+    /// checkpoint with what `write` gave, which may be its error.
+    pub(crate) fn merge_files<C, W>(
         &self,
         repos: &[PathBuf],
         prompt: &str,
-    ) -> Result<SessionCheckpoint, String> {
+        check: impl FnOnce() -> Result<Option<C>, String>,
+        write: impl FnOnce(C) -> Result<W, String>,
+    ) -> Result<Option<(SessionCheckpoint, Result<W, String>)>, String> {
         let mut inner = self.lock();
         if inner.pending.is_some() || self.turn_running() {
             return Err("a turn is running; wait for it to finish or stop it first".into());
         }
+        let Some(checked) = check()? else {
+            return Ok(None);
+        };
         let mut snapshots = Vec::new();
         for top in repos {
             snapshots.push(self.snapshot(&mut inner, top)?);
@@ -817,7 +826,9 @@ impl SessionCheckpoints {
             snapshots,
             unwatched: 0,
         };
-        self.keep("merge", taken, BTreeMap::new())
+        let checkpoint = self.keep("merge", taken, BTreeMap::new())?;
+        let written = write(checked);
+        Ok(Some((checkpoint, written)))
     }
 
     /// The files the session's turns changed from checkpoint `since` on, by repository root.
@@ -1248,6 +1259,91 @@ mod tests {
         assert!(checkpoints.turn_running());
         checkpoints.after_turn();
         assert!(!checkpoints.turn_running(), "the turn is over");
+    }
+
+    #[test]
+    fn a_turn_that_begins_during_a_merge_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoints = Arc::new(SessionCheckpoints::new(
+            Weak::new(),
+            dir.path(),
+            "s",
+            dir.path().join("journal.jsonl"),
+            Vec::new(),
+        ));
+        let (began_tx, began_rx) = std::sync::mpsc::channel();
+        let (recorded_tx, recorded_rx) = std::sync::mpsc::channel();
+        let mut turn = None;
+        let merged = checkpoints
+            .merge_files(
+                &[],
+                "Merge of branch b",
+                || Ok(Some(())),
+                |()| {
+                    // A turn begins while the merge writes: it is running, and waits.
+                    let starting = Arc::clone(&checkpoints);
+                    turn = Some(std::thread::spawn(move || {
+                        starting.begin_turn();
+                        starting.before_turn("go");
+                        recorded_tx.send(()).unwrap();
+                    }));
+                    for _ in 0..200 {
+                        if checkpoints.turn_running() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    began_tx.send(checkpoints.turn_running()).unwrap();
+                    assert!(
+                        recorded_rx
+                            .recv_timeout(Duration::from_millis(300))
+                            .is_err(),
+                        "the turn recorded its files during the merge"
+                    );
+                    Ok("written")
+                },
+            )
+            .unwrap()
+            .expect("checked");
+        assert_eq!(merged.0.kind, "merge");
+        assert_eq!(merged.1.unwrap(), "written");
+        assert!(began_rx.recv().unwrap(), "the turn had begun");
+        turn.unwrap().join().unwrap();
+        recorded_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the turn goes on once the merge is written");
+        // And a merge is refused while that turn runs.
+        let refused = checkpoints
+            .merge_files(&[], "again", || Ok(Some(())), |()| Ok(()))
+            .unwrap_err();
+        assert!(refused.contains("a turn is running"), "{refused}");
+        checkpoints.after_turn();
+    }
+
+    #[test]
+    fn a_merge_with_nothing_to_write_or_a_failed_check_takes_no_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoints = SessionCheckpoints::new(
+            Weak::new(),
+            dir.path(),
+            "s",
+            dir.path().join("journal.jsonl"),
+            Vec::new(),
+        );
+        let nothing = checkpoints
+            .merge_files(&[], "m", || Ok(None::<()>), |()| Ok(()))
+            .unwrap();
+        assert!(nothing.is_none());
+        let refused = checkpoints
+            .merge_files(
+                &[],
+                "m",
+                || Err::<Option<()>, _>("moved".into()),
+                |()| Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(refused, "moved");
+        assert!(checkpoints.list().is_empty(), "no checkpoint was kept");
     }
 
     // ---- the turn's changes (`turn.changes`) ----

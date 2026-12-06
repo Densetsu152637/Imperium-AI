@@ -12,6 +12,7 @@ const repo = (extra: Partial<MergeRepo> = {}): MergeRepo => ({
   changed: [],
   conflicts: [],
   skipped_secrets: [],
+  skipped_submodules: [],
   ...extra,
 });
 
@@ -45,6 +46,12 @@ test("a conflict, a secret file or a failed repository blocks Merge and says not
   const failed = result([repo({ error: "git is too old" })]);
   assert.equal(canMerge(failed), false);
   assert.ok(mergeOutcome(failed).repos[0]?.lines[0]?.includes("git is too old"));
+});
+
+test("a moved submodule pointer is listed as not moved and does not block Merge", () => {
+  const moved = result([repo({ changed: ["a.txt"], skipped_submodules: ["vendor/lib"] })]);
+  assert.equal(canMerge(moved), true);
+  assert.ok(mergeOutcome(moved).repos[0]?.lines.includes("Submodule, not moved: vendor/lib"));
 });
 
 test("nothing to merge, or no files changed, offers no Merge", () => {
