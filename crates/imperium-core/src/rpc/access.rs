@@ -127,7 +127,7 @@ impl Connection {
                 }
             }),
             ApiToken::NAME => call::<ApiToken>(c.params.take(), |params| {
-                self.user_only("read or rotate the API token")?;
+                self.secret_write_gate(params.rotate, "read or rotate the API token")?;
                 crate::openai::token(&self.state, params)
             }),
             _ => return None,
@@ -143,6 +143,17 @@ impl Connection {
     /// finishes "a paired device cannot ...".
     pub(super) fn user_only(&self, what: &str) -> Result<(), ErrorObject> {
         self.user_or_phone(false, what)
+    }
+
+    /// [`Self::user_only`] for a call that writes a secret (`writes`), except that while the store
+    /// is read-only (a server's Docker secrets) the call is let through to be refused by the
+    /// store itself, with `-32010` naming the secret: it can write nothing, and the user-only
+    /// gate would otherwise answer first with "nobody may ... on a server", hiding what to do.
+    pub(super) fn secret_write_gate(&self, writes: bool, what: &str) -> Result<(), ErrorObject> {
+        if writes && self.state.secrets().read_only() {
+            return Ok(());
+        }
+        self.user_only(what)
     }
 
     /// [`Self::user_only_widening`] for a call that starts or steers a turn in session `id`, when

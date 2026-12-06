@@ -1597,9 +1597,27 @@ fn warn_if_weaker(secrets: &imperium_config::AutoSecrets) {
     }
 }
 
+/// Fails, naming the secret and never a value, when the daemon keeps secrets as Docker secrets
+/// (`secrets.store = "directory"`, or the daemon's record says so): `imperium secret` follows the
+/// daemon's store, which nothing writes, and never falls back to the keychain or the encrypted
+/// file.
+fn refuse_on_read_only_store(name: &SecretName) -> anyhow::Result<()> {
+    let paths = Paths::from_env()?;
+    let configured = imperium_config::load(&paths, None, std::env::vars())
+        .ok()
+        .and_then(|config| config.settings().ok())
+        .is_some_and(|settings| settings.secrets.store == imperium_config::SecretsStore::Directory);
+    if configured || imperium_config::directory_backend_recorded(&paths) {
+        return Err(imperium_config::SecretError::ReadOnly(name.to_string()).into());
+    }
+    Ok(())
+}
+
 /// Stores a secret. `name` was parsed, which refuses Imperium's own names (`imperium.…`,
 /// `api.openai-token`), so this command cannot overwrite them.
 fn set_secret(name: &SecretName) -> anyhow::Result<()> {
+    // Before the value is read: on a server nothing is stored, so none is asked for.
+    refuse_on_read_only_store(name)?;
     let value = if std::io::stdin().is_terminal() {
         rpassword::prompt_password(format!("Value for {name}: "))
             .context("could not read the value")?
@@ -1618,6 +1636,7 @@ fn set_secret(name: &SecretName) -> anyhow::Result<()> {
 }
 
 fn delete_secret(name: &SecretName) -> anyhow::Result<()> {
+    refuse_on_read_only_store(name)?;
     if open_secrets()?.delete(name)? {
         println!("deleted {name}");
     } else {

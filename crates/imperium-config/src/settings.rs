@@ -22,6 +22,15 @@ socket = true
 # trust and prompt grants of mods) and the container tier are refused, and clients are told.
 server = false
 
+[secrets]
+# Where secrets are kept: "auto" (the OS keychain, or the encrypted file where there is none) or
+# "directory" (read-only files in `directory`, as Docker secrets are; every write is refused).
+# Read only from your own config.toml and the environment (IMPERIUM_SECRETS__STORE), never from
+# a project's files. The server image sets "directory".
+store = "auto"
+# The folder `store = "directory"` reads: the secret named `x` is the file `<directory>/x`.
+directory = "/run/secrets"
+
 [api.openai_compatible]
 # Serve the local models (and the hosted ones listed in `expose`) to other tools as an
 # OpenAI-compatible API on `bind`:`port`. Off by default.
@@ -155,6 +164,9 @@ pub struct Settings {
     pub policy: PolicySettings,
     #[serde(default)]
     pub github: GithubSettings,
+    /// `[secrets]`: which store holds secrets.
+    #[serde(default)]
+    pub secrets: SecretsSettings,
     #[serde(default)]
     pub isolation: IsolationSettings,
     #[serde(default)]
@@ -595,6 +607,55 @@ pub struct GithubSettings {
     pub session_gh: Vec<String>,
     #[serde(default)]
     pub automerge: AutomergeSettings,
+    /// Where the daemon gets its GitHub token: `gh` (the `gh` login, then `GH_TOKEN` or
+    /// `GITHUB_TOKEN`; the default) or `secret` (the secret `github.token`, which the server image
+    /// sets). Read from the user's own config and the environment only.
+    #[serde(default)]
+    pub token_source: GithubTokenSource,
+}
+
+/// `github.token_source`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GithubTokenSource {
+    /// `gh auth token`, then `GH_TOKEN` or `GITHUB_TOKEN`.
+    #[default]
+    Gh,
+    /// The secret named [`GITHUB_TOKEN_SECRET`].
+    Secret,
+}
+
+/// The secret `github.token_source = "secret"` reads.
+pub const GITHUB_TOKEN_SECRET: &str = "github.token";
+
+/// `[secrets]`: which store holds secrets (see docs/10-configuration.md#directory-secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SecretsSettings {
+    /// `auto` (today's behaviour) or `directory` (read-only files, as Docker secrets).
+    pub store: SecretsStore,
+    /// The folder of the `directory` store.
+    pub directory: PathBuf,
+}
+
+impl Default for SecretsSettings {
+    fn default() -> Self {
+        SecretsSettings {
+            store: SecretsStore::Auto,
+            directory: PathBuf::from("/run/secrets"),
+        }
+    }
+}
+
+/// `secrets.store`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecretsStore {
+    /// The OS keychain, or the encrypted file where there is none.
+    #[default]
+    Auto,
+    /// One read-only file per secret in [`SecretsSettings::directory`].
+    Directory,
 }
 
 /// `[github.automerge]`: whether the desktop app may ask GitHub to auto-merge a pull request, and

@@ -140,7 +140,7 @@ pub(crate) use sessions::widening_permissions;
 mod config;
 mod connectors;
 mod environments;
-mod errors;
+pub(crate) mod errors;
 mod models;
 mod pets;
 mod policy;
@@ -390,6 +390,19 @@ impl Connection {
     fn refuse_on_server(&self, feature: &'static str) -> Result<(), ErrorObject> {
         if self.on_server() {
             Err(errors::unavailable_on_server(feature))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// `-32010` for `mcp.login` on a server or over a read-only secret store, before any other
+    /// check: sign-in needs a store it can write its tokens to and a redirect a browser on this
+    /// machine can reach.
+    fn refuse_mcp_login(&self) -> Result<(), ErrorObject> {
+        if self.on_server() || self.state.secrets().read_only() {
+            Err(errors::unavailable_on_server(
+                imperium_protocol::jsonrpc::server_features::MCP_LOGIN,
+            ))
         } else {
             Ok(())
         }
