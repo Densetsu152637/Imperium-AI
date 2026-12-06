@@ -16,6 +16,7 @@ updates.
 | `advisories.yml`    | Weekly, manual run, pull requests that change it | `cargo deny check advisories` over the whole lock file, and an issue for each new GitHub security advisory on a Monty crate |
 | `github-live.yml`   | Pushes to `experimental`, weekly, manual run, same-repository pull requests that change it | Read-only check of the GitHub client against the real API (informational) |
 | `searxng-live.yml`  | Manual run, same-repository pull requests that change the spike | Spike of the managed local SearXNG on three operating systems against a fake engine (informational) |
+| `lookup-packs.yml`  | Weekly, manual run, same-repository pull requests that change the lock, the builders or the workflow | Builds the real lookup packs from their pinned upstream artifacts, twice, and checks they are identical and answer lookups (informational) |
 
 ### Checks (`ci.yml`)
 
@@ -420,3 +421,21 @@ engine, is informational, and is replaced by the real workflow when the install 
   a change there (a new pin, a new lock) needs the same review as any dependency change.
 - **Before the real install lands:** remove `IMPERIUM_SPIKE_NO_WORKING_DIR` from the launcher and
   drop the `pwd` stub once the pinned commit no longer imports `pwd` at module level.
+
+### Lookup packs (`lookup-packs.yml`)
+
+The pull-request checks build each reference lookup pack (`tools/lookup-packs`) from a tiny
+fixture in the real upstream format. This job runs `scripts/ci/lookup-packs-verify.sh --real`:
+it downloads every upstream artifact pinned in `packs/lookup.lock` over HTTPS (curl stops a
+download larger than the pinned size), refuses one whose size or SHA-256 differs from its pin,
+builds each real pack twice, requires the two `pack.db` files to be byte-identical, prints each
+pack's size, row count and licence file, and checks that lookups such as `Vec::push` and
+`os.path.join` find the expected entries. Each build also writes the licence text taken from the
+upstream archive next to `pack.db`, and fails when the archive does not hold it.
+
+It needs the upstream hosts (princeton.edu, static.rust-lang.org, python.org), so it does not
+gate merges and its job is `continue-on-error`: it runs weekly, by hand, and on a pull request
+from this repository that changes the lock file, `tools/lookup-packs/**`, the script or the
+workflow. It never runs on a pull request from a fork, and its token is read-only
+(`permissions: contents: read`). A scheduled failure is a prompt to look at an upstream host or
+a changed artifact, not at a pull request.

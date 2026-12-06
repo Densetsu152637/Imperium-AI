@@ -392,14 +392,20 @@ pub(crate) fn has_receiver(function: &Value) -> bool {
 }
 
 /// `pub const fn name<T: Bound>(&self, x: T) -> Out where ...` from a rustdoc `function` body.
-/// `public` adds the `pub` of an inherent method; trait items have none.
-pub(crate) fn fn_signature(name: &str, function: &Value, public: bool) -> String {
+/// `public` adds the `pub` of an inherent method; trait items have none. `const_listed` false
+/// leaves out the `const` of a function whose const-ness is unstable.
+pub(crate) fn fn_signature(
+    name: &str,
+    function: &Value,
+    public: bool,
+    const_listed: bool,
+) -> String {
     let header = function.get("header");
     let mut out = String::new();
     if public {
         out.push_str("pub ");
     }
-    if flag(header, "is_const") {
+    if const_listed && flag(header, "is_const") {
         out.push_str("const ");
     }
     if flag(header, "is_async") {

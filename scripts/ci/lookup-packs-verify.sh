@@ -52,12 +52,18 @@ for name in "${packs[@]+"${packs[@]}"}"; do
   list_args+=(--pack "$name")
 done
 
-# pack<TAB>file<TAB>url; the builder compares each file with the SHA-256 pinned in the lock file.
-while IFS=$'\t' read -r pack file url; do
+# pack<TAB>file<TAB>url<TAB>size. The listing is captured first, so a failing `list` stops the
+# script (a process substitution would hide its status), and an empty one is an error.
+listing="$("${tool[@]}" list "${list_args[@]}")"
+[ -n "$listing" ] || { echo "the lock lists no upstream artifact to fetch" >&2; exit 1; }
+
+# curl stops a download larger than the pinned size; the builder checks the size again, then the
+# SHA-256 pinned in the lock file.
+while IFS=$'\t' read -r pack file url size; do
   echo "fetching $file for $pack"
   curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-    --retry 3 --output "$work/in/$file" "$url"
-done < <("${tool[@]}" list "${list_args[@]}")
+    --retry 3 --max-filesize "$size" --output "$work/in/$file" "$url"
+done <<<"$listing"
 
 # What each real pack must answer: a query and a fragment of the passage id it must return first.
 expect() {
@@ -68,7 +74,7 @@ expect() {
   esac
 }
 
-while IFS=$'\t' read -r pack _ _; do
+while IFS=$'\t' read -r pack _ _ _; do
   built=()
   for run in 1 2; do
     out="$work/out$run"
@@ -88,4 +94,4 @@ while IFS=$'\t' read -r pack _ _; do
       *) echo "$pack: '$query' returned '$first', expected $fragment" >&2; exit 1 ;;
     esac
   done < <(expect "$pack")
-done < <("${tool[@]}" list "${list_args[@]}" | sort -t $'\t' -u -k1,1)
+done <<<"$(printf '%s\n' "$listing" | sort -t $'\t' -u -k1,1)"

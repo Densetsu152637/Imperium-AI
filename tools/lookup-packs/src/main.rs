@@ -17,7 +17,7 @@ use imperium_lookup_packs::{Error, Result, artifact, build, probe};
 const USAGE: &str = "usage:
   lookup-packs pin <file>...                 print the SHA-256 and size of each file
   lookup-packs check-lock [<lock>]           validate packs/lookup.lock
-  lookup-packs list <lock> [--pack <name>]   print each upstream artifact: pack, file, URL
+  lookup-packs list <lock> [--pack <name>]   print each upstream artifact: pack, file, URL, size
   lookup-packs build <pack> --lock <lock> --input-dir <dir> --out <dir> --builder-commit <sha>
   lookup-packs probe <pack.db> <query>       print the passage ids a query returns";
 
@@ -89,7 +89,10 @@ fn run(args: &[String]) -> Result<()> {
                     continue;
                 }
                 for upstream in &pack.upstream {
-                    println!("{}\t{}\t{}", pack.name, upstream.name, upstream.url);
+                    println!(
+                        "{}\t{}\t{}\t{}",
+                        pack.name, upstream.name, upstream.url, upstream.size
+                    );
                 }
             }
             Ok(())
@@ -115,6 +118,8 @@ fn run(args: &[String]) -> Result<()> {
                     "sha256": built.sha256,
                     "bytes": built.bytes,
                     "rows": built.rows,
+                    "licence_file": built.licence_path,
+                    "licence_sha256": built.licence_sha256,
                 })
             );
             Ok(())

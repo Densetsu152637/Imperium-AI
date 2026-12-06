@@ -65,7 +65,7 @@ fn text_files<P: AsRef<str>, T: AsRef<str>>(files: &[(P, T)]) -> Files {
 // ---------------------------------------------------------------------------------- fixtures
 
 fn wordnet_files() -> Files {
-    let header = "  1 This software and database is being provided to you, the LICENSEE, by\n  2 Princeton University under the following license.\n";
+    let header = "  1 This software and database is being provided to you, the LICENSEE, by\n  2 Princeton University under the following license.\n  3 WordNet 3.1 Copyright 2011 by Princeton University.  All rights reserved.\n  4 THIS SOFTWARE AND DATABASE IS PROVIDED \"AS IS\" AND PRINCETON UNIVERSITY MAKES NO\n  5 REPRESENTATIONS OR WARRANTIES.\n";
     let index_noun = format!(
         "{header}bank n 2 2 @ ~ 2 1 00000100 00000200  \ninstitution n 1 1 @ 1 0 00000400  \nslope n 1 1 @ 1 0 00000300  \n"
     );
@@ -304,13 +304,24 @@ fn std_json() -> Value {
     })
 }
 
+const MIT: &str = "Permission is hereby granted, free of charge, to any person obtaining a copy\nof this software (fixture licence body).\n";
+
+const APACHE: &str = "Apache License\nVersion 2.0, January 2004\n(fixture licence body)\n";
+
+const PYTHON_COPYRIGHT: &str = "Copyright\n*********\n\nPython and this documentation is:\n\nCopyright \u{a9} 2001-2026 Python Software Foundation. All rights reserved.\n";
+
+const PYTHON_LICENSE: &str = "History and License\n*******************\n\nPSF LICENSE AGREEMENT FOR PYTHON 3.14.10\n\n(fixture licence body)\n";
+
 fn rust_files_with(alloc: &Value, core: &Value, std: &Value) -> Files {
+    let top = "rust-docs-json-nightly-x86_64-unknown-linux-gnu";
     let dir = "rust-docs-json-nightly-x86_64-unknown-linux-gnu/rust-docs-json-preview/share/doc/rust/json";
     vec![
         (format!("{dir}/alloc.json"), alloc.to_string().into_bytes()),
         (format!("{dir}/core.json"), core.to_string().into_bytes()),
         (format!("{dir}/std.json"), std.to_string().into_bytes()),
         (format!("{dir}/proc_macro.json"), b"{}".to_vec()),
+        (format!("{top}/LICENSE-MIT"), MIT.as_bytes().to_vec()),
+        (format!("{top}/LICENSE-APACHE"), APACHE.as_bytes().to_vec()),
     ]
 }
 
@@ -397,23 +408,32 @@ fn python_files() -> Files {
         (&format!("{root}/builtins/stdtypes.txt"), &stdtypes_page),
         (&format!("{root}/builtins/functions.txt"), &functions_page),
         (&format!("{root}/contents.txt"), &contents),
+        (&format!("{root}/copyright.txt"), PYTHON_COPYRIGHT),
+        (&format!("{root}/license.txt"), PYTHON_LICENSE),
     ])
 }
 
 /// A folder holding the fixture archive of `pack`, and the lock entry pinned to it.
 fn staged(pack: &str) -> (TempDir, PackEntry) {
-    let dir = TempDir::new().unwrap();
-    let mut entry = entry(pack);
-    let name = entry.upstream[0].name.clone();
     let files = match pack {
         "wordnet" => wordnet_files(),
         "rust-std" => rust_files(),
         "python-docs" => python_files(),
         other => panic!("no fixture for {other}"),
     };
+    staged_files(pack, &files)
+}
+
+/// Like [`staged`], from the given archive members.
+fn staged_files(pack: &str, files: &[(String, Vec<u8>)]) -> (TempDir, PackEntry) {
+    let dir = TempDir::new().unwrap();
+    let mut entry = entry(pack);
+    let name = entry.upstream[0].name.clone();
     let path = dir.path().join(&name);
-    std::fs::write(&path, archive(&name, &files)).unwrap();
-    entry.upstream[0].sha256 = artifact::pin(&path).unwrap().0;
+    std::fs::write(&path, archive(&name, files)).unwrap();
+    let (sha256, size) = artifact::pin(&path).unwrap();
+    entry.upstream[0].sha256 = sha256;
+    entry.upstream[0].size = size;
     (dir, entry)
 }
 
@@ -1024,5 +1044,326 @@ fn the_python_pack_finds_os_path_join_and_str_split() {
         result.passages[0]
             .text
             .starts_with("os.path.join (function): os.path.join(path, /, *paths)")
+    );
+}
+
+// ------------------------------------------------------------------------------------ licence
+
+/// What each fixture pack's licence file must hold, from its archive.
+fn licence_expectations(pack: &str) -> &'static [&'static str] {
+    match pack {
+        "wordnet" => &[
+            "WordNet 3.1 Copyright 2011 by Princeton University.  All rights reserved.",
+            "\"AS IS\" AND PRINCETON UNIVERSITY",
+        ],
+        "python-docs" => &[
+            "Copyright \u{a9} 2001-2026 Python Software Foundation. All rights reserved.",
+            "PSF LICENSE AGREEMENT FOR PYTHON",
+            "fixture licence body",
+        ],
+        "rust-std" => &[
+            "== LICENSE-APACHE ==",
+            "Apache License\nVersion 2.0, January 2004",
+            "== LICENSE-MIT ==",
+            "Permission is hereby granted, free of charge",
+        ],
+        other => panic!("no expectation for {other}"),
+    }
+}
+
+#[test]
+fn every_pack_ships_the_licence_text_of_its_source_next_to_pack_db() {
+    for pack in ["wordnet", "python-docs", "rust-std"] {
+        let (_input, out, entry, built) = build_fixture(pack);
+        let path = out.path().join(pack).join(&entry.version).join("LICENSE");
+        assert_eq!(built.licence_path, path, "{pack}");
+        let text = std::fs::read_to_string(&path).expect("the licence file exists");
+        for wanted in licence_expectations(pack) {
+            assert!(
+                text.contains(wanted),
+                "{pack}: {wanted:?} is not in\n{text}"
+            );
+        }
+        assert_eq!(
+            imperium_lookup::hash::sha256_file(&path).unwrap(),
+            built.licence_sha256,
+            "{pack}"
+        );
+        // Next to the pack, which is not touched by it.
+        assert_eq!(built.path.parent(), path.parent(), "{pack}");
+    }
+}
+
+#[test]
+fn the_wordnet_licence_is_the_archives_header_without_its_line_numbers() {
+    let (_input, _out, _entry, built) = build_fixture("wordnet");
+    assert_eq!(
+        std::fs::read_to_string(&built.licence_path).unwrap(),
+        "This software and database is being provided to you, the LICENSEE, by\n\
+         Princeton University under the following license.\n\
+         WordNet 3.1 Copyright 2011 by Princeton University.  All rights reserved.\n\
+         THIS SOFTWARE AND DATABASE IS PROVIDED \"AS IS\" AND PRINCETON UNIVERSITY MAKES NO\n\
+         REPRESENTATIONS OR WARRANTIES.\n"
+    );
+}
+
+#[test]
+fn a_licence_is_never_written_from_memory() {
+    // The same fixture archives, each without the text its pack ships; the build stops with the
+    // name of what is missing and writes nothing.
+    let cases: [(&str, &str); 5] = [
+        ("python-docs", "copyright.txt"),
+        ("python-docs", "license.txt"),
+        ("rust-std", "LICENSE-MIT"),
+        ("rust-std", "LICENSE-APACHE"),
+        ("wordnet", "data.noun"),
+    ];
+    for (pack, missing) in cases {
+        let mut files = match pack {
+            "wordnet" => wordnet_files(),
+            "rust-std" => rust_files(),
+            _ => python_files(),
+        };
+        if pack == "wordnet" {
+            // The header is gone; the data is not.
+            for (name, bytes) in &mut files {
+                if name.ends_with(missing) {
+                    let text = String::from_utf8(bytes.clone()).unwrap();
+                    let data: Vec<&str> = text.lines().filter(|l| !l.starts_with(' ')).collect();
+                    *bytes = format!("{}\n", data.join("\n")).into_bytes();
+                }
+            }
+        } else {
+            files.retain(|(name, _)| !name.ends_with(missing));
+        }
+        let (input, entry) = staged_files(pack, &files);
+        let out = TempDir::new().unwrap();
+        let error = build(&entry, input.path(), out.path(), COMMIT).unwrap_err();
+        assert!(
+            error.to_string().contains(missing) || error.to_string().contains("licence"),
+            "{pack} without {missing}: {error}"
+        );
+        assert!(!out.path().join(pack).exists(), "{pack} wrote something");
+    }
+}
+
+#[test]
+fn a_wordnet_header_without_the_notice_is_refused() {
+    let mut files = wordnet_files();
+    for (name, bytes) in &mut files {
+        if name.ends_with("data.noun") {
+            let text = String::from_utf8(bytes.clone()).unwrap();
+            *bytes = text.replace("Copyright", "Copy right").into_bytes();
+        }
+    }
+    let error = wordnet::licence(&members(&files)).unwrap_err();
+    assert!(error.to_string().contains("Copyright"), "{error}");
+}
+
+#[test]
+fn the_licence_file_name_must_be_a_plain_file_name() {
+    let text = std::fs::read_to_string(LOCK).unwrap().replace("\r\n", "\n");
+    let with = |name: &str| {
+        Lock::parse(&text.replacen(
+            "licence_file = \"LICENSE\"",
+            &format!("licence_file = \"{name}\""),
+            1,
+        ))
+    };
+    assert!(with("LICENSE").is_ok());
+    assert!(with("LICENSE.txt").is_ok());
+    for bad in ["../LICENSE", "a/LICENSE", "pack.db", "manifest.json", ""] {
+        assert!(with(bad).is_err(), "{bad:?} was accepted");
+    }
+    // Left out, it is `LICENSE`.
+    let without = text.replace("licence_file = \"LICENSE\"\n", "");
+    let lock = Lock::parse(&without).unwrap();
+    assert!(lock.pack.iter().all(|p| p.licence_file == "LICENSE"));
+}
+
+// ------------------------------------------------------------------- artifact caps and names
+
+/// A `.tar.gz` of `(name, kind, bytes)` entries, with the names written as they are (a `..`
+/// part is allowed, which the tar builder's own `append_data` refuses).
+fn raw_tar(entries: &[(&str, tar::EntryType, &[u8])]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
+    for (name, kind, data) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(*kind);
+        let regular = *kind == tar::EntryType::Regular;
+        header.set_size(if regular { data.len() as u64 } else { 0 });
+        header.set_mode(0o644);
+        let old = header.as_old_mut();
+        old.name[..name.len()].copy_from_slice(name.as_bytes());
+        if !regular {
+            header.set_link_name("/etc/passwd").unwrap();
+        }
+        header.set_cksum();
+        let body: &[u8] = if regular { data } else { &[] };
+        builder.append(&header, body).unwrap();
+    }
+    builder.into_inner().unwrap().finish().unwrap()
+}
+
+const GEESE: &[u8] = b"geese goose\n";
+const ESCAPE: &[u8] = b"escape";
+const NONE: &[u8] = b"";
+
+fn write_zip(entries: &[(&str, Option<&[u8]>)]) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, data) in entries {
+        match data {
+            Some(data) => {
+                zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(data).unwrap();
+            }
+            None => zip
+                .add_symlink(
+                    *name,
+                    "/etc/passwd",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap(),
+        }
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+#[test]
+fn links_and_members_that_leave_the_archive_are_skipped() {
+    use tar::EntryType::{Regular, Symlink};
+    let dir = TempDir::new().unwrap();
+    let tgz = dir.path().join("x.tar.gz");
+    std::fs::write(
+        &tgz,
+        raw_tar(&[
+            ("dict/noun.exc", Regular, GEESE),
+            ("dict/verb.exc", Symlink, NONE),
+            ("../dict/adj.exc", Regular, ESCAPE),
+            ("dict/../adv.exc", Regular, ESCAPE),
+            ("/abs/index.noun", Regular, ESCAPE),
+        ]),
+    )
+    .unwrap();
+    let zipped = dir.path().join("x.zip");
+    std::fs::write(
+        &zipped,
+        write_zip(&[
+            ("dict/noun.exc", Some(GEESE)),
+            ("dict/verb.exc", None),
+            ("../dict/adj.exc", Some(ESCAPE)),
+            ("/abs/index.noun", Some(ESCAPE)),
+        ]),
+    )
+    .unwrap();
+    for path in [&tgz, &zipped] {
+        let read = artifact::read_members(path, &wordnet::wants).unwrap();
+        let names: Vec<&str> = read.keys().map(String::as_str).collect();
+        assert_eq!(names, ["dict/noun.exc"], "{}", path.display());
+    }
+    // Nothing was extracted anywhere: the folder holds the two archives only.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn a_member_over_the_cap_and_members_over_the_total_cap_are_refused() {
+    let limits = artifact::Limits {
+        member_bytes: 10,
+        total_bytes: 15,
+    };
+    let dir = TempDir::new().unwrap();
+    let read = |name: &str, files: &[(&str, &str)]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, archive(name, &text_files(files))).unwrap();
+        artifact::read_members_with(&path, &wordnet::wants, limits)
+    };
+    for name in ["a.tar.gz", "b.zip"] {
+        // At the cap is fine.
+        let ok = read(name, &[("dict/noun.exc", "0123456789")]).unwrap();
+        assert_eq!(ok.len(), 1, "{name}");
+        // One byte over the member cap.
+        let error = read(name, &[("dict/noun.exc", "0123456789a")]).unwrap_err();
+        assert!(
+            error.to_string().contains("larger than 10 bytes"),
+            "{name}: {error}"
+        );
+        // Each member within its cap, together over the total.
+        let error = read(
+            name,
+            &[("dict/noun.exc", "01234567"), ("dict/verb.exc", "01234567")],
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("exceed 15 bytes"),
+            "{name}: {error}"
+        );
+        // A member nobody wants does not count against either cap.
+        let ok = read(
+            name,
+            &[
+                ("dict/noun.exc", "01234567"),
+                ("dict/cousin.exc", "0123456789abcdefghij"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(ok.len(), 1, "{name}");
+    }
+}
+
+#[test]
+fn the_pinned_size_is_checked_before_the_hash() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("a.bin");
+    std::fs::write(&path, b"twelve bytes").unwrap();
+    let (sha256, size) = artifact::pin(&path).unwrap();
+    assert_eq!(size, 12);
+    assert!(artifact::verify(&path, &sha256, 12, "a.bin").is_ok());
+    // No size pinned: only the hash counts.
+    assert!(artifact::verify(&path, &sha256, 0, "a.bin").is_ok());
+    // The hash is right, the size is not: refused for its size.
+    let error = artifact::verify(&path, &sha256, 11, "a.bin").unwrap_err();
+    assert!(error.to_string().contains("size mismatch"), "{error}");
+    // Neither is right: the size is what is reported.
+    let error = artifact::verify(&path, &"0".repeat(64), 13, "a.bin").unwrap_err();
+    assert!(error.to_string().contains("size mismatch"), "{error}");
+}
+
+#[test]
+fn a_build_refuses_an_artifact_whose_size_differs_from_the_lock() {
+    let (input, mut entry) = staged("wordnet");
+    entry.upstream[0].size += 1;
+    let out = TempDir::new().unwrap();
+    let error = build(&entry, input.path(), out.path(), COMMIT).unwrap_err();
+    assert!(error.to_string().contains("size mismatch"), "{error}");
+    assert!(!out.path().join("wordnet").exists());
+}
+
+// ----------------------------------------------------------------------- unstable const fn
+
+#[test]
+fn a_const_fn_whose_const_stability_is_unstable_is_shown_without_const() {
+    let mut alloc = alloc_json();
+    alloc["index"]["11"]["const_stability"] =
+        json!({"feature": "const_vec_push", "level": "unstable"});
+    let files = rust_files_with(&alloc, &core_json(), &std_json());
+    let entries = rust_std::entries(&members(&files)).unwrap();
+    assert_eq!(
+        find(&entries, "Vec::push").body,
+        "pub fn push(&mut self, value: T)\nAppends an element to the back of a collection."
+    );
+    // A stable const-ness keeps the `const`.
+    let mut alloc = alloc_json();
+    alloc["index"]["11"]["const_stability"] =
+        json!({"feature": "const_vec_push", "level": {"stable": {"since": "1.99.0"}}});
+    let files = rust_files_with(&alloc, &core_json(), &std_json());
+    let entries = rust_std::entries(&members(&files)).unwrap();
+    assert!(
+        find(&entries, "Vec::push")
+            .body
+            .starts_with("pub const fn push(")
     );
 }

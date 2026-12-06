@@ -51,6 +51,10 @@ pub struct PackEntry {
     /// share-alike entry without it.
     #[serde(default)]
     pub licence_cleared: bool,
+    /// Name of the licence file written next to `pack.db`: the licence text taken from the
+    /// upstream archive, which a redistributed pack ships with the data. Default `LICENSE`.
+    #[serde(default = "default_licence_file")]
+    pub licence_file: String,
     /// The manifest's `upstream` text: the upstream URL and the release or dump id.
     pub upstream_note: String,
     /// Build time recorded in the manifest, RFC 3339 UTC. Fixed by the pin, so a rebuild of the
@@ -97,6 +101,13 @@ pub struct Release {
     /// Hosts a redirect of the download may reach.
     #[serde(default)]
     pub redirect_hosts: Vec<String>,
+    /// SHA-256 of the licence file published with the pack, lower-case hex.
+    #[serde(default)]
+    pub licence_sha256: String,
+}
+
+fn default_licence_file() -> String {
+    "LICENSE".to_owned()
 }
 
 fn is_hex64(text: &str) -> bool {
@@ -229,6 +240,17 @@ impl PackEntry {
                 "a share-alike pack needs licence_cleared = true before it is listed",
             ));
         }
+        if self.licence_file.is_empty()
+            || self.licence_file.contains(['/', '\\'])
+            || self.licence_file.contains("..")
+            || self.licence_file.chars().any(char::is_control)
+            || matches!(self.licence_file.as_str(), "pack.db" | "manifest.json")
+        {
+            return Err(Error::new(format!(
+                "licence_file {:?} is not a plain file name",
+                self.licence_file
+            )));
+        }
         if self.upstream.is_empty() {
             return Err(Error::new("no upstream artifact is listed"));
         }
@@ -291,6 +313,11 @@ impl Release {
                 }
                 if !is_hex64(&self.sha256) {
                     return Err(Error::new("a built release needs a SHA-256"));
+                }
+                if !is_hex64(&self.licence_sha256) {
+                    return Err(Error::new(
+                        "a built release needs the SHA-256 of its licence file",
+                    ));
                 }
                 if self.redirect_hosts.is_empty() || !self.redirect_hosts.iter().all(|h| is_host(h))
                 {

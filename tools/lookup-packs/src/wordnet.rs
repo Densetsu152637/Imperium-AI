@@ -68,6 +68,46 @@ pub fn wants(member: &str) -> bool {
     )
 }
 
+/// The licence notice in the header of a data or index file: its leading lines start with a
+/// space and a line number, which are dropped.
+fn header_notice(text: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if !line.starts_with(' ') {
+            break;
+        }
+        let body = line
+            .trim_start()
+            .trim_start_matches(|c: char| c.is_ascii_digit());
+        lines.push(body.strip_prefix(' ').unwrap_or(body).trim_end().to_owned());
+    }
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+/// The licence text of the pack: the copyright notice and disclaimer that WordNet ships in the
+/// header of every data and index file. It is read from the archive; an archive whose headers
+/// lack it stops the build.
+pub fn licence(members: &Members) -> Result<String> {
+    let mut notice = None;
+    for pos in Pos::ALL {
+        for kind in ["data", "index"] {
+            let name = format!("{kind}.{}", pos.suffix());
+            let found = header_notice(member_text(members, &name)?);
+            crate::artifact::require_marks(
+                &found,
+                &format!("the header of {name}"),
+                &["Princeton University", "Copyright", "AS IS"],
+            )?;
+            notice.get_or_insert(found);
+        }
+    }
+    let notice = notice.ok_or_else(|| Error::new("the archive has no WordNet data files"))?;
+    Ok(format!("{notice}\n"))
+}
+
 struct Synset {
     words: Vec<String>,
     /// `(part of speech, offset)` of each hypernym pointer.
@@ -89,7 +129,7 @@ fn clean_word(raw: &str) -> String {
 fn parse_data(text: &str, label: &str) -> Result<Table> {
     let mut table = Table::new();
     for (n, line) in text.lines().enumerate() {
-        // The licence header lines start with spaces.
+        // The licence header lines start with spaces (see `licence`).
         if line.starts_with(' ') || line.trim().is_empty() {
             continue;
         }

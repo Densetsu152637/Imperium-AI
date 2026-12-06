@@ -18,15 +18,25 @@ and the lock check refuses a share-alike entry that is not marked `licence_clear
 ```text
 lookup-packs pin <file>...                 print the SHA-256 and size of each file
 lookup-packs check-lock [<lock>]           validate packs/lookup.lock
-lookup-packs list <lock> [--pack <name>]   print each upstream artifact: pack, file, URL
+lookup-packs list <lock> [--pack <name>]   print each upstream artifact: pack, file, URL, size
 lookup-packs build <pack> --lock <lock> --input-dir <dir> --out <dir> --builder-commit <sha>
 lookup-packs probe <pack.db> <query>       print the passage ids a query returns
 ```
 
 `build` reads the upstream artifacts named in the lock from `--input-dir`, checks each against its
-pinned SHA-256 (an unpinned artifact is refused, and so is a mismatch), and writes
-`<out>/<pack>/<version>/pack.db` and `manifest.json`. It prints one JSON line with the pack's
-SHA-256, size and row count. Nothing is written when an artifact is refused.
+pinned size and SHA-256 (an unpinned artifact is refused, and so is a size or hash mismatch; the
+size is checked first, so an oversized file is never hashed), and writes
+`<out>/<pack>/<version>/pack.db`, `manifest.json` and the licence file (`LICENSE`). It prints one
+JSON line with the pack's SHA-256, size and row count and the licence file's path and SHA-256.
+Nothing is written when an artifact is refused.
+
+Each pack ships its licence text next to `pack.db`, read from the upstream archive at build time
+and never written from memory: WordNet's copyright notice and disclaimer (the header of its data
+and index files), the Python documentation's copyright page and PSF licence (`copyright.txt` and
+`license.txt`), and the Apache-2.0 and MIT texts of the Rust distribution. An archive that does
+not hold the text stops the build before anything is written. An archive is read member by
+member into memory, never extracted; links, directories and members whose names leave the archive
+(`../x`, `/x`) are skipped, and the size of one member and of all members is capped.
 
 The same input and the same `--builder-commit` give the same bytes: entries are written in a
 fixed order, and the manifest carries `built_at` from the lock rather than the clock.
@@ -50,6 +60,11 @@ new artifact, run `lookup-packs pin`, update the lock (and `built_at`), and run
   nightly (`rust-docs-json-preview`); only stable items are listed. The builder reads
   `format_version` 61 and refuses another. rustdoc's JSON omits the inherent methods that `alloc`
   adds to slices and `str` (such as `[T]::sort` and `str::replace`), so they are not in the pack.
+  A `const fn` whose `const_stability` is unstable is shown without `const`. The entry URLs point
+  at the stable docs (`doc.rust-lang.org/std/`) while the content is a pinned nightly's, so an
+  item added after the last stable release can have a signature or page that the stable site does
+  not show yet, and a page that moved can be missing there; the nightly's `stable` flag already
+  keeps unstable items out.
 - **Python**: every signature in the `library/` and `builtins/` pages, with the first paragraphs of
   its body; module pages give a module entry.
 

@@ -15,7 +15,7 @@ use imperium_lookup::NewEntry;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::artifact::Members;
+use crate::artifact::{Members, member_text};
 use crate::error::{Error, Result};
 use crate::rust_types::{declaration_params, fn_signature, has_receiver, ty};
 
@@ -31,12 +31,34 @@ const DOC_CHARS: usize = 1_500;
 /// The documentation site the entry URLs point at.
 const DOC_SITE: &str = "https://doc.rust-lang.org/std/";
 
+/// The licence texts of the Rust distribution, in the order they are written.
+const LICENCE_FILES: [&str; 2] = ["LICENSE-APACHE", "LICENSE-MIT"];
+
 /// True for the members this builder reads.
 pub fn wants(member: &str) -> bool {
-    CRATES.iter().any(|name| {
-        let file = format!("{name}.json");
-        member == file || member.ends_with(&format!("/{file}"))
-    })
+    let file = member.rsplit('/').next().unwrap_or(member);
+    LICENCE_FILES.contains(&file)
+        || CRATES.iter().any(|name| {
+            let json = format!("{name}.json");
+            member == json || member.ends_with(&format!("/{json}"))
+        })
+}
+
+/// The licence text of the pack: the Apache-2.0 and MIT texts that ship in the distribution
+/// archive. An archive without them stops the build.
+pub fn licence(members: &Members) -> Result<String> {
+    let mut parts = Vec::new();
+    for file in LICENCE_FILES {
+        let text = member_text(members, file)?;
+        let marks: &[&str] = if file == "LICENSE-MIT" {
+            &["Permission is hereby granted"]
+        } else {
+            &["Apache License", "Version 2.0"]
+        };
+        crate::artifact::require_marks(text, file, marks)?;
+        parts.push(format!("== {file} ==\n\n{}\n", text.trim_end()));
+    }
+    Ok(parts.join("\n"))
 }
 
 #[derive(Deserialize)]
@@ -74,6 +96,10 @@ struct Item {
     deprecation: Value,
     #[serde(default)]
     stability: Value,
+    /// Stability of the item's use in constant contexts: a `const fn` whose const-ness is
+    /// unstable is not callable in a `const` on stable.
+    #[serde(default)]
+    const_stability: Value,
     #[serde(default)]
     inner: Value,
 }
@@ -99,6 +125,12 @@ impl Item {
 
     fn stable(&self) -> bool {
         self.stability.get("level").and_then(Value::as_str) != Some("unstable")
+    }
+
+    /// Whether a `const` in the signature may be shown: false when the item's const-ness is
+    /// unstable (`const_stability` with level `unstable`).
+    fn const_listed(&self) -> bool {
+        self.const_stability.get("level").and_then(Value::as_str) != Some("unstable")
     }
 
     fn hidden(&self) -> bool {
@@ -220,7 +252,7 @@ fn macro_signature(source: &str) -> String {
 }
 
 /// The declaration line of an item.
-fn declaration(kind: &str, name: &str, body: &Value) -> String {
+fn declaration(kind: &str, name: &str, body: &Value, const_listed: bool) -> String {
     let generics = declaration_params(body.get("generics"));
     match kind {
         "struct" | "enum" | "union" | "trait" => format!("{kind} {name}{generics}"),
@@ -235,7 +267,7 @@ fn declaration(kind: &str, name: &str, body: &Value) -> String {
             body.get("type")
                 .map_or_else(|| "_".to_owned(), |t| ty(t, 1))
         ),
-        "function" => fn_signature(name, body, true),
+        "function" => fn_signature(name, body, true, const_listed),
         "macro" => body.as_str().map(macro_signature).unwrap_or_default(),
         "module" => format!("mod {name}"),
         _ => format!("primitive type {name}"),
@@ -335,7 +367,10 @@ fn crate_entries(doc: &CrateDoc, crate_name: &str, out: &mut Vec<Raw>) {
             aliases.insert(real);
         }
         out.push(Raw {
-            body: join_body(&declaration(kind, name, body), &item.text()),
+            body: join_body(
+                &declaration(kind, name, body, item.const_listed()),
+                &item.text(),
+            ),
             headword: headword.clone(),
             aliases: aliases.into_iter().collect(),
             pos,
@@ -377,7 +412,7 @@ fn crate_entries(doc: &CrateDoc, crate_name: &str, out: &mut Vec<Raw>) {
                         } else {
                             "associated function"
                         },
-                        fn_signature(member_name, function, false),
+                        fn_signature(member_name, function, false, member.const_listed()),
                         format!("method.{member_name}"),
                     )
                 }
@@ -432,7 +467,7 @@ fn crate_entries(doc: &CrateDoc, crate_name: &str, out: &mut Vec<Raw>) {
                     } else {
                         "associated function"
                     },
-                    fn_signature(member_name, member_body, true),
+                    fn_signature(member_name, member_body, true, member.const_listed()),
                     format!("method.{member_name}"),
                 ),
                 "assoc_const" => (
