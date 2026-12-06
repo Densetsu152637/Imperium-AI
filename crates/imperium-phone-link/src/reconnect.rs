@@ -16,6 +16,7 @@ pub struct Backoff {
     /// No wait is longer than this.
     pub cap: Duration,
     /// The share of each wait that may be shaved off at random (0 for none, 1 for up to all).
+    /// A value outside `[0, 1]` is clamped into it; a NaN or infinite one counts as 0.
     pub jitter: f64,
     /// Give up after this many failed attempts (`None` never gives up).
     pub max_attempts: Option<u32>,
@@ -35,15 +36,24 @@ impl Default for Backoff {
 impl Backoff {
     /// The wait before retry number `retry` (0 for the first), given a random `unit` in `[0, 1]`.
     /// The wait doubles each retry up to the cap; jitter only shortens it, so the cap holds.
+    /// Never panics: a negative jitter or unit counts as 0, one above 1 as 1, and a NaN or
+    /// infinite one as 0, so the result is always a finite wait no longer than the cap.
     pub fn delay(&self, retry: u32, unit: f64) -> Duration {
         let doubled = self
             .initial
             .saturating_mul(1u32 << retry.min(31))
             .min(self.cap);
-        // A NaN or infinite jitter or random value would panic in `mul_f64`: treat it as none.
+        // `clamp` passes a NaN through, and `mul_f64` panics on one: treat a non-finite value
+        // as none before clamping.
         let finite = |value: f64| if value.is_finite() { value } else { 0.0 };
         let shaved = finite(self.jitter).clamp(0.0, 1.0) * finite(unit).clamp(0.0, 1.0);
-        doubled.mul_f64(1.0 - shaved)
+        if shaved <= 0.0 {
+            return doubled;
+        }
+        // Near `Duration::MAX` the round trip through `f64` can overflow; keep the unshaved wait
+        // then rather than panic.
+        Duration::try_from_secs_f64(doubled.as_secs_f64() * (1.0 - shaved))
+            .map_or(doubled, |shortened| shortened.min(doubled))
     }
 }
 
@@ -59,7 +69,7 @@ pub fn random_unit() -> f64 {
 /// Opens a [`Connection`] to `computer` with the stored token, retrying what could succeed on a
 /// later attempt (a network failure, a timeout) after a backoff wait, and stopping at once on
 /// what never will: no stored token, a refused token, a changed key, a bad handshake signature,
-/// an incompatible protocol. `random` supplies each jitter unit in `[0, 1]`; pass
+/// an HTTP 4xx answer other than 408 and 429 (those two are retried), an incompatible protocol. `random` supplies each jitter unit in `[0, 1]`; pass
 /// [`random_unit`] in production.
 pub async fn connect_with_retry(
     transport: &dyn Transport,

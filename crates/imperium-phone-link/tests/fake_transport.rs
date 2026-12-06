@@ -221,6 +221,42 @@ fn a_non_finite_jitter_or_random_value_counts_as_none() {
     }
 }
 
+#[test]
+fn an_out_of_range_jitter_or_random_value_is_clamped() {
+    let backoff = Backoff {
+        initial: Duration::from_millis(100),
+        cap: Duration::from_secs(1),
+        jitter: 0.5,
+        max_attempts: None,
+    };
+    assert_eq!(backoff.delay(2, -3.0), Duration::from_millis(400));
+    assert_eq!(backoff.delay(2, 2.0), Duration::from_millis(200));
+    let negative = Backoff {
+        jitter: -0.5,
+        ..backoff.clone()
+    };
+    assert_eq!(negative.delay(2, 0.7), Duration::from_millis(400));
+    let whole = Backoff {
+        jitter: 3.0,
+        ..backoff.clone()
+    };
+    assert_eq!(whole.delay(2, 1.0), Duration::ZERO);
+}
+
+#[test]
+fn the_longest_backoff_stays_a_finite_wait_within_the_cap() {
+    let longest = Backoff {
+        initial: Duration::MAX,
+        cap: Duration::MAX,
+        jitter: 0.5,
+        max_attempts: None,
+    };
+    // Shaving next to nothing off `Duration::MAX` overflows the f64 round trip.
+    assert_eq!(longest.delay(31, 1e-300), Duration::MAX);
+    assert_eq!(longest.delay(0, 0.0), Duration::MAX);
+    assert!(longest.delay(5, 0.5) < Duration::MAX);
+}
+
 #[tokio::test(start_paused = true)]
 async fn reconnection_retries_network_failures_with_backoff_then_connects() {
     let (transport, listener) = pair();

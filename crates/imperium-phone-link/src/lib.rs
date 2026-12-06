@@ -11,6 +11,15 @@
 //! Both TLS transports speak TLS 1.3 only. Nothing that identifies the device (the token) is
 //! written until the TLS handshake, including the server's proof that it holds the key it
 //! presented, has succeeded.
+//!
+//! # Android
+//!
+//! [`SystemTls`] verifies through `rustls-platform-verifier`, which on Android calls into the
+//! JVM. The app must include that crate's Kotlin component in its Android build and initialise
+//! it once, with the application context, before the first [`SystemTls`] connect (for example
+//! `rustls_platform_verifier::android::init_with_env`). Until it is initialised, the platform
+//! verifier panics when it is asked to verify a certificate. [`PinnedTls`] does not use the
+//! platform verifier and needs no initialisation.
 
 #![warn(unreachable_pub)]
 

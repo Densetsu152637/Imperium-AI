@@ -408,7 +408,8 @@ impl Transport for PinnedTls {
 /// (the one `tailscale serve` obtains). Only `*.ts.net` names are accepted.
 ///
 /// On Android, `rustls-platform-verifier` must be initialised through JNI (with the application
-/// context) before the first connect; until it is, connecting fails.
+/// context) before the first connect; until it is, the verifier panics during the handshake. See
+/// the crate's Android section.
 pub struct SystemTls {
     endpoint: Endpoint,
 }
