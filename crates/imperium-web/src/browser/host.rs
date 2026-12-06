@@ -219,6 +219,7 @@ impl ProcessHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
+        self.conn.set_retired();
         if let Some(mut process) = process {
             process.kill_and_wait(KILL_WAIT);
         }

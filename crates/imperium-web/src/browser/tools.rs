@@ -302,12 +302,15 @@ impl BrowserTools {
         // opened), whether or not the call worked.
         let mut notices = browser.notices().await;
         if browser.refusal_lost() {
+            let retired = browser.retired();
             *guard = None;
-            notices.push(
-                "the browser's download protection failed, so the browser was closed: the next \
-                 browser tool starts a new one, and the open pages are gone"
-                    .to_string(),
-            );
+            notices.push(if retired {
+                "the browser was restarted (its settings changed or its session ended): the next                  browser tool starts a new one, and the open pages are gone"
+                    .to_string()
+            } else {
+                "the browser's download protection failed, so the browser was closed: the next                  browser tool starts a new one, and the open pages are gone"
+                    .to_string()
+            });
         }
         match (result, notices.is_empty()) {
             (result, true) => result,

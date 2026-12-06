@@ -514,6 +514,7 @@ impl Browser {
         let previous = std::mem::replace(&mut self.session, session);
         self.active = label;
         if !previous.is_empty() && previous != self.session {
+            self.conn.forget_attached(&previous);
             // Its events are of no use any more; a tab already closed has no session to end.
             let _ = self
                 .conn
@@ -526,6 +527,18 @@ impl Browser {
                 .await;
         }
         self.call_within(limit, "Page.enable", json!({})).await?;
+        // Frames in other processes (cross-site iframes) attach to this session and are named
+        // by it, so a download of one is known to be this session's.
+        if let Err(error) = self
+            .call_within(
+                limit,
+                "Target.setAutoAttach",
+                json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}),
+            )
+            .await
+        {
+            tracing::debug!(%error, "the browser would not report the frames of other processes");
+        }
         if front {
             // A tab in the background draws no frames, so a screenshot of it would wait forever.
             self.bring_to_front(Duration::from_secs(5)).await?;
@@ -602,18 +615,7 @@ impl Browser {
     async fn collect_downloads(&mut self) -> Vec<PendingDownload> {
         // What the browser sent unasked is read by the connection; give the last of it a moment.
         tokio::time::sleep(DOWNLOAD_POLL).await;
-        // The frames that are this session's: its tabs' main frames (a frame's id is its tab's
-        // target id) and, where a download is waiting, the frames inside the active tab. A
-        // download of any other frame is another session's or an ended one's, and is not told.
-        let mut frames: Vec<String> = self.tabs.iter().map(|tab| tab.target.clone()).collect();
-        if self.conn.has_downloads()
-            && !self.session.is_empty()
-            && let Ok(tree) = self
-                .call_within(REQUEST_TIMEOUT, "Page.getFrameTree", json!({}))
-                .await
-        {
-            frame_ids(&tree["frameTree"], &mut frames);
-        }
+        let frames = self.own_frames().await;
         let taken = self.conn.take_downloads(|params| {
             params["frameId"]
                 .as_str()
@@ -639,6 +641,85 @@ impl Browser {
             }
         }
         fresh
+    }
+
+    /// The frames that are this session's: its tabs' main frames (a frame's id is its tab's
+    /// target id) and, where a download waits to be claimed, the frames inside each tab,
+    /// those of other processes included. A download of any other frame is another session's
+    /// or an ended one's.
+    async fn own_frames(&mut self) -> Vec<String> {
+        let mut frames: Vec<String> = self.tabs.iter().map(|tab| tab.target.clone()).collect();
+        if !self.conn.has_downloads() {
+            return frames;
+        }
+        if !self.session.is_empty() {
+            frames.extend(self.conn.attached_under(&self.session));
+            if let Ok(tree) = self
+                .call_within(REQUEST_TIMEOUT, "Page.getFrameTree", json!({}))
+                .await
+            {
+                frame_ids(&tree["frameTree"], &mut frames);
+            }
+        }
+        // The other tabs have no session of their own now: one is made for the moment.
+        let others: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.label != self.active)
+            .map(|tab| tab.target.clone())
+            .collect();
+        for target in others {
+            let attached = self
+                .conn
+                .call(
+                    REQUEST_TIMEOUT,
+                    None,
+                    "Target.attachToTarget",
+                    json!({"targetId": target, "flatten": true}),
+                )
+                .await;
+            let Some(session) = attached
+                .as_ref()
+                .ok()
+                .and_then(|attached| attached["sessionId"].as_str())
+            else {
+                continue;
+            };
+            let _ = self
+                .conn
+                .call(
+                    REQUEST_TIMEOUT,
+                    Some(session),
+                    "Target.setAutoAttach",
+                    json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}),
+                )
+                .await;
+            if let Ok(tree) = self
+                .conn
+                .call(
+                    REQUEST_TIMEOUT,
+                    Some(session),
+                    "Page.getFrameTree",
+                    json!({}),
+                )
+                .await
+            {
+                frame_ids(&tree["frameTree"], &mut frames);
+            }
+            frames.extend(self.conn.attached_under(session));
+            self.conn.forget_attached(session);
+            self.conn.fire(
+                None,
+                "Target.detachFromTarget",
+                json!({"sessionId": session}),
+            );
+        }
+        frames
+    }
+
+    /// Whether the service ended this browser on purpose.
+    pub fn retired(&self) -> bool {
+        self.conn.retired()
     }
 
     /// Whether the browser may no longer be trusted not to save files by itself: its debugging
@@ -970,6 +1051,7 @@ mod tests {
                 // The old tab's session is let go once the new one is attached.
                 "Target.detachFromTarget browser",
                 "Page.enable S1",
+                "Target.setAutoAttach S1",
                 "Page.bringToFront S1",
                 "Page.reload S1",
             ]

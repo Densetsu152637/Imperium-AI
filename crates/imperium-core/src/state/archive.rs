@@ -59,7 +59,7 @@ impl DaemonState {
             .join(format!("{id}.jsonl"))
     }
 
-    fn archived_map(
+    pub(super) fn archived_map(
         &self,
     ) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, SessionSummary>> {
         self.archived

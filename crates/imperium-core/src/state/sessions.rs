@@ -895,31 +895,45 @@ impl DaemonState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if let Some(service) = service {
-            service.end_session(id, delete_profile);
+            service.end_session_detached(id, delete_profile);
         }
     }
 
     /// The browser service for `program`: the daemon's one, made first if there is none.
     pub(crate) fn browser_service(&self, program: PathBuf, headless: bool) -> Arc<BrowserService> {
-        let mut slot = self
+        let existing = self
             .browser_service
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(service) = slot.as_ref() {
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(service) = existing {
             // New settings end the browsers that run under the old ones (they start again on
-            // their next use), so no process is left holding the profile.
+            // their next use, and placing one waits for the old processes to be gone). The
+            // service does that in the background, outside this lock.
             service.reconfigure(program, headless);
-            return Arc::clone(service);
+            return service;
         }
         let service = BrowserService::new(BrowserConfig::new(
             program,
             self.paths.browser_profile_dir(),
             headless,
         ));
-        // A per-session profile of a session that has gone, and a throwaway one left by a
-        // daemon that stopped, are removed.
-        service.remove_orphans(&|id| self.journal_path(id).exists());
+        let mut slot = self
+            .browser_service
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Another session may have made it first.
+        if let Some(first) = slot.as_ref() {
+            return Arc::clone(first);
+        }
         *slot = Some(Arc::clone(&service));
+        drop(slot);
+        // A per-session profile of a session that is gone (neither live nor resumable: an
+        // archived one counts as gone), and a throwaway one left by a daemon that stopped, are
+        // removed; placing a session waits for it.
+        service.remove_orphans(&|id| {
+            self.journal_path(id).exists() && !self.archived_map().contains_key(id)
+        });
         service
     }
 

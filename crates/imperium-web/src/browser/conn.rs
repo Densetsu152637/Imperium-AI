@@ -47,7 +47,17 @@ struct Shared {
     closed: AtomicBool,
     /// How many sessions (contexts) are using this connection.
     live: AtomicUsize,
+    /// The service ended this browser on purpose.
+    retired: AtomicBool,
+    /// The frames of other processes (cross-site iframes) that attached to each tab's debugger
+    /// session, by that session: `Target.setAutoAttach` reports them, and a frame's id is its
+    /// target's id.
+    attached: Mutex<HashMap<String, Vec<String>>>,
 }
+
+/// Frames remembered per tab session, and tab sessions remembered.
+const ATTACHED_PER_SESSION: usize = 64;
+const ATTACHED_SESSIONS: usize = 256;
 
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -88,6 +98,29 @@ impl Conn {
 
     pub(crate) fn log_path(&self) -> &Path {
         &self.log_path
+    }
+
+    /// The service is ending this browser on purpose.
+    pub(crate) fn set_retired(&self) {
+        self.shared.retired.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the service ended this browser on purpose (settings changed, session ended).
+    pub(crate) fn retired(&self) -> bool {
+        self.shared.retired.load(Ordering::SeqCst)
+    }
+
+    /// The ids of the frames of other processes attached under a tab's session.
+    pub(crate) fn attached_under(&self, session: &str) -> Vec<String> {
+        locked(&self.shared.attached)
+            .get(session)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Forgets what attached under a tab's session, which has ended.
+    pub(crate) fn forget_attached(&self, session: &str) {
+        locked(&self.shared.attached).remove(session);
     }
 
     /// Whether the browser closed the pipe.
@@ -232,6 +265,19 @@ async fn read_loop(mut pipe: Pipe, shared: Arc<Shared>, mut stopped: oneshot::Re
                     None => Ok(value["result"].clone()),
                 };
                 let _ = waiter.reply.send(answer);
+            }
+        } else if value["method"] == "Target.attachedToTarget" {
+            if let (Some(parent), Some(target)) = (
+                value["sessionId"].as_str(),
+                value["params"]["targetInfo"]["targetId"].as_str(),
+            ) {
+                let mut attached = locked(&shared.attached);
+                if attached.len() < ATTACHED_SESSIONS || attached.contains_key(parent) {
+                    let frames = attached.entry(parent.to_string()).or_default();
+                    if frames.len() < ATTACHED_PER_SESSION {
+                        frames.push(target.to_string());
+                    }
+                }
             }
         } else if value["method"] == "Browser.downloadWillBegin" {
             let mut downloads = locked(&shared.downloads);
