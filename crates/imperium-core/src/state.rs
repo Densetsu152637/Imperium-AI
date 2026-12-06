@@ -484,9 +484,10 @@ pub struct DaemonState {
     /// The one browser service: a process per profile, a context per session. Made when the
     /// first session asks for a browser; new browser settings reconfigure it (its browsers end).
     browser_service: Mutex<Option<Arc<BrowserService>>>,
-    /// The loopback ports the browser may reach: the running previews' servers. Shared by the
-    /// browser service and every session's preview tools.
-    preview_ports: imperium_web::browser::PreviewPorts,
+    /// The loopback ports each session's browser may reach: that session's running preview's
+    /// server, and no other session's. Shared by the browser service and every session's
+    /// preview tools, each of which takes its own session's set.
+    preview_ports: imperium_web::browser::SessionPorts,
     /// Test hook: make `session.compare` fail after creating this many branches (0: never).
     compare_fault: std::sync::atomic::AtomicUsize,
     /// Serialises moves of the environments' working folders.
@@ -612,7 +613,7 @@ impl DaemonState {
             budget_day: Mutex::new(None),
             browsers: Mutex::new(HashMap::new()),
             browser_service: Mutex::new(None),
-            preview_ports: imperium_web::browser::PreviewPorts::default(),
+            preview_ports: imperium_web::browser::SessionPorts::default(),
             compare_fault: std::sync::atomic::AtomicUsize::new(0),
             workspaces_lock: Mutex::new(()),
             workspaces_warning: Mutex::new(None),

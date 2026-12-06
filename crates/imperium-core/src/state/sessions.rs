@@ -914,7 +914,7 @@ impl DaemonState {
             return service;
         }
         let mut config = BrowserConfig::new(program, self.paths.browser_profile_dir(), headless);
-        config.proxy.preview = self.preview_ports.clone();
+        config.preview = self.preview_ports.clone();
         let service = BrowserService::new(config);
         let mut slot = self
             .browser_service

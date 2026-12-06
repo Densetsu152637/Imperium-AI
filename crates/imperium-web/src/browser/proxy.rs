@@ -17,21 +17,27 @@
 //!   preview exception, which accepts exactly `127.0.0.1` or `localhost` and nothing that merely
 //!   normalises to them.
 //! - **Fail closed.** A request head that does not parse exactly, a target that is not an
-//!   absolute `http` URL or a `host:port`, an `Upgrade`, a name that does not resolve, or an
-//!   answer with any non-public address among its addresses, is refused.
-//! - **One request per connection.** A plain HTTP request is forwarded with `Connection: close`,
-//!   so the connection never carries a second request to a host that was not checked. A browser
-//!   tunnels WebSockets through `CONNECT`, so an `Upgrade` on a plain request is refused.
+//!   absolute `http` URL or a `host:port`, an `Upgrade`, a request body whose length is not
+//!   stated exactly once (`Content-Length`, or `Transfer-Encoding: chunked` alone), a name that
+//!   does not resolve, or an answer with any non-public address among its addresses, is refused.
+//! - **One request per connection, both ways.** A plain HTTP request is forwarded with
+//!   `Connection: close`; the answer's head is rewritten to say `Connection: close` to the
+//!   browser too (its `Connection`, `Keep-Alive` and `Proxy-Connection` are removed), nothing the
+//!   browser sends after the request's body is forwarded, and the browser's connection is closed
+//!   when the answer ends. So neither side can carry a second request, to a host that was not
+//!   checked, over a connection that was checked for the first. A browser tunnels WebSockets
+//!   through `CONNECT`, so an `Upgrade` on a plain request is refused.
 //! - **No credentials of its own.** The proxy adds no authentication header, cookie, client
 //!   certificate or proxy credential. It removes the hop-by-hop proxy headers and sets `Host` and
 //!   `Connection`, and forwards the rest as the browser sent it.
 //!
-//! The single exception is the session's own running preview port ([`PreviewPorts`]).
+//! The single exception is a session's own running preview port ([`PreviewPorts`]): each proxy
+//! admits the ports of one set, and a [`SessionPorts`] gives every session a set of its own.
 
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -42,14 +48,22 @@ use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep_until, timeout};
 
-/// The longest request head (request line and headers) read from the browser.
+/// The longest request head (request line and headers) read from the browser, and the longest
+/// trailer section of a chunked body.
 const MAX_HEAD: usize = 32 * 1024;
+/// The longest answer head (status line and headers) read from an upstream.
+const MAX_ANSWER_HEAD: usize = 64 * 1024;
+/// The most interim (`1xx`) answers passed on before the final one.
+const MAX_INTERIM: usize = 16;
+/// The longest chunk extension (after the size, before the line's end).
+const MAX_CHUNK_EXTENSION: usize = 1024;
 /// The most addresses of one answer connected to in turn.
 const MAX_ADDRESSES: usize = 4;
 /// The longest a refusal is given to be written.
 const REFUSAL_WRITE: Duration = Duration::from_secs(2);
 
-/// The bounds on the proxy. Only the user raises them.
+/// The bounds on the proxy: fixed limits. No setting changes them; the daemon always uses
+/// [`ProxyLimits::default`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProxyLimits {
     /// Open upstream connections per browser process. A request over the limit waits up to
@@ -104,35 +118,96 @@ impl Upstream for SystemUpstream {
     }
 }
 
-/// The loopback ports a session is serving its preview on, which the browser may reach. A
-/// grant lasts as long as its [`PortGrant`].
-#[derive(Debug, Clone, Default)]
+/// Whether what a grant was given for still runs (its dev server's process, say).
+type Alive = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// One grant of a port: its id (for its drop to remove it) and, if it has one, the check that
+/// what serves the port still runs.
+struct Held {
+    id: u64,
+    alive: Option<Alive>,
+}
+
+/// The ids of grants, unique in the process.
+static NEXT_GRANT: AtomicU64 = AtomicU64::new(1);
+
+/// The loopback ports one session is serving its preview on, which that session's browser may
+/// reach. A grant lasts as long as its [`PortGrant`], and (for [`PreviewPorts::grant_while`])
+/// only while what serves the port still runs.
+#[derive(Clone, Default)]
 pub struct PreviewPorts {
-    ports: Arc<Mutex<HashMap<u16, usize>>>,
+    ports: Arc<Mutex<HashMap<u16, Vec<Held>>>>,
+}
+
+impl std::fmt::Debug for PreviewPorts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ports: Vec<u16> = locked(&self.ports).keys().copied().collect();
+        f.debug_struct("PreviewPorts")
+            .field("ports", &ports)
+            .finish()
+    }
 }
 
 impl PreviewPorts {
-    /// Lets the browser reach `127.0.0.1:port` until the returned grant is dropped.
+    /// Lets the browser reach loopback `port` until the returned grant is dropped.
     pub fn grant(&self, port: u16) -> PortGrant {
+        self.hold(port, None)
+    }
+
+    /// Lets the browser reach loopback `port` until the returned grant is dropped, and only
+    /// while `alive` says what serves it still runs: a port whose server has exited is closed
+    /// at once, before anything else could start listening on it. `alive` is asked at each
+    /// request, so it must be quick and must not block.
+    pub fn grant_while(
+        &self,
+        port: u16,
+        alive: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> PortGrant {
+        self.hold(port, Some(Arc::new(alive)))
+    }
+
+    fn hold(&self, port: u16, alive: Option<Alive>) -> PortGrant {
+        let id = NEXT_GRANT.fetch_add(1, Ordering::Relaxed);
         if port != 0 {
-            *locked(&self.ports).entry(port).or_insert(0) += 1;
+            locked(&self.ports)
+                .entry(port)
+                .or_default()
+                .push(Held { id, alive });
         }
         PortGrant {
             ports: self.clone(),
             port,
+            id,
         }
     }
 
+    /// Whether a live grant holds `port`.
     pub(crate) fn contains(&self, port: u16) -> bool {
-        locked(&self.ports).contains_key(&port)
+        // The checks run outside the lock: they may take locks of their own.
+        let checks: Vec<Option<Alive>> = match locked(&self.ports).get(&port) {
+            Some(held) => held.iter().map(|held| held.alive.clone()).collect(),
+            None => return false,
+        };
+        checks.iter().any(|alive| match alive {
+            Some(alive) => alive(),
+            None => true,
+        })
     }
 }
 
 /// One port the browser may reach; dropping it takes the permission away.
-#[derive(Debug)]
 pub struct PortGrant {
     ports: PreviewPorts,
     port: u16,
+    id: u64,
+}
+
+impl std::fmt::Debug for PortGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PortGrant")
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for PortGrant {
@@ -141,33 +216,83 @@ impl Drop for PortGrant {
             return;
         }
         let mut ports = locked(&self.ports.ports);
-        if let Some(count) = ports.get_mut(&self.port) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
+        if let Some(held) = ports.get_mut(&self.port) {
+            held.retain(|held| held.id != self.id);
+            if held.is_empty() {
                 ports.remove(&self.port);
             }
         }
     }
 }
 
-static LOOPBACK_FOR_TESTS: AtomicBool = AtomicBool::new(false);
+/// Every session's own [`PreviewPorts`]: a session's browser reaches only the ports its own
+/// previews hold, never another session's. Clones share the table.
+#[derive(Debug, Clone, Default)]
+pub struct SessionPorts {
+    sessions: Arc<Mutex<HashMap<String, PreviewPorts>>>,
+}
+
+impl SessionPorts {
+    /// The ports of `session_id`, the same set for every call with that id.
+    pub fn for_session(&self, session_id: &str) -> PreviewPorts {
+        let mut sessions = locked(&self.sessions);
+        // A set that only this table still holds (no preview tools, grant or proxy has it) is
+        // empty and unused: it is let go of, and made again if the session asks.
+        sessions.retain(|id, ports| id == session_id || Arc::strong_count(&ports.ports) > 1);
+        sessions.entry(session_id.to_string()).or_default().clone()
+    }
+}
+
+#[cfg(feature = "test-support")]
+static LOOPBACK_FOR_TESTS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Lets every browser service made after this call reach `127.0.0.1` and `localhost` on any
-/// port. For tests that serve their pages from loopback; production never calls it.
+/// port. For tests that serve their pages from loopback; it exists only with the
+/// `test-support` feature, which no release build enables.
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub fn allow_loopback_for_tests() {
     LOOPBACK_FOR_TESTS.store(true, Ordering::SeqCst);
 }
 
-/// What a browser process's proxy is started with.
+#[cfg(feature = "test-support")]
+fn loopback_by_default() -> bool {
+    LOOPBACK_FOR_TESTS.load(Ordering::SeqCst)
+}
+
+#[cfg(all(test, not(feature = "test-support")))]
+fn loopback_by_default() -> bool {
+    false
+}
+
+/// What a proxy is started with.
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
     pub limits: ProxyLimits,
+    /// The loopback ports this proxy admits. A [`BrowserService`](super::BrowserService) sets
+    /// it for each process and context it starts, from
+    /// [`BrowserConfig::preview`](super::BrowserConfig::preview); what is put here is not
+    /// used there.
     pub preview: PreviewPorts,
     pub upstream: Arc<dyn Upstream>,
-    /// Whether loopback is open on every port (see [`allow_loopback_for_tests`]).
+    /// Whether loopback is open on every port. Only in tests, and with the `test-support`
+    /// feature (see `allow_loopback_for_tests`); a release build has no such switch.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub loopback_for_tests: bool,
+}
+
+impl ProxyConfig {
+    #[cfg(any(test, feature = "test-support"))]
+    fn loopback_open(&self) -> bool {
+        self.loopback_for_tests
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    fn loopback_open(&self) -> bool {
+        false
+    }
 }
 
 impl Default for ProxyConfig {
@@ -176,7 +301,8 @@ impl Default for ProxyConfig {
             limits: ProxyLimits::default(),
             preview: PreviewPorts::default(),
             upstream: Arc::new(SystemUpstream),
-            loopback_for_tests: LOOPBACK_FOR_TESTS.load(Ordering::SeqCst),
+            #[cfg(any(test, feature = "test-support"))]
+            loopback_for_tests: loopback_by_default(),
         }
     }
 }
@@ -202,7 +328,7 @@ impl Proxy {
             permits: Arc::new(Semaphore::new(config.limits.max_upstream)),
             preview: config.preview.clone(),
             upstream: Arc::clone(&config.upstream),
-            loopback_for_tests: config.loopback_for_tests,
+            loopback_for_tests: config.loopback_open(),
         });
         let task = tokio::spawn(accept_loop(listener, state));
         Ok(Proxy { address, task })
@@ -279,8 +405,9 @@ const TOO_LARGE: Fail = Fail(
     "Request Header Fields Too Large",
     "the request head is too large",
 );
+const BAD_ANSWER: Fail = Fail(502, "Bad Gateway", "the answer could not be parsed");
 
-async fn refuse(client: &mut TcpStream, fail: Fail) {
+async fn refuse<W: AsyncWrite + Unpin>(client: &mut W, fail: Fail) {
     let Fail(status, reason, why) = fail;
     let body = format!("{why}\n");
     let text = format!(
@@ -300,29 +427,37 @@ enum HeadError {
     TooLarge,
 }
 
-/// Reads up to the end of the request head; returns it (blank line included) and the bytes
-/// that came after it.
-async fn read_head(client: &mut TcpStream) -> Result<(Vec<u8>, Vec<u8>), HeadError> {
-    let mut buffer: Vec<u8> = Vec::with_capacity(1024);
+/// Reads up to the end of a head (after the bytes already in `buffer`); returns it (blank line
+/// included) and the bytes that came after it. A head longer than `limit` is an error.
+async fn read_head<R: AsyncRead + Unpin>(
+    from: &mut R,
+    mut buffer: Vec<u8>,
+    limit: usize,
+    activity: Option<&Activity>,
+) -> Result<(Vec<u8>, Vec<u8>), HeadError> {
     let mut chunk = [0_u8; 2048];
+    let mut searched = 0;
     loop {
-        let from = buffer.len().saturating_sub(3);
-        let read = match client.read(&mut chunk).await {
-            Ok(0) | Err(_) => return Err(HeadError::Closed),
-            Ok(read) => read,
-        };
-        buffer.extend_from_slice(&chunk[..read]);
-        if let Some(at) = buffer[from..]
+        if let Some(at) = buffer[searched..]
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
         {
-            let end = from + at + 4;
+            let end = searched + at + 4;
             let rest = buffer.split_off(end);
             return Ok((buffer, rest));
         }
-        if buffer.len() > MAX_HEAD {
+        if buffer.len() > limit {
             return Err(HeadError::TooLarge);
         }
+        searched = buffer.len().saturating_sub(3);
+        let read = match from.read(&mut chunk).await {
+            Ok(0) | Err(_) => return Err(HeadError::Closed),
+            Ok(read) => read,
+        };
+        if let Some(activity) = activity {
+            activity.touch();
+        }
+        buffer.extend_from_slice(&chunk[..read]);
     }
 }
 
@@ -466,8 +601,12 @@ fn parse_authority(text: &str, default_port: Option<u16>) -> Option<Authority> {
 enum Kind {
     /// `CONNECT`: bytes are copied both ways after a `200`.
     Tunnel,
-    /// A plain request, rewritten and sent with its path.
-    Plain { authority: String, path: String },
+    /// A plain request, rewritten and sent with its path, then its body (and nothing after).
+    Plain {
+        authority: String,
+        path: String,
+        body: Body,
+    },
 }
 
 struct Plan {
@@ -509,12 +648,337 @@ fn plan(request: &Request) -> Result<Plan, Fail> {
         tail.to_string()
     };
     let target = parse_authority(authority, Some(80)).ok_or(BAD_TARGET)?;
+    let body = request_body(request)?;
     Ok(Plan {
         target,
         kind: Kind::Plain {
             authority: authority.to_string(),
             path,
+            body,
         },
+    })
+}
+
+/// Where a message body ends, found as its bytes go by, so that nothing past its end is
+/// passed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Body {
+    /// No body, or its end has been reached.
+    Done,
+    /// This many bytes still belong to it.
+    Length(u64),
+    /// A chunked body, at this point of the chunk grammar.
+    Chunked(Chunk),
+    /// Everything up to the end of the connection (an answer's only).
+    UntilClose,
+}
+
+/// A point in the chunked body grammar (RFC 9112, section 7.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Chunk {
+    /// The size's hex digits, `digits` of them read so far.
+    Size {
+        size: u64,
+        digits: u8,
+    },
+    /// After the size, an extension (or white space) up to the line's end.
+    Extension {
+        size: u64,
+        length: usize,
+    },
+    /// The line feed that ends the size line.
+    SizeLf {
+        size: u64,
+    },
+    /// This many data bytes still to come.
+    Data(u64),
+    /// The CR LF after a chunk's data.
+    DataCr,
+    DataLf,
+    /// At the start of a trailer line, or of the blank line that ends the body; `length` is
+    /// the trailer read so far.
+    TrailerStart {
+        length: usize,
+    },
+    TrailerLine {
+        length: usize,
+    },
+    TrailerLf {
+        length: usize,
+    },
+    /// The line feed of the final blank line.
+    EndLf,
+}
+
+impl Chunk {
+    const START: Chunk = Chunk::Size { size: 0, digits: 0 };
+
+    /// The point after `byte`, `None` once the body has ended, or an error for a byte the
+    /// grammar does not allow there.
+    fn after(self, byte: u8) -> Result<Option<Chunk>, BadBody> {
+        let next = match self {
+            Chunk::Size { size, digits } => match char::from(byte).to_digit(16) {
+                Some(value) if digits < 16 => Chunk::Size {
+                    size: (size << 4) | u64::from(value),
+                    digits: digits + 1,
+                },
+                Some(_) => return Err(BadBody),
+                None if digits == 0 => return Err(BadBody),
+                None if matches!(byte, b';' | b' ' | b'\t') => Chunk::Extension { size, length: 0 },
+                None if byte == b'\r' => Chunk::SizeLf { size },
+                None => return Err(BadBody),
+            },
+            Chunk::Extension { size, length } => match byte {
+                b'\r' => Chunk::SizeLf { size },
+                b'\n' | 0 => return Err(BadBody),
+                _ if length >= MAX_CHUNK_EXTENSION => return Err(BadBody),
+                _ => Chunk::Extension {
+                    size,
+                    length: length + 1,
+                },
+            },
+            Chunk::SizeLf { size } => match byte {
+                b'\n' if size == 0 => Chunk::TrailerStart { length: 0 },
+                b'\n' => Chunk::Data(size),
+                _ => return Err(BadBody),
+            },
+            Chunk::Data(left) if left > 1 => Chunk::Data(left - 1),
+            Chunk::Data(_) => Chunk::DataCr,
+            Chunk::DataCr if byte == b'\r' => Chunk::DataLf,
+            Chunk::DataLf if byte == b'\n' => Chunk::START,
+            Chunk::DataCr | Chunk::DataLf => return Err(BadBody),
+            Chunk::TrailerStart { length } => match byte {
+                b'\r' => Chunk::EndLf,
+                b'\n' | 0 => return Err(BadBody),
+                _ => Chunk::TrailerLine { length: length + 1 },
+            },
+            Chunk::TrailerLine { length } => match byte {
+                b'\r' => Chunk::TrailerLf { length: length + 1 },
+                b'\n' | 0 => return Err(BadBody),
+                _ if length >= MAX_HEAD => return Err(BadBody),
+                _ => Chunk::TrailerLine { length: length + 1 },
+            },
+            Chunk::TrailerLf { length } if byte == b'\n' => {
+                Chunk::TrailerStart { length: length + 1 }
+            }
+            Chunk::TrailerLf { .. } => return Err(BadBody),
+            Chunk::EndLf if byte == b'\n' => return Ok(None),
+            Chunk::EndLf => return Err(BadBody),
+        };
+        Ok(Some(next))
+    }
+}
+
+/// A body whose bytes break its framing.
+#[derive(Debug, PartialEq, Eq)]
+struct BadBody;
+
+impl Body {
+    fn done(&self) -> bool {
+        *self == Body::Done
+    }
+
+    /// How many of `bytes` (the next ones of the message) belong to the body; the rest are
+    /// past its end.
+    fn take(&mut self, bytes: &[u8]) -> Result<usize, BadBody> {
+        match self {
+            Body::Done => Ok(0),
+            Body::UntilClose => Ok(bytes.len()),
+            Body::Length(left) => {
+                let used = usize::try_from(*left).map_or(bytes.len(), |left| left.min(bytes.len()));
+                *left -= used as u64;
+                if *left == 0 {
+                    *self = Body::Done;
+                }
+                Ok(used)
+            }
+            Body::Chunked(point) => {
+                let mut used = 0;
+                while used < bytes.len() {
+                    // Data is skipped in one step; the grammar around it byte by byte.
+                    if let Chunk::Data(left) = *point {
+                        let step = usize::try_from(left)
+                            .map_or(bytes.len() - used, |left| left.min(bytes.len() - used));
+                        used += step;
+                        let left = left - step as u64;
+                        *point = if left == 0 {
+                            Chunk::DataCr
+                        } else {
+                            Chunk::Data(left)
+                        };
+                        continue;
+                    }
+                    let byte = bytes[used];
+                    used += 1;
+                    match point.after(byte)? {
+                        Some(next) => *point = next,
+                        None => {
+                            *self = Body::Done;
+                            return Ok(used);
+                        }
+                    }
+                }
+                Ok(used)
+            }
+        }
+    }
+}
+
+fn parse_length(value: &[u8]) -> Option<u64> {
+    if value.is_empty() || value.len() > 19 || !value.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(value).ok()?.parse().ok()
+}
+
+/// A request's body as its head states it: exactly one `Content-Length`, or exactly one
+/// `Transfer-Encoding: chunked` and no length, or none. Anything else could be read two ways
+/// (a smuggled second request), so it is refused.
+fn request_body(request: &Request) -> Result<Body, Fail> {
+    let mut length = None;
+    let mut chunked = false;
+    for (name, value) in &request.headers {
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            if chunked || !value.eq_ignore_ascii_case(b"chunked") {
+                return Err(BAD_REQUEST);
+            }
+            chunked = true;
+        } else if name.eq_ignore_ascii_case("content-length") {
+            if length.is_some() {
+                return Err(BAD_REQUEST);
+            }
+            length = Some(parse_length(value).ok_or(BAD_REQUEST)?);
+        }
+    }
+    match (chunked, length) {
+        (true, Some(_)) => Err(BAD_REQUEST),
+        (true, None) => Ok(Body::Chunked(Chunk::START)),
+        (false, None | Some(0)) => Ok(Body::Done),
+        (false, Some(length)) => Ok(Body::Length(length)),
+    }
+}
+
+/// An upstream's answer head as the browser gets it.
+#[derive(Debug)]
+struct Answer {
+    /// The head, rewritten: the hop-by-hop connection headers removed, and (on a final
+    /// answer) `Connection: close` added.
+    head: Vec<u8>,
+    /// An interim (`1xx`) answer; the final one follows.
+    interim: bool,
+    body: Body,
+}
+
+/// Answer headers the proxy removes: this hop's, which only the proxy decides.
+const ANSWER_REMOVED: [&str; 4] = [
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authenticate",
+];
+
+/// Parses an answer head strictly and rewrites it for the browser. `head_request` is whether
+/// the request was a `HEAD`, whose answer has no body whatever its headers say.
+fn parse_answer(head: &[u8], head_request: bool) -> Result<Answer, Fail> {
+    let text = head.strip_suffix(b"\r\n\r\n").ok_or(BAD_ANSWER)?;
+    let lines = split_lines(text);
+    let first = lines.first().ok_or(BAD_ANSWER)?;
+    let status_text = first
+        .strip_prefix(b"HTTP/1.1 ")
+        .or_else(|| first.strip_prefix(b"HTTP/1.0 "))
+        .ok_or(BAD_ANSWER)?;
+    let (code, reason) = status_text.split_at_checked(3).ok_or(BAD_ANSWER)?;
+    if !code.iter().all(u8::is_ascii_digit)
+        || reason.first().is_some_and(|byte| *byte != b' ')
+        || reason.iter().any(|byte| matches!(*byte, 0 | b'\r' | b'\n'))
+    {
+        return Err(BAD_ANSWER);
+    }
+    let status = std::str::from_utf8(code)
+        .ok()
+        .and_then(|code| code.parse::<u16>().ok())
+        .filter(|status| *status >= 100)
+        .ok_or(BAD_ANSWER)?;
+    // The proxy never asks for a protocol switch (it refuses `Upgrade`), so one is not an
+    // answer to anything it sent.
+    if status == 101 {
+        return Err(BAD_ANSWER);
+    }
+    let interim = status < 200;
+    let mut out = Vec::with_capacity(head.len() + 24);
+    out.extend_from_slice(first);
+    out.extend_from_slice(b"\r\n");
+    let mut lengths: Vec<u64> = Vec::new();
+    let mut last_coding: Option<String> = None;
+    for line in &lines[1..] {
+        if line.is_empty()
+            || line[0] == b' '
+            || line[0] == b'\t'
+            || line.iter().any(|byte| matches!(*byte, 0 | b'\r' | b'\n'))
+        {
+            return Err(BAD_ANSWER);
+        }
+        let colon = line
+            .iter()
+            .position(|byte| *byte == b':')
+            .ok_or(BAD_ANSWER)?;
+        let name = std::str::from_utf8(&line[..colon]).map_err(|_| BAD_ANSWER)?;
+        if !is_token(name) {
+            return Err(BAD_ANSWER);
+        }
+        let value = line[colon + 1..].trim_ascii();
+        if name.eq_ignore_ascii_case("content-length") {
+            lengths.push(parse_length(value).ok_or(BAD_ANSWER)?);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            let codings = String::from_utf8_lossy(value);
+            if let Some(last) = codings
+                .split(',')
+                .map(str::trim)
+                .rfind(|coding| !coding.is_empty())
+            {
+                last_coding = Some(last.to_ascii_lowercase());
+            }
+        }
+        if ANSWER_REMOVED
+            .iter()
+            .any(|removed| name.eq_ignore_ascii_case(removed))
+        {
+            continue;
+        }
+        out.extend_from_slice(line);
+        out.extend_from_slice(b"\r\n");
+    }
+    if !interim {
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    if last_coding.is_some() && !lengths.is_empty() {
+        // Two framings at once: which one the browser would follow is not for the page's
+        // server to set.
+        return Err(BAD_ANSWER);
+    }
+    if lengths.windows(2).any(|pair| pair[0] != pair[1]) {
+        return Err(BAD_ANSWER);
+    }
+    let body = if interim || head_request || status == 204 || status == 304 {
+        Body::Done
+    } else if let Some(coding) = last_coding {
+        if coding == "chunked" {
+            Body::Chunked(Chunk::START)
+        } else {
+            Body::UntilClose
+        }
+    } else {
+        match lengths.first() {
+            Some(0) => Body::Done,
+            Some(length) => Body::Length(*length),
+            None => Body::UntilClose,
+        }
+    };
+    Ok(Answer {
+        head: out,
+        interim,
+        body,
     })
 }
 
@@ -600,7 +1064,9 @@ fn public_v6(address: Ipv6Addr) -> bool {
 }
 
 /// The addresses a request may connect to, or why none. The decision is on the resolved
-/// addresses; the preview exception accepts exactly the texts `127.0.0.1` and `localhost`.
+/// addresses; the preview exception accepts exactly the texts `127.0.0.1` and `localhost`. The
+/// first connects to the IPv4 loopback address; `localhost` to that, then to the IPv6 one, as a
+/// browser would (a dev server may listen on either).
 async fn route(state: &State, target: &Authority) -> Result<Vec<SocketAddr>, Fail> {
     let (host, port) = (target.host.as_str(), target.port);
     if port == 0 {
@@ -609,7 +1075,11 @@ async fn route(state: &State, target: &Authority) -> Result<Vec<SocketAddr>, Fai
     if (host == "127.0.0.1" || host == "localhost")
         && (state.loopback_for_tests || state.preview.contains(port))
     {
-        return Ok(vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)]);
+        let mut addresses = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)];
+        if host == "localhost" {
+            addresses.push(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port));
+        }
+        return Ok(addresses);
     }
     let found = match host.parse::<IpAddr>() {
         Ok(literal) => vec![literal],
@@ -655,7 +1125,11 @@ async fn connect_any(state: &State, addresses: &[SocketAddr]) -> Option<TcpStrea
 
 async fn serve(state: Arc<State>, mut client: TcpStream) {
     let _ = client.set_nodelay(true);
-    let head = timeout(state.limits.request_head, read_head(&mut client)).await;
+    let head = timeout(
+        state.limits.request_head,
+        read_head(&mut client, Vec::new(), MAX_HEAD, None),
+    )
+    .await;
     let (head, early) = match head {
         Ok(Ok(parts)) => parts,
         Ok(Err(HeadError::Closed)) => return,
@@ -693,7 +1167,7 @@ async fn serve(state: Arc<State>, mut client: TcpStream) {
         return refuse(&mut client, UNREACHABLE).await;
     };
     let _ = upstream.set_nodelay(true);
-    let plain = match &plan.kind {
+    match plan.kind {
         Kind::Tunnel => {
             if client
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -705,26 +1179,170 @@ async fn serve(state: Arc<State>, mut client: TcpStream) {
             if !early.is_empty() && upstream.write_all(&early).await.is_err() {
                 return;
             }
-            false
+            let (client_read, client_write) = client.into_split();
+            let (upstream_read, upstream_write) = upstream.into_split();
+            tunnel(
+                (client_read, client_write),
+                (upstream_read, upstream_write),
+                state.limits.idle,
+            )
+            .await;
         }
-        Kind::Plain { authority, path } => {
-            let mut out = forward_head(&request, authority, path);
-            out.extend_from_slice(&early);
-            if upstream.write_all(&out).await.is_err() {
+        Kind::Plain {
+            authority,
+            path,
+            body,
+        } => {
+            let head = forward_head(&request, &authority, &path);
+            if upstream.write_all(&head).await.is_err() {
                 return;
             }
-            true
+            let head_request = request.method == "HEAD";
+            plain_exchange(
+                client,
+                upstream,
+                (early, body),
+                head_request,
+                state.limits.idle,
+            )
+            .await;
         }
-    };
-    let (client_read, client_write) = client.into_split();
-    let (upstream_read, upstream_write) = upstream.into_split();
-    tunnel(
-        (client_read, client_write),
-        (upstream_read, upstream_write),
-        state.limits.idle,
-        plain,
-    )
-    .await;
+    }
+}
+
+/// One plain request's body, then its answer, then the end of both connections. Only the
+/// request's own body goes up (what the browser sends after it is read and dropped), and only
+/// the answer goes down, its head rewritten to `Connection: close`: neither connection carries
+/// a second exchange.
+async fn plain_exchange(
+    client: TcpStream,
+    upstream: TcpStream,
+    (early, body): (Vec<u8>, Body),
+    head_request: bool,
+    idle: Duration,
+) {
+    let (mut client_read, mut client_write) = client.into_split();
+    let (upstream_read, mut upstream_write) = upstream.into_split();
+    let activity = Activity::new();
+    {
+        let up = async {
+            let sent = send_body(
+                &mut client_read,
+                &mut upstream_write,
+                body,
+                &early,
+                &activity,
+            )
+            .await;
+            if sent.is_err() {
+                // The request did not arrive whole, or its body broke its framing.
+                return;
+            }
+            // Read and dropped, so that closing does not reset the answer away. Not activity:
+            // it keeps nothing open.
+            let mut sink = vec![0_u8; 4096];
+            while matches!(client_read.read(&mut sink).await, Ok(read) if read > 0) {}
+            std::future::pending::<()>().await;
+        };
+        let down = answer(upstream_read, &mut client_write, head_request, &activity);
+        tokio::select! {
+            () = down => {}
+            () = up => {}
+            () = activity.idle_for(idle) => {}
+        }
+    }
+    let _ = timeout(REFUSAL_WRITE, client_write.shutdown()).await;
+}
+
+/// Sends the request's body (its first bytes in `early`) and stops at its end.
+async fn send_body<R, W>(
+    from: &mut R,
+    to: &mut W,
+    mut body: Body,
+    early: &[u8],
+    activity: &Activity,
+) -> Result<(), BadBody>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let used = body.take(early)?;
+    if used > 0 {
+        to.write_all(&early[..used]).await.map_err(|_| BadBody)?;
+        activity.touch();
+    }
+    let mut buffer = vec![0_u8; 16 * 1024];
+    while !body.done() {
+        let read = match from.read(&mut buffer).await {
+            Ok(0) | Err(_) => return Err(BadBody),
+            Ok(read) => read,
+        };
+        activity.touch();
+        let used = body.take(&buffer[..read])?;
+        to.write_all(&buffer[..used]).await.map_err(|_| BadBody)?;
+        activity.touch();
+    }
+    Ok(())
+}
+
+/// Passes the upstream's answer to the browser: its interim answers and its final one, each
+/// head rewritten, then the final one's body up to its end, and nothing after it. An answer
+/// that cannot be parsed before anything was passed on is refused with a `502`.
+async fn answer<R, W>(mut from: R, to: &mut W, head_request: bool, activity: &Activity)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut pending = Vec::new();
+    let mut passed = false;
+    for _ in 0..=MAX_INTERIM {
+        let parsed = match read_head(&mut from, pending, MAX_ANSWER_HEAD, Some(activity)).await {
+            Ok((head, rest)) => parse_answer(&head, head_request).map(|answer| (answer, rest)),
+            Err(_) => Err(BAD_ANSWER),
+        };
+        let (answer, rest) = match parsed {
+            Ok(parsed) => parsed,
+            Err(fail) => {
+                if !passed {
+                    refuse(to, fail).await;
+                }
+                return;
+            }
+        };
+        if to.write_all(&answer.head).await.is_err() {
+            return;
+        }
+        passed = true;
+        activity.touch();
+        if answer.interim {
+            pending = rest;
+            continue;
+        }
+        let mut body = answer.body;
+        let Ok(used) = body.take(&rest) else {
+            return;
+        };
+        if used > 0 && to.write_all(&rest[..used]).await.is_err() {
+            return;
+        }
+        let mut buffer = vec![0_u8; 16 * 1024];
+        while !body.done() {
+            let read = match from.read(&mut buffer).await {
+                Ok(0) | Err(_) => return,
+                Ok(read) => read,
+            };
+            activity.touch();
+            let Ok(used) = body.take(&buffer[..read]) else {
+                return;
+            };
+            if to.write_all(&buffer[..used]).await.is_err() {
+                return;
+            }
+            activity.touch();
+        }
+        return;
+    }
+    // Too many interim answers: what has been passed on stays, and the exchange ends.
 }
 
 /// When bytes last moved, for the idle limit.
@@ -782,13 +1400,12 @@ where
     let _ = to.shutdown().await;
 }
 
-/// Copies both ways until both ends are done, or (for a plain request, whose answer ends the
-/// exchange) until the upstream is done, or until nothing has moved for `idle`.
+/// Copies a tunnel's bytes both ways until both ends are done, or until nothing has moved for
+/// `idle`.
 async fn tunnel<CR, CW, UR, UW>(
     (client_read, client_write): (CR, CW),
     (upstream_read, upstream_write): (UR, UW),
     idle: Duration,
-    end_with_answer: bool,
 ) where
     CR: AsyncRead + Unpin,
     CW: AsyncWrite + Unpin,
@@ -798,19 +1415,6 @@ async fn tunnel<CR, CW, UR, UW>(
     let activity = Activity::new();
     let up = pump(client_read, upstream_write, &activity);
     let down = pump(upstream_read, client_write, &activity);
-    if end_with_answer {
-        // The answer ends the exchange. The browser finishing its side first (a half-close)
-        // does not: the answer may still be on its way.
-        tokio::select! {
-            () = down => {}
-            () = async {
-                up.await;
-                std::future::pending::<()>().await;
-            } => {}
-            () = activity.idle_for(idle) => {}
-        }
-        return;
-    }
     tokio::select! {
         _ = async { tokio::join!(up, down) } => {}
         () = activity.idle_for(idle) => {}

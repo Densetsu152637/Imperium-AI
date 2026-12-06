@@ -784,7 +784,8 @@ impl DaemonState {
         // mount gets none, since a dev server writes to its folders.
         if !remote && !options.read_only {
             tools.push(Arc::new(
-                PreviewTools::new(workspace.clone()).with_ports(self.preview_ports.clone()),
+                PreviewTools::new(workspace.clone())
+                    .with_ports(self.preview_ports.for_session(&id)),
             ));
         }
         if let Some(agent_id) = &options.initiative_agent {

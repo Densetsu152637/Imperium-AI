@@ -25,9 +25,12 @@ mod testing;
 mod tools;
 
 pub use host::{DirectLauncher, Launched, Launcher};
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use proxy::allow_loopback_for_tests;
-pub use proxy::{PortGrant, PreviewPorts, ProxyConfig, ProxyLimits, SystemUpstream, Upstream};
+pub use proxy::{
+    PortGrant, PreviewPorts, ProxyConfig, ProxyLimits, SessionPorts, SystemUpstream, Upstream,
+};
 pub use service::{Bounds, BrowserConfig, BrowserService, ProfileMode};
 pub use session::Browser;
 pub(crate) use tools::escaped;

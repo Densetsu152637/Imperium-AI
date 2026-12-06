@@ -325,24 +325,64 @@ they run in the daemon and never go through these calls.
   `[::ffff:7f00:1]`), and one private address among a name's answers refuses the name. The
   connection goes to an address that was checked, so a DNS answer that changes afterwards
   (rebinding) cannot reach a private host. A request head that does not parse exactly, a target
-  that is not an absolute `http` URL or a `host:port`, and an `Upgrade` on a plain request (a
-  browser tunnels WebSockets through `CONNECT`) are refused. A plain request is forwarded with
-  `Connection: close`, so a connection never carries a second request to a host that was not
-  checked. The proxy adds no credentials: no authentication header, cookie, client certificate or
-  proxy credential; it drops the browser's hop-by-hop proxy headers and sets `Host` and
-  `Connection`. There is no approval that opens a private address. The one exception is a
-  session's own running preview: `127.0.0.1` or `localhost` (exactly those spellings) on a port
-  held by a `PreviewPorts` grant (`BrowserService::preview_ports()`; `preview_open` takes one for the dev server it starts and drops it when the preview is closed, replaced or the session's tools are dropped), which also admits the
-  start-up warm-up page for its moment. Bounds, all settings only the user raises: 256 upstream
-  connections per browser process (a request over the limit waits 10 s, then fails), an idle
-  tunnel closes after 120 s with no bytes either way, the upstream connect and a client that sends
-  no complete request head time out after 10 s, and a request head is at most 32 KiB. Tests: every
-  request type to every private range is refused and a listener behind each records zero
-  connections; a rebinding resolver never reaches loopback; a real page that fetches, loads,
-  frames and opens a WebSocket to private addresses reaches none of them while its preview port
-  loads; a page's WebRTC sends no datagram to a UDP listener, and does without the launch flag
-  (the control). The preview port is one set per service, not per session: a session's browser
-  can reach another session's preview port while both run.
+  that is not an absolute `http` URL or a `host:port`, a request body whose length is not stated
+  exactly once (one `Content-Length`, or `Transfer-Encoding: chunked` alone), and an `Upgrade` on
+  a plain request (a browser tunnels WebSockets through `CONNECT`) are refused. One plain request
+  is one exchange on both connections: it is forwarded with `Connection: close`; the answer's head
+  is rewritten for the browser to `Connection: close` (its `Connection`, `Keep-Alive`,
+  `Proxy-Connection` and `Proxy-Authenticate` headers removed); only the request's own body goes
+  up, so bytes the browser sends after it never reach the upstream; and the browser's connection
+  is closed when the answer ends (by its length, its last chunk, or the upstream closing). A
+  server that answers keep-alive therefore cannot get a second request, possibly for another
+  origin, over a connection that was checked for the first. The proxy adds no credentials: no
+  authentication header, cookie, client certificate or proxy credential; it drops the browser's
+  hop-by-hop proxy headers and sets `Host` and `Connection`. There is no approval that opens a
+  private address.
+
+  The one exception is a session's own running preview: `127.0.0.1` or `localhost` (exactly those
+  spellings) on a port held by that session's `PreviewPorts` grant. `127.0.0.1` connects to the
+  IPv4 loopback address; `localhost` to that, then to `[::1]`, so a dev server listening on IPv6
+  loopback only still loads. Grants are per session, not per daemon: `SessionPorts` (the
+  daemon's, in `BrowserConfig::preview`) gives every session its own set, and `preview_open`
+  takes a grant in its session's set for the dev server it starts. The grant ends when the
+  preview is closed or replaced, when the session's tools are dropped, and as soon as the dev
+  server's process exits (the grant is checked against the process at each request), so a port
+  another program takes over afterwards is not reachable. A session's browser reaches only its
+  own session's ports: an `off` session's browser context is created with a proxy of its own
+  (`Target.createBrowserContext` with `proxyServer` and the same bypass list), which admits that
+  session's ports; a `per-session` profile's process proxy admits its session's ports; the
+  `shared` profile's default context is shared by every session that uses it, so its proxy
+  admits no preview port (a session that needs to load its preview in its browser uses the `off`
+  or `per-session` profile). Each process's proxy also admits the start-up warm-up page for its
+  moment.
+
+  Bounds, fixed limits that no setting changes (`ProxyLimits::default()`): 256 upstream
+  connections per proxy, that is per browser process and per `off` context (a request over the
+  limit waits 10 s, then fails), an idle tunnel or exchange closes after 120 s with no bytes
+  either way, the upstream connect and a client that sends no complete request head time out
+  after 10 s, a request head is at most 32 KiB, an answer head at most 64 KiB, and at most 16
+  interim (`1xx`) answers precede the final one. The switch that opens loopback on every port for
+  tests (`allow_loopback_for_tests`) exists only with the `imperium-web` `test-support` feature,
+  which only test builds enable.
+
+  Tests: every request type to every private range is refused and a listener behind each records
+  zero connections; a rebinding resolver never reaches loopback; a keep-alive upstream receives
+  no second absolute-form request on the same browser connection (sent after the answer, or
+  pipelined with the first), and the browser's answer says `Connection: close` and ends; a
+  request body is forwarded to its end (by length, or chunked in pieces) and a smuggled request
+  after it is not; a preview served on IPv6 loopback only loads by `localhost`; a grant whose
+  server has exited admits nothing; one session's proxy refuses another session's granted port;
+  a real page in an `off` context that fetches, loads, frames and opens a WebSocket to private
+  addresses and to another session's preview port reaches none of them while its own preview
+  port loads; a page's WebRTC sends no datagram to a UDP listener, and does without the launch
+  flag (the control).
+
+  Not yet checked in a real browser: Chrome's Private Network Access rules judge a request by
+  the address the browser connected to, and every page here is reached through a proxy on
+  loopback, so Chrome may treat a public page loaded through the proxy as a local one (and relax,
+  or apply, its private-network checks accordingly). The proxy does not rely on Private Network
+  Access for any refusal above; how Chrome classifies proxied pages is still to be checked in a
+  real browser.
 - **The profile is a secret path.** `<data>/browser` holds the user's sign-ins and cookies. The
   file tools refuse it, for reading as for writing, in every mode and whatever a rule or an answer
   says (`imperium_policy::permissions::refuse_access_under`, checked on the resolved path), and

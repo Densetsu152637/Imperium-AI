@@ -5,7 +5,7 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::path::Path;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use tokio::net::UdpSocket;
 
@@ -539,6 +539,394 @@ async fn two_grants_of_one_port_end_only_with_the_last() {
 }
 
 #[tokio::test]
+async fn a_grant_whose_server_has_exited_admits_nothing() {
+    let preview = Fixture::ok().await;
+    let upstream = Arc::new(TestUpstream::default());
+    let config = config(&upstream);
+    let alive = Arc::new(AtomicBool::new(true));
+    let _grant = {
+        let alive = Arc::clone(&alive);
+        config
+            .preview
+            .grant_while(preview.port(), move || alive.load(Ordering::SeqCst))
+    };
+    let proxy = Proxy::start(&config).await.unwrap();
+    let url = format!("http://127.0.0.1:{}/", preview.port());
+    let answer = exchange(&proxy, &get(&url)).await;
+    assert!(status(&answer).contains(" 200 "), "{answer}");
+    // The server's process exits: the grant is still held, but admits nothing any more.
+    alive.store(false, Ordering::SeqCst);
+    let answer = exchange(&proxy, &get(&url)).await;
+    assert!(status(&answer).contains(" 403 "), "{answer}");
+    assert_eq!(preview.accepted(), 1);
+}
+
+#[tokio::test]
+async fn a_session_s_proxy_admits_only_its_own_preview_ports() {
+    let mine = Fixture::ok().await;
+    let theirs = Fixture::ok().await;
+    let sessions = SessionPorts::default();
+    let my_ports = sessions.for_session("mine");
+    let _mine = my_ports.grant(mine.port());
+    let _theirs = sessions.for_session("theirs").grant(theirs.port());
+    // One set per session, the same for every call with its id.
+    assert!(sessions.for_session("mine").contains(mine.port()));
+    assert!(!sessions.for_session("mine").contains(theirs.port()));
+    assert!(sessions.for_session("theirs").contains(theirs.port()));
+    assert!(!sessions.for_session("theirs").contains(mine.port()));
+
+    let upstream = Arc::new(TestUpstream::default());
+    let proxy = Proxy::start(&ProxyConfig {
+        preview: my_ports,
+        ..config(&upstream)
+    })
+    .await
+    .unwrap();
+    let answer = exchange(&proxy, &get(&format!("http://localhost:{}/", mine.port()))).await;
+    assert!(status(&answer).contains(" 200 "), "{answer}");
+    for host in ["localhost", "127.0.0.1"] {
+        let answer = exchange(&proxy, &get(&format!("http://{host}:{}/", theirs.port()))).await;
+        assert!(!status(&answer).contains(" 200 "), "{host}: {answer}");
+    }
+    assert_eq!(
+        theirs.accepted(),
+        0,
+        "another session's preview was reached"
+    );
+}
+
+#[tokio::test]
+async fn a_preview_served_on_ipv6_loopback_only_loads_by_localhost() {
+    let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+        eprintln!("no IPv6 loopback here; skipping");
+        return;
+    };
+    let port = listener.local_addr().unwrap().port();
+    if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+        eprintln!("the IPv4 loopback port {port} is taken too; skipping");
+        return;
+    }
+    let task = tokio::spawn(async move {
+        let mut connections = JoinSet::new();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            connections.spawn(async move {
+                let _ = read_head(&mut stream, Vec::new(), MAX_HEAD, None).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nv6")
+                    .await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    let upstream = Arc::new(TestUpstream::default());
+    let config = config(&upstream);
+    let _grant = config.preview.grant(port);
+    let proxy = Proxy::start(&config).await.unwrap();
+
+    let answer = exchange(&proxy, &get(&format!("http://localhost:{port}/"))).await;
+    assert!(status(&answer).contains(" 200 "), "{answer}");
+    assert!(answer.ends_with("v6"), "{answer}");
+    let _tunnel = open_tunnel(&proxy, &format!("localhost:{port}")).await;
+    let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+    assert!(
+        upstream.connected().contains(&v6),
+        "{:?}",
+        upstream.connected()
+    );
+    // `127.0.0.1` names the IPv4 address only, and `[::1]` written out is no exception.
+    for host in ["127.0.0.1", "[::1]"] {
+        let answer = exchange(&proxy, &get(&format!("http://{host}:{port}/"))).await;
+        assert!(!status(&answer).contains(" 200 "), "{host}: {answer}");
+    }
+    task.abort();
+}
+
+/// The answer of a server that keeps its connections open: it says so in every way it can.
+const KEEP_ALIVE_ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\
+    Connection: keep-alive\r\nKeep-Alive: timeout=60, max=100\r\n\
+    Proxy-Connection: keep-alive\r\n\r\nok";
+
+/// A server that answers every request it is sent with [`KEEP_ALIVE_ANSWER`] (once what it was
+/// sent ends with a blank line, so a body sent in pieces is in first) and keeps the connection
+/// open, recording every byte it was sent.
+async fn keep_alive_server() -> (
+    SocketAddr,
+    Arc<Mutex<Vec<u8>>>,
+    Arc<AtomicUsize>,
+    JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let task = {
+        let (received, accepts) = (Arc::clone(&received), Arc::clone(&accepts));
+        tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepts.fetch_add(1, Ordering::SeqCst);
+                let received = Arc::clone(&received);
+                connections.spawn(async move {
+                    let mut mine = Vec::new();
+                    let mut answered = 0;
+                    let mut chunk = [0_u8; 1024];
+                    loop {
+                        let read = match stream.read(&mut chunk).await {
+                            Ok(read) if read > 0 => read,
+                            _ => return,
+                        };
+                        locked(&received).extend_from_slice(&chunk[..read]);
+                        mine.extend_from_slice(&chunk[..read]);
+                        if !mine.ends_with(b"\r\n\r\n") {
+                            continue;
+                        }
+                        let heads = mine.windows(4).filter(|w| *w == b"\r\n\r\n").count();
+                        while answered < heads {
+                            if stream.write_all(KEEP_ALIVE_ANSWER).await.is_err() {
+                                return;
+                            }
+                            answered += 1;
+                        }
+                    }
+                });
+            }
+        })
+    };
+    (address, received, accepts, task)
+}
+
+#[tokio::test]
+async fn a_keep_alive_upstream_cannot_carry_a_second_request() {
+    let (address, received, accepts, task) = keep_alive_server().await;
+    let upstream = Arc::new(TestUpstream::default());
+    upstream.public_goes_to(address);
+    upstream.name("site.test", vec![vec![PUBLIC]]);
+    upstream.name("other.test", vec![vec![PUBLIC]]);
+    let proxy = Proxy::start(&config(&upstream)).await.unwrap();
+
+    // The browser is told to close, and is closed on, once the answer has ended.
+    let mut stream = TcpStream::connect(proxy.address()).await.unwrap();
+    stream
+        .write_all(&get("http://site.test/first"))
+        .await
+        .unwrap();
+    let mut answer = Vec::new();
+    let read = timeout(Duration::from_secs(5), stream.read_to_end(&mut answer)).await;
+    assert!(
+        read.is_ok(),
+        "the browser's connection stayed open after the answer"
+    );
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    assert!(status(&answer).contains(" 200 "), "{answer}");
+    assert!(answer.ends_with("\r\n\r\nok"), "{answer}");
+    let head = answer
+        .split("\r\n\r\n")
+        .next()
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(head.contains("\r\nconnection: close"), "{head}");
+    assert!(!head.contains("keep-alive"), "{head}");
+    assert!(!head.contains("proxy-connection"), "{head}");
+    // A second absolute-form request on the same connection, to another host, goes nowhere.
+    let _ = stream.write_all(&get("http://other.test/second")).await;
+
+    // Nor does one sent together with the first (pipelined).
+    let mut stream = TcpStream::connect(proxy.address()).await.unwrap();
+    let mut both = get("http://site.test/first");
+    both.extend(get("http://other.test/second"));
+    stream.write_all(&both).await.unwrap();
+    let mut rest = Vec::new();
+    let read = timeout(Duration::from_secs(5), stream.read_to_end(&mut rest)).await;
+    assert!(
+        read.is_ok(),
+        "the browser's connection stayed open after the answer"
+    );
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let seen = String::from_utf8_lossy(&locked(&received)).into_owned();
+    assert_eq!(seen.matches("GET /first HTTP/1.1\r\n").count(), 2, "{seen}");
+    assert!(
+        !seen.contains("second"),
+        "a second request reached the upstream: {seen}"
+    );
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+    assert!(
+        !upstream.resolved().contains(&"other.test".to_string()),
+        "{:?}",
+        upstream.resolved()
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_request_body_goes_up_to_its_end_and_no_further() {
+    let (address, received, _accepts, task) = keep_alive_server().await;
+    let upstream = Arc::new(TestUpstream::default());
+    upstream.public_goes_to(address);
+    upstream.name("site.test", vec![vec![PUBLIC]]);
+    let proxy = Proxy::start(&config(&upstream)).await.unwrap();
+
+    // A length, with a smuggled request after it.
+    let request = b"POST http://site.test/a HTTP/1.1\r\nContent-Length: 5\r\n\r\nhelloGET /smuggled HTTP/1.1\r\n\r\n";
+    let answer = exchange(&proxy, request).await;
+    assert!(status(&answer).contains(" 200 "), "{answer}");
+    // A chunked body, sent in pieces that split its grammar, with the same after it.
+    let mut stream = TcpStream::connect(proxy.address()).await.unwrap();
+    let pieces: [&[u8]; 4] = [
+        b"POST http://site.test/b HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3",
+        b"\r\nabc\r",
+        b"\n0\r\nX-Trailer: t\r\n",
+        b"\r\nGET /smuggled HTTP/1.1\r\n\r\n",
+    ];
+    for piece in pieces {
+        stream.write_all(piece).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut answer = Vec::new();
+    let _ = timeout(Duration::from_secs(5), stream.read_to_end(&mut answer)).await;
+    assert!(String::from_utf8_lossy(&answer).contains(" 200 "));
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let seen = String::from_utf8_lossy(&locked(&received)).into_owned();
+    assert!(seen.contains("\r\n\r\nhello"), "{seen}");
+    assert!(
+        seen.contains("3\r\nabc\r\n0\r\nX-Trailer: t\r\n\r\n"),
+        "{seen}"
+    );
+    assert!(!seen.contains("smuggled"), "{seen}");
+
+    // Framing that could be read two ways is refused before anything is connected to.
+    let connected = upstream.connected().len();
+    let refused: [&[u8]; 5] = [
+        b"POST http://site.test/ HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+        b"POST http://site.test/ HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
+        b"POST http://site.test/ HTTP/1.1\r\nContent-Length: +1\r\n\r\n",
+        b"POST http://site.test/ HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+        b"POST http://site.test/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+    ];
+    for request in refused {
+        let answer = exchange(&proxy, request).await;
+        assert!(
+            status(&answer).contains(" 400 "),
+            "{:?}: {answer}",
+            String::from_utf8_lossy(request)
+        );
+    }
+    assert_eq!(upstream.connected().len(), connected);
+    task.abort();
+}
+
+#[test]
+fn a_chunked_body_ends_where_its_grammar_does() {
+    let body = b"4;ext=1\r\nwiki\r\n5 \r\npedia\r\n0\r\nA: b\r\n\r\nNEXT";
+    // Whole, and fed one byte at a time.
+    let mut whole = Body::Chunked(Chunk::START);
+    assert_eq!(whole.take(body), Ok(body.len() - 4));
+    assert!(whole.done());
+    let mut bytewise = Body::Chunked(Chunk::START);
+    let mut used = 0;
+    for byte in body {
+        used += bytewise.take(std::slice::from_ref(byte)).unwrap();
+    }
+    assert_eq!(used, body.len() - 4);
+    assert!(bytewise.done());
+    // Without trailers.
+    let mut bare = Body::Chunked(Chunk::START);
+    assert_eq!(bare.take(b"0\r\n\r\nx"), Ok(5));
+    let bad: [&[u8]; 6] = [
+        b"g\r\n",
+        b"\r\n",
+        b"1\r\nab\r\n",
+        b"1\nx\r\n",
+        b"11111111111111111\r\n",
+        b"0\r\nA: b\n\r\n",
+    ];
+    for bad in bad {
+        let mut body = Body::Chunked(Chunk::START);
+        assert_eq!(
+            body.take(bad),
+            Err(BadBody),
+            "{:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+    let mut length = Body::Length(3);
+    assert_eq!(length.take(b"ab"), Ok(2));
+    assert_eq!(length.take(b"cd"), Ok(1));
+    assert!(length.done());
+}
+
+#[test]
+fn an_answer_head_is_rewritten_to_close_and_framed() {
+    let answer = parse_answer(
+        b"HTTP/1.1 200 OK\r\nConnection: keep-alive, X-Other\r\nKeep-Alive: timeout=5\r\n\
+          Proxy-Connection: keep-alive\r\nProxy-Authenticate: Basic\r\nContent-Length: 7\r\n\
+          Set-Cookie: a=b\r\n\r\n",
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&answer.head),
+        "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nSet-Cookie: a=b\r\nConnection: close\r\n\r\n"
+    );
+    assert_eq!(answer.body, Body::Length(7));
+    assert!(!answer.interim);
+
+    let framed = |head: &str, head_request: bool| {
+        parse_answer(head.as_bytes(), head_request).map(|answer| (answer.body, answer.interim))
+    };
+    assert_eq!(
+        framed(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+            false
+        )
+        .unwrap(),
+        (Body::Chunked(Chunk::START), false)
+    );
+    assert_eq!(
+        framed("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", false).unwrap(),
+        (Body::UntilClose, false)
+    );
+    assert_eq!(
+        framed("HTTP/1.0 200 OK\r\n\r\n", false).unwrap(),
+        (Body::UntilClose, false)
+    );
+    assert_eq!(
+        framed("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n", true).unwrap(),
+        (Body::Done, false)
+    );
+    for status in ["204 No Content", "304 Not Modified"] {
+        assert_eq!(
+            framed(
+                &format!("HTTP/1.1 {status}\r\nContent-Length: 9\r\n\r\n"),
+                false
+            )
+            .unwrap(),
+            (Body::Done, false)
+        );
+    }
+    let interim = parse_answer(b"HTTP/1.1 100 Continue\r\n\r\n", false).unwrap();
+    assert!(interim.interim);
+    assert_eq!(
+        String::from_utf8_lossy(&interim.head),
+        "HTTP/1.1 100 Continue\r\n\r\n"
+    );
+    for bad in [
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n folded: x\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nno-colon\r\n\r\n",
+        "HTTP/2 200\r\n\r\n",
+        "HTTP/1.1 20 OK\r\n\r\n",
+        "HTTP/1.1 200OK\r\n\r\n",
+    ] {
+        assert!(framed(bad, false).is_err(), "{bad:?}");
+    }
+}
+
+#[tokio::test]
 async fn the_proxy_adds_no_credentials_and_forwards_only_what_the_browser_sent() {
     let fixture = Fixture::ok().await;
     let upstream = Arc::new(TestUpstream::default());
@@ -772,15 +1160,15 @@ impl Launcher for WithoutWebRtcPolicy {
 }
 
 /// A service whose browser reaches `public.test` (the fixture) through the proxy, and nothing
-/// else outside the grants.
+/// else outside each session's own grants.
 fn browser_service(
     program: &Path,
     root: &Path,
     upstream: &Arc<TestUpstream>,
-) -> (Arc<BrowserService>, PreviewPorts) {
+) -> (Arc<BrowserService>, SessionPorts) {
     let mut config = BrowserConfig::new(program.to_path_buf(), root.to_path_buf(), true);
     config.proxy = self::config(upstream);
-    let ports = config.proxy.preview.clone();
+    let ports = config.preview.clone();
     (BrowserService::new(config), ports)
 }
 
@@ -829,9 +1217,12 @@ async fn a_page_cannot_reach_a_private_address_by_any_request_type_but_its_previ
 
     let root = tempfile::tempdir().unwrap();
     let (service, ports) = browser_service(&program, root.path(), &upstream);
-    // The session's own preview is the one exception.
-    let _grant = ports.grant(preview.port());
-    let mut browser = service.open(ProfileMode::Shared, "probe").await.unwrap();
+    // The session's own preview is the one exception. Another session's preview port is not:
+    // the page's requests to it must reach nothing.
+    let _grant = ports.for_session("probe").grant(preview.port());
+    let _theirs = ports.for_session("someone-else").grant(other_port);
+    // A context of the session's own, whose proxy admits that session's ports only.
+    let mut browser = service.open(ProfileMode::Off, "probe").await.unwrap();
     browser
         .open("http://public.test/", false)
         .await
@@ -847,7 +1238,7 @@ async fn a_page_cannot_reach_a_private_address_by_any_request_type_but_its_previ
     assert_eq!(
         other_count.load(Ordering::SeqCst),
         0,
-        "another loopback port was reached"
+        "another session's preview port was reached"
     );
     if let Some((_, count, _)) = &v6 {
         assert_eq!(count.load(Ordering::SeqCst), 0, "IPv6 loopback was reached");

@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use super::conn::{Conn, LiveGuard};
 use super::host::{ProcessHost, refuse_downloads_in};
+use super::proxy::{Proxy, ProxyConfig};
 use super::{
     DOWNLOAD_POLL, LOAD_TIMEOUT, MAX_PENDING_DOWNLOADS, MAX_TABS, MAX_TEXT, PendingDownload,
     REQUEST_TIMEOUT, TabInfo, View,
@@ -43,6 +44,8 @@ pub struct Browser {
     /// The last URL the browser listed for each open tab (by label), for the approval rules.
     tab_urls: Vec<(u32, String)>,
     pending_downloads: Vec<PendingDownload>,
+    /// The proxy of a context of its own, which ends with it.
+    _proxy: Option<Proxy>,
     /// When a tool last used this browser, for closing it when idle.
     last_used: Instant,
     /// The tabs and context are already closed.
@@ -63,22 +66,35 @@ impl Drop for Browser {
 }
 
 impl Browser {
-    /// A session's browser in `host`: a context of its own when `isolated` (nothing of it is
-    /// kept when it ends), else the profile's default one; with a first blank tab.
+    /// A session's browser in `host`: a context of its own when `isolated` gives its proxy
+    /// (nothing of it is kept when it ends, and its traffic goes through that proxy, which ends
+    /// with it), else the profile's default one; with a first blank tab.
     pub(crate) async fn start(
         host: Arc<ProcessHost>,
-        isolated: bool,
+        isolated: Option<ProxyConfig>,
         live: LiveGuard,
     ) -> Result<Self, String> {
         let conn = Arc::clone(&host.conn);
-        if !isolated {
+        let Some(proxy) = isolated else {
             let context = host.default_context.clone();
             let mut browser = Browser::assemble(host, context, false, live);
             browser.create_tab().await?;
             return Ok(browser);
-        }
+        };
+        // Before the context, which is told where it is: loopback included, as for the process.
+        let proxy = Proxy::start(&proxy).await.map_err(|error| {
+            format!("could not start the browser context's network proxy: {error}")
+        })?;
         let made = conn
-            .call(LOAD_TIMEOUT, None, "Target.createBrowserContext", json!({}))
+            .call(
+                LOAD_TIMEOUT,
+                None,
+                "Target.createBrowserContext",
+                json!({
+                    "proxyServer": format!("http://{}", proxy.address()),
+                    "proxyBypassList": "<-loopback>",
+                }),
+            )
             .await
             .map_err(|error| format!("could not open a browser context: {error}"))?;
         let id = made["browserContextId"]
@@ -89,6 +105,7 @@ impl Browser {
         // From here the context is the browser's, so it is ended with it however this goes
         // (an error, or the caller giving up and dropping this future).
         let mut browser = Browser::assemble(host, id.clone(), true, live);
+        browser._proxy = Some(proxy);
         // A context of its own refuses downloads on its own account.
         refuse_downloads_in(&conn, Some(&id)).await?;
         browser.create_tab().await?;
@@ -114,6 +131,7 @@ impl Browser {
             opened_by_pages: Vec::new(),
             tab_urls: Vec::new(),
             pending_downloads: Vec::new(),
+            _proxy: None,
             last_used: Instant::now(),
             closed: false,
             _live: live,

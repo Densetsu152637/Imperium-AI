@@ -66,7 +66,7 @@ struct Running {
     /// The command that started it, shown with the page.
     command: Option<String>,
     /// Lets the session's browser reach the server's port; ends with the preview, whether it is
-    /// closed, replaced, or dropped with the session's tools.
+    /// closed, replaced, or dropped with the session's tools, or when its server exits.
     _grant: Option<PortGrant>,
 }
 
@@ -98,9 +98,10 @@ impl PreviewTools {
         }
     }
 
-    /// The preview's own server port is granted to the browser while the preview runs (the
-    /// proxy refuses every other loopback port). Scoped to the service `ports` belong to, not
-    /// to this session alone.
+    /// The preview's own server port is granted to the browser while the preview runs and its
+    /// server's process is alive (the proxy refuses every other loopback port). `ports` is this
+    /// session's own set ([`SessionPorts::for_session`](crate::browser::SessionPorts::for_session)),
+    /// so only this session's browser reaches the port.
     #[must_use]
     pub fn with_ports(mut self, ports: PreviewPorts) -> Self {
         self.ports = Some(ports);
@@ -236,9 +237,13 @@ impl PreviewTools {
         };
         let new_id = server.as_ref().map(|(id, _)| id.clone());
         // Granted before the previous preview's grant ends, so a kept server is never closed to
-        // the browser in between.
+        // the browser in between. The grant holds only while the server's process runs: once it
+        // exits, whatever listens on the port next is not the preview.
         let grant = match (&self.ports, &server) {
-            (Some(ports), Some((_, port))) => Some(ports.grant(*port)),
+            (Some(ports), Some((id, port))) => {
+                let (processes, id) = (self.workspace.processes().clone(), id.clone());
+                Some(ports.grant_while(*port, move || matches!(processes.ended(&id), Ok(None))))
+            }
             _ => None,
         };
         let previous = self.lock().replace(Running {
@@ -692,6 +697,29 @@ mod tests {
         assert!(ports.contains(port));
         drop(tools);
         assert!(!ports.contains(port));
+    }
+
+    #[tokio::test]
+    async fn the_servers_port_closes_to_the_browser_when_its_process_exits() {
+        let (dir, tools, port, command) = served();
+        let ports = PreviewPorts::default();
+        let tools = tools.with_ports(ports.clone());
+        let (port, result, _) = open_served(dir.path(), &tools, &command, port).await;
+        result.unwrap();
+        assert!(ports.contains(port), "the preview's port is granted");
+        // The server ends behind the preview's back (as `command_stop` or a crash would): the
+        // preview is still open, but its port is not.
+        let (id, _) = tools.live_server().expect("the server runs");
+        let _ = tools.workspace.processes().stop(&id).await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ports.contains(port) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !ports.contains(port),
+            "the port stayed open after its server exited"
+        );
+        assert!(tools.url().is_some(), "the preview itself was not closed");
     }
 
     #[tokio::test]
