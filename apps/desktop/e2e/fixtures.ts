@@ -7,6 +7,19 @@ import { FakeDaemon } from "./fake-daemon.ts";
 import { FakeTerminals } from "./fake-terminals.ts";
 import { installTauri } from "./tauri-stand-in.ts";
 
+/**
+ * The layout the app opens with: the session and the Preview panel side by side in one column, so
+ * a narrow window does not fold the Preview away.
+ */
+const LAYOUT = {
+  arrangement: [
+    { id: "left", panels: ["projects", "sessions"] },
+    { id: "main", panels: ["session", "preview"] },
+  ],
+  environment: "env-demo",
+  session: "s1",
+};
+
 type Fixtures = { daemon: FakeDaemon; terminals: FakeTerminals; app: void };
 
 export const test = base.extend<Fixtures>({
@@ -28,7 +41,7 @@ export const test = base.extend<Fixtures>({
   app: [
     async ({ page, daemon, terminals }, use) => {
       void terminals;
-      await page.addInitScript(installTauri, { connection: daemon.connection() });
+      await page.addInitScript(installTauri, { connection: daemon.connection(), store: { layout: LAYOUT } });
       await use();
     },
     { auto: true },

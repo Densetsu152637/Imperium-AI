@@ -10,7 +10,7 @@
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit && tsc --noEmit -p e2e",
     "test": "node --test \"test/*.test.ts\" \"e2e/*.test.ts\"",
-    "e2e": "playwright test -c e2e/playwright.config.ts",
+    "e2e": "playwright test -c e2e/playwright.config.ts --list --reporter=json | node e2e/listing-guard.ts && playwright test -c e2e/playwright.config.ts",
     "tauri": "tauri"
   },
   "dependencies": {

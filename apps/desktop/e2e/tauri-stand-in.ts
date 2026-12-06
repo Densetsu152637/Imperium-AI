@@ -10,6 +10,8 @@
 export type StandIn = {
   /** The daemon the app is handed by `daemon_endpoint`. */
   connection: { url: string; token: string };
+  /** The local documents the app reads at start (`settings`, `layout`, ...), by name. */
+  store: Record<string, unknown>;
 };
 
 /** Runs in the page. Keep it self-contained: it is serialised into an init script. */
@@ -28,10 +30,36 @@ export function installTauri(options: StandIn): void {
     switch (command) {
       case "daemon_endpoint":
         return options.connection;
-      case "store_read":
-        return null;
+      case "store_read": {
+        const document = options.store[String(args.name)];
+        return document === undefined ? null : JSON.stringify(document);
+      }
       case "store_write":
         return null;
+      case "daemon_status":
+        return {
+          running: true,
+          pid: null,
+          url: options.connection.url,
+          bundled: false,
+          child: false,
+          can_start: false,
+          stopped_by_user: false,
+          keep_running: true,
+          log_path: null,
+        };
+      case "update_status":
+        return {
+          current_version: "0.0.0-fake",
+          channel: "main",
+          installed_channel: "main",
+          automatic: false,
+          interval_days: 1,
+          at_login: false,
+          last_checked_ms: null,
+          next_check_ms: null,
+          state: "idle",
+        };
       case "store_folder":
         return "(the harness keeps nothing on disk)";
       case "plugin:event|listen": {

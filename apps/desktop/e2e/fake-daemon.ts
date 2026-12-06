@@ -5,12 +5,19 @@
 // daemon does. Result types come from `@imperium/protocol`, so a renamed field fails the
 // typecheck instead of drifting silently.
 
-import { createServer, type Server } from "node:http";
+import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
 import type {
   ApprovalListResult,
   BudgetsResult,
+  ModelConfigResult,
+  ModelDownloadsResult,
+  ResourceSnapshot,
+  RuntimeStatusResult,
+  RuntimeUpdateCheck,
+  SessionReviewResult,
+  UsageReport,
   EnvironmentInfo,
   EnvironmentListResult,
   HandshakeResult,
@@ -25,7 +32,19 @@ import { WebSocketServer, type WebSocket } from "ws";
 
 export const TOKEN_PREFIX = "imperium.token.";
 export const METHOD_NOT_FOUND = -32601;
-export const UNAUTHORIZED = -32001;
+/** Any method before `system.handshake`, as the daemon answers it. */
+export const HANDSHAKE_REQUIRED = -32002;
+export const INTERNAL_ERROR = -32603;
+
+/**
+ * The protocol version the fake daemon reports. Pinned by hand: the generated package carries
+ * types only. `fake-daemon.test.ts` reads the Rust crate's `PROTOCOL_VERSION` and fails when this
+ * drifts from it.
+ */
+export const PROTOCOL = { major: 0, minor: 82 } as const;
+
+/** What one connection has done so far. */
+export type Connection = { handshaken: boolean };
 
 /** A method handler: its parameters in, its result out; throw `RpcFailure` to answer an error. */
 export type Handler = (params: unknown) => unknown | Promise<unknown>;
@@ -74,16 +93,16 @@ export function fakeEnvironment(id: string, name: string, folder: string): Envir
     color: null,
     folders: [folder],
     pinned: false,
-    runtime: { kind: "local" } as EnvironmentInfo["runtime"],
+    runtime: { kind: "local" },
     persistent_agent: false,
     pet: null,
     agent_session_id: null,
     agents: [],
-    permissions: { allow_paths: [], rules: [] } as unknown as EnvironmentInfo["permissions"],
+    permissions: { grants: [], rules: [] },
     project_worktrees: true,
     worktree_dir: null,
     builtin: false,
-    plugins: { overrides: {}, suggestions: {} } as unknown as EnvironmentInfo["plugins"],
+    plugins: { enabled: [], disabled: [], dismissed_suggestions: [], muted_suggestion_sources: [] },
   };
 }
 
@@ -113,14 +132,17 @@ export class FakeDaemon {
       response.statusCode = 426;
       response.end("WebSocket only");
     });
-    // The token travels as a subprotocol (browsers cannot set headers on a WebSocket); a socket
-    // without the right one is refused before it opens, and `imperium.v0` is the one agreed.
-    this.wss = new WebSocketServer({
-      server: this.http,
-      handleProtocols: (protocols) =>
-        [...protocols].includes(`${TOKEN_PREFIX}${this.token}`) && protocols.has("imperium.v0") ? "imperium.v0" : false,
+    // The token travels as a subprotocol (browsers cannot set headers on a WebSocket). As the
+    // daemon does, a request without the right one is refused with 401 before the upgrade, and
+    // `imperium.v0` is the protocol agreed.
+    this.wss = new WebSocketServer({ noServer: true, handleProtocols: () => "imperium.v0" });
+    this.http.on("upgrade", (request, socket, head) => {
+      if (!this.authorised(request)) {
+        socket.end(["HTTP/1.1 401 Unauthorized", "Connection: close", "Content-Length: 0", "", ""].join("\r\n"));
+        return;
+      }
+      this.wss.handleUpgrade(request, socket, head, (ws) => this.accept(ws));
     });
-    this.wss.on("connection", (socket) => this.accept(socket));
     this.registerDefaults();
   }
 
@@ -153,22 +175,45 @@ export class FakeDaemon {
     for (const socket of this.sockets) socket.send(text);
   }
 
-  /** Answers one request as the daemon would; exported for the unit test. */
-  async dispatch(method: string, params: unknown): Promise<{ result: unknown } | { error: { code: number; message: string; data?: unknown } }> {
+  /** Whether the upgrade request offers the token and the protocol. */
+  private authorised(request: IncomingMessage): boolean {
+    const offered = String(request.headers["sec-websocket-protocol"] ?? "")
+      .split(",")
+      .map((protocol) => protocol.trim());
+    return offered.includes("imperium.v0") && offered.includes(`${TOKEN_PREFIX}${this.token}`);
+  }
+
+  /** The methods with an answer, so a test can tell what the app called that nothing answers. */
+  registered(): string[] {
+    return [...this.handlers.keys()];
+  }
+
+  /** Answers one request as the daemon would; a connection must handshake before anything else. */
+  async dispatch(
+    method: string,
+    params: unknown,
+    connection: Connection = { handshaken: true },
+  ): Promise<{ result: unknown } | { error: { code: number; message: string; data?: unknown } }> {
     this.calls.push({ method, params });
+    if (method !== "system.handshake" && !connection.handshaken) {
+      return { error: { code: HANDSHAKE_REQUIRED, message: "system.handshake must come first" } };
+    }
     const handler = this.handlers.get(method);
     if (!handler) return { error: { code: METHOD_NOT_FOUND, message: `unknown method: ${method}` } };
     try {
-      return { result: (await handler(params)) ?? null };
+      const result = (await handler(params)) ?? null;
+      if (method === "system.handshake") connection.handshaken = true;
+      return { result };
     } catch (error) {
       if (error instanceof RpcFailure) {
         return { error: { code: error.code, message: error.message, ...(error.data === undefined ? {} : { data: error.data }) } };
       }
-      return { error: { code: -32603, message: error instanceof Error ? error.message : String(error) } };
+      return { error: { code: INTERNAL_ERROR, message: error instanceof Error ? error.message : String(error) } };
     }
   }
 
   private accept(socket: WebSocket): void {
+    const connection: Connection = { handshaken: false };
     this.sockets.add(socket);
     socket.on("close", () => this.sockets.delete(socket));
     socket.on("message", async (data) => {
@@ -180,7 +225,7 @@ export class FakeDaemon {
         return;
       }
       if (typeof request.method !== "string" || typeof request.id !== "number") return;
-      const answer = await this.dispatch(request.method, request.params);
+      const answer = await this.dispatch(request.method, request.params, connection);
       socket.send(JSON.stringify({ jsonrpc: "2.0", id: request.id, ...answer }));
     });
   }
@@ -188,7 +233,7 @@ export class FakeDaemon {
   private registerDefaults(): void {
     const handshake: HandshakeResult = {
       daemon: { name: "imperium-core", version: "0.0.0-fake" },
-      protocol: { major: 0, minor: 65 },
+      protocol: PROTOCOL,
       server: false,
     };
     this.on("system.handshake", () => handshake);
@@ -211,9 +256,117 @@ export class FakeDaemon {
     this.on("session.subscribe", (): SessionSubscribeResult => ({ history: [] }));
     this.on("mods.list", (): ModListResult => ({ mods: [], problems: [] }));
     this.on("approvals.list", (): ApprovalListResult => ({ approvals: [] }));
-    this.on("budgets.get", (): BudgetsResult => {
-      throw new RpcFailure(METHOD_NOT_FOUND, "no budgets");
-    });
+    this.on(
+      "budgets.get",
+      (): BudgetsResult => ({
+        settings: { week_start: "monday", month_start_day: 1, thresholds: [], limits: [] },
+        status: [],
+      }),
+    );
     this.on("environments.list", (): EnvironmentListResult => ({ environments: this.environments, git: [] }));
+    // The panels beside the session ask for these as soon as they are shown.
+    this.on(
+      "models.config",
+      (): ModelConfigResult => ({
+        local: [],
+        table: [],
+        defaults: {
+          context: 8192,
+          context_auto: false,
+          pool_tokens: 8192,
+          pool_max: 8192,
+          pool_fixed: false,
+          pool_clamped: false,
+          slots: 1,
+          cache_type_k: "f16",
+          cache_type_v: "f16",
+          flash_attn: "auto",
+          max_gpu_layers: null,
+          max_wait_s: 60,
+          max_output_tokens: 4096,
+          extra_args: [],
+          draft_model: null,
+          draft_max: null,
+          draft_min: null,
+          draft_gpu_layers: null,
+        },
+        cache_types: ["f16"],
+        file: "/config/imperium.toml",
+        hidden: [],
+        disabled: [],
+        default_model: null,
+      }),
+    );
+    this.on("models.downloads", (): ModelDownloadsResult => ({ jobs: [] }));
+    const updateCheck: RuntimeUpdateCheck = {
+      enabled: false,
+      checked_at: null,
+      latest: null,
+      current: null,
+      available: false,
+      target: "unsupported",
+      target_dir: null,
+      pack: null,
+      bytes: null,
+      digests: [],
+      source: "fake",
+      message: null,
+    };
+    this.on("runtime.check_update", (): RuntimeUpdateCheck => updateCheck);
+    this.on(
+      "runtime.status",
+      (): RuntimeStatusResult => ({
+        source: "detected",
+        pack: "cpu",
+        suggested_pack: "cpu",
+        server_path: "",
+        installed: false,
+        runs: false,
+        version: null,
+        devices: [],
+        gpu_visible: null,
+        problem: null,
+        summary: "no local runtime in the harness",
+        llama_cpp_ref: "",
+        candidates: [],
+        install: null,
+        backend: "cpu",
+        auto_install: false,
+        build: null,
+        pinned_build: null,
+        install_kind: "other",
+        update: null,
+        update_job: null,
+        update_check: updateCheck,
+        offers: [],
+      }),
+    );
+    this.on(
+      "system.resources",
+      (): ResourceSnapshot => ({
+        taken_at_ms: 0,
+        cpu: { total_percent: 0, per_core: [] },
+        memory: { ram_used_bytes: 0, ram_total_bytes: 0, swap_used_bytes: 0, swap_total_bytes: 0 },
+        gpus: [],
+        processes: [],
+        local_models: [],
+        endpoints: [],
+      }),
+    );
+    this.on("system.resources_subscribe", () => null);
+    this.on("budgets.usage", (): UsageReport => ({ days: [], environments: [], endpoints: [], models: [] }));
+    this.on(
+      "session.review",
+      (): SessionReviewResult => ({
+        available: false,
+        reason: "the harness has no repository",
+        since: null,
+        checkpoints: [],
+        files: [],
+        suggested_message: "",
+        repos: [],
+        gh: false,
+      }),
+    );
   }
 }
