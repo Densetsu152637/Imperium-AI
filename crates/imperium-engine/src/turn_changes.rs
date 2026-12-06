@@ -7,7 +7,9 @@
 //! engine adds who made each change where it knows: a file the root's edit tools wrote is an
 //! `edit`, one a subagent's edit tools wrote is a `subagent`, and one nothing claims is
 //! `command` or `mcp` when only that kind of tool ran in the turn, and `unknown` otherwise (a
-//! command or an MCP tool does not say which files it wrote).
+//! command or an MCP tool does not say which files it wrote). The order of calls counts: an
+//! edit is only reported as such while no command or MCP tool has run since the edit, because
+//! one of those may have rewritten or deleted the file after it; then the file is `unknown`.
 //!
 //! Everything in a report is the workspace's own text (paths) and is **untrusted data**: the
 //! report says so. A path the agent could not read through its tools (outside its folders or
@@ -103,11 +105,15 @@ pub struct TurnActivity(Mutex<Activity>);
 
 #[derive(Debug, Default)]
 struct Activity {
-    /// Files an edit tool wrote, by normalised path.
-    edits: HashMap<String, Source>,
-    commands: bool,
-    mcp: bool,
-    /// Counts what ran, so a found change set is not reused after another tool ran.
+    /// Files an edit tool wrote, by normalised path: who wrote it and at which step (the
+    /// `generation` it was noted at) the last edit was.
+    edits: HashMap<String, (Source, u64)>,
+    /// The step the latest command was noted at.
+    last_command: Option<u64>,
+    /// The step the latest MCP or other provider tool was noted at.
+    last_provider: Option<u64>,
+    /// Counts what ran, in order, so a found change set is not reused after another tool ran
+    /// and an edit can be told from one a later command may have overwritten.
     generation: u64,
     found: Option<(u64, Instant, Found)>,
 }
@@ -161,24 +167,26 @@ impl TurnActivity {
         };
         let mut activity = self.lock();
         activity.generation += 1;
-        let entry = activity.edits.entry(normal(path)).or_insert(source);
-        if *entry != source {
-            *entry = Source::Unknown;
+        let step = activity.generation;
+        let entry = activity.edits.entry(normal(path)).or_insert((source, step));
+        if entry.0 != source {
+            entry.0 = Source::Unknown;
         }
+        entry.1 = step;
     }
 
     /// A command is about to run.
     pub(crate) fn note_command(&self) {
         let mut activity = self.lock();
         activity.generation += 1;
-        activity.commands = true;
+        activity.last_command = Some(activity.generation);
     }
 
     /// An MCP or other provider tool that can write is about to run.
     pub(crate) fn note_provider(&self) {
         let mut activity = self.lock();
         activity.generation += 1;
-        activity.mcp = true;
+        activity.last_provider = Some(activity.generation);
     }
 
     fn reusable(&self) -> Option<Found> {
@@ -202,10 +210,24 @@ impl TurnActivity {
 
     fn source_of(&self, path: &Path) -> (Source, Vec<&'static str>) {
         let activity = self.lock();
-        if let Some(source) = activity.edits.get(&normal(path)) {
-            return (*source, Vec::new());
+        if let Some(&(source, step)) = activity.edits.get(&normal(path)) {
+            // A command or MCP tool that ran after the last edit may have rewritten or deleted
+            // the file, so the edit's arguments no longer say what it holds.
+            let later = |at: Option<u64>| at.is_some_and(|at| at > step);
+            let mut possible = Vec::new();
+            if later(activity.last_command) {
+                possible.push("command");
+            }
+            if later(activity.last_provider) {
+                possible.push("mcp");
+            }
+            return if possible.is_empty() {
+                (source, Vec::new())
+            } else {
+                (Source::Unknown, possible)
+            };
         }
-        match (activity.commands, activity.mcp) {
+        match (activity.last_command.is_some(), activity.last_provider.is_some()) {
             (true, false) => (Source::Command, Vec::new()),
             (false, true) => (Source::Mcp, Vec::new()),
             (true, true) => (Source::Unknown, vec!["command", "mcp"]),
@@ -510,12 +532,12 @@ mod tests {
     fn edits_name_their_agent_and_the_rest_is_unknown_when_kinds_mix() {
         let (_guard, dir) = folder();
         let activity = TurnActivity::default();
+        activity.note_command();
+        activity.note_provider();
         activity.note_edit(&dir.join("own.txt"), false);
         activity.note_edit(&dir.join("sub.txt"), true);
         activity.note_edit(&dir.join("both.txt"), false);
         activity.note_edit(&dir.join("both.txt"), true);
-        activity.note_command();
-        activity.note_provider();
         let files = ["own.txt", "sub.txt", "both.txt", "other.txt"];
         let report = report(
             &workspace(&dir, &[]),
@@ -536,6 +558,64 @@ mod tests {
         );
         assert_eq!(report.changes[0].source, Source::Unknown);
         assert!(report.changes[0].possible.is_empty());
+    }
+
+    #[test]
+    fn an_edit_alone_is_an_edit() {
+        let (_guard, dir) = folder();
+        let activity = TurnActivity::default();
+        activity.note_edit(&dir.join("a.txt"), false);
+        let report = report(
+            &workspace(&dir, &[]),
+            &activity,
+            vec![change(dir.join("a.txt"), None, Some("x"))],
+        );
+        assert_eq!(report.changes[0].source, Source::Edit);
+        assert!(report.changes[0].possible.is_empty());
+    }
+
+    #[test]
+    fn an_edit_followed_by_a_command_is_unknown() {
+        let (_guard, dir) = folder();
+        let activity = TurnActivity::default();
+        activity.note_edit(&dir.join("a.txt"), false);
+        activity.note_edit(&dir.join("sub.txt"), true);
+        activity.note_command();
+        let report = report(
+            &workspace(&dir, &[]),
+            &activity,
+            vec![
+                change(dir.join("a.txt"), None, Some("x")),
+                change(dir.join("sub.txt"), Some("y"), None),
+            ],
+        );
+        for change in &report.changes {
+            assert_eq!(change.source, Source::Unknown, "{change:?}");
+            assert_eq!(change.possible, ["command"]);
+        }
+        // An edit made after the command is the file's last writer again.
+        activity.note_edit(&dir.join("a.txt"), false);
+        let report = self::report(
+            &workspace(&dir, &[]),
+            &activity,
+            vec![change(dir.join("a.txt"), None, Some("x"))],
+        );
+        assert_eq!(report.changes[0].source, Source::Edit);
+    }
+
+    #[test]
+    fn an_edit_followed_by_an_mcp_tool_names_it_as_possible() {
+        let (_guard, dir) = folder();
+        let activity = TurnActivity::default();
+        activity.note_edit(&dir.join("a.txt"), false);
+        activity.note_provider();
+        let report = report(
+            &workspace(&dir, &[]),
+            &activity,
+            vec![change(dir.join("a.txt"), Some("w"), Some("x"))],
+        );
+        assert_eq!(report.changes[0].source, Source::Unknown);
+        assert_eq!(report.changes[0].possible, ["mcp"]);
     }
 
     #[test]
