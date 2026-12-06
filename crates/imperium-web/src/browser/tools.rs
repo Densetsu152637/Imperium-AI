@@ -25,6 +25,13 @@ use crate::Web;
 use crate::tabs::one_line;
 use crate::tools::{Downloads, host_allowed, may_follow_to};
 
+/// Said after a call whose browser the service ended on purpose.
+const RESTARTED_NOTICE: &str = "the browser was restarted (its settings changed or its session ended): the next \
+     browser tool starts a new one, and the open pages are gone";
+/// Said after a call whose browser lost the means to refuse downloads.
+const PROTECTION_LOST_NOTICE: &str = "the browser's download protection failed, so the browser was closed: the next \
+     browser tool starts a new one, and the open pages are gone";
+
 pub(crate) const BROWSER_TOOLS: [&str; 8] = [
     "browser_open",
     "browser_read",
@@ -304,13 +311,14 @@ impl BrowserTools {
         if browser.refusal_lost() {
             let retired = browser.retired();
             *guard = None;
-            notices.push(if retired {
-                "the browser was restarted (its settings changed or its session ended): the next                  browser tool starts a new one, and the open pages are gone"
-                    .to_string()
-            } else {
-                "the browser's download protection failed, so the browser was closed: the next                  browser tool starts a new one, and the open pages are gone"
-                    .to_string()
-            });
+            notices.push(
+                if retired {
+                    RESTARTED_NOTICE
+                } else {
+                    PROTECTION_LOST_NOTICE
+                }
+                .to_string(),
+            );
         }
         match (result, notices.is_empty()) {
             (result, true) => result,
@@ -604,4 +612,21 @@ fn browser_specs(downloads: bool) -> Vec<ToolSpec> {
         ));
     }
     specs
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+
+    #[test]
+    fn the_notices_read_as_single_spaced_lines() {
+        for notice in [RESTARTED_NOTICE, PROTECTION_LOST_NOTICE] {
+            assert!(!notice.contains("  "), "{notice}");
+            assert!(!notice.contains('\n'), "{notice}");
+            assert!(
+                notice.contains("the next browser tool starts a new one"),
+                "{notice}"
+            );
+        }
+    }
 }

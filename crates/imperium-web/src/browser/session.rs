@@ -133,6 +133,7 @@ impl Browser {
                 .as_str()
                 .is_some_and(|frame| targets.contains(&frame))
         });
+        self.conn.forget_attached(&self.session);
         if self.conn.closed() {
             return;
         }
@@ -527,6 +528,7 @@ impl Browser {
                 .await;
         }
         self.call_within(limit, "Page.enable", json!({})).await?;
+        self.conn.watch(&self.session);
         // Frames in other processes (cross-site iframes) attach to this session and are named
         // by it, so a download of one is known to be this session's.
         if let Err(error) = self
@@ -685,6 +687,12 @@ impl Browser {
             else {
                 continue;
             };
+            // Let go of at the end of this turn, or if the call is given up on half way.
+            let _transient = TransientSession {
+                conn: Arc::clone(&self.conn),
+                session: session.to_string(),
+            };
+            self.conn.watch(session);
             let _ = self
                 .conn
                 .call(
@@ -707,12 +715,6 @@ impl Browser {
                 frame_ids(&tree["frameTree"], &mut frames);
             }
             frames.extend(self.conn.attached_under(session));
-            self.conn.forget_attached(session);
-            self.conn.fire(
-                None,
-                "Target.detachFromTarget",
-                json!({"sessionId": session}),
-            );
         }
         frames
     }
@@ -922,6 +924,24 @@ impl Browser {
                 .await?;
         }
         Ok(())
+    }
+}
+
+/// A debugger session made for a moment: detached, and what attached under it forgotten, when
+/// this is dropped, a call that is given up on half way included.
+struct TransientSession {
+    conn: Arc<Conn>,
+    session: String,
+}
+
+impl Drop for TransientSession {
+    fn drop(&mut self) {
+        self.conn.forget_attached(&self.session);
+        self.conn.fire(
+            None,
+            "Target.detachFromTarget",
+            json!({"sessionId": self.session}),
+        );
     }
 }
 

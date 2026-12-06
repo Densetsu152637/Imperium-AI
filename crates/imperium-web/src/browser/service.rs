@@ -63,6 +63,10 @@ pub struct BrowserConfig {
     pub bounds: Bounds,
     /// How a process is started; the seam where a resource cap unit takes over.
     pub launcher: Arc<dyn Launcher>,
+    /// Whether an older browser still holds the profile that used to live straight under
+    /// `root`. Only tests change it.
+    #[doc(hidden)]
+    pub legacy_in_use: fn(&Path) -> bool,
 }
 
 impl BrowserConfig {
@@ -74,6 +78,7 @@ impl BrowserConfig {
             headless,
             bounds: Bounds::default(),
             launcher: Arc::new(DirectLauncher),
+            legacy_in_use,
         }
     }
 }
@@ -179,7 +184,7 @@ impl BrowserService {
     /// A service with nothing running yet. Inside a Tokio runtime it also closes the contexts
     /// of sessions idle for [`Bounds::idle_close`].
     pub fn new(config: BrowserConfig) -> Arc<Self> {
-        migrate_legacy_profile(&config.root);
+        migrate_legacy_profile(&config.root, config.legacy_in_use);
         let inner = Arc::new(Inner {
             settings: Mutex::new(Settings {
                 program: config.program.clone(),
@@ -340,17 +345,29 @@ impl BrowserService {
             }
         }
         let own = HostKey::Session(session_id.to_string());
+        // The processes that serve this session now: only those end, however long the wait
+        // for the placing lock takes. A process started for the session after this call (it
+        // was resumed or unarchived) is not this call's to end.
+        let mine: Vec<Arc<ProcessHost>> = locked(&self.inner.hosts)
+            .iter()
+            .filter(|entry| entry.key == own)
+            .map(|entry| Arc::clone(&entry.host))
+            .collect();
         let _placing = self.inner.launching.lock().await;
         let removed: Vec<Entry> = {
             let mut hosts = locked(&self.inner.hosts);
             let (gone, kept) = std::mem::take(&mut *hosts)
                 .into_iter()
-                .partition(|entry| entry.key == own);
+                .partition(|entry| mine.iter().any(|host| Arc::ptr_eq(host, &entry.host)));
             *hosts = kept;
             gone
         };
         end_entries(removed).await;
-        if delete_profile && valid_session_id(session_id) {
+        // And its folder goes only if no process of the profile runs now.
+        let in_use = locked(&self.inner.hosts)
+            .iter()
+            .any(|entry| entry.key == own);
+        if delete_profile && !in_use && valid_session_id(session_id) {
             remove_folder(self.inner.profile_dir(&own)).await;
         }
     }
@@ -405,8 +422,21 @@ fn valid_session_id(id: &str) -> bool {
 /// Before the service, the one profile lived straight under `root`. If it is there and the
 /// shared profile is not, everything in `root` that is not another profile moves into
 /// `root/shared`, so the sign-ins it holds are kept.
-fn migrate_legacy_profile(root: &Path) {
-    migrate_with(root, &|from, to| std::fs::rename(from, to), &legacy_in_use);
+fn migrate_legacy_profile(root: &Path, in_use: fn(&Path) -> bool) -> Migration {
+    migrate_with(root, &|from, to| std::fs::rename(from, to), &in_use)
+}
+
+/// How a try at the move went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Migration {
+    /// No profile straight under the folder, or the shared one is already there.
+    NotNeeded,
+    /// The profile moved into `shared`.
+    Done,
+    /// An older browser still holds the profile; it moves on a later start.
+    InUse,
+    /// It stopped half way; the next try carries on.
+    Failed,
 }
 
 /// The move, with how an entry is moved and whether the legacy browser is running chosen by the
@@ -417,17 +447,20 @@ fn migrate_with(
     root: &Path,
     mover: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
     in_use: &dyn Fn(&Path) -> bool,
-) {
+) -> Migration {
     let shared = root.join("shared");
     let staging = root.join("shared.migrating");
     let resuming = staging.exists();
     let legacy = root.join("Local State").exists() || root.join("Default").exists();
-    if shared.exists() || !(resuming || legacy) || in_use(root) {
-        return;
+    if shared.exists() || !(resuming || legacy) {
+        return Migration::NotNeeded;
+    }
+    if in_use(root) {
+        return Migration::InUse;
     }
     if let Err(error) = std::fs::create_dir_all(&staging) {
         tracing::warn!(%error, "could not make the folder the shared browser profile moves into");
-        return;
+        return Migration::Failed;
     }
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let name = entry.file_name();
@@ -437,12 +470,14 @@ fn migrate_with(
         }
         if let Err(error) = mover(&entry.path(), &staging.join(&name)) {
             tracing::warn!(%error, file = %text, "could not move a file into the shared browser profile");
-            return;
+            return Migration::Failed;
         }
     }
     if let Err(error) = std::fs::rename(&staging, &shared) {
         tracing::warn!(%error, "could not finish moving the shared browser profile");
+        return Migration::Failed;
     }
+    Migration::Done
 }
 
 /// Whether a browser still holds the profile straight under `root`: on Windows its `lockfile`
@@ -468,15 +503,20 @@ fn legacy_in_use(root: &Path) -> bool {
     else {
         return true;
     };
-    if cfg!(target_os = "linux") {
-        Path::new("/proc").join(pid.to_string()).exists()
-    } else {
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(true)
+    if !crate::launch::process_alive(pid) {
+        return false;
     }
+    // A process with that id runs. Where it can be told, one that is not a browser means the
+    // lock is a stale one whose id was reused; otherwise the lock stands.
+    if cfg!(target_os = "linux")
+        && let Ok(name) = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+    {
+        let name = name.trim().to_ascii_lowercase();
+        return ["chrome", "chromium", "msedge", "edge"]
+            .iter()
+            .any(|browser| name.contains(browser));
+    }
+    true
 }
 
 impl Inner {
@@ -587,6 +627,27 @@ impl Inner {
             }
             _ => HostKey::Shared,
         };
+        // The profile that older versions kept straight under the folder is moved before a
+        // shared one starts, and never replaced by a fresh one: sign-ins would be lost.
+        if key == HostKey::Shared {
+            match migrate_legacy_profile(&self.config.root, self.config.legacy_in_use) {
+                Migration::InUse => {
+                    return Err(
+                        "an older browser still holds the saved browser profile; close it \
+                                and try again"
+                            .into(),
+                    );
+                }
+                Migration::Failed => {
+                    return Err(
+                        "the saved browser profile could not be moved into place; see \
+                                the daemon's log, and try again"
+                            .into(),
+                    );
+                }
+                Migration::Done | Migration::NotNeeded => {}
+            }
+        }
         let dir = self.profile_dir(&key);
         let settings = locked(&self.settings).clone();
         let host = ProcessHost::start(
@@ -1071,7 +1132,7 @@ mod tests {
         std::fs::write(path.join("Local State"), "s").unwrap();
         std::fs::create_dir_all(path.join("sessions").join("one")).unwrap();
         std::fs::create_dir_all(path.join("off-1")).unwrap();
-        migrate_legacy_profile(path);
+        migrate_legacy_profile(path, |_| false);
         assert_eq!(
             std::fs::read_to_string(path.join("shared").join("Default").join("Cookies")).unwrap(),
             "c"
@@ -1083,11 +1144,11 @@ mod tests {
         assert!(path.join("sessions").join("one").is_dir() && path.join("off-1").is_dir());
         // Once the shared profile exists nothing moves again.
         std::fs::write(path.join("Local State"), "new").unwrap();
-        migrate_legacy_profile(path);
+        migrate_legacy_profile(path, |_| false);
         assert!(path.join("Local State").is_file());
         // A folder that never held a profile gets none made.
         let empty = tempfile::tempdir().unwrap();
-        migrate_legacy_profile(empty.path());
+        migrate_legacy_profile(empty.path(), |_| false);
         assert!(!empty.path().join("shared").exists());
     }
 
@@ -1309,6 +1370,97 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("refused it") && line.contains("/file.bin")),
             "{notices:?}"
+        );
+    }
+
+    /// A config whose program is no browser and whose legacy profile check answers `in_use`.
+    fn legacy_service(root: &Path, in_use: fn(&Path) -> bool) -> Arc<BrowserService> {
+        let mut config = BrowserConfig::new(
+            PathBuf::from("imperium-no-such-browser"),
+            root.to_path_buf(),
+            true,
+        );
+        config.legacy_in_use = in_use;
+        BrowserService::new(config)
+    }
+
+    #[tokio::test]
+    async fn a_shared_browser_is_never_started_over_a_profile_that_has_not_moved() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("Default")).unwrap();
+        std::fs::write(root.path().join("Local State"), "s").unwrap();
+        let held = legacy_service(root.path(), |_| true);
+        for mode in [ProfileMode::Shared, ProfileMode::Off] {
+            let error = held.open(mode, "s").await.unwrap_err();
+            assert!(error.contains("older browser still holds"), "{error}");
+        }
+        assert!(
+            !root.path().join("shared").exists(),
+            "a fresh profile was made over the old one"
+        );
+        assert!(root.path().join("Local State").is_file());
+        // Once the old browser is gone the profile moves, and the start goes on (to fail here
+        // only because the program is no browser).
+        let free = legacy_service(root.path(), |_| false);
+        let error = free.open(ProfileMode::Shared, "s").await.unwrap_err();
+        assert!(error.contains("could not start"), "{error}");
+        assert!(root.path().join("shared").join("Local State").is_file());
+    }
+
+    #[tokio::test]
+    async fn ending_a_session_ends_only_the_process_it_had_and_never_one_started_after() {
+        use crate::browser::host::FirstPage;
+        use crate::browser::testing::{Reply, answering, mock_pipe};
+        use serde_json::json;
+        let mock = |dir: &Path| {
+            let (pipe, _) = mock_pipe(false, |command| match command["method"].as_str() {
+                Some("Target.getTargets") => Reply::Answer(json!({"targetInfos": []})),
+                _ => answering(command),
+            });
+            let conn = crate::browser::conn::Conn::new(pipe, dir.join("log"));
+            let first = FirstPage {
+                id: "T0".into(),
+                context: "C".into(),
+            };
+            Arc::new(ProcessHost::assemble(conn, None, first, dir))
+        };
+        let root = tempfile::tempdir().unwrap();
+        let service = service(PathBuf::from("chrome"), root.path(), Bounds::default());
+        let folder = root.path().join("sessions").join("x");
+        std::fs::create_dir_all(&folder).unwrap();
+        let old = mock(&folder);
+        locked(&service.inner.hosts).push(Entry {
+            key: HostKey::Session("x".into()),
+            host: Arc::clone(&old),
+            generation: 0,
+        });
+        // The placing lock is held, so the session's end waits; meanwhile the session is
+        // resumed and a process of its own is started for it.
+        let placing = service.inner.launching.lock().await;
+        let ending = {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move { service.end_session("x", true).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let new = mock(&folder);
+        locked(&service.inner.hosts).push(Entry {
+            key: HostKey::Session("x".into()),
+            host: Arc::clone(&new),
+            generation: 0,
+        });
+        drop(placing);
+        ending.await.unwrap();
+        let hosts = locked(&service.inner.hosts);
+        assert_eq!(hosts.len(), 1);
+        assert!(
+            Arc::ptr_eq(&hosts[0].host, &new),
+            "the new process was ended"
+        );
+        assert!(old.conn.retired(), "the old process was not ended");
+        assert!(!new.conn.retired());
+        assert!(
+            folder.is_dir(),
+            "the folder of a running process was removed"
         );
     }
 }

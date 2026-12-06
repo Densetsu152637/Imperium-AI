@@ -52,12 +52,13 @@ struct Shared {
     /// The frames of other processes (cross-site iframes) that attached to each tab's debugger
     /// session, by that session: `Target.setAutoAttach` reports them, and a frame's id is its
     /// target's id.
-    attached: Mutex<HashMap<String, Vec<String>>>,
+    attached: Mutex<Vec<(String, Vec<String>)>>,
 }
 
-/// Frames remembered per tab session, and tab sessions remembered.
+/// Frames remembered per tab session, and tab sessions watched; the oldest session makes room
+/// for a new one.
 const ATTACHED_PER_SESSION: usize = 64;
-const ATTACHED_SESSIONS: usize = 256;
+pub(crate) const ATTACHED_SESSIONS: usize = 256;
 
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -110,17 +111,32 @@ impl Conn {
         self.shared.retired.load(Ordering::SeqCst)
     }
 
+    /// Starts remembering the frames that attach under a tab's session. The oldest session
+    /// watched is forgotten if there is no room.
+    pub(crate) fn watch(&self, session: &str) {
+        let mut attached = locked(&self.shared.attached);
+        if attached.iter().any(|(known, _)| known == session) {
+            return;
+        }
+        if attached.len() >= ATTACHED_SESSIONS {
+            attached.remove(0);
+        }
+        attached.push((session.to_string(), Vec::new()));
+    }
+
     /// The ids of the frames of other processes attached under a tab's session.
     pub(crate) fn attached_under(&self, session: &str) -> Vec<String> {
         locked(&self.shared.attached)
-            .get(session)
-            .cloned()
+            .iter()
+            .find(|(known, _)| known == session)
+            .map(|(_, frames)| frames.clone())
             .unwrap_or_default()
     }
 
-    /// Forgets what attached under a tab's session, which has ended.
+    /// Forgets what attached under a tab's session, which has ended; frames that attach later
+    /// under it are ignored.
     pub(crate) fn forget_attached(&self, session: &str) {
-        locked(&self.shared.attached).remove(session);
+        locked(&self.shared.attached).retain(|(known, _)| known != session);
     }
 
     /// Whether the browser closed the pipe.
@@ -271,12 +287,21 @@ async fn read_loop(mut pipe: Pipe, shared: Arc<Shared>, mut stopped: oneshot::Re
                 value["sessionId"].as_str(),
                 value["params"]["targetInfo"]["targetId"].as_str(),
             ) {
+                // Only for a session still watched: a late event of an ended one is ignored.
                 let mut attached = locked(&shared.attached);
-                if attached.len() < ATTACHED_SESSIONS || attached.contains_key(parent) {
-                    let frames = attached.entry(parent.to_string()).or_default();
-                    if frames.len() < ATTACHED_PER_SESSION {
-                        frames.push(target.to_string());
-                    }
+                if let Some((_, frames)) = attached.iter_mut().find(|(known, _)| known == parent)
+                    && frames.len() < ATTACHED_PER_SESSION
+                {
+                    frames.push(target.to_string());
+                }
+            }
+        } else if value["method"] == "Target.detachedFromTarget" {
+            let gone = value["params"]["sessionId"].as_str().unwrap_or_default();
+            let mut attached = locked(&shared.attached);
+            attached.retain(|(known, _)| known != gone);
+            if let Some(target) = value["params"]["targetId"].as_str() {
+                for (_, frames) in attached.iter_mut() {
+                    frames.retain(|frame| frame != target);
                 }
             }
         } else if value["method"] == "Browser.downloadWillBegin" {
@@ -291,5 +316,103 @@ async fn read_loop(mut pipe: Pipe, shared: Arc<Shared>, mut stopped: oneshot::Re
     let waiting: Vec<Waiter> = locked(&shared.pending).drain().map(|(_, w)| w).collect();
     for waiter in waiting {
         let _ = waiter.reply.send(Err("the browser closed".into()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cdp::Pipe;
+
+    fn attached_event(parent: &str, target: &str) -> Vec<u8> {
+        json!({"method": "Target.attachedToTarget", "sessionId": parent,
+               "params": {"targetInfo": {"targetId": target}}})
+        .to_string()
+        .into_bytes()
+    }
+
+    /// Waits until `condition` holds, for at most 10 s.
+    async fn until(condition: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if condition() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the connection did not get there");
+    }
+
+    #[tokio::test]
+    async fn frames_attach_only_under_a_session_that_is_watched_and_stay_until_it_is_forgotten() {
+        let (pipe, remote) = Pipe::pair();
+        let conn = Conn::new(pipe, PathBuf::from("log"));
+        // Not watched yet: ignored.
+        remote
+            .replies
+            .send(attached_event("S1", "F0"))
+            .await
+            .unwrap();
+        conn.watch("S1");
+        remote
+            .replies
+            .send(attached_event("S1", "F1"))
+            .await
+            .unwrap();
+        until(|| conn.attached_under("S1") == ["F1"]).await;
+        // A late event of a session that has ended is ignored, not remembered.
+        conn.forget_attached("S1");
+        remote
+            .replies
+            .send(attached_event("S1", "F2"))
+            .await
+            .unwrap();
+        remote
+            .replies
+            .send(attached_event("S2", "F3"))
+            .await
+            .unwrap();
+        conn.watch("S2");
+        remote
+            .replies
+            .send(attached_event("S2", "F4"))
+            .await
+            .unwrap();
+        until(|| conn.attached_under("S2") == ["F4"]).await;
+        assert!(conn.attached_under("S1").is_empty());
+        // The browser saying a session detached forgets it too.
+        let detached =
+            json!({"method": "Target.detachedFromTarget", "params": {"sessionId": "S2"}});
+        remote
+            .replies
+            .send(detached.to_string().into_bytes())
+            .await
+            .unwrap();
+        until(|| conn.attached_under("S2").is_empty()).await;
+    }
+
+    #[tokio::test]
+    async fn the_oldest_session_makes_room_so_later_ones_are_still_known() {
+        let (pipe, remote) = Pipe::pair();
+        let conn = Conn::new(pipe, PathBuf::from("log"));
+        // More sessions than are remembered, each one opened and left behind.
+        for n in 0..ATTACHED_SESSIONS * 2 {
+            conn.watch(&format!("S{n}"));
+        }
+        let last = format!("S{}", ATTACHED_SESSIONS * 2 - 1);
+        remote
+            .replies
+            .send(attached_event(&last, "FRAME"))
+            .await
+            .unwrap();
+        until(|| conn.attached_under(&last) == ["FRAME"]).await;
+        // The first ones were let go to make room; the last is not refused.
+        assert!(locked(&conn.shared.attached).len() <= ATTACHED_SESSIONS);
+        conn.watch("S0");
+        remote
+            .replies
+            .send(attached_event("S0", "AGAIN"))
+            .await
+            .unwrap();
+        until(|| conn.attached_under("S0") == ["AGAIN"]).await;
     }
 }

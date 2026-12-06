@@ -25,6 +25,12 @@ use crate::cdp::Pipe;
 
 pub(crate) use platform::Process;
 
+/// Whether a process with this id runs: a signal of 0 (it is sent to nobody) says so on Unix. On
+/// Windows no lock file names a process, so this is never asked and answers false.
+pub(crate) fn process_alive(pid: u32) -> bool {
+    platform::alive(pid)
+}
+
 /// Starts `program` with `args` (which name `--remote-debugging-pipe`), its output going to
 /// `log`, and returns the process and the daemon's ends of its debugging pipe.
 pub(crate) fn spawn(
@@ -51,6 +57,15 @@ mod platform {
     use std::os::fd::{AsRawFd, OwnedFd, RawFd};
     use std::path::Path;
     use std::process::Stdio;
+
+    pub(super) fn alive(pid: u32) -> bool {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: signal 0 only checks that the process exists and may be signalled.
+        let result = unsafe { libc::kill(pid, 0) };
+        result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
 
     /// The browser's process, the leader of a process group of its own that its helper
     /// processes share; dropping it kills the group.
@@ -194,6 +209,10 @@ mod platform {
         STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
         UpdateProcThreadAttribute, WaitForSingleObject,
     };
+
+    pub(super) fn alive(_pid: u32) -> bool {
+        false
+    }
 
     /// The browser's process, in a job that ends every process in it when it is closed;
     /// dropping this ends them.
