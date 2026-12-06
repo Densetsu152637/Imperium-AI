@@ -36,9 +36,10 @@ export function projectRoot(roots: FileRoot[]): number | null {
 }
 
 /**
- * Reads and parses the project layout file of the session `sessionId`. The read asks for one byte
- * more than the preset limit, so a longer file shows as one that continues and is refused without
- * being parsed.
+ * Reads and parses the project layout file of the session `sessionId`. The read asks for enough
+ * bytes to hold the preset limit in any encoding (four bytes a character, plus a few), so the
+ * character limit decides for non-ASCII files too. A longer file shows as one that continues, or
+ * holds more characters than the limit, and is refused without being parsed.
  */
 export async function readProjectLayout(caller: FileCaller, sessionId: string): Promise<ProjectLayoutRead> {
   let file: FileContent;
@@ -46,7 +47,7 @@ export async function readProjectLayout(caller: FileCaller, sessionId: string): 
     const { roots } = await caller.call<FilesRootsResult>("files.roots", { session_id: sessionId });
     const root = projectRoot(roots);
     if (root === null) return { kind: "none" };
-    const params: FilesReadParams = { session_id: sessionId, root, path: PROJECT_LAYOUT_PATH, length: PRESET_MAX_CHARS + 1 };
+    const params: FilesReadParams = { session_id: sessionId, root, path: PROJECT_LAYOUT_PATH, length: 4 * PRESET_MAX_CHARS + 4 };
     file = await caller.call<FileContent>("files.read", params);
   } catch {
     // No such file (the usual case), a folder in its place, or a daemon that predates files.*.

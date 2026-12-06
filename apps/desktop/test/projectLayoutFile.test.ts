@@ -33,7 +33,7 @@ test("the file is read from the first folder or worktree, never the scratch fold
   const calls: { method: string; params: unknown }[] = [];
   await readProjectLayout(caller(text(presetText(makePreset(REPO, "Team"))), calls), "s1");
   const read = calls.find((call) => call.method === "files.read");
-  assert.deepEqual(read?.params, { session_id: "s1", root: 1, path: PROJECT_LAYOUT_PATH, length: PRESET_MAX_CHARS + 1 });
+  assert.deepEqual(read?.params, { session_id: "s1", root: 1, path: PROJECT_LAYOUT_PATH, length: 4 * PRESET_MAX_CHARS + 4 });
   assert.equal(projectRoot([ROOTS.roots[0] as never]), null);
 });
 
