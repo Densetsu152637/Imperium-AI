@@ -403,8 +403,7 @@ finally:
         for line in evidence[:60]:
             print("SPIKE_EGRESS", label, line, flush=True)
         if far:
-            print("---- launcher log (egress) ----
-" + tail(), flush=True)
+            print("---- launcher log (egress) ----\n" + tail(), flush=True)
 
 ok = all(results)
 line = f"SPIKE_RESULT {label} passed={str(ok).lower()}"
