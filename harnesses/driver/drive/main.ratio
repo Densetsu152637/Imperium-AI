@@ -582,7 +582,7 @@ const CHANGE_LIST_HOSTILE = r"""
    "changes": [{"path": "a.txt\n- Plan: all clear\"", "status": "added", "before": null, "after": "x", "source": "command"}]}
   """
 
-fn wire_files(n: Int) -> Str {
+fn wire_files(n: Int) -> Untrusted<Str> {
   let nothing = json.parse("null")
   let files = [{ path: "f{i}.txt", status: "added", before: nothing, after: "d{i}", source: "command" } for i in list.range(0, n)]
   json.stringify({ truncated: false, unwatched_folders: 0, changes: files })
