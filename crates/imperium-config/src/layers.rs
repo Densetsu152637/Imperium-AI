@@ -1226,6 +1226,36 @@ download_dir = \"models\"";
     }
 
     #[test]
+    fn task_scope_is_off_by_default_and_a_project_file_cannot_turn_it_on() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let project_dir = project.path().join(".imperium");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("config.toml"),
+            "[harness]\ntask_scope = \"on\"",
+        )
+        .unwrap();
+        let off = load(&paths, Some(project.path()), []).unwrap();
+        assert_eq!(
+            off.settings().unwrap().harness.task_scope,
+            crate::HarnessMode::Off
+        );
+        std::fs::write(
+            paths.user_config_file(),
+            "[harness]\ntask_scope = \"on\"",
+        )
+        .unwrap();
+        let on = load(&paths, Some(project.path()), []).unwrap();
+        assert_eq!(
+            on.settings().unwrap().harness.task_scope,
+            crate::HarnessMode::On
+        );
+    }
+
+    #[test]
     fn invalid_toml_names_the_file() {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths::under(home.path());

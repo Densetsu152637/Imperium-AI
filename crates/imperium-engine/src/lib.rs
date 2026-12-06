@@ -31,6 +31,11 @@ mod read_gate;
 mod replay;
 mod review;
 mod sampling_summary;
+#[allow(
+    dead_code,
+    reason = "the agent's tagging hooks use it once they are wired in"
+)]
+mod scope;
 mod session;
 mod spill;
 mod status;

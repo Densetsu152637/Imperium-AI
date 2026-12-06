@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 
 use imperium_api::ChatMessage;
-use imperium_protocol::session::{Plan, PlanStep};
+use imperium_protocol::session::{Plan, PlanStep, StepStatus};
 use serde::Deserialize;
 
 use crate::agent::effective_call;
@@ -203,6 +203,154 @@ pub(crate) fn latest_plan(messages: &[ChatMessage]) -> Option<Plan> {
         }
     }
     None
+}
+
+/// The engine-side identity of a plan step. The wire type has no id, so ids live beside the
+/// plan, never in it. Never reused within a session.
+pub(crate) type StepId = u32;
+
+/// One step as the id table knows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    dead_code,
+    reason = "read by the scope bookkeeping once the agent wires it in"
+)]
+pub(crate) struct IdStep {
+    pub(crate) id: StepId,
+    pub(crate) title: String,
+    pub(crate) status: StepStatus,
+    /// The steps that must finish first, by id.
+    pub(crate) depends_on: Vec<StepId>,
+}
+
+/// Ids for the steps of the current plan, kept in step with `update_plan`.
+///
+/// A step takes the id of the previous plan's step with the same exact title (duplicate titles
+/// pair in order), else a fresh id, so a retitled step is a new step. A `depends_on` title
+/// resolves to the id of the first step of the same plan with that exact title.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(
+    dead_code,
+    reason = "read by the scope bookkeeping once the agent wires it in"
+)]
+pub(crate) struct PlanIds {
+    next: StepId,
+    steps: Vec<IdStep>,
+}
+
+/// What ingesting a plan found that the agent should be told.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(
+    dead_code,
+    reason = "read by the scope bookkeeping once the agent wires it in"
+)]
+pub(crate) struct Ingested {
+    /// `(step title, depends_on title)` pairs whose dependency matched no step; dropped.
+    pub(crate) dropped: Vec<(String, String)>,
+}
+
+#[allow(
+    dead_code,
+    reason = "read by the scope bookkeeping once the agent wires it in"
+)]
+impl PlanIds {
+    /// The ids of the steps of the newest plan, in plan order.
+    pub(crate) fn steps(&self) -> &[IdStep] {
+        &self.steps
+    }
+
+    /// The id of the step with exactly this title, if the plan has one.
+    pub(crate) fn id_of(&self, title: &str) -> Option<StepId> {
+        self.steps
+            .iter()
+            .find(|step| step.title == title)
+            .map(|step| step.id)
+    }
+
+    /// The step with this id.
+    pub(crate) fn step(&self, id: StepId) -> Option<&IdStep> {
+        self.steps.iter().find(|step| step.id == id)
+    }
+
+    /// The largest id ever given (0 when none): ids are allocated above it.
+    pub(crate) fn max_id(&self) -> StepId {
+        self.next
+    }
+
+    /// Takes a new plan: ids follow titles, new titles get fresh ids.
+    pub(crate) fn ingest(&mut self, plan: &Plan) -> Ingested {
+        let mut claimed = vec![false; self.steps.len()];
+        let mut steps: Vec<IdStep> = Vec::with_capacity(plan.steps.len());
+        for step in &plan.steps {
+            let previous = self
+                .steps
+                .iter()
+                .enumerate()
+                .find(|(at, old)| !claimed[*at] && old.title == step.title);
+            let id = match previous {
+                Some((at, old)) => {
+                    claimed[at] = true;
+                    old.id
+                }
+                None => {
+                    self.next += 1;
+                    self.next
+                }
+            };
+            steps.push(IdStep {
+                id,
+                title: step.title.clone(),
+                status: step.status,
+                depends_on: Vec::new(),
+            });
+        }
+        let mut dropped = Vec::new();
+        for (at, step) in plan.steps.iter().enumerate() {
+            for title in &step.depends_on {
+                match steps.iter().find(|other| &other.title == title) {
+                    Some(found) => {
+                        let id = found.id;
+                        steps[at].depends_on.push(id);
+                    }
+                    None => dropped.push((step.title.clone(), title.clone())),
+                }
+            }
+        }
+        self.steps = steps;
+        Ingested { dropped }
+    }
+
+    /// The ids a restored conversation had: the surviving `update_plan` calls that succeeded
+    /// and the plan blocks a compaction carried, replayed oldest first. `floor` is the largest
+    /// step id known to have been used elsewhere; new ids start above it.
+    pub(crate) fn replay(messages: &[ChatMessage], floor: StepId) -> PlanIds {
+        let mut ids = PlanIds {
+            next: floor,
+            steps: Vec::new(),
+        };
+        for (index, message) in messages.iter().enumerate() {
+            match message {
+                ChatMessage::Assistant { tool_calls, .. } => {
+                    for call in tool_calls {
+                        let call = effective_call(call);
+                        if call.function.name == UPDATE_PLAN_TOOL
+                            && succeeded(&messages[index + 1..], &call.id)
+                            && let Ok(plan) = from_arguments(&call.function.arguments)
+                        {
+                            ids.ingest(&plan);
+                        }
+                    }
+                }
+                ChatMessage::User { content, .. } => {
+                    if let Some(plan) = plan_in(content) {
+                        ids.ingest(&plan);
+                    }
+                }
+                _ => {}
+            }
+        }
+        ids
+    }
 }
 
 /// `content` with its plan block replaced by `block`, put after a leading session-state block.
@@ -430,6 +578,142 @@ mod tests {
         ));
         messages.push(result("9", "plan updated: 0 of 1 steps done"));
         assert_eq!(latest_plan(&messages).unwrap().goal, "newer");
+    }
+
+    fn titled(titles: &[&str]) -> Plan {
+        Plan {
+            goal: "g".into(),
+            steps: titles
+                .iter()
+                .map(|t| step(t, StepStatus::Pending))
+                .collect(),
+            assumptions: Vec::new(),
+            open_questions: Vec::new(),
+        }
+    }
+
+    fn ids_of(ids: &PlanIds) -> Vec<(String, StepId)> {
+        ids.steps()
+            .iter()
+            .map(|step| (step.title.clone(), step.id))
+            .collect()
+    }
+
+    #[test]
+    fn a_retitled_step_is_a_new_step() {
+        let mut ids = PlanIds::default();
+        ids.ingest(&titled(&["a", "b"]));
+        let before = ids_of(&ids);
+        ids.ingest(&titled(&["a", "b renamed"]));
+        let after = ids_of(&ids);
+        assert_eq!(after[0], before[0]);
+        assert_eq!(after[1].0, "b renamed");
+        assert!(after[1].1 > before[1].1, "{before:?} {after:?}");
+        // The old id is not given again.
+        ids.ingest(&titled(&["a", "b"]));
+        assert!(ids.id_of("b").unwrap() > after[1].1);
+    }
+
+    #[test]
+    fn ids_follow_titles_through_a_reorder_and_an_insert() {
+        let mut ids = PlanIds::default();
+        ids.ingest(&titled(&["a", "b", "c"]));
+        let (a, b, c) = (
+            ids.id_of("a").unwrap(),
+            ids.id_of("b").unwrap(),
+            ids.id_of("c").unwrap(),
+        );
+        ids.ingest(&titled(&["c", "a", "b"]));
+        assert_eq!(
+            (ids.id_of("a"), ids.id_of("b"), ids.id_of("c")),
+            (Some(a), Some(b), Some(c))
+        );
+        ids.ingest(&titled(&["c", "new", "a", "b"]));
+        let new = ids.id_of("new").unwrap();
+        assert!(![a, b, c].contains(&new));
+        assert_eq!(
+            (ids.id_of("a"), ids.id_of("b"), ids.id_of("c")),
+            (Some(a), Some(b), Some(c))
+        );
+    }
+
+    #[test]
+    fn duplicate_titles_pair_in_order() {
+        let mut ids = PlanIds::default();
+        ids.ingest(&titled(&["x", "x", "y"]));
+        let first: Vec<StepId> = ids.steps().iter().map(|s| s.id).collect();
+        assert_eq!(first.len(), 3);
+        assert_ne!(first[0], first[1]);
+        ids.ingest(&titled(&["y", "x", "x"]));
+        let second: Vec<StepId> = ids.steps().iter().map(|s| s.id).collect();
+        assert_eq!(second, vec![first[2], first[0], first[1]]);
+        // One duplicate removed: the first keeps its id, the second is gone.
+        ids.ingest(&titled(&["x"]));
+        assert_eq!(ids.steps()[0].id, first[0]);
+    }
+
+    #[test]
+    fn depends_on_titles_resolve_to_ids_and_an_unmatched_one_is_dropped() {
+        let mut plan = titled(&["a", "b", "c"]);
+        plan.steps[2].depends_on = vec!["a".into(), "ghost".into(), "b".into()];
+        let mut ids = PlanIds::default();
+        let ingested = ids.ingest(&plan);
+        let c = ids.step(ids.id_of("c").unwrap()).unwrap();
+        assert_eq!(
+            c.depends_on,
+            vec![ids.id_of("a").unwrap(), ids.id_of("b").unwrap()]
+        );
+        assert_eq!(
+            ingested.dropped,
+            vec![("c".to_string(), "ghost".to_string())]
+        );
+        // After a reorder and an insert the dependency still points at the same steps.
+        plan.steps.insert(0, step("first", StepStatus::Pending));
+        let a = ids.id_of("a").unwrap();
+        ids.ingest(&plan);
+        assert_eq!(ids.step(ids.id_of("c").unwrap()).unwrap().depends_on[0], a);
+    }
+
+    #[test]
+    fn a_restore_replays_the_surviving_calls_and_carried_blocks() {
+        let messages = vec![
+            ChatMessage::user("go"),
+            call(
+                "1",
+                r#"{"goal":"g","steps":[{"title":"a","status":"in_progress"},{"title":"b","status":"pending"}]}"#,
+            ),
+            result("1", "plan updated: 0 of 2 steps done"),
+            // A failed call is not replayed.
+            call(
+                "2",
+                r#"{"goal":"g","steps":[{"title":"zzz","status":"pending"}]}"#,
+            ),
+            result("2", "error: refused"),
+        ];
+        let replayed = PlanIds::replay(&messages, 0);
+        assert_eq!(
+            replayed
+                .steps()
+                .iter()
+                .map(|s| s.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        assert_eq!(replayed.steps()[0].status, StepStatus::InProgress);
+        // Replaying twice gives the same ids; a floor keeps new ids above ids used elsewhere.
+        assert_eq!(PlanIds::replay(&messages, 0), replayed);
+        let floored = PlanIds::replay(&messages, 40);
+        assert!(floored.steps().iter().all(|s| s.id > 40));
+        // A carried block counts like a call.
+        let mut carried = compacted();
+        reattach(&mut carried, &mut HashMap::new(), Some(&plan()));
+        let from_block = PlanIds::replay(&carried, 0);
+        assert_eq!(from_block.steps().len(), 2);
+        assert!(
+            PlanIds::replay(&[ChatMessage::user("hi")], 0)
+                .steps()
+                .is_empty()
+        );
     }
 
     #[test]
