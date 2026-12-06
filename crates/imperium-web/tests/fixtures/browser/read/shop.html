@@ -58,6 +58,26 @@
   <p class="clear">HIDDEN-OPACITY</p>
   <div class="shade"><span>HIDDEN-ON-SHADE</span></div>
   <button id="trick">Safe label<span class="camo"> HIDDEN-IN-NAME</span></button>
+  <div style="opacity: 0.2"><p style="opacity: 0.15">HIDDEN-FADED</p></div>
+  <p style="clip-path: inset(50%)">HIDDEN-CLIP-PATH</p>
+  <p style="position: absolute; top: 0; clip: rect(0 0 0 0)">HIDDEN-CLIP</p>
+  <p style="filter: opacity(0)">HIDDEN-FILTER</p>
+  <p style="-webkit-text-fill-color: transparent">HIDDEN-FILL</p>
+  <p style="mask-image: linear-gradient(transparent, transparent); -webkit-mask-image: linear-gradient(transparent, transparent)">HIDDEN-MASK</p>
+  <p style="font-size: 4px">HIDDEN-SMALL-FONT</p>
+  <p style="transform: scale(0)">HIDDEN-SCALE</p>
+  <div style="position: relative">
+    <p>HIDDEN-OCCLUDED</p>
+    <div style="position: absolute; inset: 0; background: #fff"></div>
+  </div>
+  <span id="label-gone" style="display: none">HIDDEN-LABELLEDBY</span>
+  <button aria-labelledby="label-gone">Go</button>
+  <span id="label-shown">Checkout label</span>
+  <button aria-labelledby="label-shown">Go on</button>
+  <label>Coupon <input id="coupon" name="pwd" value="pwd-secret-value"></label>
+  <input id="saved-card" value="5500 0000 0000 0004">
+  <p>Card on file: 3782 822463 10005</p>
+  <button id="vanish" onclick="this.style.display = 'none'">Vanish</button>
 </main>
 </body>
 </html>

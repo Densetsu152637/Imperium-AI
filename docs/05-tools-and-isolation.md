@@ -235,23 +235,38 @@ tree, one element a line with its role, name, state and a `ref_N`, for the viewp
 the interactive elements only with `filter: "interactive"` and the whole page with
 `filter: "all"`; `depth` (1 to 40, default 15) limits nesting and `ref` reads inside one element.
 A ref keeps its number while the tab stays on the same document and goes stale when it navigates
-(the error says to read again). `browser_find` returns up to 20 elements whose role, name or value
+(the error says to read again); the document is told apart by the main frame's loader id, which
+each navigation gets anew (another site's process included), not by DOM node ids. `browser_find` returns up to 20 elements whose role, name or value
 contains the query (case, accents and spacing ignored), interactive ones first, each marked
 `match: substring`; when none does, it asks the session's own model, with no tools and a 20 s
-limit, to pick from the page's interactive elements and marks those `match: model` (every ref the
-model names is checked against what the page shows, and a reply that is not the one JSON object,
-a timeout or a refusal returns no matches with a note). `browser_get_text` returns the visible
+limit, to pick from the page's interactive elements and marks those `match: model` (a ref the
+model names counts only if it was among the refs it was shown and the page still shows that
+element; a reply that is not the one JSON object with only strings in its list, a timeout or a
+refusal returns no matches with a note). `browser_get_text` returns the visible
 text, from `main` or `article` where the page has one. Each returns at most 50,000 characters, with
 a note when cut.
 
 What is returned is what a person could see. Text that is not rendered, is `visibility:hidden`,
-`aria-hidden`, zero-sized, cut off by an `overflow: hidden` ancestor, off the page, transparent,
-at font size zero or coloured like its background (contrast below 1.1:1), is left out, and a
-control's name is rebuilt from its visible text only. The value of a credential field (a password,
-a one-time code, `cc-*` autocomplete, or a card number, CVC, IBAN or SSN by name or label) reads as
-`•••`. All of it comes back inside a `<page-content tab url nonce>` frame closed by a tag with the
-same random 96-bit nonce, with any `</page-content` in the page written as `<\/page-content`, then
-a line saying it is data, and the tab list. `browser_open`, `browser_read` and `browser_switch`
+`aria-hidden`, zero-sized (a `transform: scale(0)` included), cut off by an `overflow: hidden`
+ancestor, off the page, transparent, smaller than 6px, or coloured like its background (contrast
+below 1.1:1, measured with the text's fill colour faded by the opacity of everything around it)
+is left out. So is text in or under an element with a `clip-path`, `filter`, `mask-image` or
+`clip` other than none (these can hide text whatever its colours, so none is trusted, at the cost
+of leaving out some visible text that uses them), and text whose whole box an opaque element
+placed out of the flow (an opaque background, or a picture) covers when it is drawn later in the
+page's paint order. Occlusion is worked out from the layout snapshot's paint order rather than by
+hit-testing each text box with `DOM.getNodeForLocation`: that takes a round trip per text node
+(thousands on a long page) and only sees what is inside the viewport. A control's name is rebuilt
+from its visible text only, and so is a name taken from other elements (`aria-labelledby` or a
+`<label>`): a label kept out of sight adds nothing. The value of a credential field (a password, a
+one-time code, `cc-*` autocomplete, or by name or label a password, passcode, PIN, OTP, token,
+API key, card number, CVC, IBAN or SSN) reads as `•••`, and nothing inside it is read; any run of
+13 to 19 digits (single spaces or hyphens between them allowed) that passes the Luhn check reads
+as `•••` wherever it appears. All of it comes back inside a `<page-content tab url nonce>` frame
+closed by a tag with the same random 96-bit nonce, with any `</page-content` in the page written as
+`<\/page-content`, then a line saying it is data. The tab list (whose titles and URLs the pages
+chose) is inside the same frame; `browser_tabs` and `browser_close` frame it on its own. The URL
+and title come from the browser's layout snapshot, not from page script. `browser_open`, `browser_read` and `browser_switch`
 return the same framed text for now (they are aliases and will go). `browser_find`'s model comes
 from the host (`BrowserSetup::with_find_model`); without one it skips that step. Only the main
 frame's accessibility tree is read, and the layout test is a heuristic (a gradient or image

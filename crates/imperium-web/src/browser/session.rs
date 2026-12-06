@@ -815,29 +815,38 @@ impl Browser {
         self.active.to_string()
     }
 
-    /// The active page's URL and title.
-    pub(crate) async fn location(&mut self) -> Result<(String, String), String> {
-        let info = self
-            .evaluate("JSON.stringify([location.href, document.title])")
-            .await?;
-        let [url, title]: [String; 2] =
-            serde_json::from_str(info.as_str().unwrap_or("[\"\",\"\"]"))
-                .map_err(|error| error.to_string())?;
-        Ok((url, title))
+    /// Which document the active tab shows: its main frame's loader id, which the browser
+    /// gives each navigation (a new site's process included), and no page script can set.
+    async fn loader(&mut self) -> Result<String, String> {
+        let tree = self.call("Page.getFrameTree", json!({})).await?;
+        tree["frameTree"]["frame"]["loaderId"]
+            .as_str()
+            .filter(|loader| !loader.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| "the browser did not say which page the tab shows".to_string())
     }
 
-    /// The active page as the browser's accessibility tree and layout describe it.
+    /// The active page as the browser's accessibility tree and layout describe it. Its URL and
+    /// title come from the same layout snapshot (what the browser recorded, not what page script
+    /// says), and it is read again if the tab navigated while it was being read.
     async fn capture(&mut self) -> Result<Page, String> {
-        let tree = self.call("Accessibility.getFullAXTree", json!({})).await?;
-        let snapshot = self
-            .call(
-                "DOMSnapshot.captureSnapshot",
-                json!({"computedStyles": STYLES}),
-            )
-            .await?;
-        let metrics = self.call("Page.getLayoutMetrics", json!({})).await?;
-        let nodes = tree["nodes"].as_array().cloned().unwrap_or_default();
-        Page::build(&nodes, &snapshot, Viewport::from_metrics(&metrics))
+        for _ in 0..3 {
+            let before = self.loader().await?;
+            let tree = self.call("Accessibility.getFullAXTree", json!({})).await?;
+            let snapshot = self
+                .call(
+                    "DOMSnapshot.captureSnapshot",
+                    json!({"computedStyles": STYLES, "includePaintOrder": true}),
+                )
+                .await?;
+            let metrics = self.call("Page.getLayoutMetrics", json!({})).await?;
+            if self.loader().await? != before {
+                continue;
+            }
+            let nodes = tree["nodes"].as_array().cloned().unwrap_or_default();
+            return Page::build(&nodes, &snapshot, Viewport::from_metrics(&metrics), before);
+        }
+        Err("the page kept navigating while it was being read; read it again".into())
     }
 
     /// The refs the active tab has given out.
@@ -882,7 +891,7 @@ impl Browser {
         } else {
             tree.text
         };
-        self.reading(body, notes).await
+        Ok(self.reading(&page, body, notes))
     }
 
     /// `browser_get_text`: the active page's visible text.
@@ -894,7 +903,7 @@ impl Browser {
         } else {
             Vec::new()
         };
-        self.reading(text, notes).await
+        Ok(self.reading(&page, text, notes))
     }
 
     /// `browser_find`: nodes whose role, name or value contains `query`; failing that, the ones
@@ -916,9 +925,8 @@ impl Browser {
         let hits = page.find(query);
         if !hits.is_empty() {
             let body = page.lines(self.refs_mut(), &hits, "substring");
-            return self.reading(body, Vec::new()).await;
+            return Ok(self.reading(&page, body, Vec::new()));
         }
-        let (url, _) = self.location().await?;
         let tab = self.active_tab();
         let no_match = |why: &str| {
             vec![format!(
@@ -926,7 +934,7 @@ impl Browser {
             )]
         };
         let Some(model) = model else {
-            return self.reading(String::new(), no_match("")).await;
+            return Ok(self.reading(&page, String::new(), no_match("")));
         };
         // What the model is shown: every interactive element on the page, framed as data.
         let tree = page.tree(
@@ -938,50 +946,53 @@ impl Browser {
             },
         )?;
         if tree.lines == 0 {
-            return self.reading(String::new(), no_match("")).await;
+            return Ok(self.reading(&page, String::new(), no_match("")));
         }
-        let asked = find::request(query, &page_model::frame(&tab, &url, &tree.text));
+        let asked = find::request(query, &page_model::frame(&tab, &page.url, &tree.text));
         let reply = match tokio::time::timeout(limit, model.pick(asked)).await {
             Err(_) => {
-                return self
-                    .reading(String::new(), no_match(" (the model took too long)"))
-                    .await;
+                return Ok(self.reading(
+                    &page,
+                    String::new(),
+                    no_match(" (the model took too long)"),
+                ));
             }
             Ok(Err(error)) => {
                 let why = format!(
                     " (the model could not be asked: {})",
                     tabs::one_line(&error, 120)
                 );
-                return self.reading(String::new(), no_match(&why)).await;
+                return Ok(self.reading(&page, String::new(), no_match(&why)));
             }
             Ok(Ok(reply)) => reply,
         };
         let Some(named) = find::parse_reply(&reply) else {
-            return self
-                .reading(
-                    String::new(),
-                    no_match(" (the model did not answer with refs)"),
-                )
-                .await;
+            return Ok(self.reading(
+                &page,
+                String::new(),
+                no_match(" (the model did not answer with refs)"),
+            ));
         };
-        let kept = page.nodes_of_refs(self.refs_mut(), &named);
+        // Only refs the model was shown count: one it makes up, or one the tab gave out
+        // earlier for something else (a hidden node, plain text), is dropped.
+        let kept = page.nodes_of_refs(self.refs_mut(), &named, &tree.refs);
         if kept.is_empty() {
-            return self.reading(String::new(), no_match("")).await;
+            return Ok(self.reading(&page, String::new(), no_match("")));
         }
         let body = page.lines(self.refs_mut(), &kept, "model");
-        self.reading(body, Vec::new()).await
+        Ok(self.reading(&page, body, Vec::new()))
     }
 
-    /// A read's result: where it was taken, its text and the notes to say after it.
-    async fn reading(&mut self, body: String, notes: Vec<String>) -> Result<Reading, String> {
-        let (url, title) = self.location().await?;
-        Ok(Reading {
+    /// A read's result: where it was taken (from the page's snapshot), its text and the notes to
+    /// say after it.
+    fn reading(&self, page: &Page, body: String, notes: Vec<String>) -> Reading {
+        Reading {
             tab: self.active_tab(),
-            url,
-            title,
+            url: page.url.clone(),
+            title: page.title.clone(),
             body,
             notes,
-        })
+        }
     }
 
     /// Clicks the first element matching a CSS selector.

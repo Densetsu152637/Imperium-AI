@@ -40,7 +40,7 @@ pub(crate) const DEFAULT_DEPTH: usize = 15;
 const FIELD_CAP: usize = 300;
 
 /// The computed styles the layout snapshot is asked for, in the order [`Layout`] reads them.
-pub(crate) const STYLES: [&str; 9] = [
+pub(crate) const STYLES: [&str; 15] = [
     "display",
     "visibility",
     "opacity",
@@ -50,7 +50,15 @@ pub(crate) const STYLES: [&str; 9] = [
     "overflow-x",
     "overflow-y",
     "position",
+    "clip-path",
+    "clip",
+    "filter",
+    "-webkit-text-fill-color",
+    "mask-image",
+    "-webkit-mask-image",
 ];
+/// The smallest font size, in CSS pixels, at which text counts as readable.
+pub(crate) const MIN_FONT_SIZE: f64 = 6.0;
 
 /// Which nodes of the page a read returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -213,6 +221,17 @@ struct Layout {
     overflow_x: String,
     overflow_y: String,
     position: String,
+    /// `clip-path`, `filter` and the mask images: anything but `none` can hide what is drawn.
+    clip_path: String,
+    filter: String,
+    mask_image: String,
+    /// `clip` (for a box placed absolutely): anything but `auto` can cut it away.
+    clip: String,
+    /// The colour the text is filled with, which is what a person sees when it differs from
+    /// `color`.
+    text_fill: Option<Rgba>,
+    /// Where it is in the page's paint order (later is drawn on top), when the browser said.
+    paint_order: Option<i64>,
 }
 
 /// The string a snapshot's string table has at `index` (empty for none).
@@ -240,6 +259,12 @@ struct Dom {
     by_backend: HashMap<i64, usize>,
     /// Elements with a child text node of their own.
     has_text: Vec<bool>,
+    /// The document's URL and title as the browser recorded them (not as page script reports
+    /// them).
+    url: String,
+    title: String,
+    /// Elements placed out of the flow with an opaque box: what can be drawn over text.
+    covers: Vec<usize>,
 }
 
 impl Dom {
@@ -251,6 +276,8 @@ impl Dom {
             .collect();
         let string = |index: &Value| lookup(&strings, index);
         let document = snapshot["documents"].as_array()?.first()?;
+        let url = string(&document["documentURL"]).to_string();
+        let title = string(&document["title"]).to_string();
         let nodes = &document["nodes"];
         let count = nodes["backendNodeId"].as_array()?.len();
         let numbers = |key: &str| -> Vec<i64> {
@@ -267,6 +294,8 @@ impl Dom {
         let attributes = nodes["attributes"].as_array().cloned().unwrap_or_default();
         let mut dom = Dom {
             parent: Vec::with_capacity(count),
+            url,
+            title,
             ..Dom::default()
         };
         for index in 0..count {
@@ -315,6 +344,7 @@ impl Dom {
         let indexes = layout["nodeIndex"].as_array()?;
         let boxes = layout["bounds"].as_array()?;
         let styles = layout["styles"].as_array()?;
+        let paint_orders = layout["paintOrders"].as_array();
         for (slot, node) in indexes.iter().enumerate() {
             let Some(node) = node.as_u64().and_then(|node| usize::try_from(node).ok()) else {
                 continue;
@@ -355,9 +385,106 @@ impl Dom {
                 overflow_x: style(6).to_string(),
                 overflow_y: style(7).to_string(),
                 position: style(8).to_string(),
+                clip_path: style(9).to_string(),
+                clip: style(10).to_string(),
+                filter: style(11).to_string(),
+                text_fill: Rgba::parse(style(12)),
+                // Either spelling, whichever this browser reports.
+                mask_image: if matches!(style(13), "" | "none") {
+                    style(14).to_string()
+                } else {
+                    style(13).to_string()
+                },
+                paint_order: paint_orders
+                    .and_then(|orders| orders.get(slot))
+                    .and_then(Value::as_i64),
             });
         }
+        dom.covers = (0..count)
+            .filter(|index| dom.covers_others(*index))
+            .collect();
         Some(dom)
+    }
+
+    /// Whether an element can be drawn over other text and hide it: placed out of the flow,
+    /// shown, and opaque (an opaque background, or a picture).
+    fn covers_others(&self, index: usize) -> bool {
+        let Some(layout) = &self.layout[index] else {
+            return false;
+        };
+        if self.kind[index] != 1
+            || matches!(layout.position.as_str(), "" | "static")
+            || layout.paint_order.is_none()
+            || layout.display == "none"
+            || matches!(layout.visibility.as_str(), "hidden" | "collapse")
+            || layout.bounds[2] <= 0.0
+            || layout.bounds[3] <= 0.0
+        {
+            return false;
+        }
+        let opaque = layout.background.a >= 0.99
+            || matches!(
+                self.name[index].as_str(),
+                "img" | "video" | "canvas" | "iframe" | "object" | "embed"
+            );
+        opaque && self.opacity(index) >= 0.99 && !self.drawn_away(index)
+    }
+
+    /// Whether `index` or an element around it is clipped, filtered or masked: any of these can
+    /// make what is inside invisible however its colours read, so none of them is trusted.
+    fn drawn_away(&self, mut index: usize) -> bool {
+        loop {
+            if let Some(layout) = &self.layout[index] {
+                let set = |value: &str| !matches!(value.trim(), "" | "none");
+                if set(&layout.clip_path)
+                    || set(&layout.filter)
+                    || set(&layout.mask_image)
+                    || !matches!(layout.clip.trim(), "" | "auto")
+                {
+                    return true;
+                }
+            }
+            match self.parent[index] {
+                Some(parent) => index = parent,
+                None => return false,
+            }
+        }
+    }
+
+    /// Whether `ancestor` is `index` or contains it.
+    fn contains_node(&self, ancestor: usize, mut index: usize) -> bool {
+        loop {
+            if index == ancestor {
+                return true;
+            }
+            match self.parent[index] {
+                Some(parent) => index = parent,
+                None => return false,
+            }
+        }
+    }
+
+    /// Whether an opaque element drawn after `index` covers the whole of what is shown of it
+    /// (`rect`: left, top, right, bottom).
+    fn covered(&self, index: usize, rect: [f64; 4]) -> bool {
+        let Some(order) = self.layout[index].as_ref().and_then(|layout| layout.paint_order)
+        else {
+            return false;
+        };
+        self.covers.iter().any(|&cover| {
+            let Some(above) = &self.layout[cover] else {
+                return false;
+            };
+            if above.paint_order.is_none_or(|above| above <= order)
+                || self.contains_node(cover, index)
+            {
+                return false;
+            }
+            let Some((over, _)) = self.clipped(cover) else {
+                return false;
+            };
+            over[0] <= rect[0] && over[1] <= rect[1] && over[2] >= rect[2] && over[3] >= rect[3]
+        })
     }
 
     /// An attribute of an element.
@@ -496,7 +623,8 @@ impl Dom {
         if matches!(styled.visibility.as_str(), "hidden" | "collapse") || styled.display == "none" {
             return false;
         }
-        if self.opacity(style) < 0.01 {
+        let opacity = self.opacity(style);
+        if opacity < 0.01 || self.drawn_away(style) {
             return false;
         }
         let shows_text = self.kind[index] == 3
@@ -506,15 +634,22 @@ impl Dom {
                 "input" | "textarea" | "select" | "button" | "option"
             );
         if shows_text {
-            if styled.font_size < 1.0 {
+            if styled.font_size < MIN_FONT_SIZE {
                 return false;
             }
-            let text = if styled.color.a < 1.0 {
-                styled.color.over(self.backdrop(style))
-            } else {
-                styled.color
-            };
-            if contrast(text, self.backdrop(style)) < MIN_CONTRAST {
+            // The colour the glyphs are filled with, faded by the opacity of everything around
+            // them, over what is behind them.
+            let fill = styled.text_fill.unwrap_or(styled.color);
+            let backdrop = self.backdrop(style);
+            let text = Rgba {
+                a: (fill.a * opacity).clamp(0.0, 1.0),
+                ..fill
+            }
+            .over(backdrop);
+            if contrast(text, backdrop) < MIN_CONTRAST {
+                return false;
+            }
+            if self.covered(index, rect) {
                 return false;
             }
         }
@@ -538,11 +673,6 @@ impl Dom {
             }
         }
     }
-
-    /// The backend id of the document node, which changes with each new document.
-    fn document_key(&self) -> i64 {
-        self.backend.first().copied().unwrap_or(-1)
-    }
 }
 
 // ---- The accessibility tree ----
@@ -555,6 +685,9 @@ struct Ax {
     name: String,
     /// The name is the node's own text, so the text inside it need not be said again.
     from_contents: bool,
+    /// The name is taken from other elements (`aria-labelledby`, a `<label>`): their DOM nodes,
+    /// whose visible text is used instead of the browser's name, which counts hidden text too.
+    related: Option<Vec<i64>>,
     value: Option<String>,
     ignored: bool,
     backend: i64,
@@ -579,13 +712,28 @@ fn parse_ax(nodes: &[Value]) -> Vec<Ax> {
                     _ => String::new(),
                 }
             };
-            let from_contents = node["name"]["sources"].as_array().is_some_and(|sources| {
-                sources.iter().any(|source| {
-                    source["type"] == "contents"
-                        && source["value"].is_object()
-                        && source["superseded"] != true
-                })
+            // The source the name came from: the one with a value that nothing supersedes.
+            let source = node["name"]["sources"].as_array().and_then(|sources| {
+                sources
+                    .iter()
+                    .find(|source| source["value"].is_object() && source["superseded"] != true)
             });
+            let from_contents = source.is_some_and(|source| source["type"] == "contents");
+            let related = source
+                .filter(|source| source["type"] == "relatedElement")
+                .map(|source| {
+                    ["attributeValue", "nativeSourceValue", "value"]
+                        .iter()
+                        .flat_map(|key| source[*key]["relatedNodes"].as_array())
+                        .flatten()
+                        .filter_map(|related| related["backendDOMNodeId"].as_i64())
+                        .fold(Vec::new(), |mut all, backend| {
+                            if !all.contains(&backend) {
+                                all.push(backend);
+                            }
+                            all
+                        })
+                });
             let mut props = HashMap::new();
             for prop in node["properties"].as_array().into_iter().flatten() {
                 if let Some(name) = prop["name"].as_str() {
@@ -598,6 +746,7 @@ fn parse_ax(nodes: &[Value]) -> Vec<Ax> {
                 role: text(&node["role"]),
                 name: text(&node["name"]),
                 from_contents,
+                related,
                 value: node["value"]["value"]
                     .as_str()
                     .map(str::to_string)
@@ -708,6 +857,14 @@ fn wrapper_role(role: &str) -> bool {
     )
 }
 
+/// Roles of fields that text is typed into.
+fn takes_text(role: &str) -> bool {
+    matches!(
+        role,
+        "textbox" | "searchbox" | "combobox" | "spinbutton" | "TextField" | "SearchBox"
+    )
+}
+
 /// Whether a field's value must not be read: a password, a one-time code or a card number.
 pub(crate) fn credential_field(
     tag: &str,
@@ -715,11 +872,7 @@ pub(crate) fn credential_field(
     role: &str,
     label: &str,
 ) -> bool {
-    let takes_input = matches!(tag, "input" | "textarea" | "select")
-        || matches!(
-            role,
-            "textbox" | "searchbox" | "combobox" | "spinbutton" | "TextField"
-        );
+    let takes_input = matches!(tag, "input" | "textarea" | "select") || takes_text(role);
     if !takes_input {
         return false;
     }
@@ -752,8 +905,9 @@ pub(crate) fn credential_field(
     .any(|text| names_credential(&text))
 }
 
-/// Whether a field's name or label is that of a card number, CVC, IBAN or SSN. Words are
-/// compared whole, so `classname` is not an SSN field.
+/// Whether a field's name or label is that of a password, PIN, one-time code, token or API
+/// key, a card number, CVC, IBAN or SSN. Words are compared whole, so `classname` is not an SSN
+/// field and `spinner` is not a PIN.
 pub(crate) fn names_credential(text: &str) -> bool {
     // camelCase and snake_case split into words: `cardNumber`, `card_number`.
     let mut words: Vec<String> = Vec::new();
@@ -777,6 +931,15 @@ pub(crate) fn names_credential(text: &str) -> bool {
         words.push(current);
     }
     let single = [
+        "password",
+        "passwd",
+        "passcode",
+        "passphrase",
+        "pwd",
+        "pin",
+        "otp",
+        "token",
+        "apikey",
         "ssn",
         "cvc",
         "cvv",
@@ -808,6 +971,9 @@ pub(crate) fn names_credential(text: &str) -> bool {
         ("cc", "number"),
         ("cc", "num"),
         ("card", "verification"),
+        ("api", "key"),
+        ("access", "key"),
+        ("secret", "key"),
     ];
     words
         .windows(2)
@@ -848,14 +1014,19 @@ struct Chunk {
 /// A page as the browser reported it, ready to be read in the ways the tools offer.
 #[derive(Debug, Clone)]
 pub(crate) struct Page {
-    /// Changes when the tab shows a new document.
-    pub document: i64,
+    /// Which document the tab shows (the main frame's loader id): new with each navigation.
+    pub document: String,
+    /// The document's URL and title, from the browser's snapshot of it.
+    pub url: String,
+    pub title: String,
     pub nodes: Vec<Node>,
     chunks: Vec<Chunk>,
 }
 
 struct Builder<'a> {
     ax: &'a [Ax],
+    /// The accessibility node of each DOM node, by backend id.
+    ax_of: HashMap<i64, usize>,
     dom: &'a Dom,
     view: Viewport,
     nodes: Vec<Node>,
@@ -863,13 +1034,24 @@ struct Builder<'a> {
 }
 
 impl Page {
-    /// Builds the page from `Accessibility.getFullAXTree`'s nodes and a `DOMSnapshot`.
-    pub(crate) fn build(ax: &[Value], snapshot: &Value, view: Viewport) -> Result<Page, String> {
+    /// Builds the page from `Accessibility.getFullAXTree`'s nodes and a `DOMSnapshot` of the
+    /// document `document` (the main frame's loader id).
+    pub(crate) fn build(
+        ax: &[Value],
+        snapshot: &Value,
+        view: Viewport,
+        document: String,
+    ) -> Result<Page, String> {
         let dom = Dom::from_snapshot(snapshot)
             .ok_or("the browser gave no layout for the page, so it cannot be read")?;
         let tree = parse_ax(ax);
+        let mut ax_of = HashMap::new();
+        for (index, node) in tree.iter().enumerate() {
+            ax_of.entry(node.backend).or_insert(index);
+        }
         let mut builder = Builder {
             ax: &tree,
+            ax_of,
             dom: &dom,
             view,
             nodes: Vec::new(),
@@ -879,7 +1061,9 @@ impl Page {
             builder.walk(root, None, false, (false, false));
         }
         Ok(Page {
-            document: dom.document_key(),
+            document,
+            url: dom.url.clone(),
+            title: dom.title.clone(),
             nodes: builder.nodes,
             chunks: builder.chunks,
         })
@@ -921,6 +1105,8 @@ impl Builder<'_> {
                     return;
                 }
                 "InlineTextBox" | "LineBreak" => return,
+                // A field inside a label: its text is what was typed into it, not a label.
+                role if takes_text(role) => return,
                 _ => {}
             }
         }
@@ -1017,6 +1203,16 @@ impl Builder<'_> {
                 self.visible_text(*child, &mut pieces);
             }
             flatten(&pieces.join(" "))
+        } else if let Some(related) = &node.related {
+            // Named by other elements: only what a person sees of them, so a label kept out of
+            // sight cannot carry text into the name.
+            let mut pieces = Vec::new();
+            for backend in related {
+                if let Some(&labeller) = self.ax_of.get(backend) {
+                    self.visible_text(labeller, &mut pieces);
+                }
+            }
+            flatten(&pieces.join(" "))
         } else {
             flatten(&node.name)
         };
@@ -1069,6 +1265,10 @@ impl Builder<'_> {
             parent,
             text: false,
         });
+        // What is inside a credential field (the editor's own text is its value) is never read.
+        if masked {
+            return;
+        }
         recurse(self, Some(index), covered || node.from_contents, region);
     }
 }
@@ -1091,7 +1291,7 @@ pub(crate) fn flatten(text: &str) -> String {
 /// document they were made for.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RefMap {
-    document: i64,
+    document: String,
     next: u32,
     by_backend: HashMap<i64, u32>,
     by_ref: HashMap<u32, i64>,
@@ -1115,15 +1315,15 @@ impl RefMap {
     }
 
     /// Restarts for a new document.
-    fn reset(&mut self, document: i64) {
+    fn reset(&mut self, document: &str) {
         *self = RefMap {
-            document,
+            document: document.to_string(),
             ..RefMap::default()
         };
     }
 
     /// The node a ref names, if the tab still shows the document it was made for.
-    pub(crate) fn resolve(&self, reference: &str, document: i64) -> Result<i64, String> {
+    pub(crate) fn resolve(&self, reference: &str, document: &str) -> Result<i64, String> {
         let number = parse_ref(reference).ok_or_else(|| {
             format!(
                 "{:?} is not a ref; refs look like ref_12 and come from browser_read_page or \
@@ -1182,6 +1382,8 @@ pub(crate) struct Tree {
     pub text: String,
     pub truncated: bool,
     pub lines: usize,
+    /// The refs the text shows.
+    pub refs: Vec<u32>,
 }
 
 impl Page {
@@ -1217,7 +1419,7 @@ impl Page {
         // A ref is checked against the document it was made for before the map restarts.
         let root = match request.within {
             Some(reference) => {
-                let backend = refs.resolve(reference, self.document)?;
+                let backend = refs.resolve(reference, &self.document)?;
                 Some(self.node_for(backend).ok_or_else(|| {
                     format!(
                         "{} is no longer visible on the page; read the page again",
@@ -1228,13 +1430,14 @@ impl Page {
             None => None,
         };
         if refs.document != self.document {
-            refs.reset(self.document);
+            refs.reset(&self.document);
         }
         let mut shown = vec![0usize; self.nodes.len()];
         let mut kept = vec![false; self.nodes.len()];
         let mut out = String::new();
         let mut lines = 0;
         let mut truncated = false;
+        let mut given = Vec::new();
         let top = root.map_or(0, |root| shown_depth(self, root, request.filter));
         for (index, node) in self.nodes.iter().enumerate() {
             let above = node.parent;
@@ -1254,7 +1457,7 @@ impl Page {
             } else {
                 refs.assign(node.backend)
             };
-            let line = render_line(node, reference, depth);
+            let line = mask_card_numbers(&render_line(node, reference, depth));
             if out.len() + line.len() + 1 > MAX_OUTPUT {
                 truncated = true;
                 break;
@@ -1262,11 +1465,13 @@ impl Page {
             out.push_str(&line);
             out.push('\n');
             lines += 1;
+            given.extend(reference);
         }
         Ok(Tree {
             text: out.trim_end().to_string(),
             truncated,
             lines,
+            refs: given,
         })
     }
 
@@ -1295,6 +1500,7 @@ impl Page {
         };
         let mut out = String::new();
         let mut last_block = None;
+        let mut trailing_space = false;
         for chunk in narrowed {
             if chunk.line_break {
                 out.push('\n');
@@ -1327,7 +1533,7 @@ impl Page {
             trailing_space = text.ends_with(char::is_whitespace);
             last_block = Some(chunk.block);
         }
-        let out = out.trim().to_string();
+        let out = mask_card_numbers(out.trim());
         if out.chars().count() > MAX_OUTPUT {
             (out.chars().take(MAX_OUTPUT).collect(), true)
         } else {
@@ -1367,25 +1573,33 @@ impl Page {
     /// The lines for some nodes, as `browser_find` returns them.
     pub(crate) fn lines(&self, refs: &mut RefMap, nodes: &[usize], how: &str) -> String {
         if refs.document != self.document {
-            refs.reset(self.document);
+            refs.reset(&self.document);
         }
         nodes
             .iter()
             .map(|index| {
                 let node = &self.nodes[*index];
                 let reference = refs.assign(node.backend);
-                format!("{} match: {how}", render_line(node, reference, 0))
+                mask_card_numbers(&format!("{} match: {how}", render_line(node, reference, 0)))
             })
             .collect::<Vec<_>>()
             .join("\n")
     }
 
-    /// The nodes (by index) whose refs `reply` names, if the page shows them and the tab gave
-    /// them out; a ref the page does not show now is dropped.
-    pub(crate) fn nodes_of_refs(&self, refs: &RefMap, named: &[String]) -> Vec<usize> {
+    /// The nodes (by index) whose refs `named` lists, if they are among the refs `shown` (what
+    /// the model was given) and the page shows them now; any other ref is dropped.
+    pub(crate) fn nodes_of_refs(
+        &self,
+        refs: &RefMap,
+        named: &[String],
+        shown: &[u32],
+    ) -> Vec<usize> {
         let mut found = Vec::new();
         for reference in named {
-            let Ok(backend) = refs.resolve(reference, self.document) else {
+            if !parse_ref(reference).is_some_and(|number| shown.contains(&number)) {
+                continue;
+            }
+            let Ok(backend) = refs.resolve(reference, &self.document) else {
                 continue;
             };
             if let Some(index) = self.node_for(backend)
@@ -1434,6 +1648,66 @@ fn render_line(node: &Node, reference: Option<u32>, depth: usize) -> String {
         line.push_str(&format!(" ({})", node.states.join(", ")));
     }
     line
+}
+
+// ---- Card numbers ----
+
+/// Whether `digits` pass the Luhn check that card numbers carry.
+fn luhn(digits: &[u32]) -> bool {
+    let sum: u32 = digits
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(position, digit)| {
+            if position % 2 == 1 {
+                let doubled = digit * 2;
+                if doubled > 9 { doubled - 9 } else { doubled }
+            } else {
+                *digit
+            }
+        })
+        .sum();
+    sum % 10 == 0
+}
+
+/// `text` with every run of 13 to 19 digits (single spaces or hyphens between them allowed, as
+/// card numbers are written) that passes the Luhn check replaced by [`MASK`]: a card number
+/// shown anywhere on a page, labelled or not, is never read.
+pub(crate) fn mask_card_numbers(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while at < chars.len() {
+        if !chars[at].is_ascii_digit() {
+            out.push(chars[at]);
+            at += 1;
+            continue;
+        }
+        let start = at;
+        let mut end = at;
+        let mut digits = Vec::new();
+        let mut next = at;
+        while next < chars.len() {
+            if chars[next].is_ascii_digit() {
+                digits.push(u32::from(chars[next]) - u32::from('0'));
+                next += 1;
+                end = next;
+            } else if matches!(chars[next], ' ' | '-')
+                && chars.get(next + 1).is_some_and(char::is_ascii_digit)
+            {
+                next += 1;
+            } else {
+                break;
+            }
+        }
+        if (13..=19).contains(&digits.len()) && luhn(&digits) {
+            out.push_str(MASK);
+        } else {
+            out.extend(&chars[start..end]);
+        }
+        at = end;
+    }
+    out
 }
 
 // ---- Matching ----
@@ -1517,14 +1791,24 @@ pub(crate) fn frame_with(tab: &str, url: &str, body: &str, nonce: &str) -> Strin
     format!(
         "<page-content tab=\"{}\" url=\"{}\" nonce=\"{nonce}\">\n{}\n</page-content nonce=\"{nonce}\">\n{FRAME_NOTE}",
         attribute(tab, 16),
-        attribute(url, 300),
-        defuse(body),
+        attribute(&mask_card_numbers(url), 300),
+        defuse(&mask_card_numbers(body)),
     )
 }
 
 /// [`frame_with`] and a fresh nonce.
 pub(crate) fn frame(tab: &str, url: &str, body: &str) -> String {
     frame_with(tab, url, body, &nonce())
+}
+
+/// The tab list (every tab's title and URL, which the pages chose) framed the same way, under a
+/// nonce of its own, for a result that frames no page.
+pub(crate) fn frame_tabs(body: &str) -> String {
+    let nonce = nonce();
+    format!(
+        "<page-content source=\"tabs\" nonce=\"{nonce}\">\n{}\n</page-content nonce=\"{nonce}\">\n{FRAME_NOTE}",
+        defuse(&mask_card_numbers(body)),
+    )
 }
 
 #[cfg(test)]
@@ -1805,6 +2089,7 @@ mod tests {
                 width: 800.0,
                 height: 600.0,
             },
+            "loader-1".into(),
         )
         .unwrap()
     }
@@ -1855,21 +2140,31 @@ mod tests {
         assert_eq!(first, again);
         let button = refs.ref_of(106).unwrap();
         assert_eq!(
-            refs.resolve(&format!("ref_{button}"), page.document)
+            refs.resolve(&format!("ref_{button}"), &page.document)
                 .unwrap(),
             106
         );
 
         // The tab shows another document: the old refs are stale, and say to read again.
-        let error = refs.resolve("ref_1", page.document + 1).unwrap_err();
+        let error = refs.resolve("ref_1", "loader-2").unwrap_err();
         assert!(
             error.contains("earlier page") && error.contains("again"),
             "{error}"
         );
-        let error = refs.resolve("ref_999", page.document).unwrap_err();
+        let error = refs.resolve("ref_999", &page.document).unwrap_err();
         assert!(error.contains("not one this tab has given out"), "{error}");
-        let error = refs.resolve("button", page.document).unwrap_err();
+        let error = refs.resolve("button", &page.document).unwrap_err();
         assert!(error.contains("not a ref"), "{error}");
+        let error = RefMap::default().resolve("ref_1", "loader-1").unwrap_err();
+        assert!(error.contains("nothing has been read from it yet"), "{error}");
+
+        // The same DOM node ids on a new document (a new process numbers its nodes afresh)
+        // still restart the map: the document is told apart by the loader, not the node ids.
+        let mut next = page.clone();
+        next.document = "loader-2".into();
+        next.tree(&mut refs, request).unwrap();
+        let error = refs.resolve(&format!("ref_{button}"), &page.document).unwrap_err();
+        assert!(error.contains("earlier page"), "{error}");
     }
 
     #[test]
@@ -1936,6 +2231,7 @@ mod tests {
                 width: 800.0,
                 height: 35.0,
             },
+            "loader-1".into(),
         )
         .unwrap();
         let top = small
@@ -2012,20 +2308,136 @@ mod tests {
     }
 
     #[test]
-    fn refs_a_model_names_are_checked_against_what_the_page_shows() {
+    fn refs_a_model_names_are_checked_against_what_it_was_shown() {
         let page = page();
         let mut refs = RefMap::default();
-        let hits = page.find("buy");
-        page.lines(&mut refs, &hits, "substring");
+        // Every node gets a ref; the model is shown only the interactive ones.
+        page.tree(
+            &mut refs,
+            TreeRequest {
+                filter: Filter::All,
+                depth: DEFAULT_DEPTH,
+                within: None,
+            },
+        )
+        .unwrap();
+        let shown = page
+            .tree(
+                &mut refs,
+                TreeRequest {
+                    filter: Filter::InteractiveAll,
+                    depth: MAX_DEPTH,
+                    within: None,
+                },
+            )
+            .unwrap()
+            .refs;
         let button = refs.ref_of(106).unwrap();
+        let heading = refs.ref_of(104).unwrap();
+        assert!(shown.contains(&button) && !shown.contains(&heading));
         let named = vec![
             format!("ref_{button}"),
             "ref_9999".to_string(),
             "not a ref".to_string(),
+            // A ref the tab did give out, but not to the model.
+            format!("ref_{heading}"),
             format!("ref_{button}"),
         ];
-        let kept = page.nodes_of_refs(&refs, &named);
+        let kept = page.nodes_of_refs(&refs, &named, &shown);
         assert_eq!(kept.len(), 1);
         assert_eq!(page.nodes[kept[0]].role, "button");
+        // A ref that was shown but whose node the page no longer shows is dropped too.
+        let mut gone = page.clone();
+        gone.nodes.retain(|node| node.backend != 106);
+        assert!(gone.nodes_of_refs(&refs, &named, &shown).is_empty());
+    }
+
+    #[test]
+    fn card_numbers_are_masked_wherever_they_appear() {
+        assert_eq!(
+            mask_card_numbers("card 4111111111111111 on file"),
+            format!("card {MASK} on file")
+        );
+        assert_eq!(
+            mask_card_numbers("4111 1111 1111 1111 and 5500-0000-0000-0004."),
+            format!("{MASK} and {MASK}.")
+        );
+        assert_eq!(mask_card_numbers("378282246310005"), MASK);
+        // Not a card number: fails the check, too short, too long, or not one run.
+        for kept in [
+            "4111111111111112",
+            "411111111111",
+            "41111111111111111111111",
+            "4111  1111 1111 1111",
+            "call 555-0100 at 10:30",
+            "",
+        ] {
+            assert_eq!(mask_card_numbers(kept), kept);
+        }
+        // The frame masks what it carries, and its own nonce is left alone.
+        let framed = frame_with("1", "https://e.test/?c=4111111111111111", "4111111111111111", "0123456789012345678901ab");
+        assert!(!framed.contains("4111111111111111"), "{framed}");
+        assert!(framed.contains("nonce=\"0123456789012345678901ab\""), "{framed}");
+    }
+
+    #[test]
+    fn more_credential_names_are_recognised() {
+        for name in [
+            "pwd",
+            "user_passwd",
+            "Passcode",
+            "PIN",
+            "otp",
+            "auth_token",
+            "API key",
+            "apiKey",
+            "Password",
+        ] {
+            assert!(names_credential(name), "{name}");
+        }
+        for name in ["spinner", "opinion", "tokenizer", "Shipping", "keyboard"] {
+            assert!(!names_credential(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn text_keeps_the_space_between_inline_pieces() {
+        let mut page = page();
+        page.chunks = vec![
+            Chunk {
+                text: "Hello ".into(),
+                block: 1,
+                in_view: true,
+                in_main: false,
+                in_article: false,
+                line_break: false,
+            },
+            Chunk {
+                text: "world".into(),
+                block: 1,
+                in_view: true,
+                in_main: false,
+                in_article: false,
+                line_break: false,
+            },
+            Chunk {
+                text: "glued".into(),
+                block: 1,
+                in_view: true,
+                in_main: false,
+                in_article: false,
+                line_break: false,
+            },
+            Chunk {
+                text: "Next block".into(),
+                block: 2,
+                in_view: true,
+                in_main: false,
+                in_article: false,
+                line_break: false,
+            },
+        ];
+        // "world" and "glued" are one inline run with no space between them.
+        assert_eq!(page.text(Filter::All).0, "Hello worldglued\nNext block");
     }
 }

@@ -51,8 +51,8 @@ pub(crate) fn request(query: &str, framed_tree: &str) -> FindRequest {
     }
 }
 
-/// The refs a reply names, if it is the one JSON object asked for (a Markdown code fence around
-/// it is let through); anything else is no answer.
+/// The refs a reply names, if it is the one JSON object asked for, with only strings in its list
+/// (a Markdown code fence around it is let through); anything else is no answer.
 pub(crate) fn parse_reply(reply: &str) -> Option<Vec<String>> {
     let mut text = reply.trim();
     if let Some(rest) = text.strip_prefix("```") {
@@ -61,11 +61,9 @@ pub(crate) fn parse_reply(reply: &str) -> Option<Vec<String>> {
     }
     let object: Value = serde_json::from_str(text).ok()?;
     let refs = object.as_object()?.get("refs")?.as_array()?;
-    Some(
-        refs.iter()
-            .filter_map(|reference| reference.as_str().map(str::to_string))
-            .collect(),
-    )
+    refs.iter()
+        .map(|reference| reference.as_str().map(str::to_string))
+        .collect()
 }
 
 #[cfg(test)]
@@ -89,6 +87,9 @@ mod tests {
             r#"["ref_4"]"#,
             r#"{"ref": "ref_4"}"#,
             r#"{"refs": "ref_4"}"#,
+            r#"{"refs": ["ref_4", 5]}"#,
+            r#"{"refs": [{"ref": "ref_4"}]}"#,
+            r#"{"refs": ["ref_4", null]}"#,
             "",
         ] {
             assert_eq!(parse_reply(prose), None, "{prose}");
