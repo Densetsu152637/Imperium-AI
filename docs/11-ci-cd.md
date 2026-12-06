@@ -28,12 +28,18 @@ check uses) and sets `docs_only=true` when every one is under `docs/`, is a Mark
 repository root other than `AGENTS.md` and `CLAUDE.md` (Imperium reads those as project notes), is
 a `LICENSE*` file in the root, or is under `.github/ISSUE_TEMPLATE/`. It then asks
 `scripts/ci/base-green.sh` whether the commit the change branched from (the merge base of the base
-branch and the head, from GitHub's compare API) passed CI: `base_green=true` only when that commit
-has a successful `CI gate` check run, every check run on it completed as success, skipped or
-neutral, and its commit statuses, if any, are success. The job reads these with the default token
-and `checks: read` and `statuses: read`. A run still in progress, a cancelled or failed one, no
-runs at all and any API error give `base_green=false`. Only `docs_only=true` with
-`base_green=true` sets `code=false`; any other docs-only change runs the full checks.
+branch and the head, from GitHub's compare API) passed CI. `base_green=true` when that commit's own
+`CI gate` check run completed with success (a docs change stacked on a feature branch), or when it
+has no `CI gate` that passed or failed (pushes to `experimental` cancel each other's runs) and it is
+the merge commit of a pull request into the same base branch whose `CI gate` on its head completed
+with success: every commit on `experimental` is a pull request merged after its gate passed. Only
+`CI gate` counts, so an informational check such as `github live check` cannot force a full run.
+A failed or timed-out gate of the commit itself, a cancelled or running gate of the pull request,
+no pull request found and any API error give `base_green=false`. The job reads these with the
+default token and `checks: read` and `pull-requests: read`. Only `docs_only=true` with
+`base_green=true` sets `code=false`; any other docs-only change runs the full checks. Before this
+rule docs-only changes always skipped; the base-green condition is the owner's: a docs-only change
+is green because the code it sits on is.
 Then `rust`, `deny`,
 `script-worker`, `limits`, `limits-dbus`, `web`, `python`, `python-cas`, `harnesses` and `presence-e2e` do not run; `docs`,
 `workflows`, `source branch` and the `CI gate` always do. Other Markdown is code, not

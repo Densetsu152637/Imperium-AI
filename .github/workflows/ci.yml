@@ -17,12 +17,12 @@ jobs:
   detect:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # checks and statuses: base-green.sh reads the CI result of the commit a docs-only change
-    # branched from (read only).
+    # checks and pull-requests: base-green.sh reads the CI gate of the commit a docs-only change
+    # branched from, or of the pull request that produced it (read only).
     permissions:
       contents: read
       checks: read
-      statuses: read
+      pull-requests: read
     outputs:
       rust: ${{ steps.detect.outputs.rust }}
       web: ${{ steps.detect.outputs.web }}
@@ -47,6 +47,7 @@ jobs:
           DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci/detect.sh
 

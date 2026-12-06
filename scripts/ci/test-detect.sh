@@ -9,41 +9,27 @@ repo="$(mktemp -d)"
 stub="$(mktemp -d)"
 trap 'rm -rf "$repo" "$stub"' EXIT
 
-# A stand-in for gh, for base-green.sh: STUB_BASE says how the merge base's CI went. Green unless a
-# test says otherwise.
+# A stand-in for gh, for base-green.sh. The merge base is 1111..., the pull request that produced
+# it has head 4444.... STUB_OWN is the merge base's own CI gate results and STUB_PR the pull
+# request's (space-separated status:conclusion pairs, or none), STUB_PULLS whether that merged pull
+# request is found, STUB_ERROR makes every call fail. The defaults: no gate of its own, a merged
+# pull request whose gate passed.
 cat > "$stub/gh" <<'STUB'
 #!/usr/bin/env bash
-if [ "${STUB_BASE:-green}" = api-error ]; then exit 1; fi
+if [ -n "${STUB_ERROR:-}" ]; then exit 1; fi
+runs() { [ "$1" = none ] || for run in $1; do echo "${run%%:*} ${run#*:}"; done; }
 case "$*" in
   *"/compare/"*) echo 1111111111111111111111111111111111111111 ;;
-  *"/check-runs"*)
-    case "${STUB_BASE:-green}" in
-      green | status-failed) printf 'rust	completed	success
-web	completed	skipped
-CI gate	completed	success
-' ;;
-      red) printf 'rust	completed	failure
-CI gate	completed	failure
-' ;;
-      other-red) printf 'build	completed	cancelled
-CI gate	completed	success
-' ;;
-      pending) printf 'rust	in_progress	null
-CI gate	queued	null
-' ;;
-      nogate) printf 'docs	completed	success
-' ;;
-      none) ;;
-    esac
-    ;;
-  *"/status"*)
-    if [ "${STUB_BASE:-green}" = status-failed ]; then echo "1 failure"; else echo "0 pending"; fi
+  *"/commits/1111111111111111111111111111111111111111/check-runs"*) runs "${STUB_OWN:-none}" ;;
+  *"/commits/4444444444444444444444444444444444444444/check-runs"*) runs "${STUB_PR:-completed:success}" ;;
+  *"/commits/1111111111111111111111111111111111111111/pulls"*)
+    if [ "${STUB_PULLS:-found}" = found ]; then echo 4444444444444444444444444444444444444444; fi
     ;;
   *) exit 1 ;;
 esac
 STUB
 chmod +x "$stub/gh"
-export GH="$stub/gh" GITHUB_REPOSITORY=owner/repo
+export GH="$stub/gh" GITHUB_REPOSITORY=owner/repo BASE_REF=experimental
 export BASE_SHA=2222222222222222222222222222222222222222 HEAD_SHA=3333333333333333333333333333333333333333
 
 cd "$repo"
@@ -151,12 +137,23 @@ changes "a workflow notes file is not an issue template" true pull_request .gith
 changes "a text file at the top" true pull_request notes.txt
 changes "a root AGENTS.md, read as project notes" true pull_request AGENTS.md
 changes "a root CLAUDE.md, read as project notes" true pull_request CLAUDE.md
-# A docs-only change skips only when the commit it branched from passed CI.
-for base_ci in red other-red pending nogate none status-failed api-error; do
-  STUB_BASE="$base_ci" changes "docs only on a base whose CI is $base_ci" true pull_request docs/a.md
-done
-STUB_BASE=green changes "docs only on a green base" false pull_request docs/a.md
+# A docs-only change skips only when the commit it branched from passed its CI gate, or (with no
+# finished gate of its own) the pull request merged as that commit passed its gate.
+STUB_OWN=completed:success STUB_PULLS=none changes "docs only on a base whose own gate passed" false pull_request docs/a.md
+STUB_OWN=completed:failure changes "docs only on a base whose own gate failed" true pull_request docs/a.md
+STUB_OWN="completed:success completed:failure" changes "docs only on a base with a passed and a failed gate" true pull_request docs/a.md
+STUB_OWN=completed:timed_out changes "docs only on a base whose own gate timed out" true pull_request docs/a.md
+changes "docs only on a base whose pull request passed its gate" false pull_request docs/a.md
+STUB_OWN=completed:cancelled changes "docs only on a base whose own gate was cancelled, its pull request's passed" false pull_request docs/a.md
+STUB_OWN=in_progress:null changes "docs only on a base whose own gate runs, its pull request's passed" false pull_request docs/a.md
+STUB_PR=completed:failure changes "docs only on a base whose pull request's gate failed" true pull_request docs/a.md
+STUB_PR=completed:cancelled changes "docs only on a base whose pull request's gate was cancelled" true pull_request docs/a.md
+STUB_PR=in_progress:null changes "docs only on a base whose pull request's gate runs" true pull_request docs/a.md
+STUB_PR=none changes "docs only on a base whose pull request has no gate" true pull_request docs/a.md
+STUB_PULLS=none changes "docs only on a base with no gate and no pull request" true pull_request docs/a.md
+STUB_ERROR=1 changes "docs only when the API fails" true pull_request docs/a.md
 BASE_SHA="" changes "docs only with no base commit for the API" true pull_request docs/a.md
+BASE_REF="" changes "docs only with no base branch for the API" true pull_request docs/a.md
 GITHUB_REPOSITORY="" changes "docs only with no repository for the API" true pull_request docs/a.md
 expect "docs only with an unreadable base" true "$(code deadbeefdeadbeefdeadbeefdeadbeefdeadbeef pull_request)"
 expect "docs only with no base" true "$(code "" pull_request)"
