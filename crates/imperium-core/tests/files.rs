@@ -477,7 +477,7 @@ async fn text_is_paged_in_mebibytes_and_what_is_in_a_file_decides_its_kind() {
         big.push_str("line \u{e9}\u{e9}\u{e9} and more\n");
     }
     fs::write(project.join("big.txt"), &big).unwrap();
-    fs::write(project.join("nul.bin"), b"abc\0def").unwrap();
+    fs::write(project.join("zero.bin"), b"abc\0def").unwrap();
     let mut utf16 = vec![0xff, 0xfe];
     utf16.extend("hi \u{1f600}\n".encode_utf16().flat_map(u16::to_le_bytes));
     fs::write(project.join("wide.txt"), &utf16).unwrap();
@@ -519,7 +519,7 @@ async fn text_is_paged_in_mebibytes_and_what_is_in_a_file_decides_its_kind() {
     assert_eq!(page.offset, "line \u{e9}".len() as u64);
 
     let binary = daemon
-        .files_read(params(&session, 0, "nul.bin"))
+        .files_read(params(&session, 0, "zero.bin"))
         .await
         .unwrap();
     assert_eq!(binary.kind, FileKind::Binary);

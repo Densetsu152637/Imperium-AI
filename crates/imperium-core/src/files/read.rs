@@ -46,7 +46,7 @@ pub(super) fn read(
     }
     let mut file = dir
         .open_with(&relative, &options)
-        .map_err(|error| open_error(&error))?;
+        .map_err(|error| open_error(dir, &relative, &error))?;
     let metadata = file.metadata().map_err(FilesError::Io)?;
     if !metadata.is_file() {
         return Err(FilesError::NotAFile);
@@ -124,11 +124,15 @@ pub(super) fn read(
 }
 
 /// The words for a failed open.
-fn open_error(error: &io::Error) -> FilesError {
+fn open_error(dir: &Dir, relative: &std::path::Path, error: &io::Error) -> FilesError {
     match error.kind() {
         io::ErrorKind::NotFound => FilesError::Missing,
         // cap-std's answer to a link that leaves the folder.
-        io::ErrorKind::PermissionDenied => FilesError::Outside,
+        io::ErrorKind::PermissionDenied if error.to_string().contains("outside") => {
+            FilesError::Outside
+        }
+        // Windows refuses to open a folder as a file.
+        _ if dir.metadata(relative).is_ok_and(|found| found.is_dir()) => FilesError::NotAFile,
         _ => FilesError::Open(error.to_string()),
     }
 }
