@@ -85,7 +85,7 @@ jobs:
         run: bash scripts/ci/install-linux-deps.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The server image confines commands with Landlock inside a container: Docker's default
-      # seccomp profile must let it through (see scripts/ci/landlock-docker-probe.sh).
+      # seccomp profile must let its calls through (see scripts/ci/landlock-docker-probe.sh).
       - if: runner.os == 'Linux'
         run: bash scripts/ci/landlock-docker-probe.sh
       - shell: bash

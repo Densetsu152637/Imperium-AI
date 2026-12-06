@@ -565,6 +565,12 @@ impl Sandbox {
     }
 }
 
+/// The error for a command that could not be started: a Landlock ruleset the child could not
+/// apply gets the fail-closed message, anything else the system's own.
+pub(crate) fn spawn_error(error: &std::io::Error) -> ToolError {
+    sandbox_landlock::spawn_error(error)
+}
+
 /// Nothing that names the daemon or its files is inherited by an OS-tier command; the mark below
 /// is the one `IMPERIUM_*` variable a command is meant to carry.
 fn mark_as_spawned(mut process: Command) -> Command {

@@ -65,13 +65,31 @@ pub(crate) struct Plan<'a> {
 /// daemon hides or guards would hand the command that path, and an allow-list cannot carve it
 /// out again.
 pub(crate) fn refusal_for(plan: &Plan<'_>) -> Option<String> {
-    for allowed in plan.writable.iter().chain(plan.readable) {
-        let around = plan.hidden.iter().find(|path| path.starts_with(allowed));
+    // Every folder or file the ruleset allows, the system's and the home files included: a
+    // hidden path under `/etc` or `/opt` would be handed over with it.
+    let fixed = SYSTEM_FOLDERS
+        .iter()
+        .map(PathBuf::from)
+        .chain([PathBuf::from("/proc"), PathBuf::from("/dev")])
+        .chain(
+            plan.home
+                .iter()
+                .flat_map(|home| HOME_FILES.iter().map(|file| home.join(file))),
+        );
+    for allowed in plan
+        .writable
+        .iter()
+        .chain(plan.readable)
+        .cloned()
+        .chain(fixed)
+    {
+        let around = plan.hidden.iter().find(|path| path.starts_with(&allowed));
         if let Some(path) = around {
             return Some(format!(
-                "the session folder {} contains {}, which the daemon keeps from commands, and \
+                "{} is open to commands and contains {}, which the daemon keeps from them, and \
                  the Landlock backend cannot hide a path inside a folder it allows; use a \
-                 session folder that does not contain it",
+                 session folder that does not contain it, and keep the daemon's files out of \
+                 the system folders",
                 allowed.display(),
                 path.display()
             ));
@@ -92,6 +110,16 @@ pub(crate) fn refusal_for(plan: &Plan<'_>) -> Option<String> {
         }
     }
     None
+}
+
+/// The error for a command that could not be started: the child could not apply its ruleset
+/// (the fail-closed message), or the system's own reason.
+pub(crate) fn spawn_error(error: &std::io::Error) -> ToolError {
+    #[cfg(target_os = "linux")]
+    if error.raw_os_error() == Some(imperium_ipc::LANDLOCK_NOT_ENFORCED) {
+        return unavailable("Landlock did not enforce the ruleset on this kernel");
+    }
+    ToolError::Io(format!("could not start the command: {error}"))
 }
 
 /// The message of a command refused for want of Landlock: the two choices the user has.
@@ -231,11 +259,12 @@ fn enforceable_ruleset(
 ) -> Result<landlock::RulesetCreated, ToolError> {
     use landlock::{
         ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, PathBeneath, PathFd,
-        Ruleset, RulesetAttr, RulesetCreatedAttr,
+        Ruleset, RulesetAttr, RulesetCreatedAttr, Scope,
     };
-    // The newest file rights the crate knows about up to ABI 5 (truncation, device `ioctl`); a
-    // kernel that lacks some drops them (best effort), but never the rest.
-    const ABI_FS: ABI = ABI::V5;
+    // The newest rights the crate knows (ABI 10): truncation, device `ioctl`, and on the newest
+    // kernels connecting to a pathname Unix socket, which only a folder with a rule may be used
+    // for. A kernel that lacks some drops them (best effort), but never the rest.
+    const ABI_FS: ABI = ABI::V10;
     // Landlock is there at all: a hard requirement for its first ABI.
     Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
@@ -244,6 +273,7 @@ fn enforceable_ruleset(
         .map_err(|_| no_landlock())?;
     let mut ruleset = Ruleset::default()
         .handle_access(AccessFs::from_all(ABI_FS))
+        .and_then(|ruleset| ruleset.scope(Scope::from_all(ABI::V6)))
         .map_err(|error| ToolError::Io(format!("Landlock ruleset: {error}")))?;
     if !plan.network {
         // TCP `connect` and `bind` are denied (ABI 4, Linux 6.7). Without the ABI the command
@@ -545,6 +575,31 @@ mod tests {
         };
         let error = refusal_for(&plan).unwrap();
         assert!(error.contains("read-only folder"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_hidden_path_under_a_system_folder_refuses_the_command() {
+        let world = world();
+        let writable = [world.workspace.clone()];
+        for hidden in [
+            PathBuf::from("/etc/imperium-passphrase"),
+            PathBuf::from("/opt/imperium/data"),
+            PathBuf::from("/usr/lib/imperium"),
+            world.home.join(".ssh/known_hosts"),
+        ] {
+            let hidden = [hidden];
+            let plan = Plan {
+                cwd: &world.workspace,
+                writable: &writable,
+                readable: &[],
+                hidden: &hidden,
+                home: Some(&world.home),
+                network: true,
+            };
+            let error = command(&plan, "touch ran").unwrap_err().to_string();
+            assert!(error.contains("cannot hide a path"), "{hidden:?}: {error}");
+        }
+        assert!(!world.workspace.join("ran").exists());
     }
 
     #[tokio::test]

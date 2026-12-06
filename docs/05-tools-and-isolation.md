@@ -1560,14 +1560,30 @@ are denied (Landlock ABI 4, Linux 6.7 or later); UDP is not covered, so DNS and 
 still work, and the session label says "TCP blocked", not "no network".
 
 Landlock only allows, so it cannot hide a path inside a folder it allows: a session folder or
-grant that contains something the daemon hides or guards (a workspace of `~` that holds the
-daemon's data folder) refuses the command, where bubblewrap would mask the path. It does not
-mediate `connect()` to a pathname Unix socket, so a command can connect to the daemon's socket;
-the token that every connection needs lives in files the ruleset hides. Before ABI 6 (Linux 6.12)
-signals and abstract Unix sockets are not scoped either. A kernel without Landlock (or without
-the ABI a setting needs) **fails closed**: the command is not run, and the message names the two
-choices, a host with Landlock or `isolation.tier = "policy"` set knowingly, which gives agents'
-commands every secret. On macOS the setting is refused the same way; use the default backend.
+grant, or one of the system folders above, that contains something the daemon hides or guards (a
+workspace of `~` that holds the daemon's data folder, a passphrase file under `/etc`) refuses the
+command, where bubblewrap would mask the path. Unlike bubblewrap's masks, the ruleset leaves
+`~/.config/gh` unreadable whatever `github.session_gh` says, since nothing in `HOME` but the two
+files is allowed.
+
+What the backend mediates depends on the kernel, and the ruleset asks for all of it, best effort.
+File rights are enforced from Linux 5.13 (ABI 1), truncation from 6.2 (ABI 3), device `ioctl`
+from 6.10 (ABI 5). TCP `connect` and `bind` are denied with `isolation.network = false` from 6.7
+(ABI 4), a hard requirement for that setting. From 6.12 (ABI 6) signals to, and abstract Unix
+sockets of, processes outside the command's domain are scoped. Connecting to a pathname Unix
+socket is checked only from ABI 9 (a kernel newer than 6.12): there it needs a rule, and only the
+session's folders and the per-command folder have one; on older kernels a command **can** connect
+to `/run/imperium/daemon.sock` even though it cannot read the folder, and the token that every
+connection needs, which lives in files the ruleset hides, is the protection. UDP is never covered.
+A kernel without Landlock (or without the ABI `isolation.network = false` needs) **fails
+closed**: the command is not run, and the message names the two choices, a host with Landlock or
+`isolation.tier = "policy"` set knowingly, which gives agents' commands every secret. On macOS
+the setting is refused the same way; use the default backend.
+
+**Not yet confined by this backend:** stdio MCP servers and command hooks. They are started by
+the daemon outside the command path above and run unconfined (as the daemon's user, with the
+daemon's view of the files) until the follow-up that applies the same ruleset to them lands.
+HTTP MCP servers, HTTP hooks and model runtimes are never started as commands.
 
 **Implemented (phase 7):** `isolation.tier` chooses where `run_command` (and auto-fix and
 scheduled sessions' commands) run, and each session reports its tier (`session.list`,
