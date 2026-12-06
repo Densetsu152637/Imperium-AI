@@ -23,6 +23,17 @@ const PLAN = """
   3. Compare row counts.
   """
 
+const PLAN_NO_ACCEPTANCE = """
+  # Plan: Move the data
+
+  Goal: Move the report data from PostgreSQL to MySQL with no data loss.
+
+  Steps:
+  1. Back up PostgreSQL and test a restore.
+  2. Copy the rows to MySQL.
+  3. Compare row counts.
+  """
+
 const SOURCES = "- https://docs.example/a (A): Use connection pooling, pool size 10 to 50."
 
 const REPORT = """
@@ -71,6 +82,15 @@ const NUMBERS_UNSPACED = """
   Summary: latency fell by 400 ms.
 
   Claim 1: Start-up went from 900 ms to 500 ms: 900-500=400 ms.
+  """
+
+const NUMBERS_TWO = """
+  Brief: Speed up start-up.
+  Report from the subagent:
+
+  Summary: two latencies fell.
+
+  Claim 1: 900 ms - 500 ms = 300 ms. Claim 2: 800 ms - 300 ms = 400 ms.
   """
 
 const NUMBERS_PROSE = """
@@ -235,6 +255,15 @@ pub fn clean_plan() -> Untrusted<Str> {
   show(consul(PLAN, Kind.plan, "Goal: Move the report data with no data loss.", sources: SOURCES))
 }
 
+pub fn plan_no_acceptance() -> Untrusted<Str> {
+  show(consul(PLAN_NO_ACCEPTANCE, Kind.plan, "Goal: Move the report data with no data loss.", sources: SOURCES))
+}
+
+/// A review with a model-call budget far too small for its methods.
+pub fn tight_budget() -> Untrusted<Str> {
+  show(consul(PLAN, Kind.plan, "Goal: Move the report data with no data loss.", sources: SOURCES) with { budget: { tokens: 1000000, model_calls: 3 } })
+}
+
 pub fn clean_plan_no_persona() -> Untrusted<Str> {
   show(consul(PLAN, Kind.plan, "Goal: Move the report data with no data loss.", sources: SOURCES, persona: false))
 }
@@ -257,6 +286,10 @@ pub fn numbers_chain() -> Untrusted<Str> {
 
 pub fn numbers_unspaced() -> Untrusted<Str> {
   show(consul(NUMBERS_UNSPACED, Kind.report, "Brief: Speed up start-up.", sources: ""))
+}
+
+pub fn numbers_two() -> Untrusted<Str> {
+  show(consul(NUMBERS_TWO, Kind.report, "Brief: Speed up start-up.", sources: ""))
 }
 
 pub fn numbers_prose() -> Untrusted<Str> {
