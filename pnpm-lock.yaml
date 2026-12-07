@@ -38,6 +38,9 @@ importers:
         specifier: ^4.0.1
         version: 4.0.1
     devDependencies:
+      '@imperium/client':
+        specifier: workspace:*
+        version: link:../../packages/client
       '@imperium/mod-sdk':
         specifier: workspace:*
         version: link:../../packages/mod-sdk
@@ -86,6 +89,15 @@ importers:
       vite:
         specifier: 8.3.6
         version: 8.3.6(@types/node@26.6.11)
+
+  packages/client:
+    devDependencies:
+      '@imperium/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+      typescript:
+        specifier: ^7.0.2
+        version: 7.0.2
 
   packages/mod-sdk:
     devDependencies:

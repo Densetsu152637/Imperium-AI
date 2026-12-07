@@ -10,9 +10,16 @@
 //! token counting, model cards, frames, approvals, events, the clock, the seed and timers, and
 //! the engine operations of Consul's prepared program (`ops.rs`). Tool calls answer
 //! `Unsupported` until dispatch arrives in stage 3, so no command can run before the headless
-//! sandbox exists. Conversations beyond an append-only main one, `chat` and the main system
-//! prompt are stage 2's: an entry that sets `system` or `system_append` is refused when its
-//! frame opens, before any model call.
+//! sandbox exists.
+//!
+//! Stage 2 adds conversations (`conv.rs`: handles, forks, rollback within the turn, a chained
+//! digest, labels), `chat` on them, the main system prompt an entry sets (`system` replaces,
+//! `system_append` appends to the engine's assembled prompt; a `Replace` only from the `std`
+//! and `user` sources), deadlines as request timeouts, and the model request seam (a schema as
+//! `response_format` or a grammar, log probabilities, the temperature, the completions route).
+//! A prompt Imperium would have to render itself (`context.append_user`, the `instructions` of
+//! `model.chat` and `model.chat_as`) answers `Unsupported` until Ratio's render function is in
+//! the pin.
 //!
 //! **Executors.** Ratio polls host futures from its own scheduler, with no tokio context, so
 //! every asynchronous call runs as a task on Imperium's runtime and the returned future only
@@ -22,9 +29,11 @@
 const _: () = assert!(::ratio::HOST_API_VERSION == 4);
 
 mod approvals;
+mod conv;
 mod frames;
 mod harness;
 mod models;
+mod observe;
 mod ops;
 mod program;
 mod store;
@@ -44,15 +53,20 @@ use ::ratio::host::{
 };
 use ::ratio::{Labels, Prepared, Value};
 
+use imperium_api::ChatMessage;
+use imperium_models::{Enforced, RequestSeam, TokenLogprob};
+
 use crate::{BudgetGate, BudgetVerdict};
 
 /// The pinned Ratio library itself, for the daemon's registry (its sources and packages).
 pub use ::ratio as lang;
 
 pub use approvals::{Answer, ApprovalDesk, ApprovalInfo};
+pub use conv::{ConvMessage, ConvView, Conversations, MAIN_CONVERSATION, chain};
 pub(crate) use harness::{AgentSide, run as run_harness_turn};
 pub use harness::{Harness, HarnessTape, HarnessTurn, HarnessWatch, ROOT_MODEL};
 pub use models::{LastUsage, ModelEntry, UsageSink, chat_messages, estimate_tokens};
+pub use observe::{CallDone, Observer, SafePoints, TextSink};
 pub use ops::{MAX_SETTING_BYTES, MainMessage, RunRecord};
 pub use program::{Program, ProgramError, compile};
 pub use store::{AgentStore, Batch, DISCARDED, Head, Keys, MemoryJournal, StoreJournal};
@@ -61,9 +75,6 @@ pub use turn::{Reply, TapeMode, TurnExtras, TurnInput, TurnOutcome, run_turn, ru
 use approvals::Pending;
 use frames::FrameRecords;
 use models::{StreamRequest, Task, sleep_until};
-
-/// The handle `context.main()` answers: the agent's main conversation.
-pub const MAIN_CONVERSATION: i64 = 1;
 
 /// The most output-only events a host keeps for its session's notices and logs.
 const MAX_EVENTS: usize = 4096;
@@ -92,6 +103,20 @@ pub struct HostConfig {
     /// The turn's change set, which `tools.call_tool("turn.changes", ...)` answers (the frame's
     /// scope must also allow the tool).
     pub changes: Option<Arc<dyn crate::turn_changes::ChangeSource>>,
+    /// The engine's assembled system prompt for the agent's role (`context.system_default`).
+    pub system_default: String,
+    /// What earlier turns left in the main conversation.
+    pub history: Vec<ConvMessage>,
+    /// The package whose entry the session runs, and whether its source (`std`, `user`) may
+    /// replace the main system prompt; any other source may only append to it.
+    pub entry_package: String,
+    pub entry_may_replace: bool,
+    /// Where the main conversation's reply text goes as it streams.
+    pub text: Option<Arc<dyn TextSink>>,
+    /// Told of harness agents' model calls and of a conversation becoming labelled.
+    pub observer: Option<Arc<dyn Observer>>,
+    /// What waits for the next safe point (steering, background notices).
+    pub safe_points: Option<Arc<dyn SafePoints>>,
 }
 
 impl HostConfig {
@@ -108,6 +133,13 @@ impl HostConfig {
             headless: false,
             harness_settings: BTreeMap::new(),
             changes: None,
+            system_default: String::new(),
+            history: Vec::new(),
+            entry_package: String::new(),
+            entry_may_replace: false,
+            text: None,
+            observer: None,
+            safe_points: None,
         }
     }
 }
@@ -131,7 +163,17 @@ pub struct RatioHost {
     /// The kinds of dropped request options already noticed this session.
     dropped: Mutex<std::collections::BTreeSet<&'static str>>,
     record: Mutex<RunRecord>,
-    main: Mutex<Vec<MainMessage>>,
+    convs: Conversations,
+    system_default: String,
+    entry_package: String,
+    entry_may_replace: bool,
+    /// Whether this turn's message was appended to the main conversation.
+    turn_appended: Mutex<bool>,
+    text: Option<Arc<dyn TextSink>>,
+    observer: Option<Arc<dyn Observer>>,
+    safe_points: Option<Arc<dyn SafePoints>>,
+    /// Conversations whose labelling the observer was told of.
+    announced: Mutex<std::collections::BTreeSet<i64>>,
     prepared: Mutex<Option<Arc<Prepared>>>,
     changes: Option<Arc<dyn crate::turn_changes::ChangeSource>>,
 }
@@ -223,6 +265,8 @@ impl RatioHost {
     }
 
     pub fn new(config: HostConfig) -> Arc<RatioHost> {
+        let convs = Conversations::new(config.system_default.clone());
+        convs.seed_main(config.history.clone());
         Arc::new(RatioHost {
             runtime: config.runtime,
             frames: FrameRecords::new(&config.root, config.scope.clone()),
@@ -240,7 +284,15 @@ impl RatioHost {
             notices: Mutex::new(Vec::new()),
             dropped: Mutex::new(std::collections::BTreeSet::new()),
             record: Mutex::new(RunRecord::default()),
-            main: Mutex::new(Vec::new()),
+            convs,
+            system_default: config.system_default,
+            entry_package: config.entry_package,
+            entry_may_replace: config.entry_may_replace,
+            turn_appended: Mutex::new(false),
+            text: config.text,
+            observer: config.observer,
+            safe_points: config.safe_points,
+            announced: Mutex::new(std::collections::BTreeSet::new()),
             prepared: Mutex::new(None),
             changes: config.changes,
         })
@@ -289,6 +341,13 @@ impl RatioHost {
     /// A new turn: a fresh seed from the operating system's generator.
     pub fn new_turn(&self) {
         *lock(&self.seed) = fresh_seed();
+        *lock(&self.turn_appended) = false;
+        self.convs.new_turn();
+    }
+
+    /// The session's conversations.
+    pub fn conversations(&self) -> &Conversations {
+        &self.convs
     }
 
     /// Every frame opened so far, with the permission mode it opened with.
@@ -316,17 +375,42 @@ impl RatioHost {
         lock(&self.record).clone()
     }
 
+    /// The labels the main conversation holds now.
+    pub fn main_labels(&self) -> Labels {
+        self.convs.labels(MAIN_CONVERSATION).unwrap_or(Labels::NONE)
+    }
+
     /// The main conversation as the program appended to it.
     pub fn main_conversation(&self) -> Vec<MainMessage> {
-        lock(&self.main).clone()
+        self.convs
+            .main_messages()
+            .into_iter()
+            .map(|m| MainMessage {
+                role: m.role,
+                text: m.text,
+            })
+            .collect()
     }
 
     fn record(&self) -> MutexGuard<'_, RunRecord> {
         lock(&self.record)
     }
 
-    fn append_main(&self, role: &'static str, text: String) {
-        lock(&self.main).push(MainMessage { role, text });
+    fn append_main(&self, role: &'static str, text: String, labels: Labels) {
+        let _ = self
+            .convs
+            .append("", MAIN_CONVERSATION, ConvMessage::new(role, text, labels));
+        self.note_labelled(MAIN_CONVERSATION);
+    }
+
+    /// Tells the observer when a conversation holds its first labelled message.
+    fn note_labelled(&self, conv: i64) {
+        if let Some(observer) = &self.observer
+            && let Some((message, labels)) = self.convs.first_labelled(conv)
+            && lock(&self.announced).insert(conv)
+        {
+            observer.conversation_labelled(conv, message, labels.bits());
+        }
     }
 
     fn notice(&self, message: String) {
@@ -415,18 +499,70 @@ impl RatioHost {
                 req.model.0
             )));
         }
-        if req.raw {
-            return Err(HostError::unsupported(
-                "`model.complete` (a raw completion) needs the completions route, which arrives \
-                 with the model request seam in RatioHost stage 2",
-            ));
+        let opts = options_of(&req.options);
+        let (mut seam, temperature_dropped) =
+            self.seam_for(frame, &entry, opts.as_ref(), req.temperature)?;
+        if req.require_schema && req.schema.is_none() {
+            return Err(HostError::Invalid {
+                message: "a schema is required and none was given".to_owned(),
+            });
         }
+        // A schema that is not JSON is never written to a request, so it cannot be enforced.
+        if req.require_schema
+            && req
+                .schema
+                .as_deref()
+                .is_some_and(|s| serde_json::from_str::<serde_json::Value>(s).is_err())
+        {
+            return Err(HostError::Invalid {
+                message: "the required schema is not valid JSON".to_owned(),
+            });
+        }
+        // A schema is sent only where the backend can enforce it; a call that requires the
+        // enforcement fails here, before anything is sent or spent.
+        let can_enforce = structured_of(&entry);
+        if req.require_schema && !can_enforce {
+            return Err(HostError::unsupported(format!(
+                "`{}` requires the reply schema to be enforced, which the model `{}` does not \
+                 do",
+                req.builtin, req.model.0
+            )));
+        }
+        if can_enforce {
+            seam.schema = req.schema.as_deref().map(str::to_owned);
+        }
+        let logprobs_dropped = req.logprobs && !entry.card.logprobs;
+        if req.logprobs && entry.card.logprobs {
+            seam.logprobs = Some(sampling_u8(frame, opts.as_ref(), "logprobs").unwrap_or(0));
+        }
+        let raw = if req.raw {
+            if !entry.client.seam_support().raw {
+                return Err(HostError::unsupported(format!(
+                    "`{}` (a raw completion) needs a completions route, which the model `{}` \
+                     does not have",
+                    req.builtin, req.model.0
+                )));
+            }
+            Some(models::rendered_text(&req.rendered))
+        } else {
+            None
+        };
         self.admit(frame, &entry)?;
         self.notice_dropped(frame, req);
-        let messages = models::chat_messages(&req.rendered)?;
+        if temperature_dropped {
+            self.notice_unapplied("a temperature", &entry);
+        }
+        if logprobs_dropped {
+            self.notice_unapplied("log probabilities", &entry);
+        }
+        let messages = if raw.is_some() {
+            Vec::new()
+        } else {
+            models::chat_messages(&req.rendered)?
+        };
         let input_estimate = estimate_tokens(&models::rendered_text(&req.rendered));
-        Ok(models::start(
-            &self.runtime,
+        Ok(self.start_stream(
+            frame,
             cx,
             StreamRequest {
                 entry,
@@ -435,43 +571,110 @@ impl RatioHost {
                 input_estimate,
                 labels,
                 usage: self.usage.clone(),
+                seam,
+                raw,
+                extras: Arc::default(),
+                observe: None,
             },
+            false,
         ))
     }
 
+    /// Starts `request`, reported to the observer as a harness agent's call unless it is the
+    /// main conversation's own chat (`main`).
+    fn start_stream(
+        &self,
+        frame: &FrameCtx,
+        cx: EffectCtx,
+        mut request: StreamRequest,
+        main: bool,
+    ) -> models::HostStream {
+        if !main && let Some(observer) = &self.observer {
+            request.observe = Some(models::Observe {
+                observer: Arc::clone(observer),
+                agent: frame.path.to_string(),
+                harness: frame.harness.to_string(),
+                model: request.entry.name.clone(),
+            });
+        }
+        models::start(&self.runtime, cx, request)
+    }
+
+    /// The seam a request sets from the program's sampling (the call's `opts`, else the
+    /// frame's): the temperature (`temperature`, then the built-in's own default). The schema
+    /// and log probabilities are added by the caller, which knows what the call asked for.
+    ///
+    /// A temperature goes only where the client sends one and the model takes it (never to a
+    /// reasoning model); otherwise it is left out and the second value says it was dropped, for
+    /// the caller's notice.
+    fn seam_for(
+        &self,
+        frame: &FrameCtx,
+        entry: &ModelEntry,
+        opts: Option<&Value>,
+        default_temperature: Option<f64>,
+    ) -> Result<(RequestSeam, bool), HostError> {
+        let temperature = sampling_value(frame, opts, "temperature")
+            .and_then(|v| v.as_float().or_else(|| v.as_int().map(|i| i as f64)))
+            .or(default_temperature);
+        if let Some(t) = temperature
+            && !(0.0..=2.0).contains(&t)
+        {
+            return Err(HostError::Invalid {
+                message: format!("a temperature of {t} is outside 0 to 2"),
+            });
+        }
+        let takes = entry.client.seam_support().temperature
+            && imperium_models::takes_temperature(&entry.model_id);
+        Ok((
+            RequestSeam {
+                temperature: temperature.filter(|_| takes),
+                ..RequestSeam::default()
+            },
+            temperature.is_some() && !takes,
+        ))
+    }
+
+    /// A notice, once per session and kind, for an option a call asked for that the model's
+    /// client does not apply: the call went without it.
+    fn notice_unapplied(&self, what: &'static str, entry: &ModelEntry) {
+        if lock(&self.dropped).insert(what) {
+            self.notice(format!(
+                "a Ratio program asked for {what} on a call to the model `{}`, whose endpoint \
+                 does not apply it; the call went without it",
+                entry.name
+            ));
+        }
+    }
+
     /// A notice, once per session and kind, for what a program asked of a model call that
-    /// stage 1 does not send: the model request seam (sampling, effort, schemas, log
-    /// probabilities) arrives in RatioHost stage 2.
+    /// Imperium does not send yet: the reasoning effort and thinking, and the sampling fields
+    /// other than the temperature and log probabilities.
     fn notice_dropped(&self, frame: &FrameCtx, req: &ModelRequest) {
-        let opts = req
-            .options
+        let opts = options_of(&req.options);
+        // A field present with no value (`none`) asks for nothing.
+        let in_opts = |field: &str| {
+            opts.as_ref()
+                .and_then(|o| o.field(field))
+                .is_some_and(|v| !v.is_none())
+        };
+        let set = |value: &Option<Value>| value.as_ref().is_some_and(|v| !v.is_none());
+        let other_sampling = ["top_p", "top_k", "seed", "min_p", "frequency_penalty"]
             .iter()
-            .find(|(n, _)| &**n == "opts")
-            .map(|(_, v)| v.clone());
-        let in_opts = |field: &str| opts.as_ref().and_then(|o| o.field(field)).is_some();
+            .any(|f| sampling_value(frame, opts.as_ref(), f).is_some());
         let asked = [
-            (
-                "sampling",
-                frame.settings.sampling.is_some() || in_opts("sampling"),
-            ),
-            ("temperature", req.temperature.is_some()),
-            (
-                "effort",
-                frame.settings.effort.is_some() || in_opts("effort"),
-            ),
+            ("sampling other than the temperature", other_sampling),
+            ("effort", set(&frame.settings.effort) || in_opts("effort")),
             (
                 "thinking",
-                frame.settings.thinking.is_some() || in_opts("thinking"),
+                set(&frame.settings.thinking) || in_opts("thinking"),
             ),
-            ("a JSON Schema for the reply", req.schema.is_some()),
-            ("log probabilities", req.logprobs),
         ];
         for (what, set) in asked {
             if set && lock(&self.dropped).insert(what) {
                 self.notice(format!(
                     "a Ratio program asked for {what} on a model call, which Imperium does not \
-                     send yet (the model request seam arrives in RatioHost stage 2); the call \
-                     went without it"
+                     send yet; the call went without it"
                 ));
             }
         }
@@ -529,6 +732,36 @@ impl RatioHost {
     }
 }
 
+/// The `opts` argument of a request, if the program gave one.
+fn options_of(options: &[(Arc<str>, Value)]) -> Option<Value> {
+    options
+        .iter()
+        .find(|(n, _)| &**n == "opts")
+        .map(|(_, v)| v.clone())
+        .filter(|v| !v.is_none())
+}
+
+/// A sampling field: the call's `opts.sampling`, else the frame's `sampling` setting.
+fn sampling_value(frame: &FrameCtx, opts: Option<&Value>, name: &str) -> Option<Value> {
+    opts.and_then(|o| o.field("sampling"))
+        .filter(|s| !s.is_none())
+        .and_then(|s| s.field(name))
+        .or_else(|| frame.settings.sampling.as_ref().and_then(|s| s.field(name)))
+        .filter(|v| !v.is_none())
+}
+
+fn sampling_u8(frame: &FrameCtx, opts: Option<&Value>, name: &str) -> Option<u8> {
+    sampling_value(frame, opts, name)
+        .and_then(|v| v.as_int())
+        .map(|n| u8::try_from(n.clamp(0, 20)).unwrap_or(20))
+}
+
+/// Whether a schema may be sent to the model: its card says the backend enforces one, and it is
+/// not a row Imperium never sends one to (`ncm:`: no schema route, the reply is validated).
+fn structured_of(entry: &ModelEntry) -> bool {
+    entry.card.structured != ::ratio::host::Structured::None && !entry.spec.starts_with("ncm:")
+}
+
 /// The labels of a model request: its rendered parts' and its options'.
 fn request_labels(req: &ModelRequest) -> Labels {
     req.options
@@ -549,14 +782,6 @@ impl Drop for Withdraw {
     }
 }
 
-/// The chained digest of the main conversation: `d(k) = H(d(k-1), H(message k))`.
-fn chain(messages: &[MainMessage]) -> Digest {
-    messages.iter().fold(Digest([0; 32]), |prev, m| {
-        let message = ::ratio::tape::value_digest(&Value::text(&format!("{}\n{}", m.role, m.text)));
-        ::ratio::tape::value_digest(&Value::text(&format!("{}{}", prev.hex(), message.hex())))
-    })
-}
-
 impl Host for RatioHost {
     fn generate(
         self: Arc<Self>,
@@ -574,33 +799,27 @@ impl Host for RatioHost {
             Err(e) => return ready(Err(e)),
         };
         // The same path as `stream`, collected: a cancelled `generate` spends what it reports.
+        let schema_asked = req.schema.is_some();
+        let required = req.require_schema;
+        let builtin = req.builtin.clone();
         Box::pin(async move {
-            let mut text = String::new();
-            loop {
-                match std::future::poll_fn(|cx| stream.poll_next(cx)).await {
-                    StreamItem::Delta(d) => text.push_str(&d.value),
-                    StreamItem::End(end) if end.finish == ::ratio::host::Finish::Cancelled => {
-                        return Err(HostError::Cancelled(if remote {
-                            ::ratio::host::CancelOutcome::Abandoned
-                        } else {
-                            ::ratio::host::CancelOutcome::Aborted
-                        }));
-                    }
-                    StreamItem::End(end) => {
-                        return Ok(ModelResponse {
-                            // A secret request reaches a local model only, and its reply is
-                            // secret.
-                            text: Labelled::new(text, labels),
-                            usage: end.usage,
-                            tokens: None,
-                            finish: end.finish,
-                            // No constrained decoding yet.
-                            constrained: None,
-                        });
-                    }
-                    StreamItem::Failed(e, _) => return Err(e),
-                }
+            let got = collect(&mut stream, None).await?;
+            if got.end.finish == ::ratio::host::Finish::Cancelled {
+                return Err(HostError::Cancelled(if remote {
+                    ::ratio::host::CancelOutcome::Abandoned
+                } else {
+                    ::ratio::host::CancelOutcome::Aborted
+                }));
             }
+            // Enforced only when the client wrote the schema to the request: a call that
+            // required it gets no unconstrained reply in its place.
+            if required && got.enforced.is_none() {
+                return Err(HostError::unsupported(format!(
+                    "`{builtin}` requires the reply schema to be enforced, and the request went \
+                     without it"
+                )));
+            }
+            Ok(got.into_response(labels, schema_asked))
         })
     }
 
@@ -715,67 +934,101 @@ impl Host for RatioHost {
         Labels::NONE
     }
 
-    fn conversation(&self, _frame: &FrameCtx, which: ConvSelector) -> Result<ConvId, HostError> {
+    fn conversation(&self, frame: &FrameCtx, which: ConvSelector) -> Result<ConvId, HostError> {
         match which {
-            ConvSelector::Main => Ok(ConvId(MAIN_CONVERSATION as u64)),
-            ConvSelector::Current => Err(HostError::unsupported(
-                "conversations other than the main one arrive in RatioHost stage 2",
-            )),
+            ConvSelector::Main => Ok(self.convs.main()),
+            ConvSelector::Current => self.current_conversation(frame),
         }
     }
 
     fn conversation_digest(&self, _frame: &FrameCtx, conv: ConvId) -> Result<Digest, HostError> {
-        if conv.0 != MAIN_CONVERSATION as u64 {
-            return Err(HostError::NotFound {
-                message: format!("no conversation {}", conv.0),
-            });
-        }
-        Ok(chain(&lock(&self.main)))
+        self.convs.digest(conv.0 as i64)
     }
 
     fn conversation_labels(&self, _frame: &FrameCtx, conv: ConvId) -> Result<Labels, HostError> {
-        if conv.0 != MAIN_CONVERSATION as u64 {
-            return Err(HostError::NotFound {
-                message: format!("no conversation {}", conv.0),
-            });
-        }
-        Ok(Labels::NONE)
+        self.convs.labels(conv.0 as i64)
     }
 
     fn chat(
         self: Arc<Self>,
-        _frame: FrameCtx,
-        _cx: EffectCtx,
-        _conv: ConvId,
+        frame: FrameCtx,
+        cx: EffectCtx,
+        conv: ConvId,
         req: RatioChatRequest,
     ) -> HostFuture<Result<ModelResponse, HostError>> {
-        ready(Err(HostError::unsupported(format!(
-            "`{}` on a conversation arrives in RatioHost stage 2",
-            req.builtin
-        ))))
+        match self.begin_chat(&frame, cx, conv, &req) {
+            Ok(call) => {
+                let host = Arc::clone(&self);
+                let (owner, id, labels) = (call.owner.clone(), call.conv, call.labels);
+                let collected = self.spawn(call.run());
+                // The reply joins the conversation in the poll that hands it to the program:
+                // a call dropped or cancelled before then adds nothing.
+                Box::pin(async move {
+                    let got = collected.await?;
+                    // Labelled as the conversation is: the model read it.
+                    let labels = host
+                        .convs
+                        .append_reply(&owner, id, got.text.clone(), labels)?;
+                    host.note_labelled(id);
+                    Ok(got.into_response(labels, false))
+                })
+            }
+            Err(e) => ready(Err(e)),
+        }
     }
 
     fn open_frame(&self, parent: &FrameCtx, child: &FrameCtx) -> Result<(), HostError> {
         if child.kind == FrameKind::Entry
             && let Some(system) = &child.main_system
         {
-            // No prompt is silently left unapplied: the turn fails before any model call.
-            let kind = if system.is_append() {
-                "system_append"
-            } else {
-                "system"
-            };
-            let message = format!(
-                "the harness entry sets `{kind}` for the main conversation, which Imperium \
-                 applies from RatioHost stage 2; the turn did not run"
-            );
-            self.notice(message.clone());
-            return Err(HostError::unsupported(message));
+            // No prompt is silently left unapplied, and none is applied that its source may not
+            // set: the turn fails before any model call.
+            if !system.is_append() && !self.entry_may_replace {
+                let message = format!(
+                    "the package `{}` sets `system`, which replaces the engine's system prompt; \
+                     only a package from the `std` or `user` source may (it may use \
+                     `system_append`); the turn did not run",
+                    self.entry_package
+                );
+                self.notice(message.clone());
+                return Err(HostError::Denied {
+                    by: DeniedBy::Attenuation,
+                    message,
+                });
+            }
         }
-        self.frames.open(parent, child)
+        // The parent's context from Imperium's own record, read before the child's record goes
+        // on (an entry's sits at its parent's path).
+        let parent_context = self
+            .frames
+            .scope_of(&parent.path)
+            .map_or(::ratio::frame::Context::None, |s| s.context);
+        self.frames.open(parent, child)?;
+        if child.kind == FrameKind::Entry
+            && let Some(system) = &child.main_system
+        {
+            self.convs.set_main_system(match system {
+                ::ratio::frame::MainSystem::Replace(text) => text.to_string(),
+                ::ratio::frame::MainSystem::Append(text) => {
+                    imperium_api::framing::ratio::join_sections(&[
+                        &self.system_default,
+                        text.as_ref(),
+                    ])
+                }
+            });
+        }
+        self.convs.open_frame(
+            &parent.path,
+            parent_context,
+            &child.path,
+            child.kind == FrameKind::Block,
+            child.scope.context,
+        );
+        Ok(())
     }
 
     fn close_frame(&self, frame: &FrameCtx, _outcome: FrameOutcome) {
+        self.convs.close(&frame.path);
         self.frames.close(&frame.path);
     }
 
@@ -879,6 +1132,263 @@ impl Host for RatioHost {
             events.push(format!("{} {}", event.builtin, shown.join(" ")));
         }
         Ok(())
+    }
+}
+
+/// What a collected reply holds.
+struct Collected {
+    text: String,
+    end: ::ratio::host::StreamEnd,
+    tokens: Option<Vec<TokenLogprob>>,
+    enforced: Option<Enforced>,
+}
+
+impl Collected {
+    fn into_response(self, labels: Labels, schema_asked: bool) -> ModelResponse {
+        ModelResponse {
+            // A secret request reaches a local model only, and its reply is secret.
+            text: Labelled::new(self.text, labels),
+            usage: self.end.usage,
+            tokens: self.tokens.map(|t| {
+                t.into_iter()
+                    .map(|t| ::ratio::host::TokenLogprob {
+                        token: t.token,
+                        logprob: t.logprob,
+                        top: t.top,
+                    })
+                    .collect()
+            }),
+            finish: self.end.finish,
+            // Claimed only for a request with a schema, and only as the client reported it.
+            constrained: self.enforced.filter(|_| schema_asked).map(|e| match e {
+                Enforced::Native => ::ratio::host::Mechanism::Native,
+                Enforced::Grammar => ::ratio::host::Mechanism::Grammar,
+            }),
+        }
+    }
+}
+
+/// Reads a stream to its end, handing each delta to `sink`.
+async fn collect(
+    stream: &mut models::HostStream,
+    sink: Option<&Arc<dyn TextSink>>,
+) -> Result<Collected, HostError> {
+    let mut text = String::new();
+    loop {
+        match std::future::poll_fn(|cx| stream.poll_next(cx)).await {
+            StreamItem::Delta(d) => {
+                if let Some(sink) = sink
+                    && d.labels.is_empty()
+                {
+                    sink.delta(&d.value);
+                }
+                text.push_str(&d.value);
+            }
+            StreamItem::End(end) => {
+                let extras = stream.extras.lock().unwrap_or_else(PoisonError::into_inner);
+                return Ok(Collected {
+                    text,
+                    end,
+                    tokens: extras.tokens.clone(),
+                    enforced: extras.enforced,
+                });
+            }
+            StreamItem::Failed(e, _) => return Err(e),
+        }
+    }
+}
+
+/// A chat call that passed its checks and is ready to run.
+struct ChatCall {
+    host: Arc<RatioHost>,
+    stream: models::HostStream,
+    owner: String,
+    conv: i64,
+    labels: Labels,
+    main: bool,
+    remote: bool,
+}
+
+impl ChatCall {
+    /// Reads the reply to its end; the caller appends it once it is delivered.
+    async fn run(mut self) -> Result<Collected, HostError> {
+        let sink = self.main.then(|| self.host.text.clone()).flatten();
+        let got = collect(&mut self.stream, sink.as_ref()).await?;
+        if got.end.finish == ::ratio::host::Finish::Cancelled {
+            // A cancelled call adds nothing to the conversation.
+            return Err(HostError::Cancelled(if self.remote {
+                ::ratio::host::CancelOutcome::Abandoned
+            } else {
+                ::ratio::host::CancelOutcome::Aborted
+            }));
+        }
+        Ok(got)
+    }
+}
+
+impl RatioHost {
+    /// `context.current()`: the frame's conversation by its `context` setting (a block's is
+    /// its nearest non-block ancestor's).
+    fn current_conversation(&self, frame: &FrameCtx) -> Result<ConvId, HostError> {
+        // A frame that never opened through `open_frame` (the session's own) by Imperium's
+        // record of it, never by the context passed in.
+        let context = self
+            .frames
+            .scope_of(&frame.path)
+            .map_or(::ratio::frame::Context::None, |s| s.context);
+        self.convs.current(&frame.path, context)
+    }
+
+    /// The checks of a `model.chat` and the start of its request.
+    fn begin_chat(
+        self: &Arc<Self>,
+        frame: &FrameCtx,
+        cx: EffectCtx,
+        conv: ConvId,
+        req: &RatioChatRequest,
+    ) -> Result<ChatCall, HostError> {
+        if req.instructions.is_some() {
+            // Imperium never renders a prompt itself; Ratio's render function is not in the
+            // pin yet. Nothing is sent and the conversation is unchanged.
+            return Err(HostError::unsupported(format!(
+                "`{}` with instructions needs Ratio's prompt render function, which is not in \
+                 this release's pin; no model was called and the conversation is unchanged",
+                req.builtin
+            )));
+        }
+        let id = conv.0 as i64;
+        let main = id == MAIN_CONVERSATION;
+        if main && !*lock(&self.turn_appended) {
+            return Err(HostError::Invalid {
+                message: "the main conversation has no message of this turn yet: call \
+                          `context.append_turn` first"
+                    .to_owned(),
+            });
+        }
+        let owner = if main {
+            String::new()
+        } else {
+            self.convs.owner(&frame.path)
+        };
+        let name = req
+            .model
+            .as_ref()
+            .map(|m| m.0.to_string())
+            .or_else(|| self.frame_model(frame).map(|m| m.name.clone()))
+            .ok_or_else(|| HostError::NotFound {
+                message: "no model in this session".to_owned(),
+            })?;
+        let entry = self.model(&name)?.clone();
+        let view = self.convs.view(&owner, id)?;
+        let labels = view.labels
+            | req
+                .options
+                .iter()
+                .fold(Labels::NONE, |acc, (_, v)| acc | v.scan());
+        if (req.secret || !labels.is_empty()) && entry.location != Location::Local {
+            return Err(HostError::secrecy(format!(
+                "Imperium refuses a labelled conversation to the hosted model `{name}`"
+            )));
+        }
+        let opts = options_of(&req.options);
+        let (seam, temperature_dropped) = self.seam_for(frame, &entry, opts.as_ref(), None)?;
+        self.admit(frame, &entry)?;
+        if temperature_dropped {
+            self.notice_unapplied("a temperature", &entry);
+        }
+        // The safe point only once every check passed: a refused call takes nothing in. What
+        // it takes in is unlabelled, so the labels checked above still hold.
+        let view = if main {
+            self.take_safe_point();
+            self.convs.view(&owner, id)?
+        } else {
+            view
+        };
+        let mut messages = Vec::with_capacity(view.messages.len() + 1);
+        if !view.system.is_empty() {
+            messages.push(ChatMessage::System {
+                content: view.system.clone(),
+            });
+        }
+        for m in &view.messages {
+            messages.push(match m.role {
+                "assistant" => ChatMessage::Assistant {
+                    content: Some(m.text.clone()),
+                    tool_calls: Vec::new(),
+                },
+                "system" => ChatMessage::System {
+                    content: m.text.clone(),
+                },
+                _ => ChatMessage::user(m.text.clone()),
+            });
+        }
+        let input_estimate = messages
+            .iter()
+            .map(|m| estimate_tokens(&m.to_wire().to_string()))
+            .sum();
+        let remote = entry.location != Location::Local;
+        let stream = self.start_stream(
+            frame,
+            cx,
+            StreamRequest {
+                entry,
+                messages,
+                max_tokens: req.max_tokens,
+                input_estimate,
+                labels,
+                usage: self.usage.clone(),
+                seam,
+                raw: None,
+                extras: Arc::default(),
+                observe: None,
+            },
+            main,
+        );
+        Ok(ChatCall {
+            host: Arc::clone(self),
+            stream,
+            owner,
+            conv: id,
+            labels,
+            main,
+            remote,
+        })
+    }
+
+    /// The safe point before a model call on the main conversation: what waited is taken in,
+    /// steering then background notices, framed as the native loop frames them. Returns the
+    /// steering texts and the number of notices taken.
+    fn take_safe_point(&self) -> (Vec<String>, usize) {
+        let Some(points) = &self.safe_points else {
+            return (Vec::new(), 0);
+        };
+        let steering = points.steering();
+        for text in &steering {
+            let text = imperium_api::framing::defuse_harness_tags(text);
+            self.append_main(
+                "user",
+                format!(
+                    "<steering>
+{text}
+</steering>"
+                ),
+                Labels::NONE,
+            );
+        }
+        let notices = points.notices();
+        for text in &notices {
+            let text = imperium_api::framing::defuse_harness_tags(text);
+            self.append_main(
+                "user",
+                format!(
+                    "<background-notice>
+{text}
+</background-notice>"
+                ),
+                Labels::NONE,
+            );
+        }
+        (steering, notices.len())
     }
 }
 

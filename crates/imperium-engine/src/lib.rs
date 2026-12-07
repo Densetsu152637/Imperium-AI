@@ -31,6 +31,11 @@ mod read_gate;
 mod replay;
 mod review;
 mod sampling_summary;
+#[allow(
+    dead_code,
+    reason = "the ejection and pin stages use what this stage only records"
+)]
+mod scope;
 mod session;
 mod spill;
 mod status;

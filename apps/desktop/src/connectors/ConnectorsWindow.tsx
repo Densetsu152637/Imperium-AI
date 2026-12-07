@@ -12,7 +12,7 @@ import { IconButton } from "../components/IconButton";
 import { Notice } from "../components/Notice";
 import { Tabs, tabPanelProps } from "../components/Tabs";
 import { EmptyState } from "../components/EmptyState";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { userCaller } from "../daemon/userCall";
 import { openExternal } from "../shared/openExternal";
 import { message } from "./common";

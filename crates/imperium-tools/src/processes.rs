@@ -25,6 +25,8 @@ pub(crate) const MAX_BUFFER: usize = 1024 * 1024;
 const MAX_READ: usize = 30_000;
 /// How long `command_stop` waits for the process to end.
 const STOP_WAIT: Duration = Duration::from_secs(10);
+/// How long [`Processes::stop_all_now`] waits for the killed processes to be gone.
+const KILL_CONFIRM_WAIT: Duration = Duration::from_secs(2);
 /// Lines of a finished command's output a completion notice carries.
 const NOTICE_LINES: usize = 5;
 /// Longest line a completion notice carries, in characters.
@@ -591,6 +593,47 @@ impl Processes {
         kill_all(self.stop_entries());
     }
 
+    /// Like [`Processes::stop_all`], but the kills have finished when it returns, for a caller
+    /// about to delete or move the folder the commands may be holding open. It blocks briefly
+    /// (the kill runs helper programs), so call it from a blocking context or accept the pause.
+    pub fn stop_all_now(&self) {
+        let (kill, wait) = {
+            let mut table = lock(&self.0);
+            let mut kill = Vec::new();
+            let mut wait = Vec::new();
+            for entry in &mut table.entries {
+                if entry.active() {
+                    let killer = entry.stop();
+                    wait.push(killer.clone());
+                    kill.push(killer);
+                } else if entry.killed {
+                    // Stopped earlier (`command_stop`, or `stop_all`'s kill still in flight):
+                    // not killed again, but waited for.
+                    wait.push(entry.killer.clone());
+                }
+            }
+            (kill, wait)
+        };
+        for killer in &kill {
+            killer.kill();
+        }
+        let deadline = Instant::now() + KILL_CONFIRM_WAIT;
+        while wait.iter().any(Killer::alive) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The text of every command that is still running or left processes running, oldest
+    /// first, for telling the user what keeps a folder in use.
+    pub fn active_commands(&self) -> Vec<String> {
+        lock(&self.0)
+            .entries
+            .iter()
+            .filter(|entry| entry.active())
+            .map(|entry| entry.command.clone())
+            .collect()
+    }
+
     /// Like [`Processes::stop_all`], waiting up to `timeout` for the kills to finish (the
     /// daemon is shutting down).
     pub async fn stop_all_and_wait(&self, timeout: Duration) {
@@ -907,6 +950,36 @@ mod tests {
         for id in &ids {
             wait_for_output(&processes, id, ": stopped").await;
         }
+        assert_eq!(processes.running(), 0);
+    }
+
+    #[tokio::test]
+    async fn active_commands_lists_what_runs_and_stop_all_now_ends_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let processes = workspace.processes().clone();
+        assert!(processes.active_commands().is_empty());
+        let id = processes.start(&workspace, slow_printer()).unwrap();
+        wait_for_output(&processes, &id, "started").await;
+        assert_eq!(
+            processes.active_commands(),
+            vec![slow_printer().to_string()]
+        );
+        let members = lock(&processes.0).entries[0].killer.members();
+        assert!(!members.is_empty());
+        processes.stop_all_now();
+        // Gone when the call returns; a short poll only absorbs Windows' lag in reporting it.
+        for _ in 0..20 {
+            if members.iter().all(|pid| !exists(*pid)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            members.iter().all(|pid| !exists(*pid)),
+            "stop_all_now returned with processes still alive"
+        );
+        assert!(processes.active_commands().is_empty());
         assert_eq!(processes.running(), 0);
     }
 

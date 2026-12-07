@@ -14,7 +14,7 @@ import { LoadingState } from "../components/LoadingState";
 import { IconButton } from "../components/IconButton";
 import { Notice } from "../components/Notice";
 import { Tabs, tabPanelProps } from "../components/Tabs";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { BrowseView, DetailView } from "./BrowseView";
 import { InstalledView, type Scope } from "./InstalledView";
 import { MarketplacesView } from "./MarketplacesView";
