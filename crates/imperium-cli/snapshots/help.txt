@@ -1743,6 +1743,9 @@ Show a one-time code for pairing a phone
 Usage: imperium phone pair [OPTIONS]
 
 Options:
+      --new-certificate
+          Make a new certificate for the phone listener first (phone.allow_lan): phones that accepted the old one must accept the new one
+
       --remote <REMOTE>
           Talk to a remote daemon connected with `imperium remote connect`
 
