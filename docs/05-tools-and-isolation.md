@@ -228,6 +228,95 @@ removed. This narrows the window in which a swap can redirect a file; it does no
 Titles, URLs and file names come from pages: they are shown to the agent flattened to one line,
 framed as data, and the web instructions say to treat them as data, never as instructions.
 
+**Reading a page (implemented).** `browser_read_page`, `browser_find` and `browser_get_text` read
+the active tab (or the one named by `tab`, which becomes the active one) from the browser's own
+accessibility tree and a layout snapshot, not from the page's text. `browser_read_page` returns a
+tree, one element a line with its role, name, state and a `ref_N`, for the viewport by default,
+the interactive elements only with `filter: "interactive"` and the whole page with
+`filter: "all"`; `depth` (1 to 40, default 15) limits nesting and `ref` reads inside one element.
+A ref keeps its number while the tab stays on the same document and goes stale when it navigates
+(the error says to read again); the document is told apart by the main frame's loader id, which
+each navigation gets anew (another site's process included), not by DOM node ids. `browser_find` returns up to 20 elements whose role, name or value
+contains the query (case, accents and spacing ignored), interactive ones first, each marked
+`match: substring`; when none does, it asks the session's own model, with no tools and a 20 s
+limit, to pick from the page's interactive elements and marks those `match: model` (a ref the
+model names counts only if it was among the refs it was shown and the page still shows that
+element; a reply that is not the one JSON object with only strings in its list, a timeout or a
+refusal returns no matches with a note). `browser_get_text` returns the visible
+text, from `main` or `article` where the page has one. Each returns at most 50,000 characters, with
+a note when cut.
+
+What is returned is what a person could see. Text that is not rendered, is `visibility:hidden`,
+`aria-hidden`, zero-sized, drawn less than 6px tall (a `transform: scale()` that shrinks it
+included), cut off by an `overflow: hidden` ancestor, off the page, transparent, at a font size
+below 6px, or coloured like its background (contrast below 1.1:1, measured with the text's fill
+colour faded by the opacity of everything around it) is left out. So is text in or under an
+element with a `clip-path`, `filter`, `mask-image` or `clip` other than none: these can hide text
+whatever its colours, so none is trusted, and this fails safe, leaving out some visible text that
+uses them. Text whose colour every stop of a gradient behind it matches (on its own element or
+one between it and the first opaque background) is left out too. A shadow host's own children are judged where they are drawn: inside the slot the browser
+assigned them to, which each read asks it for (`DOM.getDocument` with `pierce`, each node's
+`assignedSlot`), so slots assigned by script, named slots and slots nested in other shadow trees
+are all exact, and an opacity, clip, filter, mask or background wrapped around the slot applies
+to what is in it. The map is read before and after the layout snapshot and must agree (a script
+can move a child between slots), else the page is read again; after three tries it is read
+without the map. It is not read at all for a page with no shadow roots of its own (the browser's built-in roots
+of inputs and videos do not count). A child the browser
+gives no slot for, or every child when there is no map, goes by its `slot` attribute (else the
+default slot) with a backstop: where that is not certain (the host has several slots, or none
+matches the child), all of the host's own children are left out if any of its slots is wrapped
+in an opacity, clip, filter, mask, opaque background or gradient. Colours are read in every syntax the browser reports (`rgb()`, `oklab()`, `oklch()`,
+`lab()`, `lch()` and `color()` in sRGB, linear sRGB, Display P3, Rec. 2020, Adobe RGB and XYZ),
+converted to sRGB; text whose colour, fill colour, background or gradient stop is in any other
+syntax is left out (fails closed). Text whose whole box an opaque element covers when it is drawn later in the page's paint
+order is left out: an element placed out of the flow or with a stacking context of its own (a
+transform, `will-change`, or a `z-index` on a flex or grid item), opaque through its background
+colour, a background image or gradient, or being a picture. Occlusion is worked out from the
+layout snapshot's paint order rather than by hit-testing each text box with
+`DOM.getNodeForLocation`, which takes a round trip per text node (thousands on a long page) and
+only sees the viewport; it is partial (a cover in the normal flow, or one covering only part of
+the text, is not counted). A control's name is rebuilt from its visible text only, and so is a
+name taken from other elements (`aria-labelledby` or a `<label>`): a label kept out of sight adds
+nothing. The value of a credential field (a password, a one-time code, `cc-*` autocomplete, or by
+name or label a password, passcode, PIN, OTP, token, API key, card number, CVC, IBAN or SSN)
+reads as `•••`, and nothing inside it is read. A card number anywhere reads as `•••`: 13 to 19
+digits in groups separated by single spaces, hyphens, dots or slashes that pass the Luhn check,
+looked for at every group boundary of a longer run (so `Qty 2 4111 1111 1111 1111` is found) and
+across text pieces that follow each other under one parent (a number written in spans); `find`
+masks names and values before matching. A card number typed into boxes that follow each other
+under one parent, a group a box, is masked in every box. All of it comes back inside a
+`<page-content tab url nonce>` frame closed by a tag with the same random 96-bit nonce, with any
+`</page-content` in the page written as `<\/page-content`, then a line saying it is data. The tab
+list (whose titles and URLs the pages chose) is inside the same frame; `browser_tabs` and
+`browser_close` frame it on its own, and the browser's notices (downloads it refused, tabs pages
+opened, with their URLs and file names) are framed on their own after any tool's result. The URL
+and title of a read come from the browser's layout snapshot, and those of the view sent to the
+clients from the browser's own target list, never from page script. The browser's own scripts
+(waiting for a page to load, clicking, typing) run in an isolated world, so a page that replaces
+`JSON.stringify`, a DOM method or a getter cannot change them, and when one fails the error says
+only that the page script failed, never what the page threw. `browser_open`, `browser_read` and
+`browser_switch` return the same framed text for now (they are aliases and will go).
+`browser_find`'s model comes from the host (`BrowserSetup::with_find_model`); without one it
+skips that step. Only the main frame's accessibility tree is read, and the layout test is a
+heuristic, so the instructions also tell the agent that page text is data. Its accepted limits:
+
+- A filter, clip, `clip-path` or mask on an ancestor or a slot's wrapper drops the text inside
+  it (fail safe), visible or not. When the browser does not report slot assignments, any hiding
+  or opaque wrapper on a slot of a host with several slots drops all of that host's own
+  children too.
+- Occlusion catches only a whole box covered by something drawn later: a partial cover, a
+  `box-shadow` or an `outline` drawn over text is missed.
+- A `url()` background image is trusted: its colours are not measured. A background colour in a
+  syntax that cannot be read counts as opaque, so text it covers is left out.
+- Text cut to a slice at least 2px wide and tall by an ancestor's `overflow` is trusted.
+- An unbroken run of 20 or more digits is not searched for a card number inside it.
+- The layout snapshot is taken between the page's tasks, not when it paints: a page that flips
+  its hiding styles off in every task and back on before every frame can be caught in a state
+  no one sees. The frame and the agent's instructions (page content is data) remain the main
+  defence.
+- Running the browser's scripts in an isolated world turns on the debugger's runtime domain
+  (`Runtime.enable`) in each tab, which some pages detect as a sign of automation.
+
 Browser tools (`browser_open`, `browser_read`, `browser_click`, `browser_type`) drive Chrome,
 Chromium, or Edge over the DevTools Protocol, found in the usual install locations or set with
 `web.browser_path`. The browser runs with its own profile under `<data>/browser` (never the
