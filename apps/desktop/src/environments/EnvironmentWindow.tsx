@@ -430,7 +430,7 @@ export function EnvironmentWindow({
           return;
         }
         // Ctrl+S (Cmd+S on macOS) saves, like the model editor.
-        if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+        if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === "s") {
           event.preventDefault();
           saveNow();
         }

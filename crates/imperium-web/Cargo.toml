@@ -14,6 +14,7 @@ test-support = []
 
 [dependencies]
 futures-util = "0.3.34"
+getrandom = "0.4.3"
 imperium-api = { version = "0.2.0", path = "../imperium-api" }
 imperium-policy = { version = "0.2.0", path = "../imperium-policy" }
 imperium-tools = { version = "0.2.0", path = "../imperium-tools" }

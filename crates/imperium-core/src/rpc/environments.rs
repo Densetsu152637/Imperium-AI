@@ -64,6 +64,11 @@ impl Connection {
                     if p.permissions.is_some() {
                         self.user_only_widening(false, "set an environment's permission rules")?;
                     }
+                    // Its worktree folder takes the place of `worktrees.location`, which is the
+                    // user's own setting: a folder anywhere the daemon may write.
+                    if p.worktree_dir.is_some() {
+                        self.user_only_widening(false, "set an environment's worktree folder")?;
+                    }
                     // The deprecated `persistent_agent` adds an agent, as `agent_create` does.
                     if p.persistent_agent == Some(true) {
                         self.user_only_widening(false, "add a persistent agent")?;
@@ -77,6 +82,9 @@ impl Connection {
                 call::<EnvironmentUpdate>(params, |p: EnvironmentUpdateParams| {
                     if p.permissions.is_some() {
                         self.user_only_widening(false, "change an environment's permission rules")?;
+                    }
+                    if p.worktree_dir.is_some() {
+                        self.user_only_widening(false, "change an environment's worktree folder")?;
                     }
                     if p.persistent_agent == Some(true) {
                         self.user_only_widening(false, "add a persistent agent")?;
