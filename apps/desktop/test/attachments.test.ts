@@ -9,6 +9,7 @@ import {
   canSend,
   deliveryLabel,
   formatBytes,
+  imageNote,
   markFailed,
   markReady,
   pastedName,
@@ -59,6 +60,7 @@ test("failed and removed chips are left out", () => {
 test("chips say how the model receives each file", () => {
   assert.match(deliveryLabel({ kind: "image" }, true), /image the model can see/);
   assert.match(deliveryLabel({ kind: "image" }, false), /cannot see images/);
+  assert.match(deliveryLabel({ kind: "image" }, false, true), /another model will describe it/);
   assert.match(deliveryLabel({ kind: "text" }, false), /included in the message/);
   assert.match(deliveryLabel({ kind: "file" }, false), /file path/);
 });
@@ -72,4 +74,16 @@ test("names and sizes read well", () => {
   assert.equal(formatBytes(512), "512 B");
   assert.equal(formatBytes(1536), "1.5 KB");
   assert.equal(formatBytes(5 * 1024 * 1024), "5.0 MB");
+});
+
+test("an image chip says whether it is described or path only when the model cannot see it", () => {
+  assert.equal(imageNote({ kind: "image" }, true, false), null, "a vision model sees it");
+  assert.equal(imageNote({ kind: "image" }, false, true), "described");
+  assert.equal(imageNote({ kind: "image" }, false, false), "path only");
+  assert.equal(imageNote({ kind: "image" }, false, undefined), "path only", "an older daemon does not say");
+  assert.equal(imageNote({ kind: "text" }, false, true), null, "only images carry the note");
+  assert.equal(imageNote(undefined, false, true), null);
+  const chips = markReady(addUploading([], "k1", "shot.png"), "k1", { attachment: staged, vision: false, describe: true });
+  assert.equal(chips[0].describe, true);
+  assert.equal(markReady(addUploading([], "k2", "b.png"), "k2", { attachment: staged, vision: false })[0].describe, false);
 });
