@@ -177,20 +177,20 @@ fn a_bare_name_two_skills_share_must_be_qualified() {
         "{error}"
     );
     assert!(skills::find(&extensions.skills, "second:debugging").is_ok());
+}
 
-    #[test]
-    fn the_approval_line_quotes_a_program_path_and_arguments_with_spaces() {
-        let run = plugins::HookRun {
-            event: "tool.before".into(),
-            matcher: String::new(),
-            command: "C:/Program Files/nodejs/node".into(),
-            args: Some(vec!["a b.mjs".into(), "--x".into()]),
-            url: None,
-            launcher: false,
-        };
-        assert_eq!(
-            run.command_line(),
-            r#""C:/Program Files/nodejs/node" "a b.mjs" --x"#
-        );
-    }
+#[test]
+fn the_approval_line_quotes_a_program_path_and_arguments_with_spaces() {
+    let run = plugins::HookRun {
+        event: "tool.before".into(),
+        matcher: String::new(),
+        command: "C:/Program Files/nodejs/node".into(),
+        args: Some(vec!["a b.mjs".into(), "--x".into()]),
+        url: None,
+        launcher: false,
+    };
+    assert_eq!(
+        run.command_line(),
+        r#""C:/Program Files/nodejs/node" "a b.mjs" --x"#
+    );
 }

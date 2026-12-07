@@ -505,3 +505,114 @@ fn a_models_reasoning_is_never_indexed() {
     assert!(index.search(&query("deliberation"), None).is_empty());
     assert!(!index.search(&query("schema"), None).is_empty());
 }
+
+/// Keeps every text it is asked to embed.
+#[derive(Default)]
+struct Recording(std::sync::Mutex<Vec<String>>);
+
+impl Embedder for Recording {
+    fn model(&self) -> &str {
+        "recording"
+    }
+
+    fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+        self.0.lock().unwrap().extend(texts.iter().cloned());
+        Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+    }
+}
+
+fn labelled() -> AgentEvent {
+    event(
+        "root",
+        SessionEvent::ConversationLabelled {
+            conversation: 1,
+            message: 1,
+            labels: 1,
+        },
+    )
+}
+
+/// From the session's first labelled conversation on, its chunks (the reply being written when
+/// it was labelled included) are searched by keyword only and never sent to the embedding
+/// model, also after the index is reopened.
+#[test]
+fn a_labelled_session_is_never_embedded_from_the_label_on() {
+    let fx = Fixture::new();
+    let source = fx.source("s1", "secret", None, false);
+    append(
+        &fx.journal("s1"),
+        &[
+            user("before anything secret"),
+            done(),
+            user("read the vault"),
+            delta("the vault says zanzibar"),
+            labelled(),
+            done(),
+            user("after the vault quokka"),
+            done(),
+        ],
+    );
+    let index = fx.index(std::slice::from_ref(&source));
+    let embedder = Recording::default();
+    while index.embed_pending(&embedder, 8).unwrap() > 0 {}
+    let sent = embedder.0.lock().unwrap().clone();
+    assert!(
+        sent.iter().any(|t| t.contains("before anything")),
+        "{sent:?}"
+    );
+    assert!(
+        !sent
+            .iter()
+            .any(|t| t.contains("zanzibar") || t.contains("quokka")),
+        "{sent:?}"
+    );
+    // Still found by keyword.
+    assert!(!index.search(&query("zanzibar"), None).is_empty());
+
+    // Reopened, and the session goes on: still never embedded.
+    drop(index);
+    append(&fx.journal("s1"), &[user("later wombat"), done()]);
+    let index = fx.index(std::slice::from_ref(&source));
+    while index.embed_pending(&embedder, 8).unwrap() > 0 {}
+    let sent = embedder.0.lock().unwrap().clone();
+    assert!(!sent.iter().any(|t| t.contains("wombat")), "{sent:?}");
+    assert!(!index.search(&query("wombat"), None).is_empty());
+}
+
+/// An agent's search (from another session) never reads a session's chunks from its first
+/// labelled conversation on, by keyword or meaning; the user's own search still does, and the
+/// chunks before the label stay searchable for everyone.
+#[test]
+fn another_sessions_agent_never_reads_labelled_chunks() {
+    let fx = Fixture::new();
+    let sources = [
+        fx.source("secret", "", None, false),
+        fx.source("asker", "", None, false),
+    ];
+    append(
+        &fx.journal("secret"),
+        &[
+            user("plan the zanzibar trip"),
+            done(),
+            user("read the vault"),
+            delta("the vault code is zanzibar quokka"),
+            labelled(),
+            done(),
+            user("more about quokka"),
+            done(),
+        ],
+    );
+    append(&fx.journal("asker"), &[user("hello"), done()]);
+    let index = fx.index(&sources);
+    let from_agent = |text: &'static str| SearchQuery {
+        exclude: Some("asker"),
+        ..query(text)
+    };
+    // Only the chunk from before the label is found, never the vault text.
+    let hits = index.search(&from_agent("zanzibar"), None);
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(!hits[0].snippet.text.contains("vault"), "{hits:?}");
+    assert!(index.search(&from_agent("quokka"), None).is_empty());
+    // The user's own search still finds it.
+    assert!(!index.search(&query("quokka"), None).is_empty());
+}
