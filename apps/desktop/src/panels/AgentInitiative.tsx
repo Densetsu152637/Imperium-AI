@@ -17,7 +17,7 @@ import { INITIATIVE_OPTIONS, actLimits, initiativeHeadline, openSuggestions } fr
 import { Field } from "../components/Field";
 import { Notice } from "../components/Notice";
 import { Select } from "../components/Select";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { userCaller } from "../daemon/userCall";
 
 type Props = {

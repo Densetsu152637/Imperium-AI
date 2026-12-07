@@ -468,10 +468,15 @@ pub(crate) const ENVIRONMENT_ONLY_SETTINGS: &[&str] = &["daemon.server"];
 
 /// Settings read only from the user's own `config.toml` and the environment, never from the app
 /// settings file (which the desktop app and `config.set` write, and an agent's command can reach)
-/// or a project's files (which are not layers at all): where secrets are kept and where the
-/// GitHub token comes from.
-pub(crate) const USER_ONLY_SETTINGS: &[&str] =
-    &["secrets.store", "secrets.directory", "github.token_source"];
+/// or a project's files (which are not layers at all): where secrets are kept, where the
+/// GitHub token comes from, and where the local socket's folder is (a socket in a folder an
+/// agent chose would put the daemon's endpoint file, and its token, where a command can read it).
+pub(crate) const USER_ONLY_SETTINGS: &[&str] = &[
+    "secrets.store",
+    "secrets.directory",
+    "github.token_source",
+    "daemon.socket_dir",
+];
 
 /// `layer` without the [`USER_ONLY_SETTINGS`], each one it held named in `warnings`.
 fn without_user_only(layer: Layer, warnings: &mut Vec<String>) -> Layer {
@@ -1223,6 +1228,32 @@ download_dir = \"models\"";
             with_project.warnings()
         );
         assert!(local.exists());
+    }
+
+    #[test]
+    fn task_scope_is_off_by_default_and_a_project_file_cannot_turn_it_on() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let project_dir = project.path().join(".imperium");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("config.toml"),
+            "[harness]\ntask_scope = \"on\"",
+        )
+        .unwrap();
+        let off = load(&paths, Some(project.path()), []).unwrap();
+        assert_eq!(
+            off.settings().unwrap().harness.task_scope,
+            crate::HarnessMode::Off
+        );
+        std::fs::write(paths.user_config_file(), "[harness]\ntask_scope = \"on\"").unwrap();
+        let on = load(&paths, Some(project.path()), []).unwrap();
+        assert_eq!(
+            on.settings().unwrap().harness.task_scope,
+            crate::HarnessMode::On
+        );
     }
 
     #[test]

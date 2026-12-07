@@ -340,7 +340,9 @@ async fn a_command_and_a_subagent_edit_appear_beside_the_roots_own_edit() {
     let (json, changes) = read(&source).await;
     assert_eq!(json["untrusted"], true);
     assert_eq!(changes.len(), 3, "{json}");
-    assert_eq!(changes["edit.txt"]["source"], "edit");
+    // The command ran after the edit and may have rewritten the file: not claimed as an edit.
+    assert_eq!(changes["edit.txt"]["source"], "unknown", "{json}");
+    assert_eq!(changes["edit.txt"]["possible"], json!(["command"]));
     assert_eq!(changes["edit.txt"]["status"], "added");
     assert_eq!(changes["sub.txt"]["source"], "subagent");
     assert_eq!(changes["cmd.txt"]["source"], "command", "{json}");

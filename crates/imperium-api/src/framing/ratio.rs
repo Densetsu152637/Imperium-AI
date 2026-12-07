@@ -287,6 +287,13 @@ pub fn frame_task(text: &str) -> String {
     )
 }
 
+/// The sections of a system message joined as Ratio's renderer joins them: in order, with a
+/// blank line between each (an empty section is kept, as the renderer keeps it; a caller with
+/// no text for a section leaves it out).
+pub fn join_sections(sections: &[&str]) -> String {
+    sections.join("\n\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

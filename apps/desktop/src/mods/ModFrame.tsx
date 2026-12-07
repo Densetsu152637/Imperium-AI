@@ -13,7 +13,7 @@ import { prefersReducedMotion } from "../settings/settings";
 import type { PetPackage, SessionSnapshot } from "@imperium/mod-sdk";
 import type { ModInfo, PetListResult, PetStripResult, SessionEventParams } from "@imperium/protocol";
 
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { insideTauri } from "../daemon/connection";
 import { getDoc, setDoc } from "../shared/store";
 import behaviourSource from "./behaviour.js?raw";

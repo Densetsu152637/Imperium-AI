@@ -38,7 +38,7 @@ import { Notice } from "../components/Notice";
 import { Select } from "../components/Select";
 import { Row } from "../components/SettingsRow";
 import { Switch } from "../components/Switch";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { userCaller } from "../daemon/userCall";
 import { AgentInitiative } from "./AgentInitiative";
 
