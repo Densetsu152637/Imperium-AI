@@ -138,6 +138,7 @@ import { formatShortcut } from "./commands/registry";
 import { bindingFor } from "./settings/shortcuts";
 import { CommandPalette, useRegisterCommands } from "./commands/CommandPalette";
 import { splashDone } from "./shared/boot";
+import { FirstUseTips } from "./tour/FirstUseTips";
 import { Tour } from "./tour/Tour";
 import { HelpMenu } from "./tour/HelpMenu";
 import { useTour } from "./tour/useTour";
@@ -1805,6 +1806,7 @@ export function App() {
         />
       )}
       <CommandPalette detached={false} />
+      {!touring && !isDetached && <FirstUseTips settings={settings} changeSettings={changeSettings} />}
       {touring && <Tour hold={approvalsWaiting && tourAuto} onEnd={endTour} />}
       {deleting && sessions[deleting] && (
         <DeleteSessionDialog
