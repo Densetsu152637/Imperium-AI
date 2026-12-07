@@ -540,7 +540,7 @@ A skill's `SKILL.md` front matter is read as the YAML subset skills use: top-lev
 lines whose value is a plain, quoted (with escapes) or block scalar (`|`, `>`, such as
 `description: >-`), a block list (`- item`) or a one-line inline list (`[a, b]`, split on commas).
 It is not full YAML: an indented mapping under a key is read as one text, and anchors, tags and
-multiple documents are not understood. A list is joined with `, ` as text, and a `name`,
+multiple documents are not understood. A list is joined into one text with a comma and a space between items, and a `name`,
 `description` or `when_to_use` that starts with `[` is kept as written (`description: [WIP] foo`).
 If a skill's front matter is not that subset the loader falls back to reading flat `key: value`
 lines, so one odd line never drops a skill. Claude Code is the reference for what each field means. A field Imperium does not act on is
