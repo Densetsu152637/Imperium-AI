@@ -520,9 +520,12 @@ impl Tree for Files<'_> {
     }
 }
 
-/// What a version of a pack offers agents by task: its candidates other than role files, as
-/// `(reference, label, root_only)`, and its entry index. `None` when the version does not load.
-fn triggers(snapshot: &Snapshot) -> Option<(BTreeSet<(String, String, bool)>, String)> {
+/// A candidate a pack offers by task: `(reference, label, root_only)`.
+type Offered = BTreeSet<(String, String, bool)>;
+
+/// What a version of a pack offers agents by task: its candidates other than role files, and its
+/// entry index. `None` when the version does not load.
+fn triggers(snapshot: &Snapshot) -> Option<(Offered, String)> {
     let pack = Pack::read(Path::new("pack"), "pack".into(), &Files(snapshot)).ok()?;
     let role_files: BTreeSet<&str> = pack.roles.values().flatten().map(String::as_str).collect();
     let offered = pack
@@ -693,7 +696,7 @@ fn findings(old: &Snapshot, new: &Snapshot, files: &[FileChange]) -> Vec<Finding
         }
         // What only the root agent was offered, now offered to every role: subagents would be
         // served instructions written for the root agent alone.
-        let shared = |set: &BTreeSet<(String, String, bool)>| -> BTreeSet<String> {
+        let shared = |set: &Offered| -> BTreeSet<String> {
             set.iter()
                 .filter(|(_, _, root_only)| !root_only)
                 .map(|(reference, _, _)| reference.clone())
