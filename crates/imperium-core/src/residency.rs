@@ -753,7 +753,11 @@ mod tests {
         assert!(controller.tick().await.is_empty());
         clock.advance(Duration::from_secs(599));
         assert!(controller.tick().await.is_empty());
+        // The dwell is up at 600 s, but the pools were measured a second ago: they are
+        // measured at most every `POOL_CHECK`, so the shrink waits for the next measurement.
         clock.advance(Duration::from_secs(1));
+        assert!(controller.tick().await.is_empty());
+        clock.advance(POOL_CHECK - Duration::from_secs(1));
         let done = controller.tick().await;
         assert_eq!(done.len(), 1, "{done:?}");
         assert_eq!(done[0].reason, Reason::Shrink);
