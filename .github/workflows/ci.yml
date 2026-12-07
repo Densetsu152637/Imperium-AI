@@ -211,10 +211,15 @@ jobs:
       - name: SearXNG pin
         env:
           DIFF_BASE: ${{ github.event.pull_request.base.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci/check-searxng-pin.sh
       # The lock pins every requirement of the pinned commit (fetches that commit's requirements.txt).
       - name: SearXNG lock covers the pinned commit
         run: bash scripts/searxng-spike.sh lock-check
+      # The pin script on recorded API answers: ancestry, merge-time age, the engine lists and the
+      # review section.
+      - name: SearXNG pin script
+        run: bash scripts/ci/test-searxng-pin.sh
       # One Ratio pin for the harnesses and the daemon.
       - name: Ratio pin
         env:

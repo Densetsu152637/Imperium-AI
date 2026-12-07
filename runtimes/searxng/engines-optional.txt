@@ -1,0 +1,5 @@
+# Engines that are off by default because their setup needs a setting the user must give. The
+# Wikimedia engines need general.contact_url, a contact address that is sent to Wikimedia in the
+# User-Agent, so they are only turned on by the user, who is told that first.
+wikipedia
+wikidata

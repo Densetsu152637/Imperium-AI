@@ -20,6 +20,7 @@
 //! a review, within `initiative.max_sessions_per_day` and `initiative.max_concurrent` (counted per
 //! agent). Those sessions are tagged with who started them and why ([`StartedBy`]).
 
+mod forge;
 mod prompt;
 mod tools;
 
@@ -174,6 +175,9 @@ struct Live {
     chats: HashMap<String, u64>,
     /// Agents that were deleted: nothing is written for them again.
     forgotten: HashSet<String>,
+    /// The issues and pull requests (`owner/name#12`) a running review was shown, by agent: the
+    /// only ones it may cite as a source.
+    forge: HashMap<String, HashSet<String>>,
 }
 
 #[derive(Debug)]
@@ -358,7 +362,33 @@ impl InitiativeBook {
 
     /// Ends a review, handing it back to say how.
     pub(crate) fn take_review(&self, agent_id: &str) -> Option<Review> {
-        lock(&self.inner.live).reviews.remove(agent_id)
+        let mut live = lock(&self.inner.live);
+        live.forge.remove(agent_id);
+        live.reviews.remove(agent_id)
+    }
+
+    /// Notes the issues and pull requests the running review was shown.
+    pub(crate) fn set_forge_refs(&self, agent_id: &str, refs: HashSet<String>) {
+        let mut live = lock(&self.inner.live);
+        if live.reviews.contains_key(agent_id) {
+            live.forge.insert(agent_id.to_string(), refs);
+        }
+    }
+
+    /// Whether the running review was shown issues or pull requests (even none that passed the
+    /// filters): text other people wrote is then in its context.
+    pub(crate) fn forge_shown(&self, agent_id: &str) -> bool {
+        lock(&self.inner.live).forge.contains_key(agent_id)
+    }
+
+    /// Whether `source` is an issue or pull request the running review showed the agent
+    /// (`owner/name#12`, any letter case).
+    pub(crate) fn is_forge_ref(&self, agent_id: &str, source: &str) -> bool {
+        let source = source.trim().to_lowercase();
+        lock(&self.inner.live)
+            .forge
+            .get(agent_id)
+            .is_some_and(|refs| refs.iter().any(|known| known.to_lowercase() == source))
     }
 
     /// The mode a running review has (`suggest` or `act`).
@@ -605,6 +635,13 @@ impl InitiativeBook {
             });
         });
         Ok(())
+    }
+
+    /// The sources of every suggestion kept for the agent, open or handled.
+    pub(crate) fn sources(&self, agent_id: &str) -> HashSet<String> {
+        self.read(agent_id, |book| {
+            book.suggestions.iter().map(|s| s.source.clone()).collect()
+        })
     }
 
     pub(crate) fn suggestion(&self, agent_id: &str, id: &str) -> Option<WorkSuggestion> {
@@ -987,6 +1024,12 @@ pub(crate) async fn run_review(
     }
     let mode = effective_mode(daemon, &agent);
     let book = daemon.initiative();
+    // Read before the review starts: the review itself runs no command and makes no request.
+    let forge = if tasks.review {
+        forge::gather(daemon, &env, &book.sources(&agent.id)).await
+    } else {
+        None
+    };
     let (done, finished) = oneshot::channel();
     let begun = book.begin_review(
         &agent.id,
@@ -1008,9 +1051,14 @@ pub(crate) async fn run_review(
     }
     // Written down, so a restart in the middle of the review cannot lift its restrictions.
     book.set_review_marker(&agent.id, Some(session.id()));
+    let mut review_facts = facts(daemon, &env, &agent, &settings);
+    if let Some(forge) = forge {
+        book.set_forge_refs(&agent.id, forge.refs);
+        review_facts.forge = forge.block;
+    }
     announce(daemon, &agent.id);
 
-    let message = prompt::render(&facts(daemon, &env, &agent, &settings), mode, tasks);
+    let message = prompt::render(&review_facts, mode, tasks);
     // Every review is in plan mode: it reads and records, and changes nothing, whatever the
     // user's rules and approvals allow elsewhere.
     set_review_mode(daemon, &session, imperium_api::PermissionMode::Plan);
@@ -1227,6 +1275,7 @@ fn facts(
         started_today: book.started_today(&agent.id),
         max_per_day: settings.initiative.max_sessions_per_day,
         max_suggestions: settings.initiative.max_suggestions,
+        forge: None,
     }
 }
 
@@ -1400,6 +1449,21 @@ pub(crate) fn watch_agent(
     });
 }
 
+/// [`check_source`] for the agent's own call: an issue or pull request the running review showed
+/// it (`owner/name#12`) is a source too. It was read by the daemon before the review started, so
+/// the path check does not apply to it.
+pub(crate) fn check_agent_source(
+    daemon: &DaemonState,
+    env: &EnvironmentInfo,
+    agent_id: &str,
+    source: &str,
+) -> Result<(), String> {
+    if daemon.initiative().is_forge_ref(agent_id, source) {
+        return Ok(());
+    }
+    check_source(daemon, env, source)
+}
+
 /// Checks that `source` names something the agent could have read: a file or folder inside the
 /// environment's folders (optionally with a `#heading` or `:line`), or a session of the
 /// environment's it was shown. The daemon cannot check that it says what the agent claims.
@@ -1484,6 +1548,14 @@ pub(crate) fn permit_start(
     {
         return Err(
             "during an initiative turn start_session needs `reason` (why now) and `source` (what you read: a file and heading, or a session id); without a source, do not start it".to_string(),
+        );
+    }
+    // A review that was shown text other people wrote on a forge starts nothing, whatever it
+    // cites: the source cannot tell what the agent was persuaded by. It can suggest, and the
+    // user starts.
+    if book.forge_shown(&agent.id) {
+        return Err(
+            "this review was shown issues or pull requests, which are text other people wrote, so you cannot start a session in it; record the work with suggest_work and the user starts it".to_string(),
         );
     }
     check_source(daemon, env, source.unwrap_or_default())?;
@@ -1758,6 +1830,21 @@ mod tests {
                 .contains("already")
         );
         assert_eq!(book.snapshot("e").suggestions.len(), 2);
+    }
+
+    #[test]
+    fn the_issues_a_review_was_shown_are_sources_only_while_it_runs() {
+        let book = book();
+        // No review: nothing is noted.
+        book.set_forge_refs("e", HashSet::from(["o/r#1".to_string()]));
+        assert!(!book.is_forge_ref("e", "o/r#1"));
+        review(&book, 3);
+        book.set_forge_refs("e", HashSet::from(["o/r#1".to_string()]));
+        assert!(book.is_forge_ref("e", " O/R#1 "));
+        assert!(!book.is_forge_ref("e", "o/r#2"));
+        assert!(!book.is_forge_ref("other", "o/r#1"));
+        assert!(book.take_review("e").is_some());
+        assert!(!book.is_forge_ref("e", "o/r#1"));
     }
 
     #[test]

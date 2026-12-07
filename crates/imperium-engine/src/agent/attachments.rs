@@ -85,7 +85,20 @@ impl Agent {
         unseen: &mut Vec<String>,
     ) {
         let settings = &self.shared.attachments;
-        let model = match self.describing_model() {
+        let model = self.describing_model();
+        // An image attached in a conversation holding labelled (secret) data never goes to a
+        // hosted model: it is not described, and the model is told it has not seen it.
+        let model = model.and_then(|model| {
+            if self.labelled != 0 && !model.local {
+                Err(format!(
+                    "this conversation holds labelled (secret) data and {} is hosted, so it was not sent",
+                    model.spec
+                ))
+            } else {
+                Ok(model)
+            }
+        });
+        let model = match model {
             Ok(model) => model,
             Err(reason) => {
                 for one in pending {
