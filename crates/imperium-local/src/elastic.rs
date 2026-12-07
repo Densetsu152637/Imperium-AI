@@ -486,9 +486,9 @@ mod tests {
         }
         // Idle at last: the wait starts now, not earlier.
         let idle = sample(32_768, 0.05);
-        assert!(look(&mut governor, &clock, &[idle.clone()]).is_empty());
+        assert!(look(&mut governor, &clock, std::slice::from_ref(&idle)).is_empty());
         clock.advance(secs(299));
-        assert!(look(&mut governor, &clock, &[idle.clone()]).is_empty());
+        assert!(look(&mut governor, &clock, std::slice::from_ref(&idle)).is_empty());
         clock.advance(secs(1));
         assert_eq!(look(&mut governor, &clock, &[idle]), shrink_to(16_384));
     }
