@@ -67,6 +67,7 @@ method models.use
 method mods.inspect
 method mods.install
 method mods.list
+method mods.load_trusted
 method permissions.add_rule
 method permissions.get
 method permissions.set
