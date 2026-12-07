@@ -942,7 +942,7 @@ or a policy of their own first, and are later work.
   install dialog).
 - **Offered while the mod runs.** The palette lists each command as `mod:<mod>:<id>` under
   Actions, titled `Mod <mod name>: <title>` with the mod's id beside it (a title is the mod's
-  free text, and no built-in command's title starts with `Mod `, so a mod cannot pose as one).
+  free text, and no built-in command's title starts with "Mod" and a space, so a mod cannot pose as one).
   The name is cleaned for display, not refused at load (that would stop existing mods): control
   characters, newlines and bidirectional controls become spaces, and it is cut to 80 characters
   (`modDisplayName` in `apps/desktop/src/mods/modCommands.ts`). Offered while the mod is on and something of it is running:

@@ -214,7 +214,11 @@ pub async fn mod_load_trusted<R: Runtime>(
     if !own_window(window.label()) {
         return Err("mods are loaded only into the app's own windows".into());
     }
-    let answer = check_at_daemon(&app, &guard, &id, &sha256, &daemon).await;
+    // Another daemon's window is refused before anything is sent, and settled like any refusal.
+    let answer = match attached_daemon_is_local(&daemon) {
+        Ok(()) => check_at_daemon(&app, &guard, &id, &sha256).await,
+        Err(refused) => Err(refused),
+    };
     trusted.settle(&id, &sha256, answer)
 }
 
@@ -224,7 +228,6 @@ async fn check_at_daemon<R: Runtime>(
     guard: &Guard,
     id: &str,
     sha256: &str,
-    daemon: &str,
 ) -> Result<ModLoadTrustedResult, String> {
     if let Some(variable) = guard.refused() {
         return Err(format!(
@@ -232,7 +235,6 @@ async fn check_at_daemon<R: Runtime>(
              start Imperium without it. Nothing was loaded."
         ));
     }
-    attached_daemon_is_local(daemon)?;
     let mut client = connect(app.package_info().version.to_string()).await?;
     // The daemon's answer can wait on the operating system's prompt.
     tokio::time::timeout(
