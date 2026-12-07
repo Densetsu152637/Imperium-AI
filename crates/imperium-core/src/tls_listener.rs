@@ -264,9 +264,12 @@ fn spki_of(certificate: &[u8]) -> Option<&[u8]> {
     }
 }
 
+/// A DER element's tag, the whole element, its content and what follows it.
+type DerElement<'a> = (u8, &'a [u8], &'a [u8], &'a [u8]);
+
 /// The first DER element of `input`: its tag, the whole element, its content and what follows
 /// it. Only single-byte tags and definite lengths, which is all DER has in a certificate.
-fn der_element(input: &[u8]) -> Option<(u8, &[u8], &[u8], &[u8])> {
+fn der_element(input: &[u8]) -> Option<DerElement<'_>> {
     let (&tag, after_tag) = input.split_first()?;
     let (&first, after_length) = after_tag.split_first()?;
     let (length, header) = if first < 0x80 {
