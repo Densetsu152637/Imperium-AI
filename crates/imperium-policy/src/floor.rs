@@ -6,6 +6,10 @@
 //! `timeout`, `xargs`, `find -exec`); program names are compared without their folder, `.exe`,
 //! and case; and the dangerous flags are looked for anywhere in the arguments.
 //!
+//! A command that skips a git hook (`--no-verify`, `git commit -n`, a `core.hooksPath`
+//! override) asks too, for every agent; what a subagent's `git push` does is decided beside it
+//! (see [`crate::git_rules`]).
+//!
 //! This is a best-effort guard against an agent's mistakes, not a security boundary: a script,
 //! an alias, or a program that deletes files itself is not seen.
 
@@ -16,7 +20,7 @@ const MAX_DEPTH: usize = 4;
 
 /// Whether the safety floor covers this command line.
 pub(crate) fn dangerous_command(line: &str) -> bool {
-    dangerous_line(line, 0)
+    dangerous_line(line, 0) || crate::git_rules::scan(line).bypasses_hooks
 }
 
 /// Programs that run a command string or read commands from standard input.
@@ -1717,7 +1721,9 @@ mod tests {
 
     #[test]
     fn changing_trusted_projects_is_refused_in_every_mode() {
-        use crate::permissions::{CallKind, Decision, Permissions, Refusal, SharedRules, Target};
+        use crate::permissions::{
+            CallKind, Caller, Decision, Permissions, Refusal, SharedRules, Target,
+        };
         use imperium_api::PermissionMode;
         let refused = [
             "imperium config set mcp.trusted_projects '[\"/tmp/x\"]'",
@@ -1761,6 +1767,7 @@ mod tests {
             for line in refused {
                 assert!(command_refused(line), "{line}");
                 let judged = permissions.judge(
+                    Caller::ROOT,
                     "run_command",
                     &Target::Command(line.to_string()),
                     CallKind::Execute,

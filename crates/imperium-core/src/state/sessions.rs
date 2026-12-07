@@ -527,43 +527,71 @@ impl DaemonState {
         found
     }
 
-    /// Where sessions put their worktrees (`sessions.worktree_dir`), read afresh so a change in
-    /// Settings applies to the next one; `None` puts them inside their repositories.
-    pub(super) fn worktree_dir(&self) -> Option<PathBuf> {
+    /// The `[worktrees]` settings (with `sessions.worktree_dir`, the deprecated folder), read
+    /// afresh from the user's config file and the environment, so a change made after the
+    /// daemon started applies to the next worktree. No project's or environment's own
+    /// `.imperium/config.toml` is read: they cannot change them. With no user file, or one that
+    /// does not load, the settings the daemon started with stand in.
+    pub(super) fn worktree_settings(&self) -> imperium_config::Settings {
         let fresh = crate::connectors::saved_settings(&self.paths);
         let current = self.settings();
-        fresh
-            .as_ref()
-            .unwrap_or(&*current)
-            .sessions
-            .worktree_dir
-            .clone()
-            .filter(|dir| !dir.as_os_str().is_empty())
+        fresh.unwrap_or_else(|| (*current).clone())
     }
 
-    /// Where the sessions of `environment_id` put their worktrees: the environment's own folder
-    /// when it sets one, else [`Self::worktree_dir`].
-    pub fn worktree_dir_for(&self, environment_id: Option<&str>) -> Option<PathBuf> {
-        environment_id
+    /// Whether `worktrees.mode` is `off`: sessions never start on worktrees, and a request for
+    /// one shares the folders instead.
+    pub fn worktrees_off(&self) -> bool {
+        self.worktree_settings().worktrees.mode == imperium_config::WorktreeMode::Off
+    }
+
+    /// Whether `worktrees.mode` is `per-session`: new sessions in a git environment start on
+    /// worktrees unless they ask not to.
+    pub fn worktrees_per_session(&self) -> bool {
+        self.worktree_settings().worktrees.mode == imperium_config::WorktreeMode::PerSession
+    }
+
+    /// How the sessions of `environment_id` make their worktrees (and the session `session`'s
+    /// writers): the environment's own folder when it sets one, else `[worktrees]`.
+    pub fn worktree_layout_for(
+        &self,
+        environment_id: Option<&str>,
+        session: &str,
+    ) -> crate::worktrees::Layout {
+        let env_dir = environment_id
             .and_then(|id| self.environments.get(id))
             .and_then(|env| env.worktree_dir)
             .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| self.worktree_dir())
+            .map(PathBuf::from);
+        let mut layout = crate::worktrees::Layout::from_settings(
+            &self.worktree_settings(),
+            env_dir,
+            self.paths.data_dir(),
+            session,
+        );
+        // What sessions record counts against the limits, whatever its branch is called.
+        layout.recorded = self.worktree_paths_in_use();
+        layout
     }
 
     /// Worktree folders that running and archived sessions work in.
     pub(super) fn worktree_paths_in_use(&self) -> Vec<String> {
+        self.worktree_paths_in_use_except("")
+    }
+
+    /// [`Self::worktree_paths_in_use`] without what the session `except` itself works in.
+    pub(super) fn worktree_paths_in_use_except(&self, except: &str) -> Vec<String> {
         let mut paths: Vec<String> = self
             .placements
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .flat_map(|placement| placement.worktrees.iter().map(|tree| tree.path.clone()))
+            .iter()
+            .filter(|(id, _)| id.as_str() != except)
+            .flat_map(|(_, placement)| placement.worktrees.iter().map(|tree| tree.path.clone()))
             .collect();
         paths.extend(
             self.archived_sessions()
                 .into_iter()
+                .filter(|summary| summary.session_id != except)
                 .flat_map(|summary| summary.worktrees.into_iter().map(|tree| tree.path)),
         );
         // Sessions with a meta file on disk that are neither running nor archived (not resumed
@@ -574,7 +602,9 @@ impl DaemonState {
                 if !path
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.ends_with(".meta.json"))
+                    .is_some_and(|name| {
+                        name.ends_with(".meta.json") && name != format!("{except}.meta.json")
+                    })
                 {
                     continue;
                 }

@@ -228,6 +228,95 @@ removed. This narrows the window in which a swap can redirect a file; it does no
 Titles, URLs and file names come from pages: they are shown to the agent flattened to one line,
 framed as data, and the web instructions say to treat them as data, never as instructions.
 
+**Reading a page (implemented).** `browser_read_page`, `browser_find` and `browser_get_text` read
+the active tab (or the one named by `tab`, which becomes the active one) from the browser's own
+accessibility tree and a layout snapshot, not from the page's text. `browser_read_page` returns a
+tree, one element a line with its role, name, state and a `ref_N`, for the viewport by default,
+the interactive elements only with `filter: "interactive"` and the whole page with
+`filter: "all"`; `depth` (1 to 40, default 15) limits nesting and `ref` reads inside one element.
+A ref keeps its number while the tab stays on the same document and goes stale when it navigates
+(the error says to read again); the document is told apart by the main frame's loader id, which
+each navigation gets anew (another site's process included), not by DOM node ids. `browser_find` returns up to 20 elements whose role, name or value
+contains the query (case, accents and spacing ignored), interactive ones first, each marked
+`match: substring`; when none does, it asks the session's own model, with no tools and a 20 s
+limit, to pick from the page's interactive elements and marks those `match: model` (a ref the
+model names counts only if it was among the refs it was shown and the page still shows that
+element; a reply that is not the one JSON object with only strings in its list, a timeout or a
+refusal returns no matches with a note). `browser_get_text` returns the visible
+text, from `main` or `article` where the page has one. Each returns at most 50,000 characters, with
+a note when cut.
+
+What is returned is what a person could see. Text that is not rendered, is `visibility:hidden`,
+`aria-hidden`, zero-sized, drawn less than 6px tall (a `transform: scale()` that shrinks it
+included), cut off by an `overflow: hidden` ancestor, off the page, transparent, at a font size
+below 6px, or coloured like its background (contrast below 1.1:1, measured with the text's fill
+colour faded by the opacity of everything around it) is left out. So is text in or under an
+element with a `clip-path`, `filter`, `mask-image` or `clip` other than none: these can hide text
+whatever its colours, so none is trusted, and this fails safe, leaving out some visible text that
+uses them. Text whose colour every stop of a gradient behind it matches (on its own element or
+one between it and the first opaque background) is left out too. A shadow host's own children are judged where they are drawn: inside the slot the browser
+assigned them to, which each read asks it for (`DOM.getDocument` with `pierce`, each node's
+`assignedSlot`), so slots assigned by script, named slots and slots nested in other shadow trees
+are all exact, and an opacity, clip, filter, mask or background wrapped around the slot applies
+to what is in it. The map is read before and after the layout snapshot and must agree (a script
+can move a child between slots), else the page is read again; after three tries it is read
+without the map. It is not read at all for a page with no shadow roots of its own (the browser's built-in roots
+of inputs and videos do not count). A child the browser
+gives no slot for, or every child when there is no map, goes by its `slot` attribute (else the
+default slot) with a backstop: where that is not certain (the host has several slots, or none
+matches the child), all of the host's own children are left out if any of its slots is wrapped
+in an opacity, clip, filter, mask, opaque background or gradient. Colours are read in every syntax the browser reports (`rgb()`, `oklab()`, `oklch()`,
+`lab()`, `lch()` and `color()` in sRGB, linear sRGB, Display P3, Rec. 2020, Adobe RGB and XYZ),
+converted to sRGB; text whose colour, fill colour, background or gradient stop is in any other
+syntax is left out (fails closed). Text whose whole box an opaque element covers when it is drawn later in the page's paint
+order is left out: an element placed out of the flow or with a stacking context of its own (a
+transform, `will-change`, or a `z-index` on a flex or grid item), opaque through its background
+colour, a background image or gradient, or being a picture. Occlusion is worked out from the
+layout snapshot's paint order rather than by hit-testing each text box with
+`DOM.getNodeForLocation`, which takes a round trip per text node (thousands on a long page) and
+only sees the viewport; it is partial (a cover in the normal flow, or one covering only part of
+the text, is not counted). A control's name is rebuilt from its visible text only, and so is a
+name taken from other elements (`aria-labelledby` or a `<label>`): a label kept out of sight adds
+nothing. The value of a credential field (a password, a one-time code, `cc-*` autocomplete, or by
+name or label a password, passcode, PIN, OTP, token, API key, card number, CVC, IBAN or SSN)
+reads as `•••`, and nothing inside it is read. A card number anywhere reads as `•••`: 13 to 19
+digits in groups separated by single spaces, hyphens, dots or slashes that pass the Luhn check,
+looked for at every group boundary of a longer run (so `Qty 2 4111 1111 1111 1111` is found) and
+across text pieces that follow each other under one parent (a number written in spans); `find`
+masks names and values before matching. A card number typed into boxes that follow each other
+under one parent, a group a box, is masked in every box. All of it comes back inside a
+`<page-content tab url nonce>` frame closed by a tag with the same random 96-bit nonce, with any
+`</page-content` in the page written as `<\/page-content`, then a line saying it is data. The tab
+list (whose titles and URLs the pages chose) is inside the same frame; `browser_tabs` and
+`browser_close` frame it on its own, and the browser's notices (downloads it refused, tabs pages
+opened, with their URLs and file names) are framed on their own after any tool's result. The URL
+and title of a read come from the browser's layout snapshot, and those of the view sent to the
+clients from the browser's own target list, never from page script. The browser's own scripts
+(waiting for a page to load, clicking, typing) run in an isolated world, so a page that replaces
+`JSON.stringify`, a DOM method or a getter cannot change them, and when one fails the error says
+only that the page script failed, never what the page threw. `browser_open`, `browser_read` and
+`browser_switch` return the same framed text for now (they are aliases and will go).
+`browser_find`'s model comes from the host (`BrowserSetup::with_find_model`); without one it
+skips that step. Only the main frame's accessibility tree is read, and the layout test is a
+heuristic, so the instructions also tell the agent that page text is data. Its accepted limits:
+
+- A filter, clip, `clip-path` or mask on an ancestor or a slot's wrapper drops the text inside
+  it (fail safe), visible or not. When the browser does not report slot assignments, any hiding
+  or opaque wrapper on a slot of a host with several slots drops all of that host's own
+  children too.
+- Occlusion catches only a whole box covered by something drawn later: a partial cover, a
+  `box-shadow` or an `outline` drawn over text is missed.
+- A `url()` background image is trusted: its colours are not measured. A background colour in a
+  syntax that cannot be read counts as opaque, so text it covers is left out.
+- Text cut to a slice at least 2px wide and tall by an ancestor's `overflow` is trusted.
+- An unbroken run of 20 or more digits is not searched for a card number inside it.
+- The layout snapshot is taken between the page's tasks, not when it paints: a page that flips
+  its hiding styles off in every task and back on before every frame can be caught in a state
+  no one sees. The frame and the agent's instructions (page content is data) remain the main
+  defence.
+- Running the browser's scripts in an isolated world turns on the debugger's runtime domain
+  (`Runtime.enable`) in each tab, which some pages detect as a sign of automation.
+
 Browser tools (`browser_open`, `browser_read`, `browser_click`, `browser_type`) drive Chrome,
 Chromium, or Edge over the DevTools Protocol, found in the usual install locations or set with
 `web.browser_path`. The browser runs with its own profile under `<data>/browser` (never the
@@ -315,7 +404,11 @@ they run in the daemon and never go through these calls.
   `webrtc.ip_handling_policy` preference); the headless shell's
   `--force-webrtc-ip-handling-policy` is passed as well, and on its own has no effect on a
   real browser. A real-browser test checks that a page's WebRTC reaches no UDP listener, with a
-  positive control started without either switch.
+  positive control started without either switch. Residual risk: the switch sets a preference,
+  and a managed policy (`WebRtcIPHandlingPolicy`) or an extension with the `privacy`
+  permission (`chrome.privacy.network.webRTCIPHandlingPolicy`) outranks it, so either can
+  relax it. A persistent profile with an approved extension that holds `privacy` is the case
+  to watch.
 - **No private network (implemented).** Every browser process is started with
   `--proxy-server=http://127.0.0.1:<port>` and `--proxy-bypass-list=<-loopback>`, naming the
   daemon's own proxy (`crates/imperium-web/src/browser/proxy.rs`), which listens on a loopback
@@ -742,7 +835,7 @@ deprecated `persistent_agent` of `environments.create` and `update`, `agent_upda
 (`session.run_tool`, which the `imperium mcp-serve --tools` bridge the user runs still may), and
 `config.set` of `permissions.…`, `isolation.…`, `mcp.trusted_projects`, `extensions.plugin_dirs`,
 `extensions.disabled_plugins`, `web.allow_domains`, `github.autofix.push`,
-`github.autofix.comment`, `github.automerge.allowed` or `github.session_gh`. Narrowing stays open to everyone: a `deny`
+`github.autofix.comment`, `github.automerge.allowed`, `github.session_gh`, `worktrees.…` or `sessions.worktree_dir` (and `environments.create` or `update` with `worktree_dir`, which takes the place of `worktrees.location`: a folder anywhere the daemon may write). The same keys are listed in the desktop app's `userOnlySettings.ts` and its `runtime_user_call`, and a test keeps the three lists equal. A command an agent runs can still edit `config.toml` itself (the policy tier does not check a shell write, as the web settings note above says), so for these keys too real protection is the OS or container tier. Narrowing stays open to everyone: a `deny`
 or `ask` rule, denying a request (the MCP bridge denies what nobody answered in time), declining an
 approval. The desktop app makes these calls on its own connection; the `imperium` command run from
 the user's own terminal (and the Claude harness the user runs) passes; the agent floor asks before
@@ -1319,6 +1412,77 @@ Under the `policy` tier the command-text part of the floor (the command lines it
 The floor is a **best-effort guard against an agent's mistakes, not a security boundary**: it
 reads the command line, so a script, an alias, or a program that deletes files itself passes
 it. The folder sandbox and the isolation tiers are what confine commands.
+
+### Git rules (implemented)
+
+Two rules about git come from the agent policy and are enforced by the floor, not left to
+instructions. They are read from the command line with the same command-line reader that matches
+`Bash(...)` rules ([08](08-agent-policy.md#git-rules-the-pack-relies-on)), so a wrapper, a shell
+string or a global option does not hide them.
+
+- **A subagent never pushes.** A subagent's `git push` (and `git send-pack`, `git http-push`,
+  `git subtree push`, `git svn dcommit`, `gh repo create … --push`) is **refused** in every
+  permission mode, plan mode included, whatever an allow rule says, with a reason that points at
+  the root agent: the subagent commits in its worktree and the root publishes. Only a push the
+  reader actually read is refused; a push only guessed from the words of a line it could not read
+  (below), an alias set through `GIT_CONFIG_*` whose value the line does not spell out, and `gh
+  repo sync` **ask** instead, every time and in every mode. An alias the line defines in
+  `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` with a value that could push is read, and refused. `permissions.subagent_push = "ask"` (a user setting, `deny` by default,
+  [10](10-configuration.md#implemented-settings)) relaxes the refusal to a question that is
+  asked every time, in every mode that asks at all, and is not lifted by "allow for this
+  session". A deny rule still denies. The root agent is not affected, and neither is an auto-fix
+  session, which is a root session and keeps its own push setting (`github.autofix.push`). The
+  engine tells the floor who is calling (`Permissions::judge` takes the caller): an agent that
+  cannot delegate is a subagent. An environment's configuration file cannot set the key.
+- **Skipping a hook asks, for every agent.** `--no-verify` (or an abbreviation of it) on
+  `commit`, `push`, `merge`, `pull`, `am` and `rebase`, `-n` on `commit` and `am` (`-nm`, `-an`;
+  on `pull` `-n` is `--no-stat` and does not count), and any `core.hooksPath` override (`git -c
+  core.hooksPath=…`, `--config-env`, `git config core.hooksPath`, `GIT_CONFIG_*` and
+  `GIT_CONFIG_PARAMETERS` in the environment) ask every time, in every mode, like the rest of the
+  floor. A line that is one `git config` read of the setting (`git config --get
+  core.hooksPath`) does not ask: exactly one read action, and every other word a plain key or a
+  known option without a value (`--global`, `--show-origin`, `-z`, …). Any other word asks, since
+  an option that takes a value can turn the read into a write (`git config --comment --get
+  core.hooksPath /dev/null` sets it). A force push keeps asking as before.
+
+These rules port two of the git rules the agent policy's own hooks enforce, and differ from them
+on purpose. Skipping a hook asks rather than being denied, so the user can still allow a commit
+the hook cannot run for. The hooks' other git rules are intentionally not ported: `push --mirror`
+(denied there), a push that deletes a remote ref (asked there), and rewriting history that is
+already pushed (`commit --amend`, `rebase`, `reset` or `filter-branch` on a pushed commit,
+denied there), which needs the repository's state rather than the command line. A force push
+already asks through the floor.
+
+What is read: global options before the subcommand (`git -C dir push`, `git --git-dir=… push`,
+`git -c k=v push`); wrappers (`env`, `sudo`, `nice`, `timeout`, `time`, `command`, `exec`,
+`nohup`); `sh -c`, `eval`, `env -S`; `cmd /c` and `powershell -Command` (read again in the
+reader's `cmd` and POSIX dialects, `cmd`'s `git,push` and `git/push` included); PowerShell's
+`iex` / `Invoke-Expression '…'` and `Start-Process git -ArgumentList …` (and its aliases
+`start` and `saps`); `wsl`, `start`, `call`, `su -c`; `xargs`, `find -exec`; `git-push`
+program names; and aliases: `git -c alias.p=push p`, expanded as git expands it (global options
+in the alias, `-c alias.p='--no-pager push'`, and one alias naming another, are read; an alias
+that runs a shell with `!` is read as that shell line), and the definitions `git config alias.p
+…` and `git --config-env=alias.p=…`, which count as a push when the value names `push`,
+`send-pack` or `http-push`, runs a shell (`!…`), or comes from the environment. Launchers nested
+past three levels (`start start start …`) are not followed further. A line the reader cannot
+take apart (an unclosed quote, a program built by the shell or named by a `cmd` variable such
+as `%G% push` or `!G!`, an encoded PowerShell command, `xargs git`, a line nested too deep) is
+looked at as words: `git` beside `push` counts as a guessed push, which asks, and a bypass
+spelling beside `git` as a bypass. Nothing here ever feeds an allow: a spelling read wrongly can
+only ask or refuse once too often.
+
+Expected false alarms, each of which asks a subagent rather than refusing it: a command line the
+reader cannot take apart that names `push` beside `git`, such as a commit message in ANSI-C
+quoting (`git commit -m $'fix push\n'`), one using `${NAME:-default}` or any `${…}` other than a
+plain `${NAME}`, an unclosed quote, or a line over 10,000 characters (read only up to the
+limit); and a command that merely names `GIT_CONFIG` beside `alias.` (`rg -n
+"GIT_CONFIG|alias\." src`). A command that merely names `core.hooksPath` beside `git`, other
+than a lone `git config` read, asks for every agent. Not seen, like the rest of the floor: a
+script or program that pushes itself (`python -c "…"`, a `Makefile` target), a push through the
+GitHub API (`gh api`, `gh pr merge`), a flag held in a shell
+variable (`git commit $FLAGS`), an alias a program other than `git config`, `-c` or
+`--config-env` defines (an edited `.gitconfig`), and a remote's own hooks. The isolation tiers,
+not the floor, are what confine such a subagent.
 
 ### Auto mode (implemented)
 
