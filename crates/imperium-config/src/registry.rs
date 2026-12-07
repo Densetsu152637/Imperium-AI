@@ -321,6 +321,7 @@ pub static SETTINGS: &[SettingDef] = &[
     def("harness.clarify_below", "Ask below confidence", Number, "Confidence (0 to 1) below which the root agent asks with request_clarification instead of guessing."),
     def("harness.adaptive_effort", "Adaptive reasoning effort", Bool, "Think at low effort on a model call that follows a tool result that worked, and at the session's effort on the first call of a turn and after a failure. Off sends the session's effort on every call."),
     choice("harness.tool_loading", "Reach tools on demand", HARNESS_MODE, "Offer the agent a small fixed list (the file and command tools, tool_search and call_tool) and let it find and run every other tool by name, instead of sending every tool's schema on every call. auto: only when the agent's model runs on this machine. Off by default."),
+    choice("harness.task_scope", "Scope context to the task", HARNESS_MODE, "Tag what each plan step or finished subagent task loads, so that material can leave the conversation when the task ends. auto: only when the agent's model runs on this machine. Off by default; off leaves the conversation unchanged."),
     def("harness.result_spill", "Save large tool results to a file", Bool, "When a tool result is too large for the conversation (a sixteenth of the agent's context window, never below the minimum), save it to a file in the session's results folder and show the agent its first and last lines and the path, so it reads ranges with read_file or searches with grep. Applies to every agent. Off keeps results in the conversation."),
     def("harness.result_spill_min_chars", "Large result minimum (characters)", Integer, "The fewest characters of a tool result kept whole in the conversation before it is saved to a file, whatever the context window."),
     def("harness.clear_stale_results", "Clear stale tool results first", Bool, "When a conversation reaches the compaction threshold, first replace the results of file reads, searches and fetches from older turns with a short stub (the call and its arguments stay), and skip the summary when that frees enough room. Nothing changes below the threshold."),
@@ -824,6 +825,7 @@ server = true
             std::path::PathBuf::from("/run/secrets")
         );
         assert_eq!(defaults.github.token_source, GithubTokenSource::Gh);
+        assert_eq!(defaults.daemon.socket_dir, None);
 
         let project = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(project.path().join(".imperium")).unwrap();
@@ -844,12 +846,19 @@ store = \"directory\"
 directory = \"/tmp/planted\"
 [github]
 token_source = \"secret\"
+[daemon]
+socket_dir = \"/tmp/planted-socket\"
 ",
         )
         .unwrap();
         let config = load(&paths, Some(project.path()), owned(&[])).unwrap();
         assert_eq!(config.settings().unwrap(), defaults);
-        for key in ["secrets.store", "secrets.directory", "github.token_source"] {
+        for key in [
+            "secrets.store",
+            "secrets.directory",
+            "github.token_source",
+            "daemon.socket_dir",
+        ] {
             assert!(
                 config
                     .warnings()
@@ -867,6 +876,8 @@ store = \"directory\"
 directory = \"/srv/secrets\"
 [github]
 token_source = \"secret\"
+[daemon]
+socket_dir = \"/run/imperium\"
 ",
         )
         .unwrap();
@@ -880,6 +891,10 @@ token_source = \"secret\"
             std::path::PathBuf::from("/srv/secrets")
         );
         assert_eq!(settings.github.token_source, GithubTokenSource::Secret);
+        assert_eq!(
+            settings.daemon.socket_dir,
+            Some(std::path::PathBuf::from("/run/imperium"))
+        );
 
         let from_env = load(
             &paths,
@@ -887,6 +902,7 @@ token_source = \"secret\"
             owned(&[
                 ("IMPERIUM_SECRETS__STORE", "auto"),
                 ("IMPERIUM_GITHUB__TOKEN_SOURCE", "gh"),
+                ("IMPERIUM_DAEMON__SOCKET_DIR", "/srv/run"),
             ]),
         )
         .unwrap()
@@ -894,6 +910,10 @@ token_source = \"secret\"
         .unwrap();
         assert_eq!(from_env.secrets.store, SecretsStore::Auto);
         assert_eq!(from_env.github.token_source, GithubTokenSource::Gh);
+        assert_eq!(
+            from_env.daemon.socket_dir,
+            Some(std::path::PathBuf::from("/srv/run"))
+        );
     }
 
     fn owned(env: &[(&str, &str)]) -> Vec<(String, String)> {

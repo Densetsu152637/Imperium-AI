@@ -64,7 +64,7 @@ pub use marketplaces::{
 pub use mcp_servers::{
     MAX_SERVER_NAME, remove_mcp_server, save_mcp_server, set_mcp_server_enabled, valid_server_name,
 };
-pub use paths::{Paths, PathsError};
+pub use paths::{Paths, PathsError, SOCKET_DIR_ENDPOINT, SOCKET_FILE};
 pub use permissions::{AutoPermissionSettings, PermissionSettings, save_permissions};
 pub use registry::{
     SETTINGS, SetError, SettingDef, SettingKind, SettingState, describe, describe_key,
