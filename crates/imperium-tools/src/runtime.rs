@@ -103,13 +103,18 @@ impl Remote {
     /// seconds for it to end, then KILL only if it is still there; last it prints
     /// [`STOP_SENTINEL`], which is how the caller knows the runtime ran the script (a client
     /// that fails, or exits without that word, did not reach it). `None` for a pid of 1 or
-    /// less, which names no command of ours (`kill -- -1` would signal everything).
+    /// less, which names no command of ours (`kill -1` would signal everything).
+    ///
+    /// A group is named as `-<pid>` straight after the signal, never after `--`: dash (the
+    /// `/bin/sh` of Debian and Ubuntu) reads `--` as a process id, fails with "Illegal number",
+    /// and signals nothing. After a signal option every shell's `kill` reads `-<pid>` as a
+    /// process group.
     pub fn stop_script(pid: u32, group: bool) -> Option<String> {
         if pid <= 1 {
             return None;
         }
         let target = if group {
-            format!("-- -{pid}")
+            format!("-{pid}")
         } else {
             pid.to_string()
         };
@@ -684,13 +689,11 @@ mod tests {
     fn a_stop_script_signals_the_group_or_the_process_and_ends_with_its_sentinel() {
         let group = Remote::stop_script(4242, true).unwrap();
         assert!(
-            group.starts_with("kill -TERM -- -4242 2>/dev/null;"),
+            group.starts_with("kill -TERM -4242 2>/dev/null;"),
             "{group}"
         );
         assert!(
-            group.contains(
-                "if kill -0 -- -4242 2>/dev/null; then kill -KILL -- -4242 2>/dev/null; fi"
-            ),
+            group.contains("if kill -0 -4242 2>/dev/null; then kill -KILL -4242 2>/dev/null; fi"),
             "KILL only while the group is still there: {group}"
         );
         assert!(group.ends_with(&format!("echo {STOP_SENTINEL}")), "{group}");
@@ -706,9 +709,54 @@ mod tests {
         let term = lone.find("-TERM").unwrap();
         let kill = lone.find("-KILL").unwrap();
         assert!(term < kill, "{lone}");
-        // 1 and 0 name no command of ours (`kill -- -1` would reach every process).
+        // 1 and 0 name no command of ours (`kill -1` would reach every process).
         assert_eq!(Remote::stop_script(1, true), None);
         assert_eq!(Remote::stop_script(0, false), None);
+    }
+
+    /// The group stop run by this machine's `sh` (dash on Debian and Ubuntu, whose `kill` takes
+    /// no `--`) ends every process of the group, the leader and what it started.
+    #[cfg(unix)]
+    #[test]
+    fn a_group_stop_run_by_the_system_sh_ends_the_whole_group() {
+        use std::os::unix::process::CommandExt;
+        let alive = |pid: u32| {
+            std::process::Command::new("sh")
+                .args(["-c", &format!("kill -0 -{pid} 2>/dev/null")])
+                .status()
+                .is_ok_and(|status| status.success())
+        };
+        let mut leader = std::process::Command::new("sh")
+            .args(["-c", "sleep 30.4127 & sleep 30.4128; wait"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = leader.id();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(alive(pid), "the group runs");
+        // Reaped as soon as it ends, so a zombie leader does not keep the group alive.
+        let reaped = std::thread::spawn(move || leader.wait());
+        let script = Remote::stop_script(pid, true).unwrap();
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(stop_reached(&output.stdout), "{output:?}");
+        let mut gone = false;
+        for _ in 0..50 {
+            if !alive(pid) {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if !gone {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &format!("-{pid}")])
+                .status();
+        }
+        let _ = reaped.join();
+        assert!(gone, "the group outlived its stop: {output:?}");
     }
 
     #[test]

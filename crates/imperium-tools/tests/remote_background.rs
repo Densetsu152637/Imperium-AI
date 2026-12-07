@@ -318,9 +318,9 @@ async fn the_process_id_line_is_taken_and_never_shown() {
     let stops = fake.stops();
     assert_eq!(stops.len(), 1, "{stops:?}");
     let term = stops[0]
-        .find("kill -TERM -- -4242")
+        .find("kill -TERM -4242")
         .expect("TERM to the group");
-    let kill = stops[0].find("kill -KILL -- -4242").expect("then KILL");
+    let kill = stops[0].find("kill -KILL -4242").expect("then KILL");
     assert!(term < kill, "{}", stops[0]);
     assert!(
         !stops[0].contains("kill -TERM 4242"),
@@ -372,7 +372,7 @@ async fn an_unreachable_runtime_leaves_the_command_and_the_result_says_so() {
     assert!(fake.stops().is_empty());
     // ...and the stop is remembered: it is made when the id comes after all.
     fake.print(0, 4141, "").await;
-    fake.wait_for_stop("kill -TERM -- -4141").await;
+    fake.wait_for_stop("kill -TERM -4141").await;
 
     // The id is known, but the runtime does not answer: its client exits non-zero without the
     // stop script's last word, which is not taken as reaching it.
@@ -421,7 +421,7 @@ async fn remote_entries_count_toward_the_limit_and_a_session_stop_stops_each() {
     let stops = fake.stops();
     assert_eq!(stops.len(), 8, "{stops:?}");
     for index in 0..8 {
-        let group = format!("kill -TERM -- -{}", 1000 + index);
+        let group = format!("kill -TERM -{}", 1000 + index);
         assert!(
             stops.iter().any(|script| script.contains(&group)),
             "no stop for {group}: {stops:?}"
@@ -445,7 +445,7 @@ async fn a_stop_made_before_the_id_arrives_is_made_when_it_does() {
     assert!(!stopped.contains("could not be reached"), "{stopped}");
     let stops = fake.stops();
     assert_eq!(stops.len(), 1, "one call, however many asked: {stops:?}");
-    assert!(stops[0].contains("kill -TERM -- -555"), "{stops:?}");
+    assert!(stops[0].contains("kill -TERM -555"), "{stops:?}");
 }
 
 #[tokio::test]
@@ -467,7 +467,7 @@ async fn a_client_that_ends_before_its_command_has_the_command_stopped_there() {
     );
     let stops = fake.stops();
     assert_eq!(stops.len(), 1, "{stops:?}");
-    assert!(stops[0].contains("kill -TERM -- -321"), "{stops:?}");
+    assert!(stops[0].contains("kill -TERM -321"), "{stops:?}");
 
     // The runtime cannot be reached either: the result says the command may still run there.
     fake.unreachable.store(true, Ordering::SeqCst);
