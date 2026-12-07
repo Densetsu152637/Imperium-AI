@@ -1,5 +1,5 @@
-//! Read-only calls of one model step that run at the same time (roadmap R2.9,
-//! `harness.parallel_reads`).
+//! Read-only calls of one model step that run at the same time
+//! (`harness.parallel_reads`).
 //!
 //! Only the reading itself overlaps. When the loop reaches the first of a run of file reads, the
 //! run is executed at once (at most `parallel_reads` at a time) and the outputs are kept by call

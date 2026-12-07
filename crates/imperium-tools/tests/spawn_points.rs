@@ -1,5 +1,4 @@
-//! A workspace without host processes (an evaluation session's, docs/plans/headless-sandbox.md
-//! stage 1) starts no process on this machine: commands, background commands and a remote
+//! A workspace without host processes (an evaluation session's) starts no process on this machine: commands, background commands and a remote
 //! runtime's client are refused before anything is built, in every copy of the workspace. And
 //! every place this crate starts a process is listed here, so a new one cannot be added without
 //! saying how it keeps to that.

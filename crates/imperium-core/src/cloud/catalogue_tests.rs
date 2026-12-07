@@ -128,7 +128,7 @@ fn route_everything(
     picked
 }
 
-/// Catalogue rows never enter routing on their own (cloud plan 1.3): with a fresh catalogue
+/// Catalogue rows never enter routing on their own: with a fresh catalogue
 /// fetched, `prefer = "cloud"` and a cheap catalogue model that would win on price, routing never
 /// picks a model the user has not added, for any tier, tag or location; once the user adds it, it
 /// is routable.

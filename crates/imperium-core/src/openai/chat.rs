@@ -111,7 +111,7 @@ async fn handle(api: &ApiState, body: &[u8]) -> Result<Response, ApiError> {
         .map_err(ApiError::unavailable)?;
     // The local API relays with the model's key and no gateway client, so a call to Imperium
     // Cloud would spend the user's wallet unnumbered and unbooked, for any program holding an
-    // API token. It is refused until the opt-in of the cloud plan (1.6, stage C5) exists.
+    // API token. It is refused until the Cloud opt-in exists.
     if resolved.kind == imperium_config::IMPERIUM_KIND {
         return Err(ApiError::unavailable(
             "Imperium Cloud models are not available through the local API: a program holding an API token must not spend the Imperium Cloud wallet. Use a session instead."

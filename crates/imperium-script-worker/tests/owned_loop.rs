@@ -1,4 +1,4 @@
-//! The worker's own protocol loop over `monty::MontyRun` (src/serve.rs; plan F12), spoken to
+//! The worker's own protocol loop over `monty::MontyRun` (src/serve.rs), spoken to
 //! directly: what it refuses, what it serves, and that it serves exactly one program. Unix,
 //! where the worker confines itself and can be started by hand.
 #![cfg(unix)]

@@ -1268,8 +1268,7 @@ async fn the_daemon_stops_a_session_at_its_deadline() {
     assert_eq!(record.ended.unwrap().reason, "timeout");
 }
 
-// Stage 4 of docs/plans/reactive-tools.md: reactive tool loading and variant tool edits in
-// headless evaluations.
+// Reactive tool loading and variant tool edits in headless evaluations.
 
 /// The names in a request's `tools`.
 fn offered(body: &Value) -> Vec<String> {
@@ -1762,8 +1761,8 @@ async fn tools_core_sets_the_core() {
     );
 }
 
-// A headless run never starts a process on this machine (docs/plans/headless-sandbox.md, stage
-// 1): no command, background command or writer worktree, from the root or a subagent, in any
+// A headless run never starts a process on this machine:
+// no command, background command or writer worktree, from the root or a subagent, in any
 // permission mode, and `--sandbox require` refuses the run while no throwaway sandbox exists.
 
 /// What a refused command tells the model.
@@ -2145,7 +2144,7 @@ async fn an_evaluation_in_a_remote_runtime_is_refused_up_front() {
     }
 }
 
-// ---- Ratio harnesses (docs/plans/ratio-host.md, stage 1b) ----
+// ---- Ratio harnesses ----
 
 /// The user's configuration that lets a run take a Ratio harness.
 const RATIO_ON: &str = "[ratio]\nenabled = true";
@@ -2175,7 +2174,7 @@ async fn try_run(daemon: &Daemon, list: &[String]) -> anyhow::Result<Outcome> {
     run(&mut client, args(list)).await
 }
 
-/// Goal 1 (stage 1b): `imperium run --headless --json --harness consul` reviews the H2 plan
+/// `imperium run --headless --json --harness consul` reviews the H2 plan
 /// fixture through the daemon's agent loop against a scripted endpoint, and the JSON names the
 /// package with the registry's IR hash.
 #[tokio::test]
@@ -2387,7 +2386,7 @@ async fn a_harness_file_reached_through_a_link_is_refused() {
     assert!(seen.lock().unwrap().is_empty(), "no model was called");
 }
 
-// ---- Ratio tapes and settings (docs/plans/ratio-host.md, stage 1c) ----
+// ---- Ratio tapes and settings ----
 
 /// A harness turn recorded with `--ratio-tape` replays from the tape with no request to the
 /// endpoint and the same reply; a tape edited by one byte is refused before the run starts.

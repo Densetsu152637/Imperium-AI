@@ -495,7 +495,7 @@ sampling is refused unless enabled (below). A remote server that wants an OAuth 
 reported as needing one, and the user signs in to it on purpose
 ([OAuth for remote servers](#oauth-for-remote-servers-implemented)).
 
-**Planned (roadmap item 62, stage 3 of the [CAS plan](plans/cas-mcp.md) in progress):** a built-in
+**Planned (in progress):** a built-in
 computer algebra server, `imperium_cas`, backed by SymPy and started per session like any stdio
 server. Agent text never reaches `sympify`, `parse_expr` or `eval`: a hand-written parser reads a
 small infix language, a size guard refuses runaway numbers before anything is computed, and a
@@ -521,7 +521,7 @@ decimal results) and `equal` (true only when proved; false with a point where th
 otherwise unknown). Each result is one text item with the plain answer and its LaTeX, plus
 structured content. The parser, guard, builder, worker, limits, pool and MCP server exist so
 far, as the `sidecars/cas/` project and its `python-cas` CI job; the sandbox, the managed
-environment and the daemon wiring are later stages.
+environment and the daemon wiring are not built yet.
 
 ### Resources, prompts, and sampling (implemented)
 
@@ -656,7 +656,7 @@ before a command writes an `IMPERIUM_…` variable into the user's lasting envir
 fish's `set -U`, or a write into a shell profile or `/etc/environment`), since some settings are
 read only from there. **On
 a server** nobody can be told from a person, so these stay open to every token holder there, as
-before (the server residual until its stage 3 keeps agents' commands off the socket); server mode
+before (the server residual until agents' commands are kept off the socket); server mode
 (`daemon.server`) is read only from the environment (`IMPERIUM_DAEMON__SERVER`), never from a file
 or `config.set`, so no agent can turn it on to open them. The desktop app makes these calls on its
 own connection only to the daemon on its own computer: a window attached to another daemon (a URL
@@ -1043,9 +1043,10 @@ web or earlier sessions, `ask_user`, delegation) still run, and the app-config t
 (`set_model_card`, `install_extension`, `uninstall_extension`) count as tools that ask in `ask`
 and `plan`; `install_extension` and `uninstall_extension` ask in every other mode too.
 
-**Woken turns are capped (implemented, pull-request card stage 7).** When the daemon wakes a
-session because someone wrote a review comment on its pull request
-([14](14-projects-and-automation.md#review-comment-wake-implemented-stage-7-protocol-063)), the
+**Woken turns are capped (implemented).** When the daemon wakes a
+session because someone wrote a review comment on its pull request, its checks failed or it
+conflicts with its base branch
+([14](14-projects-and-automation.md#review-comment-wake-implemented-stage-7-protocol-063), [conflicts](14-projects-and-automation.md#merge-conflicts-the-review-hook-event-and-evaluating-a-model-implemented-stage-9)), the
 turn runs in the stricter of the session's mode and `ask`: every mode but `plan` becomes `ask`
 (allow rules, *Always this session* approvals, `accept_edits`, `full` and `auto` do not apply
 during the turn), and `plan` stays `plan`. Deny rules and the safety floor apply as always, and
@@ -1202,7 +1203,7 @@ checks are and are not):
   (`python -c "import subprocess; …"` is unseen); an agent's `run_command` that reads the
   daemon's endpoint file could call the daemon RPC under the policy tier (a residual, see the
   credential list above). A launch-time hash check of the runtime binary is not done: it is a
-  residual, on the roadmap as a manifest of the executable plus the libraries it loads.
+  residual that a manifest of the executable plus the libraries it loads would close.
 - Writing into the installed mods (`<config>/mods`) and the daemon's approvals file
   (`mod-approvals.json`), which a mod approval vouches for; and into the installed plugins
   (`<config>/plugins`), the marketplace clones (`<data>/marketplaces`) and the plugin records
@@ -1217,7 +1218,7 @@ checks are and are not):
 
 #### What holds, and what is a speed bump
 
-Under the `policy` tier the command-text part of the floor (the command lines it reads, `imperium` and its arguments included) is best effort: a speed bump against an agent's mistakes, not a boundary. A command obfuscated far enough (built by an interpreter or a script, or spelled in a way the reader does not take apart) can get past it. Stronger than the text floor are the daemon's own checks, which do not read command text, so no spelling trick gets past them: the runtime RPCs (`runtime.install`, `runtime.update`, `runtime.update_external`, `runtime.set_server`), `config.set` of the runtime binary keys, `mcp.trusted_projects` and the `terminal` settings, and `models.set_config` with `extra_args` are answered only to a process of the user's own on the local socket, and `imperium runtime vllm setup|remove` refuse in a process an agent's command started (`refuse_for_agents`). These are **guards, not boundaries**: both decide from the caller's process ancestry and the daemon's spawned mark, so they stop an agent's ordinary shell, but a process the agent detaches outside its own tree with the mark cleared (through WMI or the Task Scheduler, a double fork left under init, or, on Windows, a parent that has already exited) is not caught. The only boundary against an agent trying to evade them is the OS or container isolation tier, which the user has decided becomes the default where it is supported ([permissions plan, stage 0c](plans/permissions-claude-parity.md#stage-0c-the-os-tier-as-the-default)). A way past the text floor is a follow-up to fix, not a hole in that boundary.
+Under the `policy` tier the command-text part of the floor (the command lines it reads, `imperium` and its arguments included) is best effort: a speed bump against an agent's mistakes, not a boundary. A command obfuscated far enough (built by an interpreter or a script, or spelled in a way the reader does not take apart) can get past it. Stronger than the text floor are the daemon's own checks, which do not read command text, so no spelling trick gets past them: the runtime RPCs (`runtime.install`, `runtime.update`, `runtime.update_external`, `runtime.set_server`), `config.set` of the runtime binary keys, `mcp.trusted_projects` and the `terminal` settings, and `models.set_config` with `extra_args` are answered only to a process of the user's own on the local socket, and `imperium runtime vllm setup|remove` refuse in a process an agent's command started (`refuse_for_agents`). These are **guards, not boundaries**: both decide from the caller's process ancestry and the daemon's spawned mark, so they stop an agent's ordinary shell, but a process the agent detaches outside its own tree with the mark cleared (through WMI or the Task Scheduler, a double fork left under init, or, on Windows, a parent that has already exited) is not caught. The only boundary against an agent trying to evade them is the OS or container isolation tier, which the user has decided becomes the default where it is supported. A way past the text floor is a follow-up to fix, not a hole in that boundary.
 
 The floor is a **best-effort guard against an agent's mistakes, not a security boundary**: it
 reads the command line, so a script, an alias, or a program that deletes files itself passes
@@ -1429,7 +1430,7 @@ change anything are that mutation and `disablePullRequestAutoMerge`.
 
 ### The user's terminals (implemented)
 
-The desktop app's terminal panes ([plan](plans/terminal-file-panes.md)) run the user's own shell
+The desktop app's terminal panes run the user's own shell
 in a session's working folder. That shell is the user's, not an agent's: it runs **outside every
 isolation tier and permission rule**, keeps `GH_TOKEN` and the like, and has no resource caps. So
 no agent reaches it: no tool, hook, MCP bridge method, mod or export touches a terminal, and the
@@ -1438,7 +1439,7 @@ person (`app_identity::InstalledApp` and `peer::may_grant`; see
 [02](02-architecture.md#protocol)). A command an agent runs at any tier holds the daemon's
 token, but fails that gate: it is not the app, and it carries the spawn mark.
 
-What the shell inherits from the daemon is cleaned (decision D6 of the plan): the start-up and
+What the shell inherits from the daemon is cleaned: the start-up and
 loader variables (`ENV`, `BASH_ENV`, `ZDOTDIR`, `PROMPT_COMMAND`, `NODE_OPTIONS`,
 `PYTHONSTARTUP`, `PERL5OPT`, `RUBYOPT`, `JAVA_TOOL_OPTIONS`, `LD_*`, `DYLD_*`, `GIT_CONFIG*`)
 and the daemon's own `IMPERIUM_*` are dropped, `PATH` keeps only its absolute entries, and on
@@ -1463,7 +1464,7 @@ command can start whatever it likes outside them). What it can still do:
 - with a per-user install (the AppImage or a folder in the user's home, a per-user Windows
   install), replace the app's binary, which the identity check then accepts.
 
-These are why the plan narrows its goals at tier 0 to the plain case: an agent's shell or an
+These are why the goals at tier 0 are narrowed to the plain case: an agent's shell or an
 `imperium` command reaching for a terminal is refused; a command set on evading the check is
 not stopped. The OS sandbox tier keeps a command from the terminal devices (tested, below);
 how far it and the container tier stop the other three is not claimed here.
@@ -1561,7 +1562,7 @@ The file tools stay tier 0 (they run in the daemon, confined to the workspace). 
 forcing tiers per model or agent, GPU flags for containers, Windows AppContainer, and a default
 dev image.
 
-**The GitHub CLI's login (implemented, pull-request card plan stage 2).** The daemon talks to
+**The GitHub CLI's login (implemented).** The daemon talks to
 GitHub itself, with the token from `gh auth token` kept in its memory. A session's commands
 (`run_command` and background commands, in every tier) and its MCP servers and hooks do not
 inherit `GH_TOKEN`, `GITHUB_TOKEN` or `GH_CONFIG_DIR` (a variable an MCP server's own `env` or
@@ -1707,7 +1708,7 @@ home folder cannot write `<config>` or `<data>`.
 
 ### Programs (`run_script`): the interpreter worker (implemented in part)
 
-Code mode ([plan](plans/code-mode.md), roadmap item 65) is **not reachable yet**: there is no
+Code mode is **not reachable yet**: there is no
 `run_script` tool and no setting. What exists is the worker that will run the programs, the
 daemon-side driver and the interface the engine will drive it through, built and tested but not
 wired into the engine. Every bundle and CLI package already carries the worker.
@@ -1758,7 +1759,7 @@ wired into the engine. Every bundle and CLI package already carries the worker.
     inheritable Medium `NO_READ_UP` label on the data
     folder, the config folder and the environments' working folders (when `workspaces.root` puts
     them elsewhere), and again where the working folders move. It does this only once code mode is
-    enabled (from stage 2, when `harness.code_mode` is on at start or is turned on), not on every
+    enabled (when `harness.code_mode` is on at start or is turned on), not on every
     start. Files and environments made later inherit it, and so does a file written beside and
     renamed over (the atomic-write pattern). The label does not stop a process in an AppContainer
     (it read labelled files whose access list let its container in), so the daemon also protects
@@ -1785,10 +1786,10 @@ wired into the engine. Every bundle and CLI package already carries the worker.
     later program to read. It holds only what escaped programs wrote.
   What remains after an escape from the interpreter on Windows (reading a file an access list
   opens to every container, the shared container folder, CPU and memory up to the job's limits)
-  is the accepted risk the plan records ([C9](plans/code-mode.md#windows-confinement-mitigation-and-accepted-risk)).
+  is an accepted risk.
 - **The driver** is `crates/imperium-script`. It refuses a program that names `eval` or `exec`
   before any worker starts (hygiene, not a boundary: every host effect still passes through
-  dispatch). It starts one worker per program, accepts only the events of the plan's allowlist
+  dispatch). It starts one worker per program, accepts only the events of its allowlist
   (anything else kills the worker), answers every OS call with an error, counts every suspension
   against `script_suspensions` and ends the program with `AbortFeed` past it, times out a worker
   that stops answering, and kills the worker when the program ends. `Launcher::check` starts a
@@ -1851,6 +1852,73 @@ follow the permission mode and the safety floor, not the worktree)
   "always use a container for `exec` from subagents running hosted models").
 - Container images are user-selectable; a default dev image ships with common toolchains.
 - GPU access inside containers uses the NVIDIA container toolkit / ROCm devices where available.
+
+## Resource caps (implemented in part)
+
+Imperium puts a **cap unit** around the processes it starts: a process tree with a memory cap, a
+process cap and an optional CPU cap, enforced by the OS where the OS can (a Job Object on Windows,
+a delegated cgroup v2 on Linux) and by a poll of the tree where it cannot (macOS, and Linux with
+no delegated cgroup, which also sets `RLIMIT_DATA`). The crate is `imperium-limits`.
+
+**Implemented so far:** the settings, the daemon's cgroup setup, the change record and the
+standalone launcher below. The daemon does **not** yet start its own children (commands, MCP
+servers, hooks, the browser) through units, so the caps in `[limits]` are resolved and reported
+but not yet applied to them; those spawn sites follow.
+
+- **Settings.** A `[limits]` section of the user config ([10](10-configuration.md#implemented-settings)).
+  Values are `"auto"` or a number of MiB (processes: a number); below 64 MiB, 8 processes or 5%
+  CPU is refused when saved. `auto` is a quarter of RAM between 2 and 16 GiB for commands, 2 GiB
+  for MCP servers and hooks and daemon tools, 4 GiB for the browser, half of RAM (at most 48 GiB)
+  for a session and 75% of RAM less the watchdog's reserve for the total; the reserve is 8% of
+  RAM, at least 2 GiB. Linux counts tasks (threads included), so its task cap is a multiple of
+  the process cap.
+- **Only the user raises a cap.** Your own `config.toml` and the app layer can raise one. A
+  project's `.imperium/config.toml` and an `IMPERIUM_LIMITS__*` variable can only lower one: a
+  value that is higher once resolved against this machine's memory, a `limits.mode` further
+  from `enforce`, the watchdog turned off or its reserve lowered is ignored and named
+  (`imperium env config`, `config explain`). An agent's `imperium config set limits.…` asks every
+  time (the safety floor), `limits.mode` (or the whole `limits` table) is refused outright, and
+  the daemon answers a change of any `limits` key only to a process of your own on the local
+  socket. A daemon started on demand (`--exit-when-idle`) ignores `IMPERIUM_CGROUP_ROOT`, and the
+  CLI's and the desktop's on-demand starts remove it and `IMPERIUM_LIMITS__*` from its
+  environment. This is a guard, not a boundary, against a command with your own rights: it can
+  edit `config.toml` or write its cgroup's files. That is detected, not prevented: the daemon
+  records every raised cap and every changed `limits.mode`, from any source, in
+  `<data>/limits-journal.json` (shown by `imperium limits status`), and notices a settings file
+  changed while it runs within five seconds. A change applies to units started afterwards.
+- **The daemon's cgroup (Linux).** Before it takes its lock, the daemon looks for a delegated
+  subtree: the cgroup it is already in, if that is delegated and holds only it; else a transient
+  scope the user's systemd manager moves it into (`busctl --user`, at most 1.5 s, then the scope
+  is stopped and the daemon decides once); else `IMPERIUM_CGROUP_ROOT`, a subtree an administrator
+  delegated. The subtree must be on cgroup2 under `/sys/fs/cgroup`, owned by the daemon's user
+  (never root), list `memory` and `pids`, and be shared with no other process; everything is done
+  on an opened directory and read back. A daemon inside an Imperium unit (an ancestor holds both
+  an `imperium-daemon` and a `total` child) does not move. Otherwise it falls back to rlimits and
+  the poll. The mechanism and root are recorded at every start.
+- **`imperium limits status`** prints the mechanism (`cgroup`, `rlimit + poll`, `job` or `poll`),
+  the cgroup root and how it was found, why earlier steps were not used, what this host cannot
+  enforce, and the effective caps; `--json` prints the same as data.
+- **The launcher.** `imperium-core limit --memory 4G [--processes N] [--tasks N] [--cpu P] --
+  <command>` (and the small `imperium-limit` binary of `imperium-limits`) runs one command in a
+  unit and returns its exit code, 99 when a cap stopped it (not 137, which is a command that was killed), 128 plus the number of a signal that ended the launcher, 125 when it could not start inside
+  its unit. It does not `exec`: it stays as the parent (so the poll has something to run in) and
+  forwards Ctrl+C and termination. `scripts/limited.sh` wraps it for the repository's own checks:
+  the pytest runs of `scripts/check-python.sh` get 4 GiB (`IMPERIUM_TEST_MEMORY_MB`), and
+  `scripts/check-rust.sh` runs in half of RAM, at most 32 GiB, outside CI
+  (`IMPERIUM_RUST_MEMORY_MB`; CI sets none). A unit cannot exceed the unit it runs in, so an
+  agent running a script gets the smaller cap of its command. On Linux the launcher looks for its
+  cgroup the way the daemon does, so it honours `IMPERIUM_CGROUP_ROOT` (it is never started on
+  demand).
+- **Known escapes.** The caps guard against accidents and processes not written to evade them.
+  A command with your own rights can reach your systemd user bus (`systemd-run --user` starts a
+  process outside every unit) and can write the unit's cgroup files, and it can edit
+  `config.toml`; the last is recorded, the others are not prevented. The OS and container tiers
+  hide the bus and mount the cgroup tree read-only, which is what makes the caps a boundary
+  there. On a server (`daemon.server`) nobody can be told from a person, so the token holder
+  changes `limits.*` and `hardware.ram_mb` like any other widening setting.
+- **`hardware.ram_mb`** is the memory every `auto` cap is a share of, so a larger value raises
+  them all: it is user-only like `limits.*`, and an `IMPERIUM_HARDWARE__RAM_MB` variable may only
+  lower it.
 
 ## SSH hosts
 

@@ -1,4 +1,4 @@
-//! macOS: a daemon-side poll of each unit's tree (plan L4). Darwin has no hard memory or CPU
+//! macOS: a daemon-side poll of each unit's tree. Darwin has no hard memory or CPU
 //! limit a third-party program can set (jetsam limits need entitlements, `RLIMIT_AS` and
 //! `RLIMIT_DATA` are not enforced), so every 100 ms (50 ms for the small CAS, script and hook
 //! classes) the poll sums the physical footprint of the unit's process group and its
@@ -240,15 +240,15 @@ impl Monitor {
     }
 
     /// Whether any process of the unit is left. A live member that cannot be read or signalled
-    /// (another user's process, say) keeps this true until the unit is stopped or a cap trips
-    /// (the L14 design): the unit is not finished while it runs.
+    /// (another user's process, say) keeps this true until the unit is stopped or a cap trips:
+    /// the unit is not finished while it runs.
     pub(crate) fn alive(&mut self) -> bool {
         !self.members().is_empty()
     }
 
     /// After the leader is reaped: kills every member whose start time still matches. Darwin has
     /// no pidfd, so a reuse between the check and the signal is a residual; a process that left
-    /// the group and was reparented before a poll saw it escapes (L4). Members with no start
+    /// the group and was reparented before a poll saw it escapes. Members with no start
     /// time are reached through the group, whose id stays valid while any member exists.
     pub(crate) async fn kill_remaining(&mut self) {
         for _ in 0..50 {

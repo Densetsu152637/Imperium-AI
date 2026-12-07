@@ -21,7 +21,7 @@ A desktop workbench that treats open-weight models as first-class agents:
 
 - Replacing Claude Code, Codex, or any vendor agent. Imperium may call vendor endpoints, but it
   is designed around open-weight models and open formats.
-- Training or fine-tuning models (a possible later plugin; see [roadmap](12-roadmap.md)).
+- Training or fine-tuning models (a possible later plugin).
 - Hosting a multi-tenant web service. Imperium is a single-user desktop app; remote access is
   through SSH or an authenticated local port.
 - Building its own inference engine. Imperium orchestrates llama.cpp, vLLM, ComfyUI, and

@@ -137,8 +137,7 @@ pub struct SessionOptions {
     pub tool_edits: imperium_protocol::methods::ToolEdits,
     /// Told what the root agent's tools are and which of them it reaches on demand.
     pub tool_watch: Option<Arc<dyn crate::ToolWatch>>,
-    /// Runs the root agent's turns as this Ratio harness instead of the native loop
-    /// (docs/plans/ratio-host.md, D2).
+    /// Runs the root agent's turns as this Ratio harness instead of the native loop.
     pub ratio_harness: Option<Arc<crate::ratio::Harness>>,
     /// Held by every read a step runs ahead together before it reads (tests only).
     #[cfg(feature = "testing")]
@@ -469,6 +468,16 @@ impl Session {
         &self.workspace
     }
 
+    /// The change set of the running (or last) root turn, as a harness reads it through
+    /// `turn.changes`. `None` before the session has started.
+    pub fn turn_changes(&self) -> Option<Arc<dyn crate::turn_changes::ChangeSource>> {
+        let shared = self.shared.0.get()?;
+        Some(Arc::new(crate::turn_changes::SessionChanges::new(
+            Arc::clone(shared),
+            self.workspace.clone(),
+        )))
+    }
+
     /// The session's first message, for lists.
     pub fn title(&self) -> String {
         self.history
@@ -574,6 +583,17 @@ impl Session {
     pub fn deny_pending_requests(&self) {
         if let Some(shared) = self.shared.0.get() {
             shared.broker.deny_pending();
+        }
+    }
+
+    /// Tells the hooks of `github.pr.review` that comments arrived on the session's pull
+    /// request, without waiting for them (the observer-only delivery of `permission.requested`:
+    /// detached, capped, never able to block or rewrite anything). `payload` holds what the
+    /// daemon chose to share; nothing a hook answers comes back. A session whose tools have not
+    /// started yet has no hooks to run.
+    pub fn observe_pull_request_review(&self, payload: serde_json::Value) {
+        if let Some(shared) = self.shared.0.get() {
+            shared.observe_in(&shared.workspace, HookEvent::GithubPrReview, None, payload);
         }
     }
 
@@ -975,6 +995,10 @@ pub(crate) struct Shared {
     /// beside the turn's first model call, `true` otherwise. Tools wait for it
     /// ([`Shared::snapshot_ready`]) so none changes a file before it is recorded.
     snapshot_ready: tokio::sync::watch::Sender<bool>,
+    /// The session's checkpoints, which also list what the running turn has changed.
+    pub checkpoints: Option<Arc<dyn crate::TurnCheckpoints>>,
+    /// What ran in the running turn that could write files (`turn.changes`).
+    pub activity: crate::turn_changes::TurnActivity,
     next_task: AtomicU32,
 }
 
@@ -1209,6 +1233,8 @@ async fn run(
         chunk_gate: Arc::new(Semaphore::new(MAX_PARALLEL_CHUNKS)),
         chunk_agents: AtomicUsize::new(0),
         snapshot_ready: tokio::sync::watch::channel(true).0,
+        checkpoints: checkpoints.clone(),
+        activity: crate::turn_changes::TurnActivity::default(),
         effort,
         knowledge: crate::knowledge::Knowledge::new(config.knowledge),
         replay,
@@ -1485,6 +1511,7 @@ async fn run(
                 ),
             }
         }
+        shared.activity.reset();
         let snapshot = checkpoints
             .clone()
             .map(|checkpoints| shared.snapshot_in_background(checkpoints, text.clone()));
@@ -1766,7 +1793,7 @@ pub(crate) struct Emitter {
 
 /// Masks Imperium Cloud keys (`imk_live_…`, `imk_test_…`) in every event a session records, so a
 /// key never reaches the journal (and so an export or a resumed session), the history or a
-/// client, `permission_requested` included (cloud plan 1.2, G3). A streamed reply can split a
+/// client, `permission_requested` included. A streamed reply can split a
 /// key across two `text_delta`s (or `thinking_delta`s), so each agent's stream is passed through
 /// a [`StreamRedactor`], which holds back a tail that could still grow into a key until the next
 /// piece, or until another event of that agent ends the stream. A status change does not end

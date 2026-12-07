@@ -220,6 +220,10 @@ impl Agent {
             mode: self.shared.workspace.permissions().mode(),
             attended: self.shared.attended,
             gate: self.shared.budget_gate.clone(),
+            changes: Some(Arc::new(crate::turn_changes::SessionChanges::new(
+                Arc::clone(&self.shared),
+                self.workspace.clone(),
+            ))),
         };
         let (turn, usage) =
             crate::ratio::run_harness_turn(harness, side, &text, i64::try_from(index).unwrap_or(0))
@@ -293,7 +297,7 @@ impl Agent {
         // A budget stop belongs to the turn it ended.
         self.budget_stopped = false;
         self.turn_cost = TurnCost::default();
-        // The turn driver seam (docs/plans/ratio-host.md, D2): a session with a Ratio harness
+        // The turn driver seam: a session with a Ratio harness
         // runs its root agent's turns as the harness's `@turn` entry; every other agent, and
         // every other session, runs the native loop below.
         if self.can_delegate

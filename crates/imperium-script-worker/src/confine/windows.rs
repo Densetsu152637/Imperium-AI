@@ -1,4 +1,4 @@
-//! Windows: the daemon confines the worker at launch (plan C1): it starts it suspended with a
+//! Windows: the daemon confines the worker at launch: it starts it suspended with a
 //! restricted, Low-integrity token in an AppContainer, puts it in a job object and only then lets
 //! it run (`imperium_script`'s Windows launch). A process cannot lower or jail itself as reliably,
 //! so the worker's own part is a check that this happened: it refuses to read a program unless its

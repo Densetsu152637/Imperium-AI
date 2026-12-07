@@ -1,8 +1,7 @@
 name: Advisories
 
 # Weekly: the RustSec advisory check over the whole lock file (cargo-deny, deny.toml), and GitHub's
-# security advisories for the Monty crates that run model-written programs (docs/plans/code-mode.md,
-# C1 "Pinning and supply chain"). A new advisory for Monty opens an issue; it does not gate merges.
+# security advisories for the Monty crates that run model-written programs. A new advisory for Monty opens an issue; it does not gate merges.
 on:
   schedule:
     - cron: "17 5 * * 1"
@@ -70,5 +69,5 @@ jobs:
 
           https://github.com/advisories/${ghsa}
 
-          The pinned release is in runtimes/monty.env. A security fix is adopted as soon as the escape suite passes on it (docs/plans/code-mode.md, C1)."
+          The pinned release is in runtimes/monty.env. A security fix is adopted as soon as the escape suite passes on it."
           done <<<"$found"

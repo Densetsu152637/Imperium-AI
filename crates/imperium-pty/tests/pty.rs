@@ -1,4 +1,4 @@
-//! Stage 1 acceptance checks that hold on every OS: the real shell on a real pseudo terminal.
+//! Acceptance checks that hold on every OS: the real shell on a real pseudo terminal.
 
 mod common;
 

@@ -1,5 +1,5 @@
 //! Linux: registers a unit's inotify descriptor with Tokio's reactor, so the supervisor wakes
-//! when `memory.events` or `pids.events` change (plan L3, "Notices").
+//! when `memory.events` or `pids.events` change.
 //!
 //! `AsyncFd::register` is `unsafe` because Tokio cannot check that the descriptor stays open and
 //! the same while registered. This module, and only this one on Linux, allows `unsafe` for that

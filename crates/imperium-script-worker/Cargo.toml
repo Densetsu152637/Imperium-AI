@@ -43,7 +43,7 @@ test-support = []
 [dependencies]
 # The worker drives `monty::MontyRun` itself (src/serve.rs) and uses `monty-proto` only for the
 # frames and message types, without its `worker` feature: that feature brings the type checker
-# (ty, salsa, zip) that programs never use (plan F12). `tzdb-bundled` is what the feature used to
+# (ty, salsa, zip) that programs never use. `tzdb-bundled` is what the feature used to
 # turn on: the time-zone database is compiled in, so no program makes the worker open a file.
 monty = "=1.6.0"
 monty-alloc = { version = "=1.6.0", features = ["exit-code"] }

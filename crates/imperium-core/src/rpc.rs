@@ -140,7 +140,7 @@ pub(crate) use sessions::widening_permissions;
 mod config;
 mod connectors;
 mod environments;
-mod errors;
+pub(crate) mod errors;
 mod models;
 mod pets;
 mod policy;
@@ -395,6 +395,19 @@ impl Connection {
         }
     }
 
+    /// `-32010` for `mcp.login` on a server or over a read-only secret store, before any other
+    /// check: sign-in needs a store it can write its tokens to and a redirect a browser on this
+    /// machine can reach.
+    fn refuse_mcp_login(&self) -> Result<(), ErrorObject> {
+        if self.on_server() || self.state.secrets().read_only() {
+            Err(errors::unavailable_on_server(
+                imperium_protocol::jsonrpc::server_features::MCP_LOGIN,
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Whether this connection wants `system.resources_changed` notifications.
     pub fn watches_resources(&self) -> bool {
         self.resources.is_some()
@@ -631,7 +644,7 @@ impl EvalSessions {
     }
 }
 
-/// `error` with any Imperium key in its message masked (cloud plan 1.2): an error can quote what
+/// `error` with any Imperium key in its message masked: an error can quote what
 /// a caller sent or a tool printed.
 fn masked_error(mut error: ErrorObject) -> ErrorObject {
     if let std::borrow::Cow::Owned(message) = imperium_cloud_api::key::redact(&error.message) {
@@ -1179,6 +1192,24 @@ mod tests {
             (
                 ConfigSet::NAME,
                 json!({"key": "github.autofix.push", "value": "auto"}),
+            ),
+            // Caps on every process Imperium starts: a raised cap, the mode and the watchdog.
+            (
+                ConfigSet::NAME,
+                json!({"key": "limits.commands.memory_mb", "value": 1_000_000}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "limits.mode", "value": "off"}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "limits.watchdog.enabled", "value": false}),
+            ),
+            // Every `auto` cap is a share of this memory.
+            (
+                ConfigSet::NAME,
+                json!({"key": "hardware.ram_mb", "value": 1_048_576}),
             ),
             (
                 EnvironmentCreate::NAME,

@@ -1,4 +1,4 @@
-//! Review-comment wake (pr-card stage 7): a new review, review comment or conversation comment
+//! Review-comment wake: a new review, review comment or conversation comment
 //! from a user with write access wakes the session that owns the pull request, under capped
 //! permissions, with the text framed as untrusted data; the daemon commits, and a push waits for
 //! approval. GitHub is the fake server, Git is real with a local bare repository as `origin`
@@ -1554,9 +1554,12 @@ async fn a_replacement_wake_that_times_out_on_a_pending_write_stops_and_runs_not
     world.arm(&session).await;
     drop(session);
     world.daemon.delete_session(&id, false).unwrap();
+    // The replacement's timeout also covers starting its session (checkpoints and the
+    // daemon's other git calls), which takes over a second on a slow Windows runner: the
+    // write must have asked before it runs out.
     imperium_core::review_testing::set_wake_timeout(
         &format!("replacement:{REPO}#7"),
-        Duration::from_secs(1),
+        Duration::from_secs(5),
     );
     comment(&world, "Add a newline.");
     while world.notices.try_recv().is_ok() {}
@@ -1761,4 +1764,68 @@ async fn a_session_with_a_paused_subagent_is_not_woken_and_the_subagent_is_left_
         imperium_protocol::session::AgentStatus::Paused
     );
     assert_eq!(world.status(&id).await["untrusted_handled"], false);
+}
+
+#[tokio::test]
+async fn the_review_hook_is_raised_once_across_a_hand_back() {
+    let told = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let kept = Arc::clone(&told);
+    let app = Router::new().route(
+        "/hook",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let kept = Arc::clone(&kept);
+            async move {
+                kept.lock().unwrap().push(body);
+                "ok"
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let mut world = World::new(
+        write_greeting(),
+        vec![("run_command", json!({"command": "echo hi"}))],
+        &format!("[[hooks]]\nevent = \"github.pr.review\"\nurl = \"{url}\"\ntimeout_s = 5\n"),
+    )
+    .await;
+    let session = world.new_session();
+    world.arm(&session).await;
+    let (reached, release) = imperium_core::review_testing::pause_wake(session.id());
+    comment(&world, "Please fix it.");
+    world.poll().await;
+    tokio::time::timeout(Duration::from_secs(10), reached.notified())
+        .await
+        .expect("the wake reached the pause");
+    // The user's own turn got the session first: the wake is handed back.
+    let request = user_turn_waiting(&session).await;
+    release.notify_one();
+    while let Some(notice) = world.next(Duration::from_millis(700)).await {
+        assert_ne!(notice.method, "autofix.event", "{:?}", notice.params);
+    }
+    let mut events = session.subscribe();
+    session.respond(request, PermissionDecision::Deny).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if matches!(
+                events.recv().await.unwrap().event,
+                SessionEvent::TurnCompleted { .. }
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the user's turn ends");
+    // The comment is taken again by a later pass, and wakes the session.
+    let seen = world.wake(|_, _| true).await;
+    assert_eq!(
+        seen.statuses,
+        ["started", "awaiting_approval", "pushed"],
+        "{seen:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let told = told.lock().unwrap().clone();
+    assert_eq!(told.len(), 1, "told more than once: {told:?}");
+    assert_eq!(told[0]["comments"].as_array().unwrap().len(), 1);
 }

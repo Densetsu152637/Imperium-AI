@@ -1,9 +1,9 @@
-//! OS self-confinement, applied before the worker reads any program (plan C1).
+//! OS self-confinement, applied before the worker reads any program.
 //!
 //! Linux: `PR_SET_NO_NEW_PRIVS`, a data-size limit, Landlock where the kernel has it, and a
 //! seccomp-bpf allowlist ([`linux`]). macOS: `sandbox_init` with a `(deny default)` profile
 //! ([`macos`]). Any stage that cannot be applied is an error, and the worker then exits before it
-//! reads a request: it runs with the confinement the plan states or not at all. Windows is
+//! reads a request: it runs with the confinement it states or not at all. Windows is
 //! confined by the daemon at launch (restricted Low-integrity token, job object); the worker
 //! checks that it was ([`windows`]) and refuses to run otherwise.
 
@@ -35,7 +35,7 @@ use windows::apply as apply_platform;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     /// The OS backstop for memory: `RLIMIT_DATA` on Linux, twice the program's `script_memory_mb`
-    /// (macOS has no enforced one, plan C1).
+    /// (macOS has no enforced one).
     pub memory_limit_bytes: u64,
     /// Test hook: the stage that must fail instead of being applied (`test-support` builds only).
     pub force_failure: Option<String>,
@@ -93,7 +93,7 @@ impl std::error::Error for ConfineError {}
 /// any other thread exists and before the first read from stdin.
 pub fn apply(settings: &Settings) -> Result<Report, ConfineError> {
     // First, before any other stage: a descriptor inherited from the daemon would stay usable
-    // under the confinement (plan C1, F1). Failing here is failing closed.
+    // under the confinement. Failing here is failing closed.
     #[cfg(unix)]
     {
         forced(settings, "fds")?;

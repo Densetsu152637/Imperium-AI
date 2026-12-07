@@ -93,7 +93,7 @@ pub(crate) async fn run_command(
 
 fn tail(text: &str) -> String {
     // Any Imperium key is masked before the cut, so the cut cannot leave part of one in the
-    // clear (cloud plan 1.2).
+    // clear.
     let text = imperium_api::mask_keys(text);
     let count = text.chars().count();
     if count <= MAX_STREAM_CHARS {

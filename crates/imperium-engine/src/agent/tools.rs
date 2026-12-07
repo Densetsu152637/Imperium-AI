@@ -625,6 +625,11 @@ impl Agent {
             }
         };
         let summary = self.annotate(check.summary.clone());
+        if check.command.is_some() {
+            self.shared.activity.note_command();
+        } else if !provider.read_only(name) {
+            self.shared.activity.note_provider();
+        }
         // A call that runs a command is judged as `run_command` on that command.
         let (rule_tool, target, kind, floor_override) = match &check.command {
             Some(command) => (
@@ -756,7 +761,7 @@ impl Agent {
             fork.note_tool(tool);
         }
         // An Imperium key in a tool's output is masked before the model, the transcript or
-        // any client sees it (cloud plan 1.2): only the prefix and last four characters stay.
+        // any client sees it: only the prefix and last four characters stay.
         let output = match imperium_cloud_api::key::redact(&output) {
             std::borrow::Cow::Borrowed(_) => output,
             std::borrow::Cow::Owned(masked) => masked,
@@ -1224,6 +1229,9 @@ impl Agent {
                 return finish(false, "The user denied this action.".into());
             }
         }
+        if invocation.access() == Access::Execute {
+            self.shared.activity.note_command();
+        }
         let started = self.tool_started(call, tool, summary);
         // A read that ran with the others of its step already has its output.
         let (result, started) = self.read_result(call, &invocation, started).await;
@@ -1231,6 +1239,16 @@ impl Agent {
             Ok(output) => (true, output),
             Err(error) => (false, format!("error: {error}")),
         };
+        // A file is the turn's own edit once the write has succeeded.
+        if ok
+            && invocation.access() == Access::Write
+            && let Some(path) = invocation.path()
+            && let Ok(resolved) = self.workspace.resolve_writable(path)
+        {
+            self.shared
+                .activity
+                .note_edit(&resolved, self.id != ROOT_AGENT);
+        }
         let output = self.after_tool(tool, &hook_arguments, ok, output).await;
         self.tool_finished(call, tool, ok, output, Some(started))
     }

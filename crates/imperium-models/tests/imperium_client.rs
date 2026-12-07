@@ -1,4 +1,4 @@
-//! The `imperium` endpoint kind's client against the fake gateway (cloud plan 1.1, stage C2):
+//! The `imperium` endpoint kind's client against the fake gateway:
 //! request ids and their reuse, the `409` cases, the error mapping, the charged cost, and the
 //! key going to the Imperium host only.
 

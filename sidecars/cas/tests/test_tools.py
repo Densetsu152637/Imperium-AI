@@ -1,4 +1,4 @@
-"""Stage 3: the eleven tools of plan D6, run in process as the worker runs them.
+"""The eleven tools, run in process as the worker runs them.
 
 The worker's warm-up ran in `conftest.py`. Only small inputs run here, in process; every test
 whose safety depends on a refusal (a blow-up the guard refuses) is in `test_tools_limited.py`,

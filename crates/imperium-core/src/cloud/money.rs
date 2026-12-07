@@ -1,4 +1,4 @@
-//! The one place an amount of money is turned into text (cloud plan 1.4).
+//! The one place an amount of money is turned into text.
 //!
 //! Every amount the app shows (the model picker's prices now; Settings, the Usage panel, alerts
 //! and notices in later stages) is in the account's billing currency and carries an unambiguous

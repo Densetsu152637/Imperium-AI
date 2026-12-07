@@ -1,5 +1,4 @@
-//! Running a package's `@turn` entry for one turn on a [`RatioHost`] (docs/plans/ratio-host.md,
-//! D2): the turn as Ratio's `Turn` value, the entry started once at the session's path, the
+//! Running a package's `@turn` entry for one turn on a [`RatioHost`]: the turn as Ratio's `Turn` value, the entry started once at the session's path, the
 //! evaluation with the host, and the `Reply` (or the raised error) and notices it ended with.
 
 use std::sync::Arc;
@@ -41,8 +40,7 @@ pub struct TurnOutcome {
     pub tape: Option<String>,
 }
 
-/// Whether a turn records its effects, or replays them from a tape (docs/plans/ratio-host.md,
-/// D12), and the session's tape key (redaction digests of labelled data are keyed with it).
+/// Whether a turn records its effects, or replays them from a tape, and the session's tape key (redaction digests of labelled data are keyed with it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TapeMode {
     Record {

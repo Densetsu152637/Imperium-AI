@@ -242,7 +242,7 @@ A message sent while the agent is busy waits in the queue, which already shows i
 ### Review panel (implemented)
 
 The Review panel (beside Agents; closable and detachable like the others) shows what the open
-session changed and puts it back or commits it (roadmap item 6):
+session changed and puts it back or commits it:
 
 - **Since:** the shared Select of the session's checkpoints, the first (*session start*) by
   default, each named by the message it came before; the list follows new checkpoints
@@ -273,7 +273,7 @@ why there is nothing to review.
 
 ### Preview and Browser panels (implemented)
 
-Two panels show pages beside the chat (roadmap item 9). Both are closable and detachable like
+Two panels show pages beside the chat. Both are closable and detachable like
 the others and follow the open session.
 
 - **Preview** shows the page the session's project serves. An agent opens it with
@@ -606,7 +606,7 @@ presets; see [scaling and wide displays](#scaling-and-wide-displays).
 ### Moving panels and modules (implemented)
 
 The [panel editor](#panel-editor-implemented) moves panels between and into columns and locks the
-layout outside it. Roadmap item 35 adds, on the same pure rules (`layout/placement.ts`,
+layout outside it. It also adds, on the same pure rules (`layout/placement.ts`,
 `layout/moves.ts`, `layout/shapes.ts`, `layout/presets.ts`, each with node tests):
 
 - **Out into a window, and back.** In the editor, dragging a panel past the window's edge (the
@@ -1608,10 +1608,10 @@ in a terminal, and `imperium pr automerge status|off SESSION` shows or turns off
   title, `owner/repo#12`, an *Open* button and a *Details* disclosure; then one line of facts, each
   with words as well as colour: the checks (a `ToolState` icon for running, passed or failed, and
   `N failing`, `N running`, `All N passing` or `No checks`), the review decision, conflicts and
-  GitHub's merge state (*In the merge queue*, *Behind its base branch*, and so on). Failing checks
+  GitHub's merge state (a mergeability GitHub has not worked out yet keeps what the card showed for a poll or two instead of flapping) (*In the merge queue*, *Behind its base branch*, and so on). Failing checks
   are listed under it (five, then *and N more*). A merged or closed pull request keeps only its
   checks line.
-- **Details:** the branches, the *Fix CI and review comments* and *Auto-merge* switches, the merge
+- **Details:** the branches, the *Fix CI, review comments and conflicts* and *Auto-merge* switches, the merge
   method picker and *Stop following this pull request* (`pull_requests.unbind`; while auto-merge is on the button reads *Stop following and turn auto-merge off*, because unbinding turns it off first and, if GitHub refuses, keeps the binding and says why). The auto-fix
   switch is an ordinary `pull_requests.set_monitor` call: it can be turned on while the pull
   request is open (the daemon refuses a pull request the signed-in account did not open and says
@@ -2069,8 +2069,7 @@ with a Hugging Face source gets a *Download* button that runs the same `models.h
 `models.download` calls as the Local models panel's form. The ghost × icon button dismisses the card for good (the
 `houseModelsDismissed` setting), and it never shows once any model is present. Not built, until
 the models are fully trained: a hardware-based pick of size and quantisation, progress and resume
-on the card, checksum verification, and making the model the default after the download
-([12](12-roadmap.md), item 44).
+on the card, checksum verification, and making the model the default after the download.
 
 ## Model configuration dialog (implemented)
 

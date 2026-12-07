@@ -25,12 +25,17 @@ pub(super) const WIDENING_SETTINGS: &[&str] = &[
     "github.autofix.comment",
     "github.automerge.allowed",
     "github.session_gh",
-    // Ratio harnesses (docs/plans/ratio-host.md, D8): whether they run, which one runs and what
+    // Ratio harnesses: whether they run, which one runs and what
     // it is configured with are the user's own choices.
     "ratio",
     "harness.select",
     "harness.offered",
     "harness.settings",
+    // Resource caps: a raised cap, `limits.mode` and the watchdog's switch are the user's own
+    // call, never an agent's (its command carries the spawn mark, so it is not the user).
+    "limits",
+    // The memory every `auto` cap is a share of: a larger value raises them all.
+    "hardware.ram_mb",
 ];
 
 /// Whether `key` is one of `groups` or inside one. Setting keys are matched exactly by the
@@ -119,7 +124,7 @@ impl Connection {
                 }
             }),
             ApiToken::NAME => call::<ApiToken>(c.params.take(), |params| {
-                self.user_only("read or rotate the API token")?;
+                self.secret_write_gate(params.rotate, "read or rotate the API token")?;
                 crate::openai::token(&self.state, params)
             }),
             _ => return None,
@@ -135,6 +140,17 @@ impl Connection {
     /// finishes "a paired device cannot ...".
     pub(super) fn user_only(&self, what: &str) -> Result<(), ErrorObject> {
         self.user_or_phone(false, what)
+    }
+
+    /// [`Self::user_only`] for a call that writes a secret (`writes`), except that while the store
+    /// is read-only (a server's Docker secrets) the call is let through to be refused by the
+    /// store itself, with `-32010` naming the secret: it can write nothing, and the user-only
+    /// gate would otherwise answer first with "nobody may ... on a server", hiding what to do.
+    pub(super) fn secret_write_gate(&self, writes: bool, what: &str) -> Result<(), ErrorObject> {
+        if writes && self.state.secrets().read_only() {
+            return Ok(());
+        }
+        self.user_only(what)
     }
 
     /// [`Self::user_only_widening`] for a call that starts or steers a turn in session `id`, when
@@ -155,7 +171,7 @@ impl Connection {
     /// (`peer::may_grant` makes no grant there, and remote clients come in over SSH), so these
     /// stay open to every token holder as before, and an agent's command that reaches the socket
     /// can still answer for itself there: the residual of server mode
-    /// (`docs/plans/server-package.md`) until its stage 3 keeps agents' commands off the socket.
+    /// until agents' commands are kept off the socket.
     pub(super) fn user_only_widening(
         &self,
         phone_may: bool,

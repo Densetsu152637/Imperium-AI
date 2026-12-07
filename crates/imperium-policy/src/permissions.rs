@@ -450,6 +450,28 @@ pub fn trusted_projects_key(key: &str) -> bool {
     key == "mcp" || key.starts_with("mcp.trusted_projects")
 }
 
+/// Whether a settings key is `limits` or inside it: the caps on every process Imperium starts.
+/// Raising one, or turning the watchdog off, is the user's own call, so the command-line floor
+/// asks about every change an agent makes to one. Case-insensitive.
+pub fn limits_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key == "limits" || key.starts_with("limits.")
+}
+
+/// Whether a settings key is `hardware.ram_mb` (or the table holding it): the memory every `auto`
+/// cap is a share of, so a larger value raises them all. Case-insensitive.
+pub fn ram_override_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key == "hardware" || key == "hardware.ram_mb"
+}
+
+/// Whether a settings key is `limits.mode` (or the whole `limits` table, which holds it): caps
+/// on or off. An agent never changes it, so the command-line floor refuses outright.
+pub fn limits_mode_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key == "limits" || key == "limits.mode"
+}
+
 /// Whether only a process of the user's own may change this settings key through the daemon:
 /// a runtime binary, path, arguments or update policy, or the trusted projects.
 pub fn user_only_setting(key: &str) -> bool {
@@ -493,7 +515,7 @@ static USER_ONLY_DIRS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec
 /// every time, a command line that names it asks every time ([`guard_commands_naming`]), and the
 /// question is marked `user_only` ([`user_only_call`]), so a harness answering for an agent must
 /// not answer it. The daemon uses it for `<data>/cloud/` (the Imperium Cloud account, the local
-/// caps, the catalogue: cloud plan 1.2). A process-wide list, like [`protect_dir`]'s.
+/// caps, the catalogue). A process-wide list, like [`protect_dir`]'s.
 pub fn protect_dir_for_user(dir: &std::path::Path) {
     register(&PROTECTED_DIRS, dir);
     register(&COMMAND_GUARDED_DIRS, dir);
@@ -755,6 +777,14 @@ const FLOOR_PATHS: &[&str] = &[
     // Which secret store the daemon uses; the CLI follows it.
     "secrets.backend",
 ];
+
+/// The file-name patterns the safety floor guards as secrets (`.env`, `*.pem`, `id_rsa*`, the
+/// daemon's own record and secret files, and the like), for code that must leave the same files
+/// out, such as a copy of a workspace.
+#[must_use]
+pub fn floor_path_patterns() -> &'static [&'static str] {
+    FLOOR_PATHS
+}
 
 /// Whether the built-in safety floor covers a call: a destructive command (see
 /// [`crate::floor`]) or one that names a folder of [`refuse_access_under`] (the browser
@@ -2571,7 +2601,7 @@ mod tests {
         ));
     }
 
-    /// Imperium Cloud on the floor (cloud plan 1.2): signing in or out, changing the local caps
+    /// Imperium Cloud on the floor: signing in or out, changing the local caps
     /// and writing or deleting one of Imperium's own secrets through the CLI ask every time and
     /// are the user's alone to answer, and so is a write to `<data>/cloud/` or a command naming
     /// it. Reading the status or usage asks nothing.

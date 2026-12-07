@@ -27,7 +27,7 @@ pub(crate) struct LoopFlags {
     pub attended: bool,
     pub harness: HarnessMode,
     /// Whether the tool list is the small fixed one with `tool_search` and `call_tool`
-    /// (`harness.tool_loading`; docs/plans/reactive-tools.md). Unlike `harness`, its default
+    /// (`harness.tool_loading`). Unlike `harness`, its default
     /// is `off`, so evaluations run as before unless a run asks for it.
     pub tool_loading: HarnessMode,
     /// Whether a tool result too large for the conversation is saved to a file

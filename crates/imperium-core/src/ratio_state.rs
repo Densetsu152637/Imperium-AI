@@ -1,4 +1,4 @@
-//! A session's Ratio state that outlives the daemon (docs/plans/ratio-host.md, D6): the session's
+//! A session's Ratio state that outlives the daemon: the session's
 //! secret key and each agent's store head in the daemon's secret store (the keychain, or the
 //! encrypted file on a server), never in the journal and never sent to a client; and each agent's
 //! store batches in a file beside the session's journal (`<id>.agents/ratio-store.<agent>.jsonl`).

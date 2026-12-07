@@ -6,8 +6,8 @@
 //! `<data>/devices.json`, and either side can revoke it. A pairing code survives only a few
 //! wrong guesses: after [`MAX_PAIR_FAILURES`] every outstanding code is withdrawn.
 //!
-//! The listener speaks plain HTTP and WebSocket: it adds no encryption of its own
-//! (docs/plans/phone-transport.md). So it binds only loopback addresses unless `phone.allow_lan`
+//! The listener speaks plain HTTP and WebSocket: it adds no encryption of its own.
+//! So it binds only loopback addresses unless `phone.allow_lan`
 //! is set; a phone reaches it through an encrypting proxy such as `tailscale serve`, which
 //! terminates HTTPS on the tailnet and forwards to the loopback port.
 
@@ -466,7 +466,7 @@ mod tests {
         );
         // A phone never inspects, installs or approves a plugin folder.
         assert!(allowed.iter().all(|method| !method.starts_with("plugins.")));
-        // Nor reaches a terminal (terminal panes, D8).
+        // Nor reaches a terminal.
         assert!(
             allowed
                 .iter()

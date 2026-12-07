@@ -1,4 +1,4 @@
-//! macOS confinement: `sandbox_init` with a profile that starts from `(deny default)` (plan C1, N3).
+//! macOS confinement: `sandbox_init` with a profile that starts from `(deny default)`.
 //!
 //! The profile allows reading the worker's own binary and the system libraries it may still load,
 //! reading a few `sysctl` keys the Rust runtime asks for, and signalling itself. Everything else

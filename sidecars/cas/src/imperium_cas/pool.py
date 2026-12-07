@@ -1,4 +1,4 @@
-"""The front's side of the single-use workers (plan D3). It never imports SymPy or `worker`.
+"""The front's side of the single-use workers. It never imports SymPy or `worker`.
 
 A `Pool` runs one call at a time, in the order the calls arrived. Each call takes the spare
 worker (started lazily on the first call), starts the next spare at once, hands the worker the
@@ -26,7 +26,7 @@ Linux and macOS; the worker applies its own CPU and memory limits there (`limits
 and on macOS this front polls the memory footprint and CPU time (`limits_macos.py`), because
 macOS enforces neither `RLIMIT_AS` nor the hard `RLIMIT_CPU`. On Windows the front cannot start
 processes inside its sandbox, and the worker applies no limit itself, so production uses
-`BrokerSpawner` (stage 5), whose broker puts each worker in a Job Object with the limits.
+`BrokerSpawner` (not built yet), whose broker puts each worker in a Job Object with the limits.
 Until then `WindowsSpawner` puts each worker in a Job Object from the front
 (`limits_windows.py`): the tests on Windows use it, and so does a front started with
 `IMPERIUM_CAS_WINDOWS_JOBS=1`. `PosixSpawner` refuses Windows unless a test asks for unlimited
@@ -63,7 +63,7 @@ if sys.platform == "win32":
 
 WINDOWS_JOBS = "IMPERIUM_CAS_WINDOWS_JOBS"  # set to 1: the front's own Job Objects (see above)
 
-POLL_SECONDS = 0.05  # the macOS footprint and CPU poll (D3)
+POLL_SECONDS = 0.05  # the macOS footprint and CPU poll
 CPU_GRACE = 1.0  # the poll kills this long past the CPU limit, as Linux's hard limit does
 EXIT_GRACE = 0.2  # how long a worker whose usage read failed may take to show it has exited
 
@@ -75,7 +75,7 @@ KILLED = None if sys.platform == "win32" else -signal.SIGKILL
 
 @dataclass(frozen=True)
 class Limits:
-    """One call's limits (D3's defaults; the user layer may lower them, or raise them up to the
+    """One call's limits (the defaults; the user layer may lower them, or raise them up to the
     caps)."""
 
     cpu_seconds: int = LIMITS["--cpu-seconds"][2]
@@ -132,7 +132,7 @@ class Spawner(Protocol):
 class PosixSpawner:
     """Start workers with `subprocess` (Linux and macOS).
 
-    By default the worker is this front's own interpreter (the base interpreter, D3) under
+    By default the worker is this front's own interpreter (the base interpreter) under
     `-I -B`, with an empty environment (`-I` ignores every `PYTHON*` variable anyway, so no hash
     seed can be passed; the tools' outputs are canonical instead). Tests pass their own command
     and environment. On Windows it refuses unless `unlimited_on_windows` is set, because there
@@ -141,7 +141,7 @@ class PosixSpawner:
 
     def __init__(self, command=None, env=None, stderr=None, unlimited_on_windows=False):
         if sys.platform == "win32" and not unlimited_on_windows:
-            raise RuntimeError("Windows workers need the broker (stage 5) for their limits")
+            raise RuntimeError("Windows workers need the broker (not built yet) for their limits")
         self.command = list(command or [sys.executable, "-I", "-B", "-m", "imperium_cas.worker"])
         self.env = {} if env is None else dict(env)
         self.stderr = subprocess.DEVNULL if stderr is None else stderr
@@ -172,8 +172,8 @@ class PosixSpawner:
 
 
 class WindowsSpawner:
-    """Windows before stage 5: each worker in its own Job Object with the call's CPU and memory
-    limits. The worker is created suspended, assigned to its job and only then resumed, so it
+    """Windows before the broker exists: each worker in its own Job Object with the call's CPU and
+    memory limits. The worker is created suspended, assigned to its job and only then resumed, so it
     never runs outside the job (`limits_windows.py`).
     """
 
@@ -236,13 +236,13 @@ class WindowsSpawner:
 
 
 class BrokerSpawner:
-    """Windows: ask the broker for a worker in its own Job Object. Stage 5 fills this in."""
+    """Windows: ask the broker for a worker in its own Job Object. It is not built yet."""
 
     def spawn(self, limits: Limits) -> WorkerProcess:
-        raise NotImplementedError("the Windows broker is stage 5 of the CAS plan")
+        raise NotImplementedError("the Windows broker is not built yet")
 
     def arm(self, proc: WorkerProcess) -> None:
-        raise NotImplementedError("the Windows broker is stage 5 of the CAS plan")
+        raise NotImplementedError("the Windows broker is not built yet")
 
     def exceeded(self, proc: WorkerProcess, status: int) -> str | None:
         return None
@@ -255,9 +255,10 @@ class BrokerSpawner:
 
 
 def default_spawner(environ=None) -> Spawner:
-    """Unix: `PosixSpawner`. Windows: the broker (stage 5), or with `IMPERIUM_CAS_WINDOWS_JOBS=1`
-    in `environ` (default: this process's), `WindowsSpawner`. Plan D3 rejects front-side Job
-    Objects for production, so they stay an explicit choice until the broker lands."""
+    """Unix: `PosixSpawner`. Windows: the broker (not built yet), or with
+    `IMPERIUM_CAS_WINDOWS_JOBS=1` in `environ` (default: this process's), `WindowsSpawner`.
+    Production rejects front-side Job Objects, so they stay an explicit choice until the broker
+    lands."""
     if sys.platform != "win32":
         return PosixSpawner()
     if (os.environ if environ is None else environ).get(WINDOWS_JOBS) == "1":

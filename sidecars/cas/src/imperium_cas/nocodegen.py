@@ -1,4 +1,4 @@
-"""SymPy without run-time code generation or string parsing (plan D1, the audit hook).
+"""SymPy without run-time code generation or string parsing.
 
 SymPy's polynomial rings build their monomial functions with `exec` of generated source, once
 per ring (`sympy.polys.monomials.MonomialOps`). A ring is made for every new set of generators

@@ -1,5 +1,5 @@
-//! A session's Ratio harness: the package its root agent's turns run instead of the native loop
-//! (docs/plans/ratio-host.md, D2), and the driver that runs one turn of it on a [`RatioHost`]
+//! A session's Ratio harness: the package its root agent's turns run instead of the native loop,
+//! and the driver that runs one turn of it on a [`RatioHost`]
 //! built from the agent's effective authority at that moment.
 //!
 //! Stage 1b runs the root agent of an evaluation session (`imperium run --headless --harness`):
@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use ::ratio::frame::{Card, Context, Location, Mode, Scope, ToolSet};
+use ::ratio::frame::{Card, Context, Location, Mode, Scope, ToolPat, ToolSet};
 use ::ratio::host::Usage as RatioUsage;
 use ::ratio::{CancelToken, Limits};
 use imperium_api::{PermissionMode, Usage};
@@ -49,7 +49,7 @@ pub struct Harness {
     pub card: Card,
     /// Told how every turn ended.
     pub watch: Option<Arc<dyn HarnessWatch>>,
-    /// The session's purpose keys (from its secret key, docs/plans/ratio-host.md D6).
+    /// The session's purpose keys (from its secret key).
     pub keys: Keys,
     /// Where the root agent's store is journalled and its head kept.
     pub journal: Arc<dyn StoreJournal>,
@@ -97,6 +97,8 @@ pub(crate) struct AgentSide {
     pub(crate) mode: PermissionMode,
     pub(crate) attended: bool,
     pub(crate) gate: Option<Arc<dyn BudgetGate>>,
+    /// The turn's change set, for `turn.changes`.
+    pub(crate) changes: Option<Arc<dyn crate::turn_changes::ChangeSource>>,
 }
 
 /// The turn's usage, as the stream charged it.
@@ -118,7 +120,11 @@ fn scope(harness: &Harness, side: &AgentSide) -> Scope {
     let mut scope = Scope::session();
     // An unknown mode name falls to the strictest.
     scope.mode = Mode::named(side.mode.as_str()).unwrap_or(Mode::Plan);
-    scope.tools = ToolSet::none();
+    // The one tool a harness has before dispatch: the turn's change set, when there is one.
+    scope.tools = match &side.changes {
+        Some(_) => ToolSet::of(ToolPat::parse(crate::turn_changes::TOOL)),
+        None => ToolSet::none(),
+    };
     scope.attended = side.attended;
     scope.context = Context::Main;
     scope.location = Location::Any;
@@ -181,6 +187,7 @@ pub(crate) async fn run(
     config.usage = Some(spent.clone() as Arc<dyn UsageSink>);
     config.headless = harness.headless;
     config.harness_settings = harness.settings.clone();
+    config.changes = side.changes.clone();
     let host = RatioHost::new(config);
     let input = TurnInput {
         message: text.to_owned(),
@@ -233,7 +240,7 @@ pub(crate) async fn run(
             tape: None,
         },
     };
-    // After every turn, completed or not: the store's records as one batch (D6).
+    // After every turn, completed or not: the store's records as one batch.
     if let Some(store) = harness
         .store
         .lock()

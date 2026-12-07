@@ -1,8 +1,8 @@
-"""Tokenizer and Pratt parser for the CAS input language (plan D1).
+"""Tokenizer and Pratt parser for the CAS input language.
 
 The parser reads agent-written maths text and builds a plain-Python syntax tree. It never calls
 `eval`, `exec`, `compile`, `sympify` or `parse_expr`, and it never touches SymPy: the tree goes
-through `guard.py` first and only then into SymPy objects (stage 2a's `build.py`).
+through `guard.py` first and only then into SymPy objects (`build.py`).
 
 The language:
 

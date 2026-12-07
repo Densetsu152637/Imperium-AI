@@ -25,7 +25,7 @@ always-running `CI gate` job fails if any job failed, so it can be the single re
 request or merge group changes against its base (the same comparison the presence check uses) and
 sets `code=false` when every one is under `docs/`, is a Markdown file in the repository root, is a
 `LICENSE*` file in the root, or is under `.github/ISSUE_TEMPLATE/`. Then `rust`, `deny`,
-`script-worker`, `limits`, `web`, `python`, `python-cas`, `harnesses` and `presence-e2e` do not run; `docs`,
+`script-worker`, `limits`, `limits-dbus`, `web`, `python`, `python-cas`, `harnesses` and `presence-e2e` do not run; `docs`,
 `workflows`, `source branch` and the `CI gate` always do. Other Markdown is code, not
 documentation: `policy/` is compiled into crates (`include_str!`), `crates/*/schemas/prompts/` is
 read by tests, and crate READMEs can be pulled into rustdoc. So are `.github/workflows/**`,
@@ -46,7 +46,7 @@ gate on `needs.detect.outputs.code == 'true'` too, or it runs on every docs-only
 | `rust`      | `Cargo.toml` exists  | fmt, clippy (`-D warnings`), tests on Linux, Windows, macOS   |
 | `deny`      | `Cargo.toml` exists  | `cargo deny check` (advisories, licences, sources; `deny.toml`) and the Monty pin check (`scripts/ci/check-monty-pin.sh`) |
 | `script-worker` | `Cargo.toml` exists | The script worker and its driver: clippy and tests on Linux x86-64, Linux aarch64, macOS and Windows (on Windows through the daemon's confined launch: the probe runs in the worker's AppContainer and checks that it cannot read a user-only file, a labelled file, the CI runner's own test Credential Manager entry or a loopback port, cannot start a second process or break away from its job, and holds no handle it was not given; the labels cover new and renamed files, and a file moved in keeps its old descriptor, so a user-only file moved in stays closed and one moved from a folder open to containers is logged as the residual), then a release build that logs cold start, binary size and resident memory (`MEASURE` lines in the step summary) |
-| `limits` | `Cargo.toml` exists | The resource-cap probes (`imperium-limits`, [plan](plans/resource-caps.md)) on Linux, Windows and macOS, Linux inside a delegated cgroup v2 subtree that `sudo` creates with a hard ceiling of its own (`scripts/ci/limits-cgroup.sh`); then, on Linux, the peak tasks and processes of a workspace build and a headless Chromium session (`scripts/ci/limits-measure.sh`). `MEASURE` lines go to the step summary |
+| `limits` | `Cargo.toml` exists | The resource-cap probes (`imperium-limits`) on Linux, Windows and macOS, Linux inside a delegated cgroup v2 subtree that `sudo` creates with a hard ceiling of its own (`scripts/ci/limits-cgroup.sh`); then, on Linux, the peak tasks and processes of a workspace build and a headless Chromium session (`scripts/ci/limits-measure.sh`). `MEASURE` lines go to the step summary |
 | `web`       | `package.json` exists | pnpm install (frozen), lint, typecheck, test, build          |
 | `python`    | `sidecars/media/pyproject.toml` exists | uv sync (locked), ruff, pytest              |
 | `python-cas` | `sidecars/cas/pyproject.toml` exists | uv sync (locked, no build), ruff check and format, pytest on Linux, Windows, macOS |
@@ -61,7 +61,7 @@ held process handle (an exited peer, a process created after the accept, the ima
 U7: a test build without the compile-time `IMPERIUM_SIGNED_BUILD` constant counts nothing, and
 a child test run with that variable set, a file of that name beside the binary and
 `ProgramFiles` pointed at its folder counts nothing either. No workflow sets the constant yet:
-it belongs to the Windows Authenticode signing step of roadmap item 59, which does not exist.
+it belongs to the Windows Authenticode signing step, which does not exist.
 On macOS they connect a `python3` child over a Unix socket and check its audit token: the code
 path, `WEBVIEW2_*` and `DYLD_*` variables in its environment, an exited peer, and a peer started under
 `sandbox-exec`; a missing `python3` or `sandbox-exec` fails on CI and skips elsewhere.
@@ -71,6 +71,12 @@ The presence check's unit tests run in the same job: an injected provider's answ
 `plugins.approve` being dropped, polkit's answers mapped, and on Linux a real polkit query for an
 action that is not installed, which must be unavailable. On macOS and Windows the real provider
 runs only on CI (the `CI` variable), since elsewhere it would prompt whoever runs the tests.
+
+**Resource caps.** The `limits` job runs `imperium-limits`' tests on the three systems (on Linux
+in a delegated cgroup that `sudo` creates). The `limits-dbus` job runs the daemon's cgroup
+setup against a real systemd user manager (`scripts/ci/limits-dbus.sh`): from a root-owned cgroup, from a
+`systemd-run --scope` and with `busctl` failing or slow. The check scripts run their tests in a
+cap unit (`scripts/limited.sh`; see [resource caps](05-tools-and-isolation.md#resource-caps-implemented-in-part)).
 
 ### Presence end-to-end (`presence-e2e.yml`)
 
@@ -223,7 +229,7 @@ nothing. Runtime-pack releases are never touched.
 `X.Y` and use the experimental workflow's run number as the patch, so every experimental build
 is newer than the last. `release.yml` ignores `-experimental` tags.
 
-The version is **0.2.0**, set when the last roadmap item (the final cleanup, item 46) was merged;
+The version is **0.2.0**, set when the final cleanup was merged;
 experimental builds are `0.2.<run>-experimental`. It is declared in the Cargo workspace
 (`Cargo.toml`, which every crate and the Tauri shell inherit, and the path dependencies'
 versions), `apps/desktop/package.json` and `apps/desktop/src-tauri/tauri.conf.json`, and the

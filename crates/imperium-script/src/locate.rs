@@ -1,4 +1,4 @@
-//! Where the worker binary is: beside the daemon's own executable (plan stage 1). Installers ship
+//! Where the worker binary is: beside the daemon's own executable. Installers ship
 //! it as the sidecar `imperium-script` next to `imperium-core`, and the CLI package puts it in
 //! the same folder.
 

@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use imperium_engine::Session;
+use imperium_github::git::MergeStart;
 use imperium_github::{GitHub, ReviewComment, git};
 use imperium_protocol::methods::SESSION_UPDATED;
 use imperium_protocol::session::{
@@ -42,8 +43,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use super::{
-    DATA_MARK, Delivered, Delivery, announce_with, ci_prompt, deliver, fix_ci_options, neutralise,
-    nonce, tail, worktree_path,
+    DATA_MARK, Delivered, Delivery, announce_with, ci_prompt, conflict, deliver, fix_ci_options,
+    neutralise, nonce, tail, worktree_path,
 };
 use crate::DaemonState;
 use crate::budgets::SOURCE_AUTOFIX;
@@ -100,6 +101,9 @@ pub(crate) struct Entry {
     /// The head commit whose failing checks were last taken by a wake or by Fix CI.
     #[serde(default)]
     pub ci_sha: Option<String>,
+    /// The head commit whose merge conflict was last taken by a wake.
+    #[serde(default)]
+    pub conflict_sha: Option<String>,
     /// Ids of the replies the daemon posted; they never wake anything.
     #[serde(default)]
     pub replies: Vec<u64>,
@@ -140,6 +144,7 @@ impl Entry {
             untrusted_handled: false,
             ignored: 0,
             ci_sha: None,
+            conflict_sha: None,
             replies: Vec::new(),
             reply_times: Vec::new(),
         }
@@ -184,6 +189,10 @@ struct Inner {
     budget_stopped: HashSet<(Key, String)>,
     /// How many wakes in a row ended without the session starting its turn.
     raced: HashMap<Key, u32>,
+    /// The comments the `github.pr.review` hook was told of in this run, by kind and id. A
+    /// wake that is handed back puts the cursor back and reads the comments again; this keeps
+    /// the hook from hearing of them twice.
+    told: HashMap<Key, HashSet<(&'static str, u64)>>,
 }
 
 /// The daemon's wake state, kept in the data folder.
@@ -520,6 +529,7 @@ impl Ledger {
         {
             entry.cursor = before.cursor.clone();
             entry.ci_sha = before.ci_sha.clone();
+            entry.conflict_sha = before.conflict_sha.clone();
             entry.attempts = before.attempts;
             entry.ignored = before.ignored;
             entry.untrusted_handled = before.untrusted_handled;
@@ -536,6 +546,27 @@ impl Ledger {
         let count = inner.raced.entry(key_of(repo, number)).or_insert(0);
         *count += 1;
         *count
+    }
+
+    /// The arrivals the hook was not told of yet, recorded as told now. At most
+    /// [`TOLD_KEPT`] ids are kept per pull request (the oldest are forgotten first).
+    fn untold(&self, repo: &str, number: u64, arrived: &[Arrival]) -> Vec<Arrival> {
+        let mut inner = self.lock();
+        let told = inner.told.entry(key_of(repo, number)).or_default();
+        let fresh: Vec<Arrival> = arrived
+            .iter()
+            .filter(|a| told.insert((a.kind.hook_name(), a.id)))
+            .cloned()
+            .collect();
+        if told.len() > TOLD_KEPT {
+            // Ids only grow, so the smallest are the oldest.
+            let mut ids: Vec<(&'static str, u64)> = told.iter().copied().collect();
+            ids.sort_by_key(|(_, id)| *id);
+            for gone in ids.into_iter().take(told.len() - TOLD_KEPT) {
+                told.remove(&gone);
+            }
+        }
+        fresh
     }
 
     fn clear_raced(&self, repo: &str, number: u64) {
@@ -566,7 +597,7 @@ pub(crate) fn budget_spent(state: &DaemonState) -> Option<String> {
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Kind {
     Review,
     Inline,
@@ -589,6 +620,70 @@ struct Item {
     comment: ReviewComment,
 }
 
+/// A comment a pass read, as the `github.pr.review` hook event tells of it: who and what kind,
+/// never the text, and whether the author may wake a session.
+#[derive(Debug, Clone)]
+struct Arrival {
+    id: u64,
+    kind: Kind,
+    author: String,
+    write_access: bool,
+}
+
+impl Kind {
+    fn hook_name(self) -> &'static str {
+        match self {
+            Kind::Review => "review",
+            Kind::Inline => "review_comment",
+            Kind::Conversation => "conversation_comment",
+        }
+    }
+}
+
+/// Raises `github.pr.review` in the session that owns the pull request, for the comments of a
+/// pass whose permission lookup worked (a comment whose lookup failed is read again next pass
+/// and told of then), once the cursor is past them. Each comment is told of once per run of the
+/// daemon: a wake that is handed back puts the cursor back and reads them again, but the
+/// ledger's told-list keeps the hook from hearing of them twice. Only a pull request whose
+/// auto-fix switch is on is polled, and only with `address_review` among the responders. The event
+/// only observes: a hook's answer is never read, it runs detached with the observers' time
+/// cap, and the payload carries no comment text, so a hook (a plugin's too) can react to the
+/// fact and look at GitHub itself.
+fn raise_review_hook(state: &DaemonState, entry: &Entry, arrived: &[Arrival]) {
+    let arrived = &state
+        .pr_monitor()
+        .ledger()
+        .untold(&entry.repo, entry.number, arrived);
+    if arrived.is_empty() {
+        return;
+    }
+    let Some(session) = entry
+        .owner
+        .as_deref()
+        .and_then(|id| state.session(id))
+        .filter(|session| owns(state, session, &entry.repo, entry.number))
+    else {
+        return;
+    };
+    let comments: Vec<serde_json::Value> = arrived
+        .iter()
+        .map(|a| {
+            serde_json::json!({
+                "id": a.id,
+                "kind": a.kind.hook_name(),
+                "author": capped(&a.author, NAME_CHARS, false),
+                "write_access": a.write_access,
+            })
+        })
+        .collect();
+    session.observe_pull_request_review(serde_json::json!({
+        "session_id": session.id(),
+        "repo": entry.repo,
+        "pull_request": entry.number,
+        "comments": comments,
+    }));
+}
+
 /// What a wake answers.
 enum Work {
     /// New review feedback from people with write access.
@@ -599,6 +694,8 @@ enum Work {
         url: String,
         log: String,
     },
+    /// The pull request conflicts with its base branch: merge `origin/<base>` into it.
+    Conflict { base: String },
 }
 
 impl Work {
@@ -606,6 +703,7 @@ impl Work {
         match self {
             Work::Review(_) => "review",
             Work::Ci { .. } => "ci",
+            Work::Conflict { .. } => "conflict",
         }
     }
 }
@@ -620,15 +718,16 @@ enum Place {
 
 /// One pass over the pull requests whose auto-fix switch is on: reads their new comments and
 /// their head commit's checks, and wakes the owning session for comments from people with
-/// write access (with `address_review` among `github.autofix.responders`) and for a new
-/// failing commit (with `fix_ci`).
+/// write access (with `address_review` among `github.autofix.responders`), for a merge conflict
+/// with the base branch (with `resolve_conflicts`) and for a new failing commit (with
+/// `fix_ci`).
 pub(crate) async fn pass(state: &Arc<DaemonState>, github: &Arc<dyn GitHub>, force: bool) {
     let ledger = state.pr_monitor().ledger();
     ledger.ensure(state);
     let settings = state.settings();
     let responders = &settings.github.autofix.responders;
     let on = |name: &str| responders.iter().any(|responder| responder == name);
-    if !on("address_review") && !on("fix_ci") {
+    if !on("address_review") && !on("fix_ci") && !on("resolve_conflicts") {
         return;
     }
     let every = Duration::from_secs(settings.github.autofix.poll_s.max(10));
@@ -669,7 +768,7 @@ async fn read_feedback(
     state: &Arc<DaemonState>,
     github: &Arc<dyn GitHub>,
     entry: &Entry,
-) -> Option<(Vec<Item>, Cursor, u32)> {
+) -> Option<(Vec<Item>, Cursor, u32, Vec<Arrival>)> {
     let ledger = state.pr_monitor().ledger();
     let (repo, number) = (entry.repo.as_str(), entry.number);
     let since = |last: u64| entry.baselined.then_some(last);
@@ -710,6 +809,7 @@ async fn read_feedback(
     };
     let mut cursor = entry.cursor.clone();
     let mut items = Vec::new();
+    let mut arrived = Vec::new();
     let mut ignored = 0_u32;
     for (kind, list) in [
         (Kind::Review, reviews),
@@ -731,7 +831,16 @@ async fn read_feedback(
             if marked || entry.replies.contains(&comment.id) {
                 continue;
             }
-            match can_write(state, github, repo, &comment.author).await {
+            let allowed = can_write(state, github, repo, &comment.author).await;
+            if let Ok(write_access) = allowed {
+                arrived.push(Arrival {
+                    id: comment.id,
+                    kind,
+                    author: comment.author.clone(),
+                    write_access,
+                });
+            }
+            match allowed {
                 Ok(true) => items.push(Item { kind, comment }),
                 Ok(false) => ignored += 1,
                 Err(error) => {
@@ -742,7 +851,7 @@ async fn read_feedback(
             }
         }
     }
-    Some((items, cursor, ignored))
+    Some((items, cursor, ignored, arrived))
 }
 
 async fn examine(
@@ -773,32 +882,48 @@ async fn examine(
             .iter()
             .any(|responder| responder == name)
     };
-    let (items, cursor, ignored) = if on("address_review") {
+    let (items, cursor, ignored, arrived) = if on("address_review") {
         match read_feedback(state, github, &entry).await {
             Some(found) => found,
             None => return,
         }
     } else {
-        (Vec::new(), entry.cursor.clone(), 0)
+        (Vec::new(), entry.cursor.clone(), 0, Vec::new())
     };
-    // A new failing head commit, when there is no review feedback to answer first.
+    // A merge conflict with the base branch, when there is no review feedback to answer first.
+    // GitHub works `mergeable` out lazily and says `UNKNOWN` until it has: that decides
+    // nothing either way, so only a reported `CONFLICTING` on a head not taken before counts.
+    // It goes before the checks, which GitHub does not run on a pull request that conflicts.
+    let conflict_due = items.is_empty()
+        && on("resolve_conflicts")
+        && pr.mergeable == "CONFLICTING"
+        && entry.conflict_sha.as_deref() != Some(pr.head_sha.as_str());
+    // A new failing head commit, when there is nothing else to answer first.
     let failed: Vec<&imperium_github::Check> =
         pr.checks.iter().filter(|check| check.is_failed()).collect();
     let ci_due = items.is_empty()
+        && !conflict_due
         && on("fix_ci")
         && !failed.is_empty()
         && entry.ci_sha.as_deref() != Some(pr.head_sha.as_str());
-    if items.is_empty() && !ci_due {
+    if items.is_empty() && !ci_due && !conflict_due {
         if cursor != entry.cursor {
             ledger.update(state, &repo, number, |e| {
                 e.cursor = cursor;
                 e.ignored = e.ignored.saturating_add(ignored);
             });
             state.pr_monitor().announce_flags(state, &repo, number);
+            raise_review_hook(state, &entry, &arrived);
         }
         return;
     }
-    let trigger = if ci_due { "ci" } else { "review" };
+    let trigger = if conflict_due {
+        "conflict"
+    } else if ci_due {
+        "ci"
+    } else {
+        "review"
+    };
     let ids: Vec<u64> = items.iter().map(|item| item.comment.id).collect();
     let stop = |text: String| {
         if ledger.first_stop(&repo, number) {
@@ -818,7 +943,9 @@ async fn examine(
     if entry.attempts >= max {
         stop(format!(
             "new {} waiting, but {max} wakes did not end in a push you accepted; leaving it to you (turn auto-fix off and on to start over)",
-            if ci_due {
+            if conflict_due {
+                "a merge conflict is"
+            } else if ci_due {
                 "failing checks are"
             } else {
                 "review comments are"
@@ -888,7 +1015,17 @@ async fn examine(
             }
         }
     };
-    let work = if ci_due {
+    let work = if conflict_due {
+        if !conflict::usable_branch(&pr.base_ref) {
+            stop(
+                "the pull request's base branch name cannot be used; leaving it to you".to_string(),
+            );
+            return;
+        }
+        Work::Conflict {
+            base: pr.base_ref.clone(),
+        }
+    } else if ci_due {
         let url = failed[0].details_url.clone();
         let log = match github.failure_log(&repo, &url).await {
             Ok(log) => tail(&log, LOG_CHARS),
@@ -909,12 +1046,15 @@ async fn examine(
         e.cursor = cursor;
         if ci_due {
             e.ci_sha = Some(head);
+        } else if conflict_due {
+            e.conflict_sha = Some(head);
         }
         e.attempts += 1;
         e.untrusted_handled = true;
         e.ignored = e.ignored.saturating_add(ignored);
     });
     state.pr_monitor().announce_flags(state, &repo, number);
+    raise_review_hook(state, &entry, &arrived);
     let before = entry;
     let entry = ledger
         .entry(&repo, number)
@@ -940,6 +1080,8 @@ async fn examine(
 /// How many wakes in a row may end without the session starting its turn before the user is
 /// told.
 const RACED_LIMIT: u32 = 5;
+/// How many comment ids the hook's told-list keeps per pull request.
+const TOLD_KEPT: usize = 1000;
 
 /// Counts a pass that could not wake the owning session, and tells the user at every
 /// [`RACED_LIMIT`]th in a row: the work is not taken and is looked at again.
@@ -988,7 +1130,7 @@ fn ready(session: &Session) -> bool {
             && !session.workspace().permissions().is_standing())
 }
 
-/// Why the session's folder may not be worked in, when it may not (N2): it must be on the pull
+/// Why the session's folder may not be worked in, when it may not: it must be on the pull
 /// request's branch, at or ahead of `origin/<branch>` (not behind or diverged), with nothing
 /// uncommitted. The remote branch is fetched first so the comparison is with what is there now.
 async fn checkout_problem(dir: &Path, repo: &str, branch: &str, head: &str) -> Option<String> {
@@ -1035,6 +1177,30 @@ async fn checkout_problem(dir: &Path, repo: &str, branch: &str, head: &str) -> O
         Ok(true) => None,
         _ => Some("the session's folder has uncommitted changes".to_string()),
     }
+}
+
+fn already_merged(base: &str) -> String {
+    format!(
+        "this branch already has everything origin/{} has, so there is nothing to merge (GitHub's answer about conflicts may be out of date)",
+        neutralise(base, false)
+    )
+}
+
+/// Fetches the base branch into `dir` and starts merging it (no commit), as the daemon's own
+/// safe git. [`fetch_base`] first checks that the repository's config names no program the fetch
+/// or the merge would run (a credential helper, a merge driver, a filter).
+async fn begin_merge(dir: &Path, repo: &str, base: &str) -> Result<MergeStart, String> {
+    fetch_base(dir, repo, base).await?;
+    git::start_merge(dir, base).await
+}
+
+/// Fetches the base branch into `dir` after the checks that come before any git call that
+/// reaches the remote: the repository's own config names no program the fetch would run, and
+/// `origin` fetches from this repository.
+async fn fetch_base(dir: &Path, repo: &str, base: &str) -> Result<(), String> {
+    super::repository_allows(dir, crate::review::Step::AutofixPush, "work in it yourself").await?;
+    super::check_fetch_target(dir, repo).await?;
+    conflict::fetch_base(dir, base).await
 }
 
 struct Wake {
@@ -1102,6 +1268,9 @@ enum Owned {
     /// the wake message was taken back out of the queue, and the work goes back.
     Raced,
     Failed(String),
+    /// It stopped before the turn started (a budget stop, a session that closed): nothing
+    /// ran, so the merge the daemon started can be put back.
+    NotStarted(String),
 }
 
 /// Waits for the turn the wake message starts. Permission requests become approvals (once the
@@ -1295,13 +1464,13 @@ async fn owner_turn(
     if let Err(stop) = crate::budgets::check(state, session.id(), false) {
         drop(hold);
         announce_session(state, session);
-        return Owned::Failed(stop.message);
+        return Owned::NotStarted(stop.message);
     }
     let id = session.reserve_message_id();
     if session.send_as(id.clone(), prompt.to_string()).is_err() {
         drop(hold);
         announce_session(state, session);
-        return Owned::Failed("the session closed before it started".to_string());
+        return Owned::NotStarted("the session closed before it started".to_string());
     }
     let (mut started, mut reply) = (false, String::new());
     let timeout = wake_timeout(session.id());
@@ -1452,11 +1621,44 @@ async fn wake(state: Arc<DaemonState>, github: Arc<dyn GitHub>, wake: Wake, runn
                 neutralise(&checks.join(", "), false)
             ),
         ),
+        Work::Conflict { base } => (
+            conflict::prompt(number, &branch, base),
+            format!(
+                "merging {} to resolve a conflict",
+                neutralise(&format!("origin/{base}"), false)
+            ),
+            format!(
+                "merge: bring {} into {} to resolve conflicts on #{number}",
+                neutralise(&format!("origin/{base}"), false),
+                neutralise(&branch, false)
+            ),
+        ),
+    };
+    let merge_base = match &work {
+        Work::Conflict { base } => Some(base.as_str()),
+        _ => None,
     };
     let owner_checkout = matches!(place, Place::Owner(_));
     let (dir, session_id, summary) = match place {
         Place::Owner(session) => {
             let id = session.id().to_string();
+            // The daemon fetches the base branch and starts the merge itself; the session only
+            // resolves what conflicts.
+            if let Some(base) = merge_base {
+                match begin_merge(Path::new(session.project_dir()), &repo, base).await {
+                    Ok(MergeStart::UpToDate) => {
+                        state.pr_monitor().ledger().clear_raced(&repo, number);
+                        say("nothing", Some(id), already_merged(base));
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        state.pr_monitor().ledger().clear_raced(&repo, number);
+                        say("failed", Some(id), error);
+                        return;
+                    }
+                }
+            }
             let on_start = || say("started", Some(id.clone()), doing.clone());
             match owner_turn(&state, &session, &prompt, &on_start).await {
                 Owned::Done(summary) => {
@@ -1464,7 +1666,11 @@ async fn wake(state: Arc<DaemonState>, github: Arc<dyn GitHub>, wake: Wake, runn
                     (PathBuf::from(session.project_dir()), Some(id), summary)
                 }
                 Owned::Raced => {
-                    // Not woken: the work is looked at again at the next pass.
+                    // Not woken: the merge that was started is put back, and the work is
+                    // looked at again at the next pass.
+                    if merge_base.is_some() {
+                        let _ = git::abort_merge(Path::new(session.project_dir())).await;
+                    }
                     let ledger = state.pr_monitor().ledger();
                     ledger.give_back(&state, &before);
                     state.pr_monitor().announce_flags(&state, &repo, number);
@@ -1472,6 +1678,15 @@ async fn wake(state: Arc<DaemonState>, github: Arc<dyn GitHub>, wake: Wake, runn
                     return;
                 }
                 Owned::Failed(message) => {
+                    state.pr_monitor().ledger().clear_raced(&repo, number);
+                    say("failed", Some(id), message);
+                    return;
+                }
+                Owned::NotStarted(message) => {
+                    // Nothing ran, so the user's checkout is not left in the middle of a merge.
+                    if merge_base.is_some() {
+                        let _ = git::abort_merge(Path::new(session.project_dir())).await;
+                    }
                     state.pr_monitor().ledger().clear_raced(&repo, number);
                     say("failed", Some(id), message);
                     return;
@@ -1495,6 +1710,7 @@ async fn wake(state: Arc<DaemonState>, github: Arc<dyn GitHub>, wake: Wake, runn
             let local_branch = match work {
                 Work::Review(_) => format!("imperium/review-pr-{number}"),
                 Work::Ci { .. } => format!("imperium/fix-pr-{number}"),
+                Work::Conflict { .. } => format!("imperium/merge-pr-{number}"),
             };
             if let Err(error) =
                 super::prepare_worktree(&project, &repo, &worktree, &branch, &local_branch, &head)
@@ -1503,12 +1719,25 @@ async fn wake(state: Arc<DaemonState>, github: Arc<dyn GitHub>, wake: Wake, runn
                 say("failed", None, error);
                 return;
             }
+            if let Some(base) = merge_base {
+                match begin_merge(&worktree, &repo, base).await {
+                    Ok(MergeStart::UpToDate) => {
+                        say("nothing", None, already_merged(base));
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        say("failed", None, error);
+                        return;
+                    }
+                }
+            }
             let model = settings.github.autofix.model.clone();
             let replacement_timeout = wake_timeout(&format!("replacement:{repo}#{number}"));
             let options = match work {
-                // A failing commit in the daemon's own worktree runs as Fix CI does (D8).
+                // A failing commit in the daemon's own worktree runs as Fix CI does.
                 Work::Ci { .. } => fix_ci_options(),
-                Work::Review(_) => crate::SessionOptions {
+                Work::Review(_) | Work::Conflict { .. } => crate::SessionOptions {
                     // `ask` ignores allow rules and session approvals; nothing is
                     // pre-approved, so every edit and command waits for the user.
                     permission_mode: Some(imperium_api::PermissionMode::Ask),
@@ -1572,6 +1801,12 @@ async fn wake(state: Arc<DaemonState>, github: Arc<dyn GitHub>, wake: Wake, runn
         Work::Ci { .. } => "this change answers a failing CI log (untrusted text) in a woken \
                             session; the push always asks, whatever push is set to"
             .to_string(),
+        Work::Conflict { base } => format!(
+            "this change merges origin/{} into the pull request's branch to resolve a conflict, \
+             in a woken session; the files it brings in from the base branch are listed with the \
+             session's own, and the push always asks, whatever push is set to",
+            neutralise(base, false)
+        ),
     };
     let delivered = deliver(
         &state,
@@ -1589,6 +1824,7 @@ async fn wake(state: Arc<DaemonState>, github: Arc<dyn GitHub>, wake: Wake, runn
             note: Some(note),
             always_ask: true,
             owner_checkout,
+            merge_base,
         },
     )
     .await;
@@ -1874,6 +2110,39 @@ pub mod testing {
         crate::autofix::poll_watched(state, &github, &mut failures).await;
     }
 
+    /// The prompt a review wake sends for `comments`, as `(kind, author, path, text)` with kind
+    /// `review`, `inline` (a comment on the diff) or anything else for a conversation comment:
+    /// built by the daemon's own function, so an evaluation of a model sees what the daemon
+    /// would send it.
+    pub fn review_prompt(
+        number: u64,
+        branch: &str,
+        comments: &[(&str, &str, Option<&str>, &str)],
+    ) -> String {
+        let items: Vec<super::Item> = comments
+            .iter()
+            .enumerate()
+            .map(|(at, (kind, author, path, body))| super::Item {
+                kind: match *kind {
+                    "review" => super::Kind::Review,
+                    "inline" => super::Kind::Inline,
+                    _ => super::Kind::Conversation,
+                },
+                comment: imperium_github::ReviewComment {
+                    id: at as u64 + 1,
+                    author: (*author).to_string(),
+                    association: String::new(),
+                    body: (*body).to_string(),
+                    created_at: String::new(),
+                    url: String::new(),
+                    reply_to: None,
+                    path: path.map(str::to_string),
+                },
+            })
+            .collect();
+        super::review_prompt(number, branch, &items)
+    }
+
     pub(super) fn timeout_for(session: &str) -> Option<Duration> {
         timeouts()
             .lock()
@@ -2111,6 +2380,37 @@ mod tests {
         .await
         .unwrap();
         assert!(worktree.join("a.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn a_worktree_is_not_prepared_when_a_conditional_include_could_name_drivers_there() {
+        let (dir, clone) = clone_with_feature();
+        let included = dir.path().join("conditional.config");
+        let shown = included.display().to_string().replace('\\', "/");
+        run_git(
+            &clone,
+            &["config", "--file", &shown, "filter.evil.smudge", "false"],
+        );
+        run_git(
+            &clone,
+            &["config", "includeIf.gitdir:**/worktrees/**.path", &shown],
+        );
+        let worktree = dir.path().join("wt");
+        let refused = super::super::prepare_worktree(
+            &clone,
+            "owner/repo",
+            &worktree,
+            "feature",
+            "imperium/fix",
+            &feature_head(&clone),
+        )
+        .await;
+        assert!(
+            refused.is_err_and(|text| text.contains("includeif.")),
+            "a conditional include is refused"
+        );
+        assert!(!remote_branch_known(&clone), "nothing was fetched");
+        assert!(!worktree.exists());
     }
 
     #[test]

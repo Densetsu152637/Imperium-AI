@@ -1,4 +1,4 @@
-//! Worktrees for parallel writing subagents (roadmap item 26). A writer subagent started with
+//! Worktrees for parallel writing subagents. A writer subagent started with
 //! `access: "write"` gets a new git worktree of every repository its delegator's folders are
 //! in, on its own branch made from that repository's current `HEAD`; its file tools and
 //! commands work there, so writers running together never edit the same files. When it stops
@@ -277,9 +277,27 @@ fn merge_check(repo: &Path, ours: &str, theirs: &str) -> Merge {
                     .collect(),
             )
         }
-        Ok(out) => Merge::Unknown(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        Ok(out) => {
+            // The repository's own merge drivers are turned off in the daemon's git, so a merge
+            // reaching a file that uses one fails ("cannot spawn") instead of running it.
+            let drivers = safe_git::neutralised_merge_drivers(repo);
+            if drivers.is_empty() {
+                Merge::Unknown(String::from_utf8_lossy(&out.stderr).trim().to_string())
+            } else {
+                Merge::Unknown(merge_driver_refusal(&drivers))
+            }
+        }
         Err(error) => Merge::Unknown(error.to_string()),
     }
+}
+
+/// Why a merge check failed in a repository that sets its own merge `drivers`.
+fn merge_driver_refusal(drivers: &[String]) -> String {
+    format!(
+        "this repository's own config sets the merge driver {}, a program Imperium does not \
+         run, so git merge-tree could not merge the files that use it",
+        drivers.join(", ")
+    )
 }
 
 /// Runs `command` for at most `seconds`; it is killed when it takes longer.
@@ -398,12 +416,8 @@ fn short(sha: &str) -> &str {
 
 /// The files with uncommitted changes in the checkout at `repo`.
 fn dirty_files(repo: &Path) -> Vec<String> {
-    let out = safe_git::run(safe_git::command(repo).args([
-        "status",
-        "--porcelain",
-        "--untracked-files=all",
-    ]))
-    .unwrap_or_default();
+    let out =
+        safe_git::run(safe_git::status(repo).arg("--untracked-files=all")).unwrap_or_default();
     String::from_utf8_lossy(&out)
         .lines()
         .filter_map(|line| line.get(3..))
@@ -600,7 +614,9 @@ impl WriterTrees for GitWriterTrees {
                     return Err(error);
                 }
             };
-            if git(repo, &["status", "--porcelain"]).is_ok_and(|status| !status.is_empty()) {
+            if safe_git::run(&mut safe_git::status(repo))
+                .is_ok_and(|status| !safe_git::text(&status).is_empty())
+            {
                 uncommitted.push(record.repo.clone());
             }
             trees.push(Tree {
@@ -688,5 +704,73 @@ impl WriterTrees for GitWriterTrees {
             .map(|tree| report_tree(&entry, tree, &others, commit))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn a_repositorys_own_merge_driver_is_named_when_the_merge_check_cannot_run_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = safe_git::plain(&dir.path().canonicalize().unwrap());
+        set(&top, &["init", "-q"]);
+        set(&top, &["config", "core.autocrlf", "false"]);
+        std::fs::write(top.join(".gitattributes"), "*.txt merge=ours\n").unwrap();
+        std::fs::write(top.join("a.txt"), "base\n").unwrap();
+        set(&top, &["add", "-A"]);
+        set(&top, &["commit", "-q", "-m", "base"]);
+        set(&top, &["checkout", "-q", "-b", "other"]);
+        std::fs::write(top.join("a.txt"), "other\n").unwrap();
+        set(&top, &["commit", "-q", "-am", "other"]);
+        set(&top, &["checkout", "-q", "main"]);
+        std::fs::write(top.join("a.txt"), "main\n").unwrap();
+        set(&top, &["commit", "-q", "-am", "main"]);
+        // A legitimate driver, as repositories set them: keep our side.
+        set(&top, &["config", "merge.ours.driver", "true"]);
+
+        // The driver (`true`, which keeps our side) would make the merge clean, so it never
+        // runs. Older git fails the merge on the emptied driver ("cannot spawn"), which the
+        // report names; newer git takes an empty driver as none and merges as text.
+        match merge_check(&top, "main", "other") {
+            Merge::Unknown(why) => {
+                assert!(why.contains("merge driver merge.ours.driver"), "{why}");
+                assert!(why.contains("does not run"), "{why}");
+            }
+            Merge::Conflicts(files) => assert_eq!(files, ["a.txt"]),
+            Merge::Clean => panic!("the repository's merge driver ran"),
+        }
+        // The message names each driver.
+        let why = merge_driver_refusal(&["merge.ours.driver".to_string()]);
+        assert!(why.contains("merge driver merge.ours.driver"), "{why}");
+
+        // Without the driver the same merge is an ordinary conflict.
+        set(&top, &["config", "--unset", "merge.ours.driver"]);
+        assert!(matches!(
+            merge_check(&top, "main", "other"),
+            Merge::Conflicts(_)
+        ));
     }
 }

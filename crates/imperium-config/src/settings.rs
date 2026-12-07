@@ -22,6 +22,15 @@ socket = true
 # trust and prompt grants of mods) and the container tier are refused, and clients are told.
 server = false
 
+[secrets]
+# Where secrets are kept: "auto" (the OS keychain, or the encrypted file where there is none) or
+# "directory" (read-only files in `directory`, as Docker secrets are; every write is refused).
+# Read only from your own config.toml and the environment (IMPERIUM_SECRETS__STORE), never from
+# a project's files. The server image sets "directory".
+store = "auto"
+# The folder `store = "directory"` reads: the secret named `x` is the file `<directory>/x`.
+directory = "/run/secrets"
+
 [api.openai_compatible]
 # Serve the local models (and the hosted ones listed in `expose`) to other tools as an
 # OpenAI-compatible API on `bind`:`port`. Off by default.
@@ -155,6 +164,9 @@ pub struct Settings {
     pub policy: PolicySettings,
     #[serde(default)]
     pub github: GithubSettings,
+    /// `[secrets]`: which store holds secrets.
+    #[serde(default)]
+    pub secrets: SecretsSettings,
     #[serde(default)]
     pub isolation: IsolationSettings,
     #[serde(default)]
@@ -191,7 +203,7 @@ pub struct Settings {
     /// `[harness]`: aids for small models (see docs/03-agent-engine.md#harness-aids-for-small-models).
     #[serde(default)]
     pub harness: HarnessSettings,
-    /// `[ratio]`: harnesses written in Ratio (docs/plans/ratio-host.md). Off unless the user's
+    /// `[ratio]`: harnesses written in Ratio. Off unless the user's
     /// own config turns it on; an environment's config can only turn it off.
     #[serde(default)]
     pub ratio: RatioSettings,
@@ -222,6 +234,11 @@ pub struct Settings {
     /// set it.
     #[serde(default)]
     pub terminal: TerminalSettings,
+    /// `[limits]`: caps on every process Imperium starts. Only the user's own layers raise a
+    /// cap; an environment's file and `IMPERIUM_LIMITS__*` variables can only lower one (see
+    /// docs/05-tools-and-isolation.md#resource-caps-implemented-in-part).
+    #[serde(default)]
+    pub limits: crate::LimitsSettings,
 }
 
 impl Settings {
@@ -296,6 +313,7 @@ impl Settings {
     /// that exist in the table.
     pub fn validate(&self) -> Result<(), String> {
         self.budgets.validate()?;
+        self.limits.validate()?;
         if let Some((id, _)) = self
             .endpoints
             .iter()
@@ -595,6 +613,55 @@ pub struct GithubSettings {
     pub session_gh: Vec<String>,
     #[serde(default)]
     pub automerge: AutomergeSettings,
+    /// Where the daemon gets its GitHub token: `gh` (the `gh` login, then `GH_TOKEN` or
+    /// `GITHUB_TOKEN`; the default) or `secret` (the secret `github.token`, which the server image
+    /// sets). Read from the user's own config and the environment only.
+    #[serde(default)]
+    pub token_source: GithubTokenSource,
+}
+
+/// `github.token_source`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GithubTokenSource {
+    /// `gh auth token`, then `GH_TOKEN` or `GITHUB_TOKEN`.
+    #[default]
+    Gh,
+    /// The secret named [`GITHUB_TOKEN_SECRET`].
+    Secret,
+}
+
+/// The secret `github.token_source = "secret"` reads.
+pub const GITHUB_TOKEN_SECRET: &str = "github.token";
+
+/// `[secrets]`: which store holds secrets (see docs/10-configuration.md#directory-secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SecretsSettings {
+    /// `auto` (today's behaviour) or `directory` (read-only files, as Docker secrets).
+    pub store: SecretsStore,
+    /// The folder of the `directory` store.
+    pub directory: PathBuf,
+}
+
+impl Default for SecretsSettings {
+    fn default() -> Self {
+        SecretsSettings {
+            store: SecretsStore::Auto,
+            directory: PathBuf::from("/run/secrets"),
+        }
+    }
+}
+
+/// `secrets.store`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecretsStore {
+    /// The OS keychain, or the encrypted file where there is none.
+    #[default]
+    Auto,
+    /// One read-only file per secret in [`SecretsSettings::directory`].
+    Directory,
 }
 
 /// `[github.automerge]`: whether the desktop app may ask GitHub to auto-merge a pull request, and
@@ -775,7 +842,7 @@ pub struct HarnessSettings {
     pub clarify_below: f64,
     /// Offer a small fixed tool list (the core file and command tools, `tool_search` and
     /// `call_tool`) and reach every other tool on demand, instead of sending every tool's
-    /// schema on every call (docs/plans/reactive-tools.md). `auto` is on for an agent whose
+    /// schema on every call. `auto` is on for an agent whose
     /// own model runs on this machine. It stays `off` by default.
     pub tool_loading: HarnessMode,
     /// Save a tool result too large for the conversation to a file in the session's results
@@ -803,7 +870,7 @@ pub struct HarnessSettings {
     pub parallel_reads: u32,
     /// `[harness.settings."<package>"]`: short text values a Ratio package reads with
     /// `meta.setting(key)`, by its qualified name (`user:consul`); from the user's own
-    /// configuration only (docs/plans/ratio-host.md, D8 and D15). The rest of `[harness]` is the
+    /// configuration only. The rest of `[harness]` is the
     /// aids above; `select` and `offered` join them when harness selection lands.
     pub settings: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -872,13 +939,13 @@ impl Default for AttachmentSettings {
     }
 }
 
-/// `[ratio]`: Ratio harnesses (docs/plans/ratio-host.md, D8). Every key is the user's to set:
-/// an environment's `.imperium/config.toml` can only narrow it (D15).
+/// `[ratio]`: Ratio harnesses. Every key is the user's to set:
+/// an environment's `.imperium/config.toml` can only narrow it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RatioSettings {
     /// Whether a non-native harness may run at all, headless runs included. Off by default
-    /// until the security review of RatioHost stage 14.
+    /// until RatioHost's security review.
     pub enabled: bool,
 }
 
@@ -976,7 +1043,7 @@ impl Default for ResumeSettings {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PhoneSettings {
     /// Address to serve phones on, such as `127.0.0.1:7681`. The listener speaks plain HTTP and
-    /// WebSocket (docs/plans/phone-transport.md), so only a loopback address is accepted unless
+    /// WebSocket, so only a loopback address is accepted unless
     /// `allow_lan` is set; reach it from a phone through an encrypting proxy such as
     /// `tailscale serve`.
     #[serde(default)]
@@ -1621,8 +1688,8 @@ impl Default for ExtensionSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct HookSettings {
     /// `session.start`, `session.end`, `prompt.submit`, `turn.start`, `turn.end`,
-    /// `tool.before`, `tool.after`, `agent.spawn`, `agent.complete`, or `permission.requested`
-    /// (Claude Code names such as `PreToolUse` also work).
+    /// `tool.before`, `tool.after`, `agent.spawn`, `agent.complete`, `permission.requested`, or
+    /// `github.pr.review` (Claude Code names such as `PreToolUse` also work).
     pub event: String,
     /// Tool names, `|`-separated; empty matches every tool.
     #[serde(default)]

@@ -1,4 +1,4 @@
-// The Preview panel's rules (roadmap item 9): which pages it may show, and how the panel and
+// The Preview panel's rules: which pages it may show, and how the panel and
 // the Browser panel follow the session's preview and browser-control events.
 //
 // A preview runs the project's own page inside the app's window, so it is limited to loopback

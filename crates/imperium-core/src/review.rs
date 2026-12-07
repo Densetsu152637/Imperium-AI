@@ -1,4 +1,4 @@
-//! The review pane (roadmap item 6): what a session changed since one of its checkpoints, file by
+//! The review pane: what a session changed since one of its checkpoints, file by
 //! file as unified diff hunks. Accepting a hunk keeps it and stops showing it (it joins the
 //! review's base, a commit on `refs/imperium/review/<session>`); rejecting one reverts it in the
 //! working tree. Then the changed files are committed, or the branch is pushed and a pull
@@ -298,10 +298,14 @@ struct Hunk {
 }
 
 fn hunks(old: &str, new: &str) -> Vec<Hunk> {
-    hunks_of(&TextDiff::configure().diff_lines(old, new))
+    hunks_of(
+        &TextDiff::configure()
+            .algorithm(similar::Algorithm::RawMyers)
+            .diff_lines(old, new),
+    )
 }
 
-fn hunks_of(diff: &TextDiff<'_, '_, '_, str>) -> Vec<Hunk> {
+fn hunks_of(diff: &TextDiff<'_, '_, str>) -> Vec<Hunk> {
     diff.grouped_ops(CONTEXT)
         .into_iter()
         .filter_map(|group| {
@@ -453,12 +457,15 @@ fn apply_hunk(
     id: &str,
     action: ReviewAction,
 ) -> Result<String, String> {
-    let diff = TextDiff::configure().diff_lines(old, new);
+    let diff = TextDiff::configure()
+        .algorithm(similar::Algorithm::RawMyers)
+        .diff_lines(old, new);
     let found = hunks_of(&diff)
         .into_iter()
         .find(|hunk| hunk_id(path, hunk) == id)
         .ok_or("that hunk has changed since it was shown; review the file again")?;
-    let (old_lines, new_lines) = (diff.old_slices(), diff.new_slices());
+    let old_lines: Vec<&str> = diff.iter_old_slices().collect();
+    let new_lines: Vec<&str> = diff.iter_new_slices().collect();
     let parts: [&[&str]; 3] = match action {
         ReviewAction::Accept => [
             &old_lines[..found.old.start],
@@ -640,18 +647,24 @@ pub(crate) fn permitted(state: &DaemonState, session_id: &str, tool: &str) -> Re
 /// Keys in a repository's own config that make `git add`, `git commit`, or a checkout run a
 /// program (lower case, as git compares them). Hooks and fsmonitor are not among them: every
 /// daemon git call turns those off itself.
-pub(crate) const COMMIT_REFUSED: &str =
-    r"^(filter\..+\.(clean|smudge|process)|gpg\..*program|gpg\.ssh\.defaultkeycommand)$";
+///
+/// A conditional include (`includeIf.<condition>.path`, any condition) is refused too: git
+/// started in another folder or on another branch (the checkout `worktree add` runs in the new
+/// worktree) reads config that a listing here does not see, so what it names cannot be checked
+/// or neutralised in advance. Telling the harmless ones apart would mean resolving the included
+/// file's path as git does (relative to the including file, `~`, `%(prefix)`), and a mistake
+/// there runs a program; repositories rarely set these in their own config.
+pub(crate) const COMMIT_REFUSED: &str = r"^(filter\..+\.(clean|smudge|process)|gpg\..*program|gpg\.ssh\.defaultkeycommand|includeif\..+)$";
 
 /// Keys that also make `git push` or `gh` run a program, reach a transport, or answer for
 /// credentials: the commit keys plus these.
-pub(crate) const PUSH_REFUSED: &str = r"^(filter\..+\.(clean|smudge|process)|gpg\..*program|gpg\.ssh\.defaultkeycommand|core\.(hookspath|sshcommand|gitproxy|askpass|fsmonitor|alternaterefscommand)|credential\..*|remote\..+\.(receivepack|uploadpack|vcs|proxy|proxyauthmethod)|url\..+\.(insteadof|pushinsteadof)|protocol\..*|http\..*)$";
+pub(crate) const PUSH_REFUSED: &str = r"^(filter\..+\.(clean|smudge|process)|gpg\..*program|gpg\.ssh\.defaultkeycommand|core\.(hookspath|sshcommand|gitproxy|askpass|fsmonitor|alternaterefscommand)|credential\..*|remote\..+\.(receivepack|uploadpack|vcs|proxy|proxyauthmethod)|url\..+\.(insteadof|pushinsteadof)|protocol\..*|http\..*|includeif\..+)$";
 
 /// Keys that make the auto-fix push run a program, answer for credentials or route the transport
 /// through a place the repository chose (`http.*`, `remote.<name>.proxy`). The daemon's git
 /// calls override `core.hooksPath` and `core.fsmonitor` themselves, and the remote is the one the
 /// user's checkout names (its `insteadOf` rewrites included), so those are not refused here.
-pub(crate) const AUTOFIX_PUSH_REFUSED: &str = r"^(filter\..+\.(clean|smudge|process)|gpg\..*program|gpg\.ssh\.defaultkeycommand|core\.(sshcommand|gitproxy|askpass|alternaterefscommand)|credential\..*|remote\..+\.(receivepack|uploadpack|vcs|proxy|proxyauthmethod)|protocol\..*|http\..*)$";
+pub(crate) const AUTOFIX_PUSH_REFUSED: &str = r"^(filter\..+\.(clean|smudge|process)|merge\..+\.driver|gpg\..*program|gpg\.ssh\.defaultkeycommand|core\.(sshcommand|gitproxy|askpass|alternaterefscommand)|credential\..*|remote\..+\.(receivepack|uploadpack|vcs|proxy|proxyauthmethod)|protocol\..*|http\..*|includeif\..+)$";
 
 /// Which list a step checks.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -666,8 +679,9 @@ pub(crate) enum Step {
 
 /// Refuses a repository whose own config (`.git/config` with its includes, and the worktree's
 /// config) has any key the step's list names ([`COMMIT_REFUSED`], [`PUSH_REFUSED`]), or, for a
-/// commit, turns on signing that the user's global config does not: those would run programs
-/// (or reach places) a repository chose, and Imperium runs nothing a repository's config names.
+/// commit, turns on signing that the user's global config does not or has a populated
+/// submodule whose own config sets drivers ([`crate::safe_git::check_submodules`]): those would
+/// run programs (or reach places) a repository chose, and Imperium runs nothing a repository's config names.
 /// The user's global config applies as usual. `what` says what to do instead.
 pub(crate) fn check_repository_config(top: &Path, step: Step, what: &str) -> Result<(), String> {
     let pattern = match step {
@@ -708,6 +722,17 @@ pub(crate) fn check_repository_config(top: &Path, step: Step, what: &str) -> Res
         found.push("commit.gpgsign".into());
     }
     found.dedup();
+    // `add` and `commit` look into a populated submodule with git run inside it, which reads
+    // the submodule's own config and so its drivers.
+    if found.is_empty()
+        && step == Step::Commit
+        && let Err(submodule) = crate::safe_git::check_submodules(top)
+    {
+        return Err(format!(
+            "{submodule}, which could make git run programs the repository chose; Imperium \
+             does not run them, so {what} from a terminal"
+        ));
+    }
     if found.is_empty() {
         Ok(())
     } else {
@@ -1400,5 +1425,45 @@ mod tests {
         assert!(args.contains(&"--recurse-submodules=no"));
         let at = args.iter().position(|arg| *arg == "--").unwrap();
         assert_eq!(&args[at..], ["--", "origin", "refs/heads/main"]);
+    }
+
+    /// similar 3 changed its default Myers to take non-minimal shortcuts when two big blocks share
+    /// little, which moved hunk boundaries and so every hunk id. The diff is pinned to the minimal
+    /// script: the shared block stays out of both hunks.
+    #[test]
+    fn hunks_keep_the_minimal_script_across_a_sparse_shared_block() {
+        let side = |tag: &str| {
+            let mut text = String::new();
+            for i in 0..100 {
+                text.push_str(&format!(
+                    "{tag} first {i}
+"
+                ));
+            }
+            text.push_str(
+                &"shared line
+"
+                .repeat(20),
+            );
+            for i in 0..100 {
+                text.push_str(&format!(
+                    "{tag} last {i}
+"
+                ));
+            }
+            text
+        };
+        let found = hunks(&side("old"), &side("new"));
+        let ranges: Vec<_> = found
+            .iter()
+            .map(|hunk| (hunk.old.clone(), hunk.new.clone()))
+            .collect();
+        assert_eq!(ranges, [(0..103, 0..103), (117..220, 117..220)]);
+        let shared = found
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .filter(|line| line.starts_with(" shared line"))
+            .count();
+        assert_eq!(shared, 6, "only the context lines around the block");
     }
 }

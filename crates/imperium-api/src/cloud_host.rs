@@ -10,7 +10,7 @@
 //! only with the `cloud-test-origins` feature (a dev-dependency feature, never a release one); that
 //! is also the only way to reach a host over plain HTTP.
 
-/// The built-in gateway address. The domain is the cloud plan's open item O15, so for now this is
+/// The built-in gateway address. The domain is not settled, so for now this is
 /// a reserved `.invalid` name that resolves nowhere: nothing can be sent to it by accident.
 pub const DEFAULT_BASE_URL: &str = "https://api.imperium-cloud.invalid/v1";
 

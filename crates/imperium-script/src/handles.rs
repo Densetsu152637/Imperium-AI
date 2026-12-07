@@ -1,5 +1,4 @@
-//! The program's handle table: which host functions it was given, re-checked on every call
-//! (plan C3, F1, and the stage 1a finding).
+//! The program's handle table: which host functions it was given, re-checked on every call.
 //!
 //! The worker is untrusted, and a program that calls a bare name reaches the host as a call by
 //! that name with no name lookup before it. So a call is never admitted because its name was

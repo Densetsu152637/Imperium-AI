@@ -1,4 +1,4 @@
-"""The AST scan of plan D1: the package's own modules contain no dynamic code.
+"""The AST scan: the package's own modules contain no dynamic code.
 
 R1: no `Name` or `Attribute` whose identifier is a dynamic-code name, with listed exceptions.
 R2: no `Attribute` whose attribute name starts with `_`.
@@ -63,7 +63,7 @@ FORBIDDEN_ATTRIBUTES = frozenset(
     {"modules", "get_type_hints", "make_dataclass", "ForwardRef", "resolve_name", "locate"}
 )
 
-# The only exceptions, per module (plan D1 R1).
+# The only exceptions, per module.
 EXCEPTIONS = {
     "pool.py": {"subprocess", "os"},
     "limits_macos.py": {"ctypes"},
@@ -105,7 +105,7 @@ EXTRA_IMPORTS = {
         "mcp.server.stdio",
     },
 }
-# R4's list plus the sibling modules each pure module is built on. The plan's R4 names no sibling
+# R4's list plus the sibling modules each pure module is built on. R4 names no sibling
 # imports, but `guard` needs `parse`'s tree types and every module needs the function table.
 R4_ALLOWED = {
     "functions.py": {"dataclasses", "types"},
@@ -114,11 +114,11 @@ R4_ALLOWED = {
     "build.py": BASE_IMPORTS
     | {"types", "imperium_cas.functions", "imperium_cas.parse", "imperium_cas.guard", "sympy"},
 }
-# `build.py` may `from sympy import <name>` for these (stage 2a adds what its builder needs).
+# `build.py` may `from sympy import <name>` for these (what its builder needs).
 SYMPY_NAMES = set(FUNCTIONS) | {"Symbol", "Integer", "Rational", "Matrix", "Eq", "Ne", "Lt", "Le"}
 SYMPY_NAMES |= {"Gt", "Ge", "Pow", "Add", "Mul", "I", "E", "pi", "oo"}
-SYMPY_NAMES |= {"Tuple", "true", "false", "sstr"}  # stage 2a: lists, isprime's result, printing
-# Stage 3: what the tools call (every one a fixed function or class, none parses a string) and
+SYMPY_NAMES |= {"Tuple", "true", "false", "sstr"}  # lists, isprime's result, printing
+# What the tools call (every one a fixed function or class, none parses a string) and
 # what the printer uses. No module but these three imports SymPy.
 TOOL_NAMES = {"Abs", "AccumBounds", "Complexes", "ConditionSet", "Equality", "Expr", "FiniteSet"}
 TOOL_NAMES |= {"I", "Integer", "Integral", "Limit", "Matrix", "MatrixBase", "Rational", "Reals"}

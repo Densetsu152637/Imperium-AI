@@ -1,4 +1,4 @@
-//! Branching and comparison (roadmap item 7): `session.branch` copies a session's journal and
+//! Branching and comparison: `session.branch` copies a session's journal and
 //! conversation up to a message into a new session that carries on independently;
 //! `session.compare` sends one message to branches on several models, tagged with a shared
 //! comparison id; `session.compare_pick` keeps one and archives the rest.
