@@ -344,14 +344,21 @@ async fn a_clean_merge_writes_the_branchs_changes_keeps_the_sources_own_and_a_re
         "the report is a third user message in the conversation"
     );
 
-    // Rewinding the files to the merge's checkpoint puts the source back.
-    call(
-        &mut world.connection,
-        "session.rewind",
-        json!({"session_id": world.source, "checkpoint": checkpoint, "mode": "files"}),
-    )
-    .await
-    .unwrap();
+    // Rewinding the files to the merge's checkpoint puts the source back. The turn's end is
+    // reported before its checkpoint bookkeeping is done, so a rewind straight after it can
+    // still find the turn running.
+    let rewind = json!({"session_id": world.source, "checkpoint": checkpoint, "mode": "files"});
+    let mut tries = 0;
+    loop {
+        match call(&mut world.connection, "session.rewind", rewind.clone()).await {
+            Ok(_) => break,
+            Err(error) if error.contains("a turn is running") && tries < 100 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => panic!("the rewind failed: {error}"),
+        }
+    }
     assert_eq!(files(&source_dir), before);
 }
 
@@ -647,12 +654,13 @@ async fn a_branch_with_uncommitted_changes_is_refused_until_they_are_committed()
     let checkpoints_before = call(&mut world.connection, "session.checkpoints", listed.clone())
         .await
         .unwrap();
-    let before = files(&source_dir);
     // A tracked edit, a staged change and an untracked file, each enough on its own.
     std::fs::write(branch_dir.join("a.txt"), "a branch\n").unwrap();
     std::fs::write(branch_dir.join("b.txt"), "b staged\n").unwrap();
     git(&branch_dir, &["add", "b.txt"]);
     std::fs::write(branch_dir.join("new.txt"), "untracked\n").unwrap();
+    // After the branch's edits: its worktree is inside the source's folder.
+    let before = files(&source_dir);
     for dry_run in [true, false] {
         let refused = world
             .merge_branch(json!({"dry_run": dry_run}))

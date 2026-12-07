@@ -121,15 +121,39 @@ pub(crate) fn keep_base(
 
 /// The uncommitted changes in the working tree at `top`, by path: tracked files edited or
 /// staged, and untracked files that are not ignored.
+///
+/// Edits are found by content, not by the index's stat data: `git status` counts a file whose
+/// size differs from the index's record as edited without reading it, and a branch's worktree
+/// is checked out by git (CRLF under `core.autocrlf=true`) and then has the branch point
+/// written into it byte for byte (LF), so every file would count as edited though committing
+/// would change nothing. `git diff` compares such a file's content and leaves it out.
 pub(crate) fn uncommitted(top: &Path) -> Result<Vec<String>, String> {
-    let out = run(command(top).args([
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-        "--no-renames",
-    ]))?;
-    Ok(status_paths(&out))
+    let diff = |cached: bool| {
+        let mut call = command(top);
+        // A repository's config cannot turn off the content check of stat-only changes.
+        call.args(["-c", "diff.autoRefreshIndex=true", "diff"]);
+        if cached {
+            call.arg("--cached");
+        }
+        call.args([
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+        ]);
+        run(&mut call)
+    };
+    let edited = diff(false)?;
+    let staged = diff(true)?;
+    let untracked = run(command(top).args(["ls-files", "--others", "--exclude-standard", "-z"]))?;
+    let paths: BTreeSet<String> = [edited, staged, untracked]
+        .iter()
+        .flat_map(|out| out.split(|byte| *byte == 0))
+        .filter(|path| !path.is_empty())
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect();
+    Ok(paths.into_iter().collect())
 }
 
 /// The paths where the snapshot `files` of the working tree at `top` is not what its HEAD
@@ -186,16 +210,6 @@ pub(crate) fn differs_from_head(top: &Path, files: &Files) -> Result<Vec<String>
     }
     differ.sort();
     Ok(differ)
-}
-
-/// The paths of `git status --porcelain=v1 -z --no-renames` output (`XY path`, NUL-separated).
-fn status_paths(out: &[u8]) -> Vec<String> {
-    let paths: BTreeSet<String> = out
-        .split(|byte| *byte == 0)
-        .filter(|record| record.len() > 3)
-        .map(|record| String::from_utf8_lossy(&record[3..]).into_owned())
-        .collect();
-    paths.into_iter().collect()
 }
 
 /// Deletes the base refs of branch session `branch` in the repository at `top`.
@@ -937,5 +951,19 @@ mod tests {
         git(&top, &["add", "-A"]);
         git(&top, &["commit", "-q", "-m", "work"]);
         assert!(uncommitted(&top).unwrap().is_empty(), "committed");
+    }
+
+    #[test]
+    fn a_file_checked_out_with_crlf_and_written_back_with_lf_is_not_uncommitted() {
+        let (_dir, top) = repo();
+        git(&top, &["config", "core.autocrlf", "true"]);
+        std::fs::remove_file(top.join("a.txt")).unwrap();
+        git(&top, &["checkout", "--", "a.txt"]);
+        assert_eq!(std::fs::read(top.join("a.txt")).unwrap(), b"a.txt base\r\n");
+        // Its size now differs from the index's record; its content does not.
+        std::fs::write(top.join("a.txt"), "a.txt base\n").unwrap();
+        assert!(uncommitted(&top).unwrap().is_empty());
+        std::fs::write(top.join("a.txt"), "edited\n").unwrap();
+        assert_eq!(uncommitted(&top).unwrap(), ["a.txt"]);
     }
 }
