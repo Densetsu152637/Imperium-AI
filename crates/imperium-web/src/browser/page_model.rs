@@ -1092,12 +1092,13 @@ impl Dom {
             .map(|(_, value)| value.as_str())
     }
 
-    /// The element whose style governs `index`: itself, or a text node's parent.
+    /// The node whose style governs `index`: itself, or a text node's parent. A parent with
+    /// no box of its own (a `<slot>`, or anything with `display: contents`) has no style in the
+    /// snapshot; the text node's own row then holds the style it inherits from that parent.
     fn styled(&self, index: usize) -> usize {
-        if self.kind[index] == 3 {
-            self.parent[index].unwrap_or(index)
-        } else {
-            index
+        match self.parent[index] {
+            Some(parent) if self.kind[index] == 3 && self.layout[parent].is_some() => parent,
+            _ => index,
         }
     }
 
@@ -3029,6 +3030,56 @@ mod tests {
             .unwrap();
         assert!(tree.truncated);
         assert!(tree.text.len() <= MAX_OUTPUT);
+    }
+
+    #[test]
+    fn text_whose_parent_has_no_box_is_judged_by_its_own_style() {
+        // The two spans get no box (a `<slot>`, or `display: contents`), so the snapshot has no
+        // row for them; each text node's own row carries the style it inherits: the first
+        // black, the second still white on white.
+        let mut snapshot = snapshot();
+        let layout = &mut snapshot["documents"][0]["layout"];
+        layout["nodeIndex"] = json!([0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12]);
+        layout["bounds"] = json!([
+            [0, 0, 800, 600],
+            [0, 0, 800, 600],
+            [0, 0, 800, 600],
+            [0, 0, 800, 600],
+            [0, 0, 200, 30],
+            [0, 0, 100, 30],
+            [0, 40, 60, 30],
+            [0, 40, 60, 30],
+            [0, 80, 100, 30],
+            [0, 120, 100, 20],
+            [0, 150, 100, 20]
+        ]);
+        let shown = style_row(17, 22, 15, 24);
+        layout["styles"] = json!([
+            shown,
+            shown,
+            shown,
+            shown,
+            shown,
+            shown,
+            shown,
+            shown,
+            shown,
+            style_row(17, 22, 27, 24),
+            style_row(17, 28, 27, 24)
+        ]);
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let page = Page::build(&ax(), &snapshot, viewport, "loader-1".into(), None).unwrap();
+        assert_eq!(
+            page.text(Filter::All).0,
+            "Welcome
+Buy
+hidden words"
+        );
     }
 
     #[test]
