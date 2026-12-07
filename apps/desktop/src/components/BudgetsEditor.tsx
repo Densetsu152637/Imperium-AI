@@ -20,7 +20,7 @@ import type {
 } from "@imperium/protocol";
 
 import { describeUsage, formatShare } from "../models/budgets";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { userCaller } from "../daemon/userCall";
 import { formatTokens } from "../sessions/sessions";
 import { LoadingState } from "./LoadingState";

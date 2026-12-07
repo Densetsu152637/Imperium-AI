@@ -132,6 +132,13 @@ ambiguity. They live in the harness, not in the model, and apply to the root age
 aids: it shrinks the tool list of an agent on a small model, see [reactive tool
 loading](#reactive-tool-loading-implemented).
 
+**Task scopes (in progress).** `harness.task_scope` (default `off`) is the first part of tagging
+context by the unit of work that loaded it. The engine keeps, per agent, the scopes opened by a
+plan step going in progress or a finished subagent task (a scope closes when the step is done or
+skipped, or when the step is retitled, which makes it a new step), and tags what each adds to the
+conversation with the innermost open scope. Nothing is removed yet; with the setting off the
+conversation is unchanged.
+
 **Following the model.** `auto` follows the root's model, which can change in a session
 (escalating to a hosted model, or switching to a local one): the tools offered are chosen each
 turn, and the harness paragraph of the system prompt is rewritten when the model is switched,

@@ -731,6 +731,10 @@ impl DaemonState {
             },
             _ => workspace,
         };
+        // What the file pane may show: the folders and scratch folder, before the workspace
+        // moves into the session.
+        let file_roots = crate::files::roots_of(&workspace, &options.worktrees);
+        let files_remote = !local;
         if resume {
             // A resumed session keeps its pin and its title.
             let meta = std::fs::read_to_string(self.meta_path(&id))
@@ -786,7 +790,10 @@ impl DaemonState {
         // this machine offers one; it stops when the session's tools are dropped. A read-only
         // mount gets none, since a dev server writes to its folders.
         if !remote && !options.read_only {
-            tools.push(Arc::new(PreviewTools::new(workspace.clone())));
+            tools.push(Arc::new(
+                PreviewTools::new(workspace.clone())
+                    .with_ports(self.preview_ports.for_session(&id)),
+            ));
         }
         if let Some(agent_id) = &options.initiative_agent {
             tools.push(Arc::new(crate::initiative::InitiativeTools {
@@ -1019,6 +1026,13 @@ impl DaemonState {
             },
         )
         .map_err(|error| CreateError::Start(error.to_string()))?;
+        // The folders' identities are recorded now (a resumed session keeps the ones it had).
+        let root_ids = if eval.is_none() {
+            self.files()
+                .register(&id, files_remote, file_roots, &options.root_ids)
+        } else {
+            Vec::new()
+        };
         // Ordinary sessions are remembered so they continue after a restart; project agents
         // start afresh with the daemon.
         if remember {
@@ -1032,6 +1046,7 @@ impl DaemonState {
                 "environment_id": placement.environment_id,
                 "folders": placement.folders,
                 "worktrees": placement.worktrees,
+                "root_ids": root_ids,
                 "pinned": placement.pinned,
                 "title": placement.title,
                 "title_by_user": placement.title_by_user,
