@@ -71,6 +71,35 @@ pub enum ModelError {
     Secret(#[from] SecretError),
 }
 
+/// A model that runs on this machine (a `llamacpp`, `vllm` or `ncm` spec), which needs no
+/// endpoint entry or key. The runtime reads an unset reasoning from the model's chat template.
+pub(crate) fn local_model(
+    spec: &str,
+    context_window: Option<u64>,
+    reasoning: Option<bool>,
+) -> ResolvedModel {
+    let (endpoint_id, model) = spec.split_once(':').unwrap_or((spec, ""));
+    ResolvedModel {
+        spec: spec.to_string(),
+        endpoint: Endpoint {
+            base_url: String::new(),
+            api_key: None,
+        },
+        model: model.to_string(),
+        pricing: None,
+        local: true,
+        context_window,
+        reasoning,
+        // llama.cpp offers its tokenizer; vLLM is reached as any OpenAI-compatible server.
+        kind: if endpoint_id == LLAMACPP_ENDPOINT {
+            "llamacpp"
+        } else {
+            imperium_models::DEFAULT_KIND
+        }
+        .into(),
+    }
+}
+
 /// Resolves a `<endpoint>:<model>` spec (or `models.default`) against the configured
 /// endpoints, loading the endpoint's API key with `load_secret`.
 pub fn resolve_model(
@@ -93,26 +122,7 @@ pub fn resolve_model(
     let context_window = row.and_then(|entry| entry.context_window).map(u64::from);
     let reasoning = row.and_then(imperium_config::CatalogEntry::reasoning_setting);
     if imperium_config::is_local_endpoint(endpoint_id) {
-        return Ok(ResolvedModel {
-            spec: spec.to_string(),
-            endpoint: Endpoint {
-                base_url: String::new(),
-                api_key: None,
-            },
-            model: model.to_string(),
-            pricing: None,
-            local: true,
-            context_window,
-            // Unset, the runtime reads the model's chat template.
-            reasoning,
-            // llama.cpp offers its tokenizer; vLLM is reached as any OpenAI-compatible server.
-            kind: if endpoint_id == LLAMACPP_ENDPOINT {
-                "llamacpp"
-            } else {
-                imperium_models::DEFAULT_KIND
-            }
-            .into(),
-        });
+        return Ok(local_model(spec, context_window, reasoning));
     }
     let endpoint = settings
         .endpoints
