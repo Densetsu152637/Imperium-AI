@@ -5,9 +5,7 @@
 import { ChevronRight } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 
-import { formatElapsed } from "../sessions/agentView";
-import type { ThinkingEntry } from "../sessions/thinking";
-import { liveElapsedMs, thinkingView } from "../sessions/thinking";
+import { formatElapsed, type ThinkingEntry, liveElapsedMs, thinkingView } from "@imperium/client";
 
 /** The current time, every second while `active`. */
 function useNow(active: boolean): number {

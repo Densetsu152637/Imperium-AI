@@ -10,18 +10,30 @@
 //!
 //! The transport is newline-delimited JSON-RPC 2.0 (the MCP stdio transport), handled by hand:
 //! the harness needs only `initialize`, `ping`, `tools/list` and `tools/call`.
+//!
+//! Two things keep a long wait usable. A `tools/call` that carries a `_meta.progressToken` has
+//! the agent's reply streamed back while it waits, as `notifications/progress` for that token
+//! (the MCP progress mechanism: only for the call that asked, only until its result is sent,
+//! `progress` rising with each one). And when the daemon connection drops (the daemon restarted
+//! or the connection was cut), the harness connects again by itself, within [`RECONNECT_WINDOW`]
+//! and never more than [`RECONNECT_MAX`] times in one window; a wait then reads the session's
+//! event history again and carries on from its cursor. A client may cancel a call with
+//! `notifications/cancelled`: nothing more is sent for it.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::mcp_bridge::{Bridge, BridgeOptions};
-use imperium_client::Client;
-use imperium_protocol::session::SESSION_EVENT;
+use imperium_client::{Client, ClientError};
+use imperium_protocol::session::{ROOT_AGENT, SESSION_EVENT};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc, oneshot};
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 
 /// MCP revisions this server speaks, newest first; it answers a client's request for one of
@@ -56,6 +68,64 @@ const TRANSCRIPT_LIMIT: usize = 40_000;
 const TRANSCRIPT_MAX: usize = 80_000;
 /// The longest line read from standard input.
 const MAX_LINE: usize = 4 * 1024 * 1024;
+/// The oldest MCP revision, which has no `message` on a progress notification.
+const NO_PROGRESS_MESSAGE: &str = "2024-11-05";
+/// How often streamed reply text is sent as progress while a wait runs, and the most text one
+/// progress notification carries (a longer burst is sent as several), in characters.
+const STREAM_EVERY: Duration = Duration::from_millis(250);
+const STREAM_CHUNK: usize = 4_000;
+/// How long the harness keeps trying to connect to the daemon again after the connection drops,
+/// the pause before the first attempt and the longest pause between attempts, and how many
+/// times a connection that was opened again may drop and be opened again inside one window
+/// before the harness gives up (a daemon that accepts a connection and drops it at once).
+const RECONNECT_WINDOW: Duration = Duration::from_secs(60);
+const RECONNECT_FIRST: Duration = Duration::from_millis(250);
+const RECONNECT_CAP: Duration = Duration::from_secs(4);
+const RECONNECT_MAX: usize = 8;
+
+/// The limits on connecting to the daemon again; the defaults are the constants above.
+#[derive(Debug, Clone, Copy)]
+pub struct ReconnectPolicy {
+    /// How long one attempt to connect again may take in all, and the span in which
+    /// `max_attaches` is counted.
+    pub window: Duration,
+    /// The pause before the first retry of a failed connect and the base of the least time
+    /// between two successful reconnections (it doubles with each one in the window).
+    pub first: Duration,
+    /// The longest of those pauses.
+    pub cap: Duration,
+    /// Successful reconnections allowed inside `window` before every call gets the closed error.
+    pub max_attaches: usize,
+}
+
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        ReconnectPolicy {
+            window: RECONNECT_WINDOW,
+            first: RECONNECT_FIRST,
+            cap: RECONNECT_CAP,
+            max_attaches: RECONNECT_MAX,
+        }
+    }
+}
+
+impl ReconnectPolicy {
+    /// The least time after the last reconnection before the next one, given how many happened
+    /// inside the window: growing, so a daemon that drops each connection at once is not retried
+    /// in a hot loop.
+    fn gap(&self, recent: usize) -> Duration {
+        if recent == 0 {
+            return Duration::ZERO;
+        }
+        let doublings = u32::try_from(recent - 1).unwrap_or(u32::MAX).min(16);
+        self.first.saturating_mul(1 << doublings).min(self.cap)
+    }
+}
+
+/// Opens a new connection to the daemon, as the one served started with did; given to the
+/// harness so it can connect again when the connection drops.
+pub type Reconnect =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<Client, String>> + Send>> + Send + Sync>;
 
 /// One daemon call queued for the task that owns the connection.
 struct Call {
@@ -81,30 +151,71 @@ pub(crate) struct Hub {
     answered: Arc<Mutex<Answered>>,
     /// Set when serving Imperium's own tools (`mcp-serve --tools`) instead of the harness.
     bridge: Option<Arc<Bridge>>,
+    /// Waits that stream the reply text as progress, each with the session it follows.
+    streams: Streams,
+    /// How many times the daemon connection was opened again.
+    restarts: Arc<AtomicU64>,
+    /// Whether the client's protocol revision has a `message` on a progress notification.
+    progress_messages: Arc<AtomicBool>,
+}
+
+/// The reply text of a session, handed to each wait that streams it.
+type Streams = Arc<Mutex<Vec<(u64, String, mpsc::UnboundedSender<String>)>>>;
+
+/// What the connection task shares with the requests: the wake-up for waits, the sessions that
+/// had an event, who streams text, and how often the connection was opened again.
+#[derive(Clone)]
+struct Link {
+    changed: Arc<Notify>,
+    dirty: Arc<Mutex<HashSet<String>>>,
+    streams: Streams,
+    restarts: Arc<AtomicU64>,
+    policy: ReconnectPolicy,
+    /// When the connection was last opened again, for each time inside the window.
+    attached: Arc<Mutex<Vec<Instant>>>,
 }
 
 /// Per session, the requests answered through the harness.
 type Answered = HashMap<String, HashSet<(bool, usize, u64)>>;
 
 impl Hub {
-    fn start(client: Client, bridge: Option<Arc<Bridge>>) -> (Hub, tokio::task::JoinHandle<()>) {
+    fn start(
+        client: Client,
+        bridge: Option<Arc<Bridge>>,
+        reconnect: Option<Reconnect>,
+        policy: ReconnectPolicy,
+    ) -> (Hub, tokio::task::JoinHandle<()>) {
         let (calls, receiver) = mpsc::unbounded_channel();
-        let changed = Arc::new(Notify::new());
-        let dirty = Arc::new(Mutex::new(HashSet::new()));
-        let pump = tokio::spawn(pump(
-            client,
-            receiver,
-            Arc::clone(&changed),
-            Arc::clone(&dirty),
-        ));
+        let link = Link {
+            changed: Arc::new(Notify::new()),
+            dirty: Arc::new(Mutex::new(HashSet::new())),
+            streams: Arc::new(Mutex::new(Vec::new())),
+            restarts: Arc::new(AtomicU64::new(0)),
+            policy,
+            attached: Arc::new(Mutex::new(Vec::new())),
+        };
         let hub = Hub {
             calls,
-            changed,
-            dirty,
+            changed: Arc::clone(&link.changed),
+            dirty: Arc::clone(&link.dirty),
             answered: Arc::new(Mutex::new(HashMap::new())),
             bridge,
+            streams: Arc::clone(&link.streams),
+            restarts: Arc::clone(&link.restarts),
+            progress_messages: Arc::new(AtomicBool::new(false)),
         };
+        let pump = tokio::spawn(pump(client, receiver, link, reconnect));
         (hub, pump)
+    }
+
+    /// Starts handing the root agent's reply text in `session_id` to the returned receiver.
+    fn watch_text(&self, session_id: &str) -> (u64, mpsc::UnboundedReceiver<String>) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        streams.push((id, session_id.to_string(), sender));
+        (id, receiver)
     }
 
     fn mark_clean(&self, session_id: &str) {
@@ -203,42 +314,169 @@ fn closed() -> String {
 async fn pump(
     mut client: Client,
     mut calls: mpsc::UnboundedReceiver<Call>,
-    changed: Arc<Notify>,
-    dirty: Arc<Mutex<HashSet<String>>>,
+    link: Link,
+    reconnect: Option<Reconnect>,
 ) {
     loop {
         tokio::select! {
             call = calls.recv() => {
                 let Some(call) = call else { return };
-                let result = client
-                    .call_value(&call.method, call.params)
+                let mut result = client
+                    .call_value(&call.method, call.params.clone())
                     .await
-                    .map_err(|error| error.to_string());
-                let _ = call.reply.send(result);
+                    .map_err(|error| (connection_lost(&error), error.to_string()));
+                if let Err((true, _)) = &result
+                    && let Some(reconnect) = &reconnect
+                {
+                    let Some(fresh) = reattach(reconnect, &link).await else {
+                        let _ = call.reply.send(Err(closed()));
+                        break;
+                    };
+                    client = fresh;
+                    result = if repeatable(&call.method) {
+                        client
+                            .call_value(&call.method, call.params)
+                            .await
+                            .map_err(|error| (false, error.to_string()))
+                    } else {
+                        Err((false, DROPPED.to_string()))
+                    };
+                }
+                let _ = call.reply.send(result.map_err(|(_, message)| message));
             }
             notification = client.next_notification() => {
                 match notification {
-                    Ok(notification) => {
-                        // Streamed text arrives constantly and changes nothing a wait reports.
-                        if notification.method == SESSION_EVENT
-                            && notification.params["event"]["type"] != "text_delta"
-                        {
-                            if let Some(session) = notification.params["session_id"].as_str() {
-                                let mut dirty = dirty.lock().unwrap_or_else(|e| e.into_inner());
-                                dirty.insert(session.to_string());
-                            }
-                            changed.notify_waiters();
+                    Ok(notification) => link.deliver(&notification),
+                    Err(_) => {
+                        let Some(reconnect) = &reconnect else { break };
+                        match reattach(reconnect, &link).await {
+                            Some(fresh) => client = fresh,
+                            None => break,
                         }
                     }
-                    Err(_) => break,
                 }
             }
         }
     }
     // The daemon went away: answer what is still queued, and what comes later, with an error.
-    changed.notify_waiters();
+    link.changed.notify_waiters();
     while let Some(call) = calls.recv().await {
         let _ = call.reply.send(Err(closed()));
+    }
+}
+
+/// What a call says when the connection dropped during it and was opened again: the daemon may
+/// already have acted on the call, so it is not sent a second time.
+const DROPPED: &str = "the connection to imperium-core dropped during this call and was opened \
+    again; the call was not repeated because it may already have taken effect: check the \
+    session (get_session) before sending it again";
+
+/// Whether an error means the connection itself is gone or out of step, as opposed to the
+/// daemon refusing the call.
+fn connection_lost(error: &ClientError) -> bool {
+    matches!(error, ClientError::Connect(_) | ClientError::Protocol(_))
+}
+
+/// Whether a call only reads, so sending it again after the connection was opened again is safe.
+fn repeatable(method: &str) -> bool {
+    matches!(
+        method,
+        "session.subscribe"
+            | "session.list"
+            | "session.export"
+            | "session.tools"
+            | "environments.list"
+    )
+}
+
+/// Connects to the daemon again: waits out the growing gap since the last reconnection, then
+/// tries with growing pauses for up to [`ReconnectPolicy::window`], each attempt cut off when
+/// the window ends. `None` when it did not connect, or when the connection was already opened
+/// again [`ReconnectPolicy::max_attaches`] times inside the window.
+async fn reattach(reconnect: &Reconnect, link: &Link) -> Option<Client> {
+    let attached = reattach_inner(reconnect, link).await;
+    let count = link.restarts.load(Ordering::SeqCst);
+    match &attached {
+        Some(_) => {
+            eprintln!("imperium mcp-serve: connected to the daemon again (reconnection {count})")
+        }
+        None => eprintln!(
+            "imperium mcp-serve: giving up on the daemon after {count} reconnection(s); restart the server"
+        ),
+    }
+    attached
+}
+
+async fn reattach_inner(reconnect: &Reconnect, link: &Link) -> Option<Client> {
+    let policy = link.policy;
+    let started = Instant::now();
+    let deadline = started + policy.window;
+    let ready = {
+        let mut recent = link.attached.lock().unwrap_or_else(|e| e.into_inner());
+        recent.retain(|at| started.saturating_duration_since(*at) < policy.window);
+        if recent.len() >= policy.max_attaches {
+            return None;
+        }
+        recent.last().map(|last| *last + policy.gap(recent.len()))
+    };
+    if let Some(ready) = ready {
+        if ready >= deadline {
+            return None;
+        }
+        tokio::time::sleep_until(ready).await;
+    }
+    let mut pause = policy.first;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        if let Ok(Ok(client)) = tokio::time::timeout(left, reconnect()).await {
+            link.attached
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Instant::now());
+            link.restarts.fetch_add(1, Ordering::SeqCst);
+            // Waits read the history again: events may have passed while the connection was down.
+            link.changed.notify_waiters();
+            return Some(client);
+        }
+        if Instant::now() + pause >= deadline {
+            return None;
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(policy.cap);
+    }
+}
+
+impl Link {
+    /// Records what a daemon notification means for the waits.
+    fn deliver(&self, notification: &imperium_protocol::jsonrpc::Notification) {
+        if notification.method != SESSION_EVENT {
+            return;
+        }
+        let Some(session) = notification.params["session_id"].as_str() else {
+            return;
+        };
+        let event = &notification.params["event"];
+        if event["type"] == "text_delta" {
+            // Streamed text changes nothing a wait reports; only a wait that streams it wants it.
+            if notification.params["agent_id"] == ROOT_AGENT
+                && let Some(text) = event["text"].as_str()
+            {
+                let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+                for (_, followed, sender) in streams.iter() {
+                    if followed == session {
+                        let _ = sender.send(text.to_string());
+                    }
+                }
+            }
+            return;
+        }
+        let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        dirty.insert(session.to_string());
+        drop(dirty);
+        self.changed.notify_waiters();
     }
 }
 
@@ -249,7 +487,45 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    serve_with(client, input, output, None).await
+    serve_with(
+        client,
+        input,
+        output,
+        None,
+        None,
+        ReconnectPolicy::default(),
+    )
+    .await
+}
+
+/// Like [`serve`], and when the daemon connection drops, connects again with `reconnect`
+/// (see [`Reconnect`]) instead of ending every call with an error.
+pub async fn serve_reconnecting<R, W>(
+    client: Client,
+    reconnect: Reconnect,
+    input: R,
+    output: W,
+) -> anyhow::Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    serve_reconnecting_with(client, reconnect, ReconnectPolicy::default(), input, output).await
+}
+
+/// Like [`serve_reconnecting`], with its own limits on connecting again.
+pub async fn serve_reconnecting_with<R, W>(
+    client: Client,
+    reconnect: Reconnect,
+    policy: ReconnectPolicy,
+    input: R,
+    output: W,
+) -> anyhow::Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    serve_with(client, input, output, None, Some(reconnect), policy).await
 }
 
 /// Serves Imperium's own tools over MCP (`imperium mcp-serve --tools`, see
@@ -264,7 +540,38 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    serve_with(client, input, output, Some(Arc::new(Bridge::new(options)))).await
+    serve_with(
+        client,
+        input,
+        output,
+        Some(Arc::new(Bridge::new(options))),
+        None,
+        ReconnectPolicy::default(),
+    )
+    .await
+}
+
+/// Like [`serve_tools`], and connects again with `reconnect` when the daemon connection drops.
+pub async fn serve_tools_reconnecting<R, W>(
+    client: Client,
+    reconnect: Reconnect,
+    input: R,
+    output: W,
+    options: BridgeOptions,
+) -> anyhow::Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    serve_with(
+        client,
+        input,
+        output,
+        Some(Arc::new(Bridge::new(options))),
+        Some(reconnect),
+        ReconnectPolicy::default(),
+    )
+    .await
 }
 
 async fn serve_with<R, W>(
@@ -272,12 +579,14 @@ async fn serve_with<R, W>(
     input: R,
     output: W,
     bridge: Option<Arc<Bridge>>,
+    reconnect: Option<Reconnect>,
+    policy: ReconnectPolicy,
 ) -> anyhow::Result<()>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let (hub, pump) = Hub::start(client, bridge);
+    let (hub, pump) = Hub::start(client, bridge, reconnect, policy);
     let (out, mut replies) = mpsc::unbounded_channel::<String>();
     let writer = tokio::spawn(async move {
         let mut output = output;
@@ -293,6 +602,8 @@ where
 
     let mut input = input;
     let mut running = JoinSet::new();
+    // The calls that may still be running, by request id, so a cancellation can stop one.
+    let mut in_flight: HashMap<String, AbortHandle> = HashMap::new();
     let mut buffer: Vec<u8> = Vec::new();
     loop {
         buffer.clear();
@@ -333,13 +644,30 @@ where
                 continue;
             }
         };
+        if message.get("id").is_none() && message["method"] == "notifications/cancelled" {
+            // Only the harness's own calls are cancelled; the bridge's calls run to the end.
+            if hub.bridge.is_none()
+                && let Some(request) = message["params"].get("requestId")
+                && let Some(task) = in_flight.remove(&request.to_string())
+            {
+                // Dropping the call drops its follower, so no progress or result goes out.
+                task.abort();
+            }
+            continue;
+        }
+        let key = message.get("id").map(Value::to_string);
+        let calls_a_tool = message["method"] == "tools/call";
         let hub = hub.clone();
         let out = out.clone();
-        running.spawn(async move {
-            if let Some(reply) = handle(&hub, message).await {
+        let task = running.spawn(async move {
+            if let Some(reply) = handle(&hub, message, &out).await {
                 let _ = out.send(reply.to_string());
             }
         });
+        if let (Some(key), true) = (key, calls_a_tool) {
+            in_flight.retain(|_, task| !task.is_finished());
+            in_flight.insert(key, task);
+        }
     }
     running.abort_all();
     while running.join_next().await.is_some() {}
@@ -357,7 +685,7 @@ fn error_reply(id: Value, code: i64, message: &str) -> Value {
 }
 
 /// Answers one message; notifications (no id) get no reply.
-async fn handle(hub: &Hub, message: Value) -> Option<Value> {
+async fn handle(hub: &Hub, message: Value, out: &mpsc::UnboundedSender<String>) -> Option<Value> {
     let id = message.get("id").cloned()?;
     let Some(method) = message.get("method").and_then(Value::as_str) else {
         // A response to a request this server never made gets no reply; anything else with
@@ -369,7 +697,14 @@ async fn handle(hub: &Hub, message: Value) -> Option<Value> {
     };
     let params = message.get("params").cloned().unwrap_or(Value::Null);
     let result = match method {
-        "initialize" => initialize(&params, hub.bridge.as_deref()),
+        "initialize" => {
+            let result = initialize(&params, hub.bridge.as_deref());
+            hub.progress_messages.store(
+                result["protocolVersion"].as_str() != Some(NO_PROGRESS_MESSAGE),
+                Ordering::Relaxed,
+            );
+            result
+        }
         "ping" => json!({}),
         "tools/list" => match &hub.bridge {
             Some(bridge) => match bridge.list(hub).await {
@@ -380,7 +715,7 @@ async fn handle(hub: &Hub, message: Value) -> Option<Value> {
         },
         "tools/call" => match &hub.bridge {
             Some(bridge) => bridge.call(hub, &params).await,
-            None => call_tool(hub, &params).await,
+            None => call_tool(hub, &params, out).await,
         },
         other => {
             return Some(error_reply(
@@ -428,23 +763,29 @@ fn tool_result(value: &Value, is_error: bool) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": is_error})
 }
 
-async fn call_tool(hub: &Hub, params: &Value) -> Value {
+async fn call_tool(hub: &Hub, params: &Value, out: &mpsc::UnboundedSender<String>) -> Value {
     let name = params["name"].as_str().unwrap_or_default();
     let empty = json!({});
     let args = params.get("arguments").unwrap_or(&empty);
-    match run_tool(hub, name, args).await {
+    let progress = Progress::asked(hub, params, out);
+    match run_tool(hub, name, args, progress.as_ref()).await {
         Ok(value) => tool_result(&value, false),
         Err(message) => tool_result(&json!({"error": message}), true),
     }
 }
 
-async fn run_tool(hub: &Hub, name: &str, args: &Value) -> Result<Value, String> {
+async fn run_tool(
+    hub: &Hub,
+    name: &str,
+    args: &Value,
+    progress: Option<&Progress>,
+) -> Result<Value, String> {
     match name {
         "list_environments" => list_environments(hub).await,
         "list_sessions" => list_sessions(hub, args).await,
-        "start_session" => start_session(hub, args).await,
-        "send_message" => send_message(hub, args).await,
-        "wait_for_turn" => wait_for_turn(hub, args).await,
+        "start_session" => start_session(hub, args, progress).await,
+        "send_message" => send_message(hub, args, progress).await,
+        "wait_for_turn" => wait_for_turn(hub, args, progress).await,
         "get_session" => get_session(hub, args).await,
         "get_tool_log" => get_tool_log(hub, args).await,
         "get_transcript" => get_transcript(hub, args).await,
@@ -596,7 +937,11 @@ fn session_row(session: &Value) -> Value {
     )
 }
 
-async fn start_session(hub: &Hub, args: &Value) -> Result<Value, String> {
+async fn start_session(
+    hub: &Hub,
+    args: &Value,
+    progress: Option<&Progress>,
+) -> Result<Value, String> {
     let mut params = Map::new();
     match (text_arg(args, "environment"), text_arg(args, "project_dir")) {
         (Some(_), Some(_)) => return Err("give environment or project_dir, not both".into()),
@@ -639,7 +984,7 @@ async fn start_session(hub: &Hub, args: &Value) -> Result<Value, String> {
         let cursor = send(hub, &session_id, prompt, false).await?.cursor;
         started["cursor"] = json!(cursor);
         if let Some(limit) = wait_arg(args, "wait_timeout_s") {
-            started["turn"] = wait_turn(hub, &session_id, Some(cursor), limit).await?;
+            started["turn"] = wait_turn(hub, &session_id, Some(cursor), limit, progress).await?;
         }
     }
     Ok(started)
@@ -741,7 +1086,11 @@ fn steer_outcome(history: &[Value], before: usize, id: &str, text: &str) -> Stee
     new_turn.map_or(SteerOutcome::Unknown, SteerOutcome::NewTurn)
 }
 
-async fn send_message(hub: &Hub, args: &Value) -> Result<Value, String> {
+async fn send_message(
+    hub: &Hub,
+    args: &Value,
+    progress: Option<&Progress>,
+) -> Result<Value, String> {
     let session_id = required(args, "session_id")?;
     let text = raw_arg(args, "text").ok_or("text is required")?;
     let Sent { cursor, note } = send(hub, session_id, text, flag(args, "steer")).await?;
@@ -750,21 +1099,50 @@ async fn send_message(hub: &Hub, args: &Value) -> Result<Value, String> {
         sent["note"] = json!(note);
     }
     if let Some(limit) = wait_arg(args, "wait_timeout_s") {
-        sent["turn"] = wait_turn(hub, session_id, Some(cursor), limit).await?;
+        sent["turn"] = wait_turn(hub, session_id, Some(cursor), limit, progress).await?;
     }
     Ok(sent)
 }
 
-async fn wait_for_turn(hub: &Hub, args: &Value) -> Result<Value, String> {
+async fn wait_for_turn(
+    hub: &Hub,
+    args: &Value,
+    progress: Option<&Progress>,
+) -> Result<Value, String> {
     let session_id = required(args, "session_id")?;
     let since = number_arg(args, "since").map(|cursor| cursor as usize);
     let limit = wait_arg(args, "timeout_s").unwrap_or(Duration::from_secs(DEFAULT_WAIT_S));
-    wait_turn(hub, session_id, since, limit).await
+    wait_turn(hub, session_id, since, limit, progress).await
 }
 
 /// Waits for the turn that began at or after `since` to end, or for something that needs the
-/// caller (a permission request or questions), or for `limit`.
+/// caller (a permission request or questions), or for `limit`. With `progress`, the agent's
+/// reply text is sent on as it streams in; the report still holds the whole reply.
 async fn wait_turn(
+    hub: &Hub,
+    session_id: &str,
+    since: Option<usize>,
+    limit: Duration,
+    progress: Option<&Progress>,
+) -> Result<Value, String> {
+    let follower = progress.map(|progress| Follower::start(hub, progress.clone(), session_id));
+    // Counted from here, so the report says what happened during this wait.
+    let before = hub.restarts.load(Ordering::SeqCst);
+    let waited = wait_for_end(hub, session_id, since, limit).await;
+    if let Some(follower) = follower {
+        // Sent before the result, so every notification reaches the client while its token is
+        // still valid.
+        follower.finish().await;
+    }
+    let mut report = waited?;
+    let restarts = hub.restarts.load(Ordering::SeqCst).saturating_sub(before);
+    if restarts > 0 {
+        report["reconnections"] = json!(restarts);
+    }
+    Ok(report)
+}
+
+async fn wait_for_end(
     hub: &Hub,
     session_id: &str,
     since: Option<usize>,
@@ -814,6 +1192,138 @@ async fn wait_turn(
     }
 }
 
+// Streamed text -----------------------------------------------------------------------------
+
+/// A caller that asked for progress and can take it: the request's `_meta.progressToken`, and
+/// where the notifications go. Sent only while the request runs, with `progress` rising with
+/// each one.
+#[derive(Clone)]
+struct Progress {
+    token: Value,
+    out: mpsc::UnboundedSender<String>,
+    sent: Arc<AtomicU64>,
+    /// Cleared when the call ends or is cancelled: nothing is sent after that.
+    open: Arc<AtomicBool>,
+}
+
+impl Progress {
+    /// The progress the `tools/call` asked for, if it carried a token (a string or an integer).
+    fn asked(hub: &Hub, params: &Value, out: &mpsc::UnboundedSender<String>) -> Option<Progress> {
+        let token = params["_meta"]["progressToken"].clone();
+        // The oldest revision has no `message` to carry the text in.
+        if !(token.is_string() || token.is_i64() || token.is_u64())
+            || !hub.progress_messages.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+        Some(Progress {
+            token,
+            out: out.clone(),
+            sent: Arc::new(AtomicU64::new(0)),
+            open: Arc::new(AtomicBool::new(true)),
+        })
+    }
+
+    fn notify(&self, text: &str) {
+        if !self.open.load(Ordering::SeqCst) {
+            return;
+        }
+        let progress = self.sent.fetch_add(1, Ordering::SeqCst) + 1;
+        let params = json!({"progressToken": self.token, "progress": progress, "message": text});
+        let notification =
+            json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": params});
+        let _ = self.out.send(notification.to_string());
+    }
+}
+
+/// Sends a session's reply text as progress while a wait runs: the text that arrives after the
+/// wait began is gathered for [`STREAM_EVERY`] and sent in pieces of at most [`STREAM_CHUNK`]
+/// characters. Best effort: the wait's report holds the whole reply.
+struct Follower {
+    id: u64,
+    open: Arc<AtomicBool>,
+    streams: Streams,
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Follower {
+    fn start(hub: &Hub, progress: Progress, session_id: &str) -> Follower {
+        let (id, mut text) = hub.watch_text(session_id);
+        let (stop, mut stopped) = oneshot::channel::<()>();
+        let open = Arc::clone(&progress.open);
+        let task = tokio::spawn(async move {
+            let mut pending = String::new();
+            let mut tick = tokio::time::interval(STREAM_EVERY);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    received = text.recv() => match received {
+                        Some(received) => pending.push_str(&received),
+                        None => break,
+                    },
+                    _ = tick.tick() => send_pieces(&progress, &mut pending),
+                    _ = &mut stopped => {
+                        while let Ok(received) = text.try_recv() {
+                            pending.push_str(&received);
+                        }
+                        break;
+                    }
+                }
+            }
+            send_pieces(&progress, &mut pending);
+        });
+        Follower {
+            id,
+            open,
+            streams: Arc::clone(&hub.streams),
+            stop: Some(stop),
+            task: Some(task),
+        }
+    }
+
+    /// Sends what is gathered and stops following.
+    async fn finish(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for Follower {
+    fn drop(&mut self) {
+        self.open.store(false, Ordering::SeqCst);
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        streams.retain(|(id, _, _)| *id != self.id);
+    }
+}
+
+/// Sends everything in `pending` as progress notifications of at most [`STREAM_CHUNK`]
+/// characters each.
+fn send_pieces(progress: &Progress, pending: &mut String) {
+    while let Some(piece) = take_piece(pending, STREAM_CHUNK) {
+        progress.notify(&piece);
+    }
+}
+
+/// Takes up to `limit` characters off the front of `pending`; `None` when it is empty.
+fn take_piece(pending: &mut String, limit: usize) -> Option<String> {
+    if pending.is_empty() {
+        return None;
+    }
+    let end = pending
+        .char_indices()
+        .nth(limit)
+        .map_or(pending.len(), |(index, _)| index);
+    Some(pending.drain(..end).collect())
+}
+
 async fn get_session(hub: &Hub, args: &Value) -> Result<Value, String> {
     let session_id = required(args, "session_id")?;
     let summary = hub.summary(session_id).await?;
@@ -821,7 +1331,7 @@ async fn get_session(hub: &Hub, args: &Value) -> Result<Value, String> {
     let turn = analyze(&history, None, &hub.answered_in(session_id), true);
     let any_turn = history
         .iter()
-        .any(|event| event["agent_id"] == "root" && event["event"]["type"] == "turn_started");
+        .any(|event| event["agent_id"] == ROOT_AGENT && event["event"]["type"] == "turn_started");
     Ok(json!({
         "session": session_row(&summary),
         "latest_turn": if any_turn { turn.outcome } else { "none" },
@@ -1008,7 +1518,7 @@ fn entry(kind: &str, agent: &str, body: &Value, keys: &[&str]) -> Value {
 }
 
 fn is_root(event: &Value) -> bool {
-    event["agent_id"] == "root"
+    event["agent_id"] == ROOT_AGENT
 }
 
 pub(crate) fn kind(event: &Value) -> &str {
@@ -1070,7 +1580,7 @@ fn analyze(
         let counting = index >= start;
         let agent = event["agent_id"].as_str().unwrap_or_default();
         let body = &event["event"];
-        let root = agent == "root";
+        let root = agent == ROOT_AGENT;
         match kind(event) {
             "turn_started" if root && counting => {
                 started = true;
@@ -1297,7 +1807,7 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "wait_for_turn",
-            "Wait for a session's turn to end. Returns early with outcome permission_required (answer with respond_permission) or questions_asked (answer_questions); outcome timeout means it is still running: call again with the returned `cursor` as `since` (so is permission_required, after answering). Also returns the agent's reply text, its tool calls and its token usage.",
+            "Wait for a session's turn to end. Returns early with outcome permission_required (answer with respond_permission) or questions_asked (answer_questions); outcome timeout means it is still running: call again with the returned `cursor` as `since` (so is permission_required, after answering). Also returns the agent's reply text, its tool calls and its token usage. If the call carries a progressToken, the reply text is also streamed as notifications/progress while it waits.",
             json!({
                 "session_id": session,
                 "since": since,
@@ -1652,6 +2162,149 @@ mod tests {
         assert_eq!(turn.log.len(), REPORT_LOG_ENTRIES + 10);
         let argument = turn.log[0]["arguments"].as_str().unwrap();
         assert!(argument.chars().count() < ARGUMENT_LIMIT + 20);
+    }
+
+    #[test]
+    fn reply_text_is_cut_into_pieces_on_character_boundaries() {
+        let mut pending = String::from("héllo wörld");
+        assert_eq!(take_piece(&mut pending, 4).as_deref(), Some("héll"));
+        assert_eq!(take_piece(&mut pending, 4).as_deref(), Some("o wö"));
+        assert_eq!(take_piece(&mut pending, 4).as_deref(), Some("rld"));
+        assert_eq!(take_piece(&mut pending, 4), None);
+    }
+
+    #[test]
+    fn only_reads_are_sent_again_after_the_connection_is_opened_again() {
+        assert!(repeatable("session.subscribe"));
+        assert!(repeatable("session.list"));
+        assert!(!repeatable("session.send"));
+        assert!(!repeatable("session.respond"));
+        assert!(!repeatable("session.control"));
+    }
+
+    #[test]
+    fn progress_notifications_rise_and_carry_the_callers_token() {
+        let (out, mut received) = mpsc::unbounded_channel();
+        let progress = Progress {
+            token: json!("t1"),
+            out,
+            sent: Arc::new(AtomicU64::new(0)),
+            open: Arc::new(AtomicBool::new(true)),
+        };
+        progress.notify("one");
+        progress.notify("two");
+        let first: Value = serde_json::from_str(&received.try_recv().unwrap()).unwrap();
+        let second: Value = serde_json::from_str(&received.try_recv().unwrap()).unwrap();
+        assert_eq!(first["method"], "notifications/progress");
+        assert_eq!(first["params"]["progressToken"], "t1");
+        assert_eq!(first["params"]["progress"], 1);
+        assert_eq!(first["params"]["message"], "one");
+        assert_eq!(second["params"]["progress"], 2);
+        assert!(first.get("id").is_none());
+    }
+
+    fn quick_policy() -> ReconnectPolicy {
+        ReconnectPolicy {
+            window: Duration::from_millis(400),
+            first: Duration::from_millis(40),
+            cap: Duration::from_millis(100),
+            max_attaches: 3,
+        }
+    }
+
+    fn link_with(policy: ReconnectPolicy) -> Link {
+        Link {
+            changed: Arc::new(Notify::new()),
+            dirty: Arc::new(Mutex::new(HashSet::new())),
+            streams: Arc::new(Mutex::new(Vec::new())),
+            restarts: Arc::new(AtomicU64::new(0)),
+            policy,
+            attached: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    #[test]
+    fn the_least_time_between_reconnections_grows_and_stops_at_the_cap() {
+        let policy = ReconnectPolicy::default();
+        assert_eq!(policy.gap(0), Duration::ZERO);
+        assert_eq!(policy.gap(1), RECONNECT_FIRST);
+        assert_eq!(policy.gap(2), RECONNECT_FIRST * 2);
+        assert_eq!(policy.gap(3), RECONNECT_FIRST * 4);
+        assert_eq!(policy.gap(100), RECONNECT_CAP);
+        assert_eq!(policy.gap(usize::MAX), RECONNECT_CAP);
+    }
+
+    #[tokio::test]
+    async fn trying_to_connect_again_ends_with_the_window_even_if_one_attempt_hangs() {
+        let link = link_with(quick_policy());
+        let tries = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&tries);
+        let reconnect: Reconnect = Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Err("never".to_string())
+            })
+        });
+        let started = Instant::now();
+        assert!(reattach(&reconnect, &link).await.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(tries.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_attempts_are_retried_until_the_window_ends() {
+        let link = link_with(quick_policy());
+        let tries = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&tries);
+        let reconnect: Reconnect = Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err("down".to_string()) })
+        });
+        let started = Instant::now();
+        assert!(reattach(&reconnect, &link).await.is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(tries.load(Ordering::SeqCst) >= 3);
+        assert_eq!(link.restarts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn no_attempt_is_made_once_the_window_holds_the_most_reconnections() {
+        let link = link_with(quick_policy());
+        let now = Instant::now();
+        link.attached.lock().unwrap().extend([now, now, now]);
+        let tries = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&tries);
+        let reconnect: Reconnect = Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err("down".to_string()) })
+        });
+        assert!(reattach(&reconnect, &link).await.is_none());
+        assert_eq!(tries.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_recent_reconnection_delays_the_next_attempt() {
+        let link = link_with(quick_policy());
+        link.attached.lock().unwrap().push(Instant::now());
+        let first_try = Arc::new(Mutex::new(None));
+        let noted = Arc::clone(&first_try);
+        let reconnect: Reconnect = Arc::new(move || {
+            let _ = noted.lock().unwrap().get_or_insert(Instant::now());
+            Box::pin(async { Err("down".to_string()) })
+        });
+        let started = Instant::now();
+        let _ = reattach(&reconnect, &link).await;
+        let first = first_try.lock().unwrap().expect("it tried");
+        assert!(
+            first.duration_since(started) >= Duration::from_millis(35),
+            "{:?}",
+            first.duration_since(started)
+        );
     }
 
     #[test]

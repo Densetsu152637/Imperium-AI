@@ -22,7 +22,7 @@ import { agentOfSession, agentTitle, startedByNote } from "../sessions/agents";
 import { formatAgo } from "../shared/ago";
 import { branchNote, nestBranches } from "../sessions/branches";
 import { deleteItem } from "../sessions/deleteSession";
-import { formatCost, sessionTitle, totals, type SessionState } from "../sessions/sessions";
+import { formatCost, sessionTitle, totals, type SessionState } from "@imperium/client";
 import { SessionSearch } from "./SessionSearch";
 import { statusText } from "./StatusBadge";
 import { modelAliases, modelName } from "../models/modelNames";

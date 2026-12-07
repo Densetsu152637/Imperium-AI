@@ -282,7 +282,7 @@ behaviour can therefore be traced back to the exact instruction text that was in
 
 The same retriever is exposed as an MCP server (`imperium-context`) with `resolve`, `load`, and
 `search` tools, and as `imperium workflow resolve` on the command line. A host adapter in the
-workflow (for example Imperium Doctrine's host adapter sections) can tell its
+workflow (for example Imperium Doctrine's Claude Code and Codex sections) can tell its
 agents to call `resolve` at task start, so agents in other hosts load the same files the same
 way.
 
