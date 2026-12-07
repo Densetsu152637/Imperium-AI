@@ -570,10 +570,7 @@ where
 /// Whether a chunked body has reached its last (empty) chunk. A complete body ends in CRLF, so
 /// the body is decoded only then, not after every read.
 fn chunked_complete(body: &[u8]) -> bool {
-    body.ends_with(
-        b"
-",
-    ) && decode_chunked(body).is_some()
+    body.ends_with(b"\r\n") && decode_chunked(body).is_some()
 }
 
 /// A chunked body's content, or `None` while it is incomplete or malformed. Chunk extensions
@@ -803,23 +800,9 @@ mod tests {
 
     #[test]
     fn a_chunked_body_is_complete_only_at_its_final_crlf() {
-        assert!(!chunked_complete(
-            b"3
-abc
-"
-        ));
-        assert!(!chunked_complete(
-            b"3
-abc
-0"
-        ));
-        assert!(chunked_complete(
-            b"3
-abc
-0
-
-"
-        ));
+        assert!(!chunked_complete(b"3\r\nabc\r\n"));
+        assert!(!chunked_complete(b"3\r\nabc\r\n0"));
+        assert!(chunked_complete(b"3\r\nabc\r\n0\r\n\r\n"));
     }
 
     #[test]

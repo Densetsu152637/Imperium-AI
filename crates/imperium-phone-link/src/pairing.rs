@@ -162,20 +162,20 @@ mod tests {
         let uri = PairingUri {
             host: "192.168.1.5".into(),
             port: 9443,
-            code: "01234567".into(),
+            code: "Kq7Zr2Wx".into(),
             spki: SpkiPin::parse(&spki()).unwrap(),
         };
         let text = uri.to_uri();
         assert_eq!(
             text,
             format!(
-                "imperium-pair:v1?host=192.168.1.5&port=9443&code=01234567&spki={}",
+                "imperium-pair:v1?host=192.168.1.5&port=9443&code=Kq7Zr2Wx&spki={}",
                 spki()
             )
         );
         assert_eq!(PairingUri::parse(&format!("{text}\n")).unwrap(), uri);
         assert_eq!(uri.wss_url(), "wss://192.168.1.5:9443/rpc");
-        assert!(!format!("{uri:?}").contains("01234567"));
+        assert!(!format!("{uri:?}").contains("Kq7Zr2Wx"));
     }
 
     #[test]
