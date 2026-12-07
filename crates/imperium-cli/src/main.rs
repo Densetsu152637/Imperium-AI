@@ -1417,8 +1417,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
 fn mcp_serve() -> anyhow::Result<()> {
     block_on(async {
         let (client, _) = connect_as(LeaseKind::Tool, true).await?;
-        imperium_cli::mcp_serve::serve(
+        imperium_cli::mcp_serve::serve_reconnecting(
             client,
+            reconnector(),
             tokio::io::BufReader::new(tokio::io::stdin()),
             tokio::io::stdout(),
         )
@@ -1430,13 +1431,28 @@ fn mcp_serve() -> anyhow::Result<()> {
 fn mcp_serve_tools(options: BridgeOptions) -> anyhow::Result<()> {
     block_on(async {
         let (client, _) = connect_as(LeaseKind::Tool, true).await?;
-        imperium_cli::mcp_serve::serve_tools(
+        imperium_cli::mcp_serve::serve_tools_reconnecting(
             client,
+            reconnector(),
             tokio::io::BufReader::new(tokio::io::stdin()),
             tokio::io::stdout(),
             options,
         )
         .await
+    })
+}
+
+/// How `mcp-serve` connects to the daemon again when the connection drops: the same endpoint
+/// file as the first connection (read again, so a restarted daemon's new address and token are
+/// used), and never starting a daemon, so one the user stopped stays stopped.
+fn reconnector() -> imperium_cli::mcp_serve::Reconnect {
+    std::sync::Arc::new(|| {
+        Box::pin(async {
+            connect_as(LeaseKind::Tool, false)
+                .await
+                .map(|(client, _)| client)
+                .map_err(|error| error.to_string())
+        })
     })
 }
 
