@@ -310,7 +310,7 @@ const APACHE: &str = "Apache License\nVersion 2.0, January 2004\n(fixture licenc
 
 const PYTHON_COPYRIGHT: &str = "Copyright\n*********\n\nPython and this documentation is:\n\nCopyright \u{a9} 2001-2026 Python Software Foundation. All rights reserved.\n";
 
-const PYTHON_LICENSE: &str = "History and License\n*******************\n\nPSF LICENSE AGREEMENT FOR PYTHON 3.14.10\n\n(fixture licence body)\n";
+const PYTHON_LICENSE: &str = "History and License\n*******************\n\nPYTHON SOFTWARE FOUNDATION LICENSE VERSION 2\n\n(fixture licence body)\n";
 
 fn rust_files_with(alloc: &Value, core: &Value, std: &Value) -> Files {
     let top = "rust-docs-json-nightly-x86_64-unknown-linux-gnu";
@@ -1068,7 +1068,7 @@ fn licence_expectations(pack: &str) -> &'static [&'static str] {
         ],
         "python-docs" => &[
             "Copyright \u{a9} 2001-2026 Python Software Foundation. All rights reserved.",
-            "PSF LICENSE AGREEMENT FOR PYTHON",
+            "PYTHON SOFTWARE FOUNDATION LICENSE VERSION 2",
             "fixture licence body",
         ],
         "rust-std" => &[

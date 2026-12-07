@@ -72,7 +72,11 @@ pub fn licence(members: &Members) -> Result<String> {
         ));
     }
     let licence = licence_page(members, "license.txt")?;
-    crate::artifact::require_marks(licence, "license.txt", &["PSF LICENSE AGREEMENT"])?;
+    crate::artifact::require_marks(
+        licence,
+        "license.txt",
+        &["PYTHON SOFTWARE FOUNDATION LICENSE VERSION 2"],
+    )?;
     Ok(format!(
         "{}\n\n{}\n",
         copyright.trim_end(),
