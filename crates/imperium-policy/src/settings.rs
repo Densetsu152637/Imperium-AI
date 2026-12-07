@@ -61,6 +61,10 @@ pub const USER_ONLY_ROOTS: &[&str] = &[
     "models.default",
     "routing.prefer",
     "routing.knowledge_model",
+    // Weighing price against waiting decides when a paid row beats a local one.
+    "routing.cost_score",
+    "routing.score_mtok",
+    "routing.wait_usd_per_min",
     "attachments.describe_with",
     "memory.embedding_model",
     // What agents remember across sessions and environments, and what they search.
@@ -92,6 +96,7 @@ pub const AGENT_SETTABLE: &[&str] = &[
     "models.list_models",
     "routing.builtin_cpu_lane",
     "routing.max_queue_wait_s",
+    "routing.deadline_tokens",
     "routing.long_context_tokens",
     "routing.escalation_attempts",
     "knowledge.enabled",

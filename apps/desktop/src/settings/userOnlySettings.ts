@@ -15,6 +15,7 @@ export const AGENT_SETTABLE: readonly string[] = [
   "models.list_models",
   "routing.builtin_cpu_lane",
   "routing.max_queue_wait_s",
+  "routing.deadline_tokens",
   "routing.long_context_tokens",
   "routing.escalation_attempts",
   "knowledge.enabled",
