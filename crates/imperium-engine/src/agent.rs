@@ -38,6 +38,7 @@ use imperium_memory::{NewEntry, Scope};
 use imperium_protocol::methods::{Compaction, ContextFit};
 
 mod attachments;
+pub(crate) use attachments::describing_model_for;
 mod auto;
 mod background;
 mod call_repair;
