@@ -854,6 +854,10 @@ pub struct HarnessSettings {
     /// schema on every call. `auto` is on for an agent whose
     /// own model runs on this machine. It stays `off` by default.
     pub tool_loading: HarnessMode,
+    /// Tag the material each unit of work (a plan step, a finished subagent task) loads, so it
+    /// can leave the conversation when the unit ends. `auto` is on for an agent whose own model
+    /// runs on this machine. Off by default; with it off the conversation is unchanged.
+    pub task_scope: HarnessMode,
     /// Save a tool result too large for the conversation to a file in the session's results
     /// folder and show the agent a preview and the path (docs/03-agent-engine.md#large-tool-results).
     pub result_spill: bool,
@@ -925,6 +929,7 @@ impl Default for HarnessSettings {
             clarify: HarnessMode::Auto,
             clarify_below: 0.7,
             tool_loading: HarnessMode::Off,
+            task_scope: HarnessMode::Off,
             result_spill: true,
             result_spill_min_chars: 4000,
             adaptive_effort: false,

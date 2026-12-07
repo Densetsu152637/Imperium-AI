@@ -1,6 +1,6 @@
 //! A model's reasoning in `imperium chat`: one line, `thinking… (10 seconds)`, unless
 //! `--show-thinking` asks for the text too. The wording matches the desktop app's
-//! (`apps/desktop/src/sessions/thinking.ts`): keep the two in step.
+//! (`packages/client/src/sessions/thinking.ts`): keep the two in step.
 
 use imperium_protocol::session::SessionEvent;
 

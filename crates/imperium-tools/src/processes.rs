@@ -403,21 +403,37 @@ impl Processes {
         let waiter_ran = Arc::clone(&ran);
         tokio::spawn(async move {
             let mut killed = killed;
-            let ended = tokio::select! {
+            // Whether `killed` has resolved. A oneshot receiver panics if it is polled again
+            // after it resolved, so the second wait below must not poll it once this is set.
+            let mut stop_asked = false;
+            // `torn_down`: a cap or a stop ends the whole unit, not only the main process.
+            let (ended, torn_down) = tokio::select! {
                 outcome = capped.wait() => match outcome {
-                    caps::Outcome::Exited(Some(code)) => format!("exited with code {code}"),
-                    caps::Outcome::Exited(None) => "terminated by a signal".to_string(),
+                    caps::Outcome::Exited(Some(code)) => {
+                        (format!("exited with code {code}"), false)
+                    }
+                    caps::Outcome::Exited(None) => ("terminated by a signal".to_string(), false),
                     // A cap stopped it: the text says which, and who can raise it.
-                    caps::Outcome::Limited(text) => format!("ended: {text}"),
-                    caps::Outcome::Stopped => "stopped".to_string(),
+                    caps::Outcome::Limited(text) => (format!("ended: {text}"), true),
+                    caps::Outcome::Stopped => ("stopped".to_string(), true),
                 },
                 // Asked to stop, or the table (and with it the session) went away.
                 _ = &mut killed => {
+                    stop_asked = true;
                     let _ = tokio::task::spawn_blocking(move || waiter_killer.kill()).await;
                     capped.kill().await;
-                    "stopped".to_string()
+                    ("stopped".to_string(), true)
                 }
             };
+            // The unit's supervisor reports the main process's end before it has killed what
+            // is left of a unit a cap or a stop ended. Wait for that (it is bounded) so the end
+            // is never published while the command still counts as running, nor with a notice
+            // saying processes it started are still running. The supervisor gives up on a
+            // teardown after about 2 s; the bound here only guards against a wedged one, and is
+            // well inside what `Processes::stop` waits for the end.
+            if torn_down {
+                let _ = tokio::time::timeout(Duration::from_secs(5), capped.finished()).await;
+            }
             // Let the pipes drain what is left (they close once every process holding them
             // has ended).
             for pump in pumps {
@@ -427,14 +443,17 @@ impl Processes {
             let _ = status_tx.send(Some(ended));
             // What the command left running stays in its unit, capped, until none is left or
             // it is stopped (a container's share of the session's memory is held that long).
-            tokio::select! {
-                () = capped.finished() => {}
-                _ = &mut killed => {
-                    if let Some(handle) = capped.handle() {
-                        handle.stop();
-                    }
-                    capped.finished().await;
+            if !stop_asked {
+                tokio::select! {
+                    () = capped.finished() => {}
+                    _ = &mut killed => stop_asked = true,
                 }
+            }
+            if stop_asked {
+                if let Some(handle) = capped.handle() {
+                    handle.stop();
+                }
+                capped.finished().await;
             }
         });
         // Make room: drop the oldest finished processes beyond the limit, only those with

@@ -19,13 +19,11 @@ import type {
 } from "@imperium/protocol";
 import type { AgentSnapshot, SessionSnapshot } from "@imperium/mod-sdk";
 
-import { taskTitle } from "./agentView";
-import { environmentById } from "../environments/byId";
-import { applyKnowledge, emptyKnowledge, type KnowledgeState } from "./knowledge";
-import { modelAliases, modelName } from "../models/modelNames";
-import { applyBrowserView, applyPreviewEvent, type BrowserDriver, type BrowserMirror } from "./preview";
-import { closeThinking, foldThinking, type ThinkingEntry } from "./thinking";
-import { applySent, applyWait, type Sent, type Waits } from "./waits";
+import { taskTitle } from "./agentView.ts";
+import { applyKnowledge, emptyKnowledge, type KnowledgeState } from "./knowledge.ts";
+import { applyBrowserView, applyPreviewEvent, type BrowserDriver, type BrowserMirror } from "./preview.ts";
+import { closeThinking, foldThinking, type ThinkingEntry } from "./thinking.ts";
+import { applySent, applyWait, type Sent, type Waits } from "./waits.ts";
 
 export { taskTitle };
 
@@ -223,10 +221,14 @@ export const newSession = (summary: SessionSummary, updatedAt = 0): SessionState
   knowledge: emptyKnowledge,
 });
 
-/** A pause time as `HH:MM`, with the weekday when it is not today. */
-/** A model as notices name it: by its alias when it has one (modelNames.ts). */
-const shown = (model: string): string => modelName(modelAliases(), model);
+/** What the app supplies where the session logic needs something only it knows: a model as notices name it
+ * (its alias when it has one). Without it, a model is named by its id. */
+export type SessionOptions = { modelName?: (model: string) => string };
 
+/** Looks an environment up by id; the app supplies it (the daemon lists the environments, not the sessions). */
+export type EnvironmentLookup = (environments: readonly EnvironmentInfo[], id: string | null | undefined) => EnvironmentInfo | null;
+
+/** A pause time as `HH:MM`, with the weekday when it is not today. */
 export function formatResumeTime(unixMs: number): string {
   const at = new Date(unixMs);
   const time = at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
@@ -245,7 +247,13 @@ export function sessionTitle(session: SessionState): string {
 
 /** Applies one event to a transcript; returns a new array (inputs are never mutated). `tasks`
  * names subagents in the lines that mention them. */
-function applyToEntries(entries: Entry[], { event }: AgentEvent, tasks: Record<string, TaskState> = {}): Entry[] {
+function applyToEntries(
+  entries: Entry[],
+  { event }: AgentEvent,
+  tasks: Record<string, TaskState> = {},
+  options: SessionOptions = {},
+): Entry[] {
+  const shown = options.modelName ?? ((model: string) => model);
   // A thinking block still open when its turn ends, fails or pauses, or the next one starts, never got
   // its `thinking_finished` (the daemon died): it is closed with what its own timestamps say.
   if (["turn_started", "turn_completed", "turn_failed", "paused"].includes(event.type)) entries = closeThinking(entries);
@@ -428,8 +436,14 @@ function applyToEntries(entries: Entry[], { event }: AgentEvent, tasks: Record<s
   return next;
 }
 
-/** Applies one event; returns a new state (inputs are never mutated). `now` stamps waits that begin. */
-export function applyEvent(state: SessionState, agentEvent: AgentEvent, now: number = Date.now()): SessionState {
+/** Applies one event; returns a new state (inputs are never mutated). `now` stamps waits that begin;
+ * `options` carries what the app supplies. */
+export function applyEvent(
+  state: SessionState,
+  agentEvent: AgentEvent,
+  now: number = Date.now(),
+  options: SessionOptions = {},
+): SessionState {
   const { agent_id: agentId, event } = agentEvent;
   let entries = state.entries;
 
@@ -513,7 +527,7 @@ export function applyEvent(state: SessionState, agentEvent: AgentEvent, now: num
   }
 
   if (agentId === ROOT) {
-    entries = applyToEntries(entries, agentEvent, tasks);
+    entries = applyToEntries(entries, agentEvent, tasks, options);
     if (event.type === "plan_updated") plan = event.plan;
     if (event.type === "queue_changed") queue = event.messages;
     if (event.type === "turn_started") {
@@ -577,7 +591,7 @@ export function applyEvent(state: SessionState, agentEvent: AgentEvent, now: num
             ? { ...task, queue: event.messages }
             : event.type === "plan_updated"
               ? { ...task, plan: event.plan }
-              : { ...task, entries: applyToEntries(task.entries, agentEvent, tasks) };
+              : { ...task, entries: applyToEntries(task.entries, agentEvent, tasks, options) };
     tasks = { ...tasks, [agentId]: updated };
   }
   // Entries this event added start at it; earlier ones are already marked.
@@ -679,7 +693,11 @@ export const formatCost = (usd: number | null): string => (usd === null ? "—" 
 export const formatCount = (n: number): string => n.toLocaleString();
 
 /** What mods (`sessions:read`) see of each session: its agents and what each is doing now. */
-export function snapshotSessions(sessions: SessionState[], environments: EnvironmentInfo[] = []): SessionSnapshot[] {
+export function snapshotSessions(
+  sessions: SessionState[],
+  environments: EnvironmentInfo[],
+  environmentById: EnvironmentLookup,
+): SessionSnapshot[] {
   return sessions.map((session) => {
     const waiting = (agentId: string) =>
       session.entries.some((entry) => entry.kind === "permission" && entry.agentId === agentId && !entry.answered);

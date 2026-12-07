@@ -11,6 +11,10 @@ description = "The Imperium daemon"
 anyhow = "1.0.104"
 axum = { version = "0.8.9", features = ["ws"] }
 base64 = "0.23.1"
+# The file pane's read-only, no-follow access to a session's folders (`files.rs`); cap-primitives
+# for the no-follow directory open the walk needs.
+cap-primitives = "4.0.3"
+cap-std = "4.0.3"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 constant_time_eq = "0.6.1"
 futures-util = "0.3.34"
@@ -113,6 +117,7 @@ imperium-core = { path = ".", features = ["testing"] }
 imperium-github = { path = "../imperium-github", features = ["test-host"] }
 imperium-github-fake = { path = "../imperium-github-fake" }
 imperium-tools = { path = "../imperium-tools", features = ["test-support"] }
+imperium-web = { path = "../imperium-web", features = ["test-support"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "test-util"] }
 tokio-tungstenite = "0.30.0"
