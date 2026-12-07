@@ -19,4 +19,9 @@ branch: string,
 /**
  * The repository it belongs to.
  */
-repo: string, };
+repo: string, 
+/**
+ * The commit the branch was made from, so ahead and behind need no guess. Absent from
+ * worktrees recorded before it existed.
+ */
+base?: string, };

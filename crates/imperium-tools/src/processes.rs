@@ -31,6 +31,10 @@ const KILL_CONFIRM_WAIT: Duration = Duration::from_secs(2);
 const NOTICE_LINES: usize = 5;
 /// Longest line a completion notice carries, in characters.
 const NOTICE_LINE_CHARS: usize = 200;
+/// How many times a stopped command's process group is killed again after the command was
+/// reaped, 20 ms apart, while anything is left in it.
+#[cfg(not(windows))]
+const SWEEPS: usize = 25;
 
 /// A session's background processes. Clones share the table.
 #[derive(Debug, Clone, Default)]
@@ -243,6 +247,23 @@ impl Killer {
         }
     }
 
+    /// After a stopped command was reaped: kills its process group again until it is empty, for
+    /// a short while. A process the command was forking while its group was killed can miss
+    /// that kill (macOS does not hold such a fork back the way Linux does) and would otherwise
+    /// run on. On Windows closing the job already killed every process in it.
+    fn sweep(&self) {
+        #[cfg(not(windows))]
+        if let Some(pid) = self.0.pid {
+            for _ in 0..SWEEPS {
+                if !self.alive() {
+                    return;
+                }
+                quietly("kill", &["-KILL", "--", &format!("-{pid}")]);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
     /// Whether any process the command started may still be alive.
     fn alive(&self) -> bool {
         if let Some(unit) = &self.0.unit {
@@ -420,11 +441,24 @@ impl Processes {
                 // Asked to stop, or the table (and with it the session) went away.
                 _ = &mut killed => {
                     stop_asked = true;
-                    let _ = tokio::task::spawn_blocking(move || waiter_killer.kill()).await;
+                    // A clone: the sweep after the select needs the waiter's killer too.
+                    let killer = waiter_killer.clone();
+                    let _ = tokio::task::spawn_blocking(move || killer.kill()).await;
                     capped.kill().await;
                     ("stopped".to_string(), true)
                 }
             };
+            // A stop that raced the command's own end (it died of the kill before this saw the
+            // request) is still a stop; `try_recv` reads it without polling the receiver again.
+            if !stop_asked && !matches!(killed.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+            {
+                stop_asked = true;
+            }
+            // Now that the command is reaped, kill whatever of its group escaped the first kill.
+            if stop_asked {
+                let killer = waiter_killer.clone();
+                let _ = tokio::task::spawn_blocking(move || killer.sweep()).await;
+            }
             // The unit's supervisor reports the main process's end before it has killed what
             // is left of a unit a cap or a stop ended. Wait for that (it is bounded) so the end
             // is never published while the command still counts as running, nor with a notice
@@ -450,6 +484,10 @@ impl Processes {
                 }
             }
             if stop_asked {
+                // A stop that came after the command's own end has had no sweep yet; one that
+                // was swept above finds the group empty and returns at once.
+                let killer = waiter_killer.clone();
+                let _ = tokio::task::spawn_blocking(move || killer.sweep()).await;
                 if let Some(handle) = capped.handle() {
                     handle.stop();
                 }
