@@ -354,9 +354,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_injected_failing_command_reports_why_unsharing_failed() {
-        // `false` stands in for a `bwrap` that cannot unshare (an AppArmor restriction).
-        let error =
-            run_probe(Path::new("/bin/false"), &[SystemEntry::Bind("/usr".into())]).unwrap_err();
+        // `false` stands in for a `bwrap` that cannot unshare (an AppArmor restriction); macOS
+        // has it only under /usr/bin.
+        let error = run_probe(
+            Path::new("/usr/bin/false"),
+            &[SystemEntry::Bind("/usr".into())],
+        )
+        .unwrap_err();
         assert!(error.contains("could not create a sandbox"), "{error}");
         assert!(error.contains("AppArmor"), "{error}");
         let missing = run_probe(Path::new("/nonexistent/bwrap"), &[]).unwrap_err();
