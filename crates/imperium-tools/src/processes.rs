@@ -29,6 +29,12 @@ const MAX_READ: usize = 30_000;
 const STOP_WAIT: Duration = Duration::from_secs(10);
 /// How long [`Processes::stop_all_now`] waits for the killed processes to be gone.
 const KILL_CONFIRM_WAIT: Duration = Duration::from_secs(2);
+/// How long the call that stops a remote command's process group may take (it waits up to three
+/// seconds inside the runtime for the group to end after TERM).
+const STOP_CALL: Duration = Duration::from_secs(8);
+/// How long a stop asked for before a remote command printed its process id waits for the id
+/// (the stop is still made if the id comes later).
+const PID_WAIT: Duration = Duration::from_secs(2);
 /// Lines of a finished command's output a completion notice carries.
 const NOTICE_LINES: usize = 5;
 /// Longest line a completion notice carries, in characters.
@@ -798,31 +804,38 @@ impl Processes {
         let waiter_ran = Arc::clone(&ran);
         tokio::spawn(async move {
             let mut killed = killed;
-            // Whether `killed` has completed: a oneshot receiver must not be polled again after.
-            let mut stopped = false;
-            let mut ended = tokio::select! {
+            // Whether `killed` has resolved. A oneshot receiver panics if it is polled again
+            // after it resolved, so the second wait below must not poll it once this is set.
+            let mut stop_asked = false;
+            // `torn_down`: a cap or a stop ends the client's whole unit, not only the client.
+            let (mut ended, torn_down) = tokio::select! {
                 outcome = child.wait() => match outcome {
-                    SpawnEnd::Exited(Some(code)) => format!("exited with code {code}"),
-                    SpawnEnd::Exited(None) => "terminated by a signal".to_string(),
-                    SpawnEnd::Limited(text) => format!("ended: {text}"),
-                    SpawnEnd::Stopped => "stopped".to_string(),
+                    SpawnEnd::Exited(Some(code)) => (format!("exited with code {code}"), false),
+                    SpawnEnd::Exited(None) => ("terminated by a signal".to_string(), false),
+                    SpawnEnd::Limited(text) => (format!("ended: {text}"), true),
+                    SpawnEnd::Stopped => ("stopped".to_string(), true),
                 },
                 // Asked to stop, or the table (and with it the session) went away: the command
                 // in the runtime first, then its client here.
                 _ = &mut killed => {
-                    stopped = true;
+                    stop_asked = true;
                     let _ = tokio::task::spawn_blocking(move || waiter_killer.kill()).await;
                     child.kill().await;
-                    "stopped".to_string()
+                    ("stopped".to_string(), true)
                 }
             };
+            // As for a local command: a torn-down unit's end is published only once the
+            // supervisor has killed what is left of it (bounded against a wedged one).
+            if torn_down {
+                let _ = tokio::time::timeout(Duration::from_secs(5), child.finished()).await;
+            }
             for pump in pumps {
                 let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
             }
             // The client ended before the runtime said the command had (ssh lost its connection,
             // the docker client was killed): the command may still run there, so it is stopped
             // by its id, and the result says how that went.
-            if !stopped && !ended_there.load(Ordering::SeqCst) && stop.pid().is_some() {
+            if !stop_asked && !ended_there.load(Ordering::SeqCst) && stop.pid().is_some() {
                 let orphan = Arc::clone(&stop);
                 let _ = tokio::task::spawn_blocking(move || orphan.stop()).await;
                 ended.push_str(if stop.unreached.load(Ordering::SeqCst) {
@@ -836,14 +849,17 @@ impl Processes {
             let _ = waiter_ran.set(started.elapsed());
             let _ = status_tx.send(Some(ended));
             // What the client left running stays in its unit until none is left or it is stopped.
-            tokio::select! {
-                () = child.finished() => {}
-                _ = &mut killed, if !stopped => {
-                    if let Some(handle) = child.unit() {
-                        handle.stop();
-                    }
-                    child.finished().await;
+            if !stop_asked {
+                tokio::select! {
+                    () = child.finished() => {}
+                    _ = &mut killed => stop_asked = true,
                 }
+            }
+            if stop_asked {
+                if let Some(handle) = child.unit() {
+                    handle.stop();
+                }
+                child.finished().await;
             }
         });
         make_room(&mut table);
