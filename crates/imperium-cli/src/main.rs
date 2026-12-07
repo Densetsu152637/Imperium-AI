@@ -435,7 +435,12 @@ enum TokenCommand {
 #[derive(Debug, Subcommand)]
 enum PhoneCommand {
     /// Show a one-time code for pairing a phone.
-    Pair,
+    Pair {
+        /// Make a new certificate for the phone listener first (phone.allow_lan): phones that
+        /// accepted the old one must accept the new one.
+        #[arg(long)]
+        new_certificate: bool,
+    },
     /// List paired phones.
     Devices,
     /// Unpair a phone.
@@ -1294,7 +1299,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             ApiCommand::Token { command } => api::token(command.is_some()),
         },
         Command::Phone { command } => match command {
-            PhoneCommand::Pair => phone::pair(),
+            PhoneCommand::Pair { new_certificate } => phone::pair(new_certificate),
             PhoneCommand::Devices => phone::devices(),
             PhoneCommand::Revoke { id } => phone::revoke(id),
         },
