@@ -1,0 +1,6 @@
+# Engines upstream disables by default that Imperium turns on (the user's decision): they are the
+# most likely to wall searches from a home address, so suspension handling reports them by name.
+# The pin script fails if one is renamed, inactive or uses the challenge solver.
+google
+bing
+brave

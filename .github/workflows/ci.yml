@@ -17,6 +17,12 @@ jobs:
   detect:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # checks and pull-requests: base-green.sh reads the CI gate of the commit a docs-only change
+    # branched from, or of the pull request that produced it (read only).
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
     outputs:
       rust: ${{ steps.detect.outputs.rust }}
       web: ${{ steps.detect.outputs.web }}
@@ -24,19 +30,33 @@ jobs:
       python_cas: ${{ steps.detect.outputs.python_cas }}
       presence: ${{ steps.detect.outputs.presence }}
       harnesses: ${{ steps.detect.outputs.harnesses }}
+      docs_only: ${{ steps.detect.outputs.docs_only }}
+      base_green: ${{ steps.detect.outputs.base_green }}
+      # false only for a docs-only change whose base passed CI; the build and test jobs gate on it.
       code: ${{ steps.detect.outputs.code }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # detect.sh's change detection, tested on a scratch repository (a rename of a watched file).
-      - name: Test the change detection
-        run: bash scripts/ci/test-detect.sh
+      # detect.sh's change detection and its bootstrap, tested on scratch repositories, and the CI
+      # gate's verdict on hand-made results.
+      - name: Test the change detection and the gate
+        run: |
+          bash scripts/ci/test-detect.sh
+          bash scripts/ci/test-detect-bootstrap.sh
+          bash scripts/ci/test-gate.sh
       - id: detect
         env:
           EVENT_NAME: ${{ github.event_name }}
           DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
-        run: bash scripts/ci/detect.sh
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}
+          GH_TOKEN: ${{ github.token }}
+        # On a pull request or merge group the change's own detect.sh reports what exists and the
+        # presence answer, and the base commit's detect.sh and base-green.sh decide code, docs_only
+        # and base_green, so a change cannot rewrite its own classification (detect-bootstrap.sh).
+        run: bash scripts/ci/detect-bootstrap.sh
 
   docs:
     runs-on: ubuntu-latest
@@ -94,6 +114,9 @@ jobs:
           IMPERIUM_REQUIRE_OS_SANDBOX: ${{ runner.os == 'Windows' && '0' || '1' }}
           # The Landlock backend's tests must run on the Linux runner, not skip.
           IMPERIUM_REQUIRE_LANDLOCK: ${{ runner.os == 'Linux' && '1' || '0' }}
+          # The real-browser tests (the proxy's, an `off` context's own proxy among them) use the
+          # Chrome the hosted runners have installed, and fail rather than skip without it.
+          IMPERIUM_REQUIRE_BROWSER: '1'
         run: bash scripts/check-rust.sh
 
   web:
@@ -188,10 +211,15 @@ jobs:
       - name: SearXNG pin
         env:
           DIFF_BASE: ${{ github.event.pull_request.base.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci/check-searxng-pin.sh
       # The lock pins every requirement of the pinned commit (fetches that commit's requirements.txt).
       - name: SearXNG lock covers the pinned commit
         run: bash scripts/searxng-spike.sh lock-check
+      # The pin script on recorded API answers: ancestry, merge-time age, the engine lists and the
+      # review section.
+      - name: SearXNG pin script
+        run: bash scripts/ci/test-searxng-pin.sh
       # One Ratio pin for the harnesses and the daemon.
       - name: Ratio pin
         env:
@@ -375,7 +403,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Fail if any check failed
-        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
-        run: exit 1
-      - run: echo "All required checks passed or were not applicable."
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A failed or cancelled job fails it, and so does a skipped build or test job unless its
+      # code does not exist or detect chose the documentation fast path (scripts/ci/gate.sh).
+      - name: Fail if any check failed or was skipped without a reason
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: bash scripts/ci/gate.sh

@@ -4213,6 +4213,17 @@ impl LocalModels for Supervisor {
         Supervisor::tokens_per_s(self, model)
     }
 
+    fn load_s(&self, model: &str) -> u32 {
+        let Some(known) = self.model(model) else {
+            return 0;
+        };
+        let state = lock(&self.state);
+        if state.loaded.contains_key(model) {
+            return 0;
+        }
+        self.swap_seconds(&state, &known)
+    }
+
     fn queue_wait_s(&self, model: &str) -> u32 {
         let state = lock(&self.state);
         let Some(loaded) = state.loaded.get(model) else {
@@ -5079,6 +5090,22 @@ mod tests {
         // Three queued ahead: four calls over two slots.
         assert_eq!(LocalModels::queue_wait_s(supervisor.as_ref(), "a"), 60);
         drop((first, second));
+    }
+
+    #[tokio::test]
+    async fn load_s_uses_the_measured_load_else_the_size_estimate() {
+        let supervisor = supervisor(Arc::new(FakeLauncher::default()));
+        // 6 GiB at the assumed 2 GiB per second.
+        assert_eq!(LocalModels::load_s(supervisor.as_ref(), "a"), 3);
+        assert_eq!(LocalModels::load_s(supervisor.as_ref(), "missing"), 0);
+        lock(&supervisor.state)
+            .load_seconds
+            .insert("a".to_string(), 41.2);
+        assert_eq!(LocalModels::load_s(supervisor.as_ref(), "a"), 42);
+        // Loaded, there is nothing left to load.
+        let lease = supervisor.acquire("a", "holder").await.unwrap();
+        assert_eq!(LocalModels::load_s(supervisor.as_ref(), "a"), 0);
+        drop(lease);
     }
 
     #[tokio::test]

@@ -11,7 +11,7 @@ import { IconButton } from "../components/IconButton";
 import { Select, type SelectOption } from "../components/Select";
 import { modelOptions } from "../models/modelOptions";
 import { effortHint, effortToSend } from "../sessions/effort";
-import { formatTokens } from "../sessions/sessions";
+import { formatTokens } from "@imperium/client";
 import { useSettings } from "../settings/settings";
 
 export { asSpec, localDescription, localSpec, memoryPlan, modelOptions, sizeShort, tokensShort } from "../models/modelOptions";

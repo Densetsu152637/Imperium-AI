@@ -55,9 +55,11 @@ const SPAWN_POINTS: &[(&str, &str, usize, &str)] = &[
     (
         "exec.rs",
         "Command::new(",
-        2,
+        4,
         "shell(): builds `cmd /C` or `sh -c` for a tier or a daemon helper; tool calls reach it \
-         only through Sandbox::workspace_command, which checks the flag",
+         only through Sandbox::workspace_command, which checks the flag. program(): an argument \
+         list with no shell, called only by the daemon's hook runner (imperium-extensions \
+         hooks.rs) for a hook the user configured or approved; no tool call reaches it",
     ),
     (
         "runtime.rs",
