@@ -113,6 +113,21 @@ impl Embedder for HttpEmbedder {
 }
 
 impl DaemonState {
+    /// Whether a session's root conversation was ever labelled (it read secret data): its
+    /// journal holds a root `conversation_labelled` event. Its text then never goes to a hosted
+    /// model the daemon calls on its own (embeddings, titles).
+    pub(crate) fn session_labelled(&self, id: &str) -> bool {
+        imperium_engine::journal_events(&self.journal_path(id))
+            .iter()
+            .any(|event| {
+                event.agent_id == imperium_protocol::session::ROOT_AGENT
+                    && matches!(
+                        event.event,
+                        imperium_protocol::session::SessionEvent::ConversationLabelled { .. }
+                    )
+            })
+    }
+
     /// The session index, opened (and loaded from disk) on first use.
     pub fn session_index(&self) -> Arc<SessionIndex> {
         Arc::clone(self.session_index.get_or_init(|| {
@@ -251,7 +266,13 @@ impl DaemonState {
         exclude: Option<String>,
     ) -> (Vec<SearchHit>, bool) {
         let index = self.session_index();
-        let embedder = self.embedder();
+        // A query an agent writes from a labelled (secret) conversation is never sent to the
+        // (hosted) embedding model: it is searched by keyword.
+        let embedder = self.embedder().filter(|_| {
+            !exclude
+                .as_deref()
+                .is_some_and(|id| self.session_labelled(id))
+        });
         let vector = match embedder {
             Some(embedder) if index.counts().1 > 0 => {
                 match tokio::time::timeout(

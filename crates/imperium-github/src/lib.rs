@@ -15,7 +15,8 @@ mod types;
 pub use http::{API_BASE, HttpGitHub, split_repo};
 pub use secret::{GhAuthToken, Secret, StaticToken, TokenFuture, TokenSource, scrub};
 pub use types::{
-    AutoMerge, Check, MergeMethod, MergeSettings, Permission, PrStatus, ReviewComment, ReviewThread,
+    AutoMerge, Check, MergeMethod, MergeSettings, Permission, PrStatus, ReviewComment,
+    ReviewThread, WorkItem, WorkKind,
 };
 
 use std::fmt;
@@ -119,6 +120,11 @@ pub trait GitHub: Send + Sync + fmt::Debug {
     /// repository for a pull request from a fork. `None` when the fork was deleted.
     fn pr_head_repo<'a>(&'a self, _repo: &'a str, _number: u64) -> GhFuture<'a, Option<String>> {
         unsupported("pr_head_repo")
+    }
+    /// The repository's open issues and pull requests, most recently updated first, at most
+    /// `limit` (up to 100). Their text is written by other people and is untrusted.
+    fn open_work<'a>(&'a self, _repo: &'a str, _limit: u32) -> GhFuture<'a, Vec<WorkItem>> {
+        unsupported("open_work")
     }
     /// The signed-in user's login.
     fn login(&self) -> GhFuture<'_, String> {
@@ -295,6 +301,10 @@ impl GitHub for DaemonGitHub {
 
     fn pr_head_repo<'a>(&'a self, repo: &'a str, number: u64) -> GhFuture<'a, Option<String>> {
         self.api.pr_head_repo(repo, number)
+    }
+
+    fn open_work<'a>(&'a self, repo: &'a str, limit: u32) -> GhFuture<'a, Vec<WorkItem>> {
+        self.api.open_work(repo, limit)
     }
 
     fn login(&self) -> GhFuture<'_, String> {

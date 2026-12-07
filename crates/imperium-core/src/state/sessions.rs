@@ -140,6 +140,8 @@ impl DaemonState {
                 agent_recorded: serde_json::from_value(meta["agent_permissions"].clone()).ok(),
                 subfolder: meta["subfolder"].as_str().map(str::to_string),
                 read_only: meta["read_only"].as_bool().unwrap_or(false),
+                // An older record has none: the folders are identified again.
+                root_ids: serde_json::from_value(meta["root_ids"].clone()).unwrap_or_default(),
                 ..SessionOptions::default()
             };
             let created = match meta["environment_id"].as_str() {
@@ -246,6 +248,14 @@ impl DaemonState {
         }
     }
 
+    /// Records the file identities of a session's folders again (`root_ids`), after the file
+    /// pane found a folder replaced by a plain one at the same place.
+    pub(crate) fn record_root_ids(&self, id: &str, roots: &[crate::files::RecordedRoot]) {
+        self.update_meta(id, |meta| {
+            meta.insert("root_ids".into(), serde_json::json!(roots));
+        });
+    }
+
     /// Records a session's pull-request binding (its URL, switches and last status) with the
     /// session so it survives a restart; `None` removes it. A session that is gone, or not
     /// remembered, has nothing to record.
@@ -325,7 +335,17 @@ impl DaemonState {
                 "this is a persistent agent of its environment; delete the agent in the environment".into(),
             );
         }
+        // Its background commands end first, and the kills finish before the scratch folder is
+        // deleted below: a command still running in it would keep the folder from being removed.
+        let handle = self.session(id);
+        if let Some(session) = &handle {
+            super::archive::run_blocking(|| session.stop_processes_now());
+        }
         self.forget_session(id);
+        // Once more, in case a command started between the first stop and the session leaving.
+        if let Some(session) = &handle {
+            super::archive::run_blocking(|| session.stop_processes_now());
+        }
         // A browser profile of its own goes with it.
         self.forget_browser(id, true);
         // A pull request it had turned auto-merge on for is not watched any more: off.
@@ -773,8 +793,9 @@ impl DaemonState {
         if let Some(session) = removed {
             session.stop_processes();
         }
-        // So do its terminals.
+        // So do its terminals, and its file handles (before anything is removed).
         self.end_session_terminals(id);
+        self.end_session_files(id);
         self.placements
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -953,11 +974,9 @@ impl DaemonState {
             service.reconfigure(program, headless);
             return service;
         }
-        let service = BrowserService::new(BrowserConfig::new(
-            program,
-            self.paths.browser_profile_dir(),
-            headless,
-        ));
+        let mut config = BrowserConfig::new(program, self.paths.browser_profile_dir(), headless);
+        config.preview = self.preview_ports.clone();
+        let service = BrowserService::new(config);
         let mut slot = self
             .browser_service
             .lock()

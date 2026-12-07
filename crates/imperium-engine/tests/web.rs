@@ -211,6 +211,8 @@ async fn browser_actions_are_mirrored_as_screenshots() {
         eprintln!("no browser found; skipping");
         return;
     };
+    // The fixtures are served from loopback, which the browser's proxy otherwise refuses.
+    imperium_web::browser::allow_loopback_for_tests();
     let site = serve(Router::new().route(
         "/",
         get(|| async {
@@ -356,6 +358,8 @@ async fn agents_use_tabs_and_save_downloads_after_approval() {
         eprintln!("no browser found; skipping");
         return;
     };
+    // The fixtures are served from loopback, which the browser's proxy otherwise refuses.
+    imperium_web::browser::allow_loopback_for_tests();
     let site = serve(
         Router::new()
             .route(
