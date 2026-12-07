@@ -32,7 +32,8 @@ pub fn sanitise(text: &str) -> String {
         .replace("](", "] (")
         .replace("][", "] [")
         .replace("]:", "] :");
-    // An autolink: `<` followed by a URI scheme and a colon.
+    // An autolink: `<` followed by a URI scheme (two to 32 characters, as CommonMark has it) and
+    // a colon. A one-letter generic such as `<P: Pattern>` is not one and stays as it is.
     let chars: Vec<char> = out.chars().collect();
     let mut fixed = String::with_capacity(out.len() + 4);
     for (i, c) in chars.iter().enumerate() {
@@ -48,7 +49,10 @@ pub fn sanitise(text: &str) -> String {
 fn starts_scheme(rest: &[char]) -> bool {
     for (n, c) in rest.iter().enumerate() {
         if *c == ':' {
-            return n > 0;
+            return (2..=32).contains(&n);
+        }
+        if n > 32 {
+            return false;
         }
         let ok = if n == 0 {
             c.is_ascii_alphabetic()

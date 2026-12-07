@@ -34,9 +34,50 @@ fn page_path(member: &str) -> Option<&str> {
     None
 }
 
+/// True for the archive's own copyright and licence pages, which are outside the API folders.
+fn licence_member(member: &str) -> bool {
+    let file = member.rsplit('/').next().unwrap_or(member);
+    matches!(file, "copyright.txt" | "license.txt") && page_path(member).is_none()
+}
+
 /// True for the members this builder reads.
 pub fn wants(member: &str) -> bool {
-    member.ends_with(".txt") && page_path(member).is_some()
+    (member.ends_with(".txt") && page_path(member).is_some()) || licence_member(member)
+}
+
+fn licence_page<'a>(members: &'a Members, file: &str) -> Result<&'a str> {
+    let (path, bytes) = members
+        .iter()
+        .find(|(path, _)| licence_member(path) && path.rsplit('/').next() == Some(file))
+        .ok_or_else(|| Error::new(format!("the archive has no {file}")))?;
+    std::str::from_utf8(bytes).map_err(|_| Error::new(format!("{path} is not UTF-8 text")))
+}
+
+/// Whether `text` holds a four-digit year (19xx or 20xx).
+fn has_year(text: &str) -> bool {
+    text.as_bytes()
+        .windows(4)
+        .any(|w| (w.starts_with(b"19") || w.starts_with(b"20")) && w.iter().all(u8::is_ascii_digit))
+}
+
+/// The licence text of the pack: the documentation's copyright page (the PSF copyright, with its
+/// years) and its licence page (the PSF licence), both from the archive. An archive without
+/// them stops the build.
+pub fn licence(members: &Members) -> Result<String> {
+    let copyright = licence_page(members, "copyright.txt")?;
+    crate::artifact::require_marks(copyright, "copyright.txt", &["Python Software Foundation"])?;
+    if !has_year(copyright) {
+        return Err(Error::new(
+            "copyright.txt does not hold a copyright year; the pack is not built without it",
+        ));
+    }
+    let licence = licence_page(members, "license.txt")?;
+    crate::artifact::require_marks(licence, "license.txt", &["PSF LICENSE AGREEMENT"])?;
+    Ok(format!(
+        "{}\n\n{}\n",
+        copyright.trim_end(),
+        licence.trim_end()
+    ))
 }
 
 /// `https://docs.python.org/3.14/` for version `3.14.10`.

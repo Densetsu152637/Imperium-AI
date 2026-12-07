@@ -5,7 +5,7 @@ import { test } from "node:test";
 
 import type { ModelRow } from "@imperium/protocol";
 
-import type { ModelCall, SessionState, TaskState } from "../src/sessions/sessions.ts";
+import type { ModelCall, SessionState, TaskState } from "@imperium/client";
 import {
   LINGER_MS,
   formatSpeed,

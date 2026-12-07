@@ -92,9 +92,37 @@ fn page_folders(member: &str) -> Option<Vec<&str>> {
     Some(below.to_vec())
 }
 
-/// True for the members this builder reads.
+/// True for the repository's own `LICENSE.md` at the top of the archive (`<root>/LICENSE.md`).
+fn licence_member(member: &str) -> bool {
+    let parts: Vec<&str> = member.split('/').collect();
+    parts.len() == 2 && parts[1] == "LICENSE.md"
+}
+
+/// True for the members this builder reads: the reference pages and the licence file.
 pub fn wants(member: &str) -> bool {
-    page_folders(member).is_some()
+    page_folders(member).is_some() || licence_member(member)
+}
+
+/// The licence text of the pack: the content repository's `LICENSE.md`, which holds the text of
+/// the share-alike licence of the prose and the terms of the code examples. An archive without
+/// it stops the build.
+pub fn licence(members: &Members) -> Result<String> {
+    let (path, bytes) = members
+        .iter()
+        .find(|(path, _)| licence_member(path))
+        .ok_or_else(|| Error::new("the archive has no LICENSE.md at its top"))?;
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| Error::new(format!("{path} is not UTF-8 text")))?;
+    crate::artifact::require_marks(
+        text,
+        "LICENSE.md",
+        &["Creative Commons", "Attribution-ShareAlike"],
+    )?;
+    Ok(format!(
+        "{}
+",
+        text.trim_end()
+    ))
 }
 
 /// Front matter fields of a page and the Markdown after it.
@@ -377,7 +405,7 @@ pub fn entries(members: &Members) -> Result<Vec<NewEntry>> {
     let mut out = Vec::new();
     let mut ordinals: BTreeMap<String, i64> = BTreeMap::new();
     for (member, bytes) in members {
-        if !wants(member) {
+        if page_folders(member).is_none() {
             continue;
         }
         let text = std::str::from_utf8(bytes)

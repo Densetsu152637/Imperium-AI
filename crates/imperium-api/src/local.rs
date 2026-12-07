@@ -335,6 +335,13 @@ pub trait LocalModels: Send + Sync + fmt::Debug {
     fn tokens_per_s(&self, _model: &str) -> Option<f64> {
         None
     }
+    /// How long, in seconds, loading `model` would take now: its last measured load, else an
+    /// estimate from its size; `0` when it is already loaded, unknown, or the runtime cannot
+    /// tell. Routing weighs it in the cost score (`routing.cost_score`) and against a task's
+    /// deadline.
+    fn load_s(&self, _model: &str) -> u32 {
+        0
+    }
     /// How long, in seconds, a call for `model` made now is expected to wait for a slot behind
     /// the calls already running and queued, not counting loading it; `0` when a slot is free,
     /// the model is not loaded, or the runtime cannot tell. An estimate from recent call times,

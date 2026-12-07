@@ -8,14 +8,21 @@
 use std::io::Write;
 
 use imperium_lookup_packs::artifact::{self, Members};
-use imperium_lookup_packs::lock::{Lock, PackEntry};
+use imperium_lookup_packs::lock::{Lock, PackEntry, Upstream};
 use imperium_lookup_packs::{build, changes, mdn, probe, wiktionary};
 use tempfile::TempDir;
 
 const COMMIT: &str = "0123456789abcdef";
 
 /// A lock entry for a fixture pack. `extra` is added to the pack's own keys.
-fn entry_text(name: &str, kind: &str, upstream: &str, sha256: &str, extra: &str) -> String {
+fn entry_text(
+    name: &str,
+    kind: &str,
+    upstream: &str,
+    sha256: &str,
+    size: u64,
+    extra: &str,
+) -> String {
     format!(
         r#"schema = 1
 
@@ -35,7 +42,7 @@ built_at = "2026-01-01T00:00:00Z"
 name = "{upstream}"
 url = "https://example.invalid/{upstream}"
 sha256 = "{sha256}"
-size = 1
+size = {size}
 
 [pack.release]
 state = "pending"
@@ -43,12 +50,13 @@ state = "pending"
     )
 }
 
-fn entry(name: &str, kind: &str, upstream: &str, sha256: &str) -> PackEntry {
+fn entry(name: &str, kind: &str, upstream: &str, sha256: &str, size: u64) -> PackEntry {
     let text = entry_text(
         name,
         kind,
         upstream,
         sha256,
+        size,
         "share_alike = true\nlicence_cleared = true",
     );
     Lock::parse(&text).expect("the fixture entry is valid").pack[0].clone()
@@ -77,14 +85,18 @@ fn gzip(bytes: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
-/// Writes `bytes` as `name` in a new folder and returns the folder and the file's SHA-256.
-fn stage(name: &str, bytes: &[u8]) -> (TempDir, String) {
+/// Writes `bytes` as `name` in a new folder and returns the folder and the file's pin.
+fn stage(name: &str, bytes: &[u8]) -> (TempDir, String, u64) {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join(name);
     std::fs::write(&path, bytes).unwrap();
-    let sha256 = artifact::pin(&path).unwrap().0;
-    (dir, sha256)
+    let (sha256, size) = artifact::pin(&path).unwrap();
+    (dir, sha256, size)
 }
+
+/// The fixture licence text: it carries the marks the builders require of a share-alike licence.
+const SHARE_ALIKE_LICENCE: &str =
+    "Creative Commons Attribution-ShareAlike (fixture licence text)\n";
 
 // ------------------------------------------------------------------------------- Wiktionary
 
@@ -184,9 +196,24 @@ fn wiktionary_input_that_is_not_json_lines_is_refused_with_its_line_number() {
     assert!(error.to_string().contains("not UTF-8"), "{error}");
 }
 
+/// Writes the licence text next to the staged extraction and pins it as a second upstream.
+fn add_wiktionary_licence(input: &TempDir, entry: &mut PackEntry, text: &str) {
+    let name = "legalcode.txt";
+    let path = input.path().join(name);
+    std::fs::write(&path, text).unwrap();
+    let (sha256, size) = artifact::pin(&path).unwrap();
+    entry.upstream.push(Upstream {
+        name: name.to_owned(),
+        url: format!("https://example.invalid/{name}"),
+        sha256,
+        size,
+    });
+}
+
 fn build_wiktionary(name: &str, bytes: &[u8]) -> (TempDir, TempDir, PackEntry) {
-    let (input, sha256) = stage(name, bytes);
-    let entry = entry("wiktionary-en", "dictionary", name, &sha256);
+    let (input, sha256, size) = stage(name, bytes);
+    let mut entry = entry("wiktionary-en", "dictionary", name, &sha256, size);
+    add_wiktionary_licence(&input, &mut entry, SHARE_ALIKE_LICENCE);
     let out = TempDir::new().unwrap();
     (input, out, entry)
 }
@@ -309,6 +336,10 @@ fn mdn_files() -> Vec<(String, Vec<u8>)> {
             page(&[("title", "Learn"), ("slug", "Web/Learn")], "x\n"),
         ),
         (format!("{root}/api/readme.txt"), b"not a page".to_vec()),
+        (
+            "content-0123abc/LICENSE.md".to_owned(),
+            SHARE_ALIKE_LICENCE.as_bytes().to_vec(),
+        ),
     ]
 }
 
@@ -327,9 +358,12 @@ fn mdn_reads_only_english_reference_pages_of_the_web_platform() {
     let kept: Vec<&str> = files
         .iter()
         .map(|(p, _)| p.as_str())
-        .filter(|p| mdn::wants(p))
+        .filter(|p| mdn::wants(p) && !p.ends_with("/LICENSE.md"))
         .collect();
     assert_eq!(kept.len(), 4, "{kept:?}");
+    // The repository's own licence file at the top of the archive is read too, for the notice.
+    assert!(mdn::wants("content-0123abc/LICENSE.md"));
+    assert!(!mdn::wants("content-0123abc/files/LICENSE.md"));
     assert!(kept.iter().all(|p| p.contains("/files/en-us/web/")));
     assert!(
         kept.iter()
@@ -405,8 +439,8 @@ fn an_mdn_page_without_a_title_or_front_matter_stops_the_build() {
 
 fn build_mdn() -> (TempDir, TempDir, PackEntry) {
     let name = "mdn-content.tar.gz";
-    let (input, sha256) = stage(name, &tar_gz(&mdn_files()));
-    let entry = entry("mdn", "api", name, &sha256);
+    let (input, sha256, size) = stage(name, &tar_gz(&mdn_files()));
+    let entry = entry("mdn", "api", name, &sha256, size);
     (input, TempDir::new().unwrap(), entry)
 }
 
@@ -466,15 +500,16 @@ fn a_share_alike_pack_is_built_only_from_a_cleared_share_alike_entry() {
     let (input, out, entry) = build_mdn();
     let name = entry.upstream[0].name.clone();
     let sha256 = entry.upstream[0].sha256.clone();
+    let size = entry.upstream[0].size;
 
     // Not cleared: the lock refuses the entry itself.
-    let text = entry_text("mdn", "api", &name, &sha256, "share_alike = true");
+    let text = entry_text("mdn", "api", &name, &sha256, size, "share_alike = true");
     let error = Lock::parse(&text).unwrap_err();
     assert!(error.to_string().contains("licence_cleared"), "{error}");
 
     // Cleared but not marked share-alike: the builder refuses to publish CC BY-SA text as if it
     // were not.
-    let text = entry_text("mdn", "api", &name, &sha256, "share_alike = false");
+    let text = entry_text("mdn", "api", &name, &sha256, size, "share_alike = false");
     let mut loose = Lock::parse(&text).unwrap().pack[0].clone();
     loose.licence_cleared = true;
     let error = build(&loose, input.path(), out.path(), COMMIT).unwrap_err();
@@ -484,8 +519,14 @@ fn a_share_alike_pack_is_built_only_from_a_cleared_share_alike_entry() {
 
 #[test]
 fn a_wiktionary_upstream_that_is_not_json_lines_is_refused() {
-    let (input, sha256) = stage("extract.tar.gz", &tar_gz(&[]));
-    let entry = entry("wiktionary-en", "dictionary", "extract.tar.gz", &sha256);
+    let (input, sha256, size) = stage("extract.tar.gz", &tar_gz(&[]));
+    let entry = entry(
+        "wiktionary-en",
+        "dictionary",
+        "extract.tar.gz",
+        &sha256,
+        size,
+    );
     let out = TempDir::new().unwrap();
     let error = build(&entry, input.path(), out.path(), COMMIT).unwrap_err();
     assert!(error.to_string().contains(".jsonl"), "{error}");
@@ -496,4 +537,61 @@ fn the_notice_statements_name_what_is_dropped_and_other_packs_have_none() {
     assert!(changes("wiktionary-en").unwrap().contains("translations"));
     assert!(changes("mdn").unwrap().contains("browser compatibility"));
     assert!(changes("wordnet").is_none());
+}
+
+#[test]
+fn each_share_alike_pack_ships_its_licence_from_a_pinned_upstream() {
+    let (input, out, entry) = build_wiktionary("extract.jsonl", wiktionary_lines().as_bytes());
+    let built = build(&entry, input.path(), out.path(), COMMIT).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&built.licence_path).unwrap(),
+        SHARE_ALIKE_LICENCE
+    );
+
+    let (input, out, entry) = build_mdn();
+    let built = build(&entry, input.path(), out.path(), COMMIT).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&built.licence_path).unwrap(),
+        SHARE_ALIKE_LICENCE
+    );
+}
+
+#[test]
+fn a_share_alike_pack_without_its_licence_builds_nothing() {
+    // Wiktionary: no licence upstream at all.
+    let text = wiktionary_lines();
+    let (input, sha256, size) = stage("extract.jsonl", text.as_bytes());
+    let mut bare = entry(
+        "wiktionary-en",
+        "dictionary",
+        "extract.jsonl",
+        &sha256,
+        size,
+    );
+    let out = TempDir::new().unwrap();
+    let error = build(&bare, input.path(), out.path(), COMMIT).unwrap_err();
+    assert!(error.to_string().contains("licence"), "{error}");
+    assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
+
+    // Wiktionary: a licence file that is not the share-alike licence.
+    add_wiktionary_licence(&input, &mut bare, "Some other licence\n");
+    let error = build(&bare, input.path(), out.path(), COMMIT).unwrap_err();
+    assert!(
+        error.to_string().contains("expected licence text"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
+
+    // MDN: an archive without LICENSE.md.
+    let files: Vec<(String, Vec<u8>)> = mdn_files()
+        .into_iter()
+        .filter(|(path, _)| !path.ends_with("LICENSE.md"))
+        .collect();
+    let name = "mdn-content.tar.gz";
+    let (input, sha256, size) = stage(name, &tar_gz(&files));
+    let entry = entry("mdn", "api", name, &sha256, size);
+    let out = TempDir::new().unwrap();
+    let error = build(&entry, input.path(), out.path(), COMMIT).unwrap_err();
+    assert!(error.to_string().contains("LICENSE.md"), "{error}");
+    assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
 }

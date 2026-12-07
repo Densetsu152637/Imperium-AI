@@ -45,6 +45,10 @@ pub struct Built {
     pub bytes: u64,
     /// Entry rows.
     pub rows: u64,
+    /// The licence file written next to `pack.db`.
+    pub licence_path: PathBuf,
+    /// SHA-256 of the licence file, lower-case hex.
+    pub licence_sha256: String,
 }
 
 /// Writes `entries` as a pack into `dir` (`pack.db` and `manifest.json`).
@@ -68,7 +72,23 @@ pub fn write_pack(manifest: Manifest, entries: &[NewEntry], dir: &Path) -> Resul
         sha256,
         bytes,
         rows: u64::try_from(entries.len()).unwrap_or(u64::MAX),
+        licence_path: PathBuf::new(),
+        licence_sha256: String::new(),
     })
+}
+
+/// The licence text a pack ships, taken from the upstream archive. An archive that does not hold
+/// the text stops the build: a licence is never written from memory.
+fn licence_text(pack: &str, members: &Members) -> Result<String> {
+    match pack {
+        "wordnet" => wordnet::licence(members),
+        "rust-std" => rust_std::licence(members),
+        "python-docs" => python_docs::licence(members),
+        "mdn" => mdn::licence(members),
+        other => Err(Error::new(format!(
+            "there is no builder for the pack {other:?}"
+        ))),
+    }
 }
 
 /// Builds one pack from the upstream artifacts in `input_dir` (file names as the lock lists
@@ -107,23 +127,29 @@ pub fn build(
         artifact::verify(
             &input_dir.join(&upstream.name),
             &upstream.sha256,
+            upstream.size,
             &upstream.name,
         )?;
     }
-    let entries = if entry.name == "wiktionary-en" {
+    // The licence is read before anything is written, so a missing text leaves no pack behind.
+    let (entries, licence) = if entry.name == "wiktionary-en" {
         let mut entries = Vec::new();
+        let mut licences = Vec::new();
         for upstream in &entry.upstream {
-            if !wiktionary::wants_file(&upstream.name) {
+            let path = input_dir.join(&upstream.name);
+            if wiktionary::wants_file(&upstream.name) {
+                entries.extend(wiktionary::entries_from_file(&path)?);
+            } else if wiktionary::licence_file(&upstream.name) {
+                licences.push((upstream.name.clone(), std::fs::read(&path)?));
+            } else {
                 return Err(Error::new(format!(
-                    "upstream {} is not a .jsonl or .jsonl.gz file",
+                    "upstream {} is not a .jsonl, .jsonl.gz or licence .txt file",
                     upstream.name
                 )));
             }
-            entries.extend(wiktionary::entries_from_file(
-                &input_dir.join(&upstream.name),
-            )?);
         }
-        entries
+        let licence = wiktionary::licence(&licences)?;
+        (entries, licence)
     } else {
         let mut members = Members::new();
         for upstream in &entry.upstream {
@@ -132,18 +158,21 @@ pub fn build(
                 &wanted,
             )?);
         }
-        match entry.name.as_str() {
+        let entries = match entry.name.as_str() {
             "wordnet" => wordnet::entries(&members)?,
             "rust-std" => rust_std::entries(&members)?,
             "mdn" => mdn::entries(&members)?,
             _ => python_docs::entries(&members, &entry.version)?,
-        }
+        };
+        (entries, licence_text(&entry.name, &members)?)
     };
-    write_pack(
-        manifest,
-        &entries,
-        &out_root.join(&entry.name).join(&entry.version),
-    )
+    let dir = out_root.join(&entry.name).join(&entry.version);
+    let mut built = write_pack(manifest, &entries, &dir)?;
+    let licence_path = dir.join(&entry.licence_file);
+    std::fs::write(&licence_path, licence.as_bytes())?;
+    built.licence_sha256 = imperium_lookup::hash::sha256_file(&licence_path)?;
+    built.licence_path = licence_path;
+    Ok(built)
 }
 
 /// The statement of what a share-alike pack changes from its upstream text, which its notice

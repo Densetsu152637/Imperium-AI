@@ -4,6 +4,10 @@
 # and size) and the published pack file (`release`). `lookup-packs check-lock` validates this file;
 # `lookup-packs build` refuses an upstream artifact whose hash differs from its pin.
 #
+# `licence_file` is the licence text a build writes next to `pack.db`, taken from the upstream
+# archive (a build fails when the archive does not hold it); `release.licence_sha256` pins it once
+# the pack is published.
+#
 # `release.state = "pending"` means the pack has not been built and published yet: its `url`,
 # `size`, `sha256` and `redirect_hosts` are filled when it is, and an installer treats a pending
 # entry as not installable. A share-alike pack is listed only with `licence_cleared = true`.
@@ -21,6 +25,7 @@ licence = "LicenseRef-WordNet-3.1"
 licence_url = "https://wordnet.princeton.edu/license-and-commercial-use"
 attribution = "WordNet 3.1 Copyright 2011 by Princeton University. All rights reserved. Used under the WordNet licence; this pack is an adaptation (re-indexed, with generated word forms)."
 share_alike = false
+licence_file = "LICENSE"
 upstream_note = "https://wordnet.princeton.edu/ WordNet 3.1 database files, wn3.1.dict.tar.gz"
 built_at = "2026-12-06T00:00:00Z"
 
@@ -42,6 +47,7 @@ licence = "MIT OR Apache-2.0"
 licence_url = "https://www.rust-lang.org/policies/licenses"
 attribution = "Rust standard library documentation, (c) The Rust Project Developers, MIT OR Apache-2.0, https://www.rust-lang.org/policies/licenses"
 share_alike = false
+licence_file = "LICENSE"
 upstream_note = "https://static.rust-lang.org/dist/2026-11-25/ rust-docs-json-nightly-x86_64-unknown-linux-gnu (rustdoc JSON format 61, rustc 1.102.0-nightly 739adecd4 2026-11-24)"
 built_at = "2026-12-06T00:00:00Z"
 
@@ -63,6 +69,7 @@ licence = "Python-2.0"
 licence_url = "https://docs.python.org/3/license.html"
 attribution = "Python documentation, (c) Python Software Foundation, Python-2.0, https://docs.python.org/3/license.html"
 share_alike = false
+licence_file = "LICENSE"
 upstream_note = "https://www.python.org/ftp/python/doc/3.14.10/ python-3.14.10-docs-text.zip"
 built_at = "2026-12-06T00:00:00Z"
 

@@ -286,10 +286,131 @@ fn stopped(s: GateStop) -> Str {
 }
 
 /// Tools whose calls change files and whose own arguments give the change (Imperium's `edit_file`
-/// and `write_file` schemas). Ratio v0.6.0 has no engine read of a turn's changes, so the final-diff
-/// gate covers these direct edits only. Other calls that can change files are named in the open
-/// risks as not reviewed (`changes_unseen`).
+/// and `write_file` schemas): their changes enter the final-diff gate as diffs. The files that
+/// commands, subagents and MCP tools changed come from the host's `turn.changes` (below), which
+/// lists them without a diff. Consul reads no file, so they are named in the open risks as not
+/// reviewed, as are the calls themselves (`changes_unseen`).
 pub const EDIT_TOOLS = ["edit_file", "write_file"]
+
+/// The host tool that answers with the turn's full change set: the session checkpoint's comparison
+/// of the files before the turn with the files now, so it holds the edits of commands, subagents
+/// and MCP tools too. Called through `tools.call_tool`.
+pub const CHANGES_TOOL = "turn.changes"
+
+/// The most changed files one risk line names; the line says how many more there are.
+pub const MAX_LISTED = 20
+
+/// How the host says a file changed, and who changed it: closed sets, decoded as enums, so what
+/// the gate branches on is never workspace text.
+pub enum ChangeStatus { added, modified, deleted }
+pub enum ChangeSource { edit, subagent, command, mcp, unknown }
+
+/// One entry of the host's change list. The host's record is closed, so every field it sends is
+/// named here (`before` and `after` are git blob ids; `possible` is sent for an unknown source).
+type WireChange = { path: Str, status: ChangeStatus, before: Str?, after: Str?, source: ChangeSource, large?: Bool, possible?: [Str] }
+
+/// A file the turn changed, as the host lists it. The path comes from the workspace: untrusted
+/// data. `large` marks a new file the host did not hash.
+pub type FileChange = { path: Untrusted<Str>, status: ChangeStatus, source: ChangeSource, large: Bool }
+
+/// The turn's change set. `complete` is false when the host left files out of the list (too many,
+/// or the scan stopped early) or watches no file in some folder (outside git).
+pub type ChangeSet = { files: [FileChange], complete: Bool }
+
+fn file_of(w: Untrusted<WireChange>) -> FileChange {
+  { path: w.path, status: w.status, source: w.source, large: w.large.unwrap_or(false) }
+}
+
+fn decode_changes(j: Json) -> ChangeSet? {
+  if let listed = json.get(j, "/changes") {
+    if let Ok { value } = result(|| json.decode::<[WireChange]>(listed)) {
+      // A report that does not say it is whole is not taken as whole.
+      let all_listed = json.get(j, "/truncated") == json.parse("false")
+      let all_watched = json.get(j, "/unwatched_folders") == json.parse("0")
+      let whole = all_listed and all_watched
+      return { files: [file_of(w) for w in value], complete: whole }
+    }
+  }
+  none
+}
+
+/// The host's `turn.changes` answer, read: none when it does not parse as a change list.
+pub fn parse_changes(raw: Untrusted<Str>) -> ChangeSet? {
+  if let Ok { value } = result(|| json.parse(raw)) {
+    return decode_changes(value)
+  }
+  none
+}
+
+/// The turn's change set from the host, or none when the host has none (no such tool, or it
+/// refused or failed): the gate then names the calls whose changes it cannot see.
+@allow(model_guard)
+fn read_changes() -> ChangeSet? {
+  if tools.has(CHANGES_TOOL) {
+    if let Ok { value } = result(|| tools.call_tool(CHANGES_TOOL, json.parse(r"{}"))) {
+      if let set = parse_changes(value.text) {
+        return set
+      }
+    }
+    log.warn("the host's change list could not be read; the final-diff gate reviews direct edits only")
+  }
+  none
+}
+
+/// The changed files whose content no review reads. Consul reads no file, so a file the root's
+/// edit tools did not write is listed by name only: an open risk, never reviewed. A file the
+/// host calls an edit is left to its diff, unless a command, subagent or MCP tool ran this turn
+/// (`others_ran`): the host names the root's edit tools as the source even when such a call wrote
+/// the file afterwards, so then every file is listed.
+pub fn pending_files(set: ChangeSet?, others_ran: Bool) -> [FileChange] {
+  if let s = set {
+    [f for f in s.files if others_ran or not (f.source is edit)]
+  } else {
+    []
+  }
+}
+
+fn status_name(s: ChangeStatus) -> Str {
+  match s {
+    added => "added",
+    modified => "modified",
+    deleted => "deleted",
+  }
+}
+
+fn source_name(s: ChangeSource) -> Str {
+  match s {
+    edit => "edit",
+    subagent => "subagent",
+    command => "command",
+    mcp => "mcp",
+    unknown => "unknown",
+  }
+}
+
+/// One file as a risk line names it: its path as a quoted JSON string (so a path with a newline or
+/// control character stays on one line and cannot pass as text), cut at 120 characters, then what
+/// happened to it and who did it.
+fn file_name(f: FileChange) -> Untrusted<Str> {
+  let quoted = json.stringify(text.truncate(f.path, 120))
+  let size = if f.large { ", too large to hash" } else { "" }
+  let what = status_name(f.status)
+  let who = source_name(f.source)
+  "{quoted} ({what} by {who}{size})"
+}
+
+/// The open risk the listed files make: named, never reviewed. At most MAX_LISTED are named.
+pub fn file_risks(files: [FileChange]) -> [Untrusted<Str>] {
+  if list.is_empty(files) {
+    []
+  } else {
+    let names = text.join([file_name(f) for f in list.take(files, MAX_LISTED)], ", ")
+    let more = list.len(files) - MAX_LISTED
+    let tail = if more > 0 { " and {more} more" } else { "" }
+    let count = list.len(files)
+    ["{count} files changed by commands, subagents or tools were listed by name only, and their content was not reviewed: {names}{tail}."]
+  }
+}
 
 /// Commands that can change files; with the brief tools and every MCP tool, their changes are not
 /// in the diff.
@@ -411,6 +532,24 @@ pub fn risk_lines(plan: Gate, changes: Gate, pending: Int, cut: Bool, unseen: [U
   lines
 }
 
+/// `risk_lines` with the host's change set known. The calls that can change files unseen stay
+/// named, since no review reads what they wrote. The files the host lists for them are named too,
+/// as not reviewed (Consul reads no file), and a generic risk says the list may be missing files
+/// the agent could not read. A list that is not whole is a risk of its own.
+pub fn all_risks(plan: Gate, changes: Gate, pending: Int, cut: Bool, unseen: [Untrusted<Str>], set: ChangeSet?) -> [Untrusted<Str>] {
+  let others_ran = not list.is_empty(unseen)
+  var lines = risk_lines(plan, changes, pending, cut, unseen)
+  lines = list.concat(lines, file_risks(pending_files(set, others_ran)))
+  if others_ran {
+    lines = list.push(lines, "Files changed outside what the agent can read may not be in any list of changed files.")
+  }
+  let partial = if let s = set { not s.complete } else { false }
+  if partial {
+    lines = list.push(lines, "The host's list of changed files was incomplete (too many files, or a folder outside git), so some changes were not named.")
+  }
+  lines
+}
+
 fn gate_risks(g: Gate, what: Str) -> [Untrusted<Str>] {
   var lines: [Untrusted<Str>] = []
   for f in open_findings(g) {
@@ -436,9 +575,10 @@ pub fn with_risks(reply: Untrusted<Str>, risks: [Untrusted<Str>]) -> Untrusted<S
   }
 }
 
-/// The final-diff gate reviews when the turn made changes it has not yet reviewed.
-pub fn diff_review_due(g: Gate, edits: Int, reviewed: Int) -> Bool {
-  edits > reviewed and gate_holds(g)
+/// The final-diff gate reviews when the turn made changes it has not yet reviewed (`pending`: the edits no
+/// review has read).
+pub fn diff_review_due(g: Gate, pending: Int) -> Bool {
+  pending > 0 and gate_holds(g)
 }
 
 /// The final-diff gate sends the turn back to the model when its review found acceptance-changing
@@ -454,10 +594,10 @@ pub enum Finish { review, spent, notify, done }
 
 /// The end-of-turn decision, asked again after each `review` and `spent` until it gives `notify`
 /// or `done`.
-pub fn finish(changes: Gate, edits: Int, reviewed: Int, risks: [Untrusted<Str>], told: Bool) -> Finish {
-  if diff_review_due(changes, edits, reviewed) {
+pub fn finish(changes: Gate, pending: Int, risks: [Untrusted<Str>], told: Bool) -> Finish {
+  if diff_review_due(changes, pending) {
     Finish.review
-  } else if exhausted(changes) and edits > reviewed {
+  } else if exhausted(changes) and pending > 0 {
     Finish.spent
   } else if not told and not list.is_empty(risks) {
     Finish.notify
@@ -514,12 +654,16 @@ pub harness turn(turn: Turn) -> Reply
   var reviewed_edits = 0
   var whole = 0
   var unseen: [Untrusted<Str>] = []
+  // The files commands, subagents and MCP tools changed, from the host's change list (`turn.changes`):
+  // the latest list read, and the versions of its files that a review has read.
+  var change_set: ChangeSet? = none
   var risks_told = false
 
   loop {
     if steps >= max_steps {
       // No model call is left for the open-risk notice, so the reply lists them itself.
-      let risks = risk_lines(gate, diff_gate, list.len(edits) - reviewed_edits, whole < reviewed_edits, unseen)
+      change_set = read_changes()
+      let risks = all_risks(gate, diff_gate, list.len(edits) - reviewed_edits, whole < reviewed_edits, unseen, change_set)
       break { text: with_risks("Stopped at the step limit.", risks), status: ReplyStatus.step_limit }
     }
     let reply = model.chat(conv)
@@ -535,8 +679,11 @@ pub harness turn(turn: Turn) -> Reply
       // are open risks: one notice before the last model call, and the harness's own list appended
       // to the reply, so they are never dropped silently.
       let again = loop {
-        let risks = risk_lines(gate, diff_gate, list.len(edits) - reviewed_edits, whole < reviewed_edits, unseen)
-        match finish(diff_gate, list.len(edits), reviewed_edits, risks, risks_told) {
+        change_set = read_changes()
+        let listed = pending_files(change_set, not list.is_empty(unseen))
+        let pending = list.len(edits) - reviewed_edits
+        let risks = all_risks(gate, diff_gate, pending, whole < reviewed_edits, unseen, change_set)
+        match finish(diff_gate, pending, risks, risks_told) {
           review => {
             reviewed_edits = list.len(edits)
             whole = whole_upto(edits, whole)
@@ -556,7 +703,7 @@ pub harness turn(turn: Turn) -> Reply
             if gate.open {
               eval.metric("emperor_plan_open_findings", 1.0)
             }
-            if diff_gate.open or whole < reviewed_edits or list.len(edits) > reviewed_edits or not list.is_empty(unseen) {
+            if diff_gate.open or whole < reviewed_edits or pending > 0 or not list.is_empty(unseen) or not list.is_empty(listed) {
               eval.metric("emperor_diff_open_findings", 1.0)
             }
             context.notice(conv, OPEN_RISKS, data: text.join(risks, "\n"))
@@ -568,7 +715,7 @@ pub harness turn(turn: Turn) -> Reply
       if again {
         continue
       }
-      break { text: with_risks(reply.text, risk_lines(gate, diff_gate, list.len(edits) - reviewed_edits, whole < reviewed_edits, unseen)), status: ReplyStatus.done }
+      break { text: with_risks(reply.text, all_risks(gate, diff_gate, list.len(edits) - reviewed_edits, whole < reviewed_edits, unseen, change_set)), status: ReplyStatus.done }
     }
 
     // Plan-gate rule 1-2: when the reply's update_plan changes the plan's shape (not only a step's

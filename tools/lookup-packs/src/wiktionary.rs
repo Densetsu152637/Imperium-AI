@@ -49,6 +49,32 @@ pub fn wants_file(name: &str) -> bool {
     name.ends_with(".jsonl") || name.ends_with(".jsonl.gz")
 }
 
+/// True for the upstream file that carries the pack's licence text: the extraction holds none,
+/// so the lock pins the licence's own plain-text legal code (a `.txt` file) next to it.
+pub fn licence_file(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".txt")
+}
+
+/// The licence text of the pack, from the one pinned licence file among its upstream artifacts
+/// (`(name, bytes)`). No licence file, more than one, or one that is not the share-alike
+/// licence stops the build: a licence is never written from memory.
+pub fn licence(files: &[(String, Vec<u8>)]) -> Result<String> {
+    let [(name, bytes)] = files else {
+        return Err(Error::new(format!(
+            "the wiktionary-en pack needs exactly one pinned licence .txt upstream, found {}",
+            files.len()
+        )));
+    };
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| Error::new(format!("{name} is not UTF-8 text")))?;
+    crate::artifact::require_marks(text, name, &["Creative Commons", "Attribution-ShareAlike"])?;
+    Ok(format!(
+        "{}
+",
+        text.trim_end()
+    ))
+}
+
 fn label(pos: &str) -> String {
     match pos {
         "adj" => "adjective",

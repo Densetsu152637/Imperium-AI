@@ -68,6 +68,69 @@ pub fn wants(member: &str) -> bool {
     )
 }
 
+/// The licence notice in the header of a data or index file: its leading lines start with a
+/// space and a line number, which are dropped.
+fn header_notice(text: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if !line.starts_with(' ') {
+            break;
+        }
+        // Only a leading run of digits followed by a space (or ending the line) is a line number.
+        let text = line.trim_start();
+        let rest = text.trim_start_matches(|c: char| c.is_ascii_digit());
+        let body = if rest.len() == text.len() {
+            text
+        } else if let Some(after) = rest.strip_prefix(' ') {
+            after
+        } else if rest.is_empty() {
+            rest
+        } else {
+            text
+        };
+        lines.push(body.trim_end().to_owned());
+    }
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+/// The licence text of the pack: the copyright notice and disclaimer that WordNet ships in the
+/// header of every data and index file. It is read from the archive; an archive whose headers
+/// lack it stops the build.
+pub fn licence(members: &Members) -> Result<String> {
+    let mut notice: Option<(String, String)> = None;
+    for pos in Pos::ALL {
+        for kind in ["data", "index"] {
+            let name = format!("{kind}.{}", pos.suffix());
+            let found = header_notice(member_text(members, &name)?);
+            crate::artifact::require_marks(
+                &found,
+                &format!("the header of {name}"),
+                &[
+                    "Princeton University",
+                    "Copyright",
+                    "Permission to use, copy, modify",
+                    "AS IS",
+                ],
+            )?;
+            match &notice {
+                None => notice = Some((name, found)),
+                Some((first, text)) if *text != found => {
+                    return Err(Error::new(format!(
+                        "the licence headers of {first} and {name} differ; the pack is not \
+                         built from an archive whose notices disagree"
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    let (_, notice) = notice.ok_or_else(|| Error::new("the archive has no WordNet data files"))?;
+    Ok(format!("{notice}\n"))
+}
+
 struct Synset {
     words: Vec<String>,
     /// `(part of speech, offset)` of each hypernym pointer.
@@ -89,7 +152,7 @@ fn clean_word(raw: &str) -> String {
 fn parse_data(text: &str, label: &str) -> Result<Table> {
     let mut table = Table::new();
     for (n, line) in text.lines().enumerate() {
-        // The licence header lines start with spaces.
+        // The licence header lines start with spaces (see `licence`).
         if line.starts_with(' ') || line.trim().is_empty() {
             continue;
         }
