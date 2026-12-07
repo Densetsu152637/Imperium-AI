@@ -229,7 +229,11 @@ impl Connection {
                 // is the user's unless it is named as one an agent may set, so a new key fails
                 // closed): refused with its own error code, for a client to tell it from a
                 // missing scope.
-                if imperium_policy::settings::user_only(&params.key) {
+                // The terminal settings were admitted above by their own user's-process gate,
+                // which makes the same may-grant check this one would repeat.
+                if imperium_policy::settings::user_only(&params.key)
+                    && !is_terminal_setting(&params.key)
+                {
                     self.user_only_setting_gate(&format!("change {}", params.key))?;
                 }
                 let key = params.key.clone();

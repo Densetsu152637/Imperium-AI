@@ -30,20 +30,6 @@ import type {
 
 import { ProjectIcon, projectName, type ProjectIcons } from "../environments/projectIcons";
 import { entryForEvent } from "../sessions/sessionSearch";
-import {
-  ROOT,
-  agentName,
-  breakdownUsed,
-  describeUse,
-  formatCost,
-  formatCount,
-  formatResumeTime,
-  formatTokens,
-  sessionTitle,
-  totals,
-  type Entry,
-  type SessionState,
-} from "../sessions/sessions";
 import { describeUsage, formatShare, indicator, modelSpec } from "../models/budgets";
 import { describeRule } from "../components/PermissionsEditor";
 import { Badge } from "../components/Badge";
@@ -57,11 +43,27 @@ import { ToolCall } from "../components/ToolCall";
 import { JumpToLatest } from "../components/JumpToLatest";
 import { ToolGroup } from "../components/ToolGroup";
 import { useFollowScroll } from "../sessions/useFollowScroll";
-import { groupToolRuns, itemForEntry } from "../sessions/toolCalls";
 import { WaitLine } from "../components/WaitLine";
-import { describeWait, type Residency } from "../sessions/waits";
 import { modelName, useModelNames } from "../models/modelNames";
-import type { DaemonClient } from "../daemon/client";
+import {
+  type DaemonClient,
+  ROOT,
+  agentName,
+  breakdownUsed,
+  describeUse,
+  formatCost,
+  formatCount,
+  formatResumeTime,
+  formatTokens,
+  sessionTitle,
+  totals,
+  type Entry,
+  type SessionState,
+  groupToolRuns,
+  itemForEntry,
+  describeWait,
+  type Residency,
+} from "@imperium/client";
 import { SentAttachments } from "../components/AttachmentChips";
 import { reasoningAvailable } from "../sessions/effort";
 import { Composer } from "./Composer";

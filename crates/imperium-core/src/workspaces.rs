@@ -83,10 +83,19 @@ pub(crate) fn remove_session_dir(
     let Some(dir) = session_dir(root, environment, session) else {
         return Ok(false);
     };
-    match fs::remove_dir_all(&dir) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
+    // Windows keeps a folder in use for a moment after the process that held it is gone.
+    let attempts = if cfg!(windows) { 10 } else { 1 };
+    let mut tried = 1;
+    loop {
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => return Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if tried >= attempts => return Err(error),
+            Err(_) => {
+                tried += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
     }
 }
 

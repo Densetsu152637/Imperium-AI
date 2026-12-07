@@ -151,6 +151,9 @@ pub struct SessionOptions {
     pub environment_id: Option<String>,
     /// Folders the session may use besides its working directory.
     pub folders: Vec<String>,
+    /// The file identities of a resumed session's folders, as its record kept them.
+    #[doc(hidden)]
+    pub root_ids: Vec<crate::files::RecordedRoot>,
     /// Start without a model when none was given and `models.default` is not set: messages
     /// wait until one is chosen. Otherwise a missing model fails the creation.
     pub may_wait_for_model: bool,
@@ -435,6 +438,9 @@ pub struct DaemonState {
     announcements: broadcast::Sender<Notification>,
     scheduler: OnceLock<Arc<Scheduler>>,
     approvals: Approvals,
+    /// The OS confirmation behind a mod's main-window trust: `None` is the operating system's
+    /// own (a debug build raises none); tests inject a stub.
+    trust_presence: RwLock<Option<Arc<dyn crate::app_identity::presence::PresenceProvider>>>,
     project_agents: ProjectAgents,
     /// Suggestions and sessions started on persistent agents' initiative.
     initiative: crate::initiative::InitiativeBook,
@@ -494,6 +500,10 @@ pub struct DaemonState {
     /// The one browser service: a process per profile, a context per session. Made when the
     /// first session asks for a browser; new browser settings reconfigure it (its browsers end).
     browser_service: Mutex<Option<Arc<BrowserService>>>,
+    /// The loopback ports each session's browser may reach: that session's running preview's
+    /// server, and no other session's. Shared by the browser service and every session's
+    /// preview tools, each of which takes its own session's set.
+    preview_ports: imperium_web::browser::SessionPorts,
     /// Test hook: make `session.compare` fail after creating this many branches (0: never).
     compare_fault: std::sync::atomic::AtomicUsize,
     /// Serialises moves of the environments' working folders.
@@ -502,6 +512,8 @@ pub struct DaemonState {
     workspaces_warning: Mutex<Option<String>>,
     /// The desktop app's terminals ([`crate::terminal`]).
     terminals: crate::terminal::TerminalService,
+    /// The file pane's roots and open directory handles ([`crate::files`]).
+    pub(crate) files: Arc<crate::files::FileService>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -589,6 +601,7 @@ impl DaemonState {
             announcements: broadcast::channel(256).0,
             scheduler: OnceLock::new(),
             approvals: Approvals::default(),
+            trust_presence: RwLock::new(None),
             project_agents: ProjectAgents::default(),
             initiative,
             pets: OnceLock::new(),
@@ -619,10 +632,12 @@ impl DaemonState {
             budget_day: Mutex::new(None),
             browsers: Mutex::new(HashMap::new()),
             browser_service: Mutex::new(None),
+            preview_ports: imperium_web::browser::SessionPorts::default(),
             compare_fault: std::sync::atomic::AtomicUsize::new(0),
             workspaces_lock: Mutex::new(()),
             workspaces_warning: Mutex::new(None),
             terminals: crate::terminal::TerminalService::default(),
+            files: Arc::default(),
         });
         state.apply_load_view();
         // A cap that stops a command is told to every client (`resource.limited`).
@@ -955,6 +970,28 @@ impl DaemonState {
 
     pub fn approvals(&self) -> &Approvals {
         &self.approvals
+    }
+
+    /// The injected presence provider for mod trust, if any.
+    pub(crate) fn trust_presence(
+        &self,
+    ) -> Option<Arc<dyn crate::app_identity::presence::PresenceProvider>> {
+        self.trust_presence
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replaces the presence provider of mod trust (tests).
+    #[cfg(test)]
+    pub(crate) fn set_trust_presence(
+        &self,
+        provider: Arc<dyn crate::app_identity::presence::PresenceProvider>,
+    ) {
+        *self
+            .trust_presence
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(provider);
     }
 
     /// Starts GitHub auto-fix when it is enabled and repositories are watched, and the monitor
