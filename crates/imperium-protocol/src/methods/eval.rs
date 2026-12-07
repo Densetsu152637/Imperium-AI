@@ -145,7 +145,7 @@ pub struct EvalOptions {
     /// Plugin folders whose skills the session has (`imperium run --plugin-dir`), each a plugin
     /// or a folder of plugins, as absolute paths: only their skills, none of their hooks,
     /// commands, agents or servers, and none of the user's own skills. The task can then invoke
-    /// one as `/<plugin>:<skill>`. Added in 0.83; an older daemon ignores it, so the CLI refuses
+    /// one as `/<plugin>:<skill>`. Added in 0.87; an older daemon ignores it, so the CLI refuses
     /// one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugin_dirs: Vec<String>,
@@ -280,7 +280,7 @@ pub fn records_eval_tapes(protocol: crate::ProtocolVersion) -> bool {
 /// The first protocol whose daemon reads `EvalOptions::plugin_dirs`.
 pub const EVAL_PLUGIN_DIRS_PROTOCOL: crate::ProtocolVersion = crate::ProtocolVersion {
     major: 0,
-    minor: 83,
+    minor: 87,
 };
 
 /// Whether a daemon speaking `protocol` gives an evaluation session its plugin folders' skills.

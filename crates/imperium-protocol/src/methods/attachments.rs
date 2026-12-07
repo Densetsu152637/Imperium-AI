@@ -175,7 +175,7 @@ pub struct SessionBuiltinParams {
 /// `session.send` as written: the daemon replaces it with the skill's instructions, its
 /// arguments filled in, and the skill's `allowed-tools` limit the turn. Skills hidden from slash
 /// commands (`user-invocable: false`), and those whose bare name a built-in command takes, are
-/// left out. Empty while the session is starting. Added in 0.83.
+/// left out. Empty while the session is starting. Added in 0.87.
 #[derive(Debug)]
 pub struct SessionSkills;
 

@@ -792,7 +792,11 @@ impl Chat {
                     println!("\n» {}", text.lines().next().unwrap_or_default());
                 }
             }
-            SessionEvent::TurnStarted { .. } | SessionEvent::ModelCallCompleted { .. } => {}
+            SessionEvent::TurnStarted { .. }
+            | SessionEvent::ModelCallCompleted { .. }
+            | SessionEvent::HarnessCallStarted { .. }
+            | SessionEvent::HarnessCallCompleted { .. }
+            | SessionEvent::ConversationLabelled { .. } => {}
             SessionEvent::ContextBreakdown {
                 model,
                 context_window,

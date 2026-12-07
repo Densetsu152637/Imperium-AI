@@ -99,6 +99,23 @@ mod tests {
                 let target = params["targetId"].as_str().unwrap_or_default();
                 Reply::Answer(json!({"sessionId": target.replacen('T', "S", 1)}))
             }
+            // Session `Sn` shows page `Tn`, whose main frame has the page's id.
+            "Page.getFrameTree" => {
+                let session = command["sessionId"].as_str().unwrap_or("S0");
+                Reply::Answer(json!({"frameTree": {"frame": {
+                    "id": session.replacen('S', "T", 1), "loaderId": "L0"
+                }}}))
+            }
+            // The context is reported, as a browser does, before the answer.
+            "Page.createIsolatedWorld" => Reply::EventThen(
+                json!({"method": "Runtime.executionContextCreated",
+                "sessionId": command["sessionId"],
+                "params": {"context": {
+                    "id": 7, "name": params["worldName"], "uniqueId": "U7",
+                    "auxData": {"frameId": params["frameId"]}
+                }}}),
+                json!({"executionContextId": 7}),
+            ),
             "Target.getTargets" => Reply::Answer(json!({"targetInfos": [
                 {"targetId": "T0", "type": "page", "url": "about:blank", "title": ""}
             ]})),

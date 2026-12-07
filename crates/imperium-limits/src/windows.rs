@@ -38,7 +38,8 @@ use windows_sys::Win32::{
     },
     System::{
         Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
         },
         IO::{
             CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
@@ -178,6 +179,15 @@ impl Job {
             // Hundredths of a percent of the whole machine.
             rate.Anonymous.CpuRate = u32::from(percent.clamp(1, 100)) * 100;
             self.set(JobObjectCpuRateControlInformation, &rate)?;
+        } else if self
+            .query::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>(JobObjectCpuRateControlInformation)
+            .is_ok_and(|rate| rate.ControlFlags != 0)
+        {
+            // A cap set before is lifted (warn mode, a raised setting): no flags disables it.
+            self.set(
+                JobObjectCpuRateControlInformation,
+                &JOBOBJECT_CPU_RATE_CONTROL_INFORMATION::default(),
+            )?;
         }
         Ok(())
     }
@@ -408,6 +418,29 @@ impl Limits {
         let group = self.inner.new_session(session, caps)?;
         sessions.insert(session.to_owned(), group);
         Ok(())
+    }
+
+    pub(crate) fn set_total(&self, caps: Caps) -> Result<(), LimitError> {
+        self.inner
+            .total
+            .job
+            .limit(&caps, false)
+            .map_err(|err| LimitError::new("total", err))?;
+        *lock(&self.inner.total.caps) = caps;
+        Ok(())
+    }
+
+    /// Forgets the session's job. Its units hold it until they end; then it closes, and
+    /// kill-on-close ends anything still in it.
+    pub(crate) fn remove_session(&self, session: &str) {
+        lock(&self.inner.sessions).remove(session);
+        lock(&self.inner.keys)
+            .retain(|_, target| !matches!(target, Target::Session(name) if name == session));
+    }
+
+    pub(crate) fn session_memory(&self, session: &str) -> Option<u64> {
+        let group = lock(&self.inner.sessions).get(session).cloned()?;
+        group.job.memory().ok().map(|(now, _)| now)
     }
 
     pub(crate) fn command(
@@ -792,6 +825,37 @@ pub(crate) fn threads_of(pid: u32) -> io::Result<Vec<u32>> {
     Ok(threads)
 }
 
+/// Every process on the machine: its id and executable name.
+fn processes() -> io::Result<Vec<(u32, String)>> {
+    // SAFETY: a process snapshot, owned below.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let snapshot = Handle(snapshot);
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut found = Vec::new();
+    // SAFETY: the snapshot is open; `entry` has its size set as the call requires.
+    let mut more = unsafe { Process32FirstW(snapshot.0, &raw mut entry) } != 0;
+    while more {
+        let len = entry
+            .szExeFile
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(entry.szExeFile.len());
+        found.push((
+            entry.th32ProcessID,
+            String::from_utf16_lossy(&entry.szExeFile[..len]),
+        ));
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(snapshot.0, &raw mut entry) } != 0;
+    }
+    Ok(found)
+}
+
 /// The OS side of a unit: its job, held as long as the unit lives (closing it kills the tree).
 #[derive(Debug)]
 pub(crate) struct UnitOs {
@@ -806,6 +870,16 @@ pub(crate) struct UnitOs {
 }
 
 impl UnitOs {
+    /// The names of the processes in the unit's job now.
+    pub(crate) fn process_names(&self) -> Vec<String> {
+        processes()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(pid, _)| self.job.contains(*pid).unwrap_or(false))
+            .map(|(_, name)| name)
+            .collect()
+    }
+
     pub(crate) fn job(&self) -> &Job {
         &self.job
     }
@@ -940,6 +1014,41 @@ mod tests {
             session: Some("s".to_owned()),
             label: "test".to_owned(),
         }
+    }
+
+    /// Setting no caps on a job that had them lifts them all (warn mode on a session's or the
+    /// total's job): the memory and process flags and the CPU rate.
+    #[test]
+    fn empty_caps_lift_the_caps_a_job_had() {
+        let job = Job::new().unwrap();
+        job.limit(
+            &Caps {
+                memory_bytes: Some(256 << 20),
+                processes: Some(8),
+                cpu_percent: Some(25),
+                ..Caps::default()
+            },
+            false,
+        )
+        .unwrap();
+        let flags = |job: &Job| {
+            job.query::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>(JobObjectExtendedLimitInformation)
+                .unwrap()
+                .BasicLimitInformation
+                .LimitFlags
+        };
+        let rate = |job: &Job| {
+            job.query::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>(JobObjectCpuRateControlInformation)
+                .unwrap()
+                .ControlFlags
+        };
+        assert_ne!(flags(&job) & JOB_OBJECT_LIMIT_JOB_MEMORY, 0);
+        assert_ne!(rate(&job), 0);
+        job.limit(&Caps::default(), false).unwrap();
+        assert_eq!(flags(&job) & JOB_OBJECT_LIMIT_JOB_MEMORY, 0);
+        assert_eq!(flags(&job) & JOB_OBJECT_LIMIT_ACTIVE_PROCESS, 0);
+        assert_ne!(flags(&job) & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 0);
+        assert_eq!(rate(&job), 0);
     }
 
     /// A failed assignment or resume leaves no running process: the suspended process is ended

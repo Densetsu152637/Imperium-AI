@@ -75,7 +75,8 @@ permissions, UI mod entry points, and router hints.
   fields are ignored). An entry's source is a path inside the repository (a bare name is under
   `pluginRoot`, `./x` is from the root; `..`, absolute paths and drive letters are refused), a
   `github` source (`repo`, `ref`, `sha`, cloned from `https://github.com/<repo>.git`) or a `url`
-  source (`https://` only, no credentials); any other type is listed as unsupported. Names must
+  source (`https://` only, no credentials) or a `git-subdir` source (`url`, `path`, `ref`, `sha`: one
+  folder of another repository); any other type is listed as unsupported. Names must
   fit a folder name (not ending with a dot, which Windows drops); a bad or duplicate entry is left out and reported without hiding the
   rest. An entry can be written as canonical JSON (sorted keys, no whitespace) for
   `marketplace-entry.json`. Adding, refreshing and installing from marketplaces follow in the
@@ -148,10 +149,22 @@ a git hook, and a plugin's own files are not fetched at all.
   ever cloned (no commit, no count). `built_in` is true for the official name and its pinned
   source only; the pinned source under another name is an ordinary marketplace. A folder is
   read where it lies, so its count and problems are current.
-- Source types: `path` (a folder of the marketplace), `github` and `url` (a whole repository) install;
-  anything else is listed as unsupported and cannot be installed: `git-subdir`, `command`, `npm`, and a
-  `url` with a `path`. In the official marketplace on 2026-11-24 that is 98 `git-subdir`, 4 `url` with
-  `path` and 1 `command` of 317 entries ([plan](plans/plugin-marketplace.md#remaining-gaps)).
+- Source types: `path` (a folder of the marketplace), `github` and `url` (a whole repository) and
+  `git-subdir` (one folder of another repository) install; anything else is listed as unsupported
+  and cannot be installed: `command`, `npm`, and a `url` with a `path`. A `git-subdir` source is
+  `{"source": "git-subdir", "url", "path", "ref"?, "sha"?}` as in Claude Code: `url` is an `https://`
+  Git URL without credentials or `owner/name` for GitHub, and `path` is a folder inside the
+  repository. A `path` that is missing or empty, absolute, holds `..`, a drive or stream colon, a
+  `.git` part (or its Windows short name) or a part Windows would alias makes the entry invalid, and
+  it is checked again against the clone: it must be an existing folder, no part of the way to it a
+  link, and resolve inside the clone, or the install is refused. Only that folder is copied (it is
+  the plugin's root, as `${CLAUDE_PLUGIN_ROOT}` is for Claude Code); the clone is shallow unless pinned by `sha`
+  (a commit is fetched whole) and is removed with the rest of the staging folder. It follows the rules of a whole-repository source:
+  `ref` and `sha` pin it, a commit other than `sha` is refused, an install names the content hash
+  the inspection showed, a plugin with a hook or server stays withheld until the desktop app
+  approves it, and an agent installs one only by name and only into the withheld state. In the
+  official marketplace on 2026-11-24, 98 of 317 entries are `git-subdir`, 4 are `url` with `path`
+  and 1 is `command` ([plan](plans/plugin-marketplace.md#remaining-gaps)).
 - `plugins.marketplace_refresh {name?}` fetches again (every enabled marketplace without a
   name) and reports the commit before and after and the plugins **added, removed and changed**
   (an entry changed when its canonical JSON did). One that cannot be fetched keeps its last
@@ -525,10 +538,14 @@ You review code. Report only problems you can point to ...
 
 ### Skill front matter and bundled files
 
-A skill's `SKILL.md` front matter is read as the YAML subset skills use (plain, quoted and block
-scalars such as `description: >-`, block and inline lists); if a skill's front matter is not that
-subset the loader falls back to reading flat `key: value` lines, so one odd line never drops a
-skill. Claude Code is the reference for what each field means. A field Imperium does not act on is
+A skill's `SKILL.md` front matter is read as the YAML subset skills use: top-level `key: value`
+lines whose value is a plain, quoted (with escapes) or block scalar (`|`, `>`, such as
+`description: >-`), a block list (`- item`) or a one-line inline list (`[a, b]`, split on commas).
+It is not full YAML: an indented mapping under a key is read as one text, and anchors, tags and
+multiple documents are not understood. A list is joined with `, ` as text, and a `name`,
+`description` or `when_to_use` that starts with `[` is kept as written (`description: [WIP] foo`).
+If a skill's front matter is not that subset the loader falls back to reading flat `key: value`
+lines, so one odd line never drops a skill. Claude Code is the reference for what each field means. A field Imperium does not act on is
 reported once per skill (`front matter field(s) ... are not supported and ignored`).
 
 | Field | Status |
@@ -549,13 +566,18 @@ the layout of public skills):
 
 - A plugin's skill is `<plugin>:<skill>` and its bare name works while no other skill has it; a
   clash by full name keeps the first and reports the folder and origin that won. This applies to
-  user, project and plugin skills alike.
+  user, project and plugin skills alike; the same folder reached through two sources is not a
+  clash. A skill an agent carries (its own skill folder) also yields to any skill that has its
+  bare name, whatever that skill's namespace.
 - `${CLAUDE_PLUGIN_ROOT}` (plugin and pack skills only) and `${CLAUDE_SKILL_DIR}` expand in the
   body and in every text resource file.
 - Bundled files are listed after the instructions up to three folders deep (hidden entries and
-  symbolic links left out, at most 60 entries and then a count of the rest) and every file inside
-  the skill folder loads with `load_skill`'s `file`; a file that is not text says so and gives
-  its path, so a script can use it.
+  symbolic links left out, at most 60 entries and then a count of the rest, "or more" once the
+  walk stopped at 600 entries) and every file inside the skill folder loads with `load_skill`'s
+  `file`; a file that is not text says so and gives its path, so a script can use it.
+- A symbolic link is never followed: `SKILL.md` or a bundled file that is a link, or that is
+  reached through a linked folder (a junction on Windows) leading outside the skill folder, is
+  refused, so a project skill cannot read `~/.ssh` or another file on the machine through a link.
 - Public skills whose licence does not allow copying are not stored in the repository: the
   `Skill corpus (network)` workflow clones the public skills repository and runs the same loader
   checks over it.
@@ -592,7 +614,7 @@ A skill is invoked by name, with Claude Code's semantics as the reference:
   a session an agent starts (`start_session`), an initiative suggestion, a message to a
   persistent or project agent, the prompt of `imperium mcp-serve`'s `start_session` and
   `send_message`, a built-in command's prompt, and any `session.send` or `session.compare`
-  without `typed`. Clients older than protocol 0.83 send no `typed`, so their `/<command>` and
+  without `typed`. Clients older than protocol 0.87 send no `typed`, so their `/<command>` and
   `/<skill>` messages reach the model as written. Such a message invokes no skill, marks none loaded and brings
   no limit, so an agent cannot reach a user-only skill by writing its name. The flag travels with
   the queued message (`user_typed`), so a message that waits in the queue, or across a restart,
@@ -1345,20 +1367,32 @@ asking**, using what the operating system says about the caller.
   ancestor, and it is caught only if its environment still carries the mark. The check does not
   depend on the agent being unable to read the token. Isolated tool tiers, the safety floor and the per-agent permission profiles remain the
   controls for the rest.
-- **Required before the main-window loader ships.** The loader must not be built on this check
-  alone. It needs a stronger one first: either confinement the daemon can verify, such as a
-  Windows job object with breakaway disallowed (and `IsProcessInJob` on the caller) or, on
-  Linux, `PR_SET_CHILD_SUBREAPER` so detached descendants stay in the tree, or a confirmation
-  that does not pass through the daemon's protocol at all: a **native, non-webview OS dialog
-  shown by the desktop app**. The native dialog answers the objection to a daemon-owned prompt
-  above, that anything holding the token could answer over the same protocol: it is a window of
-  the desktop app's own process, so answering it takes input into that window, not a call to the
-  daemon, and the app can show the content hash it is confirming. It is much harder to answer
-  than a protocol prompt, not impossible: same-user input automation (`SendInput`, UI
-  Automation, `xdotool`) can click a dialog on the user's desktop, unless the dialog runs on a
-  secure desktop (Windows' UAC-style desktop, which other processes cannot reach) or checks that
-  the input is real (for example, that it is not injected). The loader's precondition is one of
-  those, not the dialog alone.
+- **The stronger check (implemented for `trusted`).** The loader must not be built on the process
+  check alone, so a `trusted` grant also needs the operating system's own confirmation. The daemon
+  stages the mod first, then raises the prompt with the mod's id and content hash, and installs
+  that staged copy only if it passes: polkit on Linux (its own action `org.imperium.mods.trust`,
+  `auth_self`, packaged in the `.deb` and `.rpm`), Touch ID or the device password on macOS,
+  Windows Hello on Windows. It is a window of the OS, not a call over the daemon's protocol, so
+  whatever holds the daemon's token cannot answer it. Unlike a plugin approval, **an OS that
+  offers no check grants nothing**: an unregistered polkit action (an AppImage or source build),
+  no authentication agent, no Hello set up, or a platform without one all leave the mod installed
+  in its sandbox, with the reason; so do a refusal, a cancel and a timeout. The error starts with
+  `trust was not granted`, which is what makes the CLI fall back. The prompt shows the id and
+  hash where the OS can show a reason (macOS, Windows); polkit takes no details, so its message
+  is generic. Debug builds raise no prompt and record `dev`.
+- **How it was confirmed is recorded.** The approval keeps `confirmed: "os" | "dev"`. A release
+  daemon honours only `os`; a record from before the field, or `dev`, is untrusted there, so the
+  user is asked again.
+- **Residual risk.** The approvals file (`mod-approvals.json`) is the user's own data: a process
+  running as the same user can edit it directly and write `trusted` and `confirmed: "os"` itself,
+  without any prompt. The check protects the grant path, not the file. Follow-up before the
+  loader ships: re-confirm at load time (an OS prompt when a trusted mod is first loaded in a
+  session), or keep the record in OS-protected storage the user's other processes cannot write.
+  Also open: same-user input automation that clicks the prompt (a secure desktop or an
+  input-authenticity check), and a Windows job object (breakaway disallowed) or Linux
+  `PR_SET_CHILD_SUBREAPER` for the detached-process gap above. The loader still waits on the
+  policy work under
+  [trusted main-context mods](#trusted-main-context-mods-trust-implemented-loader-not-built).
 
 Contribution points: new panels, modules placeable inside any panel
 ([layout](07-desktop-ui.md#modules-inside-panels)), extensions to any panel's slots, panel wrappers and

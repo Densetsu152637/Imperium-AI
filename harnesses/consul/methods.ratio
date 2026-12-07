@@ -42,8 +42,11 @@ const FINDING_RULES = """
   the artifact is thrown away. A defect
   that is something the artifact lacks (a missing step, a missing criterion, a missing check) has
   nothing to quote: set "absent" to true instead and name where it should be (it is ignored: a
-  missing step is found by a separate check, never on your word). If your question
-  finds nothing, return no findings. Never pad.
+  missing step is found by a separate check, never on your word). Report at most 3 findings, the
+  best supported first. Call a finding acceptance_changing only when the words you quote show the
+  artifact failing its own goal or acceptance criteria, or a claim in it false; a worry you cannot
+  show from those words is an improvement. Some artifacts have no such defect: then return no
+  findings. If your question finds nothing, return no findings. Never pad.
   """
 
 const CRITICAL_QUESTIONS_SYSTEM = """

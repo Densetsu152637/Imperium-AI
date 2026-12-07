@@ -132,6 +132,13 @@ ambiguity. They live in the harness, not in the model, and apply to the root age
 aids: it shrinks the tool list of an agent on a small model, see [reactive tool
 loading](#reactive-tool-loading-implemented).
 
+**Task scopes (in progress).** `harness.task_scope` (default `off`) is the first part of tagging
+context by the unit of work that loaded it. The engine keeps, per agent, the scopes opened by a
+plan step going in progress or a finished subagent task (a scope closes when the step is done or
+skipped, or when the step is retitled, which makes it a new step), and tags what each adds to the
+conversation with the innermost open scope. Nothing is removed yet; with the setting off the
+conversation is unchanged.
+
 **Following the model.** `auto` follows the root's model, which can change in a session
 (escalating to a hosted model, or switching to a local one): the tools offered are chosen each
 turn, and the harness paragraph of the system prompt is rewritten when the model is switched,
@@ -707,6 +714,13 @@ providers, are outside the contract.
 | `ask_user(questions[])`: each question has text, optional options, and a recommended answer | implemented, root only ([05](05-tools-and-isolation.md#ask_user)) |
 | `request_clarification(missing_parameter, options)`, `update_state(...)` | implemented, root only ([harness aids](#harness-aids-for-small-models), [05](05-tools-and-isolation.md#request_clarification)) |
 
+**Deadlines (implemented):** `spawn_agent` takes an optional integer `deadline_s` (10 to 86,400
+seconds), the longest the delegator can wait for the report. Local models that cannot make it are
+passed over, so a deadline can send the task to a hosted model, which costs money when the row
+has a price; the notice says so (see
+[routing extras](04-models-and-routing.md#routing-extras-implemented)). A value outside the range,
+or not a whole number, is refused.
+
 **Single-call tasks (implemented):** `spawn_agent` with `single_call: true` (default false) starts
 a subagent that is given the brief and no tools (no files, commands, web, memory or workflow
 context), makes exactly one model call, and returns that reply as its report. It is meant for
@@ -1240,6 +1254,63 @@ Transcripts, the subagent task tree, and the files agents attached or made expor
 journal as Markdown or JSON, running or archived (`session.export`,
 [07](07-desktop-ui.md#exporting-transcripts-implemented)).
 
+## Ratio harness conversations (implemented)
+
+A Ratio harness (`--harness`, behind `ratio.enabled`) reaches the engine's conversations through
+handles. The session's main conversation is handle 1 and starts with what earlier turns left in it;
+a harness frame can make more (`context.new`, `fork`, `fork_at`, or its own with `context: fresh`
+or `fork`), and a conversation a frame made is discarded when the frame closes. A `fork` frame
+starts with a copy of its parent's current conversation: the main one only when the parent is an
+entry with `context: main`, an empty one when the parent's own has no messages yet or the parent has
+`context: none`. A `with` block is its nearest harness's: its `context.current()` is that frame's,
+and what it writes and makes belongs to that frame.
+
+- **One writer.** Only the frame that made a conversation appends to it, rolls it back or runs a
+  model on it. On the main conversation a rollback goes back only to a mark of the current turn.
+  The turn's message (`context.append_turn`) goes in once, before the first `model.chat`.
+- **A chained digest.** Each message has a digest of its role, text and labels, chained to the one
+  before (`d(k) = H(d(k-1), H(message k))`); the head is kept after every message, so reading it
+  is constant time and a rollback does not recompute it.
+- **Labels.** A conversation holding a labelled message is labelled, and every reply produced on it
+  is labelled too. A labelled conversation never reaches a hosted model. The first labelled
+  message of a conversation is reported once as a `conversation_labelled` event (the
+  conversation, the message's index and the label bits, never the text). The labels outlive the
+  turn: a reply is stored with its value's labels and the main conversation's, the agent's
+  conversation stays labelled (kept across restarts by those events), the next turn's
+  conversation starts labelled, and a turn on a hosted model is refused while it is. No hosted
+  model summarises it (compaction fails instead) and no task delegated from it (a subagent, a
+  chunk, an escalation retry) runs on a hosted model: a subagent inherits the label. Nor does
+  any other path give a hosted model its text: the auto-mode permission classifier (the user is
+  asked instead), a steered or queued message to a subagent, a question to a knowledge agent, an
+  MCP server's sampling request, the session's generated title, and session search (from the
+  first labelled event on, the session's chunks are indexed by keyword only and never embedded,
+  and a query its agents write is never embedded; an agent's search in any other session never
+  reads those chunks, while the user's own search does; a labelled session's title is always its
+  first message's words, never model-written). A subagent a labelled conversation
+  steers or queues a message to is labelled too, and so is a retry of its task. Every client of
+  the daemon's RPC counts as the user, including a mod page holding the loopback token: its
+  `session.search` sees labelled chunks as the user's own search does.
+- **`model.chat`.** Sends the engine's system prompt for the conversation and its messages, streams
+  the reply text of the main conversation to the client as `text_delta`, and adds the reply to
+  the conversation when it is handed to the program. A call that is cut (cancelled, dropped, past
+  its deadline, failed) adds nothing. On the main conversation, steering and background notices
+  that waited are taken in only once the call's checks have passed.
+  Deadlines are request timeouts: a call past its deadline is cut at the deadline.
+- **The main system prompt.** An entry's `system_append` puts the engine's assembled prompt
+  first, then the section, joined with a blank line. Its `system` replaces the prompt, and only a
+  package from the `std` or `user` source may set it; a plugin or project package that does fails
+  its turn before any model call, with a notice naming the package, and is never downgraded to an
+  append. Neither changes any authority: tools, mode, rules and the floor are enforced at dispatch.
+- **Harness agents.** The model calls a harness makes outside the main conversation's own chat are
+  reported as `harness_call_started` and `harness_call_completed` events (the frame's path, the
+  harness, the model, and on completion the usage, how the call ended and its duration). A
+  harness agent has no agent record of its own.
+- **Not yet.** A prompt Imperium would have to render itself (`context.append_user`, and the
+  `instructions` of `model.chat` and `model.chat_as`) answers `Unsupported` until Ratio's render
+  function is in the pin; the conversation is unchanged and no model is called. Tool calls and
+  dispatch on a conversation come with stage 3, and `context.system`, `system_default`,
+  `messages`, `tokens` and `fits` wait for Ratio to give a host a way to build their values.
+
 ## Running evals through the harness (implemented)
 
 `imperium run` runs one task through the real agent loop, against any OpenAI-compatible
@@ -1278,7 +1349,7 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 | `--effort`, `--thinking on\|off`, `--chat-template-kwargs '<json>'` | Reasoning passthrough: `reasoning_effort`, and `chat_template_kwargs` (`enable_thinking`, anything else a chat template reads) merged into every request body of the root model. |
 | `--variant <name\|path>`, `--prompt-overlay <file>`, `--flag k=v` | See [variants](#harness-variants). |
 | `--subagent-replay <file>` | Answer subagents from recordings, with no model call for them. |
-| `--plugin-dir <dir>` | Give the run the skills of this plugin folder (a plugin, or a folder of plugins); repeatable. Only the skills: none of the plugin's hooks, commands, agents or servers, and still none of the user's own skills. The task can invoke one by name as a user would, `/<plugin>:<skill> [arguments]` (see [invoking skills](06-extensibility.md#invoking-skills-and-their-tool-limits-implemented)). A daemon older than protocol 0.83 is refused. |
+| `--plugin-dir <dir>` | Give the run the skills of this plugin folder (a plugin, or a folder of plugins); repeatable. Only the skills: none of the plugin's hooks, commands, agents or servers, and still none of the user's own skills. The task can invoke one by name as a user would, `/<plugin>:<skill> [arguments]` (see [invoking skills](06-extensibility.md#invoking-skills-and-their-tool-limits-implemented)). A daemon older than protocol 0.87 is refused. |
 | `--harness <package\|file.ratio>` | Run a Ratio harness as the root agent's loop instead of the native one: a package (`consul`, `user:consul`, `std:default`; a bare name is `std`, then `user`), or a `.ratio` file. Refused unless your own config sets `ratio.enabled = true` (an environment's config can only turn it off). `user:<name>` is `<config>/harnesses/<name>/`, else the package Imperium ships from `harnesses/`. A file has a project's trust unless its canonical path is under `<config>/harnesses/`, and a link is refused: `<config>/harnesses` itself, the file, its folder, any folder on the path that resolves into `<config>/harnesses/`, and every component of a file the package reads. A package reads only its entry file and what it imports. Refused by a daemon older than protocol 0.79, which would ignore it. The harness's model calls go to the run's endpoint; it calls no tools yet. |
 | `--ratio-tape <file>`, `--ratio-tape-mode record\|replay` | Record the harness's turn to a tape file (default), or replay it: a replay answers every effect (model calls, `meta.setting`, the clock) from the tape, verified against it, and calls no model. The file is a header line (`format`, the SHA-256 of the tape, the package and its hash, the Ratio, IR and tape versions) and Ratio's tape; a file whose tape no longer matches the header's digest is refused before the run starts (the digest catches accidental edits and damage, not a deliberate one: whoever can edit the file can rewrite the header too), and Ratio refuses a tape of another version or one that diverges. Needs `--harness`, and a daemon of protocol 0.80 or later. |
 | `--model-alias <name>=<target>` | A model name the harness uses (`princeps` for Consul), resolved to the run's own endpoint: `root`, or `<base url>#<model id>` with `--root-model`'s base URL. Anything else (a catalogue id, another endpoint) is refused. Repeatable. |

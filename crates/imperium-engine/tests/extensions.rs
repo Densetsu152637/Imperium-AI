@@ -366,7 +366,8 @@ async fn lifecycle_events_reach_http_hooks_with_their_payloads() {
     assert_eq!(asked.len(), 1, "{seen:?}");
     assert_eq!(asked[0]["tool"], "run_command");
     assert!(asked[0]["summary"].as_str().unwrap().contains("echo hi"));
-    assert!(asked[0]["agent_id"].is_string());
+    // The main agent's events carry no agent_id (Claude Code parity); only a subagent's do.
+    assert!(asked[0].get("agent_id").is_none(), "{seen:?}");
     assert_eq!(named("turn.end").len(), 1, "{seen:?}");
     let ended = named("session.end");
     assert_eq!(ended.len(), 1, "{seen:?}");
