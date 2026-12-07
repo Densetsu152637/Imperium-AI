@@ -307,6 +307,8 @@ pub async fn tls_server(config: Arc<ServerConfig>) -> Server {
                 };
                 seen.completed_handshakes.fetch_add(1, Ordering::SeqCst);
                 let authorizations = Arc::clone(&seen.authorizations);
+                // The handshake callback's signature is tungstenite's, so its error type cannot be boxed.
+                #[allow(clippy::result_large_err)]
                 let callback = move |request: &Request,
                                      response: Response|
                       -> Result<Response, ErrorResponse> {
