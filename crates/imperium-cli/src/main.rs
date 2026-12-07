@@ -407,7 +407,7 @@ enum SandboxCommand {
     /// program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the
     /// disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from
     /// /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright.
-    Exec(sandbox::ExecArgs),
+    Exec(Box<sandbox::ExecArgs>),
     /// Which sandbox backend this machine has, and why not when it has none.
     Status {
         /// Print JSON.
@@ -1377,7 +1377,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             command: LimitsCommand::Status { json },
         } => limits::status(json),
         Command::Sandbox { command } => match command {
-            SandboxCommand::Exec(args) => std::process::exit(sandbox::exec(args)?),
+            SandboxCommand::Exec(args) => std::process::exit(sandbox::exec(*args)?),
             SandboxCommand::Status { json } => sandbox::status(json),
         },
         Command::Project { command } => match command {

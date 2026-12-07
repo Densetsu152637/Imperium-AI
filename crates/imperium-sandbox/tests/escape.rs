@@ -917,7 +917,8 @@ async fn the_run_folder_is_discarded() {
     // A command left a folder nobody may read or enter: the sweep opens it up to remove it.
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let lock_down = |path: PathBuf| fs::set_permissions(path, fs::Permissions::from_mode(0));
+        let lock_down =
+            |path: PathBuf| fs::set_permissions(path, fs::Permissions::from_mode(0o000));
         lock_down(stale.join("workspace/locked/inner")).unwrap();
         lock_down(stale.join("workspace/locked")).unwrap();
     }
