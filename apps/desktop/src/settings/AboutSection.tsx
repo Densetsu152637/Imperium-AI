@@ -1,7 +1,7 @@
 // The About section: version, updates and the tour.
 
 import { Row } from "../components/SettingsRow";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import type { Updates } from "../shared/UpdateControl";
 
 export function AboutSection({ updates, client, onStartTour }: { updates: Updates | null; client: DaemonClient | null; onStartTour: () => void }) {

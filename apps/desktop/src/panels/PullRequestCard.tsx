@@ -19,7 +19,7 @@ import { Notice } from "../components/Notice";
 import { Select } from "../components/Select";
 import { Switch } from "../components/Switch";
 import { ToolState } from "../components/ToolState";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { withAttachedDaemon } from "../daemon/userCall";
 import { message } from "../shared/plainText";
 import { formatAgo } from "../shared/ago";

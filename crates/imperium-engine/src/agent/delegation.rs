@@ -27,11 +27,24 @@ impl Agent {
             knowledge: Option<String>,
             #[serde(default)]
             agent: Option<String>,
+            #[serde(default)]
+            deadline_s: Option<u64>,
         }
         let args: Args = parse(arguments)?;
         if args.brief.trim().is_empty() {
             return Err("brief must not be empty".into());
         }
+        let deadline_s = args
+            .deadline_s
+            .map(|seconds| {
+                u32::try_from(seconds)
+                    .ok()
+                    .filter(|seconds| (10..=86_400).contains(seconds))
+                    .ok_or_else(|| {
+                        format!("deadline_s must be between 10 and 86400 seconds, not {seconds}")
+                    })
+            })
+            .transpose()?;
         // A named agent (an agent file): found before anything starts, so a wrong name costs
         // nothing. Its file may narrow the tools and pick the model; it never widens either.
         let named_def = match args
@@ -168,14 +181,30 @@ impl Agent {
         let inherit_model = file_model == Some("inherit");
         let file_model = file_model.filter(|_| !inherit_model);
         let session_id = self.shared.session_id.clone();
-        let request =
-            |named| task_request(named, tier, location, &tags, &session_id, args.single_call);
+        let request_by = |named, deadline_s| {
+            task_request(
+                named,
+                tier,
+                location,
+                &tags,
+                &session_id,
+                args.single_call,
+                deadline_s,
+            )
+        };
+        let request = |named| request_by(named, deadline_s);
         let mut routed = route_noted(
             &self.shared.catalog,
             &self.shared.routing,
             // Only the root delegates, so this is the session's current model.
             &self.model,
-            request(args.model.as_deref().or(file_model)),
+            // Only a model named in the call is exempt from the deadline. The agent file's model
+            // is the user's choice too, but a preference: it is routed to without the deadline,
+            // then warned about when it would miss it (below), and kept.
+            match (args.model.as_deref(), file_model) {
+                (None, Some(file)) => request_by(Some(file), None),
+                (call, _) => request(call),
+            },
             self.shared.local.as_deref(),
         );
         // The file's model is a preference: it never overrides what the call or the user's
@@ -193,14 +222,40 @@ impl Agent {
             Tier::Basic
         };
         let mut file_notes = Vec::new();
+        // The agent file's model (or the session's, for `inherit`) is kept when it would miss
+        // the deadline, since the user chose it; the delegator is told.
+        let deadline_note = |spec: &str, agent: &str, notes: &mut Vec<String>| {
+            let Some(limit) = deadline_s else { return };
+            if !self.shared.catalog.iter().any(|row| row.model.spec == spec) {
+                notes.push(format!(
+                    "the model of the agent {agent} is not in the model table, so the task's \
+                     deadline could not be checked against it"
+                ));
+                return;
+            }
+            if let Some(why) = crate::model::deadline_miss(
+                &self.shared.catalog,
+                &self.shared.routing,
+                spec,
+                limit,
+                Some(&session_id),
+                self.shared.local.as_deref(),
+            ) {
+                notes.push(format!(
+                    "the model of the agent {agent} would miss the task's deadline ({why}); it \
+                     was kept because the agent file chose it"
+                ));
+            }
+        };
         if let Some(def) = &named_def {
             if inherit_model {
                 let fits = location_ok(self.model.local)
                     && self
-                        .row_fits(&self.model.spec, request(None), floor)
+                        .row_fits(&self.model.spec, request_by(None, None), floor)
                         .unwrap_or(true);
                 if fits {
                     routed.model = self.model.clone();
+                    deadline_note(&routed.model.spec, &def.name, &mut file_notes);
                 } else {
                     file_notes.push(format!(
                         "the agent {} inherits the session's model, which does not meet what \
@@ -221,11 +276,21 @@ impl Agent {
                          the task was routed normally",
                         def.name
                     ));
-                } else if !(location_ok(routed.model.local)
+                    // That route ran without the deadline: run it again with the deadline.
+                    routed = route_noted(
+                        &self.shared.catalog,
+                        &self.shared.routing,
+                        &self.model,
+                        request(None),
+                        self.shared.local.as_deref(),
+                    );
+                } else if location_ok(routed.model.local)
                     && self
-                        .row_fits(&routed.model.spec, request(None), floor)
-                        .unwrap_or(true))
+                        .row_fits(&routed.model.spec, request_by(None, None), floor)
+                        .unwrap_or(true)
                 {
+                    deadline_note(&routed.model.spec, &def.name, &mut file_notes);
+                } else {
                     file_notes.push(format!(
                         "the agent {} asks for the model {wanted}, which does not meet what \
                          this task requires (its tier, location or capabilities), so the task \
@@ -344,6 +409,7 @@ impl Agent {
             workspace: workspace.clone(),
             effort,
             single_call: args.single_call,
+            deadline_s,
             named: named.clone(),
             labelled: self.labelled,
         });
@@ -622,6 +688,7 @@ impl Agent {
                 tags: &[],
                 session: Some(&self.shared.session_id),
                 needs_tools: false,
+                deadline_s: None,
             },
             self.shared.local.as_deref(),
         );
@@ -1046,6 +1113,9 @@ impl Agent {
             }
             reports.push(match joined {
                 Ok(task) => {
+                    if !task.paused {
+                        self.finished_tasks.push(task.task_id.clone());
+                    }
                     let mut text = task.render(usize::MAX);
                     // A subagent that read a lot may be worth keeping for the tasks after it.
                     if task.ok
@@ -1134,6 +1204,8 @@ pub(super) struct Retry {
     pub(super) workspace: Workspace,
     pub(super) effort: Option<Effort>,
     pub(super) single_call: bool,
+    /// The task's deadline, which a retry's route must also meet.
+    pub(super) deadline_s: Option<u32>,
     /// The agent file the task runs as, which the retry runs as too.
     pub(super) named: Option<crate::agents::NamedAgent>,
     /// The labels the task's conversation holds (its delegator's): a retry never goes to a
@@ -1149,6 +1221,7 @@ fn task_request<'a>(
     tags: &'a [String],
     session: &'a str,
     single_call: bool,
+    deadline_s: Option<u32>,
 ) -> TaskRequest<'a> {
     TaskRequest {
         named,
@@ -1157,6 +1230,7 @@ fn task_request<'a>(
         tags,
         session: Some(session),
         needs_tools: !single_call,
+        deadline_s,
     }
 }
 
@@ -1261,6 +1335,7 @@ pub(super) async fn run_escalating(
             tags: &retry.tags,
             session: Some(&shared.session_id),
             needs_tools: !retry.single_call,
+            deadline_s: retry.deadline_s,
         };
         let Some(routed) = escalate(
             &shared.catalog,
@@ -1379,7 +1454,12 @@ pub(super) async fn run_subagent(
     }
     if let Some(payload) = spawned {
         shared
-            .hook_in(&agent.workspace, HookEvent::AgentSpawn, None, payload)
+            .hook_in(
+                &agent.workspace,
+                HookEvent::AgentSpawn,
+                None,
+                agent.hook_payload(payload),
+            )
             .await;
     }
     if resumed {
@@ -1472,7 +1552,7 @@ pub(super) async fn run_subagent(
             &agent.workspace,
             HookEvent::AgentComplete,
             None,
-            json!({"task_id": id, "ok": outcome.ok, "report": truncate(&outcome.text, REPORT_CHARS)}),
+            agent.subagent_stop_payload(outcome.ok, &truncate(&outcome.text, REPORT_CHARS)),
         )
         .await;
     // Finishing makes the subagent idle (or failed): its state stays, so it can be resumed.

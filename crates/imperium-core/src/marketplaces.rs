@@ -732,6 +732,9 @@ fn listing(marketplace: &str, root: &Path, entry: &Entry) -> PluginListing {
         ),
         PluginSource::Github { repo, .. } => ("github", repo.clone(), None),
         PluginSource::Url { url, .. } => ("url", url.clone(), None),
+        PluginSource::GitSubdir { url, path, .. } => {
+            ("git-subdir", format!("{url} ({path})"), None)
+        }
         PluginSource::Unsupported(kind) => ("unsupported", kind.clone(), None),
     };
     PluginListing {
@@ -1027,6 +1030,19 @@ mod tests {
         );
         assert!(resolve("not a source", Some(base.path())).is_err());
         assert!(resolve("ext::sh -c evil", Some(base.path())).is_err());
+    }
+
+    #[test]
+    fn a_git_subdir_plugin_is_listed_with_its_repository_and_folder() {
+        let market = marketplace::parse(
+            r#"{"name": "m", "plugins": [{"name": "p", "source":
+                {"source": "git-subdir", "url": "https://x.test/r.git", "path": "plugins/p"}}]}"#,
+        )
+        .unwrap();
+        let listed = listing("m", Path::new("unused"), &market.plugins[0]);
+        assert_eq!(listed.source_kind, "git-subdir");
+        assert_eq!(listed.source, "https://x.test/r.git (plugins/p)");
+        assert!(listed.components.is_none());
     }
 
     #[tokio::test]

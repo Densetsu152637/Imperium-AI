@@ -15,7 +15,7 @@ import {
   formatTokens,
   type ContextBreakdown as Breakdown,
   type SessionState,
-} from "../sessions/sessions";
+} from "@imperium/client";
 import { contextRegions, type MaxSource } from "../sessions/contextRegions";
 import { ModelName } from "../components/ModelName";
 

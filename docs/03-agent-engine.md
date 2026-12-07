@@ -132,6 +132,13 @@ ambiguity. They live in the harness, not in the model, and apply to the root age
 aids: it shrinks the tool list of an agent on a small model, see [reactive tool
 loading](#reactive-tool-loading-implemented).
 
+**Task scopes (in progress).** `harness.task_scope` (default `off`) is the first part of tagging
+context by the unit of work that loaded it. The engine keeps, per agent, the scopes opened by a
+plan step going in progress or a finished subagent task (a scope closes when the step is done or
+skipped, or when the step is retitled, which makes it a new step), and tags what each adds to the
+conversation with the innermost open scope. Nothing is removed yet; with the setting off the
+conversation is unchanged.
+
 **Following the model.** `auto` follows the root's model, which can change in a session
 (escalating to a hosted model, or switching to a local one): the tools offered are chosen each
 turn, and the harness paragraph of the system prompt is rewritten when the model is switched,
@@ -707,6 +714,13 @@ providers, are outside the contract.
 | `delegate_chunks(artefact_id, chunk_tokens, brief, reduce?)` | implemented, root only ([large inputs](#large-inputs-and-delegate_chunks)) |
 | `ask_user(questions[])`: each question has text, optional options, and a recommended answer | implemented, root only ([05](05-tools-and-isolation.md#ask_user)) |
 | `request_clarification(missing_parameter, options)`, `update_state(...)` | implemented, root only ([harness aids](#harness-aids-for-small-models), [05](05-tools-and-isolation.md#request_clarification)) |
+
+**Deadlines (implemented):** `spawn_agent` takes an optional integer `deadline_s` (10 to 86,400
+seconds), the longest the delegator can wait for the report. Local models that cannot make it are
+passed over, so a deadline can send the task to a hosted model, which costs money when the row
+has a price; the notice says so (see
+[routing extras](04-models-and-routing.md#routing-extras-implemented)). A value outside the range,
+or not a whole number, is refused.
 
 **Single-call tasks (implemented):** `spawn_agent` with `single_call: true` (default false) starts
 a subagent that is given the brief and no tools (no files, commands, web, memory or workflow
