@@ -18,7 +18,20 @@ fail() {
 
 [[ "${SEARXNG_COMMIT:-}" =~ ^[0-9a-f]{40}$ ]] || fail "SEARXNG_COMMIT is not a 40-hex commit"
 [[ "${SEARXNG_PYTHON:-}" =~ ^3\.[0-9]+$ ]] || fail "SEARXNG_PYTHON is not a minor version"
+[[ "${SEARXNG_ARCHIVE_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || fail "SEARXNG_ARCHIVE_SHA256 is not a SHA-256"
+[[ "${UV_VERSION:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "UV_VERSION is not a version"
+for target in x86_64_pc_windows_msvc aarch64_pc_windows_msvc x86_64_apple_darwin aarch64_apple_darwin x86_64_unknown_linux_gnu aarch64_unknown_linux_gnu; do
+  var="UV_SHA256_$target"
+  [[ "${!var:-}" =~ ^[0-9a-f]{64}$ ]] || fail "$var is not a SHA-256"
+done
 [ -f "$lock" ] || fail "$lock is missing"
+for list in engines.txt engines-extra.txt engines-refused.txt; do
+  [ -s "runtimes/searxng/$list" ] || fail "runtimes/searxng/$list is missing or empty"
+done
+# The engines on by default are never a refused (challenge-solving) one.
+refused="$(grep -v '^#' runtimes/searxng/engines-refused.txt | sort)"
+on="$(cat runtimes/searxng/engines.txt runtimes/searxng/engines-extra.txt | grep -v '^#' | sort)"
+[ -z "$(comm -12 <(printf '%s\n' "$refused") <(printf '%s\n' "$on"))" ] || fail "an engine is both on by default and refused"
 [ -f runtimes/searxng/imperium_searxng.py ] || fail "the launcher is missing"
 
 grep -qE "^granian==${GRANIAN_VERSION//./\.} " "$lock" || fail "the lock does not pin granian==$GRANIAN_VERSION"
@@ -39,6 +52,9 @@ if [ -n "$base" ] && [ "$base" != 0000000000000000000000000000000000000000 ]; th
     fail "cannot fetch the base commit $base to check the change"
   if git diff "$base" HEAD -- runtimes/searxng.env | grep -qE '^[+-]SEARXNG_COMMIT='; then
     git diff --quiet "$base" HEAD -- "$lock" && fail "SEARXNG_COMMIT changed without a change to $lock"
+    # A new commit must be an ancestor of upstream master as it is now. Asked of GitHub here (needs
+    # GH_TOKEN), never read from seen.txt, which a pull request could edit.
+    bash scripts/searxng-pin.sh ancestry "$SEARXNG_COMMIT" || fail "SEARXNG_COMMIT is not an ancestor of upstream master"
   fi
 fi
 echo "SearXNG pin: ok"
