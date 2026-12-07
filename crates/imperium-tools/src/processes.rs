@@ -418,7 +418,7 @@ impl Processes {
             pumps.push(tokio::spawn(pump(stderr, Arc::clone(&output))));
         }
         let (status_tx, status) = watch::channel(None);
-        let (kill, mut killed) = oneshot::channel::<()>();
+        let (kill, killed) = oneshot::channel::<()>();
         let started = Instant::now();
         let ran = Arc::new(OnceLock::new());
         let waiter_ran = Arc::clone(&ran);
