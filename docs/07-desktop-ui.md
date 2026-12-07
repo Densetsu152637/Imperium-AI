@@ -83,7 +83,7 @@ changed, its context, what one question costs, how much of the last one was cach
 pages or tool results in its context), its questions newest first with who asked, how each ended,
 what it cost and the answer (marked when degraded or possibly holding outside material), an
 **Ask** box that asks it as you (`session.agent_ask`; the question and answer appear in the list),
-and **Retire**. The cards and questions come from the session's events (`sessions/knowledge.ts`).
+and **Retire**. The cards and questions come from the session's events (`packages/client/src/sessions/knowledge.ts`).
 
 Choosing a line (or the subagent's title in the transcript) opens its log in the main session
 panel in place of the root's transcript; choosing it again, the breadcrumb's **←
@@ -156,7 +156,7 @@ several runs (around tool calls) are separate rows. A run whose `thinking_finish
 (the daemon died) is closed when its turn ends, fails or pauses, or the next turn starts: it reads
 *Thought for N seconds* from the fragments' own timestamps (`at_ms`, so a replayed session and the
 time shown after reopening do not use this window's clock), or plainly *Thought* when it has none
-(`apps/desktop/src/sessions/thinking.ts`, `components/ThinkingBlock.tsx`).
+(`packages/client/src/sessions/thinking.ts`, `components/ThinkingBlock.tsx`).
 
 ### Tool calls (implemented)
 
@@ -177,7 +177,7 @@ kind count as *used 2 other tools*, or *Used 4 tools* when none has one). While 
 runs the line shows a spinner and the latest running call's summary; once all have ended it
 shows a cross when any failed, otherwise a check. Opening it lists the calls as the rows above,
 each still opening on its own. A lone call stays its own row. A subagent's log folds its calls the same way, and a session search hit on a folded call lands on its group's
-line (`apps/desktop/src/sessions/toolCalls.ts`, `components/ToolGroup.tsx`).
+line (`packages/client/src/sessions/toolCalls.ts`, `components/ToolGroup.tsx`).
 
 ### Free scroll while streaming (implemented)
 
@@ -190,7 +190,7 @@ pill with a down arrow floats over the bottom of the transcript while it is not 
 shows how many items arrived since following stopped, or a dot when only streamed text did.
 Choosing it, scrolling back to within 32 px of the bottom, sending a message, or opening another
 session or subagent follows again. A session search hit stops following so the hit stays in view.
-The rules are pure functions in `apps/desktop/src/sessions/follow.ts` (tested in `test/follow.test.ts`);
+The rules are pure functions in `packages/client/src/sessions/follow.ts` (tested in `packages/client/test/follow.test.ts`);
 `sessions/useFollowScroll.ts` wires them to the transcript for both views, and
 `components/JumpToLatest.tsx` draws the pill.
 
@@ -202,7 +202,7 @@ under the sent message says what, with an elapsed timer and the action that ends
 wait; it clears on the first output. A message this window sent shows at once, dimmed, until
 its `turn_started` adds it to the transcript (or `message_queued` puts it in the queue, or the
 session turns out to need a model). The line reads, from the session's events
-(`apps/desktop/src/sessions/waits.ts`):
+(`packages/client/src/sessions/waits.ts`):
 
 - `local_model_waiting` by reason, one sentence naming the model by its alias: *Loading
   Qwen 3…*, *Growing Qwen 3's context pool…*, *Waiting for room in Qwen 3's context cache…*,
@@ -284,7 +284,7 @@ the others and follow the open session.
   takes an address the user types, which wins until the agent opens a different page. Only
   `localhost` and `127.0.0.1` (http or https, no user name or password; not `[::1]`, which the
   window's content security policy cannot name) are shown: the page runs scripts inside the
-  app window, so `previewUrl` (`src/sessions/preview.ts`) refuses anything else with the reason (and
+  app window, so `previewUrl` (`packages/client/src/sessions/preview.ts`) refuses anything else with the reason (and
   checks every page it frames, including the one an agent opened), the daemon applies the same
   rule to agents' URLs, and the window's content security policy allows frames from those
   origins only, so a redirect cannot load a remote site either. A development build is served
@@ -484,6 +484,42 @@ has no code that names `plugins.approve` or `plugins.approval_challenge` (a test
   runs `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)` (the one `unsafe` call, in
   `imperium-ipc`'s Windows module that already allows it), so a DLL planted in the current directory or on
   `PATH` is not loaded by name. A failure is printed and the app carries on.
+
+### Terminal relay (implemented, panel not built)
+
+The webview never holds a terminal connection. The daemon answers `terminal.*` only to the
+installed desktop app on its local socket, and the webview's own connection is the loopback
+socket with a token any mod's page could also open, so the app's native side
+(`src-tauri/src/terminal.rs`) holds one connection of its own and relays.
+
+- **Commands.** `terminal_open`, `terminal_attach`, `terminal_detach`, `terminal_input`,
+  `terminal_resize`, `terminal_close` and `terminal_list`, permitted in `capabilities/default.json`
+  to `main` and `panel-*` and to the app's own origin only. Each takes `url`, the URL the window is
+  connected to, and is refused unless it is the one `daemon.json` records: a window connected to a
+  remote daemon is told terminals are local only. `terminal_open` and `terminal_attach` take a
+  Tauri `Channel`, which receives `output` (`terminal_id`, `seq`, base64 `data`), `lagged`,
+  `changed`, `closed`, `disconnected` and `refused` events; a window that closes detaches. A chunk
+  that skips ahead of the sequence number a window expects is reported as `lagged`, and the window
+  attaches again with `since`.
+  The access control list treats a page on the app's own `imperium-mod` protocol as local to the window
+  that holds it, so each command also requires the window's recorded address (not anything the page
+  says) to be the app's own, and refuses a request whose `Origin` differs from it, so a window that holds a mod's page (the
+  `imperium-mod` protocol or any other non-app address) is refused. The `url` match is a usability guard that tells a user their window is attached to
+  another daemon; it is not the boundary, which is the daemon's own identity check.
+- **Connection.** One, opened on first use over the daemon's local socket (never loopback TCP; with
+  no local socket the commands say so) and opened again after a daemon restart. It takes no lease:
+  the app's own already holds the daemon. The start-up environment check of
+  [Plugin approval](#plugin-approval-implemented) applies, and the relay also refuses `WEBKIT_INSPECTOR_SERVER` and
+  `WEBKIT_INSPECTOR_HTTP_SERVER` (WebKitGTK's remote inspector, which would let another process drive
+  the window that types into terminals) on its own, not through the shared list; `GTK_MODULES` is not
+  refused. The relay logs terminal ids and sizes, never bytes.
+- **Main-context mods.** A trusted mod that runs in the app's own window could type into a terminal,
+  so the relay calls `mods.list` on its own connection and refuses while any installed mod has
+  `main_context` and `trusted` and is not `modified`, deciding from that install state alone and
+  never from the `enabledMods` setting the window can write. It asks before every open and attach
+  and at most every 5 s otherwise; an answer that names such a mod is latched until the app restarts
+  (turning the mod off or removing it does not lift it, since it may already have run), and every
+  attachment is dropped.
 
 ## Panels
 
@@ -976,9 +1012,12 @@ title at `--fs-lg`; the highlight is a `--radius` ring in `--focus` and the dimm
   seconds, any panel will do), and never while a dialog or a pending approval is on screen. An install
   whose settings document predates the tour is marked `existing` when loaded, so people updating
   are not shown it (they can still start it). Resetting app settings keeps the setting.
+- **Help menu.** The title bar has a *Help* menu (the info icon, before Connectors) with *Take the
+  tour*, *Keyboard shortcuts* (Settings → Keyboard) and *About Imperium* (Settings → About); its
+  entries are listed in `tour/helpMenuItems.ts`.
 - **Restartable.** *Take the tour* is a command in the palette (keywords: tutorial, help,
-  onboarding) and a button in Settings → About; both close the windows over the workspace and start
-  from the first step.
+  onboarding), an entry of the Help menu and a button in Settings → About; all close the windows
+  over the workspace and start from the first step.
 - **Accessible.** The card is a modal dialog named and described by its title and text; focus moves
   to it on each step and stays inside it (Tab and Shift+Tab wrap), Right Arrow (or Enter on the card)
   goes on, Left Arrow goes back, Esc skips, and each step after the first is announced, with its
@@ -1000,6 +1039,16 @@ title at `--fs-lg`; the highlight is a `--radius` ring in `--focus` and the dimm
 
 Sequencing, skipping missing targets, the persisted outcome, and card placement are pure functions
 tested in `test/tourSteps.test.ts`.
+
+**Contextual first-use tips.** The first time a feature is on screen (the composer, the Approvals,
+Review, Agents, Browser or Preview panel), a small note appears in the bottom-right corner and says
+what it is for. Each tip shows once: it is recorded in the app setting `tipsSeen` as it appears and
+kept by *Reset app settings*, like the tour. A tip waits until its feature has been on screen for
+a moment, steps aside while a dialog is open, and does not show during the tour or in a panel
+window. It never takes focus or blocks input; it is a polite live region (`role="status"`), has a
+Dismiss button reachable with Tab, and Esc dismisses it when focus is in the tip or on nothing, so
+Esc in the composer or a menu keeps its own meaning. Tips are declarative (`FIRST_USE_TIPS` in
+`src/tour/tips.ts`, drawn by `src/tour/FirstUseTips.tsx`) and tested in `test/tips.test.ts`.
 
 ## Accessibility (implemented)
 

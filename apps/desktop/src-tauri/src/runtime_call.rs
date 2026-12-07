@@ -135,6 +135,8 @@ fn user_only_setting(key: &str) -> bool {
             "harness.settings",
             "limits",
             "hardware.ram_mb",
+            "worktrees",
+            "sessions.worktree_dir",
         ]
         .iter()
         .any(|group| {

@@ -15,7 +15,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type { PermissionSet, SessionSummary } from "@imperium/protocol";
 
-import type { DaemonConnection } from "./client";
+import type { DaemonConnection } from "@imperium/client";
 
 /** The Tauri command bridge, injected so a test can stand in for it. */
 export type Bridge = { inside: boolean; invoke: (command: string, args: Record<string, unknown>) => Promise<unknown> };

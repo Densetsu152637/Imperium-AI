@@ -11,14 +11,23 @@ description = "Built-in agent tools (files, commands) confined to a workspace"
 imperium-api = { version = "0.2.0", path = "../imperium-api" }
 # Children inherit no descriptor beyond stdio (`close_inherited_on_exec`).
 imperium-ipc = { version = "0.2.0", path = "../imperium-ipc" }
+# The cap units commands run in (`caps`).
+imperium-limits = { path = "../imperium-limits" }
 imperium-policy = { version = "0.2.0", path = "../imperium-policy" }
 # Walks folders for glob and grep the way ripgrep does, honouring .gitignore and .ignore files.
 ignore = "0.4.23"
 regex = "1.13.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+# The private, randomly named folder container runs write their ID files to (`caps`).
+tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["process", "fs", "time", "io-util", "rt", "macros", "sync"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Tier 1 on a server: restricts the command's own file and TCP access before it runs, with no
+# namespace or mount (`isolation.os_backend = "landlock"`).
+landlock = "0.4.8"
 
 [target.'cfg(windows)'.dependencies]
 # Background commands run in a Job Object that kills every process in it when it is closed.
