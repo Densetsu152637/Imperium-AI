@@ -1846,7 +1846,15 @@ mod tests {
         browser.open(&format!("{base}/"), false).await.unwrap();
         assert!(browser.last_download().is_none());
         browser.click("#dl").await.unwrap();
-        let notices = browser.notices().await;
+        // The browser reports the download when its response arrives, which under the load of
+        // many browsers at once can take longer than one look waits; look again for a while.
+        let mut notices = Vec::new();
+        for _ in 0..50 {
+            notices = browser.notices().await;
+            if !notices.is_empty() {
+                break;
+            }
+        }
         assert!(
             notices
                 .iter()
