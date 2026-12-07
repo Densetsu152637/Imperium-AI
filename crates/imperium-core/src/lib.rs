@@ -27,6 +27,7 @@ mod eval;
 mod events;
 mod export;
 mod extension_install;
+pub mod files;
 mod github_token;
 pub mod harnesses;
 mod initiative;

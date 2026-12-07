@@ -7,6 +7,7 @@
 //!
 //! - [`conn`]: the process's one debugger connection, shared by every session in it;
 //! - [`host`]: starting a process through a [`Launcher`] and waiting until it is ready;
+//! - [`proxy`]: the daemon's proxy, the only way out of a process, which refuses private addresses;
 //! - [`session`]: a session's tabs and the actions on them ([`Browser`]);
 //! - [`service`]: which process a session's context goes in, and the bounds on them;
 //! - [`tools`]: the `browser_*` tools ([`BrowserTools`]) and the user's takeover.
@@ -16,6 +17,7 @@ use std::time::Duration;
 
 mod conn;
 mod host;
+mod proxy;
 mod service;
 mod session;
 #[cfg(test)]
@@ -23,6 +25,12 @@ mod testing;
 mod tools;
 
 pub use host::{DirectLauncher, Launched, Launcher};
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use proxy::allow_loopback_for_tests;
+pub use proxy::{
+    PortGrant, PreviewPorts, ProxyConfig, ProxyLimits, SessionPorts, SystemUpstream, Upstream,
+};
 pub use service::{Bounds, BrowserConfig, BrowserService, ProfileMode};
 pub use session::Browser;
 pub(crate) use tools::escaped;
@@ -118,14 +126,21 @@ pub fn find_browser() -> Option<PathBuf> {
 }
 
 /// The browser for a test that needs one: where it is installed; where it is not, a skip with a
-/// note, except on CI (the `CI` variable is set), where the runners have one and its absence
-/// means the test would otherwise pass without testing anything.
+/// note, except where a browser is required: `IMPERIUM_REQUIRE_BROWSER=1` (CI's Rust job sets
+/// it; its runners have Chrome installed) or the `CI` variable. There its absence fails the
+/// test, which would otherwise pass without testing anything (the real-browser proxy tests, an
+/// `off` context's own proxy among them).
 #[doc(hidden)]
 pub fn browser_for_tests() -> Option<PathBuf> {
     let found = find_browser();
     if found.is_none() {
-        if std::env::var_os("CI").is_some() {
-            panic!("no Chrome, Chromium, or Edge found on CI; the browser tests would not run");
+        let required = std::env::var("IMPERIUM_REQUIRE_BROWSER").as_deref() == Ok("1")
+            || std::env::var_os("CI").is_some();
+        if required {
+            panic!(
+                "no Chrome, Chromium, or Edge found where a browser is required \
+                 (IMPERIUM_REQUIRE_BROWSER or CI); the browser tests would not run"
+            );
         }
         eprintln!("no Chrome, Chromium, or Edge found; skipping");
     }

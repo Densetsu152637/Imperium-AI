@@ -61,7 +61,7 @@ import { groupToolRuns, itemForEntry } from "../sessions/toolCalls";
 import { WaitLine } from "../components/WaitLine";
 import { describeWait, type Residency } from "../sessions/waits";
 import { modelName, useModelNames } from "../models/modelNames";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { SentAttachments } from "../components/AttachmentChips";
 import { reasoningAvailable } from "../sessions/effort";
 import { Composer } from "./Composer";

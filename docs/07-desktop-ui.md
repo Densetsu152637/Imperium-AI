@@ -1012,9 +1012,12 @@ title at `--fs-lg`; the highlight is a `--radius` ring in `--focus` and the dimm
   seconds, any panel will do), and never while a dialog or a pending approval is on screen. An install
   whose settings document predates the tour is marked `existing` when loaded, so people updating
   are not shown it (they can still start it). Resetting app settings keeps the setting.
+- **Help menu.** The title bar has a *Help* menu (the info icon, before Connectors) with *Take the
+  tour*, *Keyboard shortcuts* (Settings → Keyboard) and *About Imperium* (Settings → About); its
+  entries are listed in `tour/helpMenuItems.ts`.
 - **Restartable.** *Take the tour* is a command in the palette (keywords: tutorial, help,
-  onboarding) and a button in Settings → About; both close the windows over the workspace and start
-  from the first step.
+  onboarding), an entry of the Help menu and a button in Settings → About; all close the windows
+  over the workspace and start from the first step.
 - **Accessible.** The card is a modal dialog named and described by its title and text; focus moves
   to it on each step and stays inside it (Tab and Shift+Tab wrap), Right Arrow (or Enter on the card)
   goes on, Left Arrow goes back, Esc skips, and each step after the first is announced, with its
@@ -1036,6 +1039,16 @@ title at `--fs-lg`; the highlight is a `--radius` ring in `--focus` and the dimm
 
 Sequencing, skipping missing targets, the persisted outcome, and card placement are pure functions
 tested in `test/tourSteps.test.ts`.
+
+**Contextual first-use tips.** The first time a feature is on screen (the composer, the Approvals,
+Review, Agents, Browser or Preview panel), a small note appears in the bottom-right corner and says
+what it is for. Each tip shows once: it is recorded in the app setting `tipsSeen` as it appears and
+kept by *Reset app settings*, like the tour. A tip waits until its feature has been on screen for
+a moment, steps aside while a dialog is open, and does not show during the tour or in a panel
+window. It never takes focus or blocks input; it is a polite live region (`role="status"`), has a
+Dismiss button reachable with Tab, and Esc dismisses it when focus is in the tip or on nothing, so
+Esc in the composer or a menu keeps its own meaning. Tips are declarative (`FIRST_USE_TIPS` in
+`src/tour/tips.ts`, drawn by `src/tour/FirstUseTips.tsx`) and tested in `test/tips.test.ts`.
 
 ## Accessibility (implemented)
 

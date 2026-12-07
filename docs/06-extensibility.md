@@ -1230,20 +1230,32 @@ asking**, using what the operating system says about the caller.
   ancestor, and it is caught only if its environment still carries the mark. The check does not
   depend on the agent being unable to read the token. Isolated tool tiers, the safety floor and the per-agent permission profiles remain the
   controls for the rest.
-- **Required before the main-window loader ships.** The loader must not be built on this check
-  alone. It needs a stronger one first: either confinement the daemon can verify, such as a
-  Windows job object with breakaway disallowed (and `IsProcessInJob` on the caller) or, on
-  Linux, `PR_SET_CHILD_SUBREAPER` so detached descendants stay in the tree, or a confirmation
-  that does not pass through the daemon's protocol at all: a **native, non-webview OS dialog
-  shown by the desktop app**. The native dialog answers the objection to a daemon-owned prompt
-  above, that anything holding the token could answer over the same protocol: it is a window of
-  the desktop app's own process, so answering it takes input into that window, not a call to the
-  daemon, and the app can show the content hash it is confirming. It is much harder to answer
-  than a protocol prompt, not impossible: same-user input automation (`SendInput`, UI
-  Automation, `xdotool`) can click a dialog on the user's desktop, unless the dialog runs on a
-  secure desktop (Windows' UAC-style desktop, which other processes cannot reach) or checks that
-  the input is real (for example, that it is not injected). The loader's precondition is one of
-  those, not the dialog alone.
+- **The stronger check (implemented for `trusted`).** The loader must not be built on the process
+  check alone, so a `trusted` grant also needs the operating system's own confirmation. The daemon
+  stages the mod first, then raises the prompt with the mod's id and content hash, and installs
+  that staged copy only if it passes: polkit on Linux (its own action `org.imperium.mods.trust`,
+  `auth_self`, packaged in the `.deb` and `.rpm`), Touch ID or the device password on macOS,
+  Windows Hello on Windows. It is a window of the OS, not a call over the daemon's protocol, so
+  whatever holds the daemon's token cannot answer it. Unlike a plugin approval, **an OS that
+  offers no check grants nothing**: an unregistered polkit action (an AppImage or source build),
+  no authentication agent, no Hello set up, or a platform without one all leave the mod installed
+  in its sandbox, with the reason; so do a refusal, a cancel and a timeout. The error starts with
+  `trust was not granted`, which is what makes the CLI fall back. The prompt shows the id and
+  hash where the OS can show a reason (macOS, Windows); polkit takes no details, so its message
+  is generic. Debug builds raise no prompt and record `dev`.
+- **How it was confirmed is recorded.** The approval keeps `confirmed: "os" | "dev"`. A release
+  daemon honours only `os`; a record from before the field, or `dev`, is untrusted there, so the
+  user is asked again.
+- **Residual risk.** The approvals file (`mod-approvals.json`) is the user's own data: a process
+  running as the same user can edit it directly and write `trusted` and `confirmed: "os"` itself,
+  without any prompt. The check protects the grant path, not the file. Follow-up before the
+  loader ships: re-confirm at load time (an OS prompt when a trusted mod is first loaded in a
+  session), or keep the record in OS-protected storage the user's other processes cannot write.
+  Also open: same-user input automation that clicks the prompt (a secure desktop or an
+  input-authenticity check), and a Windows job object (breakaway disallowed) or Linux
+  `PR_SET_CHILD_SUBREAPER` for the detached-process gap above. The loader still waits on the
+  policy work under
+  [trusted main-context mods](#trusted-main-context-mods-trust-implemented-loader-not-built).
 
 Contribution points: new panels, modules placeable inside any panel
 ([layout](07-desktop-ui.md#modules-inside-panels)), extensions to any panel's slots, panel wrappers and

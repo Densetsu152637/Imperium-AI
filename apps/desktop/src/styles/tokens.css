@@ -111,6 +111,8 @@
   --z-drop: 3;
   --z-edge: 4;
   --z-sheet: 11;
+  /* A first-use tip: above the workspace, below dialogs (--z-overlay) */
+  --z-tip: 999;
 
   /* Surfaces */
   --bg: #0b0c0e;

@@ -6,7 +6,7 @@ import { PermissionsEditor, samePermissions } from "../components/PermissionsEdi
 import { LoadingState } from "../components/LoadingState";
 import { Notice } from "../components/Notice";
 import { Row } from "../components/SettingsRow";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { userCaller } from "../daemon/userCall";
 
 /** Global path grants and permission rules (`permissions.get` / `permissions.set`), saved to the config file. */
