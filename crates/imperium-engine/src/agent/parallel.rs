@@ -138,6 +138,7 @@ impl Agent {
                 return None;
             }
             let judged = self.workspace.permissions().judge(
+                self.caller(),
                 name,
                 &Target::Other,
                 CallKind::Other { asks: false },
@@ -156,10 +157,10 @@ impl Agent {
         let target = invocation
             .path()
             .map_or(Target::Other, |path| self.workspace.rule_target(path));
-        let judged = self
-            .workspace
-            .permissions()
-            .judge(tool, &target, CallKind::Read, None);
+        let judged =
+            self.workspace
+                .permissions()
+                .judge(self.caller(), tool, &target, CallKind::Read, None);
         matches!(judged.decision, Decision::Run).then_some(Ahead {
             ran: Ran::File(invocation),
             provider: None,

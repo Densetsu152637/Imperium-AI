@@ -12,7 +12,7 @@
 //! ]
 //! ```
 
-use imperium_api::{PathGrant, PathMode, PermissionMode, PermissionRule, RuleAction};
+use imperium_api::{PathGrant, PathMode, PermissionMode, PermissionRule, RuleAction, SubagentPush};
 use serde::{Deserialize, Serialize};
 use toml_edit::{Array, InlineTable, Item, Table, Value};
 
@@ -28,6 +28,9 @@ pub struct PermissionSettings {
     /// The permission mode new sessions start in (`ask`, `default`, `auto`, `accept_edits`,
     /// `plan`, `full`); each session can change its own.
     pub mode: PermissionMode,
+    /// What a subagent's `git push` does: `deny` (the default) refuses it in every mode, `ask`
+    /// asks the user each time. The root agent is not affected.
+    pub subagent_push: SubagentPush,
     /// `[permissions.auto]`: the classifier behind the `auto` mode.
     pub auto: AutoPermissionSettings,
 }
@@ -163,6 +166,7 @@ mod tests {
                 },
             ],
             mode: PermissionMode::Default,
+            subagent_push: SubagentPush::Deny,
             auto: AutoPermissionSettings::default(),
         };
         let saved = save_permissions(&paths, &wanted, Vec::new()).unwrap();
