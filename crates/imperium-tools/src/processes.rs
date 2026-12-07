@@ -6,7 +6,6 @@
 //! output.
 
 use std::collections::VecDeque;
-use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -14,7 +13,7 @@ use imperium_api::framing::defuse_harness_tags;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{oneshot, watch};
 
-use crate::{Sandbox, ToolError, Workspace};
+use crate::{Sandbox, ToolError, Workspace, caps};
 
 /// Background commands one session may run at once.
 pub(crate) const MAX_RUNNING: usize = 8;
@@ -26,10 +25,16 @@ pub(crate) const MAX_BUFFER: usize = 1024 * 1024;
 const MAX_READ: usize = 30_000;
 /// How long `command_stop` waits for the process to end.
 const STOP_WAIT: Duration = Duration::from_secs(10);
+/// How long [`Processes::stop_all_now`] waits for the killed processes to be gone.
+const KILL_CONFIRM_WAIT: Duration = Duration::from_secs(2);
 /// Lines of a finished command's output a completion notice carries.
 const NOTICE_LINES: usize = 5;
 /// Longest line a completion notice carries, in characters.
 const NOTICE_LINE_CHARS: usize = 200;
+/// How many times a stopped command's process group is killed again after the command was
+/// reaped, 20 ms apart, while anything is left in it.
+#[cfg(not(windows))]
+const SWEEPS: usize = 25;
 
 /// A session's background processes. Clones share the table.
 #[derive(Debug, Clone, Default)]
@@ -47,6 +52,12 @@ impl Eq for Processes {}
 struct Table {
     next: u64,
     entries: Vec<Entry>,
+    /// What foreground commands left running in their units (still capped); stopped with the
+    /// session.
+    lingering: Vec<imperium_limits::UnitHandle>,
+    /// This table's claim on its session's cap aggregate, which goes when the table does
+    /// (unless the session has been loaded again since, with a table of its own).
+    session: Option<crate::caps::SessionClaim>,
 }
 
 #[derive(Debug)]
@@ -103,6 +114,9 @@ impl Drop for Table {
                 entry.stop().kill();
             }
         }
+        self.lingering
+            .iter()
+            .for_each(imperium_limits::UnitHandle::stop);
     }
 }
 
@@ -147,23 +161,41 @@ struct KillerInner {
     /// The job holding the command and its descendants; closing it kills them all.
     #[cfg(windows)]
     job: Mutex<Option<win32job::Job>>,
-    /// A container to remove: its runtime and name.
-    container: Option<(String, String)>,
+    /// A container to remove: its runtime and the file its run wrote its ID to.
+    container: Option<(String, std::path::PathBuf)>,
+    /// The cap unit the command runs in, when the daemon has caps for commands: stopping it
+    /// stops the whole tree, and it knows whether anything of it still runs.
+    unit: Option<imperium_limits::UnitHandle>,
 }
 
-/// Runs a short helper program and waits for it, ignoring its output.
-fn quietly(program: &str, args: &[&str]) -> bool {
-    std::process::Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+use crate::caps::quietly;
+
+/// Removes the container whose ID `cidfile` holds, if its run wrote one.
+fn remove_container(runtime: &str, cidfile: &std::path::Path) {
+    let id = std::fs::read_to_string(cidfile).unwrap_or_default();
+    let id = id.trim();
+    if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        quietly(runtime, &["rm", "-f", id]);
+    }
 }
 
 impl Killer {
-    fn new(child: &tokio::process::Child, container: Option<(String, String)>) -> Self {
+    /// A killer for a command in a cap unit.
+    fn unit(
+        unit: imperium_limits::UnitHandle,
+        pid: Option<u32>,
+        container: Option<(String, std::path::PathBuf)>,
+    ) -> Self {
+        Killer(Arc::new(KillerInner {
+            pid,
+            #[cfg(windows)]
+            job: Mutex::new(None),
+            container,
+            unit: Some(unit),
+        }))
+    }
+
+    fn new(child: &tokio::process::Child, container: Option<(String, std::path::PathBuf)>) -> Self {
         #[cfg(windows)]
         let job = child.raw_handle().and_then(|handle| {
             let mut limits = win32job::ExtendedLimitInfo::new();
@@ -177,11 +209,19 @@ impl Killer {
             #[cfg(windows)]
             job: Mutex::new(job),
             container,
+            unit: None,
         }))
     }
 
     /// Kills the command, everything it started, and its container.
     fn kill(&self) {
+        if let Some(unit) = &self.0.unit {
+            unit.stop();
+            if let Some((runtime, cidfile)) = &self.0.container {
+                remove_container(runtime, cidfile);
+            }
+            return;
+        }
         #[cfg(windows)]
         {
             let job = lock(&self.0.job).take();
@@ -202,13 +242,33 @@ impl Killer {
         if let Some(pid) = self.0.pid {
             quietly("kill", &["-KILL", "--", &format!("-{pid}")]);
         }
-        if let Some((runtime, name)) = &self.0.container {
-            quietly(runtime, &["rm", "-f", name]);
+        if let Some((runtime, cidfile)) = &self.0.container {
+            remove_container(runtime, cidfile);
+        }
+    }
+
+    /// After a stopped command was reaped: kills its process group again until it is empty, for
+    /// a short while. A process the command was forking while its group was killed can miss
+    /// that kill (macOS does not hold such a fork back the way Linux does) and would otherwise
+    /// run on. On Windows closing the job already killed every process in it.
+    fn sweep(&self) {
+        #[cfg(not(windows))]
+        if let Some(pid) = self.0.pid {
+            for _ in 0..SWEEPS {
+                if !self.alive() {
+                    return;
+                }
+                quietly("kill", &["-KILL", "--", &format!("-{pid}")]);
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
     }
 
     /// Whether any process the command started may still be alive.
     fn alive(&self) -> bool {
+        if let Some(unit) = &self.0.unit {
+            return unit.alive();
+        }
         #[cfg(windows)]
         {
             lock(&self.0.job).as_ref().is_some_and(|job| {
@@ -227,6 +287,13 @@ impl Killer {
     /// The ids of the processes still alive, for tests.
     #[cfg(test)]
     fn members(&self) -> Vec<u32> {
+        if self.0.unit.is_some() {
+            return if self.alive() {
+                self.0.pid.into_iter().collect()
+            } else {
+                Vec::new()
+            };
+        }
         #[cfg(windows)]
         {
             lock(&self.0.job)
@@ -304,31 +371,50 @@ impl Processes {
         let id = format!("p{}", table.next);
         // Unique across sessions and daemons sharing the container runtime.
         let container = container_name(&id);
-        let mut process = Sandbox::workspace_command(workspace, command, Some(&container))?;
-        process
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        process.process_group(0);
-        let mut child = process
-            .spawn()
-            .map_err(|error| crate::sandbox::spawn_error(&error))?;
-        let killer = Killer::new(
-            &child,
-            match workspace.sandbox() {
-                Sandbox::Container { runtime, .. } => Some((runtime.clone(), container)),
-                _ => None,
+        let scope = workspace.cap_scope();
+        // The container tier: caps as `run` flags, counted against the session while it runs,
+        // and removed by the ID its run writes.
+        let container_run = match workspace.sandbox() {
+            Sandbox::Container { runtime, .. } => Some(caps::container_run(
+                runtime,
+                scope,
+                workspace.owner(),
+                command,
+            )?),
+            _ => None,
+        };
+        let flags = container_run.as_ref().map_or(&[][..], |run| &run.flags[..]);
+        let (process, confinement) =
+            Sandbox::workspace_command(workspace, command, Some(&container), flags)?;
+        let spec = caps::RunSpec::for_sandbox(
+            workspace.sandbox(),
+            confinement.as_ref(),
+            command,
+            scope,
+            workspace.owner(),
+        )?;
+        let container = match (workspace.sandbox(), &container_run) {
+            (Sandbox::Container { runtime, .. }, Some(run)) => {
+                Some((runtime.clone(), run.guard.cidfile().to_owned()))
+            }
+            _ => None,
+        };
+        let mut capped =
+            caps::Capped::spawn(process, spec, false, container_run.map(|run| run.guard))?;
+        let killer = match capped.handle() {
+            Some(handle) => Killer::unit(handle, capped.id(), container),
+            None => match capped.plain() {
+                Some(child) => Killer::new(child, container),
+                None => unreachable!("a command is a unit or a plain child"),
             },
-        );
+        };
         let waiter_killer = killer.clone();
         let output = Arc::new(Mutex::new(Output::default()));
         let mut pumps = Vec::new();
-        if let Some(stdout) = child.stdout.take() {
+        if let Some(stdout) = capped.stdout.take() {
             pumps.push(tokio::spawn(pump(stdout, Arc::clone(&output))));
         }
-        if let Some(stderr) = child.stderr.take() {
+        if let Some(stderr) = capped.stderr.take() {
             pumps.push(tokio::spawn(pump(stderr, Arc::clone(&output))));
         }
         let (status_tx, status) = watch::channel(None);
@@ -337,21 +423,51 @@ impl Processes {
         let ran = Arc::new(OnceLock::new());
         let waiter_ran = Arc::clone(&ran);
         tokio::spawn(async move {
-            let ended = tokio::select! {
-                status = child.wait() => match status {
-                    Ok(status) => match status.code() {
-                        Some(code) => format!("exited with code {code}"),
-                        None => "terminated by a signal".to_string(),
-                    },
-                    Err(error) => format!("failed: {error}"),
+            let mut killed = killed;
+            // Whether `killed` has resolved. A oneshot receiver panics if it is polled again
+            // after it resolved, so the second wait below must not poll it once this is set.
+            let mut stop_asked = false;
+            // `torn_down`: a cap or a stop ends the whole unit, not only the main process.
+            let (ended, torn_down) = tokio::select! {
+                outcome = capped.wait() => match outcome {
+                    caps::Outcome::Exited(Some(code)) => {
+                        (format!("exited with code {code}"), false)
+                    }
+                    caps::Outcome::Exited(None) => ("terminated by a signal".to_string(), false),
+                    // A cap stopped it: the text says which, and who can raise it.
+                    caps::Outcome::Limited(text) => (format!("ended: {text}"), true),
+                    caps::Outcome::Stopped => ("stopped".to_string(), true),
                 },
                 // Asked to stop, or the table (and with it the session) went away.
-                _ = killed => {
-                    let _ = tokio::task::spawn_blocking(move || waiter_killer.kill()).await;
-                    let _ = child.kill().await;
-                    "stopped".to_string()
+                _ = &mut killed => {
+                    stop_asked = true;
+                    // A clone: the sweep after the select needs the waiter's killer too.
+                    let killer = waiter_killer.clone();
+                    let _ = tokio::task::spawn_blocking(move || killer.kill()).await;
+                    capped.kill().await;
+                    ("stopped".to_string(), true)
                 }
             };
+            // A stop that raced the command's own end (it died of the kill before this saw the
+            // request) is still a stop; `try_recv` reads it without polling the receiver again.
+            if !stop_asked && !matches!(killed.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+            {
+                stop_asked = true;
+            }
+            // Now that the command is reaped, kill whatever of its group escaped the first kill.
+            if stop_asked {
+                let killer = waiter_killer.clone();
+                let _ = tokio::task::spawn_blocking(move || killer.sweep()).await;
+            }
+            // The unit's supervisor reports the main process's end before it has killed what
+            // is left of a unit a cap or a stop ended. Wait for that (it is bounded) so the end
+            // is never published while the command still counts as running, nor with a notice
+            // saying processes it started are still running. The supervisor gives up on a
+            // teardown after about 2 s; the bound here only guards against a wedged one, and is
+            // well inside what `Processes::stop` waits for the end.
+            if torn_down {
+                let _ = tokio::time::timeout(Duration::from_secs(5), capped.finished()).await;
+            }
             // Let the pipes drain what is left (they close once every process holding them
             // has ended).
             for pump in pumps {
@@ -359,6 +475,24 @@ impl Processes {
             }
             let _ = waiter_ran.set(started.elapsed());
             let _ = status_tx.send(Some(ended));
+            // What the command left running stays in its unit, capped, until none is left or
+            // it is stopped (a container's share of the session's memory is held that long).
+            if !stop_asked {
+                tokio::select! {
+                    () = capped.finished() => {}
+                    _ = &mut killed => stop_asked = true,
+                }
+            }
+            if stop_asked {
+                // A stop that came after the command's own end has had no sweep yet; one that
+                // was swept above finds the group empty and returns at once.
+                let killer = waiter_killer.clone();
+                let _ = tokio::task::spawn_blocking(move || killer.sweep()).await;
+                if let Some(handle) = capped.handle() {
+                    handle.stop();
+                }
+                capped.finished().await;
+            }
         });
         // Make room: drop the oldest finished processes beyond the limit, only those with
         // nothing left running (dropping one loses its killer). One whose end the agent has not
@@ -392,6 +526,31 @@ impl Processes {
             notified: false,
         });
         Ok(id)
+    }
+
+    /// Names the session whose commands these are, so its cap aggregate is removed with the
+    /// table.
+    pub(crate) fn set_session(&self, session: Option<String>) {
+        let mut table = lock(&self.0);
+        let same = table
+            .session
+            .as_ref()
+            .map(crate::caps::SessionClaim::session)
+            == session.as_deref();
+        if !same {
+            table.session = session.as_deref().map(crate::caps::SessionClaim::new);
+        }
+    }
+
+    /// Keeps what a foreground command left running in its unit, to stop it with the session.
+    pub(crate) fn keep(&self, unit: imperium_limits::UnitHandle) {
+        let mut table = lock(&self.0);
+        table.lingering.retain(imperium_limits::UnitHandle::alive);
+        // A session that keeps starting such commands loses the oldest ones first.
+        while table.lingering.len() >= MAX_KEPT {
+            table.lingering.remove(0).stop();
+        }
+        table.lingering.push(unit);
     }
 
     /// The process's output from byte `since` (by default where the last read stopped), at most
@@ -476,6 +635,7 @@ impl Processes {
     /// The killers of every command that may still have something running, marked stopped.
     fn stop_entries(&self) -> Vec<Killer> {
         let mut table = lock(&self.0);
+        table.lingering.drain(..).for_each(|unit| unit.stop());
         table
             .entries
             .iter_mut()
@@ -488,6 +648,47 @@ impl Processes {
     /// Does not wait for the kills to finish.
     pub fn stop_all(&self) {
         kill_all(self.stop_entries());
+    }
+
+    /// Like [`Processes::stop_all`], but the kills have finished when it returns, for a caller
+    /// about to delete or move the folder the commands may be holding open. It blocks briefly
+    /// (the kill runs helper programs), so call it from a blocking context or accept the pause.
+    pub fn stop_all_now(&self) {
+        let (kill, wait) = {
+            let mut table = lock(&self.0);
+            let mut kill = Vec::new();
+            let mut wait = Vec::new();
+            for entry in &mut table.entries {
+                if entry.active() {
+                    let killer = entry.stop();
+                    wait.push(killer.clone());
+                    kill.push(killer);
+                } else if entry.killed {
+                    // Stopped earlier (`command_stop`, or `stop_all`'s kill still in flight):
+                    // not killed again, but waited for.
+                    wait.push(entry.killer.clone());
+                }
+            }
+            (kill, wait)
+        };
+        for killer in &kill {
+            killer.kill();
+        }
+        let deadline = Instant::now() + KILL_CONFIRM_WAIT;
+        while wait.iter().any(Killer::alive) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The text of every command that is still running or left processes running, oldest
+    /// first, for telling the user what keeps a folder in use.
+    pub fn active_commands(&self) -> Vec<String> {
+        lock(&self.0)
+            .entries
+            .iter()
+            .filter(|entry| entry.active())
+            .map(|entry| entry.command.clone())
+            .collect()
     }
 
     /// Like [`Processes::stop_all`], waiting up to `timeout` for the kills to finish (the
@@ -684,7 +885,7 @@ fn clip_line(line: &str) -> String {
 
 /// `text` without ANSI escape sequences (`ESC [ ... final`, `ESC ] ... BEL` or `ESC \`, and
 /// two-character escapes) and without other control characters (a tab becomes a space).
-fn strip_controls(text: &str) -> String {
+pub(crate) fn strip_controls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(character) = chars.next() {
@@ -806,6 +1007,36 @@ mod tests {
         for id in &ids {
             wait_for_output(&processes, id, ": stopped").await;
         }
+        assert_eq!(processes.running(), 0);
+    }
+
+    #[tokio::test]
+    async fn active_commands_lists_what_runs_and_stop_all_now_ends_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let processes = workspace.processes().clone();
+        assert!(processes.active_commands().is_empty());
+        let id = processes.start(&workspace, slow_printer()).unwrap();
+        wait_for_output(&processes, &id, "started").await;
+        assert_eq!(
+            processes.active_commands(),
+            vec![slow_printer().to_string()]
+        );
+        let members = lock(&processes.0).entries[0].killer.members();
+        assert!(!members.is_empty());
+        processes.stop_all_now();
+        // Gone when the call returns; a short poll only absorbs Windows' lag in reporting it.
+        for _ in 0..20 {
+            if members.iter().all(|pid| !exists(*pid)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            members.iter().all(|pid| !exists(*pid)),
+            "stop_all_now returned with processes still alive"
+        );
+        assert!(processes.active_commands().is_empty());
         assert_eq!(processes.running(), 0);
     }
 

@@ -2093,3 +2093,50 @@ async fn the_root_prompt_teaches_knowledge_agents_only_while_the_feature_is_on()
         assert_eq!(tools.contains("keep_as_knowledge"), enabled);
     }
 }
+
+/// A root whose conversation was labelled (it read secret data) asks no knowledge agent that
+/// answers on a hosted model: the question is refused before any fork runs.
+#[tokio::test]
+async fn a_labelled_root_asks_no_knowledge_agent_on_a_hosted_model() {
+    let lab = Arc::new(Lab::default());
+    let url = serve(Arc::clone(&lab)).await;
+    let dir = tempfile::tempdir().unwrap();
+    files(dir.path());
+    {
+        let session = start(&url, dir.path(), Options::default());
+        let mut events = session.subscribe();
+        research(&session, &mut events, "research the alpha module").await;
+        // A Ratio turn that read a secret leaves this on the root's main conversation.
+        session.notify(SessionEvent::ConversationLabelled {
+            conversation: 1,
+            message: 1,
+            labels: 1,
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let forks_before = lab.forks().len();
+    // Resumed on a local model, with t1's hosted model available.
+    let runtime = Local::new(&url, true);
+    let resumed = start(
+        &url,
+        dir.path(),
+        Options {
+            resume: true,
+            catalog: vec![CatalogModel {
+                id: "m".into(),
+                model: model(&url, "fake:m", "m", None),
+                tier: imperium_config::Tier::Standard,
+                location: imperium_config::Location::Cloud,
+                tags: Vec::new(),
+                named_only: false,
+                cpu_lane: false,
+            }],
+            ..local_options(&runtime)
+        },
+    );
+    let mut events = resumed.subscribe();
+    say(&resumed, &mut events, &ask("t1", "plain")).await;
+    let output = tool_output(&resumed, "root", "ask_agent").unwrap();
+    assert!(output.contains("labelled"), "{output}");
+    assert_eq!(lab.forks().len(), forks_before, "no fork ran");
+}

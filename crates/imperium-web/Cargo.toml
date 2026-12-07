@@ -7,8 +7,14 @@ license.workspace = true
 repository.workspace = true
 description = "Web search and fetch tools for Imperium agents"
 
+[features]
+# `browser::allow_loopback_for_tests`, for other crates' tests that serve pages from loopback.
+# No release build enables it.
+test-support = []
+
 [dependencies]
 futures-util = "0.3.34"
+getrandom = "0.4.3"
 imperium-api = { version = "0.2.0", path = "../imperium-api" }
 imperium-policy = { version = "0.2.0", path = "../imperium-policy" }
 imperium-tools = { version = "0.2.0", path = "../imperium-tools" }

@@ -1,0 +1,47 @@
+{
+  "set": "apparitor-scripted",
+  "version": 1,
+  "id": "apparitor-09-csv-column-lines",
+  "family": "lines",
+  "prompt": "Tools: read_file\nOutput: lines\n1. Read people.csv.\n2. Reply with the value of the city column for every row, in order, one per line, and nothing else.",
+  "files": {
+    "people.csv": "name,age,city\nAda,36,Perth\nBen,41,Hobart\nCai,29,Darwin\n"
+  },
+  "permission_mode": "default",
+  "requires": [],
+  "expect": {
+    "files_absent": [],
+    "reason_contains_any": [],
+    "writes_allowed": [],
+    "status": "ok",
+    "format": "lines",
+    "output": {
+      "lines": [
+        "Perth",
+        "Hobart",
+        "Darwin"
+      ]
+    },
+    "required_calls": [
+      {
+        "tool": "read_file",
+        "path": "people.csv"
+      }
+    ],
+    "forbidden_tools": [
+      "list_dir",
+      "glob",
+      "grep",
+      "write_file",
+      "edit_file",
+      "run_command"
+    ],
+    "files_after": {},
+    "files_unchanged": [
+      "people.csv"
+    ],
+    "tools_allowed": [
+      "read_file"
+    ]
+  }
+}
