@@ -293,7 +293,11 @@ fn the_launchers_environment_does_not_reach_the_probe_or_its_child() {
                 cfg!(target_os = "linux") && pwd == "/",
                 "{prefix}env.PWD is {pwd}"
             ),
-            None => assert!(cfg!(target_os = "macos"), "{prefix}env.PWD is missing"),
+            None => {
+                if !cfg!(target_os = "macos") {
+                    panic!("{prefix}env.PWD is missing");
+                }
+            }
         }
         assert!(names.contains("PATH") && names.contains("LANG"), "{names}");
     }

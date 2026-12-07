@@ -53,6 +53,36 @@ const SPAWN_POINTS: &[(&str, &str, usize, &str)] = &[
         "the `info` probe and the `stats` poll, as above",
     ),
     (
+        "confine/linux.rs",
+        ".output()",
+        1,
+        "run_probe: the availability probe runs `bwrap -- /usr/bin/true` with an empty environment and no workspace; it is reached only from confine::available, which no workspace path calls yet",
+    ),
+    (
+        "confine/linux.rs",
+        "Command::new(",
+        1,
+        "run_probe, as above",
+    ),
+    (
+        "confine/macos.rs",
+        ".output()",
+        1,
+        "run_probe: the availability probe runs `sandbox-exec` on `/usr/bin/true` under a deny-network profile with an empty environment and no workspace; reached only from confine::available",
+    ),
+    (
+        "confine/macos.rs",
+        "Command::new(",
+        1,
+        "run_probe, as above",
+    ),
+    (
+        "confine/mod.rs",
+        "Command::new(",
+        1,
+        "Launch::into_command builds the confined command and starts nothing; no caller in this crate starts it yet, and the one that does must check Workspace::check_host_processes first and add its own line here",
+    ),
+    (
         "exec.rs",
         "Command::new(",
         4,
