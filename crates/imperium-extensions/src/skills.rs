@@ -14,6 +14,13 @@ use crate::agents::text_front_matter;
 const DESCRIPTION_CHARS: usize = 300;
 /// Longest trigger hint shown in the skill index.
 const HINT_CHARS: usize = 150;
+/// Most resource entries listed after a skill's instructions; the rest load by path all the same.
+const RESOURCES_LISTED: usize = 60;
+/// Folders below the skill folder that resource listing descends into.
+const RESOURCE_DEPTH: usize = 3;
+/// Entries resource listing collects before it stops looking, so a skill with a huge tree is not
+/// walked in full for a list of [`RESOURCES_LISTED`].
+const RESOURCES_SCANNED: usize = RESOURCES_LISTED * 10;
 /// `SKILL.md` front matter fields Imperium reads (`name`, `description`, `when_to_use`) or that
 /// only describe the skill (`license`, `compatibility`, `metadata`, `version`). Any other field
 /// Claude Code or the Agent Skills format defines (`allowed-tools`, `model`, `context`, `hooks`,
@@ -288,16 +295,22 @@ fn read_skill(
         other.full_name() == skill.full_name() || (yields_to_bare && other.name == skill.name)
     });
     if taken {
-        if skill.prefix.is_some()
-            && let Some(first) = skills
-                .iter()
-                .find(|other| other.full_name() == skill.full_name())
-        {
+        let winner = skills
+            .iter()
+            .find(|other| other.full_name() == skill.full_name())
+            .or_else(|| {
+                skills
+                    .iter()
+                    .find(|other| yields_to_bare && other.name == skill.name)
+            });
+        // The same folder reached through two sources is not a clash.
+        if let Some(first) = winner.filter(|first| !same_folder(&first.dir, &skill.dir)) {
             problems.push(format!(
-                "{}: the skill {} is shadowed by {} and is not loaded",
+                "{}: the skill {} is shadowed by {} ({}) and is not loaded",
                 file.display(),
                 skill.full_name(),
-                first.dir.display()
+                first.dir.display(),
+                first.origin
             ));
         }
         return;
@@ -406,9 +419,16 @@ pub fn load(skill: &Skill, file: Option<&str>) -> Result<String, String> {
     {
         return Err(format!("{file} must be a path inside the skill folder"));
     }
-    std::fs::read_to_string(skill.dir.join(relative))
-        .map(|text| expand(skill, &text))
-        .map_err(|error| format!("{file}: {error}"))
+    let path = skill.dir.join(relative);
+    refuse_links(&skill.dir, &path).map_err(|error| format!("{file}: {error}"))?;
+    let bytes = std::fs::read(&path).map_err(|error| format!("{file}: {error}"))?;
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(expand(skill, &text)),
+        Err(_) => Err(format!(
+            "{file} is not a text file, so it cannot be loaded; a script or tool can use it at {}",
+            path.display()
+        )),
+    }
 }
 
 /// Files in the skill folder other than `SKILL.md`, relative, up to [`RESOURCE_DEPTH`] folders
@@ -606,5 +626,193 @@ description: Second",
                 .any(|p| p.contains("tools:lint is shadowed by")),
             "{problems:?}"
         );
+    }
+
+    fn skill_text(root: &Path, dir: &str, text: &str) -> Skill {
+        let folder = root.join(dir);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("SKILL.md"), text).unwrap();
+        let (mut skills, problems) = discover(&[(root.to_path_buf(), "user".into())]);
+        assert!(problems.iter().all(|p| !p.contains("no description")));
+        skills.retain(|skill| skill.dir == folder);
+        skills.remove(0)
+    }
+
+    #[test]
+    fn a_block_scalar_description_and_a_list_field_are_read_like_claude_code_reads_them() {
+        let root = tempfile::tempdir().unwrap();
+        let folded = skill_text(
+            root.path(),
+            "folded",
+            "---\nname: folded\ndescription: >-\n  Use when a form needs filling,\n  or a PDF needs reading.\nwhen_to_use: |\n  A PDF is open.\nallowed-tools:\n  - Read\n  - Bash(git:*)\n---\n\nBody.\n",
+        );
+        assert_eq!(
+            folded.description,
+            "Use when a form needs filling, or a PDF needs reading."
+        );
+        assert_eq!(folded.hint.as_deref(), Some("A PDF is open."));
+        assert_eq!(
+            load(&folded, None).unwrap().trim_end(),
+            "# Skill: folded\n\nBody."
+        );
+        let quoted = skill_text(
+            root.path(),
+            "quoted",
+            "---\r\ndescription: \"Say \\\"hi\\\" politely\"\r\n---\r\nBody.\r\n",
+        );
+        assert_eq!(quoted.description, "Say \"hi\" politely");
+    }
+
+    #[test]
+    fn front_matter_that_is_not_the_yaml_subset_still_yields_the_skill() {
+        let root = tempfile::tempdir().unwrap();
+        // An unclosed inline list is not valid for the strict reader; the flat reader keeps the
+        // skill and its description.
+        let odd = skill_text(
+            root.path(),
+            "odd",
+            "---\nname: odd\ndescription: [Draft] Do the thing\nallowed-tools: [Read\n---\nBody.\n",
+        );
+        assert_eq!(odd.name, "odd");
+        assert_eq!(odd.description, "[Draft] Do the thing");
+    }
+
+    #[test]
+    fn a_shadowed_skill_names_the_origin_that_won() {
+        let user = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        write_skill(user.path(), "pdf", "name: pdf\ndescription: Mine");
+        write_skill(project.path(), "pdf", "name: pdf\ndescription: Theirs");
+        let (skills, problems) = discover(&[
+            (user.path().to_path_buf(), "user".into()),
+            (project.path().to_path_buf(), "project".into()),
+        ]);
+        assert_eq!(skills.len(), 1);
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("pdf is shadowed by"), "{problems:?}");
+        assert!(problems[0].contains("(user)"), "{problems:?}");
+    }
+
+    #[test]
+    fn nested_resources_are_listed_with_a_cap_and_a_binary_file_says_why_it_is_not_loaded() {
+        let root = tempfile::tempdir().unwrap();
+        let skill = skill_text(root.path(), "deep", "---\ndescription: Deep\n---\nBody.\n");
+        let nested = skill.dir.join("ooxml/scripts/validation");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("check.py"), "pass").unwrap();
+        std::fs::create_dir_all(skill.dir.join(".git")).unwrap();
+        std::fs::write(skill.dir.join(".git/config"), "x").unwrap();
+        std::fs::write(skill.dir.join("logo.png"), [0x89, b'P', 0xff, 0xfe]).unwrap();
+        let text = load(&skill, None).unwrap();
+        assert!(text.contains("ooxml/scripts/validation/check.py"), "{text}");
+        assert!(!text.contains(".git"), "{text}");
+        assert_eq!(
+            load(&skill, Some("ooxml/scripts/validation/check.py")).unwrap(),
+            "pass"
+        );
+        let error = load(&skill, Some("logo.png")).unwrap_err();
+        assert!(error.contains("not a text file"), "{error}");
+        assert!(error.contains("logo.png"), "{error}");
+
+        for index in 0..70 {
+            std::fs::write(skill.dir.join(format!("ref-{index:02}.md")), "r").unwrap();
+        }
+        let listed = resources(&skill.dir);
+        assert_eq!(listed.len(), RESOURCES_LISTED + 1, "{listed:?}");
+        assert!(listed.last().unwrap().starts_with("... and "), "{listed:?}");
+    }
+
+    #[test]
+    fn a_description_that_starts_with_a_bracket_is_text_not_a_list() {
+        let root = tempfile::tempdir().unwrap();
+        let wip = skill_text(
+            root.path(),
+            "wip",
+            "---\nname: wip\ndescription: [WIP] foo [bar]\nallowed-tools:\n  - Read\n---\nBody.\n",
+        );
+        assert_eq!(wip.description, "[WIP] foo [bar]");
+    }
+
+    #[test]
+    fn the_same_folder_reached_twice_is_not_a_shadowed_skill() {
+        let root = tempfile::tempdir().unwrap();
+        write_skill(root.path(), "pdf", "name: pdf\ndescription: Mine");
+        let (skills, problems) = discover(&[
+            (root.path().to_path_buf(), "user".into()),
+            (root.path().to_path_buf(), "project".into()),
+        ]);
+        assert_eq!(skills.len(), 1);
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
+    fn a_huge_resource_tree_stops_being_walked_and_says_or_more() {
+        let root = tempfile::tempdir().unwrap();
+        let skill = skill_text(root.path(), "big", "---\ndescription: Big\n---\nBody.\n");
+        for index in 0..(RESOURCES_SCANNED + 40) {
+            std::fs::write(skill.dir.join(format!("r-{index:04}.md")), "r").unwrap();
+        }
+        let listed = resources(&skill.dir);
+        assert_eq!(listed.len(), RESOURCES_LISTED + 1, "{listed:?}");
+        let last = listed.last().unwrap();
+        assert!(
+            last.starts_with("... and ") && last.ends_with(" or more"),
+            "{last}"
+        );
+    }
+
+    /// A link (a junction on Windows) at `link` to the folder `target`; false if the machine
+    /// will not make one.
+    fn link_folder(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            let link: PathBuf = link.components().collect();
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(target)
+                .output()
+                .is_ok_and(|output| output.status.success())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            false
+        }
+    }
+
+    #[test]
+    fn a_linked_folder_inside_a_skill_is_not_read() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "private").unwrap();
+        let skill = skill_text(root.path(), "linky", "---\ndescription: Link\n---\nBody.\n");
+        if !link_folder(outside.path(), &skill.dir.join("out")) {
+            return;
+        }
+        let error = load(&skill, Some("out/secret.txt")).unwrap_err();
+        assert!(error.contains("not read"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_file_in_a_skill_is_not_read() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("id_rsa"), "private").unwrap();
+        let skill = skill_text(root.path(), "linky", "---\ndescription: Link\n---\nBody.\n");
+        std::os::unix::fs::symlink(outside.path().join("id_rsa"), skill.dir.join("link")).unwrap();
+        let error = load(&skill, Some("link")).unwrap_err();
+        assert!(error.contains("not read"), "{error}");
+        assert!(!error.contains("private"), "{error}");
+        // A SKILL.md that is a link is refused as well.
+        std::fs::remove_file(skill.dir.join("SKILL.md")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("id_rsa"), skill.dir.join("SKILL.md"))
+            .unwrap();
+        assert!(load(&skill, None).is_err());
     }
 }
