@@ -484,6 +484,10 @@ impl Processes {
                 }
             }
             if stop_asked {
+                // A stop that came after the command's own end has had no sweep yet; one that
+                // was swept above finds the group empty and returns at once.
+                let killer = waiter_killer.clone();
+                let _ = tokio::task::spawn_blocking(move || killer.sweep()).await;
                 if let Some(handle) = capped.handle() {
                     handle.stop();
                 }
