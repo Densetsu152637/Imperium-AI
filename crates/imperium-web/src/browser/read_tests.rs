@@ -19,9 +19,10 @@ use serde_json::{Value, json};
 use super::browser_for_tests;
 use super::find::{FindFuture, FindModel, FindRequest};
 use super::page_model::{Filter, MASK, MAX_OUTPUT};
+use super::proxy::PortGrant;
 use super::service::{BrowserConfig, BrowserService, ProfileMode};
 use super::session::Browser;
-use super::tools::{BrowserSetup, BrowserTools};
+use super::tools::BrowserTools;
 use crate::Web;
 
 const SHOP: &str = include_str!("../../tests/fixtures/browser/read/shop.html");
@@ -123,28 +124,56 @@ async fn serve(pages: Vec<(&'static str, String)>) -> String {
     url
 }
 
-/// A session's browser in a service of its own.
-async fn browser_in(program: &Path, root: &Path) -> (Arc<BrowserService>, Browser) {
+/// The port `site` (one [`serve`] returned) is served on.
+fn port_of(site: &str) -> u16 {
+    site.rsplit(':').next().unwrap().parse().unwrap()
+}
+
+/// A session's browser in a service of its own, which may reach `site`: the fixture server is
+/// on loopback, which the browser's proxy refuses unless it is one of the session's preview
+/// ports. The grant lasts as long as the first value is held.
+async fn browser_in(
+    program: &Path,
+    root: &Path,
+    site: &str,
+) -> ((Arc<BrowserService>, PortGrant), Browser) {
     let service = BrowserService::new(BrowserConfig::new(
         program.to_path_buf(),
         root.join("profile"),
         true,
     ));
+    let grant = service.preview_ports("reads").grant(port_of(site));
     let browser = service.open(ProfileMode::Off, "reads").await.unwrap();
-    (service, browser)
+    ((service, grant), browser)
 }
 
-fn tools_in(program: &Path, root: &Path, model: Option<Arc<dyn FindModel>>) -> BrowserTools {
-    let mut setup = BrowserSetup::private(program.to_path_buf(), root.join("profile"), true);
+/// The browser tools of an `off` session in a service of its own, which may reach `site` while
+/// the grant is held (a shared profile's process admits no preview port).
+fn tools_in(
+    program: &Path,
+    root: &Path,
+    site: &str,
+    model: Option<Arc<dyn FindModel>>,
+) -> (BrowserTools, PortGrant) {
+    let service = BrowserService::new(BrowserConfig::new(
+        program.to_path_buf(),
+        root.join("profile"),
+        true,
+    ));
+    let mut setup = service.session("reads", ProfileMode::Off);
+    let grant = service
+        .preview_ports(&setup.session_id)
+        .grant(port_of(site));
     if let Some(model) = model {
         setup = setup.with_find_model(model);
     }
-    BrowserTools {
+    let tools = BrowserTools {
         web: Web::new(None),
         allow_domains: Vec::new(),
         setup,
         downloads: None,
-    }
+    };
+    (tools, grant)
 }
 
 async fn call(tools: &BrowserTools, name: &str, arguments: Value) -> Result<String, String> {
@@ -219,7 +248,7 @@ async fn the_tree_has_roles_names_refs_and_values_and_the_page_text_is_there() {
     };
     let site = serve(vec![("/shop", SHOP.to_string())]).await;
     let dir = tempfile::tempdir().unwrap();
-    let (_service, mut browser) = browser_in(&program, dir.path()).await;
+    let (_service, mut browser) = browser_in(&program, dir.path(), &site).await;
     on_shop(&mut browser, &site).await;
 
     let tree = browser.read_page(Filter::All, None, None).await.unwrap();
@@ -277,7 +306,7 @@ async fn text_hidden_in_any_way_is_not_returned_by_any_read() {
     };
     let site = serve(vec![("/shop", SHOP.to_string())]).await;
     let dir = tempfile::tempdir().unwrap();
-    let (_service, mut browser) = browser_in(&program, dir.path()).await;
+    let (_service, mut browser) = browser_in(&program, dir.path(), &site).await;
     on_shop(&mut browser, &site).await;
 
     let mut seen = vec![
@@ -328,7 +357,7 @@ async fn credential_fields_read_as_masked_and_their_values_never_appear() {
     };
     let site = serve(vec![("/shop", SHOP.to_string())]).await;
     let dir = tempfile::tempdir().unwrap();
-    let (_service, mut browser) = browser_in(&program, dir.path()).await;
+    let (_service, mut browser) = browser_in(&program, dir.path(), &site).await;
     on_shop(&mut browser, &site).await;
 
     let tree = browser
@@ -389,7 +418,7 @@ async fn credential_fields_read_as_masked_and_their_values_never_appear() {
 
     // Through the tools too, where the tab list and the frame are added.
     let own = tempfile::tempdir().unwrap();
-    let tools = tools_in(&program, own.path(), None);
+    let (tools, _grant) = tools_in(&program, own.path(), &site, None);
     call(
         &tools,
         "browser_open",
@@ -423,7 +452,7 @@ async fn refs_hold_on_one_document_and_go_stale_when_the_tab_navigates() {
     ])
     .await;
     let dir = tempfile::tempdir().unwrap();
-    let (_service, mut browser) = browser_in(&program, dir.path()).await;
+    let (_service, mut browser) = browser_in(&program, dir.path(), &site).await;
     on_shop(&mut browser, &site).await;
 
     let first = browser
@@ -494,7 +523,7 @@ async fn refs_go_stale_across_a_navigation_to_another_site() {
     // whose DOM node ids start again and can repeat the first page's.
     let other = site.replace("127.0.0.1", "localhost");
     let dir = tempfile::tempdir().unwrap();
-    let (_service, mut browser) = browser_in(&program, dir.path()).await;
+    let (_service, mut browser) = browser_in(&program, dir.path(), &site).await;
     on_shop(&mut browser, &site).await;
     let first = browser
         .read_page(Filter::All, None, None)
@@ -537,7 +566,7 @@ async fn where_a_read_was_taken_comes_from_the_browser_not_the_page_script() {
     };
     let site = serve(vec![("/spoof", SPOOF.to_string())]).await;
     let dir = tempfile::tempdir().unwrap();
-    let (_service, mut browser) = browser_in(&program, dir.path()).await;
+    let (_service, mut browser) = browser_in(&program, dir.path(), &site).await;
     browser
         .open_page(&format!("{site}/spoof"), false)
         .await
@@ -558,7 +587,7 @@ async fn where_a_read_was_taken_comes_from_the_browser_not_the_page_script() {
     assert_eq!(view.url, format!("{site}/spoof"));
     assert_eq!(view.title, "Real title");
     let own = tempfile::tempdir().unwrap();
-    let tools = tools_in(&program, own.path(), None);
+    let (tools, _grant) = tools_in(&program, own.path(), &site, None);
     let output = call(
         &tools,
         "browser_open",
@@ -581,7 +610,7 @@ async fn what_a_page_throws_at_the_browsers_scripts_never_reaches_the_agent() {
     };
     let site = serve(vec![("/errors", SCRIPT_ERRORS.to_string())]).await;
     let dir = tempfile::tempdir().unwrap();
-    let tools = tools_in(&program, dir.path(), None);
+    let (tools, _grant) = tools_in(&program, dir.path(), &site, None);
     // The page replaces readyState, click, focus, querySelector and JSON.stringify with ones
     // that throw instructions; the browser's own scripts do not see them, so every tool works,
     // and nothing the page threw comes back.
@@ -639,7 +668,7 @@ async fn a_long_page_is_cut_with_a_note() {
     ])
     .await;
     let dir = tempfile::tempdir().unwrap();
-    let (_service, mut browser) = browser_in(&program, dir.path()).await;
+    let (_service, mut browser) = browser_in(&program, dir.path(), &site).await;
 
     browser
         .open_page(&format!("{site}/links"), false)
@@ -678,7 +707,7 @@ async fn page_content_comes_back_framed_with_a_nonce_the_page_cannot_close() {
     ])
     .await;
     let dir = tempfile::tempdir().unwrap();
-    let tools = tools_in(&program, dir.path(), None);
+    let (tools, _grant) = tools_in(&program, dir.path(), &site, None);
 
     for (name, arguments) in [
         ("browser_open", json!({"url": format!("{site}/notes")})),
@@ -782,7 +811,7 @@ async fn the_read_tools_say_who_they_are_and_end_with_the_tab_list() {
     };
     let site = serve(vec![("/shop", SHOP.to_string())]).await;
     let dir = tempfile::tempdir().unwrap();
-    let tools = tools_in(&program, dir.path(), None);
+    let (tools, _grant) = tools_in(&program, dir.path(), &site, None);
     let opened = call(
         &tools,
         "browser_open",
@@ -826,7 +855,7 @@ async fn a_query_that_matches_by_substring_never_calls_the_model() {
     };
     let site = serve(vec![("/shop", SHOP.to_string())]).await;
     let dir = tempfile::tempdir().unwrap();
-    let (_service, mut browser) = browser_in(&program, dir.path()).await;
+    let (_service, mut browser) = browser_in(&program, dir.path(), &site).await;
     on_shop(&mut browser, &site).await;
     let model = Scripted::replying(vec![Ok(r#"{"refs": ["ref_1"]}"#.into())]);
     let shared: Arc<dyn FindModel> = model.clone();
@@ -861,7 +890,7 @@ async fn with_no_substring_match_the_model_picks_and_its_refs_are_checked() {
     };
     let site = serve(vec![("/shop", SHOP.to_string())]).await;
     let dir = tempfile::tempdir().unwrap();
-    let (_service, mut browser) = browser_in(&program, dir.path()).await;
+    let (_service, mut browser) = browser_in(&program, dir.path(), &site).await;
     on_shop(&mut browser, &site).await;
 
     // The first read gives out refs; find them by reading the interactive tree.
@@ -933,7 +962,7 @@ async fn a_reply_naming_nothing_real_or_no_reply_at_all_returns_no_matches_and_a
     };
     let site = serve(vec![("/shop", SHOP.to_string())]).await;
     let dir = tempfile::tempdir().unwrap();
-    let (_service, mut browser) = browser_in(&program, dir.path()).await;
+    let (_service, mut browser) = browser_in(&program, dir.path(), &site).await;
     on_shop(&mut browser, &site).await;
     let tree = browser
         .read_page(Filter::All, None, None)
@@ -1041,7 +1070,7 @@ async fn a_tool_find_uses_the_models_picks_and_marks_them() {
     // The model names a ref the tool has given out: the first interactive element.
     let model = Scripted::replying(vec![Ok(r#"{"refs": ["ref_1"]}"#.into())]);
     let shared: Arc<dyn FindModel> = model.clone();
-    let tools = tools_in(&program, dir.path(), Some(shared));
+    let (tools, _grant) = tools_in(&program, dir.path(), &site, Some(shared));
     call(
         &tools,
         "browser_open",
