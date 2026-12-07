@@ -9,8 +9,7 @@ import { type FormEvent, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
 import { IconButton } from "../components/IconButton";
 import { Notice } from "../components/Notice";
-import { previewUrl } from "../sessions/preview";
-import type { SessionState } from "../sessions/sessions";
+import { previewUrl, type SessionState } from "@imperium/client";
 
 /** An address the user typed, and the agent's page it replaced (a newer agent page wins). */
 type Typed = { url: string; over: string | null };

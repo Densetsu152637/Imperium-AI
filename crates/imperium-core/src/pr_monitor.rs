@@ -34,6 +34,11 @@ const SUBSCRIBED_INTERVAL: Duration = Duration::from_secs(60);
 const TITLE_CHARS: usize = 200;
 const NAME_CHARS: usize = 100;
 const NAMES_SHOWN: usize = 20;
+/// How many reads in a row that say `UNKNOWN` keep the mergeability last known for the same
+/// head commit and base branch. GitHub works it out lazily and answers `UNKNOWN` for a while
+/// after a change; the card stays on what it knew instead of flapping, and says unknown once a
+/// third read in a row still does.
+const UNKNOWN_HELD: u32 = 2;
 const ERROR_CHARS: usize = 200;
 /// The file in the data folder that lists pull requests whose auto-merge still has to be turned
 /// off (see [`Orphan`]).
@@ -70,6 +75,8 @@ struct Tracked {
     /// differs, the poll turns auto-merge off. `None` when Imperium did not enable it (it was
     /// enabled elsewhere, or before this was recorded): then the poll leaves it alone.
     confirmed_head: Option<String>,
+    /// How many reads in a row had their `UNKNOWN` mergeability replaced by the last known one.
+    unknown_held: u32,
 }
 
 /// A pull request that nothing follows any more (its session was deleted, archived or moved to
@@ -358,6 +365,7 @@ impl PrMonitor {
             next_due: Instant::now(),
             read_at: None,
             confirmed_head: None,
+            unknown_held: 0,
         });
         if tracked.status.is_none() {
             tracked.status = saved;
@@ -1237,6 +1245,11 @@ impl PrMonitor {
                     tracked.last_error = None;
                     tracked.read_at = Some(Instant::now());
                     tracked.next_due = Instant::now() + interval;
+                    hold_known_mergeability(
+                        tracked.status.as_ref(),
+                        &mut fresh,
+                        &mut tracked.unknown_held,
+                    );
                     let changed = match &tracked.status {
                         Some(old) => {
                             fresh.updated_at = old.updated_at;
@@ -1318,6 +1331,30 @@ impl PrMonitor {
             .settings
             .insert(key, (Instant::now(), result.clone()));
         result
+    }
+}
+
+/// GitHub answers `UNKNOWN` for the mergeability of a pull request while it works it out, and
+/// the answer can come back as `UNKNOWN` between two known ones. For the same head commit and
+/// base branch, up to [`UNKNOWN_HELD`] such reads in a row keep what the card showed, so it does
+/// not flap between "can merge", "unknown" and "conflicts". A new head or base shows `UNKNOWN`
+/// at once: what was known was about another commit.
+fn hold_known_mergeability(old: Option<&PrStatus>, fresh: &mut PrStatus, held: &mut u32) {
+    if fresh.mergeable != PrConflictState::Unknown {
+        *held = 0;
+        return;
+    }
+    let Some(old) = old else {
+        return;
+    };
+    if old.mergeable != PrConflictState::Unknown
+        && old.head_sha == fresh.head_sha
+        && old.base == fresh.base
+        && *held < UNKNOWN_HELD
+    {
+        fresh.mergeable = old.mergeable;
+        fresh.merge_state.clone_from(&old.merge_state);
+        *held += 1;
     }
 }
 
@@ -1703,7 +1740,7 @@ pub(crate) fn github_repo(remote: &str) -> Option<String> {
 
 /// The GitHub repository a folder's `origin` remote names, read from the folder's git config
 /// without running anything its configuration names.
-fn origin_repo(folder: &Path) -> Option<String> {
+pub(crate) fn origin_repo(folder: &Path) -> Option<String> {
     let mut command = crate::safe_git::command(folder);
     command.args(["config", "--get", "remote.origin.url"]);
     let output = crate::safe_git::run(&mut command).ok()?;
@@ -1867,6 +1904,63 @@ enabled = false
         let running = state.session(&fork).expect("the fork runs");
         assert!(state.summary(&running).pull_request_url.is_none());
         assert!(state.pr_monitor().url_of(session.id()).is_some());
+    }
+
+    fn read_of(head: &str, base: &str, mergeable: &str) -> PrStatus {
+        let pr = imperium_github::PrStatus {
+            node_id: "n".into(),
+            number: 7,
+            title: "t".into(),
+            url: String::new(),
+            state: "OPEN".into(),
+            is_draft: false,
+            head_ref: "feature".into(),
+            head_sha: head.into(),
+            base_ref: base.into(),
+            is_in_merge_queue: false,
+            review_decision: None,
+            mergeable: mergeable.into(),
+            merge_state: if mergeable == "UNKNOWN" {
+                "UNKNOWN".into()
+            } else {
+                "DIRTY".into()
+            },
+            auto_merge: None,
+            checks: Vec::new(),
+        };
+        build("o/r", 7, &pr, None, false)
+    }
+
+    #[test]
+    fn an_unknown_mergeability_keeps_what_the_card_knew_for_a_short_while() {
+        let known = read_of("abc", "main", "CONFLICTING");
+        assert_eq!(known.mergeable, PrConflictState::Conflicting);
+        let mut held = 0;
+        // Two unknown reads in a row keep "conflicting" (and its merge state) ...
+        for _ in 0..2 {
+            let mut fresh = read_of("abc", "main", "UNKNOWN");
+            hold_known_mergeability(Some(&known), &mut fresh, &mut held);
+            assert_eq!(fresh.mergeable, PrConflictState::Conflicting);
+            assert_eq!(fresh.merge_state, known.merge_state);
+        }
+        // ... the third says unknown, so a state GitHub never settles on is not shown forever.
+        let mut fresh = read_of("abc", "main", "UNKNOWN");
+        hold_known_mergeability(Some(&known), &mut fresh, &mut held);
+        assert_eq!(fresh.mergeable, PrConflictState::Unknown);
+        // A known answer starts the count again.
+        let mut fresh = read_of("abc", "main", "MERGEABLE");
+        hold_known_mergeability(Some(&known), &mut fresh, &mut held);
+        assert_eq!((fresh.mergeable, held), (PrConflictState::Mergeable, 0));
+        // A new head or another base shows unknown at once: the old answer was about another
+        // commit. Nothing known before shows unknown too.
+        for (head, base) in [("def", "main"), ("abc", "next")] {
+            let mut fresh = read_of(head, base, "UNKNOWN");
+            hold_known_mergeability(Some(&known), &mut fresh, &mut held);
+            assert_eq!(fresh.mergeable, PrConflictState::Unknown, "{head} {base}");
+        }
+        let mut fresh = read_of("abc", "main", "UNKNOWN");
+        hold_known_mergeability(None, &mut fresh, &mut held);
+        assert_eq!(fresh.mergeable, PrConflictState::Unknown);
     }
 
     #[test]

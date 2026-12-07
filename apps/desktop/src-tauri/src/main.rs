@@ -15,6 +15,7 @@ mod plugin_approval;
 mod runtime_call;
 mod session_erase;
 mod store;
+mod terminal;
 mod update;
 
 use tauri::Manager;
@@ -35,6 +36,13 @@ fn paint_background(window: &tauri::WebviewWindow) {
         tauri::window::Color(0x0b, 0x0c, 0x0e, 0xff)
     };
     let _ = window.set_background_color(Some(color));
+}
+
+/// The app's configuration, capabilities and assets. The one place `generate_context!` is
+/// expanded: each expansion embeds the Info.plist on macOS, so a second one (a test's) would
+/// define its symbol twice and fail to link.
+pub(crate) fn context<R: tauri::Runtime>() -> tauri::Context<R> {
+    tauri::generate_context!()
 }
 
 fn main() {
@@ -60,6 +68,8 @@ fn main() {
         .manage(plugin_approval::Guard::capture())
         // The connection the Browser panel's takeover goes through (see `browser_takeover`).
         .manage(browser_takeover::Takeover::default())
+        // The relay that carries terminal traffic for the windows (see `terminal`).
+        .manage(terminal::Relay::new())
         .register_uri_scheme_protocol(mod_frames::SCHEME, |_context, request| {
             mod_frames::serve(request)
         })
@@ -91,6 +101,10 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // A window that closes detaches from its terminals.
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                terminal::window_closed(window.app_handle(), window.label());
+            }
             // Closing the main window quits the app, taking any detached panel windows with it
             // (they are not docked, so they reopen at the next start). Exiting here runs the
             // `RunEvent::Exit` handling below.
@@ -129,8 +143,15 @@ fn main() {
             session_erase::session_erase,
             browser_takeover::browser_control,
             browser_takeover::browser_act,
+            terminal::terminal_open,
+            terminal::terminal_attach,
+            terminal::terminal_detach,
+            terminal::terminal_input,
+            terminal::terminal_resize,
+            terminal::terminal_close,
+            terminal::terminal_list,
         ])
-        .build(tauri::generate_context!())
+        .build(context())
         .expect("the Imperium window could not start")
         .run(move |app, event| {
             if let tauri::RunEvent::Exit = event {

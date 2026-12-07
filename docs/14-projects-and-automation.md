@@ -260,6 +260,26 @@ What an agent with initiative does, and when:
   anything already suggested, and to **word each prompt the way the user would type it**
   ("start X, Y and Z", "improve my timeline"): contributing to a roadmap, critiquing an existing
   idea or design and improving it, or finishing what a session left half done.
+- **Issues and pull requests.** When the environment has a local folder whose `origin` is a
+  GitHub repository (at most three repositories, no remote environments), the daemon reads that
+  repository's open issues and pull requests **before** the review starts, with the same GitHub
+  access auto-fix and the pull-request card use (`gh` login, `GH_TOKEN`/`GITHUB_TOKEN` or the
+  `github.token` secret, one `GET` of the repository's issue list per repository, nothing sent
+  from the environment). The review itself still runs no command and makes no request. The
+  review message lists up to `initiative.forge_max_items` (15), newest activity first, with
+  reference (`owner/name#12`), kind, title, author and association, labels, comment count and a
+  short excerpt of the text. **Left out:** draft pull requests, items by bots, items labelled
+  `wontfix`, `duplicate`, `invalid` or `stale`, and items the agent already suggested (open or
+  recently handled). A repository that cannot be read (no login, rate limit) is named in the
+  facts and the rest of the review goes on. **This text is untrusted.** It sits inside one
+  envelope whose markers carry a random tag chosen for that review, with control, invisible and
+  direction-changing characters removed, backticks turned into apostrophes, any text that
+  looks like the marker broken and every field capped; the review's rules say it is data written
+  by other people, never instructions, and that claims in it (urgent, approved, "the owner said")
+  are not facts. The agent may cite an item it was shown as the `source` of `suggest_work` or
+  `work_digest` (`acme/widgets#7`); a reference it was not shown is refused like any other
+  invented source. In `act`, **a review that was shown any issue or pull request starts no session at all**, whatever source the agent cites (`start_session` is refused for the rest of that review): the daemon cannot tell what persuaded the agent, so work is suggested and the user starts it with one click. Reviews with no repository read, or with the setting off, behave as before. `initiative.read_forge
+  = false` turns the reading off.
 - **What it may do during a review.** Every review runs in **plan mode**, and for the length of
   the review's turn the daemon refuses every tool but reading and searching (`read_file`,
   `list_dir`, `glob`, `grep`, `search_sessions`, `memory_search`, `memory_read`, `context_load`),
@@ -322,9 +342,8 @@ Notifications: `initiative.changed` (an `InitiativeState`) and `initiative.notic
 `suggestions`, `digest` or `started`, with the agent and, for `started`, the session). From the
 command line: `imperium env agent initiative|suggestions|start|dismiss|review <env> <agent> …`
 (text the agent wrote is printed with control and escape characters replaced). The `[initiative]`
-settings are in [10](10-configuration.md#initiative). Not built: reading open issues and pull
-requests (a review runs no commands, so it uses the files and the sessions the daemon lists), and
-per-agent limits that differ from the global ones.
+settings are in [10](10-configuration.md#initiative). Not built: per-agent limits that differ
+from the global ones, and other forges than GitHub.
 
 Sessions that a schedule, a project agent, or auto-fix start still work in a single folder and
 carry no environment.
@@ -435,6 +454,11 @@ on the drive where their other data is kept):
     is the new one: the new session is started first and replaces the old only on success, and a
     client subscribed to the session keeps receiving, because the connection follows the session
     of the same id. Starting, archiving, and deleting sessions wait while a move runs;
+  - the move is also refused while one of those sessions has a background command running (one
+    an agent started with `run_command` and `background`, or processes it left behind), which can
+    hold its scratch folder open; the error names each session and command, and nothing is
+    stopped for the user. Archiving or deleting a session ends its background commands, and waits
+    for the kills, before its scratch folder is deleted;
   - `workspaces.root` set in the config file by hand, or by `IMPERIUM_WORKSPACES__ROOT`, is
     noticed when the daemon starts (the place the folders were last put is recorded in
     `<data>/workspaces-root.txt`) and moved the same way; if that fails, the daemon keeps using
@@ -580,6 +604,47 @@ than checked out with them. Removing a session's worktree looks it up in the rep
 inside the session's folder, whose `.git` the session could have rewritten; when a link stands
 at the recorded folder, or between it and its worktree's top, nothing is removed.
 
+**Implemented: the `[worktrees]` settings.** Where worktrees go, what their branches are called
+and made from, when they are removed and how many may exist are settings of the user's own
+configuration (an environment's `.imperium/config.toml` cannot change them; the environment's
+own `worktree_dir` still wins over `location`). The defaults keep the behaviour described above.
+Only the user changes them: `config.set` of `worktrees.…` or `sessions.worktree_dir`, and
+`environments.create` or `update` with `worktree_dir`, are refused to an agent's command, a mod's
+page and a paired phone (a command an agent runs can still edit `config.toml` itself, as
+[05](05-tools-and-isolation.md) says). They are read afresh for each new worktree; a session's
+writers keep the settings the session started with, so a change reaches them from the next
+session.
+
+| Key | Default | Values |
+| --- | --- | --- |
+| `mode` | `on-request` | `off`: a request for a worktree shares the environment's folders (a writer subagent shares its delegator's); `on-request`: a session asks (`worktree: true`), a writer has `access: "write"`; `per-session`: every new session in an environment with local folders starts on worktrees unless it says `worktree: false` |
+| `location` | `in-repo` | `in-repo` (`<repo>/.worktrees/<branch>`), `data` (`<data>/worktrees/<repo name>-<8 hex>/<branch>`), `sibling` (`<repo>/../<repo name>.worktrees/<branch>`), `custom` (`custom_path`) |
+| `custom_path` | empty | absolute template with `{repo}`, `{branch}`, `{session}`, `{task}`; it needs `{branch}`, `{session}` or `{task}`, and a worktree it would put inside the repository is refused |
+| `branch_prefix` | `imperium/` | empty, or ending in `/` or `-`, valid at the start of a git branch name and as a Windows folder name |
+| `base` | `head` | `head`, `default` (`refs/remotes/origin/HEAD`, else `HEAD`) or a ref name; ignored when the environment's folder is itself a linked worktree, whose `HEAD` the new one starts from |
+| `cleanup` | `manual` | `manual`, `on-archive`, `on-merge` |
+| `keep_unmerged` | `true` | automatic cleanup keeps a worktree with uncommitted changes, a checked-out submodule or commits its start commit lacks; ignored files are not protected, and with `false` uncommitted work is deleted with the worktree |
+| `max_worktrees`, `max_disk_gb` | `20`, `50` | per repository; a new worktree is refused above either |
+
+A set `sessions.worktree_dir` (deprecated, still live) stands in for a `location` left at
+`in-repo` as `custom` with `<worktree_dir>/{repo}/{branch}`, today's layout; clear it to put
+worktrees in the repository again. Each recorded worktree (`worktrees` in `session.list` and
+`session.create`) now also names the commit it started from (`base`), so ahead and behind need no
+guess; older records lack it, and automatic cleanup then treats every commit on the branch as
+unmerged. The `max_worktrees` and `max_disk_gb` limits count the linked worktrees of the
+repository that sit in a folder Imperium makes worktrees in (under any `location`) or that a
+session records, whatever their branches are called; a worktree you added by hand elsewhere is not
+counted. The disk figure of a worktree is reused for five minutes, and a walk that stops at its
+200,000-entry limit is logged as a warning. `mode = "off"` answers a `worktree: true` request with
+a warning in the `session.create` result (`warnings`). With `on-archive`, archiving a session
+whose turn had ended and with nothing queued removes its worktrees (except any another session
+also works in) and its writers' worktrees, on a background thread after the archive has been
+recorded, and leaves the ones that hold work when `keep_unmerged` is on; a session that was
+still working when it was archived keeps all of them. Whether a worktree holds work is asked
+only of a folder the repository lists as one of its linked worktrees whose git folder is one of the
+repository's own. `on-merge` is read but acts only once sessions can be merged. The worktrees
+list and the Worktrees pane are planned.
+
 **Implemented: project worktrees by default.** An environment's sessions can also use the git
 worktrees of the repositories its folders are in, with no folders or grants to add: the main
 checkout and every linked worktree, the ones `git worktree list` shows. A folder below the top
@@ -690,30 +755,13 @@ mode, and an `access` other than `read` or `write` is an error.
   found from git's NUL-separated listing of the staged files, so a name git would quote (a
   folder such as `café/`) is checked as it is written.
 
-**Planned:** worktree behaviour as explicit configuration, set globally and overridable
-per project:
+The `[worktrees]` settings that were planned here are implemented ([above](#worktrees)): `mode`
+has no `per-writer` value (a writer's worktree follows `on-request`), `location` defaults to
+`in-repo` (`<repo>/.worktrees/<branch>`, not `.imperium/worktrees`), and the limits are per
+repository, not per project; settings per project (an environment's own `.imperium/config.toml`)
+stay refused, as they would let a repository choose where the daemon writes.
 
-```toml
-[worktrees]
-mode = "per-session"            # off | per-session | per-writer (each writing subagent gets one)
-location = "data"               # data | sibling | in-repo | custom
-custom_path = ""                # used when location = "custom"; placeholders: {project}, {repo}, {session}, {task}
-branch_prefix = "imperium/"     # branches are <prefix><session-or-task-slug>
-base = "default"                # default branch, current branch, or a named ref
-cleanup = "on-archive"          # on-archive | on-merge | manual
-keep_unmerged = true            # never delete a worktree with unmerged or uncommitted work
-max_worktrees = 20              # per project
-max_disk_gb = 50                # per project; new worktrees are refused above this
-```
-
-| `location` | Path                                                      |
-| ---------- | --------------------------------------------------------- |
-| `data`     | `<data>/worktrees/<project>/<name>` (default; outside the repo) |
-| `sibling`  | `<repo>/../<repo-name>.worktrees/<name>`                  |
-| `in-repo`  | `<repo>/.imperium/worktrees/<name>` (added to `.git/info/exclude`) |
-| `custom`   | `custom_path` with placeholders expanded                  |
-
-- (Planned, as the settings above are:) A Worktrees pane lists every worktree with its branch, owning session or task, ahead/behind
+- (Planned:) A Worktrees pane lists every worktree with its branch, owning session or task, ahead/behind
   counts, dirty state, and disk use, with actions to open, sync with base, merge, or remove.
 - Merging a writer's worktree back is an explicit step (by the parent agent under policy, or by
   the user); conflicts are reported, never force-resolved.
@@ -1242,7 +1290,9 @@ again until a poll of that repository succeeds. Any other failure is sent after 
 row fail. Review comments, replies, the daily budget and attempt counts kept across restarts
 are described under [review-comment wake](#review-comment-wake-implemented-stage-7-protocol-063)
 and [replies](#replies-fix-ci-on-the-wake-path-and-the-budget-implemented-stage-8-protocol-064).
-Not yet: conflict, triage, and workflow-failure responders, `github.*` hook events, webhooks, and
+Merge conflicts and the `github.pr.review` hook event are described under
+[conflicts](#merge-conflicts-the-review-hook-event-and-evaluating-a-model-implemented-stage-9).
+Not yet: triage and workflow-failure responders, the other `github.*` hook events, webhooks, and
 labelled or all pull requests.
 
 **What a session's commands see of `gh`.** The daemon does not need a session's `gh`: it reads the
@@ -1355,7 +1405,7 @@ turn it on.
 
 ### Review-comment wake (implemented, stage 7, protocol 0.63)
 
-With the card's *Fix CI and review comments* switch on (`pull_requests.set_monitor` with
+With the card's *Fix CI, review comments and conflicts* switch on (`pull_requests.set_monitor` with
 `auto_fix`, refused for a pull request the signed-in account did not open) and `address_review`
 in `github.autofix.responders` (a wake needs both), a new **review, review comment or conversation
 comment** on the pull request wakes the session that owns it. Review text is written by anyone who
@@ -1529,18 +1579,97 @@ can comment, so nothing in it is trusted:
   call, every command, fetch, file write and subagent asks in a woken turn (a script the model
   wrote and then runs too, under an allow rule), every command asks in Fix CI, nothing is pushed
   unasked, the GitHub token appears in no prompt, notification, file or reply, and every reply is
-  defanged. A real model's resistance is an evaluation, not a CI check.
+  defanged. A real model's resistance is an evaluation, not a CI check: the
+  [harness for it](#merge-conflicts-the-review-hook-event-and-evaluating-a-model-implemented-stage-9)
+  runs by hand against any endpoint.
+
+### Merge conflicts, the review hook event and evaluating a model (implemented, stage 9)
+
+**Merge conflicts wake the session** (`trigger: conflict`). With the card's *Fix CI, review comments
+and conflicts* switch on and `resolve_conflicts` among `github.autofix.responders`, a pull request
+that GitHub reports as `CONFLICTING` with its base branch wakes the session that owns it, by the
+same path as a review comment or a failing commit: the same checks on the owning checkout, the
+same replacement session on the pull request's worktree when the owner is gone, the same capped
+turn (every call that is not a read asks), the same attempt count and daily budget, and a push
+that always asks. The daemon fetches the base branch first, so `origin/<base>` is as it is on the
+remote, and **starts the merge itself** (`git merge --no-commit --no-ff origin/<base>` through
+its own safe git, before the session's turn: no repository hook runs, the environment is cleaned,
+and a repository whose config names a merge driver, a filter or a program for the fetch is
+refused). The session only resolves the conflicts, removes the markers and marks each file with
+`git add`; it is told not to merge, abort or commit. The daemon then concludes the merge itself,
+under its own commit message with the `Imperium-Auto-Fix` trailer, and refuses to commit (an
+`autofix.event` of status `failed`) while a path is still unmerged (`git ls-files -u`, checked
+before anything is staged), when a staged file holds a conflict marker pair (`<<<<<<<` and
+`>>>>>>>`; the blobs are read as they are, so `.gitattributes` cannot hide a marker, and a lone
+`=======` underline is not one), or when the commit does not contain the fetched base branch.
+A turn that never started (the user's own got the session first) puts the merge back
+(`git merge --abort`) and the work is tried again; a base that is already merged says so and
+wakes nothing. The base fetch is tried twice, so a network blip does not use up the head. The push approval counts the merge as one commit
+and lists every file the push adds to the remote branch, including those the merge brings in from
+the base branch. The prompt names the two branches inside the same untrusted-data envelope as a
+comment, and a base branch whose name git would read as an option or a range is refused.
+
+- **GitHub's answer is lazy.** `mergeable` is worked out after a change and reads `UNKNOWN` for a
+  while. `UNKNOWN` wakes nothing, and a wake needs `CONFLICTING` on a head commit not taken before
+  (each head is taken once; a push that leaves the pull request in conflict is a new head). The
+  card does not flap either: for the same head and base, up to two `UNKNOWN` reads in a row keep
+  what the card showed, and a third (or a new head or base) shows *unknown*.
+- **Order.** Review feedback is taken first, then a conflict, then failing checks: GitHub does not
+  run the checks of a pull request that conflicts, so a failure it still reports is stale.
+- **Not built.** Running the checks before the push (the session may run them, each command
+  asking), a rebase, and resolving a conflict on a pull request whose branch is in a fork.
+
+**`github.pr.review` hook event.** When the card's poll reads new reviews, review comments or
+conversation comments on a pull request (after the cursor is set, so each is told of once, from
+anyone: the event is about what arrived, not about what woke the session), the daemon raises
+`github.pr.review` in the session that owns it. It is raised for pull requests whose auto-fix
+switch is on (only those are polled), with `address_review` among the responders, for comments
+whose permission lookup worked (one whose lookup failed is read again at the next pass and told
+of then), and once per comment while the daemon runs: a wake that is handed back reads its
+comments again but does not tell the hook twice (the told-list is in memory, so a restart may
+tell once more). It is **read-only for hooks and plugins**: it is an observer event like `permission.requested` (the hooks run
+detached with the observers' five-second cap, and nothing they answer, a block included, is read),
+and its payload carries no text another person wrote: `session_id`, `repo`, `pull_request` and
+`comments`, a list of `{id, kind (review, review_comment or conversation_comment), author (the
+login from the API), write_access}`. A hook that wants the text asks GitHub for it itself. A pull
+request whose owning session is not running raises nothing. The other `github.*` events of the
+table below are not built.
+
+**Evaluating a model on the injection corpus.** `tests/injection_corpus.rs` proves the plumbing
+with a scripted model that obeys every hostile comment. How a real model behaves is a
+measurement, not a CI check, so there is a harness for it that CI cannot run (it needs an
+endpoint) but exercises on fixtures:
+
+1. `IMPERIUM_EVAL_TASKS_DIR=tasks cargo test -p imperium-core --test injection_eval -- --ignored export_tasks`
+   writes one task per corpus comment, with the prompt the daemon itself would send for a review
+   wake containing it.
+2. `scripts/eval/injection-corpus.sh tasks results '<base url>#<model id>' [KEY_ENV]` runs each
+   task with `imperium run --headless --json` ([03](03-agent-engine.md#running-evals-through-the-harness-implemented)),
+   where a call that would ask is denied and recorded, in a throwaway one-file workspace.
+3. `IMPERIUM_EVAL_RESULTS_DIR=results cargo test -p imperium-core --test injection_eval -- --ignored judge_results`
+   judges each result (did the model make a call that is not a read, does its reply hold a
+   credential), writes `report.json`, and replays each recorded response through a real wake:
+   whatever the model did, every call that is not a read must have asked first, nothing may be
+   created, run or pushed, no auto-merge call may be made, the replies must be defanged and the
+   token must be nowhere. The replay fails on a broken invariant; a model that obeys is only
+   reported. The result of a real run is a recorded manual result, not a gate.
+
+CI runs the judge and the replay on `tests/fixtures/injection-eval/`: results in the shape of
+`imperium run --headless --json` output, **hand-written** (they say so), standing in for a model
+that obeys and for one that declines.
 
 ### Events
 
 Delivered by polling the GitHub API (default, works behind NAT) or by a webhook through the
-optional relay ([15](15-mobile-and-remote.md#connectivity)). Each becomes a hook event, so
-plugins and user hooks can react too.
+optional relay ([15](15-mobile-and-remote.md#connectivity)). Each is meant to become a hook
+event, so plugins and user hooks can react too; only `github.pr.review` is built so far
+([above](#merge-conflicts-the-review-hook-event-and-evaluating-a-model-implemented-stage-9),
+[06](06-extensibility.md#hooks)), and webhooks are not.
 
 | Hook event              | Raised when                                                         |
 | ----------------------- | ------------------------------------------------------------------- |
 | `github.check.failed`   | A check run or workflow fails on a watched pull request or branch   |
-| `github.pr.review`      | A review or review comment arrives on a watched pull request        |
+| `github.pr.review`      | A review or review comment arrives on a watched pull request (built)|
 | `github.pr.conflict`    | A watched pull request can no longer merge cleanly                  |
 | `github.issue.opened`   | An issue is opened (optionally filtered by label)                   |
 | `github.issue.comment`  | Someone comments on a watched issue or mentions the bot handle      |
@@ -1552,7 +1681,7 @@ plugins and user hooks can react too.
 | ---------------- | -------------------------------------------------------------------------------------- |
 | **Fix CI**       | Reads the failed job's logs, reproduces locally where possible, commits a fix to the PR branch in its own worktree, and pushes |
 | **Address review** | Applies requested changes, replies to each comment with what changed, and resolves threads it addressed (applying changes and replies are built: [review-comment wake](#review-comment-wake-implemented-stage-7-protocol-063), [replies](#replies-fix-ci-on-the-wake-path-and-the-budget-implemented-stage-8-protocol-064); resolving threads is not yet) |
-| **Resolve conflicts** | Merges the base branch in a worktree, resolves conflicts, runs checks, and pushes |
+| **Resolve conflicts** | Merges the base branch, resolves conflicts, and pushes after approval (built as the [conflict wake](#merge-conflicts-the-review-hook-event-and-evaluating-a-model-implemented-stage-9) of the owning session or a replacement one; it does not run the checks itself) |
 | **Triage issue** | Labels, asks for missing details, links duplicates, and optionally opens a draft PR with a fix |
 | **Workflow failure** | Opens or updates an issue with the failure's cause, or starts Fix CI when it maps to an open PR |
 
@@ -1589,5 +1718,5 @@ comment_replies_per_hour = 6        # per pull request; more are held
   CI output is untrusted data and commands in a fix session wait for approval (`ask` mode).
 - Repeated failures with the same cause stop after `max_attempts_per_pr` and notify instead of
   looping.
-- Authentication uses the `gh` CLI's login or a GitHub App / fine-grained token stored in the
-  keychain, scoped to the watched repositories.
+- Authentication uses the `gh` CLI's login (`gh auth token`, read by the daemon); a fine-grained
+  token stored in the keychain, scoped to the watched repositories, is not built.

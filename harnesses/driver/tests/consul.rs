@@ -3,7 +3,7 @@
 //! Model calls are answered in call order. Each test first asserts that order through each call's
 //! system prompt, then gives the replies in that order.
 
-use harness_driver::{Ran, run};
+use harness_driver::{Ran, run, run_denied, run_when};
 use serde_json::Value;
 
 const EMPTY: &str = r#"{"findings": []}"#;
@@ -53,6 +53,41 @@ fn clean_plan_replies() -> Vec<&'static str> {
     vec![EMPTY, EMPTY, EMPTY, EMPTY, EMPTY, NO_CLAIMS, "none"]
 }
 
+/// A phrase of the verify pass's frozen system prompt (`think.verify`).
+const VERIFY: &str = "careful assistant called by a program";
+const SUPPORTED: &str = r#"{"status": "supported", "citations": [1], "reasons": "The quote says so."}"#;
+const REFUTED: &str = r#"{"status": "refuted", "citations": [1], "reasons": "The quote says the opposite."}"#;
+const UNKNOWN: &str = r#"{"status": "unknown", "citations": [], "reasons": "The quote does not say."}"#;
+
+/// The replies of a clean plan review, each named by the phrase of its method's prompt, after
+/// `first`. A reply that names its call does not depend on the order the methods run in, which
+/// matters once a method makes a verify call of its own.
+fn plan_replies<'a>(first: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    let mut all = first.to_vec();
+    all.extend([
+        ("small enough to check", EMPTY),
+        ("what kind of", EMPTY),
+        ("does a rule actually license", EMPTY),
+        ("what defeats", EMPTY),
+        ("in what concrete situation", EMPTY),
+        ("Copy out each claim", NO_CLAIMS),
+        ("Name the strongest alternative", "none"),
+    ]);
+    all
+}
+
+/// One finding of a model-pass method, with the extra fields `extra` (a quote, or `absent`).
+fn finding_json(location: &str, impact: &str, extra: &str) -> String {
+    format!(
+        r#"{{"findings": [{{"severity": "acceptance_changing", "location": "{location}", "impact": "{impact}",
+            "confidence": "high", "basis": "check", "fix_or_check": "Fix it.", {extra}}}]}}"#
+    )
+}
+
+fn verify_calls(ran: &Ran) -> usize {
+    order(ran).iter().filter(|m| **m == "think").count()
+}
+
 #[test]
 fn a_clean_plan_is_accepted_by_seven_separate_methods() {
     let ran = run("clean_plan", &clean_plan_replies());
@@ -88,11 +123,10 @@ fn the_persona_slot_reaches_the_model_pass_methods_only_when_on() {
 fn a_planted_finding_reaches_the_critique_with_its_method() {
     let planted = r#"{"findings": [{"severity": "acceptance_changing", "location": "Step 2",
         "impact": "Copying while writes continue loses rows.", "confidence": "high",
-        "basis": "check", "fix_or_check": "Freeze writes or dual-write first."}]}"#;
-    let mut replies = clean_plan_replies();
-    replies[2] = planted; // warrant
-    let ran = run("clean_plan", &replies);
-    assert_eq!(order(&ran), PLAN_ORDER);
+        "basis": "check", "fix_or_check": "Freeze writes or dual-write first.",
+        "quote": "Copy the rows to MySQL."}]}"#;
+    let ran = run_when("clean_plan", &plan_replies(&[("does a rule actually license", planted), (VERIFY, SUPPORTED)]));
+    assert_eq!(verify_calls(&ran), 1, "{:?}", order(&ran));
     let c = ran.json();
     assert_eq!(c["verdict"], "revise");
     let f = &findings(&c)[0];
@@ -103,11 +137,9 @@ fn a_planted_finding_reaches_the_critique_with_its_method() {
 fn a_citation_the_model_invents_is_dropped_and_its_finding_becomes_judgement() {
     let invented = r#"{"findings": [{"severity": "improvement", "location": "Step 1",
         "impact": "The restore test is not timed.", "confidence": "medium", "basis": "source",
-        "fix_or_check": "Time the restore.", "sources": ["https://invented.example/x"]}]}"#;
-    let mut replies = clean_plan_replies();
-    replies[3] = invented; // defeaters
-    let ran = run("clean_plan", &replies);
-    assert_eq!(order(&ran), PLAN_ORDER);
+        "fix_or_check": "Time the restore.", "sources": ["https://invented.example/x"],
+        "quote": "Back up PostgreSQL and test a restore."}]}"#;
+    let ran = run_when("clean_plan", &plan_replies(&[("what defeats", invented), (VERIFY, UNKNOWN)]));
     let c = ran.json();
     let f = &findings(&c)[0];
     assert_eq!(f["method"], "defeaters");
@@ -119,11 +151,9 @@ fn a_citation_the_model_invents_is_dropped_and_its_finding_becomes_judgement() {
 #[test]
 fn a_blank_finding_is_dropped() {
     let blank = r#"{"findings": [{"severity": "acceptance_changing", "location": " ",
-        "impact": "Something.", "confidence": "high", "basis": "check", "fix_or_check": "x"}]}"#;
-    let mut replies = clean_plan_replies();
-    replies[0] = blank;
-    let ran = run("clean_plan", &replies);
-    assert_eq!(order(&ran), PLAN_ORDER);
+        "impact": "Something.", "confidence": "high", "basis": "check", "fix_or_check": "x",
+        "quote": "Copy the rows to MySQL."}]}"#;
+    let ran = run_when("clean_plan", &plan_replies(&[("small enough to check", blank), (VERIFY, UNKNOWN)]));
     let c = ran.json();
     assert!(findings(&c).is_empty());
     assert_eq!(c["verdict"], "accept");
@@ -156,16 +186,89 @@ fn a_claim_its_own_source_refutes_is_a_source_finding() {
     assert_eq!(f["sources"], serde_json::json!(["https://docs.example/a"]));
 }
 
+const REPORT_ORDER: [&str; 5] = ["grounding", "reproduce", "warrant", "coherence", "defeaters"];
+
+/// What the model copies: one whole claim as a quote, and the operation it names; never numbers.
+fn copy(quote: &str, op: &str) -> String {
+    format!(r#"{{"arithmetic": [{{"op": "{op}", "quote": "{quote}", "location": "Claim 1"}}]}}"#)
+}
+
+fn reproduced(scenario: &str, reply: &str) -> Value {
+    let ran = run(scenario, &[NO_CLAIMS, reply, EMPTY, EMPTY, EMPTY]);
+    assert_eq!(order(&ran), REPORT_ORDER);
+    ran.json()
+}
+
+fn assert_no_finding(c: &Value) {
+    assert_eq!(c["failed"], serde_json::json!([]), "the method ran, it did not fail: {c}");
+    assert!(findings(c).is_empty(), "{c}");
+}
+
 #[test]
 fn wrong_arithmetic_is_recomputed_not_taken_on_trust() {
-    let arithmetic = r#"{"arithmetic": [{"left": 900, "op": "sub", "right": 500, "claimed": 300, "location": "Claim 1"}]}"#;
-    let ran = run("numbers", &[NO_CLAIMS, arithmetic, EMPTY, EMPTY, EMPTY]);
-    assert_eq!(order(&ran), ["grounding", "reproduce", "warrant", "coherence", "defeaters"]);
-    let c = ran.json();
+    let c = reproduced("numbers", &copy("900 ms - 500 ms = 300 ms", "sub"));
     let f = &findings(&c)[0];
     assert_eq!(f["method"], "reproduce");
     assert_eq!(f["location"], "Claim 1");
     assert!(f["impact"].as_str().unwrap().contains("400"), "{f}");
+}
+
+#[test]
+fn correct_arithmetic_is_confirmed() {
+    assert_no_finding(&reproduced("numbers_right", &copy("900 ms - 500 ms = 400", "sub")));
+}
+
+#[test]
+fn a_quote_that_is_not_in_the_artifact_is_dropped_not_recomputed() {
+    // 950 is not in the artifact: Ratio drops the quote, so nothing is reported even though
+    // 950 - 500 differs from the claimed 300, and the method does not fail.
+    assert_no_finding(&reproduced("numbers", &copy("950 ms - 500 ms = 300 ms", "sub")));
+}
+
+#[test]
+fn a_quote_that_holds_two_claims_is_dropped() {
+    // Both claims are wrong; a quote that spans them is neither.
+    let both = copy("900 ms - 500 ms = 300 ms. Claim 2: 800 ms - 300 ms = 400 ms", "sub");
+    assert_no_finding(&reproduced("numbers_two", &both));
+    // Each claim alone is rechecked.
+    let second = copy("800 ms - 300 ms = 400 ms", "sub");
+    assert_eq!(findings(&reproduced("numbers_two", &second)).len(), 1);
+}
+
+#[test]
+fn a_flipped_operation_on_a_genuine_claim_is_dropped() {
+    assert_no_finding(&reproduced("numbers_right", &copy("900 ms - 500 ms = 400", "add")));
+}
+
+#[test]
+fn the_middle_of_a_chain_is_not_read_as_a_claim() {
+    // `500 - 100 = 300` is the tail of `900 - 500 - 100 = 300`: quoting it gives no finding, nor
+    // does quoting the whole chain.
+    assert_no_finding(&reproduced("numbers_chain", &copy("500 - 100 = 300", "sub")));
+    assert_no_finding(&reproduced("numbers_chain", &copy("900 - 500 - 100 = 300", "sub")));
+}
+
+#[test]
+fn an_unspaced_claim_is_still_read() {
+    assert_no_finding(&reproduced("numbers_unspaced", &copy("900-500=400", "sub")));
+    // The same kind of text with a wrong figure is a finding: the claim was found and recomputed.
+    let wrong = copy("900 ms - 500 ms = 300 ms", "sub");
+    assert_eq!(findings(&reproduced("numbers", &wrong))[0]["method"], "reproduce");
+}
+
+#[test]
+fn a_quote_that_is_only_part_of_a_number_is_dropped() {
+    // "00 ms - 500 ms = 300 ms" is in the artifact but starts inside "900".
+    assert_no_finding(&reproduced("numbers", &copy("00 ms - 500 ms = 300 ms", "sub")));
+}
+
+#[test]
+fn an_artifact_with_no_arithmetic_claim_makes_no_reproduce_call() {
+    let ran = run("numbers_prose", &[NO_CLAIMS, EMPTY, EMPTY, EMPTY]);
+    assert_eq!(order(&ran), ["grounding", "warrant", "coherence", "defeaters"]);
+    let c = ran.json();
+    assert_eq!(c["failed"], serde_json::json!([]), "the method ran, it did not fail");
+    assert!(findings(&c).is_empty());
 }
 
 #[test]
@@ -174,7 +277,9 @@ fn a_failing_method_is_listed_and_never_passes_as_an_accept() {
     // under the width-4 fan-out, so a single failing method is not pinned by call order).
     let ran = run("clean_plan", &[]);
     let c = ran.json();
-    assert_eq!(c["failed"].as_array().unwrap().len(), 7, "{c}");
+    // Rival hypotheses only ever add an improvement, so its loss is named in the summary instead.
+    assert_eq!(c["failed"].as_array().unwrap().len(), 6, "{c}");
+    assert!(!c["failed"].as_array().unwrap().iter().any(|m| m == "rivals"), "{c}");
     assert!(findings(&c).is_empty());
     assert_ne!(c["verdict"], "accept", "an incomplete review never accepts");
     assert!(c["summary"].as_str().unwrap().starts_with("Incomplete"), "{c}");
@@ -254,10 +359,9 @@ fn the_critic_adapter_passes_a_clean_plan() {
 fn the_critic_adapter_fails_on_a_high_confidence_finding_as_a_blocker() {
     let planted = r#"{"findings": [{"severity": "acceptance_changing", "location": "Step 2",
         "impact": "Copying while writes continue loses rows.", "confidence": "high",
-        "basis": "check", "fix_or_check": "Freeze writes or dual-write first."}]}"#;
-    let mut replies = clean_plan_replies();
-    replies[2] = planted; // warrant
-    let c = run("critic_plan", &replies).json();
+        "basis": "check", "fix_or_check": "Freeze writes or dual-write first.",
+        "quote": "Copy the rows to MySQL."}]}"#;
+    let c = run_when("critic_plan", &plan_replies(&[("does a rule actually license", planted), (VERIFY, SUPPORTED)])).json();
     assert_eq!(c["pass"], false);
     assert_eq!(c["issues"][0]["severity"], "blocker");
     assert_eq!(c["issues"][0]["location"], "Step 2");
@@ -330,4 +434,313 @@ fn a_review_carries_no_improvements() {
     let c = run("clean_plan", &clean_plan_replies()).json();
     assert_eq!(c["improvements"], serde_json::json!([]));
     assert_eq!(c["out_of_scope"], serde_json::json!([]));
+}
+
+// Quote-anchored findings: every finding quotes the artifact, and the quote is checked.
+
+const DEFEAT: &str = "what defeats";
+const WARRANT: &str = "does a rule actually license";
+const REAL_QUOTE: &str = r#""quote": "Copy the rows to MySQL.""#;
+
+#[test]
+fn a_finding_whose_quote_is_not_in_the_artifact_is_dropped_without_a_verify_call() {
+    let fabricated = finding_json("Step 2", "The copy loses rows.", r#""quote": "Delete the old tables right away.""#);
+    let ran = run_when("clean_plan", &plan_replies(&[(WARRANT, &fabricated), (VERIFY, SUPPORTED)]));
+    assert_eq!(verify_calls(&ran), 0, "{:?}", order(&ran));
+    let c = ran.json();
+    assert!(findings(&c).is_empty(), "{c}");
+    assert_eq!(c["failed"], serde_json::json!([]), "a missed quote is dropped, the method does not fail");
+    assert_eq!(c["verdict"], "accept");
+}
+
+#[test]
+fn a_finding_with_no_quote_and_no_absence_is_dropped() {
+    let bare = finding_json("Step 2", "The copy loses rows.", r#""sources": []"#);
+    let ran = run_when("clean_plan", &plan_replies(&[(WARRANT, &bare), (VERIFY, SUPPORTED)]));
+    assert_eq!(verify_calls(&ran), 0);
+    assert!(findings(&ran.json()).is_empty());
+}
+
+#[test]
+fn a_verified_finding_is_kept() {
+    let real = finding_json("Step 2", "The copy loses rows.", REAL_QUOTE);
+    let ran = run_when("clean_plan", &plan_replies(&[(WARRANT, &real), (VERIFY, SUPPORTED)]));
+    assert_eq!(verify_calls(&ran), 1, "{:?}", order(&ran));
+    let c = ran.json();
+    assert_eq!(findings(&c).len(), 1, "{c}");
+    assert_eq!(findings(&c)[0]["method"], "warrant");
+    assert_eq!(c["verdict"], "revise");
+}
+
+#[test]
+fn a_finding_the_quote_neither_supports_nor_refutes_is_kept() {
+    let real = finding_json("Step 2", "The copy loses rows.", REAL_QUOTE);
+    let ran = run_when("clean_plan", &plan_replies(&[(WARRANT, &real), (VERIFY, UNKNOWN)]));
+    assert_eq!(findings(&ran.json()).len(), 1);
+}
+
+#[test]
+fn a_finding_its_own_quote_refutes_is_dropped() {
+    let real = finding_json("Step 2", "The copy loses rows.", REAL_QUOTE);
+    let ran = run_when("clean_plan", &plan_replies(&[(WARRANT, &real), (VERIFY, REFUTED)]));
+    assert_eq!(verify_calls(&ran), 1, "{:?}", order(&ran));
+    let c = ran.json();
+    assert!(findings(&c).is_empty(), "{c}");
+    assert_eq!(c["failed"], serde_json::json!([]));
+    assert_eq!(c["verdict"], "accept");
+}
+
+#[test]
+fn a_model_absence_finding_is_dropped_and_the_plan_structure_check_stands_alone() {
+    // The plan has no acceptance criteria. The plan-structure check reports that on its own (it is
+    // granularity's own, method "granularity"); the model's absence finding adds nothing and is
+    // never reported on its word.
+    let absent = finding_json("Acceptance", "No acceptance criteria are stated.", r#""absent": true"#);
+    let ran = run_when("plan_no_acceptance", &plan_replies(&[(WARRANT, &absent), (VERIFY, SUPPORTED)]));
+    assert!(order(&ran).contains(&"warrant"), "the warrant method ran: {:?}", order(&ran));
+    assert_eq!(verify_calls(&ran), 0, "an absence finding is not verified against a quote");
+    let c = ran.json();
+    let fs = findings(&c);
+    assert_eq!(fs.len(), 1, "{c}");
+    assert_eq!(fs[0]["method"], "granularity");
+    assert_eq!(fs[0]["location"], "Acceptance");
+    assert!(!fs[0]["impact"].as_str().unwrap().contains("No acceptance criteria are stated"), "{c}");
+    // Positive control: the same reply with a real quote and no `absent` is delivered and kept.
+    let quoted = finding_json("Acceptance", "No acceptance criteria are stated.", r#""quote": "Copy the rows to MySQL.""#);
+    let ran = run_when("plan_no_acceptance", &plan_replies(&[(WARRANT, &quoted), (VERIFY, SUPPORTED)]));
+    assert_eq!(verify_calls(&ran), 1, "{:?}", order(&ran));
+    let c = ran.json();
+    assert!(findings(&c).iter().any(|f| f["method"] == "warrant"), "the control finding is kept: {c}");
+}
+
+#[test]
+fn a_model_absence_finding_on_a_plan_with_criteria_reports_nothing() {
+    let absent = finding_json("Acceptance", "No acceptance criteria are stated.", r#""absent": true"#);
+    let ran = run_when("clean_plan", &plan_replies(&[(WARRANT, &absent)]));
+    assert!(order(&ran).contains(&"warrant"), "{:?}", order(&ran));
+    let c = ran.json();
+    assert!(findings(&c).is_empty(), "{c}");
+    assert_eq!(c["verdict"], "accept");
+}
+
+/// Four quoted findings from one method, the fourth acceptance-changing.
+fn four_findings() -> String {
+    let one = |loc: &str, sev: &str, quote: &str| {
+        format!(
+            r#"{{"severity": "{sev}", "location": "{loc}", "impact": "Problem at {loc} unlike the others.",
+            "confidence": "high", "basis": "check", "fix_or_check": "Fix {loc}.", "quote": "{quote}"}}"#
+        )
+    };
+    format!(
+        r#"{{"findings": [{}, {}, {}, {}]}}"#,
+        one("Step 1", "improvement", "Back up PostgreSQL and test a restore."),
+        one("Step 2", "improvement", "Copy the rows to MySQL."),
+        one("Step 3", "improvement", "Compare row counts."),
+        one("Acceptance", "acceptance_changing", "Row counts match for every table"),
+    )
+}
+
+#[test]
+fn findings_past_the_verify_cap_are_kept_unverified_and_a_blocker_is_verified_first() {
+    let four = four_findings();
+    let ran = run_when(
+        "clean_plan",
+        &plan_replies(&[(WARRANT, &four), (VERIFY, REFUTED), (VERIFY, UNKNOWN), (VERIFY, UNKNOWN), (VERIFY, UNKNOWN)]),
+    );
+    assert_eq!(verify_calls(&ran), 3, "the cap is three verify calls: {:?}", order(&ran));
+    let c = ran.json();
+    // The first verify reply (refuted) went to the blocker, which is verified first, so the blocker
+    // is the one dropped; the three improvements stay, the third of them unverified.
+    assert_eq!(findings(&c).len(), 3, "only the refuted finding is dropped, none for the cap: {c}");
+    assert!(!findings(&c).iter().any(|f| f["location"] == "Acceptance"), "the blocker was verified first: {c}");
+    assert!(findings(&c).iter().any(|f| f["location"] == "Step 3"), "the finding past the cap is kept: {c}");
+    assert_eq!(c["verdict"], "accept");
+}
+
+#[test]
+fn a_finding_the_verify_pass_refutes_is_counted_in_the_summary() {
+    let real = finding_json("Step 2", "The copy loses rows.", REAL_QUOTE);
+    let c = run_when("clean_plan", &plan_replies(&[(WARRANT, &real), (VERIFY, REFUTED)])).json();
+    assert!(c["summary"].as_str().unwrap().contains("dropped 1 finding(s)"), "{c}");
+    let kept = run_when("clean_plan", &plan_replies(&[(WARRANT, &real), (VERIFY, SUPPORTED)])).json();
+    assert!(!kept["summary"].as_str().unwrap().contains("dropped"), "{kept}");
+}
+
+#[test]
+fn a_method_that_fails_twice_fails_the_review_and_it_never_accepts() {
+    // Each try of the warrant method gets a finding, and no verify reply is scripted, so the model
+    // call inside the method fails (ModelFailed) both times.
+    let real = finding_json("Step 2", "The copy loses rows.", REAL_QUOTE);
+    let ran = run_when("clean_plan", &plan_replies(&[(WARRANT, &real), (WARRANT, &real)]));
+    assert_eq!(verify_calls(&ran), 2, "one verify call per try: {:?}", order(&ran));
+    let c = ran.json();
+    assert_eq!(c["failed"], serde_json::json!(["warrant"]), "{c}");
+    assert_ne!(c["verdict"], "accept");
+    assert!(c["summary"].as_str().unwrap().starts_with("Incomplete"), "{c}");
+}
+
+#[test]
+fn a_method_that_fails_once_is_tried_again_and_the_review_completes() {
+    // The first try gets a finding and its verify call fails; the second gets the clean reply.
+    let real = finding_json("Step 2", "The copy loses rows.", REAL_QUOTE);
+    let ran = run_when("clean_plan", &plan_replies(&[(WARRANT, &real)]));
+    assert_eq!(verify_calls(&ran), 1, "{:?}", order(&ran));
+    assert_eq!(order(&ran).iter().filter(|m| **m == "warrant").count(), 2, "{:?}", order(&ran));
+    let c = ran.json();
+    assert_eq!(c["failed"], serde_json::json!([]), "{c}");
+    assert_eq!(c["verdict"], "accept");
+    assert!(findings(&c).is_empty(), "{c}");
+}
+
+const RIVAL: &str = "Name the strongest alternative";
+
+#[test]
+fn a_rival_debate_that_fails_twice_is_named_in_the_summary_and_never_blocks_the_review() {
+    // The rival is named both times, and no debate side is scripted, so the debate fails.
+    let ran = run_when("clean_plan", &plan_replies(&[(RIVAL, "Use logical replication."), (RIVAL, "Use logical replication.")]));
+    let c = ran.json();
+    assert_eq!(c["failed"], serde_json::json!([]), "{c}");
+    assert_eq!(c["verdict"], "accept");
+    assert!(c["methods"].as_array().unwrap().iter().any(|m| m == "rivals"), "{c}");
+    assert!(c["summary"].as_str().unwrap().contains("Advisory pass not run: rival hypotheses"), "{c}");
+}
+
+/// One acceptance-changing finding with this confidence and basis.
+fn weighed_finding(confidence: &str, basis: &str) -> String {
+    format!(
+        r#"{{"findings": [{{"severity": "acceptance_changing", "location": "Step 2",
+            "impact": "The copy loses rows.", "confidence": "{confidence}", "basis": "{basis}",
+            "fix_or_check": "Freeze writes first.", {REAL_QUOTE}}}]}}"#
+    )
+}
+
+#[test]
+fn a_blocker_that_rests_on_judgement_or_low_confidence_is_kept_as_an_improvement() {
+    for (confidence, basis) in [("high", "judgement"), ("low", "check")] {
+        let f = weighed_finding(confidence, basis);
+        let c = run_when("clean_plan", &plan_replies(&[(WARRANT, &f), (VERIFY, SUPPORTED)])).json();
+        assert_eq!(findings(&c).len(), 1, "{c}");
+        assert_eq!(findings(&c)[0]["severity"], "improvement", "{confidence} {basis}: {c}");
+        assert_eq!(c["verdict"], "accept");
+    }
+    // Control: a high-confidence check still blocks.
+    let f = weighed_finding("high", "check");
+    let c = run_when("clean_plan", &plan_replies(&[(WARRANT, &f), (VERIFY, SUPPORTED)])).json();
+    assert_eq!(findings(&c)[0]["severity"], "acceptance_changing", "{c}");
+    assert_eq!(c["verdict"], "revise");
+}
+
+/// One acceptance-changing finding that cites the given source `https://docs.example/a`.
+fn sourced_finding() -> String {
+    format!(
+        r#"{{"findings": [{{"severity": "acceptance_changing", "location": "Step 2",
+            "impact": "The copy loses rows.", "confidence": "high", "basis": "source",
+            "fix_or_check": "Freeze writes first.", "sources": ["https://docs.example/a"], {REAL_QUOTE}}}]}}"#
+    )
+}
+
+#[test]
+fn a_medium_confidence_check_and_a_cited_source_finding_still_block() {
+    for f in [weighed_finding("medium", "check"), sourced_finding()] {
+        let c = run_when("clean_plan", &plan_replies(&[(WARRANT, &f), (VERIFY, SUPPORTED)])).json();
+        assert_eq!(findings(&c).len(), 1, "{c}");
+        assert_eq!(findings(&c)[0]["severity"], "acceptance_changing", "{c}");
+        assert_eq!(c["verdict"], "revise", "{c}");
+    }
+}
+
+#[test]
+fn a_source_finding_the_merge_relabels_as_judgement_is_demoted_too() {
+    // No given source is cited, so `merge` labels the finding judgement; it must not block.
+    let f = weighed_finding("high", "source");
+    let c = run_when("clean_plan", &plan_replies(&[(WARRANT, &f), (VERIFY, SUPPORTED)])).json();
+    assert_eq!(findings(&c).len(), 1, "{c}");
+    assert_eq!(findings(&c)[0]["basis"], "judgement", "{c}");
+    assert_eq!(findings(&c)[0]["severity"], "improvement", "{c}");
+    assert_eq!(c["verdict"], "accept", "{c}");
+}
+
+#[test]
+fn a_lost_rival_debate_is_an_improvement_and_never_acceptance_changing() {
+    // The rival is named, both sides argue two rounds, and the judge says the rival is better.
+    let judged = r#"{"verdict": "fail", "score": 0.1, "reasons": "The rival is clearly better."}"#;
+    let ran = run_when(
+        "clean_plan",
+        &plan_replies(&[
+            (RIVAL, "Use logical replication."),
+            ("You argue one side", "An argument."),
+            ("You argue one side", "An argument."),
+            ("You argue one side", "An argument."),
+            ("You argue one side", "An argument."),
+            ("Pass when the artifact's own approach", judged),
+        ]),
+    );
+    let c = ran.json();
+    assert_eq!(c["failed"], serde_json::json!([]), "{c}");
+    let rivals: Vec<&Value> = findings(&c).iter().filter(|f| f["method"] == "rivals").collect();
+    assert_eq!(rivals.len(), 1, "{c}");
+    assert!(rivals.iter().all(|f| f["severity"] != "acceptance_changing"), "{c}");
+    assert_eq!(c["verdict"], "accept", "{c}");
+}
+
+#[test]
+fn a_method_that_is_refused_is_not_retried() {
+    // `Denied` would fail the same way again: the warrant method is called once, and fails the review.
+    let ran = run_denied("clean_plan", &plan_replies(&[]), &[WARRANT]);
+    assert_eq!(order(&ran).iter().filter(|m| **m == "warrant").count(), 1, "{:?}", order(&ran));
+    let c = ran.json();
+    assert_eq!(c["failed"], serde_json::json!(["warrant"]), "{c}");
+    assert_ne!(c["verdict"], "accept");
+}
+
+#[test]
+fn a_judgement_blocker_never_displaces_the_real_blocker_it_duplicates() {
+    let judged = weighed_finding("high", "judgement");
+    let real = weighed_finding("medium", "check");
+    let c = run_when(
+        "clean_plan",
+        &plan_replies(&[(WARRANT, &real), (VERIFY, SUPPORTED), ("what defeats", &judged), (VERIFY, SUPPORTED)]),
+    )
+    .json();
+    let blockers = findings(&c).iter().filter(|f| f["severity"] == "acceptance_changing").count();
+    assert_eq!(findings(&c).len(), 1, "{c}");
+    assert_eq!(blockers, 1, "{c}");
+    assert_eq!(c["verdict"], "revise", "{c}");
+}
+
+#[test]
+fn a_method_that_recovers_on_its_second_try_is_counted() {
+    let real = finding_json("Step 2", "The copy loses rows.", REAL_QUOTE);
+    let ran = run_when("clean_plan", &plan_replies(&[(WARRANT, &real)]));
+    let recovered: Vec<f64> = ran.metrics.iter().filter(|(n, _)| n == "consul_retry_recovered").map(|(_, v)| *v).collect();
+    assert_eq!(recovered, [1.0], "{:?}", ran.metrics);
+    // Control: a clean run recovers nothing.
+    let clean = run("clean_plan", &clean_plan_replies());
+    let recovered: Vec<f64> = clean.metrics.iter().filter(|(n, _)| n == "consul_retry_recovered").map(|(_, v)| *v).collect();
+    assert_eq!(recovered, [0.0], "{:?}", clean.metrics);
+}
+
+#[test]
+fn a_method_that_returns_four_findings_keeps_all_four_and_verifies_three() {
+    let four = four_findings();
+    let ran = run_when(
+        "clean_plan",
+        &plan_replies(&[(WARRANT, &four), (VERIFY, UNKNOWN), (VERIFY, UNKNOWN), (VERIFY, UNKNOWN), (VERIFY, UNKNOWN)]),
+    );
+    assert_eq!(verify_calls(&ran), 3, "{:?}", order(&ran));
+    let c = ran.json();
+    assert_eq!(findings(&c).len(), 4, "the cap is advisory: {c}");
+}
+
+#[test]
+fn running_out_of_model_calls_is_loud_never_a_quiet_accept() {
+    let ran = run_when("tight_budget", &plan_replies(&[]));
+    match &ran.outcome {
+        Err(e) => assert!(e.to_lowercase().contains("budget"), "{e}"),
+        Ok(_) => {
+            let c = ran.json();
+            assert!(!c["failed"].as_array().unwrap().is_empty(), "{c}");
+            assert_ne!(c["verdict"], "accept");
+        }
+    }
 }

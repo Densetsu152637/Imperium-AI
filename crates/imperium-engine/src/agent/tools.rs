@@ -1,6 +1,12 @@
 use super::*;
 
 impl Agent {
+    /// Who this agent is for the permission floor: the root agent, or a subagent, whose `git
+    /// push` is refused (or asked about, with `permissions.subagent_push = "ask"`).
+    pub(super) fn caller(&self) -> imperium_policy::permissions::Caller {
+        self.workspace.permissions().caller(!self.can_delegate)
+    }
+
     /// The tool providers in `group` this agent is offered, in the order they were given:
     /// subagents leave out the ones kept to the root agent.
     pub(super) fn providers(
@@ -235,12 +241,31 @@ impl Agent {
         });
     }
 
+    /// `payload` with the fields that say which agent a hook fires in, as Claude Code sends
+    /// them: `agent_id` and `agent_type` for a subagent, neither for the main agent (a hook
+    /// reads their absence as "the main agent"). `agent_type` is the named agent's name, else
+    /// `general-purpose`.
+    pub(super) fn hook_payload(&self, payload: serde_json::Value) -> serde_json::Value {
+        let named = self.named.as_ref().map(|named| named.name.as_str());
+        with_agent_fields(payload, &self.id, named)
+    }
+
+    /// What a `SubagentStop` hook is sent: Claude Code's fields that Imperium has
+    /// (`session_id`, `agent_id`, `agent_type`, `stop_hook_active`, `last_assistant_message`;
+    /// `cwd` and `hook_event_name` are added with every hook's payload) and Imperium's own
+    /// `task_id`, `ok` and `report`. The fields Claude Code sends that Imperium does not are
+    /// `imperium_extensions::hooks::SUBAGENT_STOP_MISSING`.
+    pub(super) fn subagent_stop_payload(&self, ok: bool, report: &str) -> serde_json::Value {
+        let named = self.named.as_ref().map(|named| named.name.as_str());
+        stop_payload(&self.shared.session_id, &self.id, named, ok, report)
+    }
+
     /// Runs `tool.before` hooks: the call may run, be blocked (with the message for the model),
     /// or be rewritten. A call a hook already rewrote is not rewritten again, so hooks cannot
     /// loop; they can still block it.
     pub(super) async fn before_tool(&self, tool: &str, arguments: &str) -> Hooked {
         let original = tool_input(arguments);
-        let payload = json!({"agent_id": self.id, "tool_input": original});
+        let payload = self.hook_payload(json!({"tool_input": original}));
         let rewritten = lock(&self.rewritten_from).is_some();
         if rewritten {
             return match self
@@ -291,12 +316,11 @@ impl Agent {
         ok: bool,
         output: String,
     ) -> String {
-        let payload = json!({
-            "agent_id": self.id,
+        let payload = self.hook_payload(json!({
             "tool_input": tool_input(arguments),
             "ok": ok,
             "tool_output": truncate(&output, REPORT_CHARS),
-        });
+        }));
         let outcome = self
             .shared
             .hook_rewriting_in(&self.workspace, HookEvent::ToolAfter, Some(tool), payload)
@@ -410,31 +434,25 @@ impl Agent {
             file: Option<String>,
         }
         let args: Args = parse(arguments)?;
-        let skill = self
-            .shared
-            .extensions
-            .skills
-            .iter()
-            .find(|skill| skill.name == args.name)
-            .ok_or_else(|| format!("no skill named {:?}", args.name))?;
+        let skill = imperium_extensions::skills::find(&self.shared.extensions.skills, &args.name)?;
         let file = args.file.as_deref().filter(|file| !file.is_empty());
         if file.is_some() {
             return imperium_extensions::skills::load(skill, file);
         }
         // Each skill's instructions enter a conversation once.
-        let key = (self.id.clone(), skill.name.clone());
+        let key = (self.id.clone(), skill.full_name());
         if skill.eager || lock(&self.shared.loaded_skills).contains(&key) {
             return Ok(format!(
                 "The {} skill is already loaded: its instructions are earlier in this \
                  conversation. Follow them.",
-                skill.name
+                skill.full_name()
             ));
         }
         let text = imperium_extensions::skills::load(skill, None)?;
         lock(&self.shared.loaded_skills).insert(key);
         self.emit(SessionEvent::ExtensionLoaded {
             kind: ExtensionKind::Skill,
-            name: skill.name.clone(),
+            name: skill.full_name(),
             tools: Vec::new(),
         });
         Ok(text)
@@ -584,7 +602,7 @@ impl Agent {
             &self.workspace,
             HookEvent::PermissionRequested,
             Some(tool),
-            json!({"agent_id": self.id, "tool": tool, "summary": summary}),
+            self.hook_payload(json!({"tool": tool, "summary": summary})),
         );
         // Asleep until the person answers: the local runtime may swap the model out meanwhile.
         let waiting = self
@@ -625,6 +643,11 @@ impl Agent {
             }
         };
         let summary = self.annotate(check.summary.clone());
+        if check.command.is_some() {
+            self.shared.activity.note_command();
+        } else if !provider.read_only(name) {
+            self.shared.activity.note_provider();
+        }
         // A call that runs a command is judged as `run_command` on that command.
         let (rule_tool, target, kind, floor_override) = match &check.command {
             Some(command) => (
@@ -644,10 +667,13 @@ impl Agent {
         };
         let Judgement {
             decision, floored, ..
-        } = self
-            .workspace
-            .permissions()
-            .judge(rule_tool, &target, kind, floor_override);
+        } = self.workspace.permissions().judge(
+            self.caller(),
+            rule_tool,
+            &target,
+            kind,
+            floor_override,
+        );
         if let Decision::Refuse(why) = decision {
             return finish(false, refused(why, &summary));
         }
@@ -1167,7 +1193,7 @@ impl Agent {
         } = self
             .workspace
             .permissions()
-            .judge(tool, &target, kind, None);
+            .judge(self.caller(), tool, &target, kind, None);
         if let Decision::Refuse(why) = decision {
             return finish(false, refused(why, &summary));
         }
@@ -1224,6 +1250,9 @@ impl Agent {
                 return finish(false, "The user denied this action.".into());
             }
         }
+        if invocation.access() == Access::Execute {
+            self.shared.activity.note_command();
+        }
         let started = self.tool_started(call, tool, summary);
         // A read that ran with the others of its step already has its output.
         let (result, started) = self.read_result(call, &invocation, started).await;
@@ -1231,6 +1260,16 @@ impl Agent {
             Ok(output) => (true, output),
             Err(error) => (false, format!("error: {error}")),
         };
+        // A file is the turn's own edit once the write has succeeded.
+        if ok
+            && invocation.access() == Access::Write
+            && let Some(path) = invocation.path()
+            && let Ok(resolved) = self.workspace.resolve_writable(path)
+        {
+            self.shared
+                .activity
+                .note_edit(&resolved, self.id != ROOT_AGENT);
+        }
         let output = self.after_tool(tool, &hook_arguments, ok, output).await;
         self.tool_finished(call, tool, ok, output, Some(started))
     }
@@ -1358,6 +1397,12 @@ pub(super) fn refused(why: Refusal, summary: &str) -> String {
             "{summary} was not run: {}.",
             imperium_policy::permissions::REFUSED_WRITE_ADVICE
         ),
+        Refusal::SubagentPush => format!(
+            "{summary} was refused: only the root agent pushes. Commit your work in your \
+             worktree and report the commit to the agent that started you; it publishes. Do \
+             not retry the push in another form. (The user can let subagents ask first with \
+             `permissions.subagent_push = \"ask\"`.)"
+        ),
         Refusal::Plan => format!(
             "The session is in plan mode, which only reads: {summary} was not run. Read and \
              search what you need, then present your plan; the user switches the mode when \
@@ -1423,4 +1468,95 @@ pub(super) fn narrow_tools(
         .zip(categories)
         .filter(|(tool, _)| allowed.contains(&tool.name))
         .unzip()
+}
+
+/// `payload` with `agent_id` and `agent_type` when `id` is a subagent's; the main agent's hooks
+/// get neither, as in Claude Code.
+fn with_agent_fields(
+    mut payload: serde_json::Value,
+    id: &str,
+    named: Option<&str>,
+) -> serde_json::Value {
+    if id != ROOT_AGENT
+        && let Some(object) = payload.as_object_mut()
+    {
+        object.insert("agent_id".into(), id.into());
+        object.insert(
+            "agent_type".into(),
+            named.unwrap_or("general-purpose").into(),
+        );
+    }
+    payload
+}
+
+/// [`Agent::subagent_stop_payload`] for the subagent `id`.
+fn stop_payload(
+    session_id: &str,
+    id: &str,
+    named: Option<&str>,
+    ok: bool,
+    report: &str,
+) -> serde_json::Value {
+    let mut payload = with_agent_fields(
+        json!({
+            "session_id": session_id,
+            "stop_hook_active": false,
+            "last_assistant_message": report,
+            "task_id": id,
+            "ok": ok,
+            "report": report,
+        }),
+        id,
+        named,
+    );
+    if let Some(object) = payload.as_object_mut() {
+        object
+            .entry("agent_id")
+            .or_insert_with(|| id.to_string().into());
+    }
+    payload
+}
+
+#[cfg(test)]
+mod hook_payload_tests {
+    use super::*;
+
+    #[test]
+    fn a_subagents_tool_event_carries_agent_id_and_type_and_the_main_agents_does_not() {
+        let base = json!({"tool_input": {"command": "ls"}});
+        let sub = with_agent_fields(base.clone(), "t7", None);
+        assert_eq!(sub["agent_id"], "t7");
+        assert_eq!(sub["agent_type"], "general-purpose");
+        assert_eq!(sub["tool_input"]["command"], "ls");
+        let named = with_agent_fields(base.clone(), "t8", Some("reviewer"));
+        assert_eq!(named["agent_type"], "reviewer");
+        let root = with_agent_fields(base.clone(), ROOT_AGENT, None);
+        assert_eq!(root, base);
+        assert!(root.get("agent_id").is_none());
+    }
+
+    #[test]
+    fn a_subagent_stop_payload_has_each_documented_field() {
+        let payload = stop_payload("s1", "t7", Some("reviewer"), true, "all done");
+        let mut keys: Vec<&str> = payload
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        // `cwd` and `hook_event_name` are added by the hook runner, not here.
+        let mut documented: Vec<&str> = imperium_extensions::hooks::SUBAGENT_STOP_FIELDS
+            .iter()
+            .copied()
+            .filter(|field| !matches!(*field, "cwd" | "hook_event_name"))
+            .collect();
+        documented.sort_unstable();
+        assert_eq!(keys, documented);
+        assert_eq!(payload["agent_id"], "t7");
+        assert_eq!(payload["agent_type"], "reviewer");
+        assert_eq!(payload["last_assistant_message"], "all done");
+        assert_eq!(payload["stop_hook_active"], false);
+        assert_eq!(payload["session_id"], "s1");
+    }
 }

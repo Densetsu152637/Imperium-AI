@@ -74,6 +74,7 @@ impl Launch {
                 .envs(self.envs.iter().cloned())
                 .stdin(Stdio::null())
                 .stdout(Stdio::null());
+            withhold_limit_settings(&mut command);
             match &self.log {
                 Some(log) => {
                     let file = std::fs::File::options()
@@ -94,6 +95,22 @@ impl Launch {
             let _ = child.wait();
         });
         Ok(())
+    }
+}
+
+/// Removes `IMPERIUM_CGROUP_ROOT`, `IMPERIUM_HARDWARE__RAM_MB` and every `IMPERIUM_LIMITS__*` variable from the environment a
+/// daemon is started with: a daemon started on demand can inherit the environment of whatever
+/// started it (an `.mcp.json` `env` block, an agent's command), and none of them may choose
+/// where its units live or what their caps are.
+pub fn withhold_limit_settings(command: &mut Command) {
+    command.env_remove("IMPERIUM_CGROUP_ROOT");
+    let mut names: Vec<OsString> = std::env::vars_os().map(|(name, _)| name).collect();
+    names.extend(command.get_envs().map(|(name, _)| name.to_owned()));
+    for name in names {
+        let upper = name.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("IMPERIUM_LIMITS__") || upper == "IMPERIUM_HARDWARE__RAM_MB" {
+            command.env_remove(&name);
+        }
     }
 }
 

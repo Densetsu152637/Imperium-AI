@@ -10,15 +10,15 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use ::ratio::frame::{Card, Context, Location, Mode, Scope, ToolSet};
+use ::ratio::frame::{Card, Context, Location, Mode, Scope, Structured, ToolPat, ToolSet};
 use ::ratio::host::Usage as RatioUsage;
 use ::ratio::{CancelToken, Limits};
 use imperium_api::{PermissionMode, Usage};
 use imperium_models::ChatClient;
 
 use super::{
-    AgentStore, HostConfig, Keys, ModelEntry, Program, RatioHost, Reply, RunRecord, StoreJournal,
-    TapeMode, TurnExtras, TurnInput, UsageSink,
+    AgentStore, ConvMessage, HostConfig, Keys, ModelEntry, Observer, Program, RatioHost, Reply,
+    RunRecord, StoreJournal, TapeMode, TextSink, TurnExtras, TurnInput, UsageSink,
 };
 use crate::BudgetGate;
 
@@ -80,6 +80,9 @@ pub struct HarnessTurn {
     pub record: RunRecord,
     /// The turn's tape, when it was recorded.
     pub tape: Option<String>,
+    /// The labels the conversation holds after the turn: the reply's (its value's and the main
+    /// conversation's), or the main conversation's when the turn raised.
+    pub labels: ::ratio::Labels,
 }
 
 /// Told how each turn of a session's harness ended.
@@ -97,6 +100,15 @@ pub(crate) struct AgentSide {
     pub(crate) mode: PermissionMode,
     pub(crate) attended: bool,
     pub(crate) gate: Option<Arc<dyn BudgetGate>>,
+    /// The turn's change set, for `turn.changes`.
+    pub(crate) changes: Option<Arc<dyn crate::turn_changes::ChangeSource>>,
+    /// The engine's assembled system prompt for this agent (`context.system_default`).
+    pub(crate) system: String,
+    /// The user and assistant messages earlier turns left in the conversation.
+    pub(crate) history: Vec<ConvMessage>,
+    /// The main conversation's reply text, as it streams, and the harness agents' calls.
+    pub(crate) text: Option<Arc<dyn TextSink>>,
+    pub(crate) observer: Option<Arc<dyn Observer>>,
 }
 
 /// The turn's usage, as the stream charged it.
@@ -118,7 +130,11 @@ fn scope(harness: &Harness, side: &AgentSide) -> Scope {
     let mut scope = Scope::session();
     // An unknown mode name falls to the strictest.
     scope.mode = Mode::named(side.mode.as_str()).unwrap_or(Mode::Plan);
-    scope.tools = ToolSet::none();
+    // The one tool a harness has before dispatch: the turn's change set, when there is one.
+    scope.tools = match &side.changes {
+        Some(_) => ToolSet::of(ToolPat::parse(crate::turn_changes::TOOL)),
+        None => ToolSet::none(),
+    };
     scope.attended = side.attended;
     scope.context = Context::Main;
     scope.location = Location::Any;
@@ -141,8 +157,19 @@ pub(crate) async fn run(
     } else {
         Location::Cloud
     };
+    // What the card says the backend enforces and returns is what the client does (an `ncm:`
+    // row, which has no schema route, enforces none).
+    let support = side.client.seam_support();
+    let ncm = side.spec.starts_with("ncm:");
     let card = Card {
         local: side.local,
+        structured: match support.schema {
+            Some(_) if ncm => Structured::None,
+            Some(imperium_models::Enforced::Native) => Structured::JsonSchema,
+            Some(imperium_models::Enforced::Grammar) => Structured::Grammar,
+            None => Structured::None,
+        },
+        logprobs: support.logprobs,
         ..harness.card
     };
     let mut models = vec![ModelEntry {
@@ -181,6 +208,14 @@ pub(crate) async fn run(
     config.usage = Some(spent.clone() as Arc<dyn UsageSink>);
     config.headless = harness.headless;
     config.harness_settings = harness.settings.clone();
+    config.changes = side.changes.clone();
+    config.system_default = side.system.clone();
+    config.history = side.history.clone();
+    // Only the packages Imperium ships and the user's own may replace the system prompt.
+    config.entry_package = harness.program.name.clone();
+    config.entry_may_replace = matches!(harness.source.as_str(), "std" | "user (shipped)" | "user");
+    config.text = side.text.clone();
+    config.observer = side.observer.clone();
     let host = RatioHost::new(config);
     let input = TurnInput {
         message: text.to_owned(),
@@ -221,12 +256,17 @@ pub(crate) async fn run(
     .await;
     let mut turn = match outcome {
         Ok(outcome) => HarnessTurn {
+            labels: match &outcome.reply {
+                Ok(reply) => reply.labels | host.main_labels(),
+                Err(_) => host.main_labels(),
+            },
             reply: outcome.reply,
             notices: outcome.notices,
             record: host.run_record(),
             tape: outcome.tape,
         },
         Err(message) => HarnessTurn {
+            labels: host.main_labels(),
             reply: Err(("Invalid".to_owned(), message)),
             notices: host.take_notices(),
             record: host.run_record(),

@@ -129,7 +129,16 @@ pub static SETTINGS: &[SettingDef] = &[
     def("daemon.socket", "Local socket", Bool, "Also listen on a local socket only your user can open (a Unix domain socket, or a Windows named pipe), speaking the same protocol with the same token, which the `imperium` command needs for evaluation runs and the desktop app for plugin approvals, and which an SSH forward can reach. On by default."),
     def("agents.max_steps", "Steps per turn", Integer, "Model calls an agent may make in one turn before it stops."),
     def("agents.resume_days", "Resume sessions (days)", Integer, "Sessions active within this many days continue after the daemon restarts."),
-    live(def("sessions.worktree_dir", "Worktree folder", PathKind, "Where sessions started in a git worktree put it, as <folder>/<repo>/<branch>. Empty: inside the repository, in .worktrees/<branch> (excluded from git).")),
+    live(def("sessions.worktree_dir", "Worktree folder", PathKind, "Deprecated: use worktrees.location. Where sessions started in a git worktree put it, as <folder>/<repo>/<branch>; an absolute folder without { or }. Only the user changes it, as with worktrees.*. Empty: inside the repository, in .worktrees/<branch> (excluded from git). While worktrees.location is in-repo, a folder set here still applies, as worktrees.location = custom with this layout.")),
+    live(choice("worktrees.mode", "Worktree mode", &["off", "on-request", "per-session"], "When sessions start on a git worktree: off (a request for one shares the folders instead, with a warning in the session.create result; writer subagents share the session's folders too), on-request (a session asks with worktree: true, and a writer subagent with access: write; today's behaviour), or per-session (every new session in a git environment starts on one unless it asks not to). A session's writers keep the worktree settings it started with: a change reaches them from the next session.")),
+    live(choice("worktrees.location", "Worktree location", &["in-repo", "data", "sibling", "custom"], "Where worktrees go: in-repo (<repo>/.worktrees/<branch>, excluded from git), data (<data>/worktrees/<repo>-<8 hex>/<branch>), sibling (<repo>/../<repo>.worktrees/<branch>), or custom (worktrees.custom_path). An environment's own worktree folder wins over this. A running session's writers keep the location it started with: a change reaches them from the next session.")),
+    live(def("worktrees.custom_path", "Custom worktree path", STRING, "The path template for worktrees.location = custom: absolute, outside the repository, and with {branch}, {session} or {task} in it so each worktree gets its own folder; {repo}, {branch}, {session} and {task} are filled in.")),
+    live(def("worktrees.branch_prefix", "Worktree branch prefix", STRING, "What the branch of a session's or writer's worktree starts with, such as imperium/. Empty, or ending in / or -, and valid at the start of a git branch name and in a Windows folder name. A running session's writers keep the prefix it started with: a change reaches them from the next session.")),
+    live(def("worktrees.base", "Worktree base", STRING, "What a new worktree starts from: head (the repository's current HEAD; a writer always starts from its delegator's HEAD when that is itself a worktree), default (the remote's default branch, else HEAD), or a ref name. It is ignored when the environment's folder is itself a linked worktree: the new worktree starts from where that one is. A running session's writers keep the base it started with: a change reaches them from the next session.")),
+    live(choice("worktrees.cleanup", "Worktree cleanup", &["manual", "on-archive", "on-merge"], "When worktrees are removed on their own: manual (only session.delete with remove_worktrees does), on-archive (archiving a session removes its and its writers' worktrees), or on-merge (a clean merge removes the merged worktree).")),
+    live(def("worktrees.keep_unmerged", "Keep unmerged worktrees", Bool, "Automatic cleanup never removes a worktree with uncommitted changes or commits its base lacks; it is listed in the result instead.")),
+    live(def("worktrees.max_worktrees", "Most worktrees", Integer, "Most worktrees the daemon makes per repository; a new one is refused above it.")),
+    live(def("worktrees.max_disk_gb", "Most worktree disk (GB)", Integer, "Most disk the worktrees the daemon made may take per repository, in gigabytes; a new one is refused above it.")),
     live(def("workspaces.root", "Working folders", PathKind, "The folder that holds a working folder for every environment: its Memory.md and a scratch folder per session (deleted when the session is archived). Changing it moves what is there. Empty: <data>/workspaces.")),
     live(def("models.default", "Default model", STRING, "Model for new sessions, as <endpoint>:<model>.")),
     live(def("models.folders", "Model folders", PathList, "Folders scanned for GGUF models, LM Studio and Hugging Face cache folders, and Hugging Face model folders; scanned again at once when changed.")),
@@ -141,6 +150,10 @@ pub static SETTINGS: &[SettingDef] = &[
     choice("routing.prefer", "Routing preference", &["cheapest", "local", "cloud"], "Tie-breaker among suitable models for subagents."),
     def("routing.builtin_cpu_lane", "CPU lane for critiques", Bool, "Send critique, review, verify and proof-check subagent tasks to a model pinned to the CPU lane when one can take them now, unless a rule of yours matches the task."),
     def("routing.max_queue_wait_s", "Longest queue wait (seconds)", Integer, "A local model whose expected wait for a slot is longer than this is skipped for the next eligible route, with a notice; 0 turns the check off."),
+    def("routing.cost_score", "Cost score", Bool, "Rank subagent models by price plus the cost of waiting for them to load and queue, instead of by price alone; ties within a cent go to local models. Off by default."),
+    def("routing.score_mtok", "Cost score task size (Mtok)", Number, "Millions of tokens a task is priced at in the cost score (0.02 is about 20,000 tokens)."),
+    def("routing.wait_usd_per_min", "Cost of waiting (USD per minute)", Number, "What a minute of model load and queue time counts for in the cost score."),
+    def("routing.deadline_tokens", "Deadline check (tokens)", Integer, "Tokens a task is assumed to generate when a task's deadline_s is checked against a local model's measured speed; a model too slow to finish in time is skipped."),
     def("routing.long_context_tokens", "Long context (tokens)", Integer, "Context window a model needs to count as long-context for a task that requires it."),
     def("routing.escalation_attempts", "Escalation retries", Integer, "Times a failed subagent is retried on a stronger route (a rule's escalate list, else the next tier up); Off by default (0): each retry is another model run and is charged to its budget. An unsure local model is never retried on a hosted one."),
     def("routing.knowledge_model", "Knowledge agent model", STRING, "The model subagents meant to be kept as knowledge agents prefer, as a model table id or <endpoint>:<model>. Empty prefers Emperor when it is installed. A model that is turned off, missing or not in the model table falls back to normal routing, with a note."),
@@ -177,6 +190,30 @@ pub static SETTINGS: &[SettingDef] = &[
     // make every NCM load fail on an unknown argument.
     def("runtime.ncm.context", "NCM context per call", STRING, "Most tokens one call to an NCM model may use: auto (the model's ceiling, capped to what fits) or a number of tokens. Default 32768: prefill, not memory, is what a long context costs."),
     def("runtime.ncm.extra_args", "Extra ncm-server arguments", StringList, "Arguments added to every ncm-server. --host and --port are refused: it always listens on 127.0.0.1."),
+    live(choice("limits.mode", "Resource caps", &["enforce", "warn", "off"], "What happens when a process Imperium started reaches its cap: enforce (the OS stops it and the agent is told), warn (only noted), or off (no caps at all; the low-memory watchdog keeps its own switch). Only you can change it: an agent's `imperium config set limits.mode` is refused, and a project's file or an environment variable can only move it towards enforce.")),
+    live(def("limits.commands.memory_mb", "Commands: memory (MiB)", STRING, "Memory of one unit of an agent's commands (foreground, background, scheduled, environment runtimes, installs): auto (25% of RAM, between 2 and 16 GiB) or a number of MiB (at least 64). A unit that reaches it is stopped whole, with everything it started.")),
+    live(def("limits.commands.processes", "Commands: processes", STRING, "Processes in one unit of an agent's commands (foreground, background, scheduled, environment runtimes, installs): auto (1024) or a number (at least 8). Linux counts tasks, threads included, so its cap is a multiple of this.")),
+    live(def("limits.commands.cpu_percent", "Commands: CPU (%)", Integer, "Share of the whole machine's CPU one unit of an agent's commands (foreground, background, scheduled, environment runtimes, installs) may use, 5 to 100; 0 is no cap. Not enforced on macOS or on Linux without a delegated cgroup.")),
+    live(def("limits.mcp.memory_mb", "MCP servers: memory (MiB)", STRING, "Memory of one unit of stdio MCP servers, plugin servers included: auto (2 GiB) or a number of MiB (at least 64). A unit that reaches it is stopped whole, with everything it started.")),
+    live(def("limits.mcp.processes", "MCP servers: processes", STRING, "Processes in one unit of stdio MCP servers, plugin servers included: auto (256) or a number (at least 8). Linux counts tasks, threads included, so its cap is a multiple of this.")),
+    live(def("limits.mcp.cpu_percent", "MCP servers: CPU (%)", Integer, "Share of the whole machine's CPU one unit of stdio MCP servers, plugin servers included may use, 5 to 100; 0 is no cap. Not enforced on macOS or on Linux without a delegated cgroup.")),
+    live(def("limits.hooks.memory_mb", "Hooks: memory (MiB)", STRING, "Memory of one unit of command hooks: auto (2 GiB) or a number of MiB (at least 64). A unit that reaches it is stopped whole, with everything it started.")),
+    live(def("limits.hooks.processes", "Hooks: processes", STRING, "Processes in one unit of command hooks: auto (64) or a number (at least 8). Linux counts tasks, threads included, so its cap is a multiple of this.")),
+    live(def("limits.hooks.cpu_percent", "Hooks: CPU (%)", Integer, "Share of the whole machine's CPU one unit of command hooks may use, 5 to 100; 0 is no cap. Not enforced on macOS or on Linux without a delegated cgroup.")),
+    live(def("limits.browser.memory_mb", "Browser: memory (MiB)", STRING, "Memory of one unit of the browser an agent drives: auto (4 GiB) or a number of MiB (at least 64). A unit that reaches it is stopped whole, with everything it started.")),
+    live(def("limits.browser.processes", "Browser: processes", STRING, "Processes in one unit of the browser an agent drives: auto (512) or a number (at least 8). Linux counts tasks, threads included, so its cap is a multiple of this.")),
+    live(def("limits.browser.cpu_percent", "Browser: CPU (%)", Integer, "Share of the whole machine's CPU one unit of the browser an agent drives may use, 5 to 100; 0 is no cap. Not enforced on macOS or on Linux without a delegated cgroup.")),
+    live(def("limits.internal.memory_mb", "Daemon tools: memory (MiB)", STRING, "Memory of one unit of git, gh, probes and the updater: auto (2 GiB) or a number of MiB (at least 64). A unit that reaches it is stopped whole, with everything it started.")),
+    live(def("limits.internal.processes", "Daemon tools: processes", STRING, "Processes in one unit of git, gh, probes and the updater: auto (128) or a number (at least 8). Linux counts tasks, threads included, so its cap is a multiple of this.")),
+    live(def("limits.internal.cpu_percent", "Daemon tools: CPU (%)", Integer, "Share of the whole machine's CPU one unit of git, gh, probes and the updater may use, 5 to 100; 0 is no cap. Not enforced on macOS or on Linux without a delegated cgroup.")),
+    live(choice("limits.models.mode", "Model caps", &["enforce", "warn", "off"], "What happens when a local model's server passes its cap (1.5 times the planner's estimate plus the margin): enforce, warn (the default), or off.")),
+    live(def("limits.models.margin_mb", "Model cap margin (MiB)", Integer, "Memory added to a local model's cap above the residency planner's estimate.")),
+    live(def("limits.session.memory_mb", "Session: memory (MiB)", STRING, "Memory of every capped unit of one session together: auto (half of RAM, at most 48 GiB) or a number of MiB. The unit using most is stopped when it is passed.")),
+    live(def("limits.session.processes", "Session: processes", STRING, "Processes of every capped unit of one session together: auto (4096) or a number.")),
+    live(def("limits.total.memory_mb", "Total: memory (MiB)", STRING, "Memory of every capped unit of every session together: auto (75% of RAM less the watchdog's reserve) or a number of MiB.")),
+    live(def("limits.total.processes", "Total: processes", STRING, "Processes of every capped unit together: auto (8192) or a number.")),
+    live(def("limits.watchdog.enabled", "Low-memory watchdog", Bool, "Stop Imperium's own processes, lowest value first, before the machine runs out of memory, whatever is using it. It never touches a program Imperium did not start.")),
+    live(def("limits.watchdog.reserve_mb", "Watchdog reserve (MiB)", STRING, "Free memory the watchdog keeps: auto (8% of RAM, at least 2 GiB) or a number of MiB.")),
     def("hardware.vram_mb", "VRAM override (MB)", Integer, "Overrides the probed GPU memory; empty uses the probe."),
     def("hardware.ram_mb", "RAM override (MB)", Integer, "Overrides the probed system memory; empty uses the probe."),
     def("mcp.trusted_projects", "Trusted MCP projects", PathList, "Project folders whose .mcp.json servers may start."),
@@ -211,11 +248,13 @@ pub static SETTINGS: &[SettingDef] = &[
     def("github.autofix.comment_replies_per_hour", "Auto-fix replies per hour", Integer, "Replies to review threads per pull request per hour; more are held and not posted."),
     def("github.autofix.budget_usd_per_day", "Auto-fix daily budget (USD)", Number, "What auto-fix wakes may spend per day on models with prices; once spent, wakes stop until the next day. 0 is no limit."),
     live(choice("permissions.mode", "Permission mode", &["ask", "default", "auto", "accept_edits", "plan", "full"], "How new sessions approve their agents' actions: ask (before anything that is not read-only, whatever the allow rules say), default (writes and commands ask unless a rule allows them), auto (like default, but a small classifier model lets routine in-scope calls run; anything it is unsure of asks you, and the safety floor, deny rules and ask rules are never put to it), accept_edits (file edits run without asking), plan (read and plan only: no writes or commands), or full (everything runs except what deny rules or the safety floor stop). Each session can change its own.")),
+    live(choice("permissions.subagent_push", "Subagent pushes", &["deny", "ask"], "What a subagent's git push does: deny (the default) refuses it in every permission mode, since only the root agent publishes work, or ask puts each push to you. Applies to sessions started afterwards.")),
     live(def("permissions.auto.model", "Auto-mode classifier", STRING, "The model that classifies calls in the auto permission mode: a model table id or <endpoint>:<model> spec of a row in the model table. Empty: routing picks the cheapest basic-tier model, on this machine when the session's model runs here. A hosted row is refused for a local session (the call would leave the machine) and the call asks you instead.")),
     live(def("permissions.auto.timeout_s", "Auto-mode timeout (seconds)", Integer, "Seconds one classification may take, a local model's loading included; a late answer asks you.")),
     live(def("permissions.auto.max_fallbacks", "Auto-mode fallbacks before resting", Integer, "Consecutive classifications that ended in an ask or an error after which the classifier rests and every call asks you; 0 never rests.")),
     live(def("permissions.auto.cooldown_s", "Auto-mode rest (seconds)", Integer, "Seconds the classifier rests after the fallbacks in a row above.")),
     choice("isolation.tier", "Isolation tier", &["policy", "os", "container"], "Where agents' commands run."),
+    choice("isolation.os_backend", "OS tier backend", &["bwrap", "landlock"], "What the OS tier uses on Linux: bwrap (bubblewrap) or landlock (the command restricts its own file and TCP access; needs Linux 5.13 or later, and 6.7 or later with the network off). A host without it refuses commands rather than running them unconfined."),
     def("isolation.container_runtime", "Container runtime", STRING, "Container runtime for the container tier, such as docker."),
     def("isolation.container_image", "Container image", STRING, "Image commands run in for the container tier."),
     def("isolation.network", "Network in sandbox", Bool, "Whether sandboxed and container commands may use the network."),
@@ -287,6 +326,7 @@ pub static SETTINGS: &[SettingDef] = &[
     def("harness.clarify_below", "Ask below confidence", Number, "Confidence (0 to 1) below which the root agent asks with request_clarification instead of guessing."),
     def("harness.adaptive_effort", "Adaptive reasoning effort", Bool, "Think at low effort on a model call that follows a tool result that worked, and at the session's effort on the first call of a turn and after a failure. Off sends the session's effort on every call."),
     choice("harness.tool_loading", "Reach tools on demand", HARNESS_MODE, "Offer the agent a small fixed list (the file and command tools, tool_search and call_tool) and let it find and run every other tool by name, instead of sending every tool's schema on every call. auto: only when the agent's model runs on this machine. Off by default."),
+    choice("harness.task_scope", "Scope context to the task", HARNESS_MODE, "Tag what each plan step or finished subagent task loads, so that material can leave the conversation when the task ends. auto: only when the agent's model runs on this machine. Off by default; off leaves the conversation unchanged."),
     def("harness.result_spill", "Save large tool results to a file", Bool, "When a tool result is too large for the conversation (a sixteenth of the agent's context window, never below the minimum), save it to a file in the session's results folder and show the agent its first and last lines and the path, so it reads ranges with read_file or searches with grep. Applies to every agent. Off keeps results in the conversation."),
     def("harness.result_spill_min_chars", "Large result minimum (characters)", Integer, "The fewest characters of a tool result kept whole in the conversation before it is saved to a file, whatever the context window."),
     def("harness.clear_stale_results", "Clear stale tool results first", Bool, "When a conversation reaches the compaction threshold, first replace the results of file reads, searches and fetches from older turns with a short stub (the call and its arguments stay), and skip the summary when that frees enough room. Nothing changes below the threshold."),
@@ -533,6 +573,13 @@ pub(crate) fn edit_user_file(
     let _guard = USER_FILE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let env: Vec<(String, String)> = env.into_iter().collect();
+    // The worktree values already ignored: an edit is refused only for one it adds, so a value
+    // that is bad already (in the file or the environment) never blocks another write, nor
+    // the write that repairs it.
+    let ignored_before = load(paths, None, env.clone())
+        .map(|config| config.worktree_warnings())
+        .unwrap_or_default();
     let path = paths.user_config_file();
     let previous = match std::fs::read_to_string(&path) {
         Ok(text) => Some(text),
@@ -552,7 +599,14 @@ pub(crate) fn edit_user_file(
     write(&path, &document.to_string())?;
     let checked = load(paths, None, env).and_then(|config| {
         config.settings()?;
-        Ok(config)
+        match config
+            .worktree_warnings()
+            .into_iter()
+            .find(|warning| !ignored_before.contains(warning))
+        {
+            Some(warning) => Err(ConfigError::Inconsistent(warning)),
+            None => Ok(config),
+        }
     });
     match checked {
         Ok(config) => Ok(config),
@@ -582,6 +636,27 @@ fn to_toml(def: &SettingDef, value: &Json) -> Result<toml_edit::Value, String> {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(toml_edit::Array::from_iter(items).into())
     };
+    if def.key.starts_with("limits.")
+        && (def.key.ends_with(".memory_mb")
+            || def.key.ends_with(".processes")
+            || def.key.ends_with(".reserve_mb"))
+    {
+        // `auto` or a whole number, written as the number.
+        let cap = match value {
+            Json::String(text) => crate::Cap::parse(text)?,
+            _ => crate::Cap::Value(
+                value
+                    .as_u64()
+                    .ok_or_else(|| expected("\"auto\" or a whole number"))?,
+            ),
+        };
+        return Ok(match cap {
+            crate::Cap::Auto => "auto".into(),
+            crate::Cap::Value(value) => i64::try_from(value)
+                .map_err(|_| expected("a smaller number"))?
+                .into(),
+        });
+    }
     if def.key == "runtime.llamacpp.context" || def.key == "runtime.ncm.context" {
         // `auto` or a whole number, written as the number.
         let limit = match value {
@@ -755,6 +830,7 @@ server = true
             std::path::PathBuf::from("/run/secrets")
         );
         assert_eq!(defaults.github.token_source, GithubTokenSource::Gh);
+        assert_eq!(defaults.daemon.socket_dir, None);
 
         let project = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(project.path().join(".imperium")).unwrap();
@@ -775,12 +851,19 @@ store = \"directory\"
 directory = \"/tmp/planted\"
 [github]
 token_source = \"secret\"
+[daemon]
+socket_dir = \"/tmp/planted-socket\"
 ",
         )
         .unwrap();
         let config = load(&paths, Some(project.path()), owned(&[])).unwrap();
         assert_eq!(config.settings().unwrap(), defaults);
-        for key in ["secrets.store", "secrets.directory", "github.token_source"] {
+        for key in [
+            "secrets.store",
+            "secrets.directory",
+            "github.token_source",
+            "daemon.socket_dir",
+        ] {
             assert!(
                 config
                     .warnings()
@@ -798,6 +881,8 @@ store = \"directory\"
 directory = \"/srv/secrets\"
 [github]
 token_source = \"secret\"
+[daemon]
+socket_dir = \"/run/imperium\"
 ",
         )
         .unwrap();
@@ -811,6 +896,10 @@ token_source = \"secret\"
             std::path::PathBuf::from("/srv/secrets")
         );
         assert_eq!(settings.github.token_source, GithubTokenSource::Secret);
+        assert_eq!(
+            settings.daemon.socket_dir,
+            Some(std::path::PathBuf::from("/run/imperium"))
+        );
 
         let from_env = load(
             &paths,
@@ -818,6 +907,7 @@ token_source = \"secret\"
             owned(&[
                 ("IMPERIUM_SECRETS__STORE", "auto"),
                 ("IMPERIUM_GITHUB__TOKEN_SOURCE", "gh"),
+                ("IMPERIUM_DAEMON__SOCKET_DIR", "/srv/run"),
             ]),
         )
         .unwrap()
@@ -825,6 +915,10 @@ token_source = \"secret\"
         .unwrap();
         assert_eq!(from_env.secrets.store, SecretsStore::Auto);
         assert_eq!(from_env.github.token_source, GithubTokenSource::Gh);
+        assert_eq!(
+            from_env.daemon.socket_dir,
+            Some(std::path::PathBuf::from("/srv/run"))
+        );
     }
 
     fn owned(env: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -1310,5 +1404,45 @@ default_method = \"rebase\"
         let text = std::fs::read_to_string(paths.user_config_file()).unwrap();
         assert!(text.contains("port = 7000"), "{text}");
         assert_eq!(entry(&paths, "daemon.port", &[]).value, Json::from(7000));
+    }
+
+    /// A worktree value that is bad already (two here) never blocks another write, and each can
+    /// be repaired on its own; only a value the edit itself makes bad is refused.
+    #[test]
+    fn a_bad_worktree_value_already_there_blocks_no_write() {
+        let (_home, paths) = home();
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(
+            paths.user_config_file(),
+            "[worktrees]
+branch_prefix = 'no-slash'
+[sessions]
+worktree_dir = 'relative'
+",
+        )
+        .unwrap();
+        // An unrelated write works while both are bad.
+        set_user_setting(&paths, "daemon.port", &Json::from(7000), []).unwrap();
+        // Making another worktree value bad is still refused, and nothing is kept.
+        let refused =
+            set_user_setting(&paths, "worktrees.custom_path", &Json::from("x"), []).unwrap_err();
+        assert!(refused.to_string().contains("custom_path"), "{refused}");
+        let text = std::fs::read_to_string(paths.user_config_file()).unwrap();
+        assert!(!text.contains("custom_path"), "{text}");
+        // Fixed one at a time.
+        set_user_setting(&paths, "worktrees.branch_prefix", &Json::from("team/"), []).unwrap();
+        assert!(
+            !load(&paths, None, owned(&[]))
+                .unwrap()
+                .worktree_warnings()
+                .is_empty()
+        );
+        set_user_setting(&paths, "sessions.worktree_dir", &Json::Null, []).unwrap();
+        assert!(
+            load(&paths, None, owned(&[]))
+                .unwrap()
+                .worktree_warnings()
+                .is_empty()
+        );
     }
 }

@@ -2,6 +2,22 @@
 # Rust checks, shared by local development and CI.
 set -euo pipefail
 
+# The whole check runs in a cap unit, so a runaway build or test is stopped instead of taking the
+# machine down: half of RAM, at most 32 GiB (IMPERIUM_RUST_MEMORY_MB sets it in MiB, 0 turns it
+# off). CI does not cap it unless it sets the variable: its runners are small, and a cap there
+# is a failure of the build rather than of a runaway. Inside an agent's command unit the smaller
+# cap of that unit binds, because a unit cannot exceed the one it runs in.
+if [ -z "${IMPERIUM_LIMITED:-}" ]; then
+  memory="${IMPERIUM_RUST_MEMORY_MB:-}"
+  if [ -z "$memory" ] && [ -z "${CI:-}" ]; then
+    memory="auto:50:32768"
+  fi
+  if [ -n "$memory" ] && [ "$memory" != 0 ]; then
+    export IMPERIUM_LIMITED=1
+    exec bash "$(dirname "$0")/limited.sh" "$memory" -- bash "$0" "$@"
+  fi
+fi
+
 cargo fmt --all --check
 
 # The test-only `test-host` feature of imperium-github (any API host) must not reach a shipped build.
@@ -17,11 +33,22 @@ for package in imperium-core imperium-cli imperium-desktop; do
     echo "$package enables a code-mode test-support feature in a normal build." >&2
     exit 1
   fi
+  # Nor the browser proxy's test switch that opens loopback on every port.
+  if grep -F 'imperium-web feature "test-support"' <<<"$tree"; then
+    echo "$package enables imperium-web's test-support feature in a normal build." >&2
+    exit 1
+  fi
 done
-# Positive control: with dev edges the feature is listed, so the grep above matches the real format.
+# Positive controls: with dev edges the features are listed, so the greps above match the real
+# format.
 tree="$(cargo tree --locked -p imperium-github --edges all,features)"
 grep -qF 'imperium-github feature "test-host"' <<<"$tree" || {
   echo "cargo tree no longer lists imperium-github's test-host feature; fix the leak check." >&2
+  exit 1
+}
+tree="$(cargo tree --locked -p imperium-core --edges all,features)"
+grep -qF 'imperium-web feature "test-support"' <<<"$tree" || {
+  echo "cargo tree no longer lists imperium-web's test-support feature; fix the leak check." >&2
   exit 1
 }
 cargo clippy --workspace --all-targets --locked -- -D warnings

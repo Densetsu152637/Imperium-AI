@@ -9,7 +9,7 @@ import { Badge } from "../components/Badge";
 import { LoadingState } from "../components/LoadingState";
 import { Notice } from "../components/Notice";
 import { Row } from "../components/SettingsRow";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { userCaller } from "../daemon/userCall";
 
 /** What agents changed in the app config (`config.changes`), newest first, each with Undo (`config.undo`). */
