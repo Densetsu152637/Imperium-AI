@@ -1045,7 +1045,7 @@ impl Agent {
             return self.tool_finished(call, name, false, refusal, None);
         }
         if name == script::RUN_SCRIPT {
-            return self.run_script_call(call).await;
+            return self.run_script_call(call, name, arguments).await;
         }
         let tool = match name {
             "update_plan" => AgentTool::UpdatePlan,

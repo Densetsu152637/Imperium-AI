@@ -308,10 +308,15 @@ impl Agent {
             .store(saved.last_tool_ok, Ordering::SeqCst);
     }
 
-    /// Runs one `run_script` call: the tool's own hooks, the program, and its result.
-    pub(super) async fn run_script_call(&mut self, call: &ToolCall) -> String {
-        let name = call.function.name.as_str();
-        let arguments = call.function.arguments.as_str();
+    /// Runs one `run_script` call: the tool's own hooks, the program, and its result. `name`
+    /// and `arguments` are the call as the tool runner resolved it, so this file reads no raw
+    /// call field (see `catalog`'s raw-read guard).
+    pub(super) async fn run_script_call(
+        &mut self,
+        call: &ToolCall,
+        name: &str,
+        arguments: &str,
+    ) -> String {
         let Some(runner) = self.shared.script.clone().filter(|_| self.code_mode()) else {
             return self.tool_finished(
                 call,
