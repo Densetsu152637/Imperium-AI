@@ -246,6 +246,7 @@ mod tests {
             mode: PermissionMode::Default,
             subagent_push: SubagentPush::Deny,
             auto: AutoPermissionSettings::default(),
+            ..PermissionSettings::default()
         };
         let saved = save_permissions(&paths, &wanted, Vec::new()).unwrap();
         assert_eq!(saved, wanted);
