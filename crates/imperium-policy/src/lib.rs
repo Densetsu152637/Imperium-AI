@@ -5,6 +5,7 @@
 #![warn(unreachable_pub)]
 
 mod floor;
+mod git_rules;
 pub mod packs;
 pub mod permissions;
 pub mod profile;
