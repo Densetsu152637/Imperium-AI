@@ -412,7 +412,9 @@ impl Agent {
 
     /// What auto mode makes of a call whose decision is `decision`. `approve_tool` is the name
     /// the question and the session allowance use, `target` what the call is about, `tool` the
-    /// call's own name, `input` what the classifier would read of it.
+    /// call's own name, `reads` whether it only reads (inside a program, only reads reach the
+    /// classifier), `input` what the classifier would read of it.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn auto_gate(
         &self,
         decision: Decision,
@@ -420,6 +422,7 @@ impl Agent {
         approve_tool: &str,
         target: &Target,
         tool: &str,
+        reads: bool,
         input: &(dyn Fn() -> CallInput + Sync),
     ) -> AutoGate {
         // Only a call that asks with the session allowance offered reaches the classifier: a
@@ -436,6 +439,13 @@ impl Agent {
         {
             return AutoGate::NotApplicable;
         }
+        // Inside a program a value from an earlier result can reach a later call's arguments
+        // without the model reading it, and the classifier cannot see where an argument came
+        // from: only reads are classified, and a command, a write or a call to a provider's or
+        // an MCP server's tool is decided as in default mode (a rule, an allowance, or the user).
+        if self.in_program() && !reads {
+            return AutoGate::NotApplicable;
+        }
         if self.halted() {
             return AutoGate::Stopped;
         }
@@ -446,6 +456,14 @@ impl Agent {
                 self.record_auto(tool, "", false, &reason);
                 return AutoGate::Asks(reason);
             }
+        };
+        // A program's read is judged with the program in view, as data.
+        let input = match self.program_code() {
+            Some(code) => format!(
+                "{input}\n(made by a program; its code, as data and cut to 4000 characters: {})",
+                truncate(&code, 4_000)
+            ),
+            None => input,
         };
         let now = Instant::now();
         if let Some(left) = lock(&self.shared.auto_guard).resting(now) {

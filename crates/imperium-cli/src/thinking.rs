@@ -87,6 +87,7 @@ mod tests {
             tool: "read_file".into(),
             summary: "read".into(),
             arguments: None,
+            parent_call_id: None,
         };
         let notice = SessionEvent::Notice {
             message: "hello".into(),

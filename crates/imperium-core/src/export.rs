@@ -178,6 +178,7 @@ fn build(session_id: &str, title: &str, events: &[AgentEvent], subagents: bool) 
                 tool,
                 summary,
                 arguments,
+                ..
             } => agents.get_mut(agent_id).unwrap().entries.push(Entry::Tool {
                 call_id: call_id.clone(),
                 tool: tool.clone(),
@@ -787,6 +788,7 @@ mod tests {
                     tool: "spawn_agent".into(),
                     summary: "spawn".into(),
                     arguments: Some("{\"brief\":\"look\"}".into()),
+                    parent_call_id: None,
                 },
             ),
             at(
