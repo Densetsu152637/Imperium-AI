@@ -1019,6 +1019,15 @@ mod prompt_tests {
         }
     }
 
+    /// "subagent" marks the subagent prompts (test endpoints route by it); the root's never says it.
+    #[test]
+    fn the_root_prompt_never_says_subagent() {
+        for knowledge in [false, true] {
+            let root = root_prompt("/work", knowledge);
+            assert!(!root.to_lowercase().contains("subagent"), "{root}");
+        }
+    }
+
     /// The tool contracts the root prompt names survive rewording.
     #[test]
     fn the_root_prompt_names_its_tools() {
