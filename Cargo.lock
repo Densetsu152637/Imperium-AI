@@ -3010,6 +3010,7 @@ dependencies = [
  "imperium-models",
  "imperium-policy",
  "imperium-protocol",
+ "imperium-script",
  "imperium-tools",
  "imperium-web",
  "imperium-workflow",

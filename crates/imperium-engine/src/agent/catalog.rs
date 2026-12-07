@@ -57,7 +57,7 @@ pub(crate) fn effective_call(call: &ToolCall) -> Cow<'_, ToolCall> {
 
 /// The tools offered directly while loading is on, in the order of the full list: the file and
 /// command tools, and the loop's own protocol tools when the agent has them.
-const CORE_TOOLS: [&str; 12] = [
+const CORE_TOOLS: [&str; 13] = [
     "read_file",
     "write_file",
     "edit_file",
@@ -65,6 +65,7 @@ const CORE_TOOLS: [&str; 12] = [
     "glob",
     "grep",
     "run_command",
+    "run_script",
     "context_load",
     LOAD_SKILL,
     ACTIVATE_PLUGIN,
@@ -855,9 +856,12 @@ impl Agent {
         // The parameters are told at most once per tool and agent until a compaction removes
         // them: `schema_seen` holds the tools whose parameters the model has seen (searched,
         // called, or already advised).
-        let seen = lock(&self.schema_seen).contains(&spec.name);
+        // A call a program made is told the parameters on every failure, and nothing is
+        // recorded: the model never read the text, so it has not seen them (code mode).
+        let from_program = self.in_program();
+        let seen = lock(&self.schema_seen).contains(&spec.name) && !from_program;
         let failed = !self.last_tool_ok.load(Ordering::SeqCst);
-        if proxied || (failed && !seen) {
+        if !from_program && (proxied || (failed && !seen)) {
             self.note_loaded(std::slice::from_ref(&spec.name), ToolLoadVia::Call);
         }
         if !failed || seen {
