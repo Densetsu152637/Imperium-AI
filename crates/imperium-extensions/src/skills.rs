@@ -229,7 +229,7 @@ fn refuse_links(dir: &Path, path: &Path) -> Result<(), String> {
         .is_symlink();
     let inside = matches!(
         (path.canonicalize(), dir.canonicalize()),
-        (Ok(path), Ok(dir)) if path.starts_with(dir)
+        (Ok(path), Ok(dir)) if path.starts_with(&dir)
     );
     if linked || !inside {
         return Err(format!(
