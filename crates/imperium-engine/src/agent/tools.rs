@@ -1,6 +1,12 @@
 use super::*;
 
 impl Agent {
+    /// Who this agent is for the permission floor: the root agent, or a subagent, whose `git
+    /// push` is refused (or asked about, with `permissions.subagent_push = "ask"`).
+    pub(super) fn caller(&self) -> imperium_policy::permissions::Caller {
+        self.workspace.permissions().caller(!self.can_delegate)
+    }
+
     /// The tool providers in `group` this agent is offered, in the order they were given:
     /// subagents leave out the ones kept to the root agent.
     pub(super) fn providers(
@@ -678,10 +684,13 @@ impl Agent {
         };
         let Judgement {
             decision, floored, ..
-        } = self
-            .workspace
-            .permissions()
-            .judge(rule_tool, &target, kind, floor_override);
+        } = self.workspace.permissions().judge(
+            self.caller(),
+            rule_tool,
+            &target,
+            kind,
+            floor_override,
+        );
         if let Decision::Refuse(why) = decision {
             return finish(false, refused(why, &summary));
         }
@@ -1212,7 +1221,7 @@ impl Agent {
         } = self
             .workspace
             .permissions()
-            .judge(tool, &target, kind, None);
+            .judge(self.caller(), tool, &target, kind, None);
         if let Decision::Refuse(why) = decision {
             return finish(false, refused(why, &summary));
         }
@@ -1415,6 +1424,12 @@ pub(super) fn refused(why: Refusal, summary: &str) -> String {
         Refusal::Configuration => format!(
             "{summary} was not run: {}.",
             imperium_policy::permissions::REFUSED_WRITE_ADVICE
+        ),
+        Refusal::SubagentPush => format!(
+            "{summary} was refused: only the root agent pushes. Commit your work in your \
+             worktree and report the commit to the agent that started you; it publishes. Do \
+             not retry the push in another form. (The user can let subagents ask first with \
+             `permissions.subagent_push = \"ask\"`.)"
         ),
         Refusal::Plan => format!(
             "The session is in plan mode, which only reads: {summary} was not run. Read and \

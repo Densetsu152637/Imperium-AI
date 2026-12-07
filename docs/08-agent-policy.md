@@ -172,6 +172,18 @@ The old `rules` table and its evaluator are unchanged until the evaluator moves 
 | Host adapter                    | Tool-name and capability mapping table                          |
 | Learning lessons                | Optional memory entries injected for matching tasks             |
 
+## Git rules the pack relies on
+
+The pack tells leaves they never push and that hooks are not skipped; Imperium enforces both
+instead of trusting the text, so a pack's wording cannot lower them. A subagent's `git push` is
+refused in every permission mode, and asks every time when the user sets
+`permissions.subagent_push = "ask"`; `--no-verify` and `core.hooksPath` overrides ask for every
+agent; a force push keeps asking; a subagent cannot start another subagent (delegation depth is
+one). The rules are part of the safety floor and read the command line like a permission rule
+does, so wrappers, shell strings and global options (`git -C dir push`) are seen
+([05](05-tools-and-isolation.md#git-rules-implemented)). Auto-fix sessions are root sessions and
+keep their own push setting.
+
 ## Layering and overrides
 
 Effective policy is assembled from layers, later layers overriding earlier ones:
