@@ -474,6 +474,11 @@ pub struct SessionWorktree {
     pub branch: String,
     /// The repository it belongs to.
     pub repo: String,
+    /// The commit the branch was made from, so ahead and behind need no guess. Absent from
+    /// worktrees recorded before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub base: Option<String>,
 }
 
 /// `session.delete`: stops a session and forgets it, so it does not continue after a restart.
