@@ -257,6 +257,82 @@ async fn a_paired_phone_cannot_open_or_type_into_a_terminal() {
     assert!(daemon.terminals().ids().is_empty());
 }
 
+/// File panes: a paired phone gets no file pane. Every `files.*` call is refused with `-32005`,
+/// and no file is read.
+#[tokio::test]
+async fn a_paired_phone_cannot_list_or_read_files() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("secret.txt"), "secret").unwrap();
+    let settings = imperium_config::Config::from_layers([
+        imperium_config::Layer::defaults(),
+        imperium_config::Layer::new(
+            imperium_config::Source::User("test".into()),
+            "[phone]
+bind = \"127.0.0.1:0\"
+[models]
+default = \"fake:m\"
+             [endpoints.fake]
+base_url = \"http://127.0.0.1:9/v1\"
+[workflow]
+enabled = false"
+                .parse()
+                .unwrap(),
+        ),
+    ])
+    .settings()
+    .unwrap();
+    let daemon =
+        imperium_core::DaemonState::new(imperium_config::Paths::under(home.path()), settings, None);
+    let (session, _) = daemon
+        .create_session(&project.path().display().to_string(), None)
+        .unwrap();
+    let session = session.id().to_string();
+    let address = daemon.start_phone().await.unwrap().unwrap();
+    let code = daemon.devices().new_code().code;
+    let paired: Value = reqwest::Client::new()
+        .post(format!("http://{address}/pair"))
+        .json(&json!({"code": code, "name": "Phone"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = paired["token"].as_str().unwrap().to_string();
+    let mut request = format!("ws://{address}/rpc").into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+    let (mut phone, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    send(
+        &mut phone,
+        1,
+        "system.handshake",
+        json!({"client": {"name": "phone", "version": "0"}, "protocol": PROTOCOL_VERSION}),
+    )
+    .await;
+    assert!(next(&mut phone, Some(1), None).await["result"].is_object());
+    let mut calls: Vec<&str> = include_str!("../../imperium-protocol/snapshots/methods.txt")
+        .lines()
+        .filter_map(|line| line.strip_prefix("method "))
+        .filter(|name| name.starts_with("files."))
+        .collect();
+    assert!(calls.len() >= 2, "{calls:?}");
+    calls.push("files.write");
+    for (id, method) in (2..).zip(calls) {
+        send(
+            &mut phone,
+            id,
+            method,
+            json!({"session_id": session, "root": 0, "path": "secret.txt"}),
+        )
+        .await;
+        let refused = next(&mut phone, Some(id), None).await;
+        assert_eq!(refused["error"]["code"], -32005, "{method}: {refused}");
+    }
+}
+
 /// Settings with the phone listener on `bind`, plus `extra` TOML.
 fn settings(bind: &str, extra: &str) -> imperium_config::Settings {
     imperium_config::Config::from_layers([

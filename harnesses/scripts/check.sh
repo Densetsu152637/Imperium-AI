@@ -10,8 +10,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 RATIO="${RATIO:-ratio}"
-VERSION="0.5.2"
-DRAFT="0.33"
+VERSION="0.6.0"
+DRAFT="0.39"
 
 version="$("$RATIO" --version)"
 echo "$version"
@@ -27,6 +27,19 @@ case "$out" in
   *": 0 errors, 0 warnings"*) ;;
   *) echo "error: warnings are not allowed in the harnesses" >&2; exit 1 ;;
 esac
+
+# The `test` blocks of the worker packages, which import no other package. Consul's and Emperor's
+# run in the driver (below), where Emperor can import Consul.
+for pkg in aedile apparitor quaestor; do
+  "$RATIO" test "$pkg" || { echo "error: $pkg's test blocks failed" >&2; exit 1; }
+done
+
+# The worker eval sets (task files under apparitor/fixtures and quaestor/fixtures): each checker
+# validates its set, and the Quaestor one recomputes every answer from the task's own files.
+if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+for pkg in apparitor quaestor; do
+  "$PY" -I "$pkg/fixtures/check_sets.py" || { echo "error: the $pkg eval set failed its check" >&2; exit 1; }
+done
 
 # Run the harnesses on Ratio's scripted host (the Rust driver, pinned to the same Ratio commit).
 if command -v cargo >/dev/null 2>&1; then

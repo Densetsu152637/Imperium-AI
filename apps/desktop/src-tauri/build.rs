@@ -34,6 +34,13 @@ fn main() {
             "session_erase",
             "browser_control",
             "browser_act",
+            "terminal_open",
+            "terminal_attach",
+            "terminal_detach",
+            "terminal_input",
+            "terminal_resize",
+            "terminal_close",
+            "terminal_list",
         ]),
     ))
     .expect("the Imperium window's build configuration is invalid");

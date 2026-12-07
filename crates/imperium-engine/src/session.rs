@@ -468,6 +468,16 @@ impl Session {
         &self.workspace
     }
 
+    /// The change set of the running (or last) root turn, as a harness reads it through
+    /// `turn.changes`. `None` before the session has started.
+    pub fn turn_changes(&self) -> Option<Arc<dyn crate::turn_changes::ChangeSource>> {
+        let shared = self.shared.0.get()?;
+        Some(Arc::new(crate::turn_changes::SessionChanges::new(
+            Arc::clone(shared),
+            self.workspace.clone(),
+        )))
+    }
+
     /// The session's first message, for lists.
     pub fn title(&self) -> String {
         self.history
@@ -555,6 +565,12 @@ impl Session {
         self.workspace.processes().stop_all();
     }
 
+    /// Like [`Session::stop_processes`], with the kills finished when it returns (before the
+    /// session's scratch folder is deleted).
+    pub fn stop_processes_now(&self) {
+        self.workspace.processes().stop_all_now();
+    }
+
     /// How the session's calls are approved beside the rules.
     pub fn permission_mode(&self) -> PermissionMode {
         self.workspace.permissions().mode()
@@ -573,6 +589,17 @@ impl Session {
     pub fn deny_pending_requests(&self) {
         if let Some(shared) = self.shared.0.get() {
             shared.broker.deny_pending();
+        }
+    }
+
+    /// Tells the hooks of `github.pr.review` that comments arrived on the session's pull
+    /// request, without waiting for them (the observer-only delivery of `permission.requested`:
+    /// detached, capped, never able to block or rewrite anything). `payload` holds what the
+    /// daemon chose to share; nothing a hook answers comes back. A session whose tools have not
+    /// started yet has no hooks to run.
+    pub fn observe_pull_request_review(&self, payload: serde_json::Value) {
+        if let Some(shared) = self.shared.0.get() {
+            shared.observe_in(&shared.workspace, HookEvent::GithubPrReview, None, payload);
         }
     }
 
@@ -912,6 +939,10 @@ pub(crate) struct Shared {
     /// Image descriptions by describing model and file hash, so a file attached again (or to
     /// another message) is not described again.
     pub descriptions: Mutex<std::collections::HashMap<String, String>>,
+    /// Labels (Ratio's label bits) an agent was given while it ran, by agent id: a message
+    /// steered or queued to a subagent from a labelled conversation labels it. Each agent takes
+    /// in its own at its next safe point.
+    pub labels: Mutex<std::collections::HashMap<String, u32>>,
     /// Whether a person reads the session's turns; see [`SessionConfig::attended`].
     pub attended: bool,
     /// What the user allowed for the rest of the session, for every agent, keyed by
@@ -974,6 +1005,10 @@ pub(crate) struct Shared {
     /// beside the turn's first model call, `true` otherwise. Tools wait for it
     /// ([`Shared::snapshot_ready`]) so none changes a file before it is recorded.
     snapshot_ready: tokio::sync::watch::Sender<bool>,
+    /// The session's checkpoints, which also list what the running turn has changed.
+    pub checkpoints: Option<Arc<dyn crate::TurnCheckpoints>>,
+    /// What ran in the running turn that could write files (`turn.changes`).
+    pub activity: crate::turn_changes::TurnActivity,
     next_task: AtomicU32,
 }
 
@@ -1177,6 +1212,7 @@ async fn run(
         auto_guard: Mutex::default(),
         user_requests: Mutex::default(),
         descriptions: Mutex::new(std::collections::HashMap::new()),
+        labels: Mutex::default(),
         attended: config.attended,
         // A pre-approved `run_command` is honoured through `pre_approved` (never for a floored
         // call); it is not a session allowance, which covers one exact command line only.
@@ -1208,6 +1244,8 @@ async fn run(
         chunk_gate: Arc::new(Semaphore::new(MAX_PARALLEL_CHUNKS)),
         chunk_agents: AtomicUsize::new(0),
         snapshot_ready: tokio::sync::watch::channel(true).0,
+        checkpoints: checkpoints.clone(),
+        activity: crate::turn_changes::TurnActivity::default(),
         effort,
         knowledge: crate::knowledge::Knowledge::new(config.knowledge),
         replay,
@@ -1263,6 +1301,9 @@ async fn run(
         shared
             .emitter
             .with_history(|history| root.rebuild_loaded(history, root.messages()));
+        shared
+            .emitter
+            .with_history(|history| root.restore_labels(history));
         // A switch the restart came between and no turn followed is fitted by the next turn.
         if shared.emitter.switched_since_last_turn() {
             root.mark_unfitted();
@@ -1484,6 +1525,7 @@ async fn run(
                 ),
             }
         }
+        shared.activity.reset();
         let snapshot = checkpoints
             .clone()
             .map(|checkpoints| shared.snapshot_in_background(checkpoints, text.clone()));
@@ -2029,6 +2071,28 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
+    /// The labels agent `id` was given while it ran (see [`Shared::labels`]).
+    pub(crate) fn labels_of(&self, id: &str) -> u32 {
+        lock(&self.labels).get(id).copied().unwrap_or(0)
+    }
+
+    /// Labels agent `id`: what it reads next came from a labelled conversation. Journalled, so
+    /// the agent stays labelled after a restart.
+    pub(crate) fn label_agent(&self, id: &str, bits: u32) {
+        if bits == 0 {
+            return;
+        }
+        *lock(&self.labels).entry(id.to_string()).or_default() |= bits;
+        self.emitter.emit(
+            id,
+            SessionEvent::ConversationLabelled {
+                conversation: crate::ratio::MAIN_CONVERSATION as u64,
+                message: 0,
+                labels: bits,
+            },
+        );
+    }
+
     /// Runs the hooks for `event`; blocking events return the hooks' verdict.
     pub(crate) async fn hook(
         &self,

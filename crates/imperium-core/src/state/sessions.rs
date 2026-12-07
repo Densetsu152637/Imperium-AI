@@ -140,6 +140,8 @@ impl DaemonState {
                 agent_recorded: serde_json::from_value(meta["agent_permissions"].clone()).ok(),
                 subfolder: meta["subfolder"].as_str().map(str::to_string),
                 read_only: meta["read_only"].as_bool().unwrap_or(false),
+                // An older record has none: the folders are identified again.
+                root_ids: serde_json::from_value(meta["root_ids"].clone()).unwrap_or_default(),
                 ..SessionOptions::default()
             };
             let created = match meta["environment_id"].as_str() {
@@ -246,6 +248,14 @@ impl DaemonState {
         }
     }
 
+    /// Records the file identities of a session's folders again (`root_ids`), after the file
+    /// pane found a folder replaced by a plain one at the same place.
+    pub(crate) fn record_root_ids(&self, id: &str, roots: &[crate::files::RecordedRoot]) {
+        self.update_meta(id, |meta| {
+            meta.insert("root_ids".into(), serde_json::json!(roots));
+        });
+    }
+
     /// Records a session's pull-request binding (its URL, switches and last status) with the
     /// session so it survives a restart; `None` removes it. A session that is gone, or not
     /// remembered, has nothing to record.
@@ -325,7 +335,19 @@ impl DaemonState {
                 "this is a persistent agent of its environment; delete the agent in the environment".into(),
             );
         }
+        // Its background commands end first, and the kills finish before the scratch folder is
+        // deleted below: a command still running in it would keep the folder from being removed.
+        let handle = self.session(id);
+        if let Some(session) = &handle {
+            super::archive::run_blocking(|| session.stop_processes_now());
+        }
         self.forget_session(id);
+        // Once more, in case a command started between the first stop and the session leaving.
+        if let Some(session) = &handle {
+            super::archive::run_blocking(|| session.stop_processes_now());
+        }
+        // A browser profile of its own goes with it.
+        self.forget_browser(id, true);
         // A pull request it had turned auto-merge on for is not watched any more: off.
         self.pr_monitor().forget(self, id);
         self.forget_eval(id);
@@ -495,43 +517,71 @@ impl DaemonState {
         found
     }
 
-    /// Where sessions put their worktrees (`sessions.worktree_dir`), read afresh so a change in
-    /// Settings applies to the next one; `None` puts them inside their repositories.
-    pub(super) fn worktree_dir(&self) -> Option<PathBuf> {
+    /// The `[worktrees]` settings (with `sessions.worktree_dir`, the deprecated folder), read
+    /// afresh from the user's config file and the environment, so a change made after the
+    /// daemon started applies to the next worktree. No project's or environment's own
+    /// `.imperium/config.toml` is read: they cannot change them. With no user file, or one that
+    /// does not load, the settings the daemon started with stand in.
+    pub(super) fn worktree_settings(&self) -> imperium_config::Settings {
         let fresh = crate::connectors::saved_settings(&self.paths);
         let current = self.settings();
-        fresh
-            .as_ref()
-            .unwrap_or(&*current)
-            .sessions
-            .worktree_dir
-            .clone()
-            .filter(|dir| !dir.as_os_str().is_empty())
+        fresh.unwrap_or_else(|| (*current).clone())
     }
 
-    /// Where the sessions of `environment_id` put their worktrees: the environment's own folder
-    /// when it sets one, else [`Self::worktree_dir`].
-    pub fn worktree_dir_for(&self, environment_id: Option<&str>) -> Option<PathBuf> {
-        environment_id
+    /// Whether `worktrees.mode` is `off`: sessions never start on worktrees, and a request for
+    /// one shares the folders instead.
+    pub fn worktrees_off(&self) -> bool {
+        self.worktree_settings().worktrees.mode == imperium_config::WorktreeMode::Off
+    }
+
+    /// Whether `worktrees.mode` is `per-session`: new sessions in a git environment start on
+    /// worktrees unless they ask not to.
+    pub fn worktrees_per_session(&self) -> bool {
+        self.worktree_settings().worktrees.mode == imperium_config::WorktreeMode::PerSession
+    }
+
+    /// How the sessions of `environment_id` make their worktrees (and the session `session`'s
+    /// writers): the environment's own folder when it sets one, else `[worktrees]`.
+    pub fn worktree_layout_for(
+        &self,
+        environment_id: Option<&str>,
+        session: &str,
+    ) -> crate::worktrees::Layout {
+        let env_dir = environment_id
             .and_then(|id| self.environments.get(id))
             .and_then(|env| env.worktree_dir)
             .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| self.worktree_dir())
+            .map(PathBuf::from);
+        let mut layout = crate::worktrees::Layout::from_settings(
+            &self.worktree_settings(),
+            env_dir,
+            self.paths.data_dir(),
+            session,
+        );
+        // What sessions record counts against the limits, whatever its branch is called.
+        layout.recorded = self.worktree_paths_in_use();
+        layout
     }
 
     /// Worktree folders that running and archived sessions work in.
     pub(super) fn worktree_paths_in_use(&self) -> Vec<String> {
+        self.worktree_paths_in_use_except("")
+    }
+
+    /// [`Self::worktree_paths_in_use`] without what the session `except` itself works in.
+    pub(super) fn worktree_paths_in_use_except(&self, except: &str) -> Vec<String> {
         let mut paths: Vec<String> = self
             .placements
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .flat_map(|placement| placement.worktrees.iter().map(|tree| tree.path.clone()))
+            .iter()
+            .filter(|(id, _)| id.as_str() != except)
+            .flat_map(|(_, placement)| placement.worktrees.iter().map(|tree| tree.path.clone()))
             .collect();
         paths.extend(
             self.archived_sessions()
                 .into_iter()
+                .filter(|summary| summary.session_id != except)
                 .flat_map(|summary| summary.worktrees.into_iter().map(|tree| tree.path)),
         );
         // Sessions with a meta file on disk that are neither running nor archived (not resumed
@@ -542,7 +592,9 @@ impl DaemonState {
                 if !path
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.ends_with(".meta.json"))
+                    .is_some_and(|name| {
+                        name.ends_with(".meta.json") && name != format!("{except}.meta.json")
+                    })
                 {
                     continue;
                 }
@@ -726,13 +778,14 @@ impl DaemonState {
             .lock()
             .expect("session map lock is never poisoned by a panic while held")
             .remove(id);
-        self.forget_browser(id);
+        self.forget_browser(id, false);
         // Its background commands end with it, even while something still holds the session.
         if let Some(session) = removed {
             session.stop_processes();
         }
-        // So do its terminals.
+        // So do its terminals, and its file handles (before anything is removed).
         self.end_session_terminals(id);
+        self.end_session_files(id);
         self.placements
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -879,12 +932,70 @@ impl DaemonState {
             .cloned()
     }
 
-    /// Lets go of a session's browser handle, so the browser ends with the session.
-    pub(crate) fn forget_browser(&self, id: &str) {
+    /// Lets go of a session's browser handle and closes its browser, so the browser ends with
+    /// the session. With `delete_profile` (the session was archived or deleted), a profile
+    /// folder of the session's own goes too; otherwise it stays for when the session resumes.
+    pub(crate) fn forget_browser(&self, id: &str, delete_profile: bool) {
         self.browsers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(id);
+        let service = self
+            .browser_service
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(service) = service {
+            service.end_session_detached(id, delete_profile);
+        }
+    }
+
+    /// The browser service for `program`: the daemon's one, made first if there is none.
+    pub(crate) fn browser_service(&self, program: PathBuf, headless: bool) -> Arc<BrowserService> {
+        let existing = self
+            .browser_service
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(service) = existing {
+            // New settings end the browsers that run under the old ones (they start again on
+            // their next use, and placing one waits for the old processes to be gone). The
+            // service does that in the background, outside this lock.
+            service.reconfigure(program, headless);
+            return service;
+        }
+        let mut config = BrowserConfig::new(program, self.paths.browser_profile_dir(), headless);
+        config.preview = self.preview_ports.clone();
+        let service = BrowserService::new(config);
+        let mut slot = self
+            .browser_service
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Another session may have made it first.
+        if let Some(first) = slot.as_ref() {
+            return Arc::clone(first);
+        }
+        *slot = Some(Arc::clone(&service));
+        drop(slot);
+        // A per-session profile of a session that is gone (neither live nor resumable: an
+        // archived one counts as gone), and a throwaway one left by a daemon that stopped, are
+        // removed; placing a session waits for it.
+        service.remove_orphans(&|id| {
+            self.journal_path(id).exists() && !self.archived_map().contains_key(id)
+        });
+        service
+    }
+
+    /// The ids of the browser processes the daemon runs, for the tests that look at what the
+    /// operating system sees.
+    #[doc(hidden)]
+    pub fn browser_process_ids(&self) -> Vec<u32> {
+        self.browser_service
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|service| service.process_ids())
+            .unwrap_or_default()
     }
 
     pub fn session(&self, id: &str) -> Option<Arc<Session>> {

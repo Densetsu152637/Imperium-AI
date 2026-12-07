@@ -67,6 +67,13 @@ impl Agent {
                 ChatMessage::user(message.text.clone())
             });
         }
+        // The server's request may carry what the agent passed it from a labelled conversation.
+        if self.labelled != 0 && !self.model.local {
+            return Err(format!(
+                "this conversation holds labelled (secret) data and {} is hosted, so the server's request was not sent to it",
+                self.model.spec
+            ));
+        }
         let holder = self.holder();
         let (client, lease) = self.client_for(&self.model, &holder, None, false).await?;
         let mut ignore = |_: &str| {};

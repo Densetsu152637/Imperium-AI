@@ -64,7 +64,7 @@ pub struct UsageQuery {
     pub group_by: Option<UsageGroupBy>,
 }
 
-/// Whether `text` is a `YYYY-MM-DD` date shape (month 01-12, day 01-31).
+/// Whether `text` is a real `YYYY-MM-DD` calendar date (02-30 is not one).
 pub fn is_date(text: &str) -> bool {
     let bytes = text.as_bytes();
     let digits = |range: std::ops::Range<usize>| bytes[range].iter().all(u8::is_ascii_digit);
@@ -76,7 +76,40 @@ pub fn is_date(text: &str) -> bool {
     }
     let month: u32 = text[5..7].parse().unwrap_or(0);
     let day: u32 = text[8..10].parse().unwrap_or(0);
-    (1..=12).contains(&month) && (1..=31).contains(&day)
+    if !(1..=12).contains(&month) {
+        return false;
+    }
+    let year: u32 = text[0..4].parse().unwrap_or(0);
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let last = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    (1..=last).contains(&day)
+}
+
+/// The longest window, in days, that `GET /v1/account/usage` answers; a longer one is refused
+/// with 400 `invalid_request`, so a key holder cannot force a full-history ledger scan.
+pub const MAX_USAGE_WINDOW_DAYS: i64 = 366;
+
+/// Days since 1970-01-01 of a `YYYY-MM-DD` date, or `None` when it is not a date shape.
+pub fn day_number(text: &str) -> Option<i64> {
+    if !is_date(text) {
+        return None;
+    }
+    let year: i64 = text[0..4].parse().ok()?;
+    let month: i64 = text[5..7].parse().ok()?;
+    let day: i64 = text[8..10].parse().ok()?;
+    // Days-from-civil (proleptic Gregorian).
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400;
+    let shifted = (month + 9) % 12;
+    let doy = (153 * shifted + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
 }
 
 /// The answer of `GET /v1/account/usage`.
@@ -214,10 +247,25 @@ mod tests {
     }
 
     #[test]
+    fn day_numbers_count_days() {
+        assert_eq!(day_number("1970-01-01"), Some(0));
+        assert_eq!(day_number("2000-03-01"), Some(11_017));
+        assert_eq!(
+            day_number("2024-12-31"),
+            day_number("2024-01-01").map(|d| d + 365)
+        );
+        assert_eq!(day_number("nope"), None);
+    }
+
+    #[test]
     fn date_shape_is_checked() {
         assert!(is_date("2026-11-29"));
         assert!(!is_date("2026-13-01"));
         assert!(!is_date("2026-11-00"));
+        assert!(!is_date("2026-02-30"));
+        assert!(!is_date("2026-02-29"));
+        assert!(is_date("2024-02-29"));
+        assert!(!is_date("2026-04-31"));
         assert!(!is_date("26-11-29"));
         assert!(!is_date("yesterday"));
         assert!(!is_date("2026/11/29"));

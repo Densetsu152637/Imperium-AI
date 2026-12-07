@@ -16,6 +16,9 @@ or registries, and all declared through manifests with explicit permissions.
 | MCP servers                    | Native                                                                  |
 | Agent Skills (`SKILL.md` + resources) | Native; skills are listed by description and loaded on demand    |
 | Claude Code plugins (`.claude-plugin/plugin.json`, `commands/`, `agents/`, `skills/`, `hooks/hooks.json`, `.mcp.json`) | Loaded through a compatibility layer; vendor-specific tool names are mapped where an equivalent exists and reported otherwise |
+| Plugin skills | Reachable as `<plugin>:<skill>` (a bare name works while only one skill has it); `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_SKILL_DIR}` expand in the body and in resource files. Front matter other than `name`, `description`, `when_to_use` and the descriptive `license`, `compatibility`, `metadata` and `version` (for example `allowed-tools`, `model`, `context`, `disable-model-invocation`) is reported and ignored |
+| Plugin hooks (`hooks.json`) | A `command` with `args` runs that program with exactly those arguments and no shell, `${CLAUDE_PLUGIN_ROOT}` expanded in each; without `args` the command goes through the shell. A hook answering `hookSpecificOutput.permissionDecision: "deny"` blocks like `{"decision": "block"}`. Reported and not supported: hook fields other than `type`, `command`, `args`, `timeout`, `shell` and `statusMessage` (`if`, `async`, `once`, ...), `hookSpecificOutput.additionalContext` (the text is not added to the conversation; the loader reports a hook script that mentions it), `permissionDecision` `ask` and `defer`, and matchers naming `SubagentHandback`, a Claude Code tool Imperium does not have |
+| Plugin `userConfig` | Not supported: its options are reported, never asked for, and `${user_config.*}` references are not filled in |
 | `AGENTS.md` / `CLAUDE.md` instruction files | Read as project instructions                             |
 
 Plugins written natively for Imperium use `imperium-plugin.toml`, a superset that adds
@@ -25,7 +28,11 @@ permissions, UI mod entry points, and router hints.
 
 - **Skills:** folders with a `SKILL.md` (front matter `name` and `description`) in
   `<config>/skills/`, the project's `.imperium/skills/` and `.claude/skills/`, and plugins'
-  `skills/`; the first of a name wins. Every agent's instructions index each skill's name and
+  `skills/`; the first of a name wins. A plugin's skill is listed and loaded as
+  `<plugin>:<skill>` (for example `doctrine:debugging`), and its bare name also works while no
+  other skill has it; a pack's skills folder (origin `pack:<name>`) is read by the same loader (`skills::SkillSource::pack`, which the workflow pack loader that comes later calls; no production path registers a pack folder yet). A name with a colon from a user, project or agent skill is refused (the colon belongs to the namespace), and a plugin skill that a skill of the same full name shadows is reported
+  with the pack manifest's `skills_prefix`, or the `name` in its `.claude-plugin/plugin.json`,
+  as the prefix. Every agent's instructions index each skill's name and
   description (and front matter `when_to_use`, when present), and agents call `load_skill`
   (`name`, optional `file` for a resource inside the skill folder) to load one; see
   [lazy skills and plugins](#lazy-skills-and-plugins-implemented).
@@ -54,7 +61,8 @@ permissions, UI mod entry points, and router hints.
   marketplace install records) is a plugin whose manifest is that entry; with both files
   `plugin.json` wins for name and metadata and the entry's components add to its own.
   `imperium_extensions::plugins::runs` summarises what a plugin would run (each hook's event,
-  matcher and expanded command or URL; each server's command, arguments, URL, header and
+  matcher and expanded command or URL, with its `args` when it has them, so a plugin that
+  changes to or from `args` has a new digest and stays withheld until approved again; each server's command, arguments, URL, header and
   environment names and `${VAR}` references), flags launchers that fetch code at start (`npx`,
   `uvx`, `bunx`, `pipx run`, `docker run` without a digest, `@latest`), and digests the summary
   so an approval can be bound to it. It reads the declared text only, never the daemon's
@@ -65,7 +73,8 @@ permissions, UI mod entry points, and router hints.
   fields are ignored). An entry's source is a path inside the repository (a bare name is under
   `pluginRoot`, `./x` is from the root; `..`, absolute paths and drive letters are refused), a
   `github` source (`repo`, `ref`, `sha`, cloned from `https://github.com/<repo>.git`) or a `url`
-  source (`https://` only, no credentials); any other type is listed as unsupported. Names must
+  source (`https://` only, no credentials) or a `git-subdir` source (`url`, `path`, `ref`, `sha`: one
+  folder of another repository); any other type is listed as unsupported. Names must
   fit a folder name (not ending with a dot, which Windows drops); a bad or duplicate entry is left out and reported without hiding the
   rest. An entry can be written as canonical JSON (sorted keys, no whitespace) for
   `marketplace-entry.json`. Adding, refreshing and installing from marketplaces follow in the
@@ -138,10 +147,22 @@ a git hook, and a plugin's own files are not fetched at all.
   ever cloned (no commit, no count). `built_in` is true for the official name and its pinned
   source only; the pinned source under another name is an ordinary marketplace. A folder is
   read where it lies, so its count and problems are current.
-- Source types: `path` (a folder of the marketplace), `github` and `url` (a whole repository) install;
-  anything else is listed as unsupported and cannot be installed: `git-subdir`, `command`, `npm`, and a
-  `url` with a `path`. In the official marketplace on 2026-11-24 that is 98 `git-subdir`, 4 `url` with
-  `path` and 1 `command` of 317 entries ([plan](plans/plugin-marketplace.md#remaining-gaps)).
+- Source types: `path` (a folder of the marketplace), `github` and `url` (a whole repository) and
+  `git-subdir` (one folder of another repository) install; anything else is listed as unsupported
+  and cannot be installed: `command`, `npm`, and a `url` with a `path`. A `git-subdir` source is
+  `{"source": "git-subdir", "url", "path", "ref"?, "sha"?}` as in Claude Code: `url` is an `https://`
+  Git URL without credentials or `owner/name` for GitHub, and `path` is a folder inside the
+  repository. A `path` that is missing or empty, absolute, holds `..`, a drive or stream colon, a
+  `.git` part (or its Windows short name) or a part Windows would alias makes the entry invalid, and
+  it is checked again against the clone: it must be an existing folder, no part of the way to it a
+  link, and resolve inside the clone, or the install is refused. Only that folder is copied (it is
+  the plugin's root, as `${CLAUDE_PLUGIN_ROOT}` is for Claude Code); the clone is shallow unless pinned by `sha`
+  (a commit is fetched whole) and is removed with the rest of the staging folder. It follows the rules of a whole-repository source:
+  `ref` and `sha` pin it, a commit other than `sha` is refused, an install names the content hash
+  the inspection showed, a plugin with a hook or server stays withheld until the desktop app
+  approves it, and an agent installs one only by name and only into the withheld state. In the
+  official marketplace on 2026-11-24, 98 of 317 entries are `git-subdir`, 4 are `url` with `path`
+  and 1 is `command` ([plan](plans/plugin-marketplace.md#remaining-gaps)).
 - `plugins.marketplace_refresh {name?}` fetches again (every enabled marketplace without a
   name) and reports the commit before and after and the plugins **added, removed and changed**
   (an entry changed when its canonical JSON did). One that cannot be fetched keeps its last
@@ -752,7 +773,7 @@ agents* and `imperium config changes` / `imperium config undo <id>` show and und
 
 Hook events: `session.start`, `session.end`, `prompt.submit`, `turn.start`, `turn.end`,
 `tool.before`, `tool.after`, `agent.spawn`, `agent.complete`, `permission.requested`,
-`model.before`, `model.after`, `compact.before`, `notification`.
+`github.pr.review`, `model.before`, `model.after`, `compact.before`, `notification`.
 
 - A hook is a command (any executable receiving JSON on stdin) or an HTTP endpoint.
 - `tool.before` and `prompt.submit` hooks can allow, deny, or rewrite, and `tool.after` hooks
@@ -765,8 +786,8 @@ Hook events: `session.start`, `session.end`, `prompt.submit`, `turn.start`, `tur
   plugin hooks and servers.
 
 **Implemented:** hooks for `session.start`, `session.end`, `prompt.submit`, `turn.start`,
-`turn.end`, `tool.before`, `tool.after`, `agent.spawn`, `agent.complete`, and
-`permission.requested` (payloads [below](#hook-payloads)), from `[[hooks]]` in the user configuration
+`turn.end`, `tool.before`, `tool.after`, `agent.spawn`, `agent.complete`,
+`permission.requested`, and `github.pr.review` (payloads [below](#hook-payloads)), from `[[hooks]]` in the user configuration
 and from installed plugins (a project's own hooks are not run, since opening a repository
 would run its commands). A hook runs through the shell in the project folder with
 `IMPERIUM_PROJECT_DIR` (and `CLAUDE_PROJECT_DIR`) set and receives the event as JSON on stdin
@@ -806,13 +827,26 @@ tool events also get `tool_name`, and a hook's `matcher` filters tool events and
 | `prompt.submit` | `prompt` (can block) |
 | `turn.start` | `session_id`, `prompt` (after commands and `prompt.submit` hooks) |
 | `turn.end` | `session_id` (after the turn's messages are saved) |
-| `tool.before` | `agent_id`, `tool_input` (can block) |
-| `tool.after` | `agent_id`, `tool_input`, `ok`, `tool_output` (cut to 8,000 characters; can replace the result) |
-| `permission.requested` | `agent_id`, `tool`, `summary` (the request is shown to the user at the same time) |
-| `agent.spawn` | the new subagent's task details |
-| `agent.complete` | `task_id`, `ok`, `report` |
+| `tool.before` | `tool_input` (can block); `agent_id` and `agent_type` when a subagent makes the call, neither for the main agent, as in Claude Code |
+| `tool.after` | `tool_input`, `ok`, `tool_output` (cut to 8,000 characters; can replace the result); `agent_id` and `agent_type` as for `tool.before` |
+| `permission.requested` | `tool`, `summary` (the request is shown to the user at the same time); `agent_id` and `agent_type` as for `tool.before` |
+| `agent.spawn` | the new subagent's task details, with `agent_id` and `agent_type` |
+| `agent.complete` | `SubagentStop` in Claude Code: `session_id`, `agent_id` (the task), `agent_type` (the named agent, else `general-purpose`), `stop_hook_active` (always `false`), `last_assistant_message` (the report), and Imperium's `task_id`, `ok` and `report`. It only observes: a block does not hold the subagent back. Claude Code also sends `transcript_path`, `agent_transcript_path`, `permission_mode`, `prompt_id`, `effort` and `scratchpad_dir`, which Imperium does not (a plugin with a `SubagentStop` hook is told so) |
 
-`session.end`, `turn.start`, `turn.end`, and `permission.requested` only observe, and a block
+| `github.pr.review` | `session_id`, `repo`, `pull_request`, `comments`: a list of `{id, kind, author, write_access}` for the reviews and comments that arrived on the session's bound pull request while its auto-fix switch is on and `address_review` is a responder, once each per daemon run (`kind` is `review`, `review_comment` or `conversation_comment`; `author` is the login GitHub gave; no text of the comment is sent) |
+
+Every command hook's payload also holds `hook_event` (Imperium's event name), `hook_event_name`
+(Claude Code's, where the event has one), `tool_name` for tool events, and `cwd` (the project
+folder the hook runs in).
+
+**Behaviour change: `agent_id`.** As in Claude Code, `agent_id` (with `agent_type`) is present
+only when a subagent is the one acting, and absent for the main agent, so a hook that tests
+`agent_id` to tell subagents from the main agent works unchanged. Before, `tool.before`,
+`tool.after` and `permission.requested` sent `agent_id: "root"` for the main agent; a hook of
+yours that matched that value must now test for the field's absence. The repository keeps no
+changelog; this note is the record.
+
+`session.end`, `turn.start`, `turn.end`, `permission.requested`, and `github.pr.review` only observe, and a block
 decision from them is ignored. A hook cannot answer a permission request, so no hook can approve
 what a rule, a profile, or the safety floor leaves to the user
 ([05](05-tools-and-isolation.md#rules)). They also run **detached**: the daemon starts them in
@@ -1214,20 +1248,32 @@ asking**, using what the operating system says about the caller.
   ancestor, and it is caught only if its environment still carries the mark. The check does not
   depend on the agent being unable to read the token. Isolated tool tiers, the safety floor and the per-agent permission profiles remain the
   controls for the rest.
-- **Required before the main-window loader ships.** The loader must not be built on this check
-  alone. It needs a stronger one first: either confinement the daemon can verify, such as a
-  Windows job object with breakaway disallowed (and `IsProcessInJob` on the caller) or, on
-  Linux, `PR_SET_CHILD_SUBREAPER` so detached descendants stay in the tree, or a confirmation
-  that does not pass through the daemon's protocol at all: a **native, non-webview OS dialog
-  shown by the desktop app**. The native dialog answers the objection to a daemon-owned prompt
-  above, that anything holding the token could answer over the same protocol: it is a window of
-  the desktop app's own process, so answering it takes input into that window, not a call to the
-  daemon, and the app can show the content hash it is confirming. It is much harder to answer
-  than a protocol prompt, not impossible: same-user input automation (`SendInput`, UI
-  Automation, `xdotool`) can click a dialog on the user's desktop, unless the dialog runs on a
-  secure desktop (Windows' UAC-style desktop, which other processes cannot reach) or checks that
-  the input is real (for example, that it is not injected). The loader's precondition is one of
-  those, not the dialog alone.
+- **The stronger check (implemented for `trusted`).** The loader must not be built on the process
+  check alone, so a `trusted` grant also needs the operating system's own confirmation. The daemon
+  stages the mod first, then raises the prompt with the mod's id and content hash, and installs
+  that staged copy only if it passes: polkit on Linux (its own action `org.imperium.mods.trust`,
+  `auth_self`, packaged in the `.deb` and `.rpm`), Touch ID or the device password on macOS,
+  Windows Hello on Windows. It is a window of the OS, not a call over the daemon's protocol, so
+  whatever holds the daemon's token cannot answer it. Unlike a plugin approval, **an OS that
+  offers no check grants nothing**: an unregistered polkit action (an AppImage or source build),
+  no authentication agent, no Hello set up, or a platform without one all leave the mod installed
+  in its sandbox, with the reason; so do a refusal, a cancel and a timeout. The error starts with
+  `trust was not granted`, which is what makes the CLI fall back. The prompt shows the id and
+  hash where the OS can show a reason (macOS, Windows); polkit takes no details, so its message
+  is generic. Debug builds raise no prompt and record `dev`.
+- **How it was confirmed is recorded.** The approval keeps `confirmed: "os" | "dev"`. A release
+  daemon honours only `os`; a record from before the field, or `dev`, is untrusted there, so the
+  user is asked again.
+- **Residual risk.** The approvals file (`mod-approvals.json`) is the user's own data: a process
+  running as the same user can edit it directly and write `trusted` and `confirmed: "os"` itself,
+  without any prompt. The check protects the grant path, not the file. Follow-up before the
+  loader ships: re-confirm at load time (an OS prompt when a trusted mod is first loaded in a
+  session), or keep the record in OS-protected storage the user's other processes cannot write.
+  Also open: same-user input automation that clicks the prompt (a secure desktop or an
+  input-authenticity check), and a Windows job object (breakaway disallowed) or Linux
+  `PR_SET_CHILD_SUBREAPER` for the detached-process gap above. The loader still waits on the
+  policy work under
+  [trusted main-context mods](#trusted-main-context-mods-trust-implemented-loader-not-built).
 
 Contribution points: new panels, modules placeable inside any panel
 ([layout](07-desktop-ui.md#modules-inside-panels)), extensions to any panel's slots, panel wrappers and

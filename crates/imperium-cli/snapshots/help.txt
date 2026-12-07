@@ -17,7 +17,9 @@ Commands:
   phone       Paired phones
   cloud       Imperium Cloud: one key and one prepaid balance for hosted models (optional)
   remote      Remote hosts over SSH
+  server      The server package: facts about this machine's server daemon
   daemon      The daemon itself
+  limits      Resource caps on every process Imperium starts
   env         Environments: named sets of folders sessions work in
   workspaces  Environments' working folders: each one's `Memory.md` and its sessions' scratch folders
   project     Project agents
@@ -1963,6 +1965,9 @@ Options:
       --socket
           Forward the daemon's local socket (needs `daemon.socket` on the host and a Unix machine here) instead of its TCP port
 
+      --server-dir <SERVER_DIR>
+          The host folder a server's socket is mounted in (an absolute path): reads its `endpoint.json` with `cat` and forwards its `daemon.sock`. Nothing is started on the host and `imperium` need not be installed there. Needs --socket
+
   -h, --help
           Print help
 
@@ -1984,6 +1989,53 @@ Usage: imperium remote help connect
 Print this message or the help of the given subcommand(s)
 
 Usage: imperium remote help help
+
+===== imperium server =====
+The server package: facts about this machine's server daemon
+
+Usage: imperium server [OPTIONS] <COMMAND>
+
+Commands:
+  info  Show where this machine's server daemon listens: the socket folder, and whether its endpoint file is there. Reads this machine's files only (so not with --remote); starts nothing
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium server info =====
+Show where this machine's server daemon listens: the socket folder, and whether its endpoint file is there. Reads this machine's files only (so not with --remote); starts nothing
+
+Usage: imperium server info [OPTIONS]
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium server help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium server help [COMMAND]
+
+Commands:
+  info  Show where this machine's server daemon listens: the socket folder, and whether its endpoint file is there. Reads this machine's files only (so not with --remote); starts nothing
+  help  Print this message or the help of the given subcommand(s)
+
+===== imperium server help info =====
+Show where this machine's server daemon listens: the socket folder, and whether its endpoint file is there. Reads this machine's files only (so not with --remote); starts nothing
+
+Usage: imperium server help info
+
+===== imperium server help help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium server help help
 
 ===== imperium daemon =====
 The daemon itself
@@ -2111,6 +2163,56 @@ Usage: imperium daemon help endpoint
 Print this message or the help of the given subcommand(s)
 
 Usage: imperium daemon help help
+
+===== imperium limits =====
+Resource caps on every process Imperium starts
+
+Usage: imperium limits [OPTIONS] <COMMAND>
+
+Commands:
+  status  How the caps are enforced here (`cgroup`, `rlimit + poll`, `job` or `poll`), the caps in force, and any cap that was raised since the last start
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium limits status =====
+How the caps are enforced here (`cgroup`, `rlimit + poll`, `job` or `poll`), the caps in force, and any cap that was raised since the last start
+
+Usage: imperium limits status [OPTIONS]
+
+Options:
+      --json
+          Print JSON
+
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium limits help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium limits help [COMMAND]
+
+Commands:
+  status  How the caps are enforced here (`cgroup`, `rlimit + poll`, `job` or `poll`), the caps in force, and any cap that was raised since the last start
+  help    Print this message or the help of the given subcommand(s)
+
+===== imperium limits help status =====
+How the caps are enforced here (`cgroup`, `rlimit + poll`, `job` or `poll`), the caps in force, and any cap that was raised since the last start
+
+Usage: imperium limits help status
+
+===== imperium limits help help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium limits help help
 
 ===== imperium env =====
 Environments: named sets of folders sessions work in
@@ -4117,7 +4219,9 @@ Commands:
   phone       Paired phones
   cloud       Imperium Cloud: one key and one prepaid balance for hosted models (optional)
   remote      Remote hosts over SSH
+  server      The server package: facts about this machine's server daemon
   daemon      The daemon itself
+  limits      Resource caps on every process Imperium starts
   env         Environments: named sets of folders sessions work in
   workspaces  Environments' working folders: each one's `Memory.md` and its sessions' scratch folders
   project     Project agents
@@ -4595,6 +4699,19 @@ Forward a host's imperium-core over SSH (starting it there if needed) until Ctrl
 
 Usage: imperium help remote connect
 
+===== imperium help server =====
+The server package: facts about this machine's server daemon
+
+Usage: imperium help server [COMMAND]
+
+Commands:
+  info  Show where this machine's server daemon listens: the socket folder, and whether its endpoint file is there. Reads this machine's files only (so not with --remote); starts nothing
+
+===== imperium help server info =====
+Show where this machine's server daemon listens: the socket folder, and whether its endpoint file is there. Reads this machine's files only (so not with --remote); starts nothing
+
+Usage: imperium help server info
+
 ===== imperium help daemon =====
 The daemon itself
 
@@ -4631,6 +4748,19 @@ Usage: imperium help daemon status
 Print the running daemon's endpoint as JSON (used by `imperium remote connect`)
 
 Usage: imperium help daemon endpoint
+
+===== imperium help limits =====
+Resource caps on every process Imperium starts
+
+Usage: imperium help limits [COMMAND]
+
+Commands:
+  status  How the caps are enforced here (`cgroup`, `rlimit + poll`, `job` or `poll`), the caps in force, and any cap that was raised since the last start
+
+===== imperium help limits status =====
+How the caps are enforced here (`cgroup`, `rlimit + poll`, `job` or `poll`), the caps in force, and any cap that was raised since the last start
+
+Usage: imperium help limits status
 
 ===== imperium help env =====
 Environments: named sets of folders sessions work in

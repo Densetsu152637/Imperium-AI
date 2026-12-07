@@ -278,6 +278,70 @@ pub(crate) fn run_with_input(command: &mut Command, input: Vec<u8>) -> Result<Ve
     }
 }
 
+/// Runs `command` (with `input` on its standard input, when given) until `deadline`: a child
+/// still running then is killed and waited for, so a git that hangs does not outlive the call.
+pub(crate) fn run_until(
+    command: &mut Command,
+    input: Option<Vec<u8>>,
+    deadline: std::time::Instant,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("could not run git: {error}"))?;
+    // Every pipe is served on its own thread, so a full pipe cannot stall the child or the poll.
+    let writer = child.stdin.take().map(|mut stdin| {
+        let input = input.unwrap_or_default();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        })
+    });
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    let out = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        bytes
+    });
+    let err = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes);
+        bytes
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err("git did not finish in time and was stopped".to_string());
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Err(error) => break Err(format!("could not run git: {error}")),
+        }
+    };
+    // The child is gone, so its pipes are closed and the threads end.
+    if let Some(writer) = writer {
+        let _ = writer.join();
+    }
+    let stdout = out.join().unwrap_or_default();
+    let stderr = err.join().unwrap_or_default();
+    let status = status?;
+    if status.success() {
+        Ok(stdout)
+    } else {
+        Err(failure(command, &stderr))
+    }
+}
+
 fn failure(command: &Command, stderr: &[u8]) -> String {
     // The subcommand: the first argument after the `-c` pairs.
     let args: Vec<String> = command
@@ -576,7 +640,11 @@ mod tests {
         // Worktrees: the session's are refused outright; a worktree checked out anyway runs no
         // smudge filter either.
         let folders = [top.display().to_string()];
-        let refused = crate::worktrees::create(&folders, "session", Some(&evil.spare));
+        let refused = crate::worktrees::create(
+            &folders,
+            "session",
+            &crate::worktrees::Layout::legacy(Some(&evil.spare)),
+        );
         assert!(
             refused.is_err(),
             "a repository with filters is not checked out"
@@ -625,7 +693,11 @@ mod tests {
         std::fs::remove_file(&evil.marker).unwrap();
 
         let folders = [evil.top.display().to_string()];
-        let result = crate::worktrees::create(&folders, branch, Some(&evil.spare.join("trees")));
+        let result = crate::worktrees::create(
+            &folders,
+            branch,
+            &crate::worktrees::Layout::legacy(Some(&evil.spare.join("trees"))),
+        );
         evil.assert_nothing_ran("a session worktree");
         let refused = result.unwrap_err();
         assert!(refused.contains("includeif."), "{refused}");
@@ -869,5 +941,64 @@ mod tests {
         let error = run(command(dir.path()).arg("status")).unwrap_err();
         assert!(error.starts_with("git status refused: "), "{error}");
         assert!(error.contains("with an `=` in its name"), "{error}");
+    }
+
+    use std::time::{Duration, Instant};
+
+    /// A command that would run for half a minute.
+    fn stuck() -> Command {
+        if cfg!(windows) {
+            let mut command = Command::new("ping");
+            command.args(["-n", "30", "127.0.0.1"]);
+            command
+        } else {
+            let mut command = Command::new("sleep");
+            command.arg("30");
+            command
+        }
+    }
+
+    #[test]
+    fn a_child_still_running_at_the_deadline_is_killed_and_waited_for() {
+        let started = Instant::now();
+        let error = run_until(
+            &mut stuck(),
+            None,
+            Instant::now() + Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert!(error.contains("in time"), "{error}");
+        // It returned because the child was killed, not because it finished.
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_child_that_finishes_before_the_deadline_answers_as_run_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let soon = || Instant::now() + Duration::from_secs(60);
+        let out = run_until(command(dir.path()).args(["--version"]), None, soon()).unwrap();
+        assert!(text(&out).starts_with("git version"));
+        let failed = run_until(
+            command(dir.path()).args(["rev-parse", "HEAD"]),
+            None,
+            soon(),
+        );
+        assert!(failed.is_err());
+        // Input reaches it: hash-object reads the content from standard input.
+        let sha = run_until(
+            command(dir.path()).args(["hash-object", "--stdin"]),
+            Some(
+                b"hello
+"
+                .to_vec(),
+            ),
+            soon(),
+        )
+        .unwrap();
+        assert_eq!(text(&sha), "ce013625030ba8dba906f756967f9e9ca394464a");
     }
 }

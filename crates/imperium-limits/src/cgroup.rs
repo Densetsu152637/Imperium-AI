@@ -230,6 +230,32 @@ impl Tree {
         self.enable(rel)
     }
 
+    /// A group's memory charge (`memory.current`), if it exists.
+    pub(crate) fn group_memory(&self, rel: &str) -> Option<u64> {
+        let dir = open_dir_at(&self.dir, rel).ok()?;
+        read_at(&dir, "memory.current").ok()?.trim().parse().ok()
+    }
+
+    /// Stops everything in a group and removes it, waiting up to 10 s for its units to clean up
+    /// their own cgroups first. Best effort: a group left behind is swept like a stale unit.
+    pub(crate) fn remove_group(&self, rel: &str) {
+        let (parent, name) = rel.rsplit_once('/').unwrap_or((".", rel));
+        let Ok(parent_dir) = open_dir_at(&self.dir, parent) else {
+            return;
+        };
+        if let Ok(dir) = open_dir_at(&parent_dir, name) {
+            // Linux 5.14: the whole subtree at once; older kernels leave it to the units.
+            let _ = write_at(&dir, "cgroup.kill", "1");
+        }
+        for _ in 0..100 {
+            match rmdir_at(&parent_dir, name) {
+                Ok(()) => return,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            }
+        }
+    }
+
     /// Creates a unit's cgroup under `parent` (relative to the root; `.` for the root itself).
     pub(crate) fn unit(
         &self,
@@ -274,6 +300,20 @@ impl Tree {
 /// Writes a group's or unit's caps. A unit also gets no swap and `memory.oom.group`, so the
 /// kernel stops it whole rather than one process of it.
 fn write_caps(dir: &OwnedFd, caps: &Caps, unit: bool, cpu: bool) -> io::Result<()> {
+    // A group's caps can be lifted again (`warn` mode, a raised setting): no cap is `max`. A
+    // unit is new, so it has no cap to lift.
+    if !unit {
+        if caps.memory_bytes.is_none() {
+            set_at(dir, "memory.max", "max")?;
+        }
+        if caps.tasks.is_none() {
+            set_at(dir, "pids.max", "max")?;
+        }
+        if cpu && caps.cpu_percent.is_none() {
+            // Reads back as `max <period>`.
+            write_at(dir, "cpu.max", "max")?;
+        }
+    }
     if let Some(bytes) = caps.memory_bytes {
         // The kernel keeps whole pages; caps are whole MiB, so the value reads back unchanged.
         set_at(dir, "memory.max", &bytes.to_string())?;
@@ -384,6 +424,133 @@ impl Drop for UnitCgroup {
     fn drop(&mut self) {
         let _ = rmdir_at(&self.parent, &self.name);
     }
+}
+
+/// What [`adopt_daemon`] checks that a test with a stand-in directory cannot.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Checks {
+    /// The directory is on a `cgroup2` filesystem.
+    pub(crate) filesystem: bool,
+    /// `/proc/self/cgroup` shows the daemon in its leaf afterwards.
+    pub(crate) proc_self: bool,
+}
+
+impl Checks {
+    pub(crate) const REAL: Self = Self {
+        filesystem: true,
+        proc_self: true,
+    };
+}
+
+/// The cgroup the daemon (process `pid`) is in, from `/proc/self/cgroup`'s text, below `mount`.
+pub(crate) fn own_path(mount: &Path, proc_self_cgroup: &str) -> Option<PathBuf> {
+    let rel = proc_self_cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))?
+        .trim()
+        .trim_start_matches('/');
+    Some(mount.join(rel))
+}
+
+/// Whether `own` sits inside an Imperium tree: some ancestor below `mount` holds both an
+/// `imperium-daemon` child and a `total` child (the layout of [`Tree`]). A scope's name proves
+/// nothing, and the `IMPERIUM_LIMITS_UNIT` marker is only a hint a child can clear.
+pub(crate) fn inside_unit(mount: &Path, own: &Path) -> bool {
+    own.ancestors()
+        .skip(1)
+        .take_while(|ancestor| ancestor.starts_with(mount) && *ancestor != mount)
+        .any(|ancestor| ancestor.join(DAEMON_LEAF).is_dir() && ancestor.join("total").is_dir())
+}
+
+/// Takes `base` as the daemon's subtree after the checks below, and moves the daemon (`pid`) into
+/// a leaf of it. `base` must be under `mount`, on a cgroup2 filesystem, owned by the daemon's
+/// user (not root), list `memory` and `pids`, and hold no process but the daemon (`holds_daemon`)
+/// or none at all. Works on an opened directory, with every file opened relative to it, and reads
+/// each value back. Returns `base`, the root of the units.
+///
+/// # Errors
+/// Any check that fails; the daemon has not moved then. A failure after the move leaves it in the
+/// leaf, which holds nothing else and changes nothing for it.
+pub(crate) fn adopt_daemon(
+    mount: &Path,
+    base: &Path,
+    pid: u32,
+    uid: u32,
+    holds_daemon: bool,
+    checks: Checks,
+) -> Result<PathBuf, String> {
+    let fail =
+        |what: &str, err: &dyn std::fmt::Display| format!("{}: {what}: {err}", base.display());
+    if uid == 0 {
+        return Err("a daemon running as root does not use a cgroup subtree".to_owned());
+    }
+    let real = std::fs::canonicalize(base).map_err(|err| fail("resolve", &err))?;
+    let real_mount = std::fs::canonicalize(mount).map_err(|err| fail("resolve the mount", &err))?;
+    if !real.starts_with(&real_mount) || real == real_mount {
+        return Err(format!(
+            "{} is not under {}",
+            base.display(),
+            mount.display()
+        ));
+    }
+    let dir = open_dir(&real).map_err(|err| fail("open", &err))?;
+    if checks.filesystem {
+        let fs = rustix::fs::fstatfs(&dir).map_err(|err| fail("statfs", &err))?;
+        if !is_cgroup2(&fs) {
+            return Err(format!("{} is not on a cgroup2 filesystem", base.display()));
+        }
+    }
+    let owner = rustix::fs::fstat(&dir)
+        .map_err(|err| fail("stat", &err))?
+        .st_uid;
+    if owner != uid {
+        return Err(format!(
+            "{} is not delegated to the daemon's user",
+            base.display()
+        ));
+    }
+    let controllers = read_at(&dir, "cgroup.controllers").map_err(|err| fail("read", &err))?;
+    for needed in ["memory", "pids"] {
+        if !has(&controllers, needed) {
+            return Err(format!(
+                "{}: the {needed} controller is not delegated (cgroup.controllers: {})",
+                base.display(),
+                controllers.trim()
+            ));
+        }
+    }
+    let procs = read_at(&dir, "cgroup.procs").map_err(|err| fail("read", &err))?;
+    let others = procs
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .filter(|other| !(holds_daemon && *other == pid))
+        .count();
+    if others > 0 {
+        return Err(format!(
+            "{} is shared with {others} other process(es), so the controllers cannot be turned              on for its children",
+            base.display()
+        ));
+    }
+    mkdir_at(&dir, DAEMON_LEAF).map_err(|err| fail("create the daemon's leaf", &err))?;
+    let leaf =
+        open_dir_at(&dir, DAEMON_LEAF).map_err(|err| fail("open the daemon's leaf", &err))?;
+    write_at(&leaf, "cgroup.procs", &pid.to_string())
+        .map_err(|err| fail("move the daemon into its leaf", &err))?;
+    if checks.proc_self {
+        let own = std::fs::read_to_string("/proc/self/cgroup")
+            .map_err(|err| fail("read /proc/self/cgroup", &err))?;
+        let now = own_path(Path::new("/"), &own);
+        let expected = real.join(DAEMON_LEAF);
+        let expected = expected.strip_prefix(&real_mount).unwrap_or(&expected);
+        let expected = Path::new("/").join(expected);
+        if now.as_deref() != Some(expected.as_path()) {
+            return Err(fail(
+                "the daemon is not in its leaf",
+                &format!("/proc/self/cgroup says {:?}", own.trim()),
+            ));
+        }
+    }
+    Ok(real)
 }
 
 /// The daemon's delegated cgroup for code-mode workers (#328), set up once.
