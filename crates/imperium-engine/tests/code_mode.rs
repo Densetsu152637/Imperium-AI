@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::post;
-use imperium_api::PermissionMode;
+use imperium_api::{AcquireFuture, Availability, LocalLease, LocalModels, PermissionMode};
 use imperium_config::{HarnessMode, HarnessSettings};
 use imperium_engine::{ResolvedModel, Session, SessionConfig, SessionOptions};
 use imperium_extensions::{ConfiguredHook, Sources};
@@ -187,7 +187,7 @@ async fn start(options: Options) -> Setup {
             model: Some(ResolvedModel {
                 spec: "fake:model".into(),
                 endpoint: Endpoint {
-                    base_url: url,
+                    base_url: url.clone(),
                     api_key: None,
                 },
                 model: "model".into(),
@@ -200,7 +200,10 @@ async fn start(options: Options) -> Setup {
             catalog: Vec::new(),
             routing: imperium_config::RoutingSettings::default(),
             clients: Default::default(),
-            local: None,
+            // A local model is served by a stand-in runtime at the fake server.
+            local: options
+                .local
+                .then(|| Arc::new(FakeRuntime { url: url.clone() }) as Arc<dyn LocalModels>),
             tools: Vec::new(),
             notices: Vec::new(),
             extensions,
@@ -1068,4 +1071,20 @@ async fn an_inner_call_past_the_wall_budget_is_dropped_and_the_agent_goes_on_dir
             .any(|(id, tool, parent)| id == "call1" && tool == "list_agents" && parent.is_none())
     );
     assert_eq!(setup.runner.live(), 0);
+}
+
+/// A local runtime with every model loaded, all served at `url`.
+#[derive(Debug)]
+struct FakeRuntime {
+    url: String,
+}
+
+impl LocalModels for FakeRuntime {
+    fn availability(&self, _model: &str) -> Availability {
+        Availability::Loaded
+    }
+
+    fn acquire<'a>(&'a self, _model: &'a str, _holder: &'a str) -> AcquireFuture<'a> {
+        Box::pin(async move { Ok(LocalLease::new(self.url.clone(), Some(0), None, ())) })
+    }
 }
