@@ -742,7 +742,7 @@ deprecated `persistent_agent` of `environments.create` and `update`, `agent_upda
 (`session.run_tool`, which the `imperium mcp-serve --tools` bridge the user runs still may), and
 `config.set` of `permissions.…`, `isolation.…`, `mcp.trusted_projects`, `extensions.plugin_dirs`,
 `extensions.disabled_plugins`, `web.allow_domains`, `github.autofix.push`,
-`github.autofix.comment`, `github.automerge.allowed` or `github.session_gh`. Narrowing stays open to everyone: a `deny`
+`github.autofix.comment`, `github.automerge.allowed`, `github.session_gh`, `worktrees.…` or `sessions.worktree_dir` (and `environments.create` or `update` with `worktree_dir`, which takes the place of `worktrees.location`: a folder anywhere the daemon may write). The same keys are listed in the desktop app's `userOnlySettings.ts` and its `runtime_user_call`, and a test keeps the three lists equal. A command an agent runs can still edit `config.toml` itself (the policy tier does not check a shell write, as the web settings note above says), so for these keys too real protection is the OS or container tier. Narrowing stays open to everyone: a `deny`
 or `ask` rule, denying a request (the MCP bridge denies what nobody answered in time), declining an
 approval. The desktop app makes these calls on its own connection; the `imperium` command run from
 the user's own terminal (and the Claude harness the user runs) passes; the agent floor asks before
