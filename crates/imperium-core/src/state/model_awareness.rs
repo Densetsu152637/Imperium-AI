@@ -300,7 +300,14 @@ impl DaemonState {
     }
 
     /// `entries` ranked against `query`: the matches best first, with what matched.
-    pub(crate) async fn rank_models(&self, query: &str, entries: &[ModelEntry]) -> Vec<CardHit> {
+    /// With `embed` false the query is ranked by keyword only and never sent to the embedding
+    /// model (a query written from a labelled conversation).
+    pub(crate) async fn rank_models_for(
+        &self,
+        query: &str,
+        entries: &[ModelEntry],
+        embed: bool,
+    ) -> Vec<CardHit> {
         let cards: Vec<ModelCard> = entries
             .iter()
             .map(|entry| ModelCard {
@@ -309,7 +316,7 @@ impl DaemonState {
             })
             .collect();
         let mut vector = None;
-        let embedder = self.embedder();
+        let embedder = self.embedder().filter(|_| embed);
         if let Some(embedder) = &embedder {
             let mut texts = self.model_cards.unembedded(embedder.model(), &cards);
             texts.push(query.to_string());
@@ -348,6 +355,9 @@ pub(crate) struct ListModelsTool {
     pub(crate) catalog: Vec<CatalogModel>,
     /// Offered to subagents too (`models.list_models = "all"`).
     pub(crate) subagents: bool,
+    /// The session whose agents call it: a query from a labelled conversation is never
+    /// embedded.
+    pub(crate) session_id: String,
 }
 
 #[derive(Deserialize)]
@@ -431,7 +441,9 @@ impl ToolProvider for ListModelsTool {
             let hits = if query.is_empty() {
                 Vec::new()
             } else {
-                state.rank_models(query, &entries).await
+                state
+                    .rank_models_for(query, &entries, !state.session_labelled(&self.session_id))
+                    .await
             };
             Ok(describe(&entries, &hits, !query.is_empty(), limit))
         })
@@ -1144,7 +1156,11 @@ enabled = false
                 let state = Arc::clone(&state);
                 let entries = entries.clone();
                 let query = query.to_string();
-                async move { state.rank_models(&query, &entries).await[0].id.clone() }
+                async move {
+                    state.rank_models_for(&query, &entries, true).await[0]
+                        .id
+                        .clone()
+                }
             };
             assert_eq!(
                 best("Refactor the parser and fix its tests").await,
@@ -1163,6 +1179,7 @@ enabled = false
                 daemon: Arc::downgrade(&state),
                 catalog: state.session_catalog(),
                 subagents: false,
+                session_id: "s".into(),
             };
             assert!(!tool.for_subagents());
             assert!(tool.handles(TOOL));

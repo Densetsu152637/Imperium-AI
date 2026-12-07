@@ -4,7 +4,7 @@
 
 import type { SendMode } from "@imperium/protocol";
 
-import type { TaskState } from "./sessions";
+import type { TaskState } from "./sessions.ts";
 
 /** What a paused subagent is told when the user resumes it without a follow-up of their own. */
 export const RESUME_TEXT = "Continue where you left off.";

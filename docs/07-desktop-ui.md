@@ -83,7 +83,7 @@ changed, its context, what one question costs, how much of the last one was cach
 pages or tool results in its context), its questions newest first with who asked, how each ended,
 what it cost and the answer (marked when degraded or possibly holding outside material), an
 **Ask** box that asks it as you (`session.agent_ask`; the question and answer appear in the list),
-and **Retire**. The cards and questions come from the session's events (`sessions/knowledge.ts`).
+and **Retire**. The cards and questions come from the session's events (`packages/client/src/sessions/knowledge.ts`).
 
 Choosing a line (or the subagent's title in the transcript) opens its log in the main session
 panel in place of the root's transcript; choosing it again, the breadcrumb's **←
@@ -156,7 +156,7 @@ several runs (around tool calls) are separate rows. A run whose `thinking_finish
 (the daemon died) is closed when its turn ends, fails or pauses, or the next turn starts: it reads
 *Thought for N seconds* from the fragments' own timestamps (`at_ms`, so a replayed session and the
 time shown after reopening do not use this window's clock), or plainly *Thought* when it has none
-(`apps/desktop/src/sessions/thinking.ts`, `components/ThinkingBlock.tsx`).
+(`packages/client/src/sessions/thinking.ts`, `components/ThinkingBlock.tsx`).
 
 ### Tool calls (implemented)
 
@@ -177,7 +177,7 @@ kind count as *used 2 other tools*, or *Used 4 tools* when none has one). While 
 runs the line shows a spinner and the latest running call's summary; once all have ended it
 shows a cross when any failed, otherwise a check. Opening it lists the calls as the rows above,
 each still opening on its own. A lone call stays its own row. A subagent's log folds its calls the same way, and a session search hit on a folded call lands on its group's
-line (`apps/desktop/src/sessions/toolCalls.ts`, `components/ToolGroup.tsx`).
+line (`packages/client/src/sessions/toolCalls.ts`, `components/ToolGroup.tsx`).
 
 ### Free scroll while streaming (implemented)
 
@@ -190,7 +190,7 @@ pill with a down arrow floats over the bottom of the transcript while it is not 
 shows how many items arrived since following stopped, or a dot when only streamed text did.
 Choosing it, scrolling back to within 32 px of the bottom, sending a message, or opening another
 session or subagent follows again. A session search hit stops following so the hit stays in view.
-The rules are pure functions in `apps/desktop/src/sessions/follow.ts` (tested in `test/follow.test.ts`);
+The rules are pure functions in `packages/client/src/sessions/follow.ts` (tested in `packages/client/test/follow.test.ts`);
 `sessions/useFollowScroll.ts` wires them to the transcript for both views, and
 `components/JumpToLatest.tsx` draws the pill.
 
@@ -202,7 +202,7 @@ under the sent message says what, with an elapsed timer and the action that ends
 wait; it clears on the first output. A message this window sent shows at once, dimmed, until
 its `turn_started` adds it to the transcript (or `message_queued` puts it in the queue, or the
 session turns out to need a model). The line reads, from the session's events
-(`apps/desktop/src/sessions/waits.ts`):
+(`packages/client/src/sessions/waits.ts`):
 
 - `local_model_waiting` by reason, one sentence naming the model by its alias: *Loading
   Qwen 3…*, *Growing Qwen 3's context pool…*, *Waiting for room in Qwen 3's context cache…*,
@@ -284,7 +284,7 @@ the others and follow the open session.
   takes an address the user types, which wins until the agent opens a different page. Only
   `localhost` and `127.0.0.1` (http or https, no user name or password; not `[::1]`, which the
   window's content security policy cannot name) are shown: the page runs scripts inside the
-  app window, so `previewUrl` (`src/sessions/preview.ts`) refuses anything else with the reason (and
+  app window, so `previewUrl` (`packages/client/src/sessions/preview.ts`) refuses anything else with the reason (and
   checks every page it frames, including the one an agent opened), the daemon applies the same
   rule to agents' URLs, and the window's content security policy allows frames from those
   origins only, so a redirect cannot load a remote site either. A development build is served
@@ -1043,6 +1043,16 @@ title at `--fs-lg`; the highlight is a `--radius` ring in `--focus` and the dimm
 
 Sequencing, skipping missing targets, the persisted outcome, and card placement are pure functions
 tested in `test/tourSteps.test.ts`.
+
+**Contextual first-use tips.** The first time a feature is on screen (the composer, the Approvals,
+Review, Agents, Browser or Preview panel), a small note appears in the bottom-right corner and says
+what it is for. Each tip shows once: it is recorded in the app setting `tipsSeen` as it appears and
+kept by *Reset app settings*, like the tour. A tip waits until its feature has been on screen for
+a moment, steps aside while a dialog is open, and does not show during the tour or in a panel
+window. It never takes focus or blocks input; it is a polite live region (`role="status"`), has a
+Dismiss button reachable with Tab, and Esc dismisses it when focus is in the tip or on nothing, so
+Esc in the composer or a menu keeps its own meaning. Tips are declarative (`FIRST_USE_TIPS` in
+`src/tour/tips.ts`, drawn by `src/tour/FirstUseTips.tsx`) and tested in `test/tips.test.ts`.
 
 ## Accessibility (implemented)
 

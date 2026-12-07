@@ -9,8 +9,7 @@ import type { DownloadJob, SessionControlResult, SuggestionRespondResult } from 
 
 import { IconButton } from "../components/IconButton";
 import { Notice } from "../components/Notice";
-import type { DaemonClient } from "@imperium/client";
-import type { SuggestionEntry } from "../sessions/sessions";
+import type { DaemonClient, SuggestionEntry } from "@imperium/client";
 
 const GIB = 1024 * 1024 * 1024;
 const gib = (bytes: number): string => `${(bytes / GIB).toFixed(1)} GiB`;
