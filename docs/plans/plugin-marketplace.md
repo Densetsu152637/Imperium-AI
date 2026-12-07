@@ -545,9 +545,9 @@ Stated plainly, so no surface claims more:
   Gating it is a follow-up outside this plan.
 - **Same-size edits with a restored modification time** are caught only at the next daemon start.
 - **Source types of the official marketplace that are not installable** (live counts, 2026-11-24, 317
-  entries): 98 `git-subdir`, 4 `url` with a `path`, and 1 `command`; they are listed as unsupported,
-  so about a third of the official marketplace cannot be installed yet. 55 `path` and 159 plain
-  `url` entries are supported.
+  entries): 98 `git-subdir`, 4 `url` with a `path`, and 1 `command`. `git-subdir` is installable
+  since the [item 51 follow-up](#follow-up-item-51-git-subdir-sources-done); the other 5 are listed
+  as unsupported. 55 `path`, 159 plain `url` and 98 `git-subdir` entries are supported.
 - **Hooks and servers are unconfined.** An approved plugin runs as the user.
 
 ### Secrets
@@ -1643,6 +1643,36 @@ stage 1 starts (threat-model case 3 relies on it). Met: #240 merged into `experi
   official marketplace. Also still open: item 59 (Windows), gating `extensions.plugin_dirs`, and the macOS
   presence prompt, which is verified only as far as the headless runner shows.
 
+## Follow-up: item 51, git-subdir sources (done)
+
+- Status: done.
+- Objective: a marketplace entry whose source is `git-subdir` (a Git repository and a folder in
+  it, with Claude Code's `url`, `path`, `ref` and `sha`) installs, instead of being listed as
+  unsupported.
+- Outcome: `imperium_extensions::marketplace::Source::GitSubdir { url, path, git_ref, sha }`.
+  `url` is an `https://` URL without credentials, or `owner/name` for GitHub (stored as its
+  `https://github.com/owner/name.git`); `path` goes through `check_subdir`: relative, never empty
+  or the repository root, no `..`, no drive or stream colon, no `.git` part or `GIT~` short name,
+  no part ending in a dot or space; a bad entry is left out and reported in `problems`, as for
+  the other source types. `plugin_install::stage` clones as for a `url` source (shallow, the
+  safe `git` call, `core.symlinks=false`, no submodules), checks the pin, then `subdir_of` takes
+  the folder: `check_subdir` again, `inside` (no link on the way), a lstat that must be a plain
+  folder, and a canonical path that must lie inside the clone; only that folder is copied, with
+  the same link and size refusals as any plugin (`copy_checked`), and it is the plugin's root.
+  `.imperium-source.json` records `kind = git`, the repository URL, the commit, the requested
+  revision and the `subdir`. The listing says `git-subdir` with `<url> (<path>)` as its source, and
+  the trust view shows the same. The existing pinning, content hash, withheld-until-approved and
+  agent-install rules apply unchanged: nothing about the source kind changes who may install or
+  approve.
+- Tests: the parser (every field, shorthand, and each escaping or malformed `path` and `url`);
+  against a bare local repository: the folder alone is copied and is a plugin, a pin of another
+  commit is refused (also after the branch moved), a missing folder, a file and a `..` path are
+  refused and copy nothing; a path that leaves the clone is refused; a link on the way or inside
+  the folder is refused (unix); the listing.
+- Not done: a sparse or partial clone (the whole repository is fetched shallow, so a very large
+  monorepo costs its size in time and disk, within the 5 minute git timeout); `url` with a `path`
+  (not a Claude Code source type) and `command` stay unsupported.
+
 ## Follow-up: item 60, approving a folder that did not come from a marketplace (done)
 
 - Status: done (protocol 0.62).
@@ -1691,7 +1721,8 @@ stage 1 starts (threat-model case 3 relies on it). Met: #240 merged into `experi
 - **A same-size edit with a restored modification time** is caught only at daemon restart.
 - **Format drift**: unknown fields ignored and unknown sources listed, so drift degrades to
   "unsupported". The live check found three real shapes the parser does not install
-  ([stage 11](#stage-11-agents-docs-and-close-out)): `git-subdir`, `command`, and a `url`
+  ([stage 11](#stage-11-agents-docs-and-close-out)): `git-subdir` (installable since the
+  [item 51 follow-up](#follow-up-item-51-git-subdir-sources-done)), `command`, and a `url`
   source with a `path` (listed as unsupported since stage 11).
 - **Protocol minors**: concurrent PRs each take the next free minor at merge and update 02 by
   merging, not force-pushing.

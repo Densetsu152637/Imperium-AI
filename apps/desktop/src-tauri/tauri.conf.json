@@ -47,13 +47,15 @@
       "deb": {
         "depends": ["bubblewrap"],
         "files": {
-          "/usr/share/polkit-1/actions/org.imperium.plugins.approve.policy": "linux/org.imperium.plugins.approve.policy"
+          "/usr/share/polkit-1/actions/org.imperium.plugins.approve.policy": "linux/org.imperium.plugins.approve.policy",
+          "/usr/share/polkit-1/actions/org.imperium.mods.trust.policy": "linux/org.imperium.mods.trust.policy"
         }
       },
       "rpm": {
         "depends": ["bubblewrap"],
         "files": {
-          "/usr/share/polkit-1/actions/org.imperium.plugins.approve.policy": "linux/org.imperium.plugins.approve.policy"
+          "/usr/share/polkit-1/actions/org.imperium.plugins.approve.policy": "linux/org.imperium.plugins.approve.policy",
+          "/usr/share/polkit-1/actions/org.imperium.mods.trust.policy": "linux/org.imperium.mods.trust.policy"
         }
       }
     },

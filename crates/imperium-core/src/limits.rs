@@ -16,12 +16,16 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use imperium_api::time::unix_ms;
-use imperium_config::{Effective, LimitsStatus, Paths};
+use imperium_config::{Effective, LimitMode, LimitsStatus, Paths};
 use imperium_limits::{
-    Mechanism,
+    Caps, Class, Config, Launcher, Limits, Mechanism,
     delegation::{Outcome, Via},
 };
+use imperium_protocol::jsonrpc::Notification;
+use imperium_protocol::limits::{RESOURCE_LIMITED, ResourceAction, ResourceLimited};
+use imperium_tools::{CapScope, LimitNotice, Plan};
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
 
 /// Most journal entries kept.
 const KEEP: usize = 500;
@@ -53,6 +57,9 @@ pub struct LimitsState {
     outcome: Outcome,
     started_unix_ms: u64,
     inner: Mutex<Inner>,
+    /// The units' host: every command starts in one of its cap units. `None` when it could not
+    /// be set up (then commands start with no unit, as before).
+    limits: Option<Arc<Limits>>,
 }
 
 struct Inner {
@@ -62,6 +69,57 @@ struct Inner {
 }
 
 static STATE: OnceLock<Arc<LimitsState>> = OnceLock::new();
+
+/// Where `resource.limited` goes: every connected client.
+static ANNOUNCE: OnceLock<broadcast::Sender<Notification>> = OnceLock::new();
+
+/// Connects the notices to the daemon's clients.
+pub(crate) fn connect(announcements: broadcast::Sender<Notification>) {
+    let _ = ANNOUNCE.set(announcements);
+}
+
+/// The caps a group (a session's aggregate, the total) carries: none in `warn` mode, which sets
+/// no enforced limit anywhere.
+fn enforced_group_caps(effective: &Effective, caps: &imperium_config::GroupCaps) -> Caps {
+    if effective.mode == LimitMode::Warn {
+        Caps::default()
+    } else {
+        group_caps(caps)
+    }
+}
+
+fn group_caps(caps: &imperium_config::GroupCaps) -> Caps {
+    Caps {
+        memory_bytes: Some(caps.memory_bytes),
+        processes: Some(caps.processes),
+        tasks: Some(caps.tasks),
+        cpu_percent: None,
+    }
+}
+
+/// The units' host for this daemon: the total's caps, the delegated subtree when there is one,
+/// and this executable's hidden `limit` subcommand as the Linux launcher.
+fn make_limits(outcome: &Outcome, effective: &Effective) -> Option<Arc<Limits>> {
+    let launcher = std::env::current_exe().ok().map(|program| Launcher {
+        program,
+        args: vec![std::ffi::OsString::from("limit")],
+    });
+    let config = Config {
+        total: enforced_group_caps(effective, &effective.total),
+        cgroup_root: match outcome.mechanism {
+            Mechanism::Cgroup => outcome.root.clone(),
+            _ => None,
+        },
+        launcher,
+    };
+    match Limits::new(config) {
+        Ok(limits) => Some(Arc::new(limits)),
+        Err(error) => {
+            tracing::warn!(%error, "resource caps: the units could not be set up; commands start without caps");
+            None
+        }
+    }
+}
 
 /// Whether this daemon honours `IMPERIUM_CGROUP_ROOT`: only one that was not started on demand
 /// (`--exit-when-idle`), because an on-demand start can inherit the environment of whatever
@@ -257,13 +315,14 @@ impl LimitsState {
         let (effective, ram_bytes) = Self::load(paths)?;
         let state = Arc::new(Self {
             paths: paths.clone(),
-            outcome,
+            outcome: outcome.clone(),
             started_unix_ms: unix_ms(),
             inner: Mutex::new(Inner {
                 effective: effective.clone(),
                 ram_bytes,
                 files: Self::file_stamps(paths),
             }),
+            limits: make_limits(&outcome, &effective),
         });
         let mechanism = state.outcome.mechanism.as_str().to_owned();
         let root = state
@@ -340,6 +399,9 @@ impl LimitsState {
             return;
         }
         let raised = effective.raised_over(&inner.effective);
+        let groups_changed = effective.mode != inner.effective.mode
+            || effective.session != inner.effective.session
+            || effective.total != inner.effective.total;
         inner.effective = effective.clone();
         inner.ram_bytes = ram_bytes;
         write_or_log(
@@ -351,14 +413,32 @@ impl LimitsState {
                     .root
                     .as_ref()
                     .map(|root| root.display().to_string()),
-                effective,
+                effective: effective.clone(),
             },
         );
         self.write_status(&inner);
         drop(inner);
+        if groups_changed {
+            self.apply_groups(&effective);
+        }
         if !raised.is_empty() {
             self.journal("raised", source, raised.join("; "));
         }
+    }
+
+    /// Sets the total and every session's aggregate again: `limits.mode` or their caps
+    /// changed. In `warn` mode they carry no cap; leaving it restores them.
+    fn apply_groups(&self, effective: &Effective) {
+        let Some(limits) = &self.limits else {
+            return;
+        };
+        if let Err(error) = limits.set_total(enforced_group_caps(effective, &effective.total)) {
+            tracing::warn!(%error, "resource caps: the total could not be set");
+        }
+        imperium_tools::cap_groups_changed(
+            effective.mode == LimitMode::Warn,
+            group_caps(&effective.session),
+        );
     }
 
     /// Whether `config.toml` or the app settings file changed since they were last read.
@@ -379,6 +459,10 @@ pub fn install(state: Arc<LimitsState>) {
     if STATE.set(Arc::clone(&state)).is_err() {
         return;
     }
+    // Commands start in cap units once the daemon has them.
+    if state.limits.is_some() {
+        imperium_tools::install_cap_source(Arc::clone(&state) as Arc<dyn imperium_tools::CapSource>);
+    }
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(WATCH);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -393,6 +477,77 @@ pub fn install(state: Arc<LimitsState>) {
             }
         }
     });
+}
+
+impl imperium_tools::CapSource for LimitsState {
+    fn plan(&self, class: Class, scope: &CapScope) -> Option<Plan> {
+        let limits = self.limits.as_ref()?;
+        let effective = self.effective();
+        if effective.mode == LimitMode::Off {
+            return None;
+        }
+        let caps = match class {
+            Class::Command => scope
+                .environment
+                .as_ref()
+                .and_then(|environment| effective.environments.get(environment))
+                .unwrap_or(&effective.commands),
+            // Other classes get their units in later stages.
+            _ => return None,
+        };
+        Some(Plan {
+            limits: Arc::clone(limits),
+            caps: Caps {
+                memory_bytes: Some(caps.memory_bytes),
+                processes: Some(caps.processes),
+                tasks: Some(caps.tasks),
+                cpu_percent: caps.cpu_percent,
+            },
+            warn: effective.mode == LimitMode::Warn,
+            // Applied (and lifted in warn mode) by the tools, which also take its containers'
+            // memory off it.
+            session: scope
+                .session
+                .as_ref()
+                .map(|_| group_caps(&effective.session)),
+        })
+    }
+
+    fn notice(&self, notice: LimitNotice) {
+        tracing::warn!(
+            class = notice.class,
+            limit = notice.limit,
+            action = notice.action,
+            unit = %notice.unit,
+            "resource caps: {}",
+            notice.message
+        );
+        let Some(announcements) = ANNOUNCE.get() else {
+            return;
+        };
+        let action = match notice.action {
+            "stopped" => ResourceAction::Stopped,
+            "refused_start" => ResourceAction::RefusedStart,
+            "near_limit" => ResourceAction::NearLimit,
+            _ => ResourceAction::Warned,
+        };
+        let params = ResourceLimited {
+            session_id: notice.session_id,
+            agent_id: notice.agent_id,
+            class: notice.class.to_owned(),
+            unit: notice.unit,
+            limit: notice.limit.to_owned(),
+            value: notice.value,
+            peak: notice.peak,
+            action,
+            setting: notice.setting,
+            message: notice.message,
+        };
+        if let Ok(params) = serde_json::to_value(params) {
+            // No receiver just means no client is connected.
+            let _ = announcements.send(Notification::new(RESOURCE_LIMITED, params));
+        }
+    }
 }
 
 /// The daemon's caps, once it has started them.

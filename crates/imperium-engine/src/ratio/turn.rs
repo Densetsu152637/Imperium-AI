@@ -6,7 +6,7 @@ use std::sync::Arc;
 use ::ratio::frame::Session;
 use ::ratio::host::Host;
 use ::ratio::tape::{RecordOptions, ReplayOptions, Tape, TapeHost};
-use ::ratio::{CancelToken, Limits, Outcome, SessionStore, Value};
+use ::ratio::{CancelToken, Labels, Limits, Outcome, SessionStore, Value};
 
 use super::{Program, RatioHost};
 
@@ -26,6 +26,10 @@ pub struct Reply {
     pub text: String,
     /// `done`, `step_limit`, `question` or `stopped`.
     pub status: String,
+    /// The returned value's labels and the main conversation's at the end of the turn: the
+    /// reply is stored with them, so a later turn never sends what depends on a secret to a
+    /// hosted model.
+    pub labels: Labels,
 }
 
 /// How a turn ended.
@@ -169,6 +173,7 @@ pub async fn run_turn_with(
             Ok(Reply {
                 text: parsed["text"].as_str().unwrap_or_default().to_owned(),
                 status: parsed["status"].as_str().unwrap_or("done").to_owned(),
+                labels: v.scan() | host.main_labels(),
             })
         }
         Outcome::Raised(e) => Err((e.kind(&program.prepared), e.message().unwrap_or_default())),

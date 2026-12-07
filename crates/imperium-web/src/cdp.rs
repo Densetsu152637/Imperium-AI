@@ -17,6 +17,21 @@ const MAX_FRAME: usize = 64 * 1024 * 1024;
 /// Frames read ahead of the caller before the reader waits.
 const QUEUE: usize = 256;
 
+/// The sending half of a [`Pipe`], which many callers share while one task reads the replies.
+#[derive(Debug, Clone)]
+pub(crate) struct PipeSender {
+    outgoing: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+impl PipeSender {
+    /// Sends one message. An error means the browser's end is gone.
+    pub(crate) fn send(&self, message: &serde_json::Value) -> Result<(), String> {
+        self.outgoing
+            .send(message.to_string().into_bytes())
+            .map_err(|_| "the browser closed its debugging pipe".to_string())
+    }
+}
+
 /// The daemon's ends of the browser's debugging pipe.
 pub(crate) struct Pipe {
     outgoing: mpsc::UnboundedSender<Vec<u8>>,
@@ -42,11 +57,11 @@ impl Pipe {
         Ok(Pipe { outgoing, incoming })
     }
 
-    /// Sends one message. An error means the browser's end is gone.
-    pub(crate) fn send(&self, message: &serde_json::Value) -> Result<(), String> {
-        self.outgoing
-            .send(message.to_string().into_bytes())
-            .map_err(|_| "the browser closed its debugging pipe".to_string())
+    /// A handle that sends messages while another task reads this pipe's.
+    pub(crate) fn sender(&self) -> PipeSender {
+        PipeSender {
+            outgoing: self.outgoing.clone(),
+        }
     }
 
     /// The next message the browser sent; `None` once it closed the pipe.
@@ -127,7 +142,8 @@ mod tests {
         let (browser_reads, ours_write) = std::io::pipe().unwrap();
         let mut pipe = Pipe::over(ours_read, ours_write).unwrap();
 
-        pipe.send(&serde_json::json!({"id": 1, "method": "Browser.getVersion"}))
+        pipe.sender()
+            .send(&serde_json::json!({"id": 1, "method": "Browser.getVersion"}))
             .unwrap();
         let sent = tokio::task::spawn_blocking(move || {
             let mut reader = browser_reads;

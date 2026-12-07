@@ -7,7 +7,12 @@
 //! engine adds who made each change where it knows: a file the root's edit tools wrote is an
 //! `edit`, one a subagent's edit tools wrote is a `subagent`, and one nothing claims is
 //! `command` or `mcp` when only that kind of tool ran in the turn, and `unknown` otherwise (a
-//! command or an MCP tool does not say which files it wrote).
+//! command or an MCP tool does not say which files it wrote). The order of calls counts: an
+//! edit is only reported as such while no command or MCP tool has run since the edit, because
+//! one of those may have rewritten or deleted the file after it; then the file is `unknown` and
+//! `possible` names the kinds of tool that ran. A process still running (a background command,
+//! or a subagent's) counts as a later command, since a command is stamped when it starts and an
+//! edit when it finishes.
 //!
 //! Everything in a report is the workspace's own text (paths) and is **untrusted data**: the
 //! report says so. A path the agent could not read through its tools (outside its folders or
@@ -23,7 +28,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use imperium_policy::permissions::{CallKind, Decision};
+use imperium_policy::permissions::{CallKind, Caller, Decision};
 use imperium_tools::Workspace;
 
 use crate::checkpoints::ChangeScan;
@@ -45,9 +50,12 @@ pub enum Source {
     Edit,
     /// A subagent's `edit_file` or `write_file`.
     Subagent,
-    /// A command (`run_command`) was the only kind of tool to run that could write it.
+    /// A command (`run_command`) was the only kind of tool to run that could write it. A file
+    /// the root or a subagent edited and a command then (or still, as a background process)
+    /// ran after is not `command`: it is `unknown`, with `possible` set.
     Command,
-    /// An MCP or other provider tool was the only kind of tool to run that could write it.
+    /// An MCP or other provider tool was the only kind of tool to run that could write it. As
+    /// with `Command`, an edited file an MCP tool ran after is `unknown`, with `possible` set.
     Mcp,
     /// Nothing says: several kinds of tool ran, or none did (the file changed by itself).
     Unknown,
@@ -103,11 +111,15 @@ pub struct TurnActivity(Mutex<Activity>);
 
 #[derive(Debug, Default)]
 struct Activity {
-    /// Files an edit tool wrote, by normalised path.
-    edits: HashMap<String, Source>,
-    commands: bool,
-    mcp: bool,
-    /// Counts what ran, so a found change set is not reused after another tool ran.
+    /// Files an edit tool wrote, by normalised path: who wrote it and at which step (the
+    /// `generation` it was noted at) the last edit was.
+    edits: HashMap<String, (Source, u64)>,
+    /// The step the latest command was noted at.
+    last_command: Option<u64>,
+    /// The step the latest MCP or other provider tool was noted at.
+    last_provider: Option<u64>,
+    /// Counts what ran, in order, so a found change set is not reused after another tool ran
+    /// and an edit can be told from one a later command may have overwritten.
     generation: u64,
     found: Option<(u64, Instant, Found)>,
 }
@@ -161,24 +173,26 @@ impl TurnActivity {
         };
         let mut activity = self.lock();
         activity.generation += 1;
-        let entry = activity.edits.entry(normal(path)).or_insert(source);
-        if *entry != source {
-            *entry = Source::Unknown;
+        let step = activity.generation;
+        let entry = activity.edits.entry(normal(path)).or_insert((source, step));
+        if entry.0 != source {
+            entry.0 = Source::Unknown;
         }
+        entry.1 = step;
     }
 
     /// A command is about to run.
     pub(crate) fn note_command(&self) {
         let mut activity = self.lock();
         activity.generation += 1;
-        activity.commands = true;
+        activity.last_command = Some(activity.generation);
     }
 
     /// An MCP or other provider tool that can write is about to run.
     pub(crate) fn note_provider(&self) {
         let mut activity = self.lock();
         activity.generation += 1;
-        activity.mcp = true;
+        activity.last_provider = Some(activity.generation);
     }
 
     fn reusable(&self) -> Option<Found> {
@@ -200,12 +214,32 @@ impl TurnActivity {
         self.lock().generation
     }
 
-    fn source_of(&self, path: &Path) -> (Source, Vec<&'static str>) {
+    /// `running`: a process is still running (a background command, or a concurrent
+    /// subagent's). Commands are stamped when they start and edits when they finish, so a
+    /// running process may rewrite a file after its edit: it counts as a later command.
+    fn source_of(&self, path: &Path, running: bool) -> (Source, Vec<&'static str>) {
         let activity = self.lock();
-        if let Some(source) = activity.edits.get(&normal(path)) {
-            return (*source, Vec::new());
+        if let Some(&(source, step)) = activity.edits.get(&normal(path)) {
+            // A command or MCP tool that ran after the last edit may have rewritten or deleted
+            // the file, so the edit's arguments no longer say what it holds.
+            let later = |at: Option<u64>| at.is_some_and(|at| at > step);
+            let mut possible = Vec::new();
+            if running || later(activity.last_command) {
+                possible.push("command");
+            }
+            if later(activity.last_provider) {
+                possible.push("mcp");
+            }
+            return if possible.is_empty() {
+                (source, Vec::new())
+            } else {
+                (Source::Unknown, possible)
+            };
         }
-        match (activity.commands, activity.mcp) {
+        match (
+            running || activity.last_command.is_some(),
+            activity.last_provider.is_some(),
+        ) {
             (true, false) => (Source::Command, Vec::new()),
             (false, true) => (Source::Mcp, Vec::new()),
             (true, true) => (Source::Unknown, vec!["command", "mcp"]),
@@ -326,7 +360,8 @@ impl ChangeSource for SessionChanges {
     }
 }
 
-/// Whether the agent could read `path` through its tools right now.
+/// Whether the agent could read `path` through its tools right now. The change set is the root
+/// turn's, so the root agent's reading is the one asked about.
 fn readable(workspace: &Workspace, path: &Path) -> bool {
     let text = path.to_string_lossy();
     if workspace.resolve(&text).is_err() {
@@ -336,7 +371,7 @@ fn readable(workspace: &Workspace, path: &Path) -> bool {
     matches!(
         workspace
             .permissions()
-            .judge("read_file", &target, CallKind::Read, None)
+            .judge(Caller::ROOT, "read_file", &target, CallKind::Read, None)
             .decision,
         Decision::Run
     )
@@ -366,6 +401,7 @@ pub(crate) fn report(
         unwatched_folders: scan.unwatched,
         ..ChangeReport::default()
     };
+    let running = workspace.processes().running() > 0;
     for change in &scan.changes {
         if !readable(workspace, &change.path) {
             continue;
@@ -381,7 +417,7 @@ pub(crate) fn report(
             (_, None, false) => "deleted",
             _ => "modified",
         };
-        let (source, possible) = activity.source_of(&change.path);
+        let (source, possible) = activity.source_of(&change.path, running);
         out.changes.push(Change {
             path,
             status,
@@ -510,12 +546,12 @@ mod tests {
     fn edits_name_their_agent_and_the_rest_is_unknown_when_kinds_mix() {
         let (_guard, dir) = folder();
         let activity = TurnActivity::default();
+        activity.note_command();
+        activity.note_provider();
         activity.note_edit(&dir.join("own.txt"), false);
         activity.note_edit(&dir.join("sub.txt"), true);
         activity.note_edit(&dir.join("both.txt"), false);
         activity.note_edit(&dir.join("both.txt"), true);
-        activity.note_command();
-        activity.note_provider();
         let files = ["own.txt", "sub.txt", "both.txt", "other.txt"];
         let report = report(
             &workspace(&dir, &[]),
@@ -536,6 +572,116 @@ mod tests {
         );
         assert_eq!(report.changes[0].source, Source::Unknown);
         assert!(report.changes[0].possible.is_empty());
+    }
+
+    #[test]
+    fn an_edit_alone_is_an_edit() {
+        let (_guard, dir) = folder();
+        let activity = TurnActivity::default();
+        activity.note_edit(&dir.join("a.txt"), false);
+        let report = report(
+            &workspace(&dir, &[]),
+            &activity,
+            vec![change(dir.join("a.txt"), None, Some("x"))],
+        );
+        assert_eq!(report.changes[0].source, Source::Edit);
+        assert!(report.changes[0].possible.is_empty());
+    }
+
+    #[test]
+    fn an_edit_followed_by_a_command_is_unknown() {
+        let (_guard, dir) = folder();
+        let activity = TurnActivity::default();
+        activity.note_edit(&dir.join("a.txt"), false);
+        activity.note_edit(&dir.join("sub.txt"), true);
+        activity.note_command();
+        let report = report(
+            &workspace(&dir, &[]),
+            &activity,
+            vec![
+                change(dir.join("a.txt"), None, Some("x")),
+                change(dir.join("sub.txt"), Some("y"), None),
+            ],
+        );
+        for change in &report.changes {
+            assert_eq!(change.source, Source::Unknown, "{change:?}");
+            assert_eq!(change.possible, ["command"]);
+        }
+        // An edit made after the command is the file's last writer again.
+        activity.note_edit(&dir.join("a.txt"), false);
+        let report = self::report(
+            &workspace(&dir, &[]),
+            &activity,
+            vec![change(dir.join("a.txt"), None, Some("x"))],
+        );
+        assert_eq!(report.changes[0].source, Source::Edit);
+    }
+
+    #[test]
+    fn an_edit_followed_by_an_mcp_tool_names_it_as_possible() {
+        let (_guard, dir) = folder();
+        let activity = TurnActivity::default();
+        activity.note_edit(&dir.join("a.txt"), false);
+        activity.note_provider();
+        let report = report(
+            &workspace(&dir, &[]),
+            &activity,
+            vec![change(dir.join("a.txt"), Some("w"), Some("x"))],
+        );
+        assert_eq!(report.changes[0].source, Source::Unknown);
+        assert_eq!(report.changes[0].possible, ["mcp"]);
+    }
+
+    #[test]
+    fn an_edit_then_a_command_and_an_mcp_call_names_both_as_possible() {
+        let (_guard, dir) = folder();
+        let activity = TurnActivity::default();
+        activity.note_edit(&dir.join("a.txt"), false);
+        activity.note_command();
+        activity.note_provider();
+        let report = report(
+            &workspace(&dir, &[]),
+            &activity,
+            vec![change(dir.join("a.txt"), Some("w"), Some("x"))],
+        );
+        assert_eq!(report.changes[0].source, Source::Unknown);
+        assert_eq!(report.changes[0].possible, ["command", "mcp"]);
+    }
+
+    #[test]
+    fn a_command_then_an_edit_then_an_mcp_call_leaves_only_the_mcp_possible() {
+        let (_guard, dir) = folder();
+        let activity = TurnActivity::default();
+        activity.note_command();
+        activity.note_edit(&dir.join("a.txt"), false);
+        activity.note_provider();
+        let report = report(
+            &workspace(&dir, &[]),
+            &activity,
+            vec![change(dir.join("a.txt"), Some("w"), Some("x"))],
+        );
+        assert_eq!(report.changes[0].source, Source::Unknown);
+        assert_eq!(report.changes[0].possible, ["mcp"]);
+    }
+
+    #[test]
+    fn an_edit_is_unknown_while_a_process_is_still_running() {
+        let activity = TurnActivity::default();
+        activity.note_edit(Path::new("/w/a.txt"), false);
+        assert_eq!(
+            activity.source_of(Path::new("/w/a.txt"), false),
+            (Source::Edit, vec![])
+        );
+        // A background command (or a subagent's) may rewrite the file after its edit.
+        assert_eq!(
+            activity.source_of(Path::new("/w/a.txt"), true),
+            (Source::Unknown, vec!["command"])
+        );
+        // An unclaimed file is pinned on a running command too.
+        assert_eq!(
+            activity.source_of(Path::new("/w/b.txt"), true),
+            (Source::Command, vec![])
+        );
     }
 
     #[test]

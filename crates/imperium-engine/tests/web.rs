@@ -211,6 +211,8 @@ async fn browser_actions_are_mirrored_as_screenshots() {
         eprintln!("no browser found; skipping");
         return;
     };
+    // The fixtures are served from loopback, which the browser's proxy otherwise refuses.
+    imperium_web::browser::allow_loopback_for_tests();
     let site = serve(Router::new().route(
         "/",
         get(|| async {
@@ -280,13 +282,11 @@ async fn browser_actions_are_mirrored_as_screenshots() {
         tools: vec![Arc::new(WebTools {
             web: Web::new(None),
             allow_domains: vec!["127.0.0.1".into()],
-            browser: Some(BrowserSetup {
+            browser: Some(BrowserSetup::private(
                 program,
-                profile_dir: dir.path().join("profile"),
-                headless: true,
-                instance: Arc::default(),
-                takeover: Arc::default(),
-            }),
+                dir.path().join("profile"),
+                true,
+            )),
             downloads: None,
         })],
         max_steps: 8,
@@ -358,6 +358,8 @@ async fn agents_use_tabs_and_save_downloads_after_approval() {
         eprintln!("no browser found; skipping");
         return;
     };
+    // The fixtures are served from loopback, which the browser's proxy otherwise refuses.
+    imperium_web::browser::allow_loopback_for_tests();
     let site = serve(
         Router::new()
             .route(
@@ -458,13 +460,11 @@ async fn agents_use_tabs_and_save_downloads_after_approval() {
         tools: vec![Arc::new(WebTools {
             web: Web::new(None),
             allow_domains: vec!["127.0.0.1".into()],
-            browser: Some(BrowserSetup {
+            browser: Some(BrowserSetup::private(
                 program,
-                profile_dir: dir.path().join("profile"),
-                headless: true,
-                instance: Arc::default(),
-                takeover: Arc::default(),
-            }),
+                dir.path().join("profile"),
+                true,
+            )),
             downloads: Some(Downloads {
                 dir: dir.path().join("downloads"),
                 max_bytes: 1024 * 1024,
@@ -659,13 +659,11 @@ async fn a_download_is_approved_afresh_every_time() {
         tools: vec![Arc::new(WebTools {
             web: Web::new(None),
             allow_domains: vec!["127.0.0.1".into()],
-            browser: Some(BrowserSetup {
+            browser: Some(BrowserSetup::private(
                 program,
-                profile_dir: dir.path().join("profile"),
-                headless: true,
-                instance: Arc::default(),
-                takeover: Arc::default(),
-            }),
+                dir.path().join("profile"),
+                true,
+            )),
             downloads: Some(Downloads {
                 dir: dir.path().join("downloads"),
                 max_bytes: 1024 * 1024,

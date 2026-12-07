@@ -9,8 +9,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use ratio::frame::{Card, Location, Scope};
-use ratio::host::{Host, ModelCard};
+use ratio::frame::{Card, Location, Scope, Structured};
+use ratio::host::{DeniedBy, Host, HostError, ModelCard};
+use ratio::scripted::Scripted;
 use ratio::{CancelToken, Labels, Limits, Outcome};
 
 /// What a scenario did.
@@ -19,6 +20,8 @@ pub struct Ran {
     pub outcome: Result<String, String>,
     /// Each model call's full system prompt, in call order.
     pub systems: Vec<String>,
+    /// Each `eval.metric` call's name and value, in call order.
+    pub metrics: Vec<(String, f64)>,
 }
 
 impl Ran {
@@ -48,8 +51,39 @@ fn package(name: &str) -> ratio::PackageId {
     ratio::PackageId::new(ratio::Source::User, ratio::names::PackageName::parse(name).unwrap())
 }
 
-/// Runs the scenario `func` of `driver/drive/main.ratio` with these model replies.
+/// Runs the scenario `func` of `driver/drive/main.ratio` with these model replies, in call order.
 pub fn run(func: &str, replies: &[&str]) -> Ran {
+    let scripted = replies.iter().map(|r| Scripted::text(r, Labels::NONE)).collect();
+    run_scripted(func, scripted)
+}
+
+/// Runs the scenario `func` with replies that name their call: each answers the first call whose
+/// request holds its `when` text (a phrase of the method's frozen system prompt), whatever order
+/// the calls are made in.
+pub fn run_when(func: &str, replies: &[(&str, &str)]) -> Ran {
+    let scripted = replies
+        .iter()
+        .map(|(when, r)| Scripted { when: Some((*when).to_string()), ..Scripted::text(r, Labels::NONE) })
+        .collect();
+    run_scripted(func, scripted)
+}
+
+/// As `run_when`, and a call whose request holds one of the `denied` texts is refused (`Denied`)
+/// instead of answered. Each refusal answers one call.
+pub fn run_denied(func: &str, replies: &[(&str, &str)], denied: &[&str]) -> Ran {
+    let mut scripted: Vec<Scripted> = denied
+        .iter()
+        .map(|when| Scripted {
+            when: Some((*when).to_string()),
+            answer: Err(HostError::Denied { by: DeniedBy::Rule, message: "refused by a rule".to_string() }),
+            ..Scripted::text("", Labels::NONE)
+        })
+        .collect();
+    scripted.extend(replies.iter().map(|(when, r)| Scripted { when: Some((*when).to_string()), ..Scripted::text(r, Labels::NONE) }));
+    run_scripted(func, scripted)
+}
+
+fn run_scripted(func: &str, replies: Vec<Scripted>) -> Ran {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut reg = ratio::MemoryRegistry::new();
     for name in ["consul", "emperor", "aedile", "apparitor", "quaestor"] {
@@ -69,7 +103,14 @@ pub fn run(func: &str, replies: &[&str]) -> Ran {
         host.card(ModelCard {
             name: Arc::from(name),
             location: Location::Local,
-            card: Card { max_output: Some(4000), window: Some(32768), prices: None, local: true },
+            card: Card {
+                max_output: Some(4000),
+                window: Some(32768),
+                prices: None,
+                local: true,
+                structured: Structured::None,
+                logprobs: false,
+            },
         });
     }
     // Engine reads and effects besides model calls, answered as often as asked. No tools, and a
@@ -83,7 +124,7 @@ pub fn run(func: &str, replies: &[&str]) -> Ran {
         }
     }
     for r in replies {
-        host.reply(r, Labels::NONE);
+        host.script(r);
     }
     host.load(&prepared);
     let session = host.session();
@@ -99,5 +140,15 @@ pub fn run(func: &str, replies: &[&str]) -> Ran {
         Outcome::Raised(e) => Err(format!("{} {}", e.kind(&prepared), e.message().unwrap_or_default())),
     };
     let systems = host.model_calls().iter().map(|m| m.rendered.system_text().to_string()).collect();
-    Ran { outcome, systems }
+    let metrics = host
+        .ops_seen()
+        .iter()
+        .filter(|(name, _)| name == "eval.metric")
+        .filter_map(|(_, args)| {
+            let name = args.iter().find_map(|(_, v)| v.as_text())?;
+            let value = args.iter().find_map(|(_, v)| v.as_float())?;
+            Some((name.to_string(), value))
+        })
+        .collect();
+    Ran { outcome, systems, metrics }
 }

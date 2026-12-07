@@ -6,8 +6,8 @@ use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use imperium_cloud_api::account::{
-    Balance, Limits, NoticeList, Revoked, Tier, UsageGroupBy, UsageQuery, UsageReport, UsageRow,
-    is_date,
+    Balance, Limits, MAX_USAGE_WINDOW_DAYS, NoticeList, Revoked, Tier, UsageGroupBy, UsageQuery,
+    UsageReport, UsageRow, day_number, is_date,
 };
 use imperium_cloud_api::error::{ErrorBody, ErrorCode};
 
@@ -89,6 +89,25 @@ pub async fn usage(
         if !is_date(date) {
             return api_error(
                 &ErrorBody::new(ErrorCode::InvalidRequest, "dates must be YYYY-MM-DD"),
+                None,
+            );
+        }
+    }
+    if let (Some(from), Some(to)) = (&query.from, &query.to)
+        && let (Some(from), Some(to)) = (day_number(from), day_number(to))
+    {
+        if to < from {
+            return api_error(
+                &ErrorBody::new(ErrorCode::InvalidRequest, "from must not be after to"),
+                None,
+            );
+        }
+        if to - from > MAX_USAGE_WINDOW_DAYS {
+            return api_error(
+                &ErrorBody::new(
+                    ErrorCode::InvalidRequest,
+                    "a usage window is at most 366 days",
+                ),
                 None,
             );
         }

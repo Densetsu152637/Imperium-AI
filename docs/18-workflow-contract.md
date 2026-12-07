@@ -1,7 +1,7 @@
 # 18 — Workflow contract and context retrieval
 
 A **workflow** is a user's own set of agent instructions: roles, procedures, guides,
-personalities, and lessons (Agent-Custom-Workflow is one). This document defines the public,
+personalities, and lessons (Imperium Doctrine is one). This document defines the public,
 versioned **Imperium Workflow Contract (IWC)** that any workflow follows, and the built-in
 **context retrieval** (RAG) that decides which workflow files each agent loads.
 
@@ -132,7 +132,7 @@ Section-level triggers can be declared with an HTML comment under a heading:
 ### Convention-based workflows
 
 Workflows written for other hosts work unchanged. Without front matter, the retriever reads
-the entry index (`AGENTS.md`) the way the Agent-Custom-Workflow instructions describe:
+the entry index (`AGENTS.md`) the way the Imperium Doctrine instructions describe:
 each `[label](path)` link becomes a candidate whose **label text is its trigger** ("Incorrect
 behavior or incidents: Debugging" → intent `debugging`). Anchored links (`path#section`) load
 only that section. Headings become sections. `imperium workflow inspect` shows the triggers it
@@ -282,7 +282,7 @@ behaviour can therefore be traced back to the exact instruction text that was in
 
 The same retriever is exposed as an MCP server (`imperium-context`) with `resolve`, `load`, and
 `search` tools, and as `imperium workflow resolve` on the command line. A host adapter in the
-workflow (for example Agent-Custom-Workflow's Claude Code and Codex sections) can tell its
+workflow (for example Imperium Doctrine's Claude Code and Codex sections) can tell its
 agents to call `resolve` at task start, so agents in other hosts load the same files the same
 way.
 

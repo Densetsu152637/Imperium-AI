@@ -115,7 +115,7 @@ impl Guard {
         Self::from_names(names.iter().map(String::as_str))
     }
 
-    fn from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+    pub(crate) fn from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
         Self {
             refused: imperium_ipc::refused_variable(names),
         }

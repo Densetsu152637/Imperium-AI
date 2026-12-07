@@ -2,7 +2,7 @@
 //! arrives with RatioHost; the gates' decisions are pure and run now, and the final-diff gate runs
 //! on a real Consul.
 
-use harness_driver::{Ran, run};
+use harness_driver::{Ran, run, run_when};
 
 /// Runs a scenario that returns a list of booleans and names every case that came out wrong.
 fn cases(func: &str, names: &[&str]) -> Ran {
@@ -126,6 +126,49 @@ fn the_final_diff_gate_decides_as_designed() {
     assert!(ran.systems.is_empty(), "the diff gate's decisions make no model call");
 }
 
+#[test]
+fn the_final_diff_gate_reads_the_hosts_change_list() {
+    let names = [
+        "a change list is read",
+        "the files that are not the root's own edits are listed",
+        "they keep the host's order",
+        "a file the host calls an edit is left to its diff",
+        "a command's new file is listed",
+        "a subagent's deletion is listed",
+        "a file the host cannot attribute is listed",
+        "no change list lists nothing",
+        "text that is not JSON is no change list",
+        "a change list that is not a list is none",
+        "an entry with a field the host does not send is not read",
+        "an unknown status is not read",
+        "an unknown source is not read",
+        "listed files are an open risk, named and not reviewed",
+        "the risk names each file with what happened and who did it",
+        "listed files notify the turn's end without holding it",
+        "unseen calls stay named beside the listed files",
+        "a generic risk says unlisted files may exist when calls ran",
+        "without a change list the unseen calls and the generic risk are named",
+        "when a command ran, the host's edit entries are listed too",
+        "the masked edit is named in the risk",
+        "without such a call the edit entries are left to their diffs",
+        "a large file is named with its size marker",
+        "the large marker stays when edit entries are listed",
+        "a hostile path stays one quoted line",
+        "the path's newline and quote are escaped",
+        "the risk line holds no newline",
+        "a long list holds every file",
+        "the risk names at most the listing limit and counts the rest",
+        "the last file within the limit is named",
+        "a truncated change list is an open risk",
+        "a change list that leaves out a folder is an open risk",
+        "a whole list has no such risk",
+        "pending edits stay counted as edits",
+        "a stopped gate still lists the files",
+    ];
+    let ran = cases("changes_cases", &names);
+    assert!(ran.systems.is_empty(), "reading the change list makes no model call");
+}
+
 /// The method each call belongs to, from a phrase of its frozen system prompt (the diff methods
 /// and delta review; `tests/consul.rs` has the whole table).
 fn method_of(system: &str) -> &'static str {
@@ -145,18 +188,28 @@ const NO_CLAIMS: &str = r#"{"claims": []}"#;
 fn the_final_diff_gate_sends_a_revise_back_then_accepts_the_fix() {
     let planted = r#"{"findings": [{"severity": "acceptance_changing", "location": "src/stats.py:L1",
         "impact": "An empty list divides by zero.", "confidence": "high", "basis": "check",
-        "fix_or_check": "Return zero for an empty list."}]}"#;
+        "fix_or_check": "Return zero for an empty list.",
+        "quote": "return sum(values) / len(values)"}]}"#;
     let resolved = r#"{"findings": [], "resolved": ["f1"]}"#;
-    let ran = run(
+    let verified = r#"{"status": "supported", "citations": [1], "reasons": "The quote divides by the length."}"#;
+    // Replies name their call: the planted finding is verified against its quote, and each of the
+    // two reviews makes one call per method.
+    let ran = run_when(
         "diff_gate",
-        &[NO_CLAIMS, planted, EMPTY, NO_CLAIMS, EMPTY, EMPTY, resolved],
+        &[
+            ("in what concrete situation", planted),
+            ("in what concrete situation", EMPTY),
+            ("Copy out each claim", NO_CLAIMS),
+            ("Copy out each claim", NO_CLAIMS),
+            ("what defeats", EMPTY),
+            ("what defeats", EMPTY),
+            ("given your earlier critique", resolved),
+            ("careful assistant called by a program", verified),
+        ],
     );
     let order: Vec<&str> = ran.systems.iter().map(|s| method_of(s)).collect();
-    assert_eq!(
-        order,
-        ["grounding", "counter_model", "defeaters", "grounding", "counter_model", "defeaters", "delta"],
-        "a diff with no numbers or URLs: grounding, counter-model and defeaters, then delta review"
-    );
+    assert_eq!(order.iter().filter(|m| **m == "delta").count(), 1, "{order:?}");
+    assert_eq!(order.iter().filter(|m| **m == "?").count(), 1, "one verify call: {order:?}");
     let r = ran.json();
     assert_eq!(r["first"]["verdict"], "revise");
     assert_eq!(r["first"]["findings"][0]["id"], "f1");
