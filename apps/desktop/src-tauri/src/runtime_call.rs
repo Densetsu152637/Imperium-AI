@@ -452,11 +452,15 @@ mod tests {
             let params = serde_json::json!({"key": key, "value": null});
             assert!(allowed("config.set", &params), "{key}");
         }
+        // A key an agent may set is not this command's; an unknown key (a lookalike such as
+        // `terminals.x` included) counts as the user's, like the daemon's own rule, and the
+        // daemon then refuses it as unknown.
+        for key in ["terminals.x", "phonebook", "runtimes.x"] {
+            let params = serde_json::json!({"key": key, "value": 1});
+            assert!(allowed("config.set", &params), "{key}");
+        }
         for params in [
-            serde_json::json!({"key": "terminals.x", "value": ["/tmp/x"]}),
             serde_json::json!({"key": "pets.fidget", "value": false}),
-            serde_json::json!({"key": "phonebook", "value": 1}),
-            serde_json::json!({"key": "runtimes.x", "value": 1}),
             serde_json::json!(["phone.bind", "0.0.0.0:1"]),
             serde_json::json!({}),
         ] {
