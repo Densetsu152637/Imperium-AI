@@ -2351,6 +2351,8 @@ mod tests {
             (31, "agents.max_steps"),
             (32, "resume.mode"),
             (33, "media.image.endpoint"),
+            (34, "worktrees.mode"),
+            (35, "worktrees.custom_path"),
         ] {
             let refused = connection.handle_text(&request(
                 id,

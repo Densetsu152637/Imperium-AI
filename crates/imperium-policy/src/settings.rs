@@ -53,6 +53,10 @@ pub const USER_ONLY_ROOTS: &[&str] = &[
     "media.image.workflow",
     // Where files are kept and moved to: an agent must not point them at the configuration.
     "workspaces.root",
+    // Where worktrees are made (a custom path can be anywhere the daemon may write), what they
+    // start from, when they are removed and how many; `sessions.worktree_dir` is the deprecated
+    // spelling of `worktrees.location`'s folder.
+    "worktrees",
     "sessions.worktree_dir",
     "sessions.checkpoints",
     "models.folders",
@@ -249,6 +253,9 @@ mod tests {
         for key in [
             "workspaces.root",
             "sessions.worktree_dir",
+            "worktrees.mode",
+            "worktrees.custom_path",
+            "worktrees.max_disk_gb",
             "sessions.checkpoints",
             "models.default",
             "models.folders",

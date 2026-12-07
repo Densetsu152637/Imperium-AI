@@ -1426,7 +1426,8 @@ the class nor that list.
   `terminal.*`, `harness.*`, `ratio.*`, `secrets.*`, `github.autofix.*`, `workflow.*`,
   `memory.write.*`, `resume.*` and the repository trust records, plus `github.session_gh`,
   `github.automerge.allowed`, `github.token_source`; where files are kept (`workspaces.root`,
-  `sessions.worktree_dir`, `sessions.checkpoints`, `models.folders`, `models.download_dir`);
+  `worktrees.*`, `sessions.worktree_dir`, `sessions.checkpoints`, `models.folders`,
+  `models.download_dir`);
   which model runs (`models.default`, `routing.prefer`, `routing.knowledge_model`,
   `attachments.describe_with`, `memory.embedding_model`); how long and how widely agents run
   (`agents.max_steps` and the `knowledge.*` caps: `max_per_session`, `parallel_answers`,
