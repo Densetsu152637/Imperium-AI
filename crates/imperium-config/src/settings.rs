@@ -897,6 +897,33 @@ pub struct HarnessSettings {
     /// run at the same time; 0 or 1 runs every call one after another. Results always go back
     /// in call order. Capped at 8.
     pub parallel_reads: u32,
+    /// Offer the agent `run_script`: a short Python program whose functions are the agent's
+    /// own tools, so it counts, filters and computes in a sandbox and only what it prints
+    /// comes back. `auto` is on for an agent whose own model runs on this machine; a hosted
+    /// model gets it only with `on`. Off by default, and not in the settings list yet.
+    pub code_mode: HarnessMode,
+    /// Most tool calls one program makes.
+    pub script_calls: u32,
+    /// Most requests of any kind (tool calls, name lookups, OS calls) one program makes.
+    pub script_suspensions: u32,
+    /// Seconds in all a program may wait for the user to answer its approval requests; the
+    /// pending request and every later one in the program are then denied.
+    pub script_approval_wait_secs: u64,
+    /// Seconds of interpreter time a program may use (time spent waiting on tools is not
+    /// counted).
+    pub script_exec_secs: u32,
+    /// Seconds a program may run in all, not counting its waits for approvals; the time its
+    /// tool calls take counts, and a call still running when it runs out is stopped.
+    pub script_wall_secs: u64,
+    /// Memory limit of a program's interpreter, in MiB.
+    pub script_memory_mb: u32,
+    /// Programs that run at once across the daemon; others wait for a free worker. Read once,
+    /// when the first session uses code mode: a change takes effect after a daemon restart.
+    pub script_workers: u32,
+    /// Most characters of a program's printed output that go back to the model.
+    pub script_output_chars: u32,
+    /// Longest program the engine accepts, in characters.
+    pub script_code_chars: u32,
     /// `[harness.settings."<package>"]`: short text values a Ratio package reads with
     /// `meta.setting(key)`, by its qualified name (`user:consul`); from the user's own
     /// configuration only. The rest of `[harness]` is the
@@ -925,6 +952,16 @@ impl Default for HarnessSettings {
             clear_stale_results: true,
             clear_after_turns: 2,
             parallel_reads: 4,
+            code_mode: HarnessMode::Off,
+            script_calls: 40,
+            script_suspensions: 200,
+            script_approval_wait_secs: 600,
+            script_exec_secs: 10,
+            script_wall_secs: 300,
+            script_memory_mb: 256,
+            script_workers: 8,
+            script_output_chars: 6000,
+            script_code_chars: 20_000,
             settings: BTreeMap::new(),
         }
     }

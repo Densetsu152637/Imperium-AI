@@ -923,6 +923,23 @@ impl Chat {
                     self.prompt();
                 }
             }
+            // The daemon took the request back unanswered: stop asking, and say why.
+            SessionEvent::PermissionWithdrawn { request_id, reason } => {
+                let was_first = matches!(
+                    self.asking.front(),
+                    Some(Asking::Permission { request_id: id, .. }) if *id == request_id
+                );
+                let had = self.asking.len();
+                self.asking.retain(|asking| {
+                    !matches!(asking, Asking::Permission { request_id: id, .. } if *id == request_id)
+                });
+                if self.asking.len() != had {
+                    println!("\n{tag}Permission request withdrawn: {reason}");
+                }
+                if was_first {
+                    self.prompt();
+                }
+            }
             SessionEvent::ToolFinished { ok, output, .. } => {
                 if !ok {
                     println!("  {tag}✗ {}", output.lines().next().unwrap_or_default());

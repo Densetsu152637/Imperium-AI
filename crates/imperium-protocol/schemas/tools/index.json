@@ -95,6 +95,10 @@
     {
       "name": "call_tool",
       "status": "available"
+    },
+    {
+      "name": "run_script",
+      "status": "available"
     }
   ]
 }
