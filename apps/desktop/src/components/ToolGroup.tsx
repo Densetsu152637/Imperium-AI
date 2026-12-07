@@ -4,8 +4,7 @@
 
 import { useState } from "react";
 
-import type { ToolEntry } from "../sessions/sessions";
-import { describeToolRun, toolRunState } from "../sessions/toolCalls";
+import { type ToolEntry, describeToolRun, toolRunState } from "@imperium/client";
 import { ToolCall } from "./ToolCall";
 import { ToolState } from "./ToolState";
 

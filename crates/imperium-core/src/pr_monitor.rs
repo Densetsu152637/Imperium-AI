@@ -1740,7 +1740,7 @@ pub(crate) fn github_repo(remote: &str) -> Option<String> {
 
 /// The GitHub repository a folder's `origin` remote names, read from the folder's git config
 /// without running anything its configuration names.
-fn origin_repo(folder: &Path) -> Option<String> {
+pub(crate) fn origin_repo(folder: &Path) -> Option<String> {
     let mut command = crate::safe_git::command(folder);
     command.args(["config", "--get", "remote.origin.url"]);
     let output = crate::safe_git::run(&mut command).ok()?;

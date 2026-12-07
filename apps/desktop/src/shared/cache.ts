@@ -2,7 +2,7 @@
 
 import type { EnvironmentInfo, SessionSummary } from "@imperium/protocol";
 
-import { newSession, type SessionState } from "../sessions/sessions";
+import { newSession, type SessionState } from "@imperium/client";
 import { getDoc } from "./store";
 
 /** Sessions and environments as last seen, shown until the daemon answers. */
