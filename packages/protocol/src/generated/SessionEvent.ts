@@ -127,7 +127,7 @@ at_ms?: number, } | { "type": "task_finished", task_id: string, ok: boolean,
 report: string, usage: TokenUsage, cost_usd: number | null, 
 /**
  * The structured result (`doctrine-result/1`) its final message ended with, when it
- * held a valid one; absent otherwise.
+ * held a valid one; absent otherwise. Boxed so the event stays small.
  */
 result?: SubagentResult, 
 /**
