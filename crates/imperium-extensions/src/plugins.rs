@@ -206,6 +206,8 @@ pub struct Fields {
     pub repository: Option<String>,
     pub license: Option<String>,
     pub keywords: Vec<String>,
+    /// The names of the options in `userConfig`, which Imperium does not ask for.
+    pub user_config: Vec<String>,
     pub components: Components,
 }
 
@@ -244,6 +246,11 @@ impl Fields {
                         .map(str::to_string)
                         .collect()
                 })
+                .unwrap_or_default(),
+            user_config: value
+                .get("userConfig")
+                .and_then(Value::as_object)
+                .map(|options| options.keys().cloned().collect())
                 .unwrap_or_default(),
             components: Components {
                 commands: paths(value, "commands", notes),
@@ -562,11 +569,22 @@ fn load(
         if fields.keywords.is_empty() {
             fields.keywords = entry.keywords;
         }
+        for option in entry.user_config {
+            if !fields.user_config.contains(&option) {
+                fields.user_config.push(option);
+            }
+        }
         fields.components.extend(entry.components);
     }
     let name = fields.name.take().ok_or("plugin.json: it has no name")?;
     let origin = format!("plugin:{name}");
     let components = fields.components;
+    if !fields.user_config.is_empty() {
+        notes.push(format!(
+            "{origin}: userConfig ({}) is not supported: its options are never asked for, and ${{user_config.*}} references are not filled in",
+            fields.user_config.join(", ")
+        ));
+    }
 
     let mut hooks = Vec::new();
     for value in sources(root, "hooks/hooks.json", &components.hooks, &mut notes)? {
@@ -579,6 +597,7 @@ fn load(
         hooks.append(&mut loaded);
         notes.append(&mut skipped);
     }
+    notes.extend(unsupported_outputs(&hooks, root, &origin));
     // A downloaded plugin may block with its hooks but never rewrite a call or a prompt:
     // downloaded code does not get to change what the model asked for.
     for hook in &mut hooks {
@@ -727,6 +746,54 @@ fn load(
     ))
 }
 
+/// Largest hook script read to look for output Imperium does not act on.
+const MAX_SCRIPT_BYTES: u64 = 256 * 1024;
+
+/// Notes for hook scripts of the plugin (a file inside it that a hook starts, or is passed as
+/// an argument) that mention `additionalContext`: Claude Code adds that text to the
+/// conversation, and Imperium does not.
+fn unsupported_outputs(hooks: &[Hook], root: &Path, origin: &str) -> Vec<String> {
+    let Ok(root) = root.canonicalize() else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = Vec::new();
+    for hook in hooks {
+        let words = std::iter::once(&hook.command).chain(hook.args.iter().flatten());
+        for word in words {
+            // Only a file that really lies under the plugin folder is read: a link or a `..`
+            // that leaves it is not followed.
+            let Ok(path) = PathBuf::from(word).canonicalize() else {
+                continue;
+            };
+            if path.starts_with(&root) && !files.contains(&path) {
+                files.push(path);
+            }
+        }
+    }
+    let mut notes = Vec::new();
+    for path in files {
+        let small = std::fs::metadata(&path)
+            .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_SCRIPT_BYTES);
+        if !small {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if String::from_utf8_lossy(&bytes).contains("additionalContext") {
+            let shown = path
+                .strip_prefix(&root)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            notes.push(format!(
+                "{origin}: the hook script {shown} answers with hookSpecificOutput.additionalContext, which is not supported: the text is not added to the conversation"
+            ));
+        }
+    }
+    notes
+}
+
 /// What a plugin would run, for showing before it is installed, comparing with an approved
 /// version, and digesting.
 #[derive(Debug, Clone, Serialize)]
@@ -787,11 +854,41 @@ pub struct HookRun {
     /// The Imperium event name (`tool.before`).
     pub event: String,
     pub matcher: String,
-    /// The command line with `${CLAUDE_PLUGIN_ROOT}` expanded; empty for an HTTP hook.
+    /// The command line with `${CLAUDE_PLUGIN_ROOT}` expanded; empty for an HTTP hook. With
+    /// `args` it is the program they are passed to.
     pub command: String,
+    /// The argument list of a hook that runs without a shell, each `${CLAUDE_PLUGIN_ROOT}`
+    /// expanded. Left out of the canonical JSON when there is none, so only a plugin that uses
+    /// `args` has a different digest than before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
     pub url: Option<String>,
     /// Starts a launcher that fetches more code.
     pub launcher: bool,
+}
+
+impl HookRun {
+    /// The command to show: the command line as is, or, for a hook that runs without a shell,
+    /// the program followed by its arguments, an argument with a space or quote in it between
+    /// double quotes.
+    pub fn command_line(&self) -> String {
+        let Some(args) = &self.args else {
+            return self.command.clone();
+        };
+        let quote = |text: &str| {
+            if text.is_empty() || text.contains(|c: char| c.is_whitespace() || c == '"') {
+                Value::String(text.to_string()).to_string()
+            } else {
+                text.to_string()
+            }
+        };
+        let mut line = quote(&self.command);
+        for arg in args {
+            line.push(' ');
+            line.push_str(&quote(arg));
+        }
+        line
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -822,11 +919,17 @@ pub fn runs(plugin: &Plugin) -> RunSummary {
             .hooks
             .iter()
             .map(|hook| {
-                let tokens: Vec<&str> = hook.command.split_whitespace().collect();
+                let tokens: Vec<&str> = match &hook.args {
+                    Some(args) => std::iter::once(hook.command.as_str())
+                        .chain(args.iter().map(String::as_str))
+                        .collect(),
+                    None => hook.command.split_whitespace().collect(),
+                };
                 HookRun {
                     event: hook.event.as_str().to_string(),
                     matcher: hook.matcher.clone(),
                     command: hook.command.clone(),
+                    args: hook.args.clone(),
                     url: hook.http.as_ref().map(|http| http.url.clone()),
                     launcher: launches_fetched_code(&tokens),
                 }

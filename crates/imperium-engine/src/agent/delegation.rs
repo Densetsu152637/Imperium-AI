@@ -1381,7 +1381,12 @@ pub(super) async fn run_subagent(
     }
     if let Some(payload) = spawned {
         shared
-            .hook_in(&agent.workspace, HookEvent::AgentSpawn, None, payload)
+            .hook_in(
+                &agent.workspace,
+                HookEvent::AgentSpawn,
+                None,
+                agent.hook_payload(payload),
+            )
             .await;
     }
     if resumed {
@@ -1471,7 +1476,7 @@ pub(super) async fn run_subagent(
             &agent.workspace,
             HookEvent::AgentComplete,
             None,
-            json!({"task_id": id, "ok": outcome.ok, "report": truncate(&outcome.text, REPORT_CHARS)}),
+            agent.subagent_stop_payload(outcome.ok, &truncate(&outcome.text, REPORT_CHARS)),
         )
         .await;
     // Finishing makes the subagent idle (or failed): its state stays, so it can be resumed.
