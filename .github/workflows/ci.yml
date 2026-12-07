@@ -341,11 +341,21 @@ jobs:
         run: |
           bwrap --version
           sysctl kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true
-      - name: Throwaway sandbox tests
+      # Noble's default AppArmor setting refuses unprivileged user namespaces their capabilities,
+      # so bubblewrap cannot set up its namespaces: the backend must report itself unavailable
+      # with that reason, and the tests skip rather than run unconfined.
+      - name: Throwaway sandbox tests (AppArmor restricting user namespaces)
+        shell: bash
+        run: cargo test --locked -p imperium-sandbox -- --nocapture --test-threads=1
+      # With the restriction lifted, as a user does to use the throwaway sandbox on 24.04, it
+      # must be available and every escape test must run.
+      - name: Throwaway sandbox tests (user namespaces allowed)
         shell: bash
         env:
           IMPERIUM_REQUIRE_THROWAWAY: "1"
-        run: cargo test --locked -p imperium-sandbox -- --nocapture --test-threads=1
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          cargo test --locked -p imperium-sandbox -- --nocapture --test-threads=1
 
   # The daemon's cgroup setup against a real systemd user manager: a transient scope over D-Bus
   # from a root-owned cgroup, an already delegated cgroup, a root-owned scope with --uid, and no

@@ -2215,8 +2215,13 @@ delegated cgroup, are said on stderr. `--network on` shares the host's network n
 so the host's abstract Unix sockets (an X11 display's, a D-Bus bus's) become reachable too. `--apply` writes the copy's changes back, never under `.git/`, never
 a link, never a path the safety floor guards, and a file the host changed meanwhile is left alone
 and listed. The escape suite is `crates/imperium-sandbox/tests/escape.rs`; CI sets
-`IMPERIUM_REQUIRE_THROWAWAY=1` on Linux so a missing backend fails rather than skips. Headless
-runs do not use the sandbox yet.
+`IMPERIUM_REQUIRE_THROWAWAY=1` on Linux so a missing backend fails rather than skips. Ubuntu 24.04
+and later restrict unprivileged user namespaces through AppArmor
+(`kernel.apparmor_restrict_unprivileged_userns=1`), so bubblewrap cannot set up its namespaces
+there: `status` reports the backend unavailable with "user namespaces refused", and `exec` exits
+125. Setting that sysctl to 0 (or an AppArmor profile that allows `userns` for `bwrap`) makes it
+available; CI's `sandbox-noble` job runs the suite both ways. Headless runs do not use the
+sandbox yet.
 
 ## Resource caps (implemented in part)
 
