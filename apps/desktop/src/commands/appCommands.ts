@@ -32,6 +32,7 @@ import {
 import type { EnvironmentInfo, LocalModelRow, ModelRow } from "@imperium/protocol";
 
 import { chooserModels, type ModelMarks } from "../models/modelPrefs";
+import { PANEL_SHORTCUTS } from "../settings/shortcuts";
 import type { Command } from "./registry";
 
 /** What the palette needs from the app: its state, and the handlers it already has. */
@@ -57,6 +58,8 @@ export type AppCommandContext = {
   showEnvironment: (id: string) => void;
   editEnvironment: (id: string) => void;
   selectSession: (id: string) => void;
+  /** Opens the session a step from the open one in the Sessions panel's order, wrapping. */
+  cycleSession: (delta: 1 | -1) => void;
   setPinned: (id: string, pinned: boolean) => void;
   setArchived: (id: string, archived: boolean) => void;
   compact: (id: string) => void;
@@ -129,6 +132,10 @@ export function appCommands(app: AppCommandContext): Command[] {
       });
     }
     add({ id: "environment.new", group: "actions", title: "New environment", keywords: ["create", "project", "folder"], icon: FolderPlus, run: app.newEnvironment });
+    if (app.sessions.some((s) => !s.archived)) {
+      add({ id: "session.next", group: "actions", title: "Next session", keywords: ["switch", "cycle", "forward"], icon: MessageSquare, shortcutAction: "session.next", run: () => app.cycleSession(1) });
+      add({ id: "session.previous", group: "actions", title: "Previous session", keywords: ["switch", "cycle", "back"], icon: MessageSquare, shortcutAction: "session.previous", run: () => app.cycleSession(-1) });
+    }
   }
   if (current && app.connected) {
     const { id } = current;
@@ -232,17 +239,18 @@ export function appCommands(app: AppCommandContext): Command[] {
   for (const panel of app.panels) {
     const icon = PANEL_ICONS[panel.id] ?? PanelTop;
     const keywords = ["panel", "show", "view"];
+    const shortcutAction = PANEL_SHORTCUTS[panel.id];
     if (panel.state === "closed") {
-      add({ id: `panel.open:${panel.id}`, group: "panels", title: `Open ${panel.title}`, keywords, icon, run: () => app.openPanel(panel.id) });
+      add({ id: `panel.open:${panel.id}`, group: "panels", title: `Open ${panel.title}`, keywords, icon, shortcutAction, run: () => app.openPanel(panel.id) });
       continue;
     }
     if (panel.state === "detached") {
-      add({ id: `panel.open:${panel.id}`, group: "panels", title: `Show ${panel.title} window`, keywords: [...keywords, "open", "focus"], icon, run: () => app.openPanel(panel.id) });
+      add({ id: `panel.open:${panel.id}`, group: "panels", title: `Show ${panel.title} window`, keywords: [...keywords, "open", "focus"], icon, shortcutAction, run: () => app.openPanel(panel.id) });
       add({ id: `panel.dock:${panel.id}`, group: "panels", title: `Dock ${panel.title}`, keywords: [...keywords, "attach"], icon: PanelRightClose, run: () => app.dockPanel(panel.id) });
       continue;
     }
     if (panel.closable) {
-      add({ id: `panel.close:${panel.id}`, group: "panels", title: `Close ${panel.title}`, keywords: [...keywords, "hide"], icon: X, run: () => app.closePanel(panel.id) });
+      add({ id: `panel.close:${panel.id}`, group: "panels", title: `Close ${panel.title}`, keywords: [...keywords, "hide"], icon: X, shortcutAction, run: () => app.closePanel(panel.id) });
     }
     add({ id: `panel.detach:${panel.id}`, group: "panels", title: `Detach ${panel.title}`, keywords: [...keywords, "window", "pop out"], icon: AppWindow, run: () => app.detachPanel(panel.id) });
   }
