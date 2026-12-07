@@ -166,10 +166,10 @@ impl Agent {
         {
             return None;
         }
-        let judged = self
-            .workspace
-            .permissions()
-            .judge(self.caller(), tool, &target, CallKind::Read, None);
+        let judged =
+            self.workspace
+                .permissions()
+                .judge(self.caller(), tool, &target, CallKind::Read, None);
         matches!(judged.decision, Decision::Run).then_some(Ahead {
             ran: Ran::File(invocation),
             provider: None,
