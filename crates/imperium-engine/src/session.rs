@@ -468,6 +468,22 @@ impl Session {
         &self.workspace
     }
 
+    /// Whether an image the session's model cannot see would be described by another model: the
+    /// decision the agent makes when it renders an attachment ([`describing_model_for`]),
+    /// asked of the session's own snapshot (the `[attachments]` settings and model table it was
+    /// started with). `false` before the session has started or has no model.
+    ///
+    /// [`describing_model_for`]: crate::agent::describing_model_for
+    pub fn describer_available(&self) -> bool {
+        let Some(shared) = self.shared.0.get() else {
+            return false;
+        };
+        let Some(model) = lock(&shared.root_model).clone() else {
+            return false;
+        };
+        crate::agent::describing_model_for(shared, &model).is_ok()
+    }
+
     /// The change set of the running (or last) root turn, as a harness reads it through
     /// `turn.changes`. `None` before the session has started.
     pub fn turn_changes(&self) -> Option<Arc<dyn crate::turn_changes::ChangeSource>> {
@@ -921,6 +937,10 @@ pub(crate) struct Shared {
     pub catalog: Vec<CatalogModel>,
     pub routing: RoutingSettings,
     pub local: Option<Arc<dyn LocalModels>>,
+    /// The root agent's resolved model: set at start and on every switch. The composer's chip
+    /// asks about it ([`Session::describer_available`]); it need not be a row of the model
+    /// table (`models.default`, a hosted model named by hand).
+    pub root_model: Mutex<Option<ResolvedModel>>,
     pub max_steps: u32,
     pub auto_compact_at: Option<f64>,
     /// The harness aids for small models (`[harness]`).
@@ -1204,6 +1224,7 @@ async fn run(
         catalog: config.catalog,
         routing: config.routing,
         local: config.local,
+        root_model: Mutex::new(config.model.clone()),
         max_steps: config.max_steps,
         auto_compact_at: config.auto_compact_at,
         harness: config.harness,
@@ -1377,6 +1398,7 @@ async fn run(
                 }) => {
                     let fit = root.select_model(*target);
                     *lock(&model) = Some(root.model().spec.clone());
+                    *lock(&shared.root_model) = Some(root.model().clone());
                     let _ = reply.send(Ok(fit));
                     continue;
                 }
@@ -1768,6 +1790,7 @@ async fn wait_for_model(
                 // Nothing is loaded now: the first turn loads the model and fits the
                 // conversation to it.
                 let spec = target.spec.clone();
+                *lock(&shared.root_model) = Some((*target).clone());
                 let mut root = Agent::new(
                     ROOT_AGENT.into(),
                     Arc::clone(shared),
