@@ -782,6 +782,175 @@ async fn descriptions_are_cached_by_content_and_by_describing_model() {
     assert!(!again.iter().any(|n| n.contains("describing")), "{again:?}");
 }
 
+/// A local runtime that has `blind` and `eyes` loaded, both served at `url`.
+#[derive(Debug)]
+struct BlindAndEyes {
+    url: String,
+}
+
+impl LocalModels for BlindAndEyes {
+    fn availability(&self, model: &str) -> Availability {
+        if model == "blind" || model == "eyes" {
+            Availability::Loaded
+        } else {
+            Availability::Unavailable
+        }
+    }
+
+    fn acquire<'a>(&'a self, _model: &'a str, _holder: &'a str) -> AcquireFuture<'a> {
+        Box::pin(async move { Ok(LocalLease::new(self.url.clone(), Some(0), None, ())) })
+    }
+}
+
+fn local_row(id: &str, spec: &str, tags: &[&str]) -> CatalogModel {
+    let mut entry = row(id, spec, "", tags);
+    entry.model.local = true;
+    entry.location = Location::Local;
+    entry
+}
+
+/// The composer's chip asks the session whether an image would be described
+/// (`Session::describer_available`). That answer must be what the agent does when the message
+/// is sent, in every setup: hosted and local sessions (llama.cpp and vLLM), a vision row that is
+/// not in the table the session was started with (a disabled or unresolvable row never reaches
+/// it), `describe` off, and `describe_with` naming a missing row.
+#[tokio::test]
+async fn the_chip_agrees_with_what_the_agent_does_on_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let (main, main_log) = fake("seen").await;
+    let (eyes, _) = fake("a description").await;
+    let hosted_eyes = row("eyes", "cloud:eyes", &eyes, &["vision"]);
+    let hosted_blind = row("blind", "main:blind", &main, &[]);
+    let local_runtime =
+        || -> Option<Arc<dyn LocalModels>> { Some(Arc::new(BlindAndEyes { url: main.clone() })) };
+    let local_session = |spec: &str| {
+        let mut model = resolved(spec, "");
+        model.local = true;
+        model
+    };
+    // (name, session model, local runtime, catalog, attachment settings, expected)
+    type Case<'a> = (
+        &'a str,
+        ResolvedModel,
+        Option<Arc<dyn LocalModels>>,
+        Vec<CatalogModel>,
+        AttachmentSettings,
+        bool,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "a hosted session with a vision row",
+            resolved("main:blind", &main),
+            None,
+            vec![hosted_blind.clone(), hosted_eyes.clone()],
+            AttachmentSettings::default(),
+            true,
+        ),
+        (
+            "a hosted session that is not a table row (models.default) with a hosted vision row",
+            resolved("main:unlisted", &main),
+            None,
+            vec![hosted_eyes.clone()],
+            AttachmentSettings::default(),
+            true,
+        ),
+        (
+            "no vision row",
+            resolved("main:blind", &main),
+            None,
+            vec![hosted_blind.clone()],
+            AttachmentSettings::default(),
+            false,
+        ),
+        (
+            "describe off",
+            resolved("main:blind", &main),
+            None,
+            vec![hosted_blind.clone(), hosted_eyes.clone()],
+            AttachmentSettings {
+                describe: false,
+                ..Default::default()
+            },
+            false,
+        ),
+        (
+            "describe_with names a row the table no longer holds (disabled or unresolvable)",
+            resolved("main:blind", &main),
+            None,
+            vec![hosted_blind.clone()],
+            AttachmentSettings {
+                describe_with: Some("eyes".into()),
+                ..Default::default()
+            },
+            false,
+        ),
+        (
+            "a vision row left out of the table (disabled) leaves nothing to describe",
+            resolved("main:blind", &main),
+            None,
+            vec![hosted_blind.clone()],
+            AttachmentSettings::default(),
+            false,
+        ),
+        (
+            "a llama.cpp session does not use a hosted row unasked",
+            local_session("llamacpp:blind"),
+            local_runtime(),
+            vec![hosted_eyes.clone()],
+            AttachmentSettings::default(),
+            false,
+        ),
+        (
+            "a llama.cpp session naming the hosted row asks for it",
+            local_session("llamacpp:blind"),
+            local_runtime(),
+            vec![hosted_eyes.clone()],
+            AttachmentSettings {
+                describe_with: Some("eyes".into()),
+                ..Default::default()
+            },
+            true,
+        ),
+        (
+            "a vLLM session (not a table row) with a local vision row",
+            local_session("vllm:blind"),
+            local_runtime(),
+            vec![local_row("eyes", "vllm:eyes", &["vision"])],
+            AttachmentSettings::default(),
+            true,
+        ),
+        (
+            "a vLLM session with only a hosted vision row",
+            local_session("vllm:blind"),
+            local_runtime(),
+            vec![hosted_eyes.clone()],
+            AttachmentSettings::default(),
+            false,
+        ),
+    ];
+    for (number, (name, model, local, catalog, attachments, expected)) in
+        cases.into_iter().enumerate()
+    {
+        let session = start_with(dir.path(), model, local, None, catalog, attachments);
+        let mut events = session.subscribe();
+        turn(
+            &session,
+            &mut events,
+            vec![image(dir.path(), &format!("p{number}.png"), number as u8)],
+        )
+        .await;
+        let described = last_user(&main_log)
+            .0
+            .contains("Machine-generated description");
+        assert_eq!(described, expected, "the agent, for {name}");
+        assert_eq!(
+            session.describer_available(),
+            described,
+            "the chip, for {name}"
+        );
+    }
+}
+
 /// An image attached in a conversation holding labelled (secret) data is never sent to a
 /// hosted describing model, even one `describe_with` names: the model is told it has not seen
 /// the image, and the user why.
