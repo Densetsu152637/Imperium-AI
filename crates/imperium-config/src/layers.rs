@@ -962,12 +962,20 @@ max_wait_s = 9",
         let routing = &defaults.routing;
         assert!(routing.builtin_cpu_lane);
         assert_eq!(routing.max_queue_wait_s, 120);
+        assert!(!routing.cost_score);
+        assert_eq!(routing.score_mtok, 0.02);
+        assert_eq!(routing.wait_usd_per_min, 0.05);
+        assert_eq!(routing.deadline_tokens, 2_000);
         assert_eq!(routing.long_context_tokens, 100_000);
         assert_eq!(routing.escalation_attempts, 0);
         let table = r#"
             [routing]
             max_queue_wait_s = 0
             escalation_attempts = 2
+            cost_score = true
+            score_mtok = 0.5
+            wait_usd_per_min = 0.25
+            deadline_tokens = 500
 
             [[models.catalog]]
             id = "big"
@@ -986,6 +994,10 @@ max_wait_s = 9",
                 .unwrap();
         assert_eq!(settings.routing.max_queue_wait_s, 0);
         assert_eq!(settings.routing.escalation_attempts, 2);
+        assert!(settings.routing.cost_score);
+        assert_eq!(settings.routing.score_mtok, 0.5);
+        assert_eq!(settings.routing.wait_usd_per_min, 0.25);
+        assert_eq!(settings.routing.deadline_tokens, 500);
         let rule = &settings.routing.rules[0];
         assert_eq!(
             rule.require,
@@ -999,6 +1011,26 @@ max_wait_s = 9",
                 .settings()
                 .unwrap_err();
         assert!(error.to_string().contains("escalate"), "{error}");
+    }
+
+    #[test]
+    fn the_cost_score_weights_must_be_zero_or_more() {
+        for (key, value) in [
+            ("score_mtok", "-0.5"),
+            ("wait_usd_per_min", "-1.0"),
+            ("score_mtok", "nan"),
+            ("wait_usd_per_min", "inf"),
+        ] {
+            let table = format!("[routing]\n{key} = {value}\n");
+            let error =
+                Config::from_layers([Layer::defaults(), layer(Source::User("u".into()), &table)])
+                    .settings()
+                    .unwrap_err();
+            assert!(
+                error.to_string().contains(&format!("routing.{key}")),
+                "{key} = {value}: {error}"
+            );
+        }
     }
 
     #[test]

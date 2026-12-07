@@ -164,6 +164,19 @@ fn start_with(
     catalog: Vec<CatalogModel>,
     attachments: AttachmentSettings,
 ) -> Session {
+    start_at(dir, None, model, local, gate, catalog, attachments)
+}
+
+/// [`start_with`], resuming the session journalled at `journal` when it is given.
+fn start_at(
+    dir: &std::path::Path,
+    journal: Option<std::path::PathBuf>,
+    model: ResolvedModel,
+    local: Option<Arc<dyn LocalModels>>,
+    gate: Option<Arc<dyn BudgetGate>>,
+    catalog: Vec<CatalogModel>,
+    attachments: AttachmentSettings,
+) -> Session {
     // Each session has its own journal, so sessions started in one folder do not share one.
     static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let number = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -183,7 +196,7 @@ fn start_with(
         enforce: imperium_config::Enforce::Warn,
         pre_approved: Vec::new(),
         launcher: None,
-        resume: false,
+        resume: journal.is_some(),
         resume_policy: imperium_engine::default_resume_policy(),
         instructions: None,
         personality: None,
@@ -200,7 +213,7 @@ fn start_with(
         keep_agent_state: false,
         effort: Default::default(),
         knowledge: Default::default(),
-        journal_path: dir.join(format!(".journal-{number}.jsonl")),
+        journal_path: journal.unwrap_or_else(|| dir.join(format!(".journal-{number}.jsonl"))),
     })
     .unwrap()
 }
@@ -767,4 +780,62 @@ async fn descriptions_are_cached_by_content_and_by_describing_model() {
     assert!(fresh.iter().any(|n| n.contains("describing")), "{fresh:?}");
     let again = turn(&session, &mut events, same).await;
     assert!(!again.iter().any(|n| n.contains("describing")), "{again:?}");
+}
+
+/// An image attached in a conversation holding labelled (secret) data is never sent to a
+/// hosted describing model, even one `describe_with` names: the model is told it has not seen
+/// the image, and the user why.
+#[tokio::test]
+async fn a_labelled_conversation_sends_no_image_to_a_hosted_describer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (main, main_log) = fake("seen").await;
+    let (eyes, eyes_log) = fake("a hosted description").await;
+    let mut blind = resolved("llamacpp:blind", "");
+    blind.local = true;
+    let local: Arc<dyn LocalModels> = Arc::new(OnlyBlind { url: main.clone() });
+    let catalog = vec![row("eyes", "cloud:eyes", &eyes, &["vision"])];
+    let settings = || AttachmentSettings {
+        describe_with: Some("eyes".into()),
+        ..Default::default()
+    };
+    let journal = dir.path().join(".labelled.jsonl");
+    {
+        // A Ratio turn that read a secret leaves this on the root's main conversation.
+        let first = start_at(
+            dir.path(),
+            Some(journal.clone()),
+            blind.clone(),
+            Some(Arc::clone(&local)),
+            None,
+            catalog.clone(),
+            settings(),
+        );
+        first.notify(SessionEvent::ConversationLabelled {
+            conversation: 1,
+            message: 1,
+            labels: 1,
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let session = start_at(
+        dir.path(),
+        Some(journal),
+        blind,
+        Some(local),
+        None,
+        catalog,
+        settings(),
+    );
+    let mut events = session.subscribe();
+    let notices = turn(&session, &mut events, vec![image(dir.path(), "a.png", 1)]).await;
+    assert!(
+        eyes_log.lock().unwrap().is_empty(),
+        "the hosted describer received nothing"
+    );
+    let (text, _) = last_user(&main_log);
+    assert!(text.contains("labelled"), "{text}");
+    assert!(
+        notices.iter().any(|notice| notice.contains("labelled")),
+        "{notices:?}"
+    );
 }

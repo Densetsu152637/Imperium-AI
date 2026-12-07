@@ -439,6 +439,16 @@ impl Settings {
                 ));
             }
         }
+        for (key, value) in [
+            ("routing.score_mtok", self.routing.score_mtok),
+            ("routing.wait_usd_per_min", self.routing.wait_usd_per_min),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(format!(
+                    "{key} must be zero or more (a finite number), not {value}"
+                ));
+            }
+        }
         for (index, rule) in self.routing.rules.iter().enumerate() {
             if let Some(unknown) = rule
                 .use_models
@@ -1449,6 +1459,11 @@ pub struct InitiativeSettings {
     pub poll_s: u64,
     /// Seconds a review may take before the agent is stopped.
     pub review_timeout_s: u64,
+    /// Whether a review is shown the open issues and pull requests of the environment's GitHub
+    /// repositories (read with the daemon's GitHub access; their text is untrusted).
+    pub read_forge: bool,
+    /// Most issues and pull requests a review is shown, from all the environment's repositories.
+    pub forge_max_items: u32,
 }
 
 impl Default for InitiativeSettings {
@@ -1462,6 +1477,8 @@ impl Default for InitiativeSettings {
             max_concurrent: 1,
             poll_s: 60,
             review_timeout_s: 1800,
+            read_forge: true,
+            forge_max_items: 15,
         }
     }
 }
@@ -2564,7 +2581,7 @@ impl std::str::FromStr for Location {
 }
 
 /// How subagents are assigned to models.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct RoutingSettings {
     /// Tie-breaker among suitable models: the cheapest, or local or cloud models first.
     #[serde(default)]
@@ -2586,6 +2603,23 @@ pub struct RoutingSettings {
     /// only by a rule or a name (the CPU lane) are never skipped for this. Default 120.
     #[serde(default = "default_max_queue_wait_s")]
     pub max_queue_wait_s: u32,
+    /// Whether routing weighs load latency against price (docs/04): rows are ranked by
+    /// `price x score_mtok + wait_usd_per_min x delay`, ties within a cent going to local,
+    /// instead of by price alone. Default false.
+    #[serde(default)]
+    pub cost_score: bool,
+    /// Millions of tokens a task is priced at in the cost score (price per million tokens, in
+    /// and out, times this). Default 0.02 (about 20,000 tokens).
+    #[serde(default = "default_score_mtok")]
+    pub score_mtok: f64,
+    /// What a minute of waiting (loading a model, then queueing for a slot) costs in the cost
+    /// score, in US dollars. Default 0.05.
+    #[serde(default = "default_wait_usd_per_min")]
+    pub wait_usd_per_min: f64,
+    /// Tokens a task is assumed to generate when a `deadline_s` is checked against a local
+    /// model's measured speed. Default 2000.
+    #[serde(default = "default_deadline_tokens")]
+    pub deadline_tokens: u32,
     /// Tokens of context a model needs to count as `long_context` for a task that requires it.
     /// Default 100000.
     #[serde(default = "default_long_context_tokens")]
@@ -2609,6 +2643,18 @@ fn default_max_queue_wait_s() -> u32 {
     120
 }
 
+fn default_score_mtok() -> f64 {
+    0.02
+}
+
+fn default_wait_usd_per_min() -> f64 {
+    0.05
+}
+
+fn default_deadline_tokens() -> u32 {
+    2_000
+}
+
 fn default_long_context_tokens() -> u32 {
     100_000
 }
@@ -2629,6 +2675,10 @@ impl Default for RoutingSettings {
             builtin_rules: true,
             builtin_cpu_lane: true,
             max_queue_wait_s: default_max_queue_wait_s(),
+            cost_score: false,
+            score_mtok: default_score_mtok(),
+            wait_usd_per_min: default_wait_usd_per_min(),
+            deadline_tokens: default_deadline_tokens(),
             long_context_tokens: default_long_context_tokens(),
             escalation_attempts: default_escalation_attempts(),
             knowledge_model: String::new(),

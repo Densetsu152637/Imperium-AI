@@ -533,6 +533,7 @@ impl Agent {
             tags: &tags,
             session: Some(&self.shared.session_id),
             needs_tools: false,
+            deadline_s: None,
         };
         let confined = crate::model::effective_location(&self.shared.routing, request);
         let local_only = confined == Some(Location::Local);

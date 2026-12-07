@@ -1070,7 +1070,13 @@ fn too_many_bytes(limits: Limits) -> std::io::Error {
 
 /// Unpacks a `.zip` or `.tar.gz`; both refuse entries that would land outside `into` and
 /// archives that go past [`LIMITS`].
-fn extract(archive: &Path, into: &Path) -> Result<(), InstallError> {
+pub(crate) fn extract(archive: &Path, into: &Path) -> Result<(), InstallError> {
+    extract_counting(archive, into).map(|_skipped| ())
+}
+
+/// [`extract`], also returning how many entries were skipped because their names mean something
+/// else on Windows (see [`windows_unsafe_name`]).
+pub(crate) fn extract_counting(archive: &Path, into: &Path) -> Result<usize, InstallError> {
     let context = || format!("unpacking {}", archive.display());
     let file = std::fs::File::open(archive).map_err(io(archive.display().to_string()))?;
     std::fs::create_dir_all(into).map_err(io(into.display().to_string()))?;
@@ -1101,6 +1107,33 @@ impl<R: std::io::Read> std::io::Read for CappedReader<R> {
         }
         Ok(read)
     }
+}
+
+/// Whether a file name means something else on Windows: a drive or alternate data stream (`:`),
+/// a trailing dot or space, or a reserved device name (`CON`, `NUL`, `COM1`, ...) with any
+/// extension. Refused in every archive, so one made on another system cannot reach a device or
+/// hide a stream on Windows.
+fn windows_unsafe_name(name: &str) -> bool {
+    if name.contains(':') || name.ends_with('.') || name.ends_with(' ') {
+        return true;
+    }
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        upper
+            .strip_prefix(prefix)
+            .is_some_and(|digit| digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit())
+    })
+}
+
+/// Whether any component of `path` is a name Windows reads as a device or a data stream.
+fn has_windows_unsafe_component(path: &Path) -> bool {
+    path.components().any(|part| {
+        matches!(part, std::path::Component::Normal(name) if windows_unsafe_name(&name.to_string_lossy()))
+    })
 }
 
 /// Refuses tar entries other than regular files, folders and links that stay inside the archive:
@@ -1143,14 +1176,15 @@ fn check_tar_entry<R: std::io::Read>(entry: &tar::Entry<'_, R>) -> std::io::Resu
 /// bound. Long-name and pax headers are read whole by the tar crate, but only from that capped
 /// stream. Entries are unpacked one at a time, so the crate's deferred handling of read-only
 /// folders (applied after the whole archive) is lost; llama.cpp's folders are 0755.
-fn extract_tar(reader: impl std::io::Read, into: &Path, limits: Limits) -> std::io::Result<()> {
+fn extract_tar(reader: impl std::io::Read, into: &Path, limits: Limits) -> std::io::Result<usize> {
     let tripped = std::rc::Rc::new(std::cell::Cell::new(false));
     let capped = CappedReader {
         inner: reader,
         left: limits.bytes,
         tripped: tripped.clone(),
     };
-    let unpack = || -> std::io::Result<()> {
+    let unpack = || -> std::io::Result<usize> {
+        let mut skipped = 0;
         let mut archive = tar::Archive::new(capped);
         for (count, entry) in archive.entries()?.enumerate() {
             if count >= limits.entries {
@@ -1161,6 +1195,17 @@ fn extract_tar(reader: impl std::io::Read, into: &Path, limits: Limits) -> std::
             }
             let mut entry = entry?;
             check_tar_entry(&entry)?;
+            // The archive is checked against a digest the caller pinned, so an entry whose name
+            // Windows would read as a device or a data stream is skipped, not a reason to refuse
+            // the whole archive (SearXNG ships files named `...searxng.conf:socket`). Traversal,
+            // links and the other refusals above are decided before this.
+            if let Ok(path) = entry.path()
+                && has_windows_unsafe_component(&path)
+            {
+                tracing::info!(entry = %path.display(), "skipped a tar entry with a Windows-reserved name");
+                skipped += 1;
+                continue;
+            }
             if !entry.unpack_in(into)? {
                 let name = entry.path_bytes().into_owned();
                 return Err(over_limit(format!(
@@ -1169,7 +1214,7 @@ fn extract_tar(reader: impl std::io::Read, into: &Path, limits: Limits) -> std::
                 )));
             }
         }
-        Ok(())
+        Ok(skipped)
     };
     unpack().map_err(|error| {
         if tripped.get() {
@@ -1187,7 +1232,7 @@ fn extract_tar(reader: impl std::io::Read, into: &Path, limits: Limits) -> std::
 /// write as an ordinary file), so nothing can land or link outside `into`. Files are created
 /// exclusively, so an entry can never be written through an existing link. The entry count and
 /// the bytes actually written are held to `limits`.
-fn extract_zip(file: std::fs::File, into: &Path, limits: Limits) -> std::io::Result<()> {
+fn extract_zip(file: std::fs::File, into: &Path, limits: Limits) -> std::io::Result<usize> {
     use std::io::Read;
     use std::path::Component;
     let refuse = |name: &str, why: &str| {
@@ -1204,6 +1249,7 @@ fn extract_zip(file: std::fs::File, into: &Path, limits: Limits) -> std::io::Res
         )));
     }
     let mut written_total = 0u64;
+    let mut skipped = 0;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(std::io::Error::other)?;
         let name = entry
@@ -1216,6 +1262,14 @@ fn extract_zip(file: std::fs::File, into: &Path, limits: Limits) -> std::io::Res
         let bytes = name.as_bytes();
         if name.starts_with(['/', '\\']) || (bytes.len() > 1 && bytes[1] == b':') {
             return Err(refuse(&name, "path is absolute"));
+        }
+        // `..` and absolute paths are refused above. A name Windows reads as a device or a data
+        // stream is skipped, as in a tar. This is checked on the raw name, before `enclosed_name`,
+        // which on Windows rejects a `:` component as if it escaped the destination.
+        if name.split(['/', '\\']).any(windows_unsafe_name) {
+            tracing::info!(entry = %name, "skipped a zip entry with a Windows-reserved name");
+            skipped += 1;
+            continue;
         }
         let relative = entry
             .enclosed_name()
@@ -1272,7 +1326,7 @@ fn extract_zip(file: std::fs::File, into: &Path, limits: Limits) -> std::io::Res
             std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode & 0o777))?;
         }
     }
-    Ok(())
+    Ok(skipped)
 }
 
 /// The folder holding `llama-server`, searched `depth` folders deep.
@@ -2127,6 +2181,7 @@ echo 'version: 6000 (abc)'
             &root.join("out"),
             limits,
         )
+        .map(|_| ())
     }
 
     /// Small limits so the caps can be hit with a few bytes.
@@ -2385,6 +2440,7 @@ echo 'version: 6000 (abc)'
             &root.join("out"),
             limits,
         )
+        .map(|_| ())
     }
 
     #[test]
@@ -2452,7 +2508,7 @@ echo 'version: 6000 (abc)'
 
     fn untar_bytes(bytes: Vec<u8>, root: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(root.join("out")).unwrap();
-        extract_tar(std::io::Cursor::new(bytes), &root.join("out"), LIMITS)
+        extract_tar(std::io::Cursor::new(bytes), &root.join("out"), LIMITS).map(|_| ())
     }
 
     #[test]
@@ -2573,6 +2629,61 @@ echo 'version: 6000 (abc)'
         .unwrap();
         let link = root.path().join("out/lib.so");
         assert_eq!(std::fs::read_link(link).unwrap(), Path::new("lib.so.1"));
+    }
+
+    #[test]
+    fn tar_extraction_skips_windows_device_and_stream_names() {
+        let root = tempfile::tempdir().unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, body) in [
+            ("top/x.conf:socket", &b"odd"[..]),
+            ("top/NUL", b"dev"),
+            ("top/lpt9.log", b"dev"),
+            ("top/dot.", b"dot"),
+            ("top/normal.conf", b"fine"),
+            ("top/lib.so.1", b"lib"),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, name, body).unwrap();
+        }
+        let bytes = builder.into_inner().unwrap();
+        let out = root.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let skipped = extract_tar(std::io::Cursor::new(bytes), &out, LIMITS).unwrap();
+        assert_eq!(skipped, 4);
+        assert_eq!(std::fs::read(out.join("top/normal.conf")).unwrap(), b"fine");
+        assert_eq!(std::fs::read(out.join("top/lib.so.1")).unwrap(), b"lib");
+        let names: Vec<String> = std::fs::read_dir(out.join("top"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(!windows_unsafe_name("console.txt") && !windows_unsafe_name("com10"));
+    }
+
+    #[test]
+    fn zip_extraction_skips_windows_device_and_stream_names_but_refuses_traversal() {
+        let root = tempfile::tempdir().unwrap();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for name in ["top/x.conf:socket", "top/CON.txt", "top/normal.conf"] {
+            add(&mut zip, name);
+        }
+        let path = root.path().join("crafted.zip");
+        std::fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
+        let out = root.path().join("out");
+        let skipped = extract_zip(std::fs::File::open(&path).unwrap(), &out, LIMITS).unwrap();
+        assert_eq!(skipped, 2);
+        let names: Vec<String> = std::fs::read_dir(out.join("top"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["normal.conf"]);
+        // An odd name does not excuse a traversal: it is still refused, not skipped.
+        let error = extract_crafted(root.path(), |zip| add(zip, "../NUL:x")).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]
