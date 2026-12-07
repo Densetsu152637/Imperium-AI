@@ -525,7 +525,7 @@ mod tests {
                 .status(status)
                 .body(None)
                 .expect("response");
-            ws_error(tungstenite::Error::Http(response))
+            ws_error(tungstenite::Error::Http(Box::new(response)))
         };
         assert!(matches!(refused(401), LinkError::Unauthorized));
         assert!(matches!(refused(403), LinkError::Unauthorized));
