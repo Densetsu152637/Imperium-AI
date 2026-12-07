@@ -53,7 +53,27 @@ import type {
   SessionSubscribeResult,
 } from "@imperium/protocol";
 
-import { DaemonClient, type DaemonConnection } from "@imperium/client";
+import {
+  DaemonClient,
+  type DaemonConnection,
+  agentDelivery,
+  finishedMeanwhile,
+  followUpText,
+  applyEvent,
+  DEFAULT_RESUME_POLICY,
+  markAnswered,
+  markQuestionsAnswered,
+  markSent,
+  newSession,
+  sessionTitle,
+  snapshotSessions,
+  updateSent,
+  type SessionOptions,
+  type SessionState,
+  applyResidency,
+  type Residency,
+  useSessionStore,
+} from "@imperium/client";
 import { findDaemon, rememberDevConnection } from "./daemon/connection";
 import { addColumn, reconcile, removeColumn, sameArrangement, visibleColumns, type Arrangement, type DropTarget } from "./layout/arrangement";
 import { classifyColumns, foldColumns, isNarrow } from "./layout/fold";
@@ -76,6 +96,7 @@ import {
   SessionSortSelect,
   SessionsPanel,
   environmentOf,
+  groupSessions,
   type EnvironmentActions,
   type SessionSort,
 } from "./panels/NavigationPanels";
@@ -90,7 +111,6 @@ import { NewSessionPanel, type NewSessionOptions } from "./panels/NewSessionPane
 import { AgentsPanel } from "./panels/AgentsPanel";
 import { ReviewPanel } from "./panels/ReviewPanel";
 import { AgentView } from "./panels/AgentView";
-import { agentDelivery, finishedMeanwhile, followUpText } from "./sessions/agentView";
 import { queueParams, type QueueChange } from "./sessions/queue";
 import { builtinParams } from "./sessions/slash";
 import { ModBus, ModFrame } from "./mods/ModFrame";
@@ -108,18 +128,6 @@ import { environmentById } from "./environments/byId";
 import { useEnvironments } from "./environments/useEnvironments";
 import { projectName, sameFolder, useProjectIcons, type ProjectIcons } from "./environments/projectIcons";
 import {
-  applyEvent,
-  DEFAULT_RESUME_POLICY,
-  markAnswered,
-  markQuestionsAnswered,
-  markSent,
-  newSession,
-  sessionTitle,
-  snapshotSessions,
-  updateSent,
-  type SessionState,
-} from "./sessions/sessions";
-import {
   applySettings,
   ChangeSettingsContext,
   loadSettings,
@@ -135,9 +143,12 @@ import type { LayoutNotice } from "./settings/LayoutRows";
 import { PANELS_ICON, SETTINGS_SECTIONS } from "./settings/sections";
 import { appCommands } from "./commands/appCommands";
 import { formatShortcut } from "./commands/registry";
-import { bindingFor } from "./settings/shortcuts";
+import { anyModalOpen } from "./tour/tourSteps";
+import { adjacentSession, listedIds } from "./sessions/cycle";
+import { bindingFor, isCapturing, PANEL_SHORTCUTS, triggers, type ShortcutId } from "./settings/shortcuts";
 import { CommandPalette, useRegisterCommands } from "./commands/CommandPalette";
 import { splashDone } from "./shared/boot";
+import { FirstUseTips } from "./tour/FirstUseTips";
 import { Tour } from "./tour/Tour";
 import { HelpMenu } from "./tour/HelpMenu";
 import { useTour } from "./tour/useTour";
@@ -148,18 +159,19 @@ import { EnvironmentWindow } from "./environments/EnvironmentWindow";
 import { setDoc, subscribeDoc } from "./shared/store";
 import { useDaemon } from "./shared/DaemonControl";
 import { ModelConfigDialog } from "./models/ModelConfigDialog";
-import { setModelAliases } from "./models/modelNames";
-import { applyResidency, type Residency } from "./sessions/waits";
+import { modelAliases, modelName, setModelAliases } from "./models/modelNames";
 import { hiddenSpecs } from "./models/modelPrefs";
 import { UpdateControl, useUpdates } from "./shared/UpdateControl";
-import type { Cache } from "./shared/cache";
+import { cachedSessions, type Cache } from "./shared/cache";
 import { ConnectionBanner, type Status } from "./shared/ConnectionBanner";
-import { useSessionStore } from "./sessions/useSessionStore";
 import { useLaunchFocus, useWindows } from "./shared/useWindows";
 import { Badge } from "./components/Badge";
 import { IconButton } from "./components/IconButton";
 import { Menu } from "./components/Menu";
 import { attachDaemon, turnCallerFor, userCaller, widensRules, withAttachedDaemon } from "./daemon/userCall";
+
+/** What the shared session logic takes from the app: models are named by their aliases (modelNames.ts). */
+const sessionOptions: SessionOptions = { modelName: (model) => modelName(modelAliases(), model) };
 
 let migrating: Promise<EnvironmentInfo[]> | null = null;
 
@@ -223,7 +235,7 @@ export function App() {
     session,
     openAgent,
     viewedTask,
-  } = useSessionStore(restore ? saved.session : null);
+  } = useSessionStore(restore ? saved.session : null, cachedSessions);
   const {
     environments,
     setEnvironments,
@@ -368,7 +380,7 @@ export function App() {
       const apply = ({ session_id, agent_id, event }: SessionEventParams) =>
         setSessions((all) =>
           all[session_id]
-            ? { ...all, [session_id]: { ...applyEvent(all[session_id], { agent_id, event }), updatedAt: Date.now() } }
+            ? { ...all, [session_id]: { ...applyEvent(all[session_id], { agent_id, event }, Date.now(), sessionOptions), updatedAt: Date.now() } }
             : all,
         );
       client.onNotification((notification) => {
@@ -445,7 +457,7 @@ export function App() {
             });
             setSessions((all) => ({
               ...all,
-              [summary.session_id]: history.reduce((state, event) => applyEvent(state, event), newSession(summary, Date.now())),
+              [summary.session_id]: history.reduce((state, event) => applyEvent(state, event, Date.now(), sessionOptions), newSession(summary, Date.now())),
             }));
           }, 500);
           return;
@@ -494,7 +506,7 @@ export function App() {
             session_id: summary.session_id,
           });
           // Restored sessions keep the daemon's order (later ones first) until they change here.
-          return [summary.session_id, history.reduce((state, event) => applyEvent(state, event), newSession(summary, index))] as const;
+          return [summary.session_id, history.reduce((state, event) => applyEvent(state, event, Date.now(), sessionOptions), newSession(summary, index))] as const;
         }),
       );
       known.current = new Set(restored.map(([id]) => id));
@@ -603,7 +615,7 @@ export function App() {
   }, [client, isDetached, hiddenKey]);
 
   const modHost = useMemo(
-    () => ({ sessions: snapshotSessions(allSessions, environments), selected, client }),
+    () => ({ sessions: snapshotSessions(allSessions, environments, environmentById), selected, client }),
     [allSessions, environments, selected, client],
   );
 
@@ -772,7 +784,7 @@ export function App() {
     const { history } = await daemon.call<SessionSubscribeResult>("session.subscribe", { session_id: sessionId });
     setSessions((all) => ({
       ...all,
-      [sessionId]: history.reduce((state, event) => applyEvent(state, event), newSession(summary, Date.now())),
+      [sessionId]: history.reduce((state, event) => applyEvent(state, event, Date.now(), sessionOptions), newSession(summary, Date.now())),
     }));
   };
 
@@ -1469,6 +1481,25 @@ export function App() {
     forget(id);
   };
 
+  const openPanel = (id: string) => {
+    const spec = findPanel(id);
+    if (detached[id] && spec) void openPanelWindow(id, spec.title, detached[id], () => forget(id));
+    else togglePanel(id, true);
+  };
+  /** Opens the session a step from the open one, in the order the Sessions panel lists them. */
+  const cycleSession = (delta: 1 | -1) => {
+    const scope = envView ? environment : null;
+    const open = allSessions.filter((s) => !s.summary.archived && (!scope || environmentOf(s, environments)?.id === scope.id));
+    const order = listedIds(groupSessions(open, environments, scope && sessionSort === "environment" ? "recent" : sessionSort));
+    const next = adjacentSession(order, selected, delta);
+    if (next) selectSession(next);
+  };
+  /** Shows a hidden or detached panel, or hides a docked one. */
+  const toggleShortcutPanel = (id: string) => {
+    if (detached[id] || hidden.includes(id)) openPanel(id);
+    else closePanel(id);
+  };
+
   // The command palette's commands, run with the handlers above. A panel window's own copy of
   // the layout state goes stale, so it reads where panels are from the shared layout.
   useRegisterCommands("app", () => {
@@ -1524,11 +1555,8 @@ export function App() {
       openConnectors: () => setShowConnectors(true),
       openPlugins: () => setShowPlugins(true),
       configureModels: () => setModelDialog({ tab: "local" }),
-      openPanel: (id) => {
-        const spec = findPanel(id);
-        if (detached[id] && spec) void openPanelWindow(id, spec.title, detached[id], () => forget(id));
-        else togglePanel(id, true);
-      },
+      openPanel,
+      cycleSession,
       closePanel,
       detachPanel: detach,
       dockPanel: dock,
@@ -1537,6 +1565,32 @@ export function App() {
       startTour,
     });
   });
+
+  // The rebindable shortcuts for switching sessions and showing panels, in the main window (the
+  // palette and Settings shortcuts are handled where they open). The handler is kept current in a
+  // ref, so the listener is added once.
+  const shortcutRun = useRef<(id: ShortcutId) => void>(() => undefined);
+  shortcutRun.current = (id) => {
+    if (id === "session.next") cycleSession(1);
+    else if (id === "session.previous") cycleSession(-1);
+    else {
+      const panel = Object.entries(PANEL_SHORTCUTS).find(([, action]) => action === id)?.[0];
+      if (panel) toggleShortcutPanel(panel);
+    }
+  };
+  useEffect(() => {
+    if (isDetached) return;
+    const actions: ShortcutId[] = ["session.next", "session.previous", ...Object.values(PANEL_SHORTCUTS)];
+    const onKey = (event: KeyboardEvent) => {
+      if (event.repeat || isCapturing() || event.defaultPrevented || anyModalOpen()) return;
+      const id = actions.find((action) => triggers(event, settings.shortcuts, action));
+      if (!id) return;
+      event.preventDefault();
+      shortcutRun.current(id);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [isDetached, settings.shortcuts]);
 
   // Open the windows of detached panels: at startup, once their panel exists, and on detaching.
   useEffect(() => {
@@ -1805,6 +1859,7 @@ export function App() {
         />
       )}
       <CommandPalette detached={false} />
+      {!touring && !isDetached && <FirstUseTips settings={settings} changeSettings={changeSettings} />}
       {touring && <Tour hold={approvalsWaiting && tourAuto} onEnd={endTour} />}
       {deleting && sessions[deleting] && (
         <DeleteSessionDialog

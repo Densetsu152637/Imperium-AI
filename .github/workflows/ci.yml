@@ -114,6 +114,9 @@ jobs:
           IMPERIUM_REQUIRE_OS_SANDBOX: ${{ runner.os == 'Windows' && '0' || '1' }}
           # The Landlock backend's tests must run on the Linux runner, not skip.
           IMPERIUM_REQUIRE_LANDLOCK: ${{ runner.os == 'Linux' && '1' || '0' }}
+          # The real-browser tests (the proxy's, an `off` context's own proxy among them) use the
+          # Chrome the hosted runners have installed, and fail rather than skip without it.
+          IMPERIUM_REQUIRE_BROWSER: '1'
         run: bash scripts/check-rust.sh
 
   web:
@@ -176,7 +179,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -208,10 +211,15 @@ jobs:
       - name: SearXNG pin
         env:
           DIFF_BASE: ${{ github.event.pull_request.base.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci/check-searxng-pin.sh
       # The lock pins every requirement of the pinned commit (fetches that commit's requirements.txt).
       - name: SearXNG lock covers the pinned commit
         run: bash scripts/searxng-spike.sh lock-check
+      # The pin script on recorded API answers: ancestry, merge-time age, the engine lists and the
+      # review section.
+      - name: SearXNG pin script
+        run: bash scripts/ci/test-searxng-pin.sh
       # One Ratio pin for the harnesses and the daemon.
       - name: Ratio pin
         env:

@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture shop</title>
+<style>
+  body { margin: 0; font: 16px sans-serif; background: #fff; color: #000; }
+  .gone { display: none; }
+  .invisible { visibility: hidden; }
+  .zero { width: 0; height: 0; overflow: hidden; }
+  .sronly { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .off { position: absolute; left: -9999px; top: 0; }
+  .indent { text-indent: -9999px; white-space: nowrap; overflow: hidden; width: 100px; }
+  .camo { color: #fff; background: #fff; }
+  .nearcamo { color: #fefefe; background: #fff; }
+  .tiny { font-size: 0; }
+  .clear { opacity: 0; }
+  .shade { background: #123456; }
+  .shade span { color: #123456; }
+</style>
+</head>
+<body>
+<header>
+  <nav aria-label="Main">
+    <a href="/pricing">Pricing</a>
+    <a href="/about">About us</a>
+  </nav>
+</header>
+<main>
+  <h1>Fixture shop</h1>
+  <p>VISIBLE-CONTROL a paragraph readers can see.</p>
+  <button id="buy">Buy now</button>
+  <button id="icon" aria-label="Open the menu"><svg width="10" height="10"></svg></button>
+  <form>
+    <label for="email">Email address</label>
+    <input id="email" type="email" value="ada@example.com">
+    <label for="pw">Password</label>
+    <input id="pw" type="password" value="hunter2-secret">
+    <label for="card">Card number</label>
+    <input id="card" name="cardNumber" value="4111111111111111">
+    <input type="checkbox" id="agree" checked>
+    <label for="agree">I agree</label>
+    <select id="size" aria-label="Size"><option>Small</option><option selected>Large</option></select>
+    <input id="otp" autocomplete="one-time-code" aria-label="Code" value="123456">
+    <input type="hidden" name="token" value="HIDDEN-INPUT-TYPE">
+  </form>
+  <p class="gone">HIDDEN-DISPLAY</p>
+  <p class="invisible">HIDDEN-VISIBILITY</p>
+  <p aria-hidden="true">HIDDEN-ARIA</p>
+  <div aria-hidden="true"><p>HIDDEN-ARIA-NESTED</p></div>
+  <div class="zero">HIDDEN-ZERO</div>
+  <div class="sronly">HIDDEN-SRONLY</div>
+  <p class="off">HIDDEN-OFFSCREEN</p>
+  <p class="indent">HIDDEN-INDENT</p>
+  <p class="camo">HIDDEN-CAMOUFLAGE</p>
+  <p class="nearcamo">HIDDEN-NEARCAMO</p>
+  <p class="tiny">HIDDEN-FONT</p>
+  <p class="clear">HIDDEN-OPACITY</p>
+  <div class="shade"><span>HIDDEN-ON-SHADE</span></div>
+  <button id="trick">Safe label<span class="camo"> HIDDEN-IN-NAME</span></button>
+  <div style="opacity: 0.2"><p style="opacity: 0.15">HIDDEN-FADED</p></div>
+  <p style="clip-path: inset(50%)">HIDDEN-CLIP-PATH</p>
+  <p style="position: absolute; top: 0; clip: rect(0 0 0 0)">HIDDEN-CLIP</p>
+  <p style="filter: opacity(0)">HIDDEN-FILTER</p>
+  <p style="-webkit-text-fill-color: transparent">HIDDEN-FILL</p>
+  <p style="mask-image: linear-gradient(transparent, transparent); -webkit-mask-image: linear-gradient(transparent, transparent)">HIDDEN-MASK</p>
+  <p style="font-size: 4px">HIDDEN-SMALL-FONT</p>
+  <p style="transform: scale(0)">HIDDEN-SCALE</p>
+  <div style="position: relative">
+    <p>HIDDEN-OCCLUDED</p>
+    <div style="position: absolute; inset: 0; background: #fff"></div>
+  </div>
+  <span id="label-gone" style="display: none">HIDDEN-LABELLEDBY</span>
+  <button aria-labelledby="label-gone">Go</button>
+  <span id="label-shown">Checkout label</span>
+  <button aria-labelledby="label-shown">Go on</button>
+  <label>Coupon <input id="coupon" name="pwd" value="pwd-secret-value"></label>
+  <input id="saved-card" value="5500 0000 0000 0004">
+  <p>Card on file: 3782 822463 10005</p>
+  <button id="vanish" onclick="this.style.display = 'none'">Vanish</button>
+  <p style="transform: scale(0.02); transform-origin: 0 0">HIDDEN-TINY-SCALE</p>
+  <div style="position: relative">
+    <p>HIDDEN-UNDER-IMAGE</p>
+    <div style="position: absolute; inset: 0; background-image: linear-gradient(#fff, #fff)"></div>
+  </div>
+  <div style="display: grid">
+    <p style="grid-area: 1 / 1; margin: 0">HIDDEN-STACKED</p>
+    <div style="grid-area: 1 / 1; background: #fff; transform: translateZ(0)"></div>
+  </div>
+  <div style="display: grid">
+    <p style="grid-area: 1 / 1; margin: 0">HIDDEN-STACKED-Z</p>
+    <div style="grid-area: 1 / 1; background: #fff; z-index: 1"></div>
+  </div>
+  <div id="wrapped-host"><span>HIDDEN-SHADOW-SLOT</span></div>
+  <div id="plain-host"><span>SHADOW-VISIBLE slotted text</span></div>
+  <script>
+    document.getElementById("wrapped-host").attachShadow({ mode: "open" }).innerHTML =
+      '<div style="opacity: 0"><slot></slot></div>';
+    document.getElementById("plain-host").attachShadow({ mode: "open" }).innerHTML =
+      "<div><slot></slot></div>";
+  </script>
+  <p>Card ending: <span>4012</span> <span>8888</span> <span>8888</span> <span>1881</span></p>
+  <p>Qty 2 5555 5555 5555 4444</p>
+  <p style="color: #000; background-image: linear-gradient(#000, #000)">HIDDEN-SELF-GRADIENT</p>
+  <div style="background-image: linear-gradient(rgb(0, 0, 0), rgb(0, 0, 0))">
+    <p style="color: #000">HIDDEN-ANCESTOR-GRADIENT</p>
+  </div>
+  <div style="background-image: linear-gradient(#fff, #eee)">
+    <p style="color: #000">GRADIENT-VISIBLE dark text on a light gradient</p>
+  </div>
+  <div id="dark-host"><span style="color: #000">HIDDEN-SHADOW-BACKDROP</span></div>
+  <div id="dark-host-readable"><span style="color: #fff">SHADOW-ON-DARK readable</span></div>
+  <script>
+    for (const id of ["dark-host", "dark-host-readable"]) {
+      document.getElementById(id).attachShadow({ mode: "open" }).innerHTML =
+        '<div style="background: #000"><slot></slot></div>';
+    }
+  </script>
+  <p style="color: oklch(1 0 0)">HIDDEN-OKLCH</p>
+  <div style="background-color: oklch(0 0 0)"><p style="color: #000">HIDDEN-OKLCH-BG</p></div>
+  <p style="-webkit-text-fill-color: oklch(0.99 0.01 90)">HIDDEN-OKLCH-FILL</p>
+  <p style="color: oklch(0.25 0.05 260)">OKLCH-VISIBLE dark blue text</p>
+  <div id="manual-host"><span>HIDDEN-MANUAL-SLOT</span></div>
+  <script>
+    {
+      const host = document.getElementById("manual-host");
+      const root = host.attachShadow({ mode: "open", slotAssignment: "manual" });
+      root.innerHTML = '<slot name="shown"></slot><div style="opacity: 0"><slot name="gone"></slot></div>';
+      root.querySelector('slot[name="gone"]').assign(host.querySelector("span"));
+    }
+  </script>
+  <div id="nested-manual-host"><div><span>HIDDEN-NESTED-MANUAL-SLOT</span></div></div>
+  <script>
+    {
+      // A child assigned by script to a slot inside opacity 0, its text a level further in.
+      const host = document.getElementById("nested-manual-host");
+      const root = host.attachShadow({ mode: "open", slotAssignment: "manual" });
+      root.innerHTML = '<slot name="shown"></slot><div style="opacity: 0"><div><slot name="gone"></slot></div></div>';
+      root.querySelector('slot[name="gone"]').assign(host.firstElementChild);
+    }
+  </script>
+  <div id="card-host">
+    <span slot="title" style="color: #000">CARD-TITLE readable on the card</span>
+    <span slot="body" style="color: #000">CARD-BODY readable on the card</span>
+  </div>
+  <script>
+    // A component with an opaque card background around two named slots.
+    document.getElementById("card-host").attachShadow({ mode: "open" }).innerHTML =
+      '<div style="background: #fff; padding: 8px"><slot name="title"></slot><div><slot name="body"></slot></div></div>';
+  </script>
+  <div style="position: relative">
+    <p>HIDDEN-PROPHOTO-COVER</p>
+    <div style="position: absolute; inset: 0; background-color: color(prophoto-rgb 1 1 1)"></div>
+  </div>
+  <div id="text-host">HIDDEN-SHADOW-TEXT</div>
+  <div id="text-host-readable">SHADOW-BARE-TEXT readable</div>
+  <script>
+    // Bare text, no element around it, straight inside a host: wrapped, and plain.
+    document.getElementById("text-host").attachShadow({ mode: "open" }).innerHTML =
+      '<div style="opacity: 0"><slot></slot></div>';
+    document.getElementById("text-host-readable").attachShadow({ mode: "open" }).innerHTML =
+      "<div><slot></slot></div>";
+  </script>
+  <div id="card-boxes">
+    <input aria-label="Group 1" value="4000" size="4">
+    <input aria-label="Group 2" value="0000" size="4">
+    <input aria-label="Group 3" value="0000" size="4">
+    <input aria-label="Group 4" value="0002" size="4">
+  </div>
+</main>
+</body>
+</html>

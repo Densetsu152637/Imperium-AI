@@ -174,12 +174,12 @@ fn output(target: &str) -> Redirect {
 
 /// The program's name as a deny or ask rule should see it: unquoted, lower-cased, without a
 /// folder or `.exe`, `.cmd`, `.bat`.
-fn program_name(word: &str) -> String {
+pub(crate) fn program_name(word: &str) -> String {
     name_of(&unquote(word))
 }
 
 /// The file name of a program path, lower-cased, without `.exe`, `.cmd` or `.bat`.
-fn name_of(word: &str) -> String {
+pub(crate) fn name_of(word: &str) -> String {
     let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
     let lower = name.to_ascii_lowercase();
     [
@@ -211,7 +211,7 @@ fn tee_targets(core: &[String]) -> Vec<Redirect> {
 }
 
 /// `word` with quotes and backslashes removed as the shell removes them.
-pub(super) fn unquote(word: &str) -> String {
+pub(crate) fn unquote(word: &str) -> String {
     let mut out = String::new();
     let mut chars = word.chars().peekable();
     let mut quote: Option<char> = None;

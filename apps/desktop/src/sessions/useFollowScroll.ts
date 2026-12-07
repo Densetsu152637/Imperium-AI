@@ -21,7 +21,7 @@ import {
   type FollowEvent,
   type FollowState,
   type ScrollMetrics,
-} from "./follow";
+} from "@imperium/client";
 
 type Options = {
   /** Transcript items shown, for the count of new ones since following stopped. */

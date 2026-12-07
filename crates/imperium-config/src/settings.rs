@@ -200,6 +200,10 @@ pub struct Settings {
     pub initiative: InitiativeSettings,
     #[serde(default)]
     pub sessions: SessionSettings,
+    /// `[worktrees]`: where git worktrees go, what they are named and made from, and when they
+    /// are cleaned up (see docs/14-projects-and-automation.md#worktrees).
+    #[serde(default)]
+    pub worktrees: WorktreeSettings,
     /// `[workspaces]`: where each environment's working folder lives (see docs/10).
     #[serde(default)]
     pub workspaces: WorkspacesSettings,
@@ -320,6 +324,8 @@ impl Settings {
     pub fn validate(&self) -> Result<(), String> {
         self.budgets.validate()?;
         self.limits.validate()?;
+        self.worktrees.validate()?;
+        self.sessions.validate_worktree_dir()?;
         if let Some((id, _)) = self
             .endpoints
             .iter()
@@ -436,6 +442,16 @@ impl Settings {
                 return Err(format!(
                     "models.catalog: {:?} and {:?} name the same model {:?} with different parallel, context, or max_wait_s; a model is served once, so set them the same",
                     pinned.id, other.id, pinned.spec
+                ));
+            }
+        }
+        for (key, value) in [
+            ("routing.score_mtok", self.routing.score_mtok),
+            ("routing.wait_usd_per_min", self.routing.wait_usd_per_min),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(format!(
+                    "{key} must be zero or more (a finite number), not {value}"
                 ));
             }
         }
@@ -971,6 +987,10 @@ pub struct RatioSettings {
 pub struct SessionSettings {
     /// Where sessions started on a git worktree put it: `<worktree_dir>/<repo>/<branch>`. When
     /// unset, worktrees go in `<repo>/.worktrees/<branch>` (excluded from git).
+    ///
+    /// Deprecated in favour of `worktrees.location`: while `worktrees.location` is left at its
+    /// default, a set `worktree_dir` still applies, as [`WorktreeSettings::effective_location`]
+    /// says.
     pub worktree_dir: Option<PathBuf>,
     /// Archive an idle session after this many days without activity; 0 turns it off.
     pub auto_archive_after_days: u32,
@@ -986,6 +1006,45 @@ pub struct SessionSettings {
     pub attachment_max_mib: u32,
 }
 
+impl SessionSettings {
+    /// Forgets a `worktree_dir` that [`Self::validate_worktree_dir`] would refuse, so a bad value
+    /// in the user's file costs only that setting. Returns the warning, if any.
+    pub(crate) fn drop_invalid_worktree_dir(&mut self) -> Option<String> {
+        let message = self.validate_worktree_dir().err()?;
+        self.worktree_dir = None;
+        Some(format!(
+            "ignored sessions.worktree_dir: {message}; worktrees go in the repository"
+        ))
+    }
+
+    /// Checks the deprecated `worktree_dir`: it stands in for `worktrees.custom_path`
+    /// ([`WorktreeSettings::effective_location`]), so it must be absolute and must not hold a
+    /// brace, which the template would read as a placeholder.
+    pub fn validate_worktree_dir(&self) -> Result<(), String> {
+        let Some(dir) = self
+            .worktree_dir
+            .as_ref()
+            .filter(|dir| !dir.as_os_str().is_empty())
+        else {
+            return Ok(());
+        };
+        if !dir.is_absolute() {
+            return Err(format!(
+                "sessions.worktree_dir {} must be an absolute path",
+                dir.display()
+            ));
+        }
+        if dir.to_string_lossy().contains(['{', '}']) {
+            return Err(format!(
+                "sessions.worktree_dir {} must not contain {{ or }}: use worktrees.custom_path \
+                 for a template",
+                dir.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Default for SessionSettings {
     fn default() -> Self {
         SessionSettings {
@@ -996,6 +1055,243 @@ impl Default for SessionSettings {
             checkpoints: true,
             attachment_max_mib: 10,
         }
+    }
+}
+
+/// When sessions start on worktrees (`worktrees.mode`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorktreeMode {
+    /// A request for a worktree shares the folders instead, with a notice, as outside git.
+    Off,
+    /// A session asks for a worktree (`worktree: true`), and a writer subagent has one
+    /// (`access: "write"`): today's behaviour.
+    #[default]
+    OnRequest,
+    /// Every new session in a git environment starts on a worktree unless it asks not to.
+    PerSession,
+}
+
+/// Where worktrees are made (`worktrees.location`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorktreeLocation {
+    /// `<repo>/.worktrees/<branch>`, excluded from git: today's place.
+    #[default]
+    InRepo,
+    /// `<data>/worktrees/<repo name>-<8 hex of the repository path's hash>/<branch>`.
+    Data,
+    /// `<repo>/../<repo name>.worktrees/<branch>`.
+    Sibling,
+    /// `worktrees.custom_path`, with `{repo}`, `{branch}`, `{session}` and `{task}` filled in.
+    Custom,
+}
+
+/// When a session's worktrees are removed on their own (`worktrees.cleanup`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorktreeCleanup {
+    /// Only `session.delete` with `remove_worktrees` removes them: today's behaviour.
+    #[default]
+    Manual,
+    /// Archiving a session removes its and its writers' worktrees.
+    OnArchive,
+    /// A clean merge of a session's branch removes the merged worktree.
+    OnMerge,
+}
+
+/// The `{repo}`-style template of `worktrees.custom_path` when `sessions.worktree_dir` is
+/// migrated: today's layout, `<worktree_dir>/<repo>/<branch>`.
+const MIGRATED_CUSTOM_SUFFIX: &str = "{repo}/{branch}";
+
+/// The worktree place that applies once `sessions.worktree_dir` is taken into account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveWorktreeLocation {
+    pub location: WorktreeLocation,
+    /// The template when `location` is [`WorktreeLocation::Custom`], else empty.
+    pub custom_path: String,
+}
+
+/// `[worktrees]`: how git worktrees are made and cleaned up. Every key is the user's to set: an
+/// environment's `.imperium/config.toml` cannot change them. The defaults keep the behaviour
+/// from before the section existed.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct WorktreeSettings {
+    pub mode: WorktreeMode,
+    pub location: WorktreeLocation,
+    /// The template for `location = "custom"`: an absolute path with `{repo}`, `{branch}`,
+    /// `{session}` and `{task}`.
+    pub custom_path: String,
+    /// What a session's or writer's branch name starts with.
+    pub branch_prefix: String,
+    /// What new worktrees start from: `head` (the repository's current HEAD), `default` (the
+    /// remote's default branch, else HEAD) or a ref name.
+    pub base: String,
+    pub cleanup: WorktreeCleanup,
+    /// Automatic cleanup never removes a worktree with uncommitted changes or commits its
+    /// base lacks.
+    pub keep_unmerged: bool,
+    /// Most worktrees the daemon makes per repository; a new one is refused above it.
+    pub max_worktrees: u32,
+    /// Most gigabytes the worktrees the daemon made may take per repository.
+    pub max_disk_gb: u32,
+}
+
+impl Default for WorktreeSettings {
+    fn default() -> Self {
+        WorktreeSettings {
+            mode: WorktreeMode::OnRequest,
+            location: WorktreeLocation::InRepo,
+            custom_path: String::new(),
+            branch_prefix: "imperium/".into(),
+            base: "head".into(),
+            cleanup: WorktreeCleanup::Manual,
+            keep_unmerged: true,
+            max_worktrees: 20,
+            max_disk_gb: 50,
+        }
+    }
+}
+
+impl WorktreeSettings {
+    /// The place worktrees go: `location`, except that a set `sessions.worktree_dir` stands in
+    /// for a `location` left at its default as `custom` with today's layout
+    /// (`<worktree_dir>/<repo>/<branch>`). To put worktrees in the repository again, clear
+    /// `sessions.worktree_dir`.
+    pub fn effective_location(&self, sessions: &SessionSettings) -> EffectiveWorktreeLocation {
+        if self.location == WorktreeLocation::InRepo
+            && let Some(dir) = sessions
+                .worktree_dir
+                .as_ref()
+                .filter(|dir| !dir.as_os_str().is_empty())
+        {
+            let dir = dir.to_string_lossy();
+            let dir = dir.trim_end_matches(['/', '\\']);
+            return EffectiveWorktreeLocation {
+                location: WorktreeLocation::Custom,
+                custom_path: format!("{dir}/{MIGRATED_CUSTOM_SUFFIX}"),
+            };
+        }
+        EffectiveWorktreeLocation {
+            location: self.location,
+            custom_path: self.custom_path.clone(),
+        }
+    }
+
+    /// Whether `prefix` can start a branch name: git accepts `<prefix>x` as a branch (the check
+    /// `git check-ref-format --branch` makes), the folder made for the branch is a valid name
+    /// on Windows too (no `"`, `<`, `>` or `|`, no part ending in a dot), and the prefix ends
+    /// in `/` or `-` (or is empty).
+    pub fn valid_branch_prefix(prefix: &str) -> bool {
+        if prefix.is_empty() {
+            return true;
+        }
+        if !(prefix.ends_with('/') || prefix.ends_with('-')) {
+            return false;
+        }
+        if prefix.starts_with('-') || prefix.starts_with('/') || prefix.starts_with('.') {
+            return false;
+        }
+        let forbidden = |c: char| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(
+                    c,
+                    '~' | '^' | ':' | '?' | '*' | '[' | '\\' | '"' | '<' | '>' | '|'
+                )
+        };
+        if prefix.chars().any(forbidden)
+            || prefix.contains("..")
+            || prefix.contains("@{")
+            || prefix.contains("//")
+            || prefix == "@"
+        {
+            return false;
+        }
+        // No path component of the prefix may start with a dot, or end in a dot or `.lock`.
+        prefix
+            .split('/')
+            .all(|part| !part.starts_with('.') && !part.ends_with('.') && !part.ends_with(".lock"))
+    }
+
+    /// Checks the keys that span or constrain each other.
+    pub fn validate(&self) -> Result<(), String> {
+        if !Self::valid_branch_prefix(&self.branch_prefix) {
+            return Err(format!(
+                "worktrees.branch_prefix {:?} is not a valid start for a git branch name",
+                self.branch_prefix
+            ));
+        }
+        self.validate_custom_path()?;
+        if self.base.trim().is_empty()
+            || self.base.starts_with('-')
+            || self
+                .base
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(format!(
+                "worktrees.base {:?} must be \"head\", \"default\" or a ref name",
+                self.base
+            ));
+        }
+        if self.max_worktrees == 0 {
+            return Err("worktrees.max_worktrees must be at least 1".into());
+        }
+        if self.max_disk_gb == 0 {
+            return Err("worktrees.max_disk_gb must be at least 1".into());
+        }
+        Ok(())
+    }
+
+    /// Checks `location = "custom"` and the `custom_path` template.
+    fn validate_custom_path(&self) -> Result<(), String> {
+        let custom = self.custom_path.trim();
+        if self.location == WorktreeLocation::Custom && custom.is_empty() {
+            return Err("worktrees.location = \"custom\" needs worktrees.custom_path".into());
+        }
+        if !custom.is_empty() && !Path::new(custom).is_absolute() {
+            return Err(format!(
+                "worktrees.custom_path {custom:?} must be an absolute path"
+            ));
+        }
+        // Without one of these every worktree would be made at the same folder.
+        if !custom.is_empty()
+            && !["{branch}", "{session}", "{task}"]
+                .iter()
+                .any(|placeholder| custom.contains(placeholder))
+        {
+            return Err(format!(
+                "worktrees.custom_path {custom:?} must contain {{branch}}, {{session}} or \
+                 {{task}}, so each worktree gets its own folder"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Puts back the defaults for a branch prefix or a custom path template that
+    /// [`Self::validate`] would refuse, so a bad value in the user's file costs only that
+    /// setting and not the daemon's start. A `custom` location with no usable template goes
+    /// back to `in-repo`. Returns one warning per value ignored, for [`crate::Config::warnings`].
+    pub(crate) fn drop_invalid(&mut self) -> Vec<String> {
+        let defaults = WorktreeSettings::default();
+        let mut warnings = Vec::new();
+        if !Self::valid_branch_prefix(&self.branch_prefix) {
+            warnings.push(format!(
+                "ignored worktrees.branch_prefix {:?}: it is not a valid start for a git branch name; using {:?}",
+                self.branch_prefix, defaults.branch_prefix
+            ));
+            self.branch_prefix = defaults.branch_prefix;
+        }
+        if let Err(message) = self.validate_custom_path() {
+            warnings.push(format!(
+                "ignored worktrees.custom_path and worktrees.location: {message}; worktrees go in the repository"
+            ));
+            self.custom_path = String::new();
+            self.location = WorktreeLocation::InRepo;
+        }
+        warnings
     }
 }
 
@@ -1412,6 +1708,11 @@ pub struct InitiativeSettings {
     pub poll_s: u64,
     /// Seconds a review may take before the agent is stopped.
     pub review_timeout_s: u64,
+    /// Whether a review is shown the open issues and pull requests of the environment's GitHub
+    /// repositories (read with the daemon's GitHub access; their text is untrusted).
+    pub read_forge: bool,
+    /// Most issues and pull requests a review is shown, from all the environment's repositories.
+    pub forge_max_items: u32,
 }
 
 impl Default for InitiativeSettings {
@@ -1425,6 +1726,8 @@ impl Default for InitiativeSettings {
             max_concurrent: 1,
             poll_s: 60,
             review_timeout_s: 1800,
+            read_forge: true,
+            forge_max_items: 15,
         }
     }
 }
@@ -2527,7 +2830,7 @@ impl std::str::FromStr for Location {
 }
 
 /// How subagents are assigned to models.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct RoutingSettings {
     /// Tie-breaker among suitable models: the cheapest, or local or cloud models first.
     #[serde(default)]
@@ -2549,6 +2852,23 @@ pub struct RoutingSettings {
     /// only by a rule or a name (the CPU lane) are never skipped for this. Default 120.
     #[serde(default = "default_max_queue_wait_s")]
     pub max_queue_wait_s: u32,
+    /// Whether routing weighs load latency against price (docs/04): rows are ranked by
+    /// `price x score_mtok + wait_usd_per_min x delay`, ties within a cent going to local,
+    /// instead of by price alone. Default false.
+    #[serde(default)]
+    pub cost_score: bool,
+    /// Millions of tokens a task is priced at in the cost score (price per million tokens, in
+    /// and out, times this). Default 0.02 (about 20,000 tokens).
+    #[serde(default = "default_score_mtok")]
+    pub score_mtok: f64,
+    /// What a minute of waiting (loading a model, then queueing for a slot) costs in the cost
+    /// score, in US dollars. Default 0.05.
+    #[serde(default = "default_wait_usd_per_min")]
+    pub wait_usd_per_min: f64,
+    /// Tokens a task is assumed to generate when a `deadline_s` is checked against a local
+    /// model's measured speed. Default 2000.
+    #[serde(default = "default_deadline_tokens")]
+    pub deadline_tokens: u32,
     /// Tokens of context a model needs to count as `long_context` for a task that requires it.
     /// Default 100000.
     #[serde(default = "default_long_context_tokens")]
@@ -2572,6 +2892,18 @@ fn default_max_queue_wait_s() -> u32 {
     120
 }
 
+fn default_score_mtok() -> f64 {
+    0.02
+}
+
+fn default_wait_usd_per_min() -> f64 {
+    0.05
+}
+
+fn default_deadline_tokens() -> u32 {
+    2_000
+}
+
 fn default_long_context_tokens() -> u32 {
     100_000
 }
@@ -2592,6 +2924,10 @@ impl Default for RoutingSettings {
             builtin_rules: true,
             builtin_cpu_lane: true,
             max_queue_wait_s: default_max_queue_wait_s(),
+            cost_score: false,
+            score_mtok: default_score_mtok(),
+            wait_usd_per_min: default_wait_usd_per_min(),
+            deadline_tokens: default_deadline_tokens(),
             long_context_tokens: default_long_context_tokens(),
             escalation_attempts: default_escalation_attempts(),
             knowledge_model: String::new(),

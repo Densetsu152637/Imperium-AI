@@ -21,7 +21,7 @@ export function DataSection({
     storeFolder().then(setFolder, () => setFolder(null));
   }, []);
   const changed = (Object.keys(DEFAULT_SETTINGS) as (keyof AppSettings)[]).filter(
-    (key) => key !== "tour" && JSON.stringify(settings[key]) !== JSON.stringify(DEFAULT_SETTINGS[key]),
+    (key) => key !== "tour" && key !== "tipsSeen" && JSON.stringify(settings[key]) !== JSON.stringify(DEFAULT_SETTINGS[key]),
   );
   return (
     <>
@@ -32,7 +32,7 @@ export function DataSection({
         <code className="path">{userFile ?? "connect to imperium-core to see it"}</code>
       </Row>
       <Row label="Reset app settings" description={`Return the ${changed.length} changed app settings to their defaults. Daemon settings are not affected.`}>
-        <button onClick={() => onChange({ ...DEFAULT_SETTINGS, tour: settings.tour })} disabled={changed.length === 0}>
+        <button onClick={() => onChange({ ...DEFAULT_SETTINGS, tour: settings.tour, tipsSeen: settings.tipsSeen })} disabled={changed.length === 0}>
           Reset
         </button>
       </Row>
