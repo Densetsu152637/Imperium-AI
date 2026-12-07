@@ -13,7 +13,7 @@ import { Field } from "../components/Field";
 import { Menu } from "../components/Menu";
 import { LoadingState, Spinner } from "../components/LoadingState";
 import { Notice } from "../components/Notice";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { userCaller } from "../daemon/userCall";
 import {
   AgentFilesModel,
