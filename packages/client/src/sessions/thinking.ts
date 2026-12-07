@@ -5,7 +5,7 @@
 
 import type { SessionEvent } from "@imperium/protocol";
 
-import type { Entry } from "./sessions";
+import type { Entry } from "./sessions.ts";
 
 /**
  * One run of the model's reasoning. It is live while `ended` is false. `durationMs` is the daemon's

@@ -1,4 +1,4 @@
-// What an agent waits on before its first output (src/sessions/waits.ts). Run with `pnpm test` (node's test runner).
+// What an agent waits on before its first output (src/sessions/waits.ts). Run with `pnpm -F @imperium/client test` (node's test runner).
 
 import assert from "node:assert/strict";
 import { test } from "node:test";

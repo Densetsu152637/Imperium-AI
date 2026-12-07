@@ -151,6 +151,9 @@ pub struct SessionOptions {
     pub environment_id: Option<String>,
     /// Folders the session may use besides its working directory.
     pub folders: Vec<String>,
+    /// The file identities of a resumed session's folders, as its record kept them.
+    #[doc(hidden)]
+    pub root_ids: Vec<crate::files::RecordedRoot>,
     /// Start without a model when none was given and `models.default` is not set: messages
     /// wait until one is chosen. Otherwise a missing model fails the creation.
     pub may_wait_for_model: bool,
@@ -443,6 +446,9 @@ pub struct DaemonState {
     openai: crate::openai::OpenAiApi,
     /// The pull requests sessions are bound to, their cached status and the poller.
     pr_monitor: Arc<crate::pr_monitor::PrMonitor>,
+    /// The GitHub access an initiative review reads issues and pull requests with (the one
+    /// auto-fix uses); none until it is attached.
+    forge: OnceLock<Arc<dyn imperium_github::GitHub>>,
     /// Turns what the daemon sees into quiet, busy, or saturated ([`start_sampling`]).
     monitor: Arc<LoadMonitor>,
     /// A load view to use instead of the monitor (for tests).
@@ -504,6 +510,8 @@ pub struct DaemonState {
     workspaces_warning: Mutex<Option<String>>,
     /// The desktop app's terminals ([`crate::terminal`]).
     terminals: crate::terminal::TerminalService,
+    /// The file pane's roots and open directory handles ([`crate::files`]).
+    pub(crate) files: Arc<crate::files::FileService>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -599,6 +607,7 @@ impl DaemonState {
             phone_address: OnceLock::new(),
             openai: crate::openai::OpenAiApi::default(),
             pr_monitor: Arc::default(),
+            forge: OnceLock::new(),
             monitor,
             load_override: OnceLock::new(),
             pending_briefs: Mutex::new(Vec::new()),
@@ -627,6 +636,7 @@ impl DaemonState {
             workspaces_lock: Mutex::new(()),
             workspaces_warning: Mutex::new(None),
             terminals: crate::terminal::TerminalService::default(),
+            files: Arc::default(),
         });
         state.apply_load_view();
         // A cap that stops a command is told to every client (`resource.limited`).
@@ -987,8 +997,19 @@ impl DaemonState {
     /// of the pull requests sessions are bound to.
     pub fn start_autofix(self: &Arc<Self>, github: Arc<dyn imperium_github::GitHub>) {
         let poll = std::time::Duration::from_secs(self.settings().github.autofix.poll_s.max(10));
+        self.attach_forge(Arc::clone(&github));
         self.pr_monitor.start(self, Arc::clone(&github), poll);
         crate::autofix::start(self, github);
+    }
+
+    /// Lets initiative reviews read issues and pull requests through `github`. The first source
+    /// attached stays.
+    pub fn attach_forge(&self, github: Arc<dyn imperium_github::GitHub>) {
+        let _ = self.forge.set(github);
+    }
+
+    pub(crate) fn forge(&self) -> Option<&Arc<dyn imperium_github::GitHub>> {
+        self.forge.get()
     }
 
     /// The pull requests sessions are bound to.

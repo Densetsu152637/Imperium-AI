@@ -1,7 +1,7 @@
 {
   "name": "@imperium/client",
   "version": "0.1.0",
-  "description": "The Imperium daemon RPC client and its transports, shared by the desktop and phone apps",
+  "description": "The Imperium daemon RPC client, its transports and the session logic, shared by the desktop and phone apps",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -13,7 +13,10 @@
     "test": "node --test \"test/*.test.ts\""
   },
   "devDependencies": {
+    "@imperium/mod-sdk": "workspace:*",
     "@imperium/protocol": "workspace:*",
+    "@types/react": "19.3.0",
+    "react": "19.3.1",
     "typescript": "^7.0.2"
   }
 }

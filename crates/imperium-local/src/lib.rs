@@ -29,6 +29,7 @@ pub mod runtime_locations;
 pub mod runtime_release;
 pub mod runtime_update;
 pub mod scan;
+pub mod searxng_env;
 pub(crate) mod slot_files;
 pub mod speculative;
 pub mod speech;
