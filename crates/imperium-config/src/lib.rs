@@ -64,7 +64,7 @@ pub use marketplaces::{
 pub use mcp_servers::{
     MAX_SERVER_NAME, remove_mcp_server, save_mcp_server, set_mcp_server_enabled, valid_server_name,
 };
-pub use paths::{Paths, PathsError};
+pub use paths::{Paths, PathsError, SOCKET_DIR_ENDPOINT, SOCKET_FILE};
 pub use permissions::{AutoPermissionSettings, PermissionSettings, save_permissions};
 pub use registry::{
     SETTINGS, SetError, SettingDef, SettingKind, SettingState, describe, describe_key,
@@ -86,19 +86,20 @@ pub use secrets_file::{
 pub use settings::CONTAINER_TIER_ON_SERVER;
 pub use settings::{
     ActionSettings, AgentSettings, ApiSettings, AttachmentSettings, AutofixSettings, Capability,
-    CatalogEntry, ConditionSettings, ContextSettings, DaemonSettings, EndpointSettings, Enforce,
-    ExtensionSettings, GithubSettings, GithubWatch, HardwareSettings, HarnessMode, HarnessSettings,
-    HookSettings, ImageSettings, InitiativeSettings, IsolationSettings, KnowledgeSettings,
-    LLAMACPP_ENDPOINT, LOCAL_ENDPOINTS, ListModelsScope, LlamaCppSettings, LoadSettings,
-    LocalModelsSettings, LocalWhisperSettings, Location, MarketplaceSettings, McpServerSettings,
-    McpSettings, MediaServiceSettings, MediaSettings, MemorySettings, MemoryWrite, ModelPlacement,
-    ModelSettings, NCM_DEFAULT_CONTEXT, NCM_ENDPOINT, NcmSettings, OFFICIAL_MARKETPLACE,
-    OFFICIAL_MARKETPLACE_SOURCE, OpenAiApiSettings, PetSettings, PhoneSettings, PluginSettings,
-    PolicySettings, Preference, ProjectSettings, RatioSettings, ResumeSettings, RoutingRule,
-    RoutingSettings, RuntimeSettings, ScheduleSettings, SecretRef, SessionSearchScope,
-    SessionSettings, Settings, TerminalSettings, Tier, TriggerSettings, VLLM_ENDPOINT,
-    VllmSettings, VoiceSettings, VoiceStrength, VoiceTranscription, WebSettings, WorkflowSettings,
-    WorkspacesSettings, WritePolicy, default_workspaces_root, is_local_endpoint, moves_listener,
+    CatalogEntry, ConditionSettings, ContextSettings, DaemonSettings, EffectiveWorktreeLocation,
+    EndpointSettings, Enforce, ExtensionSettings, GithubSettings, GithubWatch, HardwareSettings,
+    HarnessMode, HarnessSettings, HookSettings, ImageSettings, InitiativeSettings,
+    IsolationSettings, KnowledgeSettings, LLAMACPP_ENDPOINT, LOCAL_ENDPOINTS, ListModelsScope,
+    LlamaCppSettings, LoadSettings, LocalModelsSettings, LocalWhisperSettings, Location,
+    MarketplaceSettings, McpServerSettings, McpSettings, MediaServiceSettings, MediaSettings,
+    MemorySettings, MemoryWrite, ModelPlacement, ModelSettings, NCM_DEFAULT_CONTEXT, NCM_ENDPOINT,
+    NcmSettings, OFFICIAL_MARKETPLACE, OFFICIAL_MARKETPLACE_SOURCE, OpenAiApiSettings, PetSettings,
+    PhoneSettings, PluginSettings, PolicySettings, Preference, ProjectSettings, RatioSettings,
+    ResumeSettings, RoutingRule, RoutingSettings, RuntimeSettings, ScheduleSettings, SecretRef,
+    SessionSearchScope, SessionSettings, Settings, TerminalSettings, Tier, TriggerSettings,
+    VLLM_ENDPOINT, VllmSettings, VoiceSettings, VoiceStrength, VoiceTranscription, WebSettings,
+    WorkflowSettings, WorkspacesSettings, WorktreeCleanup, WorktreeLocation, WorktreeMode,
+    WorktreeSettings, WritePolicy, default_workspaces_root, is_local_endpoint, moves_listener,
     same_marketplace_source,
 };
 pub use settings::{GITHUB_TOKEN_SECRET, GithubTokenSource, SecretsSettings, SecretsStore};

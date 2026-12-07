@@ -1521,7 +1521,7 @@ A subagent's model is chosen as follows:
    out: they are for work that can wait, chosen by name or by a rule.
 4. The session's own model.
 
-Agents pass `tier`, `location`, `tags`, `model`, `single_call`, and `effort` ([reasoning
+Agents pass `tier`, `location`, `tags`, `model`, `single_call`, `deadline_s` ([below](#routing-extras-implemented)), and `effort` ([reasoning
 effort](#reasoning-effort)) to `spawn_agent`. Ids must be unique and
 rules may only name ids in the table; the daemon refuses to start otherwise. Rows whose
 endpoint is unknown or whose key is missing are skipped with a warning. `models.list` returns
@@ -1620,7 +1620,9 @@ needs a swap carries the expected seconds (the model's last measured load, or it
 then a local row that can swap wins on price like any local row.
 A session's own model can also be `llamacpp:<id>`. Queue-delay handling, capability filters,
 escalation and the built-in CPU-lane rules are [routing extras](#routing-extras-implemented);
-the cost scoring with load latency below is later work.
+the cost score with load latency and a task's `deadline_s` are described there too. The scoring
+list below is what the load-latency and queue-delay part of the score implements; its quality
+margin penalty is later work.
 
 For each task, the router builds the candidate set and scores it:
 
@@ -1650,7 +1652,7 @@ require = { source = "local" }      # never send code-execution tasks off-machin
 
 ### Routing extras (implemented)
 
-Four additions to the choice above. Each applies in the router's decision, which the unit tests
+Five additions to the choice above. Each applies in the router's decision, which the unit tests
 exercise with fake models and fake load views; none touches budgets, permission modes or the
 safety floor, since the chosen model is checked against its budget and runs under the session's
 permissions as before.
@@ -1707,6 +1709,32 @@ permissions as before.
   yours for the same tag replaces them, and `routing.builtin_cpu_lane = false` (or
   `routing.builtin_rules = false`) turns them off. A rule can also set `cpu_lane = true` to
   ask the same for its own tags.
+
+- **Cost score and deadlines (cost score off by default).** With `routing.cost_score = true`
+  the ranking step orders the rows that passed the filters (after `routing.prefer`) by
+  `price x routing.score_mtok + routing.wait_usd_per_min x delay` instead of by price alone,
+  where `price` is the row's input plus output dollars per million tokens (unpriced rows count
+  as free), `delay` is in minutes and is the model's load time plus its queue wait, and a hosted
+  row has no delay. The load time comes from `LocalModels::load_s`: the model's last measured
+  load, else its size at 2 GiB/s; none when it is already loaded. Scores within a cent tie, and
+  a tie goes to the local row (then to the one more ready). Defaults: `score_mtok` 0.02 (about
+  20,000 tokens a task), `wait_usd_per_min` 0.05. With the score off the order is price alone,
+  as before. `spawn_agent` also takes `deadline_s` (10 to 86,400): the longest the delegator can
+  wait for the report. A local row whose load time, queue wait and expected run
+  (`routing.deadline_tokens`, default 2,000, divided by its measured tokens per second) add up to
+  more than the deadline is skipped, with a notice saying so, in the ranking and in the
+  CPU-lane choice. A row with no throughput measurement yet is not skipped, hosted rows are not
+  estimated, and a model named in the call is never skipped for it. When that leaves nothing in a
+  task's confined location, the deadline is dropped there, with a notice. Escalation applies the
+  same deadline. A deadline can cost money: when it passes local rows over and the task runs on a
+  hosted row (or the session's model, when nothing fits), the notice names it and the task is
+  not refused. It says "the deadline moved this task to a paid hosted model" only when a local
+  row would have won without the deadline and the hosted row has a price above zero; otherwise
+  it says "the deadline passed over local models; this task runs on hosted model <m>". An agent file's
+  `model:` (and `inherit`) is the user's choice, so it is kept when it would miss the deadline,
+  with a notice; only a model named in the call is exempt without one. The weights
+  `routing.score_mtok` and `routing.wait_usd_per_min` must be zero or more; a negative or
+  non-finite value is refused when the settings load.
 
 Notices appear where the task starts, in the same place as other session notices (the desktop
 app's session view, `imperium chat`); there is no protocol change.
@@ -2074,3 +2102,23 @@ with a failure (a stream that failed after it began, a charged conflict) is book
 tokens, and one of unknown amount as a call of unknown cost. A `402` is a budget stop: it is never
 retried and never escalated to another paid model. The local OpenAI-compatible API refuses
 `imperium:` models until the opt-in of stage C5 exists.
+
+## The request seam (implemented)
+
+A chat request can carry options beyond its messages, tools and effort, which a client sends only
+in the form its endpoint takes (`imperium-models`, `RequestSeam`):
+
+| Option | What is sent |
+| --- | --- |
+| Reply schema | OpenAI and OpenRouter: a strict `response_format` `json_schema` (OpenRouter also gets `provider.require_parameters`, so it never routes to a provider that would drop the schema). llama.cpp: its `json_schema` field (grammar-constrained decoding). Any other endpoint, and an `ncm:` row: nothing, the schema stays in the prompt and the caller validates the reply. A call that requires enforcement on a backend that has none fails before anything is sent; one whose schema was not written to the request (not valid JSON) is not reported enforced, and a call that required it fails |
+| Log probabilities | `logprobs` and `top_logprobs` where the endpoint gives them (OpenAI, OpenRouter, llama.cpp); the tokens come back with the reply |
+| Tool choice | `tool_choice` (auto, none, required or a named tool), only when the request offers tools |
+| Temperature | `temperature`, except to a reasoning model (OpenAI's o-series and `gpt-5`), which takes no temperature other than its default |
+| Thinking cap | Reserved for a later Ratio slice: carried, never sent |
+| Raw completion | The `/completions` route of a llama.cpp server, with no chat template |
+
+A client reports what it applied (`SeamSupport`, and the way the schema was enforced with each
+reply, claimed only when the schema was written), so a caller never takes a dropped option for an
+applied one: a Ratio program that asked for a temperature or log probabilities a model's client
+does not apply is told so by a notice, once per session. A request that sets none of this is sent
+exactly as before.

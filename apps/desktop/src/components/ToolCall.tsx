@@ -3,8 +3,7 @@
 
 import { useState } from "react";
 
-import type { ToolEntry } from "../sessions/sessions";
-import { clipText, formatToolDuration, prettyArguments } from "../sessions/toolCalls";
+import { type ToolEntry, clipText, formatToolDuration, prettyArguments } from "@imperium/client";
 import { ToolState } from "./ToolState";
 
 export function ToolCall({ entry }: { entry: ToolEntry }) {

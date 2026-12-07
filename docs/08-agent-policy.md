@@ -128,6 +128,26 @@ daemon finds the bundled pack itself; the command line has its own lookup of the
 stays in `imperium-engine`, where it is tied to the agent's state. The
 [cleanup plan](plans/cleanup.md#decision-the-policy-crate) records the decisions.
 
+**Rule strings (parser and matcher built, not yet used by evaluation).** The `rules` module of
+`imperium-policy` reads Claude Code's rule syntax: `Tool` or `Tool(specifier)` in `allow`, `ask`
+and `deny` lists. `Bash(...)` is a whole-text wildcard (`*` matches any text including spaces;
+a trailing space and star, or a trailing colon and star, also matches the bare command); a command line is read into its parts
+(`&&`, `||`, `;`, `|`, `|&`, `&`, newline, and commands inside `$( )`, backticks, `<( )`, groups and
+loop bodies) and its redirect targets, fixed wrappers (`timeout`, `time`, `nice`, `nohup`,
+`stdbuf`, `command`, `builtin`, `noglob`, bare `xargs`) and leading assignments are stripped before
+matching, and an allow rule matches past only a short list of safe variables. A line that cannot be
+read in full, or ends in a dangling `&&`, `||` or `|`, is never allowed by a rule: the reader fails
+closed on `$'...'`, `${` other than `${NAME}`, nested backticks, unclear arithmetic and here-document
+delimiters, and bare carriage returns, and it reads Windows `cmd /C` lines with their own rules.
+Deny and ask rules also see through quotes in a program name, a path, case, launchers (`sudo`,
+`env`, `exec`), `sh -c`, `eval`, `xargs` and `find -exec`; a program the reader cannot name matches
+every deny and ask rule. `Read` and
+`Edit` take gitignore-style paths with four anchors (`//` root, `~/` home, `/` the scope's folder,
+and relative to the working directory) and a `Read` deny also covers `Edit`. `WebFetch` takes
+`domain:` patterns, and MCP rules take `mcp__<server>`, `mcp__<server>__*` or a tool glob (an allow
+glob must follow a literal `mcp__<server>__`). Imperium's own tool names are accepted as aliases.
+The old `rules` table and its evaluator are unchanged until the evaluator moves to these rules.
+
 ## How a pack maps onto the engine
 
 | Pack concept                    | Imperium mechanism                                              |
@@ -138,6 +158,18 @@ stays in `imperium-engine`, where it is tied to the agent's state. The
 | Personalities                   | Root-only persona, selectable in settings                       |
 | Host adapter                    | Tool-name and capability mapping table                          |
 | Learning lessons                | Optional memory entries injected for matching tasks             |
+
+## Git rules the pack relies on
+
+The pack tells leaves they never push and that hooks are not skipped; Imperium enforces both
+instead of trusting the text, so a pack's wording cannot lower them. A subagent's `git push` is
+refused in every permission mode, and asks every time when the user sets
+`permissions.subagent_push = "ask"`; `--no-verify` and `core.hooksPath` overrides ask for every
+agent; a force push keeps asking; a subagent cannot start another subagent (delegation depth is
+one). The rules are part of the safety floor and read the command line like a permission rule
+does, so wrappers, shell strings and global options (`git -C dir push`) are seen
+([05](05-tools-and-isolation.md#git-rules-implemented)). Auto-fix sessions are root sessions and
+keep their own push setting.
 
 ## Layering and overrides
 
