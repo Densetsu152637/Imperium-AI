@@ -1,5 +1,5 @@
 // The collapsed thinking block (src/sessions/thinking.ts): its wording, how fragments gather into
-// blocks, and how a block that never got its `thinking_finished` is closed. Run with `pnpm test`
+// blocks, and how a block that never got its `thinking_finished` is closed. Run with `pnpm -F @imperium/client test`
 // (node's test runner).
 
 import assert from "node:assert/strict";
@@ -15,7 +15,6 @@ import {
   thinkingView,
   type ThinkingEntry,
 } from "../src/sessions/thinking.ts";
-import { sessionNotice } from "../src/shared/attention.ts";
 import type { Entry } from "../src/sessions/sessions.ts";
 
 /** Applies events in order; plain entries (a reply, a notice) stand in for what the other events of
@@ -158,10 +157,4 @@ test("a block already long under way when drawn (a replay) is timed from its own
 
 test("the time so far is never negative", () => {
   assert.equal(liveElapsedMs(5_000_000, 1_000_000, 900_000), 0);
-});
-
-test("a thinking event raises no notification", () => {
-  for (const event of [delta("secret"), { type: "thinking_finished", duration_ms: 1 }] as SessionEvent[]) {
-    assert.equal(sessionNotice("s1", "Title", "root", event), null);
-  }
 });

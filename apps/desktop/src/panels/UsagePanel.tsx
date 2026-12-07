@@ -11,8 +11,7 @@ import { EmptyState } from "../components/EmptyState";
 import { LoadingState } from "../components/LoadingState";
 import { Notice } from "../components/Notice";
 import { describeUsage, formatShare, formatUsd } from "../models/budgets";
-import type { DaemonClient } from "@imperium/client";
-import { formatTokens } from "../sessions/sessions";
+import { type DaemonClient, formatTokens } from "@imperium/client";
 
 const DAYS = 30;
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));

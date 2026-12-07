@@ -446,6 +446,7 @@ pub(crate) fn describing_model_for(
             tags: &tags,
             session: Some(&shared.session_id),
             needs_tools: false,
+            deadline_s: None,
         },
         shared.local.as_deref(),
     );

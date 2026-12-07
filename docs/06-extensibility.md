@@ -16,6 +16,9 @@ or registries, and all declared through manifests with explicit permissions.
 | MCP servers                    | Native                                                                  |
 | Agent Skills (`SKILL.md` + resources) | Native; skills are listed by description and loaded on demand    |
 | Claude Code plugins (`.claude-plugin/plugin.json`, `commands/`, `agents/`, `skills/`, `hooks/hooks.json`, `.mcp.json`) | Loaded through a compatibility layer; vendor-specific tool names are mapped where an equivalent exists and reported otherwise |
+| Plugin skills | Reachable as `<plugin>:<skill>` (a bare name works while only one skill has it); `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_SKILL_DIR}` expand in the body and in resource files. Front matter other than `name`, `description`, `when_to_use` and the descriptive `license`, `compatibility`, `metadata` and `version` (for example `allowed-tools`, `model`, `context`, `disable-model-invocation`) is reported and ignored |
+| Plugin hooks (`hooks.json`) | A `command` with `args` runs that program with exactly those arguments and no shell, `${CLAUDE_PLUGIN_ROOT}` expanded in each; without `args` the command goes through the shell. A hook answering `hookSpecificOutput.permissionDecision: "deny"` blocks like `{"decision": "block"}`. Reported and not supported: hook fields other than `type`, `command`, `args`, `timeout`, `shell` and `statusMessage` (`if`, `async`, `once`, ...), `hookSpecificOutput.additionalContext` (the text is not added to the conversation; the loader reports a hook script that mentions it), `permissionDecision` `ask` and `defer`, and matchers naming `SubagentHandback`, a Claude Code tool Imperium does not have |
+| Plugin `userConfig` | Not supported: its options are reported, never asked for, and `${user_config.*}` references are not filled in |
 | `AGENTS.md` / `CLAUDE.md` instruction files | Read as project instructions                             |
 
 Plugins written natively for Imperium use `imperium-plugin.toml`, a superset that adds
@@ -25,7 +28,11 @@ permissions, UI mod entry points, and router hints.
 
 - **Skills:** folders with a `SKILL.md` (front matter `name` and `description`) in
   `<config>/skills/`, the project's `.imperium/skills/` and `.claude/skills/`, and plugins'
-  `skills/`; the first of a name wins. Every agent's instructions index each skill's name and
+  `skills/`; the first of a name wins. A plugin's skill is listed and loaded as
+  `<plugin>:<skill>` (for example `doctrine:debugging`), and its bare name also works while no
+  other skill has it; a pack's skills folder (origin `pack:<name>`) is read by the same loader (`skills::SkillSource::pack`, which the workflow pack loader that comes later calls; no production path registers a pack folder yet). A name with a colon from a user, project or agent skill is refused (the colon belongs to the namespace), and a plugin skill that a skill of the same full name shadows is reported
+  with the pack manifest's `skills_prefix`, or the `name` in its `.claude-plugin/plugin.json`,
+  as the prefix. Every agent's instructions index each skill's name and
   description (and front matter `when_to_use`, when present), and agents call `load_skill`
   (`name`, optional `file` for a resource inside the skill folder) to load one; see
   [lazy skills and plugins](#lazy-skills-and-plugins-implemented).
@@ -54,7 +61,8 @@ permissions, UI mod entry points, and router hints.
   marketplace install records) is a plugin whose manifest is that entry; with both files
   `plugin.json` wins for name and metadata and the entry's components add to its own.
   `imperium_extensions::plugins::runs` summarises what a plugin would run (each hook's event,
-  matcher and expanded command or URL; each server's command, arguments, URL, header and
+  matcher and expanded command or URL, with its `args` when it has them, so a plugin that
+  changes to or from `args` has a new digest and stays withheld until approved again; each server's command, arguments, URL, header and
   environment names and `${VAR}` references), flags launchers that fetch code at start (`npx`,
   `uvx`, `bunx`, `pipx run`, `docker run` without a digest, `@latest`), and digests the summary
   so an approval can be bound to it. It reads the declared text only, never the daemon's
@@ -65,7 +73,8 @@ permissions, UI mod entry points, and router hints.
   fields are ignored). An entry's source is a path inside the repository (a bare name is under
   `pluginRoot`, `./x` is from the root; `..`, absolute paths and drive letters are refused), a
   `github` source (`repo`, `ref`, `sha`, cloned from `https://github.com/<repo>.git`) or a `url`
-  source (`https://` only, no credentials); any other type is listed as unsupported. Names must
+  source (`https://` only, no credentials) or a `git-subdir` source (`url`, `path`, `ref`, `sha`: one
+  folder of another repository); any other type is listed as unsupported. Names must
   fit a folder name (not ending with a dot, which Windows drops); a bad or duplicate entry is left out and reported without hiding the
   rest. An entry can be written as canonical JSON (sorted keys, no whitespace) for
   `marketplace-entry.json`. Adding, refreshing and installing from marketplaces follow in the
@@ -138,10 +147,22 @@ a git hook, and a plugin's own files are not fetched at all.
   ever cloned (no commit, no count). `built_in` is true for the official name and its pinned
   source only; the pinned source under another name is an ordinary marketplace. A folder is
   read where it lies, so its count and problems are current.
-- Source types: `path` (a folder of the marketplace), `github` and `url` (a whole repository) install;
-  anything else is listed as unsupported and cannot be installed: `git-subdir`, `command`, `npm`, and a
-  `url` with a `path`. In the official marketplace on 2026-11-24 that is 98 `git-subdir`, 4 `url` with
-  `path` and 1 `command` of 317 entries ([plan](plans/plugin-marketplace.md#remaining-gaps)).
+- Source types: `path` (a folder of the marketplace), `github` and `url` (a whole repository) and
+  `git-subdir` (one folder of another repository) install; anything else is listed as unsupported
+  and cannot be installed: `command`, `npm`, and a `url` with a `path`. A `git-subdir` source is
+  `{"source": "git-subdir", "url", "path", "ref"?, "sha"?}` as in Claude Code: `url` is an `https://`
+  Git URL without credentials or `owner/name` for GitHub, and `path` is a folder inside the
+  repository. A `path` that is missing or empty, absolute, holds `..`, a drive or stream colon, a
+  `.git` part (or its Windows short name) or a part Windows would alias makes the entry invalid, and
+  it is checked again against the clone: it must be an existing folder, no part of the way to it a
+  link, and resolve inside the clone, or the install is refused. Only that folder is copied (it is
+  the plugin's root, as `${CLAUDE_PLUGIN_ROOT}` is for Claude Code); the clone is shallow unless pinned by `sha`
+  (a commit is fetched whole) and is removed with the rest of the staging folder. It follows the rules of a whole-repository source:
+  `ref` and `sha` pin it, a commit other than `sha` is refused, an install names the content hash
+  the inspection showed, a plugin with a hook or server stays withheld until the desktop app
+  approves it, and an agent installs one only by name and only into the withheld state. In the
+  official marketplace on 2026-11-24, 98 of 317 entries are `git-subdir`, 4 are `url` with `path`
+  and 1 is `command` ([plan](plans/plugin-marketplace.md#remaining-gaps)).
 - `plugins.marketplace_refresh {name?}` fetches again (every enabled marketplace without a
   name) and reports the commit before and after and the plugins **added, removed and changed**
   (an entry changed when its canonical JSON did). One that cannot be fetched keeps its last
@@ -806,12 +827,24 @@ tool events also get `tool_name`, and a hook's `matcher` filters tool events and
 | `prompt.submit` | `prompt` (can block) |
 | `turn.start` | `session_id`, `prompt` (after commands and `prompt.submit` hooks) |
 | `turn.end` | `session_id` (after the turn's messages are saved) |
-| `tool.before` | `agent_id`, `tool_input` (can block) |
-| `tool.after` | `agent_id`, `tool_input`, `ok`, `tool_output` (cut to 8,000 characters; can replace the result) |
-| `permission.requested` | `agent_id`, `tool`, `summary` (the request is shown to the user at the same time) |
-| `agent.spawn` | the new subagent's task details |
-| `agent.complete` | `task_id`, `ok`, `report` |
+| `tool.before` | `tool_input` (can block); `agent_id` and `agent_type` when a subagent makes the call, neither for the main agent, as in Claude Code |
+| `tool.after` | `tool_input`, `ok`, `tool_output` (cut to 8,000 characters; can replace the result); `agent_id` and `agent_type` as for `tool.before` |
+| `permission.requested` | `tool`, `summary` (the request is shown to the user at the same time); `agent_id` and `agent_type` as for `tool.before` |
+| `agent.spawn` | the new subagent's task details, with `agent_id` and `agent_type` |
+| `agent.complete` | `SubagentStop` in Claude Code: `session_id`, `agent_id` (the task), `agent_type` (the named agent, else `general-purpose`), `stop_hook_active` (always `false`), `last_assistant_message` (the report), and Imperium's `task_id`, `ok` and `report`. It only observes: a block does not hold the subagent back. Claude Code also sends `transcript_path`, `agent_transcript_path`, `permission_mode`, `prompt_id`, `effort` and `scratchpad_dir`, which Imperium does not (a plugin with a `SubagentStop` hook is told so) |
+
 | `github.pr.review` | `session_id`, `repo`, `pull_request`, `comments`: a list of `{id, kind, author, write_access}` for the reviews and comments that arrived on the session's bound pull request while its auto-fix switch is on and `address_review` is a responder, once each per daemon run (`kind` is `review`, `review_comment` or `conversation_comment`; `author` is the login GitHub gave; no text of the comment is sent) |
+
+Every command hook's payload also holds `hook_event` (Imperium's event name), `hook_event_name`
+(Claude Code's, where the event has one), `tool_name` for tool events, and `cwd` (the project
+folder the hook runs in).
+
+**Behaviour change: `agent_id`.** As in Claude Code, `agent_id` (with `agent_type`) is present
+only when a subagent is the one acting, and absent for the main agent, so a hook that tests
+`agent_id` to tell subagents from the main agent works unchanged. Before, `tool.before`,
+`tool.after` and `permission.requested` sent `agent_id: "root"` for the main agent; a hook of
+yours that matched that value must now test for the field's absence. The repository keeps no
+changelog; this note is the record.
 
 `session.end`, `turn.start`, `turn.end`, `permission.requested`, and `github.pr.review` only observe, and a block
 decision from them is ignored. A hook cannot answer a permission request, so no hook can approve
