@@ -175,9 +175,9 @@ pub struct SessionBuiltinParams {
 /// `session.send` as written: the daemon replaces it with the skill's instructions, its
 /// arguments filled in, and the skill's `allowed-tools` limit the turn. Skills hidden from slash
 /// commands (`user-invocable: false`), and those whose bare name a built-in command takes, are
-/// left out. Empty while the session is starting. Added in 0.83.
+/// left out. Empty while the session is starting. Added in 0.87.
 ///
-/// Since 0.84 the list also holds the prompts of the session's connected MCP servers, each named
+/// Since 0.88 the list also holds the prompts of the session's connected MCP servers, each named
 /// `mcp__<server>__<prompt>` with `kind` `mcp_prompt` and its declared arguments as the hint
 /// (`<required> [optional]`). A message that starts with one is sent as written too, and when
 /// the user typed it (`typed`, as for a skill) the daemon asks the server for the prompt
@@ -220,7 +220,7 @@ pub struct SessionSkill {
     /// Where it came from: `user`, `project`, `plugin:<name>`, ... or `mcp:<server>` for an MCP
     /// prompt.
     pub origin: String,
-    /// What it is; absent (an older daemon, or a skill) means a skill. Added in 0.84.
+    /// What it is; absent (an older daemon, or a skill) means a skill. Added in 0.88.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub kind: Option<SessionSkillKind>,

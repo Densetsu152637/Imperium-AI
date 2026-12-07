@@ -68,6 +68,19 @@ impl Limits {
         Ok(())
     }
 
+    /// No total is enforced here (see [`Limits::group_support`]).
+    #[allow(clippy::unnecessary_wraps)]
+    pub(crate) fn set_total(&self, _caps: Caps) -> Result<(), LimitError> {
+        Ok(())
+    }
+
+    pub(crate) fn remove_session(&self, _session: &str) {}
+
+    /// The poll measures units, not sessions.
+    pub(crate) fn session_memory(&self, _session: &str) -> Option<u64> {
+        None
+    }
+
     #[allow(clippy::unnecessary_wraps)]
     pub(crate) fn command(
         &self,
@@ -116,6 +129,22 @@ pub(crate) struct UnitOs {
 }
 
 impl UnitOs {
+    /// The names of the processes in the unit's group now.
+    pub(crate) fn process_names(&self) -> Vec<String> {
+        group_pids(self.pgid)
+            .into_iter()
+            .filter_map(|pid| {
+                let mut name = [0u8; 256];
+                let size = u32::try_from(name.len()).unwrap_or(0);
+                // SAFETY: the buffer is `size` bytes long and writable; the call writes at most
+                // that much and returns how many bytes it wrote.
+                let written = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), size) };
+                let written = usize::try_from(written).ok().filter(|&n| n > 0)?;
+                Some(String::from_utf8_lossy(&name[..written.min(name.len())]).into_owned())
+            })
+            .collect()
+    }
+
     pub(crate) fn usage(&self) -> Usage {
         use std::sync::atomic::Ordering::Relaxed;
         Usage {

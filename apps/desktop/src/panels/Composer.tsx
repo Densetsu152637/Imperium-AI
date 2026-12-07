@@ -47,7 +47,7 @@ import { ComposerChips } from "../components/AttachmentChips";
 import { MentionPicker, mentionOptionId } from "../components/MentionPicker";
 import { SlashPicker, slashOptionId } from "../components/SlashPicker";
 import { IconButton } from "../components/IconButton";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { insideTauri } from "../daemon/connection";
 import { useSettings } from "../settings/settings";
 import { activeMention, composeMessage, insertMention, mentionToken, syncMentions, withoutMention } from "../sessions/mentions";

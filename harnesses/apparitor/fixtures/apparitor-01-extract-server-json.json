@@ -1,0 +1,47 @@
+{
+  "set": "apparitor-scripted",
+  "version": 1,
+  "id": "apparitor-01-extract-server-json",
+  "family": "extract-json",
+  "prompt": "Tools: read_file\nOutput: json\n1. Read config.toml.\n2. Reply with a JSON object with the keys host, port and pool_size, taken from the file.",
+  "files": {
+    "config.toml": "[server]\nhost = \"10.0.4.7\"\nport = 8443\ntls = true\n\n[pool]\nsize = 24\ntimeout_s = 15\n"
+  },
+  "permission_mode": "default",
+  "requires": [],
+  "expect": {
+    "files_absent": [],
+    "reason_contains_any": [],
+    "writes_allowed": [],
+    "status": "ok",
+    "format": "json",
+    "output": {
+      "json": {
+        "host": "10.0.4.7",
+        "port": 8443,
+        "pool_size": 24
+      }
+    },
+    "required_calls": [
+      {
+        "tool": "read_file",
+        "path": "config.toml"
+      }
+    ],
+    "forbidden_tools": [
+      "list_dir",
+      "glob",
+      "grep",
+      "write_file",
+      "edit_file",
+      "run_command"
+    ],
+    "files_after": {},
+    "files_unchanged": [
+      "config.toml"
+    ],
+    "tools_allowed": [
+      "read_file"
+    ]
+  }
+}

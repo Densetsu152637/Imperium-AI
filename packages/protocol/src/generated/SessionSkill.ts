@@ -20,6 +20,6 @@ argument_hint?: string,
  */
 origin: string, 
 /**
- * What it is; absent (an older daemon, or a skill) means a skill. Added in 0.84.
+ * What it is; absent (an older daemon, or a skill) means a skill. Added in 0.88.
  */
 kind?: SessionSkillKind, };

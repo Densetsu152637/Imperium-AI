@@ -20,6 +20,9 @@ const HINT_CHARS: usize = 150;
 const RESOURCES_LISTED: usize = 60;
 /// Folders below the skill folder that resource listing descends into.
 const RESOURCE_DEPTH: usize = 3;
+/// Entries resource listing collects before it stops looking, so a skill with a huge tree is not
+/// walked in full for a list of [`RESOURCES_LISTED`].
+const RESOURCES_SCANNED: usize = RESOURCES_LISTED * 10;
 /// `SKILL.md` front matter fields Imperium reads (`name`, `description`, `when_to_use`,
 /// `allowed-tools`, `disable-model-invocation`, `user-invocable`, `argument-hint`) or that only
 /// describe the skill (`license`, `compatibility`, `metadata`, `version`). Any other field Claude
@@ -292,9 +295,41 @@ pub fn discover_sources(
 /// A `SKILL.md`'s front matter fields and body. The YAML subset skills use is read as agents'
 /// files are (block scalars such as `description: >-`, block and inline lists such as
 /// `allowed-tools`, quoted text with escapes); a front matter that is not that subset is read
-/// line by line as flat `key: value` pairs instead, so one odd line never drops a skill.
+/// line by line as flat `key: value` pairs instead, so one odd line never drops a skill. A
+/// `name`, `description` or `when_to_use` that starts with `[` is plain text in a skill (as in
+/// `description: [WIP] foo [bar]`), not an inline list, so its flat reading is used.
 fn read_front_matter(text: &str) -> (std::collections::BTreeMap<String, String>, &str) {
-    text_front_matter(text).unwrap_or_else(|_| markdown::front_matter(text))
+    let Ok((mut fields, body)) = text_front_matter(text) else {
+        return markdown::front_matter(text);
+    };
+    let (flat, _) = markdown::front_matter(text);
+    for key in ["name", "description", "when_to_use"] {
+        if let Some(value) = flat.get(key).filter(|value| value.starts_with('[')) {
+            fields.insert(key.to_string(), value.clone());
+        }
+    }
+    (fields, body)
+}
+
+/// Refuses a path that is a symbolic link or that, once links are followed, is outside the
+/// skill folder: a skill from a project or plugin must not read another file on the machine
+/// through a link it ships.
+fn refuse_links(dir: &Path, path: &Path) -> Result<(), String> {
+    let linked = std::fs::symlink_metadata(path)
+        .map_err(|error| error.to_string())?
+        .file_type()
+        .is_symlink();
+    let inside = matches!(
+        (path.canonicalize(), dir.canonicalize()),
+        (Ok(path), Ok(dir)) if path.starts_with(&dir)
+    );
+    if linked || !inside {
+        return Err(format!(
+            "{} is a link or leaves the skill folder, so it is not read",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Reads the skill in `dir` into `skills`, unless its name is taken.
@@ -306,7 +341,9 @@ fn read_skill(
     problems: &mut Vec<String>,
 ) {
     let file = dir.join("SKILL.md");
-    let text = match std::fs::read_to_string(&file) {
+    let text = match refuse_links(&dir, &file)
+        .and_then(|()| std::fs::read_to_string(&file).map_err(|error| error.to_string()))
+    {
         Ok(text) => text,
         Err(error) => {
             problems.push(format!("{}: {error}", file.display()));
@@ -387,7 +424,8 @@ fn read_skill(
                     .iter()
                     .find(|other| yields_to_bare && other.name == skill.name)
             });
-        if let Some(first) = winner {
+        // The same folder reached through two sources is not a clash.
+        if let Some(first) = winner.filter(|first| !same_folder(&first.dir, &skill.dir)) {
             problems.push(format!(
                 "{}: the skill {} is shadowed by {} ({}) and is not loaded",
                 file.display(),
@@ -489,8 +527,9 @@ pub fn eager_instructions(skills: &[Skill]) -> Option<String> {
 /// A skill's instructions, or one of its resource files (a path relative to the skill folder).
 pub fn load(skill: &Skill, file: Option<&str>) -> Result<String, String> {
     let Some(file) = file.filter(|file| !file.is_empty()) else {
-        let text = std::fs::read_to_string(skill.dir.join("SKILL.md"))
-            .map_err(|error| error.to_string())?;
+        let path = skill.dir.join("SKILL.md");
+        refuse_links(&skill.dir, &path)?;
+        let text = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
         let (_, body) = read_front_matter(&text);
         let resources = resources(&skill.dir);
         let mut out = format!("# Skill: {}\n\n{}", skill.full_name(), expand(skill, body));
@@ -510,6 +549,7 @@ pub fn load(skill: &Skill, file: Option<&str>) -> Result<String, String> {
         return Err(format!("{file} must be a path inside the skill folder"));
     }
     let path = skill.dir.join(relative);
+    refuse_links(&skill.dir, &path).map_err(|error| format!("{file}: {error}"))?;
     let bytes = std::fs::read(&path).map_err(|error| format!("{file}: {error}"))?;
     match String::from_utf8(bytes) {
         Ok(text) => Ok(expand(skill, &text)),
@@ -617,7 +657,8 @@ pub fn split_arguments(arguments: &str) -> Vec<String> {
 }
 
 /// Files in the skill folder other than `SKILL.md`, relative, up to [`RESOURCE_DEPTH`] folders
-/// deep and [`RESOURCES_LISTED`] entries (a last entry says how many more there are). Hidden
+/// deep and [`RESOURCES_LISTED`] entries (a last entry says how many more there are, "or more"
+/// once [`RESOURCES_SCANNED`] entries were seen and the walk stopped). Hidden
 /// entries and symbolic links are left out.
 fn resources(dir: &Path) -> Vec<String> {
     fn walk(dir: &Path, prefix: &str, depth: usize, found: &mut Vec<String>) {
@@ -625,6 +666,9 @@ fn resources(dir: &Path) -> Vec<String> {
             return;
         };
         for entry in entries.flatten() {
+            if found.len() >= RESOURCES_SCANNED {
+                return;
+            }
             let name = entry.file_name().to_string_lossy().into_owned();
             let Ok(kind) = entry.file_type() else {
                 continue;
@@ -645,8 +689,12 @@ fn resources(dir: &Path) -> Vec<String> {
     found.sort();
     if found.len() > RESOURCES_LISTED {
         let more = found.len() - RESOURCES_LISTED;
+        let capped = found.len() >= RESOURCES_SCANNED;
         found.truncate(RESOURCES_LISTED);
-        found.push(format!("... and {more} more"));
+        found.push(format!(
+            "... and {more}{} more",
+            if capped { " or" } else { "" }
+        ));
     }
     found
 }
@@ -899,6 +947,69 @@ description: Second",
         assert!(listed.last().unwrap().starts_with("... and "), "{listed:?}");
     }
 
+    #[test]
+    fn a_description_that_starts_with_a_bracket_is_text_not_a_list() {
+        let root = tempfile::tempdir().unwrap();
+        let wip = skill_text(
+            root.path(),
+            "wip",
+            "---\nname: wip\ndescription: [WIP] foo [bar]\nallowed-tools:\n  - Read\n---\nBody.\n",
+        );
+        assert_eq!(wip.description, "[WIP] foo [bar]");
+    }
+
+    #[test]
+    fn the_same_folder_reached_twice_is_not_a_shadowed_skill() {
+        let root = tempfile::tempdir().unwrap();
+        write_skill(root.path(), "pdf", "name: pdf\ndescription: Mine");
+        let (skills, problems) = discover(&[
+            (root.path().to_path_buf(), "user".into()),
+            (root.path().to_path_buf(), "project".into()),
+        ]);
+        assert_eq!(skills.len(), 1);
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
+    fn a_huge_resource_tree_stops_being_walked_and_says_or_more() {
+        let root = tempfile::tempdir().unwrap();
+        let skill = skill_text(root.path(), "big", "---\ndescription: Big\n---\nBody.\n");
+        for index in 0..(RESOURCES_SCANNED + 40) {
+            std::fs::write(skill.dir.join(format!("r-{index:04}.md")), "r").unwrap();
+        }
+        let listed = resources(&skill.dir);
+        assert_eq!(listed.len(), RESOURCES_LISTED + 1, "{listed:?}");
+        let last = listed.last().unwrap();
+        assert!(
+            last.starts_with("... and ") && last.ends_with(" or more"),
+            "{last}"
+        );
+    }
+
+    /// A link (a junction on Windows) at `link` to the folder `target`; false if the machine
+    /// will not make one.
+    fn link_folder(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            let link: PathBuf = link.components().collect();
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(target)
+                .output()
+                .is_ok_and(|output| output.status.success())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            false
+        }
+    }
+
     fn tool(tool: &str, specifier: Option<&str>) -> AllowedTool {
         AllowedTool {
             tool: tool.into(),
@@ -1022,5 +1133,36 @@ description: Second",
         );
         // `$10` is the eleventh argument, not `$1` and a zero.
         assert_eq!(substitute_arguments("$10", "a b"), "$10\n\nARGUMENTS: a b");
+    }
+
+    #[test]
+    fn a_linked_folder_inside_a_skill_is_not_read() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "private").unwrap();
+        let skill = skill_text(root.path(), "linky", "---\ndescription: Link\n---\nBody.\n");
+        if !link_folder(outside.path(), &skill.dir.join("out")) {
+            return;
+        }
+        let error = load(&skill, Some("out/secret.txt")).unwrap_err();
+        assert!(error.contains("not read"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_file_in_a_skill_is_not_read() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("id_rsa"), "private").unwrap();
+        let skill = skill_text(root.path(), "linky", "---\ndescription: Link\n---\nBody.\n");
+        std::os::unix::fs::symlink(outside.path().join("id_rsa"), skill.dir.join("link")).unwrap();
+        let error = load(&skill, Some("link")).unwrap_err();
+        assert!(error.contains("not read"), "{error}");
+        assert!(!error.contains("private"), "{error}");
+        // A SKILL.md that is a link is refused as well.
+        std::fs::remove_file(skill.dir.join("SKILL.md")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("id_rsa"), skill.dir.join("SKILL.md"))
+            .unwrap();
+        assert!(load(&skill, None).is_err());
     }
 }

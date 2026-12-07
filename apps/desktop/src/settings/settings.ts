@@ -78,6 +78,8 @@ export type AppSettings = {
   houseModelsDismissed: boolean;
   // The first-run tour: how it last ended, null until it has run (tourSteps.ts).
   tour: TourState;
+  // The contextual first-use tips already shown, by id (tips.ts); each shows once.
+  tipsSeen: string[];
   // Keyboard shortcuts the user rebound, by action; the rest use their defaults (shortcuts.ts).
   shortcuts: ShortcutOverrides;
 };
@@ -119,6 +121,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   modelMarks: {},
   houseModelsDismissed: false,
   tour: null,
+  tipsSeen: [],
   shortcuts: {},
 };
 

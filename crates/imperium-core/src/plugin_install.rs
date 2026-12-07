@@ -47,12 +47,14 @@ struct Staged {
     plugin: Plugin,
     hash: String,
     commit: Option<String>,
-    /// `path`, `github` or `url`.
+    /// `path`, `github`, `url` or `git-subdir`.
     source_kind: &'static str,
     /// The folder inside the marketplace, or the git URL.
     source: String,
     /// The branch, tag or commit asked for (git only).
     requested: Option<String>,
+    /// The folder inside the marketplace or inside the plugin's git repository, if not its root.
+    subdir: Option<String>,
     notes: Vec<String>,
 }
 
@@ -100,15 +102,45 @@ fn copy_checked(from: &Path, to: &Path, budget: &mut u64, top: bool) -> Result<(
     Ok(())
 }
 
-/// Clones `url` (at `revision`, or the default branch) into `<staging>/fetched` and copies it
-/// to `out`; refuses a commit other than `pinned`. Returns the commit.
+/// The folder `subdir` of the clone `fetched`: it must exist as a folder, and neither it nor any
+/// part of the way to it may be a link; the folder must resolve to a place inside the clone.
+/// (Git writes a link as a plain file under `core.symlinks=false`, so a clone holds none, but a
+/// path that leaves the clone is refused here whatever the clone holds.)
+fn subdir_of(fetched: &Path, subdir: &str, url: &str) -> Result<PathBuf, String> {
+    // The checks the parser makes, again: this is the last stop before files are read.
+    let subdir = imperium_extensions::marketplace::check_subdir(subdir)?;
+    let dir = inside(fetched, &subdir)?;
+    let meta =
+        std::fs::symlink_metadata(&dir).map_err(|_| format!("{url} has no folder {subdir}"))?;
+    if plugin_records::is_link(&meta) || !meta.is_dir() {
+        return Err(format!("{url} has no folder {subdir}"));
+    }
+    let real = dir
+        .canonicalize()
+        .map_err(|error| format!("{}: {error}", dir.display()))?;
+    let base = fetched
+        .canonicalize()
+        .map_err(|error| format!("{}: {error}", fetched.display()))?;
+    if !real.starts_with(&base) || real == base {
+        return Err(format!("the folder {subdir} leaves the clone of {url}"));
+    }
+    Ok(dir)
+}
+
+/// Clones `url` (at `revision`, or the default branch) into `<staging>/fetched` and copies it,
+/// or only its folder `subdir`, to `out`; refuses a commit other than `pinned`. Returns the commit.
 async fn fetch_git(
     url: &str,
     revision: Option<&str>,
     pinned: Option<&str>,
+    subdir: Option<&str>,
     staging: &Path,
     out: &Path,
 ) -> Result<String, String> {
+    // Refuse a bad folder before anything is cloned.
+    if let Some(subdir) = subdir {
+        imperium_extensions::marketplace::check_subdir(subdir)?;
+    }
     let fetched = staging.join("fetched");
     let commit = extension_install::git_fetch(url, revision, &fetched).await?;
     if let Some(pinned) = pinned
@@ -118,8 +150,12 @@ async fn fetch_git(
             "{url} is at {commit}, not the commit {pinned} the marketplace pins"
         ));
     }
+    let from = match subdir {
+        Some(subdir) => subdir_of(&fetched, subdir, url)?,
+        None => fetched.clone(),
+    };
     let mut budget = MAX_BYTES;
-    copy_checked(&fetched, out, &mut budget, true)?;
+    copy_checked(&from, out, &mut budget, true)?;
     Ok(commit)
 }
 
@@ -135,7 +171,7 @@ async fn stage(
     let located = marketplaces::locate(state, market_name, plugin_name).await?;
     let out = staging.join("out");
     let entry_source = located.entry.source.clone();
-    let (source_kind, source, commit, requested) = match &entry_source {
+    let (source_kind, source, commit, requested, subdir) = match &entry_source {
         PluginSource::Path(rel) => {
             if revision.is_some() {
                 return Err(
@@ -155,7 +191,8 @@ async fn stage(
             let mut budget = MAX_BYTES;
             copy_checked(&dir, &out, &mut budget, true)?;
             drop(guard);
-            ("path", rel.clone(), located.commit.clone(), None)
+            let subdir = (!rel.is_empty()).then(|| rel.clone());
+            ("path", rel.clone(), located.commit.clone(), None, subdir)
         }
         PluginSource::Github { .. } | PluginSource::Url { .. } => {
             drop(guard);
@@ -168,13 +205,42 @@ async fn stage(
                 .or(entry_source.sha())
                 .or(entry_source.git_ref())
                 .map(str::to_string);
-            let commit = fetch_git(&url, requested.as_deref(), pinned, staging, &out).await?;
+            let commit = fetch_git(&url, requested.as_deref(), pinned, None, staging, &out).await?;
             let kind = if matches!(entry_source, PluginSource::Github { .. }) {
                 "github"
             } else {
                 "url"
             };
-            (kind, url, Some(commit), requested)
+            (kind, url, Some(commit), requested, None)
+        }
+        PluginSource::GitSubdir { path, .. } => {
+            drop(guard);
+            let url = entry_source
+                .clone_url()
+                .ok_or("the plugin has no git source")?;
+            // The same pinning as a whole repository: the marketplace's `sha` holds whatever
+            // `revision` is asked for, and a commit other than it is refused.
+            let pinned = entry_source.sha();
+            let requested = revision
+                .or(entry_source.sha())
+                .or(entry_source.git_ref())
+                .map(str::to_string);
+            let commit = fetch_git(
+                &url,
+                requested.as_deref(),
+                pinned,
+                Some(path),
+                staging,
+                &out,
+            )
+            .await?;
+            (
+                "git-subdir",
+                url,
+                Some(commit),
+                requested,
+                Some(path.clone()),
+            )
         }
         PluginSource::Unsupported(kind) => {
             return Err(format!("a {kind} plugin source is not supported"));
@@ -220,6 +286,7 @@ async fn stage(
         source_kind,
         source,
         requested,
+        subdir,
         notes: problems,
     })
 }
@@ -356,7 +423,8 @@ fn preview(state: &DaemonState, staged: &Staged, installed_at: &Path) -> PluginP
         marketplace_source: staged.located.source.clone(),
         marketplace_commit: staged.located.commit.clone(),
         source_kind: staged.source_kind.to_string(),
-        source: staged.source.clone(),
+        // A folder of a repository is shown with the repository, so the trust view names both.
+        source: record_source(staged),
         commit: staged.commit.clone(),
         description: plugin.description.clone(),
         version: plugin.version.clone(),
@@ -778,6 +846,19 @@ fn claim(dest: &Path) -> Result<(), String> {
     })
 }
 
+/// The source a record keeps and an update compares: the folder of a marketplace, the git URL, or
+/// for a `git-subdir` source the URL with its folder, so a changed folder is a changed source.
+fn record_source(staged: &Staged) -> String {
+    source_text(staged.source_kind, &staged.source, staged.subdir.as_deref())
+}
+
+fn source_text(kind: &str, source: &str, subdir: Option<&str>) -> String {
+    match (kind, subdir) {
+        ("git-subdir", Some(folder)) => format!("{source} ({folder})"),
+        _ => source.to_string(),
+    }
+}
+
 /// What `.imperium-source.json` records for a staged plugin.
 fn install_source(staged: &Staged) -> InstallSource {
     InstallSource {
@@ -794,8 +875,7 @@ fn install_source(staged: &Staged) -> InstallSource {
         },
         revision: staged.commit.clone(),
         requested: staged.requested.clone(),
-        subdir: (staged.source_kind == "path" && !staged.source.is_empty())
-            .then(|| staged.source.clone()),
+        subdir: staged.subdir.clone(),
         installed_at_unix_ms: unix_ms(),
         session_id: None,
     }
@@ -870,7 +950,7 @@ fn place(
                 name: name.clone(),
                 origin,
                 id: Some(id.clone()),
-                source: Some(staged.source.clone()),
+                source: Some(record_source(staged)),
                 commit: staged.commit.clone(),
                 hash: staged.hash.clone(),
                 runs: plugins::runs(&staged.plugin).digest(),
@@ -1486,10 +1566,10 @@ pub(crate) async fn update(
             staged.plugin.name, record.name
         ));
     }
-    if record.source.as_deref() != Some(staged.source.as_str()) {
+    if record.source.as_deref() != Some(record_source(&staged).as_str()) {
         return Err(format!(
             "the marketplace now lists {} as {}'s source (installed from {}): it is not updated; uninstall and install it again",
-            staged.source,
+            record_source(&staged),
             record.name,
             record.source.as_deref().unwrap_or("an unknown source")
         ));
@@ -1518,7 +1598,7 @@ pub(crate) async fn update(
         name: record.name.clone(),
         origin: Origin::Marketplace,
         id: Some(id),
-        source: Some(staged.source.clone()),
+        source: Some(record_source(&staged)),
         commit: staged.commit.clone(),
         hash: staged.hash.clone(),
         runs: plugins::runs(&staged.plugin).digest(),
@@ -2041,22 +2121,29 @@ mod tests {
         };
         let staging = tempfile::tempdir().unwrap();
         let out = staging.path().join("out");
-        let commit = fetch_git(&url, None, None, staging.path(), &out)
+        let commit = fetch_git(&url, None, None, None, staging.path(), &out)
             .await
             .unwrap();
         assert_eq!(commit.len(), 40);
         assert!(out.join("skills/s/SKILL.md").is_file() && !out.join(".git").exists());
         let other = tempfile::tempdir().unwrap();
         let wrong = other.path().join("out");
-        let error = fetch_git(&url, None, Some("0000000"), other.path(), &wrong)
+        let error = fetch_git(&url, None, Some("0000000"), None, other.path(), &wrong)
             .await
             .unwrap_err();
         assert!(error.contains("pins"), "{error}");
         let again = tempfile::tempdir().unwrap();
         let right = again.path().join("out");
-        let pinned = fetch_git(&url, Some(&commit), Some(&commit), again.path(), &right)
-            .await
-            .unwrap();
+        let pinned = fetch_git(
+            &url,
+            Some(&commit),
+            Some(&commit),
+            None,
+            again.path(),
+            &right,
+        )
+        .await
+        .unwrap();
         assert_eq!(pinned, commit);
         // A pin of the same commit, abbreviated, passes; once the default branch has moved on, a
         // fetch of it is refused against the old pin.
@@ -2065,6 +2152,7 @@ mod tests {
             &url,
             Some(&commit),
             Some(&commit[..10]),
+            None,
             abbreviated.path(),
             &abbreviated.path().join("out"),
         )
@@ -2078,12 +2166,246 @@ mod tests {
             &url,
             None,
             Some(&commit),
+            None,
             newest.path(),
             &newest.path().join("out"),
         )
         .await
         .unwrap_err();
         assert!(error.contains("pins"), "{error}");
+    }
+
+    /// A bare repository `mono.git` under `parent`, as a `file://` URL, whose one commit holds the
+    /// plugin folder `plugins/p`, a sibling folder, a top-level file and a file named `afile`.
+    /// Returns the working repository (to add commits to; push them with `publish`) and the URL.
+    fn mono_repo(parent: &Path) -> (PathBuf, String) {
+        let work = parent.join("work");
+        write(
+            &work.join("plugins/p/.claude-plugin/plugin.json"),
+            r#"{"name": "p"}"#,
+        );
+        write(
+            &work.join("plugins/p/skills/s/SKILL.md"),
+            "---\nname: s\n---\n",
+        );
+        write(&work.join("plugins/other/secret.txt"), "not part of p");
+        write(&work.join("top.txt"), "top");
+        write(&work.join("afile"), "a file, not a folder");
+        git(&work, &["init", "-q", "-b", "main"]);
+        git(&work, &["add", "-A"]);
+        git(&work, &["commit", "-q", "-m", "first"]);
+        let bare = parent.join("mono.git");
+        git(
+            parent,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                &work.display().to_string(),
+                &bare.display().to_string(),
+            ],
+        );
+        let text = bare.display().to_string().replace('\\', "/");
+        let url = if text.starts_with('/') {
+            format!("file://{text}")
+        } else {
+            format!("file:///{text}")
+        };
+        (work, url)
+    }
+
+    /// Pushes the working repository's `main` to the bare one.
+    fn publish(work: &Path, parent: &Path) {
+        git(
+            work,
+            &[
+                "push",
+                "-q",
+                &parent.join("mono.git").display().to_string(),
+                "main",
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn a_git_subdir_source_copies_only_its_folder_and_honours_the_pin() {
+        let parent = tempfile::tempdir().unwrap();
+        let (work, url) = mono_repo(parent.path());
+        let staging = tempfile::tempdir().unwrap();
+        let out = staging.path().join("out");
+        let commit = fetch_git(&url, None, None, Some("plugins/p"), staging.path(), &out)
+            .await
+            .unwrap();
+        assert_eq!(commit.len(), 40);
+        // The folder is the plugin's root: its manifest and skill, and nothing of the rest.
+        assert!(out.join(".claude-plugin/plugin.json").is_file());
+        assert!(out.join("skills/s/SKILL.md").is_file());
+        for left_out in ["top.txt", "secret.txt", "plugins", "other", ".git"] {
+            assert!(!out.join(left_out).exists(), "{left_out}");
+        }
+        // It is a plugin, as a copy of the folder.
+        let (found, _) = plugins::discover(
+            std::slice::from_ref(&out),
+            Duration::from_secs(60),
+            std::slice::from_ref(&out),
+        );
+        assert_eq!(found.first().map(|plugin| plugin.name.as_str()), Some("p"));
+
+        // A pin of another commit is refused, whatever the folder holds.
+        let other = tempfile::tempdir().unwrap();
+        let error = fetch_git(
+            &url,
+            None,
+            Some("0000000"),
+            Some("plugins/p"),
+            other.path(),
+            &other.path().join("out"),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("pins"), "{error}");
+        // The pinned commit, asked for by its hash, installs the same folder.
+        let again = tempfile::tempdir().unwrap();
+        let right = again.path().join("out");
+        let pinned = fetch_git(
+            &url,
+            Some(&commit),
+            Some(&commit),
+            Some("plugins/p"),
+            again.path(),
+            &right,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pinned, commit);
+        assert!(right.join("skills/s/SKILL.md").is_file());
+        // Once the branch has moved on, the old pin refuses a fetch of its newest commit.
+        write(&work.join("plugins/p/skills/s/more.md"), "more");
+        git(&work, &["add", "-A"]);
+        git(&work, &["commit", "-q", "-m", "second"]);
+        publish(&work, parent.path());
+        let newest = tempfile::tempdir().unwrap();
+        let error = fetch_git(
+            &url,
+            None,
+            Some(&commit),
+            Some("plugins/p"),
+            newest.path(),
+            &newest.path().join("out"),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("pins"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_git_subdir_source_that_is_missing_or_not_a_folder_is_refused() {
+        let parent = tempfile::tempdir().unwrap();
+        let (_work, url) = mono_repo(parent.path());
+        for (bad, reason) in [
+            ("plugins/missing", "has no folder"),
+            ("afile", "has no folder"),
+            ("../work", "leaves the repository"),
+            ("plugins/../../work", "leaves the repository"),
+        ] {
+            let staging = tempfile::tempdir().unwrap();
+            let out = staging.path().join("out");
+            let error = fetch_git(&url, None, None, Some(bad), staging.path(), &out)
+                .await
+                .unwrap_err();
+            assert!(error.contains(reason), "{bad}: {error}");
+            assert!(!out.exists(), "{bad}: nothing is copied");
+        }
+    }
+
+    #[test]
+    fn a_folder_that_leaves_the_clone_is_refused() {
+        let base = tempfile::tempdir().unwrap();
+        let clone = base.path().join("clone");
+        write(&clone.join("plugins/p/x.txt"), "x");
+        write(&clone.join("afile"), "a file");
+        write(&base.path().join("outside/y.txt"), "y");
+        assert!(subdir_of(&clone, "plugins/p", "u").is_ok());
+        assert!(subdir_of(&clone, "./plugins/p/", "u").is_ok());
+        for bad in [
+            "..",
+            "../outside",
+            "plugins/../../outside",
+            "/etc",
+            "\\x",
+            "C:\\x",
+            "",
+            ".",
+            ".git",
+            "plugins/.GIT",
+            "plugins/p.",
+            "a:b",
+        ] {
+            assert!(subdir_of(&clone, bad, "u").is_err(), "{bad:?}");
+        }
+        let error = subdir_of(&clone, "plugins/none", "u").unwrap_err();
+        assert!(error.contains("has no folder"), "{error}");
+        let error = subdir_of(&clone, "afile", "u").unwrap_err();
+        assert!(error.contains("has no folder"), "{error}");
+    }
+
+    #[test]
+    fn a_changed_git_subdir_folder_is_a_changed_source() {
+        let url = "https://x.test/r.git";
+        let a = source_text("git-subdir", url, Some("plugins/a"));
+        let b = source_text("git-subdir", url, Some("plugins/b"));
+        assert_ne!(a, b);
+        assert_eq!(a, "https://x.test/r.git (plugins/a)");
+        // Other kinds record the source as before.
+        assert_eq!(source_text("url", url, None), url);
+        assert_eq!(source_text("path", "tools/x", Some("tools/x")), "tools/x");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_reached_through_a_junction_is_refused() {
+        let base = tempfile::tempdir().unwrap();
+        let clone = base.path().join("clone");
+        write(&clone.join("plugins/p/x.txt"), "x");
+        write(&base.path().join("outside/y.txt"), "y");
+        let made = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(clone.join("escape"))
+            .arg(base.path().join("outside"))
+            .output();
+        if !made.is_ok_and(|output| output.status.success()) {
+            return;
+        }
+        for bad in ["escape", "escape/y.txt"] {
+            assert!(subdir_of(&clone, bad, "u").is_err(), "{bad}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_reached_through_a_link_is_refused() {
+        let base = tempfile::tempdir().unwrap();
+        let clone = base.path().join("clone");
+        write(&clone.join("plugins/p/x.txt"), "x");
+        write(&base.path().join("outside/y.txt"), "y");
+        std::os::unix::fs::symlink(base.path().join("outside"), clone.join("escape")).unwrap();
+        std::os::unix::fs::symlink("p", clone.join("plugins/alias")).unwrap();
+        // A link out of the clone, one inside it, and a path that goes through the first.
+        for bad in [
+            "escape",
+            "escape/y.txt",
+            "plugins/alias",
+            "plugins/alias/x.txt",
+        ] {
+            assert!(subdir_of(&clone, bad, "u").is_err(), "{bad}");
+        }
+        // A link inside the folder itself is refused by the copy.
+        std::os::unix::fs::symlink(base.path().join("outside"), clone.join("plugins/p/link"))
+            .unwrap();
+        let from = subdir_of(&clone, "plugins/p", "u").unwrap();
+        let mut budget = MAX_BYTES;
+        let error = copy_checked(&from, &base.path().join("out"), &mut budget, true).unwrap_err();
+        assert!(error.contains("is a link"), "{error}");
     }
 
     /// Inspects and installs `id`, returning the install folder.

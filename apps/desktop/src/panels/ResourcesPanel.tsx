@@ -5,7 +5,7 @@
 import { Cpu, Globe, Gpu, MemoryStick, PowerOff, Server } from "lucide-react";
 import { useEffect, useState, type ComponentType, type ReactNode } from "react";
 import type { ResourceSnapshot } from "@imperium/protocol";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { Badge } from "../components/Badge";
 import { EmptyState } from "../components/EmptyState";
 import { IconButton } from "../components/IconButton";

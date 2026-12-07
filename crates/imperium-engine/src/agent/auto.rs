@@ -515,6 +515,7 @@ impl Agent {
             tags: &tags,
             session: Some(&self.shared.session_id),
             needs_tools: false,
+            deadline_s: None,
         };
         let confined = crate::model::effective_location(&self.shared.routing, request);
         let local_only = confined == Some(Location::Local);
@@ -549,6 +550,14 @@ impl Agent {
                 .model
             }
         };
+        // The call's text and the user's recent messages come from a conversation holding
+        // labelled (secret) data: never to a hosted classifier.
+        if self.labelled != 0 && !model.local {
+            return Err(format!(
+                "this conversation holds labelled (secret) data and {} is hosted, so the call was not sent to it",
+                model.spec
+            ));
+        }
         if local_only && !model.local {
             return Err(format!(
                 "this session stays on this machine and {} is hosted, so the call was not sent \

@@ -27,7 +27,7 @@ pub use local::{
     holder_session,
 };
 pub use permissions::{
-    PathGrant, PathMode, PermissionMode, PermissionRule, RuleAction, UnknownMode,
+    PathGrant, PathMode, PermissionMode, PermissionRule, RuleAction, SubagentPush, UnknownMode,
 };
 pub use pricing::Pricing;
 pub use tools::{

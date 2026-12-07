@@ -395,9 +395,14 @@ impl DaemonState {
                 .session(&branch.session_id)
                 .ok_or_else(|| "a branch stopped before it could start".to_string())
                 .and_then(|session| {
-                    session
-                        .send(params.message.clone())
-                        .map_err(|error| error.to_string())
+                    let message = params.message.clone();
+                    // Expanded only when the user typed it, as for `session.send`.
+                    let queued = if params.typed {
+                        session.send_typed(message)
+                    } else {
+                        session.send(message)
+                    };
+                    queued.map_err(|error| error.to_string())
                 });
             if let Err(error) = sent {
                 self.drop_branches(&branches);

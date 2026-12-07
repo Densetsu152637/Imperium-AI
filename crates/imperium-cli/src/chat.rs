@@ -540,6 +540,8 @@ impl Chat {
                         message,
                         models,
                         worktree: None,
+                        // The user typed it at the prompt.
+                        typed: true,
                     })
                     .await;
                 match result {
@@ -790,7 +792,11 @@ impl Chat {
                     println!("\n» {}", text.lines().next().unwrap_or_default());
                 }
             }
-            SessionEvent::TurnStarted { .. } | SessionEvent::ModelCallCompleted { .. } => {}
+            SessionEvent::TurnStarted { .. }
+            | SessionEvent::ModelCallCompleted { .. }
+            | SessionEvent::HarnessCallStarted { .. }
+            | SessionEvent::HarnessCallCompleted { .. }
+            | SessionEvent::ConversationLabelled { .. } => {}
             SessionEvent::ContextBreakdown {
                 model,
                 context_window,

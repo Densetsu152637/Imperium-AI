@@ -565,6 +565,12 @@ impl Session {
         self.workspace.processes().stop_all();
     }
 
+    /// Like [`Session::stop_processes`], with the kills finished when it returns (before the
+    /// session's scratch folder is deleted).
+    pub fn stop_processes_now(&self) {
+        self.workspace.processes().stop_all_now();
+    }
+
     /// How the session's calls are approved beside the rules.
     pub fn permission_mode(&self) -> PermissionMode {
         self.workspace.permissions().mode()
@@ -977,6 +983,10 @@ pub(crate) struct Shared {
     /// Image descriptions by describing model and file hash, so a file attached again (or to
     /// another message) is not described again.
     pub descriptions: Mutex<std::collections::HashMap<String, String>>,
+    /// Labels (Ratio's label bits) an agent was given while it ran, by agent id: a message
+    /// steered or queued to a subagent from a labelled conversation labels it. Each agent takes
+    /// in its own at its next safe point.
+    pub labels: Mutex<std::collections::HashMap<String, u32>>,
     /// Whether a person reads the session's turns; see [`SessionConfig::attended`].
     pub attended: bool,
     /// What the user allowed for the rest of the session, for every agent, keyed by
@@ -1248,6 +1258,7 @@ async fn run(
         auto_guard: Mutex::default(),
         user_requests: Mutex::default(),
         descriptions: Mutex::new(std::collections::HashMap::new()),
+        labels: Mutex::default(),
         attended: config.attended,
         // A pre-approved `run_command` is honoured through `pre_approved` (never for a floored
         // call); it is not a session allowance, which covers one exact command line only.
@@ -1337,6 +1348,9 @@ async fn run(
         shared
             .emitter
             .with_history(|history| root.rebuild_loaded(history, root.messages()));
+        shared
+            .emitter
+            .with_history(|history| root.restore_labels(history));
         // A switch the restart came between and no turn followed is fitted by the next turn.
         if shared.emitter.switched_since_last_turn() {
             root.mark_unfitted();
@@ -2114,6 +2128,28 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
+    /// The labels agent `id` was given while it ran (see [`Shared::labels`]).
+    pub(crate) fn labels_of(&self, id: &str) -> u32 {
+        lock(&self.labels).get(id).copied().unwrap_or(0)
+    }
+
+    /// Labels agent `id`: what it reads next came from a labelled conversation. Journalled, so
+    /// the agent stays labelled after a restart.
+    pub(crate) fn label_agent(&self, id: &str, bits: u32) {
+        if bits == 0 {
+            return;
+        }
+        *lock(&self.labels).entry(id.to_string()).or_default() |= bits;
+        self.emitter.emit(
+            id,
+            SessionEvent::ConversationLabelled {
+                conversation: crate::ratio::MAIN_CONVERSATION as u64,
+                message: 0,
+                labels: bits,
+            },
+        );
+    }
+
     /// Runs the hooks for `event`; blocking events return the hooks' verdict.
     pub(crate) async fn hook(
         &self,
