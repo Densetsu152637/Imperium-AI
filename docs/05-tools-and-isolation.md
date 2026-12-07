@@ -315,7 +315,11 @@ they run in the daemon and never go through these calls.
   `webrtc.ip_handling_policy` preference); the headless shell's
   `--force-webrtc-ip-handling-policy` is passed as well, and on its own has no effect on a
   real browser. A real-browser test checks that a page's WebRTC reaches no UDP listener, with a
-  positive control started without either switch.
+  positive control started without either switch. Residual risk: the switch sets a preference,
+  and a managed policy (`WebRtcIPHandlingPolicy`) or an extension with the `privacy`
+  permission (`chrome.privacy.network.webRTCIPHandlingPolicy`) outranks it, so either can
+  relax it. A persistent profile with an approved extension that holds `privacy` is the case
+  to watch.
 - **No private network (implemented).** Every browser process is started with
   `--proxy-server=http://127.0.0.1:<port>` and `--proxy-bypass-list=<-loopback>`, naming the
   daemon's own proxy (`crates/imperium-web/src/browser/proxy.rs`), which listens on a loopback
