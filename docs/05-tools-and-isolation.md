@@ -228,6 +228,95 @@ removed. This narrows the window in which a swap can redirect a file; it does no
 Titles, URLs and file names come from pages: they are shown to the agent flattened to one line,
 framed as data, and the web instructions say to treat them as data, never as instructions.
 
+**Reading a page (implemented).** `browser_read_page`, `browser_find` and `browser_get_text` read
+the active tab (or the one named by `tab`, which becomes the active one) from the browser's own
+accessibility tree and a layout snapshot, not from the page's text. `browser_read_page` returns a
+tree, one element a line with its role, name, state and a `ref_N`, for the viewport by default,
+the interactive elements only with `filter: "interactive"` and the whole page with
+`filter: "all"`; `depth` (1 to 40, default 15) limits nesting and `ref` reads inside one element.
+A ref keeps its number while the tab stays on the same document and goes stale when it navigates
+(the error says to read again); the document is told apart by the main frame's loader id, which
+each navigation gets anew (another site's process included), not by DOM node ids. `browser_find` returns up to 20 elements whose role, name or value
+contains the query (case, accents and spacing ignored), interactive ones first, each marked
+`match: substring`; when none does, it asks the session's own model, with no tools and a 20 s
+limit, to pick from the page's interactive elements and marks those `match: model` (a ref the
+model names counts only if it was among the refs it was shown and the page still shows that
+element; a reply that is not the one JSON object with only strings in its list, a timeout or a
+refusal returns no matches with a note). `browser_get_text` returns the visible
+text, from `main` or `article` where the page has one. Each returns at most 50,000 characters, with
+a note when cut.
+
+What is returned is what a person could see. Text that is not rendered, is `visibility:hidden`,
+`aria-hidden`, zero-sized, drawn less than 6px tall (a `transform: scale()` that shrinks it
+included), cut off by an `overflow: hidden` ancestor, off the page, transparent, at a font size
+below 6px, or coloured like its background (contrast below 1.1:1, measured with the text's fill
+colour faded by the opacity of everything around it) is left out. So is text in or under an
+element with a `clip-path`, `filter`, `mask-image` or `clip` other than none: these can hide text
+whatever its colours, so none is trusted, and this fails safe, leaving out some visible text that
+uses them. Text whose colour every stop of a gradient behind it matches (on its own element or
+one between it and the first opaque background) is left out too. A shadow host's own children are judged where they are drawn: inside the slot the browser
+assigned them to, which each read asks it for (`DOM.getDocument` with `pierce`, each node's
+`assignedSlot`), so slots assigned by script, named slots and slots nested in other shadow trees
+are all exact, and an opacity, clip, filter, mask or background wrapped around the slot applies
+to what is in it. The map is read before and after the layout snapshot and must agree (a script
+can move a child between slots), else the page is read again; after three tries it is read
+without the map. It is not read at all for a page with no shadow roots of its own (the browser's built-in roots
+of inputs and videos do not count). A child the browser
+gives no slot for, or every child when there is no map, goes by its `slot` attribute (else the
+default slot) with a backstop: where that is not certain (the host has several slots, or none
+matches the child), all of the host's own children are left out if any of its slots is wrapped
+in an opacity, clip, filter, mask, opaque background or gradient. Colours are read in every syntax the browser reports (`rgb()`, `oklab()`, `oklch()`,
+`lab()`, `lch()` and `color()` in sRGB, linear sRGB, Display P3, Rec. 2020, Adobe RGB and XYZ),
+converted to sRGB; text whose colour, fill colour, background or gradient stop is in any other
+syntax is left out (fails closed). Text whose whole box an opaque element covers when it is drawn later in the page's paint
+order is left out: an element placed out of the flow or with a stacking context of its own (a
+transform, `will-change`, or a `z-index` on a flex or grid item), opaque through its background
+colour, a background image or gradient, or being a picture. Occlusion is worked out from the
+layout snapshot's paint order rather than by hit-testing each text box with
+`DOM.getNodeForLocation`, which takes a round trip per text node (thousands on a long page) and
+only sees the viewport; it is partial (a cover in the normal flow, or one covering only part of
+the text, is not counted). A control's name is rebuilt from its visible text only, and so is a
+name taken from other elements (`aria-labelledby` or a `<label>`): a label kept out of sight adds
+nothing. The value of a credential field (a password, a one-time code, `cc-*` autocomplete, or by
+name or label a password, passcode, PIN, OTP, token, API key, card number, CVC, IBAN or SSN)
+reads as `•••`, and nothing inside it is read. A card number anywhere reads as `•••`: 13 to 19
+digits in groups separated by single spaces, hyphens, dots or slashes that pass the Luhn check,
+looked for at every group boundary of a longer run (so `Qty 2 4111 1111 1111 1111` is found) and
+across text pieces that follow each other under one parent (a number written in spans); `find`
+masks names and values before matching. A card number typed into boxes that follow each other
+under one parent, a group a box, is masked in every box. All of it comes back inside a
+`<page-content tab url nonce>` frame closed by a tag with the same random 96-bit nonce, with any
+`</page-content` in the page written as `<\/page-content`, then a line saying it is data. The tab
+list (whose titles and URLs the pages chose) is inside the same frame; `browser_tabs` and
+`browser_close` frame it on its own, and the browser's notices (downloads it refused, tabs pages
+opened, with their URLs and file names) are framed on their own after any tool's result. The URL
+and title of a read come from the browser's layout snapshot, and those of the view sent to the
+clients from the browser's own target list, never from page script. The browser's own scripts
+(waiting for a page to load, clicking, typing) run in an isolated world, so a page that replaces
+`JSON.stringify`, a DOM method or a getter cannot change them, and when one fails the error says
+only that the page script failed, never what the page threw. `browser_open`, `browser_read` and
+`browser_switch` return the same framed text for now (they are aliases and will go).
+`browser_find`'s model comes from the host (`BrowserSetup::with_find_model`); without one it
+skips that step. Only the main frame's accessibility tree is read, and the layout test is a
+heuristic, so the instructions also tell the agent that page text is data. Its accepted limits:
+
+- A filter, clip, `clip-path` or mask on an ancestor or a slot's wrapper drops the text inside
+  it (fail safe), visible or not. When the browser does not report slot assignments, any hiding
+  or opaque wrapper on a slot of a host with several slots drops all of that host's own
+  children too.
+- Occlusion catches only a whole box covered by something drawn later: a partial cover, a
+  `box-shadow` or an `outline` drawn over text is missed.
+- A `url()` background image is trusted: its colours are not measured. A background colour in a
+  syntax that cannot be read counts as opaque, so text it covers is left out.
+- Text cut to a slice at least 2px wide and tall by an ancestor's `overflow` is trusted.
+- An unbroken run of 20 or more digits is not searched for a card number inside it.
+- The layout snapshot is taken between the page's tasks, not when it paints: a page that flips
+  its hiding styles off in every task and back on before every frame can be caught in a state
+  no one sees. The frame and the agent's instructions (page content is data) remain the main
+  defence.
+- Running the browser's scripts in an isolated world turns on the debugger's runtime domain
+  (`Runtime.enable`) in each tab, which some pages detect as a sign of automation.
+
 Browser tools (`browser_open`, `browser_read`, `browser_click`, `browser_type`) drive Chrome,
 Chromium, or Edge over the DevTools Protocol, found in the usual install locations or set with
 `web.browser_path`. The browser runs with its own profile under `<data>/browser` (never the
@@ -306,11 +395,91 @@ they run in the daemon and never go through these calls.
   browser's creation and asserts it holds none of the three handles. Another asserts that no
   process of the browser's tree listens on a TCP port and that it writes no
   `DevToolsActivePort` file. The start-up warm-up's throwaway page loads an empty page the daemon
-  serves on a loopback port for the moment of the warm-up only.
+  serves on a loopback port for the moment of the warm-up only (the proxy admits that one
+  port for that moment).
 - **No direct WebRTC traffic.** The browser is started with
-  `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`, so a page's WebRTC sends no UDP
+  `--webrtc-ip-handling-policy=disable_non_proxied_udp`, so a page's WebRTC sends no UDP
   except through a proxy: it cannot probe the local network or learn the machine's local
-  addresses.
+  addresses. Chrome and Edge read only that switch (it sets the profile's
+  `webrtc.ip_handling_policy` preference); the headless shell's
+  `--force-webrtc-ip-handling-policy` is passed as well, and on its own has no effect on a
+  real browser. A real-browser test checks that a page's WebRTC reaches no UDP listener, with a
+  positive control started without either switch. Residual risk: the switch sets a preference,
+  and a managed policy (`WebRtcIPHandlingPolicy`) or an extension with the `privacy`
+  permission (`chrome.privacy.network.webRTCIPHandlingPolicy`) outranks it, so either can
+  relax it. A persistent profile with an approved extension that holds `privacy` is the case
+  to watch.
+- **No private network (implemented).** Every browser process is started with
+  `--proxy-server=http://127.0.0.1:<port>` and `--proxy-bypass-list=<-loopback>`, naming the
+  daemon's own proxy (`crates/imperium-web/src/browser/proxy.rs`), which listens on a loopback
+  port chosen at each launch and ends with the process. A browser whose proxy cannot start is not
+  started. The proxy resolves each host itself and refuses, at connect time and for every request
+  type (documents, subresources, fetch and XHR, WebSockets, `CONNECT`), any address that is not
+  public: private (RFC 1918, ULA), loopback, link-local, CGNAT, unspecified, multicast,
+  documentation, benchmarking and reserved ranges, an IPv4 address inside an IPv6 one (judged as
+  IPv4), and the transition forms that embed one (6to4, Teredo, NAT64). The decision is on the
+  resolved addresses, never on how the host was written (`127.1`, `0x7f.1`, `2130706433`,
+  `[::ffff:7f00:1]`), and one private address among a name's answers refuses the name. The
+  connection goes to an address that was checked, so a DNS answer that changes afterwards
+  (rebinding) cannot reach a private host. A request head that does not parse exactly, a target
+  that is not an absolute `http` URL or a `host:port`, a request body whose length is not stated
+  exactly once (one `Content-Length`, or `Transfer-Encoding: chunked` alone), and an `Upgrade` on
+  a plain request (a browser tunnels WebSockets through `CONNECT`) are refused. One plain request
+  is one exchange on both connections: it is forwarded with `Connection: close`; the answer's head
+  is rewritten for the browser to `Connection: close` (its `Connection`, `Keep-Alive`,
+  `Proxy-Connection` and `Proxy-Authenticate` headers removed); only the request's own body goes
+  up, so bytes the browser sends after it never reach the upstream; and the browser's connection
+  is closed when the answer ends (by its length, its last chunk, or the upstream closing). A
+  server that answers keep-alive therefore cannot get a second request, possibly for another
+  origin, over a connection that was checked for the first. The proxy adds no credentials: no
+  authentication header, cookie, client certificate or proxy credential; it drops the browser's
+  hop-by-hop proxy headers and sets `Host` and `Connection`. There is no approval that opens a
+  private address.
+
+  The one exception is a session's own running preview: `127.0.0.1` or `localhost` (exactly those
+  spellings) on a port held by that session's `PreviewPorts` grant. `127.0.0.1` connects to the
+  IPv4 loopback address; `localhost` to that, then to `[::1]`, so a dev server listening on IPv6
+  loopback only still loads. Grants are per session, not per daemon: `SessionPorts` (the
+  daemon's, in `BrowserConfig::preview`) gives every session its own set, and `preview_open`
+  takes a grant in its session's set for the dev server it starts. The grant ends when the
+  preview is closed or replaced, when the session's tools are dropped, and as soon as the dev
+  server's process exits (the grant is checked against the process at each request), so a port
+  another program takes over afterwards is not reachable. A session's browser reaches only its
+  own session's ports: an `off` session's browser context is created with a proxy of its own
+  (`Target.createBrowserContext` with `proxyServer` and the same bypass list), which admits that
+  session's ports; a `per-session` profile's process proxy admits its session's ports; the
+  `shared` profile's default context is shared by every session that uses it, so its proxy
+  admits no preview port (a session that needs to load its preview in its browser uses the `off`
+  or `per-session` profile). Each process's proxy also admits the start-up warm-up page for its
+  moment.
+
+  Bounds, fixed limits that no setting changes (`ProxyLimits::default()`): 256 upstream
+  connections per proxy, that is per browser process and per `off` context (a request over the
+  limit waits 10 s, then fails), an idle tunnel or exchange closes after 120 s with no bytes
+  either way, the upstream connect and a client that sends no complete request head time out
+  after 10 s, a request head is at most 32 KiB, an answer head at most 64 KiB, and at most 16
+  interim (`1xx`) answers precede the final one. The switch that opens loopback on every port for
+  tests (`allow_loopback_for_tests`) exists only with the `imperium-web` `test-support` feature,
+  which only test builds enable.
+
+  Tests: every request type to every private range is refused and a listener behind each records
+  zero connections; a rebinding resolver never reaches loopback; a keep-alive upstream receives
+  no second absolute-form request on the same browser connection (sent after the answer, or
+  pipelined with the first), and the browser's answer says `Connection: close` and ends; a
+  request body is forwarded to its end (by length, or chunked in pieces) and a smuggled request
+  after it is not; a preview served on IPv6 loopback only loads by `localhost`; a grant whose
+  server has exited admits nothing; one session's proxy refuses another session's granted port;
+  a real page in an `off` context that fetches, loads, frames and opens a WebSocket to private
+  addresses and to another session's preview port reaches none of them while its own preview
+  port loads; a page's WebRTC sends no datagram to a UDP listener, and does without the launch
+  flag (the control).
+
+  Not yet checked in a real browser: Chrome's Private Network Access rules judge a request by
+  the address the browser connected to, and every page here is reached through a proxy on
+  loopback, so Chrome may treat a public page loaded through the proxy as a local one (and relax,
+  or apply, its private-network checks accordingly). The proxy does not rely on Private Network
+  Access for any refusal above; how Chrome classifies proxied pages is still to be checked in a
+  real browser.
 - **The profile is a secret path.** `<data>/browser` holds the user's sign-ins and cookies. The
   file tools refuse it, for reading as for writing, in every mode and whatever a rule or an answer
   says (`imperium_policy::permissions::refuse_access_under`, checked on the resolved path), and
@@ -666,7 +835,7 @@ deprecated `persistent_agent` of `environments.create` and `update`, `agent_upda
 (`session.run_tool`, which the `imperium mcp-serve --tools` bridge the user runs still may), and
 `config.set` of `permissions.…`, `isolation.…`, `mcp.trusted_projects`, `extensions.plugin_dirs`,
 `extensions.disabled_plugins`, `web.allow_domains`, `github.autofix.push`,
-`github.autofix.comment`, `github.automerge.allowed` or `github.session_gh`. Narrowing stays open to everyone: a `deny`
+`github.autofix.comment`, `github.automerge.allowed`, `github.session_gh`, `worktrees.…` or `sessions.worktree_dir` (and `environments.create` or `update` with `worktree_dir`, which takes the place of `worktrees.location`: a folder anywhere the daemon may write). The same keys are listed in the desktop app's `userOnlySettings.ts` and its `runtime_user_call`, and a test keeps the three lists equal. A command an agent runs can still edit `config.toml` itself (the policy tier does not check a shell write, as the web settings note above says), so for these keys too real protection is the OS or container tier. Narrowing stays open to everyone: a `deny`
 or `ask` rule, denying a request (the MCP bridge denies what nobody answered in time), declining an
 approval. The desktop app makes these calls on its own connection; the `imperium` command run from
 the user's own terminal (and the Claude harness the user runs) passes; the agent floor asks before
@@ -1244,6 +1413,77 @@ The floor is a **best-effort guard against an agent's mistakes, not a security b
 reads the command line, so a script, an alias, or a program that deletes files itself passes
 it. The folder sandbox and the isolation tiers are what confine commands.
 
+### Git rules (implemented)
+
+Two rules about git come from the agent policy and are enforced by the floor, not left to
+instructions. They are read from the command line with the same command-line reader that matches
+`Bash(...)` rules ([08](08-agent-policy.md#git-rules-the-pack-relies-on)), so a wrapper, a shell
+string or a global option does not hide them.
+
+- **A subagent never pushes.** A subagent's `git push` (and `git send-pack`, `git http-push`,
+  `git subtree push`, `git svn dcommit`, `gh repo create … --push`) is **refused** in every
+  permission mode, plan mode included, whatever an allow rule says, with a reason that points at
+  the root agent: the subagent commits in its worktree and the root publishes. Only a push the
+  reader actually read is refused; a push only guessed from the words of a line it could not read
+  (below), an alias set through `GIT_CONFIG_*` whose value the line does not spell out, and `gh
+  repo sync` **ask** instead, every time and in every mode. An alias the line defines in
+  `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` with a value that could push is read, and refused. `permissions.subagent_push = "ask"` (a user setting, `deny` by default,
+  [10](10-configuration.md#implemented-settings)) relaxes the refusal to a question that is
+  asked every time, in every mode that asks at all, and is not lifted by "allow for this
+  session". A deny rule still denies. The root agent is not affected, and neither is an auto-fix
+  session, which is a root session and keeps its own push setting (`github.autofix.push`). The
+  engine tells the floor who is calling (`Permissions::judge` takes the caller): an agent that
+  cannot delegate is a subagent. An environment's configuration file cannot set the key.
+- **Skipping a hook asks, for every agent.** `--no-verify` (or an abbreviation of it) on
+  `commit`, `push`, `merge`, `pull`, `am` and `rebase`, `-n` on `commit` and `am` (`-nm`, `-an`;
+  on `pull` `-n` is `--no-stat` and does not count), and any `core.hooksPath` override (`git -c
+  core.hooksPath=…`, `--config-env`, `git config core.hooksPath`, `GIT_CONFIG_*` and
+  `GIT_CONFIG_PARAMETERS` in the environment) ask every time, in every mode, like the rest of the
+  floor. A line that is one `git config` read of the setting (`git config --get
+  core.hooksPath`) does not ask: exactly one read action, and every other word a plain key or a
+  known option without a value (`--global`, `--show-origin`, `-z`, …). Any other word asks, since
+  an option that takes a value can turn the read into a write (`git config --comment --get
+  core.hooksPath /dev/null` sets it). A force push keeps asking as before.
+
+These rules port two of the git rules the agent policy's own hooks enforce, and differ from them
+on purpose. Skipping a hook asks rather than being denied, so the user can still allow a commit
+the hook cannot run for. The hooks' other git rules are intentionally not ported: `push --mirror`
+(denied there), a push that deletes a remote ref (asked there), and rewriting history that is
+already pushed (`commit --amend`, `rebase`, `reset` or `filter-branch` on a pushed commit,
+denied there), which needs the repository's state rather than the command line. A force push
+already asks through the floor.
+
+What is read: global options before the subcommand (`git -C dir push`, `git --git-dir=… push`,
+`git -c k=v push`); wrappers (`env`, `sudo`, `nice`, `timeout`, `time`, `command`, `exec`,
+`nohup`); `sh -c`, `eval`, `env -S`; `cmd /c` and `powershell -Command` (read again in the
+reader's `cmd` and POSIX dialects, `cmd`'s `git,push` and `git/push` included); PowerShell's
+`iex` / `Invoke-Expression '…'` and `Start-Process git -ArgumentList …` (and its aliases
+`start` and `saps`); `wsl`, `start`, `call`, `su -c`; `xargs`, `find -exec`; `git-push`
+program names; and aliases: `git -c alias.p=push p`, expanded as git expands it (global options
+in the alias, `-c alias.p='--no-pager push'`, and one alias naming another, are read; an alias
+that runs a shell with `!` is read as that shell line), and the definitions `git config alias.p
+…` and `git --config-env=alias.p=…`, which count as a push when the value names `push`,
+`send-pack` or `http-push`, runs a shell (`!…`), or comes from the environment. Launchers nested
+past three levels (`start start start …`) are not followed further. A line the reader cannot
+take apart (an unclosed quote, a program built by the shell or named by a `cmd` variable such
+as `%G% push` or `!G!`, an encoded PowerShell command, `xargs git`, a line nested too deep) is
+looked at as words: `git` beside `push` counts as a guessed push, which asks, and a bypass
+spelling beside `git` as a bypass. Nothing here ever feeds an allow: a spelling read wrongly can
+only ask or refuse once too often.
+
+Expected false alarms, each of which asks a subagent rather than refusing it: a command line the
+reader cannot take apart that names `push` beside `git`, such as a commit message in ANSI-C
+quoting (`git commit -m $'fix push\n'`), one using `${NAME:-default}` or any `${…}` other than a
+plain `${NAME}`, an unclosed quote, or a line over 10,000 characters (read only up to the
+limit); and a command that merely names `GIT_CONFIG` beside `alias.` (`rg -n
+"GIT_CONFIG|alias\." src`). A command that merely names `core.hooksPath` beside `git`, other
+than a lone `git config` read, asks for every agent. Not seen, like the rest of the floor: a
+script or program that pushes itself (`python -c "…"`, a `Makefile` target), a push through the
+GitHub API (`gh api`, `gh pr merge`), a flag held in a shell
+variable (`git commit $FLAGS`), an alias a program other than `git config`, `-c` or
+`--config-env` defines (an edited `.gitconfig`), and a remote's own hooks. The isolation tiers,
+not the floor, are what confine such a subagent.
+
 ### Auto mode (implemented)
 
 `auto` decides every call exactly as `default` does (the rules, the safety floor and the tool's
@@ -1659,7 +1899,7 @@ command the daemon.
 | What | Where | In the OS tier |
 | --- | --- | --- |
 | Endpoint file (access token, port, socket path) | `<data>/daemon.json` | Linux: `/dev/null` bound over it; macOS: `file-read*` denied |
-| Local socket (`daemon.socket`) | `<data>/ipc/` (`daemon.sock`) | Linux: empty tmpfs over the folder; macOS: `file-read*` and `network-outbound` to a unix socket under it denied |
+| Local socket (`daemon.socket`) | `<data>/ipc/`, or the `daemon.socket_dir` folder (`daemon.sock`, `endpoint.json`) | Linux: empty tmpfs over the folder; macOS: `file-read*` and `network-outbound` to a unix socket under it denied |
 | Paired phones | `<data>/devices.json` (SHA-256 of each token) | hidden like the endpoint file |
 | Forwarded remote daemons (`imperium remote`) | `<data>/remotes/` (`<name>.json`: the remote's token and its forwarded loopback port) | hidden like the socket folder (tmpfs, or denied). The forwarded local ports are not denied on macOS: they are not known when the daemon starts, and the token is hidden |
 | Encrypted secret store and its key | `<data>/secrets.enc`, `secrets.key`, `secrets.lock`, and the file named by `IMPERIUM_SECRETS_PASSPHRASE_FILE` | hidden like the endpoint file (a keychain-backed store has no files) |
@@ -1924,10 +2164,55 @@ process cap and an optional CPU cap, enforced by the OS where the OS can (a Job 
 a delegated cgroup v2 on Linux) and by a poll of the tree where it cannot (macOS, and Linux with
 no delegated cgroup, which also sets `RLIMIT_DATA`). The crate is `imperium-limits`.
 
-**Implemented so far:** the settings, the daemon's cgroup setup, the change record and the
-standalone launcher below. The daemon does **not** yet start its own children (commands, MCP
-servers, hooks, the browser) through units, so the caps in `[limits]` are resolved and reported
-but not yet applied to them; those spawn sites follow.
+**Implemented so far:** the settings, the daemon's cgroup setup, the change record, the
+standalone launcher and **commands** (below). The daemon does **not** yet start its other
+children (MCP servers, hooks, the browser, local model servers, daemon tools) through units, so
+the caps of those classes in `[limits]` are resolved and reported but not yet applied to them;
+those spawn sites follow.
+
+- **Commands.** A foreground or background `run_command`, a scheduled command and an
+  environment runtime's client (`docker exec`, `wsl.exe`, `ssh`) start inside a unit with the
+  `commands` caps (or the environment's own, `limits.environments."<id>".commands.*`), nested
+  under the session's aggregate and the total. A runtime client counts against the session and
+  environment of the workspace that started it; a scheduled command in an environment gets the
+  environment's caps and no session. A session's units count together against
+  `limits.session.*`. A command a cap stops, and everything it started, is stopped, and the
+  agent is told which cap, its value, the peak and the setting that raises it ("it cannot be
+  raised from here"); a background command's completion notice says the same, and clients get a
+  `resource.limited` notification (protocol 0.83), also `near_limit` once a command reaches 80% of
+  its memory cap. A foreground command that times out is stopped with its whole tree. Processes a
+  foreground command leaves running stay in its unit, still capped, until the session ends, and
+  its result names them; start anything meant to outlive a command as a background command. When
+  a session ends its aggregate is removed.
+- **The OS tier.** A bubblewrap or Seatbelt command runs in its unit as any other; the unit's
+  cgroup files are read-only inside the sandbox, so the command cannot raise its own caps. With
+  the Landlock backend the unit's launcher first joins the unit and then applies the command's
+  Landlock ruleset itself before it runs the command, so the command is both capped and confined;
+  a kernel that cannot enforce the ruleset refuses the command, which never runs unconfined.
+- **Warn mode.** No enforced limit is set anywhere: the unit, the session's aggregate and the
+  total have no cap, and a container gets no cap flags. A command past its memory cap, or a
+  session's commands together past the session's, is only reported (`warned`). Switching
+  `limits.mode` applies to the aggregates at once.
+- **A session's aggregate** is removed when the session's last workspace goes away, unless the
+  session was loaded again meanwhile: the newer load owns it then.
+- **Notices.** `resource.limited` goes to the user's own clients, not to a paired phone (it
+  carries the command line).
+- **Containers.** The container tier adds `--memory`, `--memory-swap` and `--pids-limit` (and
+  `--cpus` with a CPU cap) to `docker run`. A container counts against its session at its cap
+  while it runs: one whose cap does not fit in what its session has left (its commands' use and
+  its other containers' caps) is refused (`refused_start`), and the session's own memory cap is
+  lowered by as much until it ends; a command a session cap stops is told how much of the cap
+  running containers hold. Every run writes `--cidfile`, in a folder private to the daemon
+  (0700, under `$XDG_RUNTIME_DIR` or the temporary folder); unless the client exited 0 (so
+  `--rm` ran), the container is removed by that ID (`docker rm -f`): a command that failed, timed
+  out, was stopped or hit a cap, or whose client was killed from outside. Its share of the
+  session is given back only once it is gone, and the daemon waits briefly for removals still
+  running when it shuts down. A rootless runtime that cannot apply the flags
+  (its `info` reports no memory or pids limit support) runs the container without them, the
+  result says "limits not enforced by the container runtime", and the container is polled with
+  `stats` every 10 s instead, as it is in warn mode.
+- If a unit cannot be made, the command does not run (`refused_start`); a program that cannot
+  start reports its own error.
 
 - **Settings.** A `[limits]` section of the user config ([10](10-configuration.md#implemented-settings)).
   Values are `"auto"` or a number of MiB (processes: a number); below 64 MiB, 8 processes or 5%
@@ -1999,7 +2284,7 @@ apply). With `daemon.socket` on at the host (Unix hosts), `imperium remote conne
 <destination> --socket` forwards the host's Unix socket to a local socket instead of a TCP
 port (`ssh -N -L <local>.sock:<remote>/ipc/daemon.sock`, the local end mode 0600), and the
 recorded endpoint then has no URL, only that socket
-([02](02-architecture.md#protocol)). Not yet: installing `imperium-core` on the host,
+([02](02-architecture.md#protocol)). For a server in a container, `--server-dir <host folder>` (with `--socket`) reads the folder's `endpoint.json` with `cat` and forwards its `daemon.sock`, without `imperium` on the host or anything started there. Not yet: installing `imperium-core` on the host,
 `~/.ssh/config` discovery in the app, choosing a remote in the desktop app (its connection form accepts the
 recorded URL and token), and cross-host routing. The calls the daemon answers only to a process of the user's own on its local socket (pairing a phone, the OpenAI-compatible API and its token, connectors, plugin secrets, runtime downloads, the terminal settings) are refused over `imperium --remote` and any other SSH-forwarded connection, and from the app's own Terminal pane (its shell carries the spawn mark): they need a local session on the host itself.
 

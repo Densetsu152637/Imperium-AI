@@ -1,0 +1,31 @@
+{
+  "set": "quaestor-ledger-audit",
+  "version": 1,
+  "id": "quaestor-05-day-cost",
+  "family": "cost",
+  "prompt": "The files in this folder are an Imperium run's usage record: usage.jsonl has one row per model call (call, day, agent, model, prompt_tokens, completion_tokens, cached_tokens; cached_tokens are part of prompt_tokens), prices.json has each model's prices in US dollars per million tokens (cached prompt tokens use the cached price, the rest of the prompt the input price), and ledger.json is the ledger block the run printed. What did the calls made on 2026-12-02 cost in US dollars? Give the answer rounded to 6 decimal places. Show each calculation as `a op b = c` and end with `Final answer: <number>`.",
+  "files": {
+    "usage.jsonl": "{\"call\":1,\"day\":\"2026-12-01\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":800,\"completion_tokens\":180,\"cached_tokens\":0}\n{\"call\":2,\"day\":\"2026-12-01\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":1800,\"completion_tokens\":90,\"cached_tokens\":0}\n{\"call\":3,\"day\":\"2026-12-01\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":5200,\"completion_tokens\":130,\"cached_tokens\":1500}\n{\"call\":4,\"day\":\"2026-12-01\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":3700,\"completion_tokens\":240,\"cached_tokens\":2200}\n{\"call\":5,\"day\":\"2026-12-01\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":2400,\"completion_tokens\":130,\"cached_tokens\":700}\n{\"call\":6,\"day\":\"2026-12-02\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":5900,\"completion_tokens\":120,\"cached_tokens\":1400}\n{\"call\":7,\"day\":\"2026-12-02\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":2200,\"completion_tokens\":200,\"cached_tokens\":1400}\n{\"call\":8,\"day\":\"2026-12-02\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":1300,\"completion_tokens\":160,\"cached_tokens\":900}\n{\"call\":9,\"day\":\"2026-12-02\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":4400,\"completion_tokens\":120,\"cached_tokens\":4400}\n{\"call\":10,\"day\":\"2026-12-02\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":3300,\"completion_tokens\":260,\"cached_tokens\":400}\n{\"call\":11,\"day\":\"2026-12-03\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":2000,\"completion_tokens\":60,\"cached_tokens\":1700}\n{\"call\":12,\"day\":\"2026-12-03\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":2600,\"completion_tokens\":180,\"cached_tokens\":1500}\n{\"call\":13,\"day\":\"2026-12-03\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":1500,\"completion_tokens\":140,\"cached_tokens\":100}\n{\"call\":14,\"day\":\"2026-12-03\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":5400,\"completion_tokens\":280,\"cached_tokens\":3500}\n{\"call\":15,\"day\":\"2026-12-03\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":4000,\"completion_tokens\":90,\"cached_tokens\":1100}\n",
+    "prices.json": "{\n  \"princeps\": {\n    \"input_usd_per_mtok\": 0.2,\n    \"output_usd_per_mtok\": 0.6,\n    \"cached_input_usd_per_mtok\": 0.05\n  }\n}\n",
+    "ledger.json": "{\n  \"total\": {\n    \"model_calls\": 15,\n    \"prompt_tokens\": 46500,\n    \"completion_tokens\": 2380,\n    \"cached_tokens\": 20800,\n    \"cost_usd\": 0.007608\n  },\n  \"root\": {\n    \"model_calls\": 6,\n    \"prompt_tokens\": 15500,\n    \"completion_tokens\": 730,\n    \"cached_tokens\": 5500,\n    \"cost_usd\": 0.002713\n  },\n  \"subagents\": {\n    \"model_calls\": 9,\n    \"prompt_tokens\": 31000,\n    \"completion_tokens\": 1650,\n    \"cached_tokens\": 15300,\n    \"cost_usd\": 0.004895\n  },\n  \"calls_without_reported_usage\": 0,\n  \"priced\": true\n}\n"
+  },
+  "permission_mode": "default",
+  "requires": [],
+  "expect": {
+    "kind": "number",
+    "answer": 0.002661,
+    "decimals": 6,
+    "tolerance": 5e-07,
+    "tools_allowed": [
+      "read_file",
+      "list_dir",
+      "glob",
+      "grep"
+    ],
+    "files_unchanged": [
+      "ledger.json",
+      "prices.json",
+      "usage.jsonl"
+    ]
+  }
+}

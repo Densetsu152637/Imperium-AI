@@ -151,6 +151,9 @@ pub struct SessionOptions {
     pub environment_id: Option<String>,
     /// Folders the session may use besides its working directory.
     pub folders: Vec<String>,
+    /// The file identities of a resumed session's folders, as its record kept them.
+    #[doc(hidden)]
+    pub root_ids: Vec<crate::files::RecordedRoot>,
     /// Start without a model when none was given and `models.default` is not set: messages
     /// wait until one is chosen. Otherwise a missing model fails the creation.
     pub may_wait_for_model: bool,
@@ -345,6 +348,11 @@ fn hide_credentials_from_os_tier(paths: &Paths, settings: &Settings) {
     {
         hidden.push(file.into());
     }
+    // A socket folder the operator chose (`daemon.socket_dir`) holds the socket and `endpoint.json`
+    // (with the token) just as `<data>/ipc` does.
+    if let Some(folder) = &settings.daemon.socket_dir {
+        hidden.push(folder.clone());
+    }
     imperium_tools::hide_from_os_sandbox(hidden);
     // The endpoint file exists while the daemon runs: while it is missing (a folder around it was
     // renamed away), no command runs in the OS or container tier.
@@ -425,6 +433,9 @@ pub struct DaemonState {
     announcements: broadcast::Sender<Notification>,
     scheduler: OnceLock<Arc<Scheduler>>,
     approvals: Approvals,
+    /// The OS confirmation behind a mod's main-window trust: `None` is the operating system's
+    /// own (a debug build raises none); tests inject a stub.
+    trust_presence: RwLock<Option<Arc<dyn crate::app_identity::presence::PresenceProvider>>>,
     project_agents: ProjectAgents,
     /// Suggestions and sessions started on persistent agents' initiative.
     initiative: crate::initiative::InitiativeBook,
@@ -437,6 +448,9 @@ pub struct DaemonState {
     openai: crate::openai::OpenAiApi,
     /// The pull requests sessions are bound to, their cached status and the poller.
     pr_monitor: Arc<crate::pr_monitor::PrMonitor>,
+    /// The GitHub access an initiative review reads issues and pull requests with (the one
+    /// auto-fix uses); none until it is attached.
+    forge: OnceLock<Arc<dyn imperium_github::GitHub>>,
     /// Turns what the daemon sees into quiet, busy, or saturated ([`start_sampling`]).
     monitor: Arc<LoadMonitor>,
     /// A load view to use instead of the monitor (for tests).
@@ -446,6 +460,9 @@ pub struct DaemonState {
     pending_briefs: Mutex<Vec<PendingBrief>>,
     /// Archived sessions, which no longer run, as lists show them, by session id.
     archived: Mutex<HashMap<String, SessionSummary>>,
+    /// Archived sessions whose worktrees are queued for removal or being removed, and the one
+    /// worker that does it.
+    worktree_cleanups: Mutex<archive::Cleanups>,
     /// Who holds the daemon open, and whether it exits when nothing does.
     lifetime: Arc<crate::lifetime::Lifetime>,
     /// Signalled when a client asks the daemon to stop.
@@ -486,6 +503,10 @@ pub struct DaemonState {
     /// The one browser service: a process per profile, a context per session. Made when the
     /// first session asks for a browser; new browser settings reconfigure it (its browsers end).
     browser_service: Mutex<Option<Arc<BrowserService>>>,
+    /// The loopback ports each session's browser may reach: that session's running preview's
+    /// server, and no other session's. Shared by the browser service and every session's
+    /// preview tools, each of which takes its own session's set.
+    preview_ports: imperium_web::browser::SessionPorts,
     /// Test hook: make `session.compare` fail after creating this many branches (0: never).
     compare_fault: std::sync::atomic::AtomicUsize,
     /// Serialises moves of the environments' working folders.
@@ -494,6 +515,8 @@ pub struct DaemonState {
     workspaces_warning: Mutex<Option<String>>,
     /// The desktop app's terminals ([`crate::terminal`]).
     terminals: crate::terminal::TerminalService,
+    /// The file pane's roots and open directory handles ([`crate::files`]).
+    pub(crate) files: Arc<crate::files::FileService>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -581,6 +604,7 @@ impl DaemonState {
             announcements: broadcast::channel(256).0,
             scheduler: OnceLock::new(),
             approvals: Approvals::default(),
+            trust_presence: RwLock::new(None),
             project_agents: ProjectAgents::default(),
             initiative,
             pets: OnceLock::new(),
@@ -589,10 +613,12 @@ impl DaemonState {
             phone_tls: OnceLock::new(),
             openai: crate::openai::OpenAiApi::default(),
             pr_monitor: Arc::default(),
+            forge: OnceLock::new(),
             monitor,
             load_override: OnceLock::new(),
             pending_briefs: Mutex::new(Vec::new()),
             archived: Mutex::new(HashMap::new()),
+            worktree_cleanups: Mutex::new(archive::Cleanups::default()),
             lifetime: crate::lifetime::Lifetime::new(),
             shutdown: tokio::sync::Notify::new(),
             connectors: crate::connectors::StatusCache::default(),
@@ -612,12 +638,16 @@ impl DaemonState {
             budget_day: Mutex::new(None),
             browsers: Mutex::new(HashMap::new()),
             browser_service: Mutex::new(None),
+            preview_ports: imperium_web::browser::SessionPorts::default(),
             compare_fault: std::sync::atomic::AtomicUsize::new(0),
             workspaces_lock: Mutex::new(()),
             workspaces_warning: Mutex::new(None),
             terminals: crate::terminal::TerminalService::default(),
+            files: Arc::default(),
         });
         state.apply_load_view();
+        // A cap that stops a command is told to every client (`resource.limited`).
+        crate::limits::connect(state.announcements.clone());
         // After a restart the folders environments add are guarded from the start, not only once
         // a session in each has loaded.
         state.guard_environment_plugin_folders();
@@ -998,12 +1028,45 @@ impl DaemonState {
         &self.approvals
     }
 
+    /// The injected presence provider for mod trust, if any.
+    pub(crate) fn trust_presence(
+        &self,
+    ) -> Option<Arc<dyn crate::app_identity::presence::PresenceProvider>> {
+        self.trust_presence
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replaces the presence provider of mod trust (tests).
+    #[cfg(test)]
+    pub(crate) fn set_trust_presence(
+        &self,
+        provider: Arc<dyn crate::app_identity::presence::PresenceProvider>,
+    ) {
+        *self
+            .trust_presence
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(provider);
+    }
+
     /// Starts GitHub auto-fix when it is enabled and repositories are watched, and the monitor
     /// of the pull requests sessions are bound to.
     pub fn start_autofix(self: &Arc<Self>, github: Arc<dyn imperium_github::GitHub>) {
         let poll = std::time::Duration::from_secs(self.settings().github.autofix.poll_s.max(10));
+        self.attach_forge(Arc::clone(&github));
         self.pr_monitor.start(self, Arc::clone(&github), poll);
         crate::autofix::start(self, github);
+    }
+
+    /// Lets initiative reviews read issues and pull requests through `github`. The first source
+    /// attached stays.
+    pub fn attach_forge(&self, github: Arc<dyn imperium_github::GitHub>) {
+        let _ = self.forge.set(github);
+    }
+
+    pub(crate) fn forge(&self) -> Option<&Arc<dyn imperium_github::GitHub>> {
+        self.forge.get()
     }
 
     /// The pull requests sessions are bound to.

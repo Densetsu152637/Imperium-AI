@@ -8,6 +8,9 @@ use imperium_api::{
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::seam::{
+    Applied, Enforced, RequestSeam, SeamCompletion, SeamSupport, TokenLogprob, takes_temperature,
+};
 use crate::sse::DataLines;
 
 /// An OpenAI-compatible endpoint, such as `https://openrouter.ai/api/v1` or
@@ -373,15 +376,63 @@ pub async fn stream_chat_deltas(
     endpoint: &Endpoint,
     request: ChatRequest<'_>,
     extra_body: Option<&serde_json::Value>,
-    mut on_delta: impl FnMut(StreamDelta<'_>),
+    on_delta: impl FnMut(StreamDelta<'_>),
 ) -> Result<Completion, ModelError> {
+    stream_chat_seam(http, endpoint, request, extra_body, None, on_delta)
+        .await
+        .map(|sent| sent.completion)
+}
+
+/// A raw completion's request: the text the model continues, as it reads it.
+#[derive(Debug, Clone, Copy)]
+pub struct RawRequest<'a> {
+    pub model: &'a str,
+    pub prompt: &'a str,
+    pub max_tokens: Option<u32>,
+}
+
+/// How a request's seam is sent to one endpoint: the form it takes a schema in, and whether it
+/// takes log probabilities.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SeamWire<'a> {
+    pub seam: Option<&'a RequestSeam>,
+    pub support: SeamSupport,
+}
+
+/// [`stream_chat_deltas`] with the request's seam (`wire`): the schema, tool choice, log
+/// probabilities and temperature it sets are written as the endpoint takes them, and what the
+/// endpoint gave back (the log probabilities, the way the schema was enforced) is returned
+/// with the completion.
+pub async fn stream_chat_seam(
+    http: &reqwest::Client,
+    endpoint: &Endpoint,
+    request: ChatRequest<'_>,
+    extra_body: Option<&serde_json::Value>,
+    wire: Option<SeamWire<'_>>,
+    mut on_delta: impl FnMut(StreamDelta<'_>),
+) -> Result<SeamCompletion, ModelError> {
     let url = format!(
         "{}/chat/completions",
         endpoint.base_url.trim_end_matches('/')
     );
+    let has_tools = !request.tools.is_empty();
+    let model = request.model;
     let mut body = request_body(request, ReasoningStyle::for_base_url(&endpoint.base_url));
+    let applied = match wire {
+        Some(SeamWire {
+            seam: Some(seam),
+            support,
+        }) => seam.apply(&mut body, support, model, has_tools),
+        _ => Applied::default(),
+    };
+    // Claimed only when the schema was written.
+    let enforced = applied.schema;
+    let asked_logprobs = applied.logprobs;
     if let Some(extra) = extra_body {
         merge_extra(&mut body, extra);
+    }
+    if enforced.is_some() {
+        require_parameters(&mut body, &endpoint.base_url);
     }
     let mut builder = http.post(url).json(&body);
     if let Some(key) = &endpoint.api_key {
@@ -405,7 +456,7 @@ pub async fn stream_chat_deltas(
     while let Some(chunk) = stream.next().await {
         for payload in lines.push(&chunk?) {
             if payload == "[DONE]" {
-                return Ok(assembler.finish());
+                return Ok(assembler.finish_seam(enforced, asked_logprobs));
             }
             let chunk: StreamChunk = serde_json::from_str(&payload)
                 .map_err(|error| ModelError::Decode(format!("{error} in {payload}")))?;
@@ -418,7 +469,102 @@ pub async fn stream_chat_deltas(
             }
         }
     }
-    Ok(assembler.finish())
+    Ok(assembler.finish_seam(enforced, asked_logprobs))
+}
+
+/// A raw completion (no chat template) on the endpoint's `/completions` route: `prompt` as the
+/// model reads it, the reply streamed to `on_text`. The seam's temperature and log
+/// probabilities apply; its schema, tool choice and thinking cap have no meaning here and are
+/// not sent.
+pub async fn stream_completion(
+    http: &reqwest::Client,
+    endpoint: &Endpoint,
+    request: RawRequest<'_>,
+    seam: &RequestSeam,
+    support: SeamSupport,
+    mut on_text: impl FnMut(&str),
+) -> Result<SeamCompletion, ModelError> {
+    let RawRequest {
+        model,
+        prompt,
+        max_tokens,
+    } = request;
+    let url = format!("{}/completions", endpoint.base_url.trim_end_matches('/'));
+    let mut body = json!({
+        "model": model,
+        "prompt": imperium_api::mask_keys(prompt),
+        "stream": true,
+        "stream_options": { "include_usage": true },
+    });
+    if let Some(max_tokens) = max_tokens {
+        body["max_tokens"] = json!(max_tokens);
+    }
+    if support.temperature
+        && takes_temperature(model)
+        && let Some(temperature) = seam.temperature
+    {
+        body["temperature"] = json!(temperature);
+    }
+    let asked_logprobs = support.logprobs && seam.logprobs.is_some();
+    if asked_logprobs {
+        // The completions route takes the alternatives' count as `logprobs` itself.
+        body["logprobs"] = json!(seam.logprobs.unwrap_or(0).max(1));
+    }
+    let mut builder = http.post(url).json(&body);
+    if let Some(key) = &endpoint.api_key {
+        builder = builder.bearer_auth(key);
+    }
+    let response = builder.send().await?;
+    let status = response.status();
+    if !status.is_success() {
+        let retry_after_s = retry_after(response.headers());
+        let body = response.text().await.unwrap_or_default();
+        return Err(ModelError::Status {
+            status: status.as_u16(),
+            body: imperium_api::mask_keys(&body).chars().take(2000).collect(),
+            retry_after_s,
+        });
+    }
+    let mut assembler = Assembler::default();
+    let mut lines = DataLines::default();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        for payload in lines.push(&chunk?) {
+            if payload == "[DONE]" {
+                return Ok(assembler.finish_seam(None, asked_logprobs));
+            }
+            let chunk: CompletionChunk = serde_json::from_str(&payload)
+                .map_err(|error| ModelError::Decode(format!("{error} in {payload}")))?;
+            if let Some(text) = assembler.apply_completion(chunk) {
+                on_text(&text);
+            }
+        }
+    }
+    Ok(assembler.finish_seam(None, asked_logprobs))
+}
+
+/// On OpenRouter, a request whose schema is enforced is routed only to a provider that takes
+/// every parameter sent: one that would drop the schema is never chosen. Set after the
+/// configured extra body, which cannot undo it.
+fn require_parameters(body: &mut serde_json::Value, base_url: &str) {
+    if on_host(base_url, "openrouter.ai") {
+        if !body["provider"].is_object() {
+            body["provider"] = json!({});
+        }
+        body["provider"]["require_parameters"] = json!(true);
+    }
+}
+
+/// Whether `base_url` is served by `domain` or a subdomain of it.
+pub(crate) fn on_host(base_url: &str, domain: &str) -> bool {
+    let host = base_url
+        .split_once("://")
+        .map_or(base_url, |(_, rest)| rest)
+        .split(['/', ':'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    host == domain || host.ends_with(&format!(".{domain}"))
 }
 
 /// Adds the fields of the object `extra` to `body`, replacing a field of the same name, except
@@ -521,6 +667,63 @@ struct StreamChoice {
     delta: Delta,
     #[serde(default)]
     finish_reason: Option<String>,
+    #[serde(default)]
+    logprobs: Option<WireLogprobs>,
+}
+
+/// A chunk's token log probabilities (`choices[].logprobs.content`).
+#[derive(Debug, Default, Deserialize)]
+struct WireLogprobs {
+    #[serde(default)]
+    content: Vec<WireTokenLogprob>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireTokenLogprob {
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    logprob: f64,
+    #[serde(default)]
+    top_logprobs: Vec<WireTopLogprob>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireTopLogprob {
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    logprob: f64,
+}
+
+/// A chunk of a raw completion's stream.
+#[derive(Debug, Deserialize)]
+pub(crate) struct CompletionChunk {
+    #[serde(default)]
+    choices: Vec<CompletionChoice>,
+    #[serde(default)]
+    usage: Option<WireUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompletionChoice {
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    finish_reason: Option<String>,
+    #[serde(default)]
+    logprobs: Option<CompletionLogprobs>,
+}
+
+/// The completions route's log probabilities: parallel arrays.
+#[derive(Debug, Default, Deserialize)]
+struct CompletionLogprobs {
+    #[serde(default)]
+    tokens: Vec<String>,
+    #[serde(default)]
+    token_logprobs: Vec<Option<f64>>,
+    #[serde(default)]
+    top_logprobs: Vec<Option<std::collections::BTreeMap<String, f64>>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -606,6 +809,7 @@ pub(crate) struct Assembler {
     usage: Option<Usage>,
     first_token: Option<Instant>,
     finish_reason: Option<String>,
+    logprobs: Vec<TokenLogprob>,
 }
 
 /// What one chunk carried for display: reasoning and reply text.
@@ -643,6 +847,19 @@ impl Assembler {
         };
         if choice.finish_reason.is_some() {
             self.finish_reason = choice.finish_reason;
+        }
+        if let Some(logprobs) = choice.logprobs {
+            self.logprobs.extend(logprobs.content.into_iter().map(|t| {
+                TokenLogprob {
+                    token: t.token,
+                    logprob: t.logprob,
+                    top: t
+                        .top_logprobs
+                        .into_iter()
+                        .map(|a| (a.token, a.logprob))
+                        .collect(),
+                }
+            }));
         }
         let delta = choice.delta;
         let generated =
@@ -694,6 +911,52 @@ impl Assembler {
         }
     }
 
+    /// One chunk of a raw completion: its usage, finish reason, text (returned) and log
+    /// probabilities.
+    pub(crate) fn apply_completion(&mut self, chunk: CompletionChunk) -> Option<String> {
+        if let Some(usage) = chunk.usage {
+            self.usage = Some(Usage {
+                prompt_tokens: usage.prompt_tokens,
+                completion_tokens: usage.completion_tokens,
+                cached_tokens: usage
+                    .prompt_tokens_details
+                    .map_or(0, |details| details.cached_tokens),
+                charged: None,
+                cost_unknown: false,
+            });
+        }
+        let choice = chunk.choices.into_iter().next()?;
+        if choice.finish_reason.is_some() {
+            self.finish_reason = choice.finish_reason;
+        }
+        if let Some(logprobs) = choice.logprobs {
+            for (i, token) in logprobs.tokens.into_iter().enumerate() {
+                let logprob = logprobs
+                    .token_logprobs
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(f64::NEG_INFINITY);
+                let top = logprobs
+                    .top_logprobs
+                    .get(i)
+                    .cloned()
+                    .flatten()
+                    .map(|m| m.into_iter().collect())
+                    .unwrap_or_default();
+                self.logprobs.push(TokenLogprob {
+                    token,
+                    logprob,
+                    top,
+                });
+            }
+        }
+        let text = choice.text.filter(|text| !text.is_empty())?;
+        self.first_token.get_or_insert_with(Instant::now);
+        self.text.push_str(&text);
+        Some(text)
+    }
+
     pub(crate) fn finish(self) -> Completion {
         Completion {
             text: self.text,
@@ -701,6 +964,21 @@ impl Assembler {
             usage: self.usage,
             first_token: self.first_token,
             finish_reason: self.finish_reason,
+        }
+    }
+
+    /// [`Assembler::finish`] with the seam's results: the log probabilities when they were
+    /// asked for and arrived, and how the schema was enforced.
+    pub(crate) fn finish_seam(
+        mut self,
+        enforced: Option<Enforced>,
+        asked_logprobs: bool,
+    ) -> SeamCompletion {
+        let logprobs = std::mem::take(&mut self.logprobs);
+        SeamCompletion {
+            completion: self.finish(),
+            logprobs: (asked_logprobs && !logprobs.is_empty()).then_some(logprobs),
+            enforced,
         }
     }
 }
@@ -739,6 +1017,194 @@ mod tests {
             base_url,
             api_key: Some("k".into()),
         }
+    }
+
+    /// An endpoint that keeps the last request body it was sent and answers `reply`.
+    async fn recording_endpoint(
+        route: &'static str,
+        reply: &'static str,
+    ) -> (
+        Endpoint,
+        std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+    ) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let kept = std::sync::Arc::clone(&seen);
+        let app = Router::new().route(
+            route,
+            post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let kept = std::sync::Arc::clone(&kept);
+                async move {
+                    *kept.lock().unwrap() = Some(body);
+                    ([("content-type", "text/event-stream")], reply)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (
+            Endpoint {
+                base_url,
+                api_key: None,
+            },
+            seen,
+        )
+    }
+
+    fn plain_request<'a>(messages: &'a [ChatMessage]) -> ChatRequest<'a> {
+        ChatRequest {
+            model: "m",
+            messages,
+            tools: &[],
+            slot: None,
+            max_tokens: None,
+            effort: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_seam_is_sent_in_the_form_the_endpoint_takes_and_its_results_come_back() {
+        let (endpoint, seen) = recording_endpoint(
+            "/v1/chat/completions",
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"\\\"a\\\"\"},\"logprobs\":{\"content\":[{\"token\":\"a\",\"logprob\":-0.5,\"top_logprobs\":[{\"token\":\"a\",\"logprob\":-0.5},{\"token\":\"b\",\"logprob\":-1.5}]}]}}]}
+
+",
+                "data: [DONE]
+
+",
+            ),
+        )
+        .await;
+        let seam = RequestSeam {
+            schema: Some(r#"{"type":"string"}"#.into()),
+            logprobs: Some(2),
+            temperature: Some(0.25),
+            thinking_cap: Some(999),
+            ..RequestSeam::default()
+        };
+        let messages = [ChatMessage::user("hi")];
+        let sent = stream_chat_seam(
+            &reqwest::Client::new(),
+            &endpoint,
+            plain_request(&messages),
+            None,
+            Some(SeamWire {
+                seam: Some(&seam),
+                support: SeamSupport {
+                    schema: Some(Enforced::Native),
+                    logprobs: true,
+                    raw: false,
+                    temperature: true,
+                },
+            }),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent.enforced, Some(Enforced::Native));
+        let tokens = sent.logprobs.expect("log probabilities came back");
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].top, vec![("a".into(), -0.5), ("b".into(), -1.5)]);
+        let body = seen.lock().unwrap().clone().unwrap();
+        assert_eq!(body["response_format"]["json_schema"]["strict"], true);
+        assert_eq!(body["logprobs"], true);
+        assert_eq!(body["top_logprobs"], 2);
+        assert_eq!(body["temperature"], 0.25);
+        assert!(
+            !body.to_string().contains("999"),
+            "the thinking cap is reserved"
+        );
+
+        // A request with no seam is sent as it always was.
+        stream_chat_seam(
+            &reqwest::Client::new(),
+            &endpoint,
+            plain_request(&messages),
+            None,
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let body = seen.lock().unwrap().clone().unwrap();
+        for field in [
+            "response_format",
+            "json_schema",
+            "logprobs",
+            "temperature",
+            "tool_choice",
+        ] {
+            assert!(body.get(field).is_none(), "{field}");
+        }
+    }
+
+    #[test]
+    fn openrouter_is_told_to_require_the_parameters_sent() {
+        let mut body = json!({ "provider": { "order": ["a"], "require_parameters": false } });
+        require_parameters(&mut body, "https://openrouter.ai/api/v1");
+        assert_eq!(body["provider"]["require_parameters"], true);
+        assert_eq!(
+            body["provider"]["order"][0], "a",
+            "the configured routing is kept"
+        );
+        let mut body = json!({});
+        require_parameters(&mut body, "https://api.openai.com/v1");
+        assert!(body.get("provider").is_none());
+        assert!(on_host("https://eu.openrouter.ai/api/v1", "openrouter.ai"));
+        assert!(!on_host("https://notopenrouter.ai/v1", "openrouter.ai"));
+    }
+
+    #[tokio::test]
+    async fn a_raw_completion_goes_to_the_completions_route_without_a_template() {
+        let (endpoint, seen) = recording_endpoint(
+            "/v1/completions",
+            concat!(
+                "data: {\"choices\":[{\"text\":\"4\",\"logprobs\":{\"tokens\":[\"4\"],\"token_logprobs\":[-0.1],\"top_logprobs\":[{\"4\":-0.1}]}}]}
+
+",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}
+
+",
+                "data: [DONE]
+
+",
+            ),
+        )
+        .await;
+        let mut streamed = String::new();
+        let sent = stream_completion(
+            &reqwest::Client::new(),
+            &endpoint,
+            RawRequest {
+                model: "m",
+                prompt: "2+2=",
+                max_tokens: Some(4),
+            },
+            &RequestSeam {
+                logprobs: Some(1),
+                temperature: Some(0.0),
+                schema: Some("{}".into()),
+                ..RequestSeam::default()
+            },
+            SeamSupport {
+                schema: None,
+                logprobs: true,
+                raw: true,
+                temperature: true,
+            },
+            |t| streamed.push_str(t),
+        )
+        .await
+        .unwrap();
+        assert_eq!(streamed, "4");
+        assert_eq!(sent.completion.text, "4");
+        assert_eq!(sent.completion.usage.map(|u| u.prompt_tokens), Some(3));
+        assert_eq!(sent.logprobs.map(|t| t[0].logprob), Some(-0.1));
+        let body = seen.lock().unwrap().clone().unwrap();
+        assert_eq!(body["prompt"], "2+2=");
+        assert!(body.get("messages").is_none() && body.get("response_format").is_none());
+        assert_eq!(body["max_tokens"], 4);
     }
 
     #[tokio::test]

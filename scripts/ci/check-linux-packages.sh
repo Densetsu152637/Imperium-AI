@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Checks that the Linux packages in dist/ carry the polkit action of plugin approvals' presence
-# check (docs/06-extensibility.md, "Who may approve a plugin"), byte for byte as in the source tree.
+# Checks that the Linux packages in dist/ carry the polkit actions of the presence checks (plugin
+# approvals and mod trust; docs/06-extensibility.md), byte for byte as in the source tree.
 # The .deb is always built; the .rpm only for versions without a pre-release part.
 set -euo pipefail
 
-source_file=apps/desktop/src-tauri/linux/org.imperium.plugins.approve.policy
-packaged=usr/share/polkit-1/actions/org.imperium.plugins.approve.policy
+policies=(org.imperium.plugins.approve.policy org.imperium.mods.trust.policy)
+source_dir=apps/desktop/src-tauri/linux
+packaged_dir=usr/share/polkit-1/actions
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
@@ -14,9 +15,11 @@ debs=(dist/*.deb)
 for deb in "${debs[@]}"; do
   rm -rf "$work/deb" && mkdir "$work/deb"
   dpkg-deb -x "$deb" "$work/deb"
-  cmp "$source_file" "$work/deb/$packaged" ||
-    { echo "::error::$deb does not carry /$packaged" >&2; exit 1; }
-  echo "$deb carries /$packaged"
+  for policy in "${policies[@]}"; do
+    cmp "$source_dir/$policy" "$work/deb/$packaged_dir/$policy" ||
+      { echo "::error::$deb does not carry /$packaged_dir/$policy" >&2; exit 1; }
+    echo "$deb carries /$packaged_dir/$policy"
+  done
 done
 
 for rpm in dist/*.rpm; do
@@ -24,7 +27,9 @@ for rpm in dist/*.rpm; do
   command -v rpm2cpio >/dev/null || sudo apt-get install -y --no-install-recommends rpm2cpio cpio
   rm -rf "$work/rpm" && mkdir "$work/rpm"
   (cd "$work/rpm" && rpm2cpio "$OLDPWD/$rpm" | cpio -idm --quiet)
-  cmp "$source_file" "$work/rpm/$packaged" ||
-    { echo "::error::$rpm does not carry /$packaged" >&2; exit 1; }
-  echo "$rpm carries /$packaged"
+  for policy in "${policies[@]}"; do
+    cmp "$source_dir/$policy" "$work/rpm/$packaged_dir/$policy" ||
+      { echo "::error::$rpm does not carry /$packaged_dir/$policy" >&2; exit 1; }
+    echo "$rpm carries /$packaged_dir/$policy"
+  done
 done

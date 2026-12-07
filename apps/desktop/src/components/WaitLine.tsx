@@ -8,7 +8,7 @@ import { useEffect, useState } from "react";
 import { formatShortcut } from "../commands/registry";
 import { useSettings } from "../settings/settings";
 import { bindingFor } from "../settings/shortcuts";
-import { formatElapsed, type WaitView } from "../sessions/waits";
+import { formatWaitElapsed as formatElapsed, type WaitView } from "@imperium/client";
 import { modelAliases } from "../models/modelNames";
 
 /** The current time, every second while `active`. */
