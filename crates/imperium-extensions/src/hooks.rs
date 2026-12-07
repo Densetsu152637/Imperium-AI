@@ -19,6 +19,10 @@
 //!
 //! Claude Code `hooks.json` files load unchanged: `PreToolUse` is `tool.before`, and so on,
 //! and Claude Code tool names in matchers (`Bash`, `Edit|Write`) match Imperium's tools.
+//!
+//! A command hook with `args` (Claude Code's exec form) starts `command` as a program with
+//! exactly those arguments and no shell; without `args` the command goes through the shell. A
+//! hook may also block with `{"hookSpecificOutput": {"permissionDecision": "deny", ...}}`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -83,13 +87,28 @@ impl HookEvent {
             "prompt.submit" | "UserPromptSubmit" => HookEvent::PromptSubmit,
             "tool.before" | "PreToolUse" => HookEvent::ToolBefore,
             "tool.after" | "PostToolUse" => HookEvent::ToolAfter,
-            "agent.spawn" => HookEvent::AgentSpawn,
+            "agent.spawn" | "SubagentStart" => HookEvent::AgentSpawn,
             "agent.complete" | "SubagentStop" | "Stop" => HookEvent::AgentComplete,
             "session.end" | "SessionEnd" => HookEvent::SessionEnd,
             "turn.start" => HookEvent::TurnStart,
             "turn.end" => HookEvent::TurnEnd,
             "permission.requested" => HookEvent::PermissionRequested,
             "github.pr.review" => HookEvent::GithubPrReview,
+            _ => return None,
+        })
+    }
+
+    /// Claude Code's name for the event, sent as `hook_event_name`; `None` for the events it
+    /// has no counterpart for.
+    pub fn claude_name(self) -> Option<&'static str> {
+        Some(match self {
+            HookEvent::SessionStart => "SessionStart",
+            HookEvent::PromptSubmit => "UserPromptSubmit",
+            HookEvent::ToolBefore => "PreToolUse",
+            HookEvent::ToolAfter => "PostToolUse",
+            HookEvent::AgentSpawn => "SubagentStart",
+            HookEvent::AgentComplete => "SubagentStop",
+            HookEvent::SessionEnd => "SessionEnd",
             _ => return None,
         })
     }
@@ -104,8 +123,12 @@ pub struct Hook {
     pub event: HookEvent,
     /// Tool names this hook applies to, `|`-separated; empty or `*` matches every tool.
     pub matcher: String,
-    /// Run through the shell (`sh -c`, or `cmd /C` on Windows); empty for an HTTP hook.
+    /// Run through the shell (`sh -c`, or `cmd /C` on Windows); empty for an HTTP hook. With
+    /// `args` it is the program to start instead.
     pub command: String,
+    /// Claude Code's exec form: `command` is a program and these are its arguments, each one
+    /// argument, started with no shell. `None` runs `command` through the shell.
+    pub args: Option<Vec<String>>,
     /// Where an HTTP hook POSTs its payload instead of running `command`.
     pub http: Option<HttpTarget>,
     pub timeout: Duration,
@@ -213,7 +236,13 @@ impl Hook {
                 .next()
                 .unwrap_or_default()
                 .to_string(),
-            None => self.command.clone(),
+            None => match &self.args {
+                Some(args) => std::iter::once(self.command.as_str())
+                    .chain(args.iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                None => self.command.clone(),
+            },
         }
     }
 
@@ -319,6 +348,12 @@ impl Hooks {
         let mut input = payload.clone();
         if let Some(object) = input.as_object_mut() {
             object.insert("hook_event".into(), event.as_str().into());
+            if let Some(name) = event.claude_name() {
+                object.insert("hook_event_name".into(), name.into());
+            }
+            object
+                .entry("cwd")
+                .or_insert_with(|| project_dir.display().to_string().into());
             if let Some(tool) = tool {
                 object.insert("tool_name".into(), tool.into());
             }
@@ -418,7 +453,10 @@ impl Hooks {
 }
 
 async fn run_one(hook: &Hook, input: &Value, cwd: &std::path::Path) -> Result<Answer, String> {
-    let mut command = imperium_tools::shell(&hook.command);
+    let mut command = match &hook.args {
+        Some(args) => imperium_tools::program(&hook.command, args),
+        None => imperium_tools::shell(&hook.command),
+    };
     if let Some(root) = &hook.plugin_env_root {
         // `env_clear` also drops the spawn mark `shell` set: it comes back with the allowlist.
         command
@@ -485,6 +523,39 @@ fn answer(text: &str) -> Answer {
             .and_then(Value::as_str)
             .unwrap_or("blocked by a hook");
         return Answer::block(reason.to_string());
+    }
+    if decision
+        .as_ref()
+        .and_then(|d| d.get("continue"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        tracing::warn!("a hook answered continue: false, which is not supported and is ignored");
+    }
+    // Claude Code's `hookSpecificOutput`: a `permissionDecision` of `deny` blocks the call.
+    // `additionalContext`, and `ask` or `defer`, have no counterpart here and are only logged.
+    if let Some(specific) = decision.as_ref().and_then(|d| d.get("hookSpecificOutput")) {
+        match specific.get("permissionDecision").and_then(Value::as_str) {
+            Some("deny") => {
+                let reason = specific
+                    .get("permissionDecisionReason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("blocked by a hook");
+                return Answer::block(reason.to_string());
+            }
+            Some(other @ ("ask" | "allow" | "defer")) => {
+                tracing::warn!(
+                    decision = other,
+                    "a hook answered permissionDecision {other}, which is not supported; the call goes on under Imperium's own permission rules"
+                );
+            }
+            _ => {}
+        }
+        if specific.get("additionalContext").is_some() {
+            tracing::warn!(
+                "a hook answered hookSpecificOutput.additionalContext, which is not supported; the text is not added to the conversation"
+            );
+        }
     }
     let updated_input = decision
         .as_ref()
@@ -691,6 +762,7 @@ impl ConfiguredHook {
             event,
             matcher: self.matcher,
             command: self.command,
+            args: None,
             http,
             timeout: self
                 .timeout_s
@@ -703,8 +775,49 @@ impl ConfiguredHook {
     }
 }
 
+/// Claude Code tools that Imperium has no equivalent for. A matcher naming one never matches.
+const UNMAPPED_CLAUDE_TOOLS: &[&str] = &["SubagentHandback"];
+
+/// What a `SubagentStop` hook is sent (Claude Code's field names, plus Imperium's `task_id`,
+/// `ok` and `report`), for the documentation and the tests.
+pub const SUBAGENT_STOP_FIELDS: &[&str] = &[
+    "hook_event_name",
+    "session_id",
+    "cwd",
+    "agent_id",
+    "agent_type",
+    "stop_hook_active",
+    "last_assistant_message",
+    "task_id",
+    "ok",
+    "report",
+];
+
+/// The fields Claude Code sends a `SubagentStop` hook that Imperium does not: its transcript
+/// files and per-prompt state do not exist here.
+pub const SUBAGENT_STOP_MISSING: &[&str] = &[
+    "transcript_path",
+    "agent_transcript_path",
+    "permission_mode",
+    "prompt_id",
+    "effort",
+    "scratchpad_dir",
+];
+
+/// Entry keys Claude Code defines that Imperium reads, or that change nothing it does.
+const KNOWN_ENTRY_KEYS: &[&str] = &[
+    "type",
+    "command",
+    "args",
+    "timeout",
+    "shell",
+    "statusMessage",
+];
+
 /// Parses a Claude Code `hooks.json` (`{"hooks": {"PreToolUse": [{"matcher", "hooks": [...]}]}}`).
-/// `${CLAUDE_PLUGIN_ROOT}` is replaced with `plugin_root`. Unsupported events are reported.
+/// `${CLAUDE_PLUGIN_ROOT}` is replaced with `plugin_root` in the command and in each of `args`
+/// (an entry with `args` starts `command` as a program with those arguments and no shell).
+/// Unsupported events, entry fields, and matchers naming tools Imperium lacks are reported.
 pub fn parse_hooks_json(
     text: &str,
     plugin_root: &std::path::Path,
@@ -729,18 +842,43 @@ pub fn parse_hooks_json(
         #[serde(default)]
         command: String,
         #[serde(default)]
+        args: Option<Vec<String>>,
+        #[serde(default)]
         timeout: Option<u64>,
+        #[serde(flatten)]
+        rest: BTreeMap<String, Value>,
     }
     let file: File = serde_json::from_str(text).map_err(|error| error.to_string())?;
     let root = plugin_root.display().to_string();
+    let expand = |text: &str| text.replace("${CLAUDE_PLUGIN_ROOT}", &root);
     let mut hooks = Vec::new();
     let mut skipped = Vec::new();
+    let mut ignored_keys = std::collections::BTreeSet::new();
     for (name, groups) in file.hooks {
         let Some(event) = HookEvent::parse(&name) else {
             skipped.push(format!("{origin}: hook event {name} is not supported"));
             continue;
         };
+        if name == "SubagentStop" {
+            skipped.push(format!(
+                "{origin}: SubagentStop hooks run when a subagent finishes and cannot hold it back; Claude Code sends {} that Imperium does not",
+                SUBAGENT_STOP_MISSING.join(", ")
+            ));
+        } else if name == "Stop" {
+            skipped.push(format!(
+                "{origin}: Stop hooks run when a subagent finishes, not when the main agent does"
+            ));
+        }
         for group in groups {
+            if matches!(event, HookEvent::ToolBefore | HookEvent::ToolAfter) {
+                for token in group.matcher.split('|').map(str::trim) {
+                    if UNMAPPED_CLAUDE_TOOLS.contains(&token) {
+                        skipped.push(format!(
+                            "{origin}: a {name} matcher names {token}, a Claude Code tool Imperium does not have, so it never matches that tool"
+                        ));
+                    }
+                }
+            }
             for entry in group.hooks {
                 if entry.kind == "http" {
                     skipped.push(format!(
@@ -752,10 +890,26 @@ pub fn parse_hooks_json(
                     skipped.push(format!("{origin}: only command hooks are supported"));
                     continue;
                 }
+                if entry.args.is_none()
+                    && let Some(shell) = entry.rest.get("shell").and_then(Value::as_str)
+                    && shell != "bash"
+                {
+                    skipped.push(format!(
+                        "{origin}: the hook shell {shell} is not supported; the command runs through the platform shell"
+                    ));
+                }
+                for key in entry.rest.keys() {
+                    if !KNOWN_ENTRY_KEYS.contains(&key.as_str()) {
+                        ignored_keys.insert(key.clone());
+                    }
+                }
                 hooks.push(Hook {
                     event,
                     matcher: group.matcher.clone(),
-                    command: entry.command.replace("${CLAUDE_PLUGIN_ROOT}", &root),
+                    command: expand(&entry.command),
+                    args: entry
+                        .args
+                        .map(|args| args.iter().map(|arg| expand(arg)).collect()),
                     http: None,
                     may_rewrite: false,
                     timeout: entry.timeout.map_or(DEFAULT_TIMEOUT, Duration::from_secs),
@@ -765,6 +919,11 @@ pub fn parse_hooks_json(
                 });
             }
         }
+    }
+    for key in ignored_keys {
+        skipped.push(format!(
+            "{origin}: the hook field {key} is not supported and is ignored"
+        ));
     }
     Ok((hooks, skipped))
 }
@@ -779,6 +938,7 @@ mod tests {
             event,
             matcher: matcher.into(),
             command: command.into(),
+            args: None,
             http: None,
             may_rewrite: true,
             plugin_env_root: None,
@@ -982,7 +1142,7 @@ mod tests {
         host.headers.insert("Host".into(), "evil".into());
         assert!(host.into_hook("t").is_err());
         let (hooks, skipped) = parse_hooks_json(
-            r#"{"hooks": {"Stop": [{"hooks": [{"type": "http", "url": "https://x.example/h"}]}]}}"#,
+            r#"{"hooks": {"PreToolUse": [{"hooks": [{"type": "http", "url": "https://x.example/h"}]}]}}"#,
             std::path::Path::new("/p"),
             "plugin:p",
         )
@@ -1492,5 +1652,150 @@ X-Injected: 1"
             .await;
         assert_eq!(outcome.updated_prompt.as_deref(), Some("a new prompt"));
         assert_eq!(outcome.updated_input, None);
+    }
+
+    /// An argument no shell would pass through whole.
+    const AWKWARD_ARG: &str = "two words;$(echo pwned)|&\"quoted\"";
+
+    /// Started by `an_args_hook_runs_its_program_with_each_argument_and_no_shell` as a copy of
+    /// this test binary: given the awkward argument it refuses (exit code 2) with the arguments
+    /// it received on stderr; otherwise it does nothing.
+    #[test]
+    fn hook_child_reports_its_arguments() {
+        let args: Vec<String> = std::env::args().collect();
+        if args.iter().any(|arg| arg == AWKWARD_ARG) {
+            eprintln!("argv={}", args[1..].join("\u{1f}"));
+            std::process::exit(2);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_args_hook_runs_its_program_with_each_argument_and_no_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut hook = hook(
+            HookEvent::ToolBefore,
+            "",
+            &std::env::current_exe().unwrap().display().to_string(),
+        );
+        hook.args = Some(vec![
+            "--exact".into(),
+            "--nocapture".into(),
+            "hooks::tests::hook_child_reports_its_arguments".into(),
+            AWKWARD_ARG.into(),
+        ]);
+        let hooks = Hooks::new(vec![hook]);
+        let verdict = hooks
+            .run(
+                HookEvent::ToolBefore,
+                Some("run_command"),
+                &json!({}),
+                dir.path(),
+            )
+            .await;
+        let Verdict::Block(reason) = verdict else {
+            panic!("the child did not refuse: {verdict:?}");
+        };
+        let argv = reason.strip_prefix("argv=").expect(&reason);
+        assert!(
+            argv.split('\u{1f}').any(|arg| arg == AWKWARD_ARG),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn hooks_json_args_are_expanded_and_unsupported_parts_reported() {
+        let text = r#"{"hooks": {
+            "PreToolUse": [{"matcher": "Bash|SubagentHandback", "hooks": [
+                {"type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/a b.mjs", "--x"], "if": "Bash(git *)", "once": true},
+                {"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/plain.sh"}]}],
+            "SubagentStop": [{"hooks": [{"type": "command", "command": "node", "args": []}]}]}}"#;
+        let (hooks, notes) =
+            parse_hooks_json(text, std::path::Path::new("/p"), "plugin:t").unwrap();
+        let with_args = hooks
+            .iter()
+            .find(|h| h.command == "node" && h.event == HookEvent::ToolBefore)
+            .unwrap();
+        assert_eq!(
+            with_args.args.as_deref(),
+            Some(&["/p/a b.mjs".to_string(), "--x".to_string()][..])
+        );
+        // An empty list is still the exec form: no shell.
+        let stop = hooks
+            .iter()
+            .find(|h| h.event == HookEvent::AgentComplete)
+            .unwrap();
+        assert_eq!(stop.args, Some(vec![]));
+        let plain = hooks
+            .iter()
+            .find(|h| h.command.ends_with("plain.sh"))
+            .unwrap();
+        assert!(plain.args.is_none() && plain.command == "/p/plain.sh");
+        let all = notes.join("\n");
+        assert!(all.contains("names SubagentHandback"), "{all}");
+        assert!(all.contains("hook field if is not supported"), "{all}");
+        assert!(all.contains("hook field once is not supported"), "{all}");
+        assert!(
+            all.contains("SubagentStop hooks run when a subagent finishes"),
+            "{all}"
+        );
+    }
+
+    #[test]
+    fn a_hook_specific_permission_deny_blocks_like_a_decision() {
+        let denied = answer(
+            r#"{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "no pushes"}}"#,
+        );
+        assert_eq!(denied.verdict, Verdict::Block("no pushes".into()));
+        let allowed = answer(
+            r#"{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "hello"}}"#,
+        );
+        assert_eq!(allowed.verdict, Verdict::Allow);
+    }
+
+    #[tokio::test]
+    async fn a_hook_is_sent_claudes_event_name_the_agent_id_and_the_working_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("payload.json");
+        let command = if cfg!(windows) {
+            format!("more > \"{}\"", out.display())
+        } else {
+            format!("cat > '{}'", out.display())
+        };
+        let hooks = Hooks::new(vec![hook(HookEvent::AgentComplete, "", &command)]);
+        hooks
+            .run(
+                HookEvent::AgentComplete,
+                None,
+                &json!({"agent_id": "t1", "last_assistant_message": "ok"}),
+                dir.path(),
+            )
+            .await;
+        let seen: Value = serde_json::from_str(&std::fs::read_to_string(out).unwrap()).unwrap();
+        assert_eq!(seen["hook_event_name"], "SubagentStop");
+        assert_eq!(seen["agent_id"], "t1");
+        assert_eq!(seen["cwd"], dir.path().display().to_string());
+    }
+
+    #[test]
+    fn subagent_start_parses_and_a_non_default_shell_is_reported() {
+        assert_eq!(
+            HookEvent::parse("SubagentStart"),
+            Some(HookEvent::AgentSpawn)
+        );
+        let text = r#"{"hooks": {"SubagentStart": [{"hooks": [
+            {"type": "command", "command": "a.ps1", "shell": "powershell"},
+            {"type": "command", "command": "b.sh", "shell": "bash"}]}]}}"#;
+        let (hooks, notes) =
+            parse_hooks_json(text, std::path::Path::new("/p"), "plugin:t").unwrap();
+        assert_eq!(hooks.len(), 2);
+        let all = notes.join(
+            "
+",
+        );
+        assert!(
+            all.contains("hook shell powershell is not supported"),
+            "{all}"
+        );
+        assert!(!all.contains("shell bash"), "{all}");
     }
 }
