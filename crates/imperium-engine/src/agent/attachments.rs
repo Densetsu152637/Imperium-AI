@@ -259,6 +259,7 @@ impl Agent {
                 tags: &tags,
                 session: Some(&self.shared.session_id),
                 needs_tools: false,
+                deadline_s: None,
             },
             self.shared.local.as_deref(),
         );
