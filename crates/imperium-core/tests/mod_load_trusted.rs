@@ -44,7 +44,7 @@ async fn call(connection: &mut Connection, method: &str, params: Value) -> Respo
 
 async fn shake(connection: &mut Connection, name: &str) {
     let handshake = json!({"client": {"name": name, "version": "0"},
-                           "protocol": {"major": 0, "minor": 85}});
+                           "protocol": {"major": 0, "minor": 86}});
     let response = call(connection, "system.handshake", handshake).await;
     assert!(matches!(response.outcome, Outcome::Result(_)));
 }
