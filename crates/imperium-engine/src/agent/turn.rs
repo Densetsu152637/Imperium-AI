@@ -7,6 +7,8 @@ impl Agent {
     /// for the message first; the first message carries their status, so the root decides
     /// whether to resume, re-brief, or cancel them.
     pub(super) async fn take_steering(&mut self) {
+        // A message steered from a labelled conversation labels this agent.
+        self.labelled |= self.shared.labels_of(&self.id);
         let steering = self.inbox.take_steering();
         if steering.is_empty() {
             return;
@@ -211,7 +213,42 @@ impl Agent {
             .iter()
             .filter(|m| matches!(m, ChatMessage::User { .. }))
             .count();
+        let bridge = Arc::new(RatioEvents {
+            shared: Arc::clone(&self.shared),
+            agent: self.id.clone(),
+        });
+        let system = match self.messages.first() {
+            Some(ChatMessage::System { content }) => content.clone(),
+            _ => String::new(),
+        };
+        // What earlier turns left carries the labels the conversation holds: a secret an
+        // earlier turn read keeps the whole conversation from a hosted model.
+        let labels = ::ratio::Labels::from_bits(self.labelled);
+        let history = self
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                ChatMessage::User { content, .. } => Some(crate::ratio::ConvMessage::new(
+                    "user",
+                    content.clone(),
+                    labels,
+                )),
+                ChatMessage::Assistant {
+                    content: Some(text),
+                    tool_calls,
+                } if tool_calls.is_empty() => Some(crate::ratio::ConvMessage::new(
+                    "assistant",
+                    text.clone(),
+                    labels,
+                )),
+                _ => None,
+            })
+            .collect();
         let side = crate::ratio::AgentSide {
+            system,
+            history,
+            text: Some(Arc::clone(&bridge) as Arc<dyn crate::ratio::TextSink>),
+            observer: Some(bridge as Arc<dyn crate::ratio::Observer>),
             runtime: tokio::runtime::Handle::current(),
             spec: model.spec.clone(),
             model_id: model.model.clone(),
@@ -232,12 +269,24 @@ impl Agent {
             self.emit(SessionEvent::Notice { message });
         }
         self.messages.push(ChatMessage::user(text));
+        let labelled = !turn.labels.is_empty();
+        if labelled {
+            self.labelled |= turn.labels.bits();
+        }
         match turn.reply {
             Ok(reply) => {
                 self.messages.push(ChatMessage::Assistant {
                     content: Some(reply.text.clone()),
                     tool_calls: Vec::new(),
                 });
+                if labelled {
+                    // Journalled, so a resumed session keeps the conversation labelled.
+                    self.emit(SessionEvent::ConversationLabelled {
+                        conversation: crate::ratio::MAIN_CONVERSATION as u64,
+                        message: (self.messages.len() - 1) as u64,
+                        labels: self.labelled,
+                    });
+                }
                 self.emit(SessionEvent::TurnCompleted {
                     usage: token_usage(&usage),
                     cost_usd: self.cost(&usage),
@@ -246,6 +295,13 @@ impl Agent {
                 self.outcome(reply.text, true, usage)
             }
             Err((kind, message)) => {
+                if labelled {
+                    self.emit(SessionEvent::ConversationLabelled {
+                        conversation: crate::ratio::MAIN_CONVERSATION as u64,
+                        message: (self.messages.len() - 1) as u64,
+                        labels: self.labelled,
+                    });
+                }
                 let message = format!(
                     "the harness {} raised `{kind}`: {message}",
                     harness.program.name
@@ -256,6 +312,25 @@ impl Agent {
                 self.outcome(message, false, usage)
             }
         }
+    }
+
+    /// A turn refused before it starts: the conversation holds labelled data an earlier turn
+    /// read, and the model is hosted. Nothing is sent and the message is not kept.
+    fn refuse_labelled(&mut self, text: String, attachments: Vec<Attachment>) -> TurnOutcome {
+        let shown = self.shown.take().unwrap_or(text);
+        self.emit(SessionEvent::TurnStarted {
+            text: shown,
+            attachments,
+        });
+        let message = format!(
+            "this conversation holds labelled (secret) data an earlier turn read, so it is \
+             never sent to the hosted model {}; use a local model for this session",
+            self.model.spec
+        );
+        self.emit(SessionEvent::TurnFailed {
+            message: message.clone(),
+        });
+        self.outcome(message, false, Usage::default())
     }
 
     /// Ends a turn early for a pause: the conversation is saved as it stands (every tool call
@@ -300,6 +375,11 @@ impl Agent {
         // The turn driver seam: a session with a Ratio harness
         // runs its root agent's turns as the harness's `@turn` entry; every other agent, and
         // every other session, runs the native loop below.
+        // A message queued from a labelled conversation labels this agent.
+        self.labelled |= self.shared.labels_of(&self.id);
+        if self.labelled != 0 && !self.model.local {
+            return self.refuse_labelled(text, attachments);
+        }
         if self.can_delegate
             && self.id == ROOT_AGENT
             && let Some(harness) = self.shared.ratio_harness.clone()
@@ -386,6 +466,7 @@ impl Agent {
             content,
             images: rendered.images,
         });
+        self.scope_user_parts(self.messages.len() - 1);
         self.checkpoint();
         self.refresh_loader_text();
         let (mut tools, mut tool_texts) = self.offered_tools();
@@ -806,13 +887,20 @@ impl Agent {
                 if searched && let Some(parts) = self.search_result_spans(&output) {
                     self.spans.insert(self.messages.len(), parts);
                 }
+                let planned = Self::plan_set_by(call, &output);
                 self.messages.push(ChatMessage::Tool {
                     tool_call_id: call.id.clone(),
                     content: output,
                 });
+                self.scope_tool_result(planned);
+                if effective_call(call).function.name == "await_tasks" {
+                    self.scope_reports();
+                }
             }
             self.clear_prefetched();
+            let before_files = self.messages.len();
             self.load_instruction_files(&touched);
+            self.scope_messages_from(before_files);
             // A plugin activated in this round offers its tools from the next call.
             if activates {
                 (tools, tool_texts) = self.offered_tools();
@@ -1390,6 +1478,66 @@ fn thinking_finished(since: Instant) -> SessionEvent {
 
 pub(super) fn millis(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The session's events for what a Ratio harness does: its reply text as it streams, its
+/// agents' model calls and a conversation becoming labelled.
+struct RatioEvents {
+    shared: Arc<Shared>,
+    agent: String,
+}
+
+impl crate::ratio::TextSink for RatioEvents {
+    fn delta(&self, text: &str) {
+        self.shared.emitter.emit(
+            &self.agent,
+            SessionEvent::TextDelta {
+                text: text.to_owned(),
+            },
+        );
+    }
+}
+
+impl crate::ratio::Observer for RatioEvents {
+    fn call_started(&self, agent: &str, harness: &str, model: &str) {
+        self.shared.emitter.emit(
+            &self.agent,
+            SessionEvent::HarnessCallStarted {
+                agent: agent.to_owned(),
+                harness: harness.to_owned(),
+                model: model.to_owned(),
+            },
+        );
+    }
+
+    fn call_completed(&self, done: &crate::ratio::CallDone) {
+        self.shared.emitter.emit(
+            &self.agent,
+            SessionEvent::HarnessCallCompleted {
+                agent: done.agent.clone(),
+                harness: done.harness.clone(),
+                model: done.model.clone(),
+                usage: TokenUsage {
+                    prompt_tokens: done.usage.input_tokens,
+                    completion_tokens: done.usage.output_tokens,
+                    cached_tokens: 0,
+                },
+                finish: done.finish.to_owned(),
+                duration_ms: done.duration_ms,
+            },
+        );
+    }
+
+    fn conversation_labelled(&self, conv: i64, message: usize, labels: u32) {
+        self.shared.emitter.emit(
+            &self.agent,
+            SessionEvent::ConversationLabelled {
+                conversation: u64::try_from(conv).unwrap_or(0),
+                message: message as u64,
+                labels,
+            },
+        );
+    }
 }
 
 #[cfg(test)]

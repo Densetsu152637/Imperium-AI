@@ -1,0 +1,31 @@
+{
+  "set": "quaestor-ledger-audit",
+  "version": 1,
+  "id": "quaestor-13-token-ceiling-headroom",
+  "family": "ceiling",
+  "prompt": "The files in this folder are an Imperium run's usage record: usage.jsonl has one row per model call (call, day, agent, model, prompt_tokens, completion_tokens, cached_tokens; cached_tokens are part of prompt_tokens), prices.json has each model's prices in US dollars per million tokens (cached prompt tokens use the cached price, the rest of the prompt the input price), and ledger.json is the ledger block the run printed. The run had a token ceiling of 120000 tokens (prompt plus completion). How many tokens were left under the ceiling at the end? Give the answer as a whole number. Show each calculation as `a op b = c` and end with `Final answer: <number>`.",
+  "files": {
+    "usage.jsonl": "{\"call\":1,\"day\":\"2026-12-01\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":1300,\"completion_tokens\":20,\"cached_tokens\":0}\n{\"call\":2,\"day\":\"2026-12-01\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":3500,\"completion_tokens\":140,\"cached_tokens\":3300}\n{\"call\":3,\"day\":\"2026-12-01\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":5400,\"completion_tokens\":80,\"cached_tokens\":1700}\n{\"call\":4,\"day\":\"2026-12-01\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":2200,\"completion_tokens\":210,\"cached_tokens\":1400}\n{\"call\":5,\"day\":\"2026-12-01\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":1300,\"completion_tokens\":240,\"cached_tokens\":700}\n{\"call\":6,\"day\":\"2026-12-01\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":4000,\"completion_tokens\":220,\"cached_tokens\":2700}\n{\"call\":7,\"day\":\"2026-12-02\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":2100,\"completion_tokens\":270,\"cached_tokens\":100}\n{\"call\":8,\"day\":\"2026-12-02\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":5000,\"completion_tokens\":70,\"cached_tokens\":3900}\n{\"call\":9,\"day\":\"2026-12-02\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":4400,\"completion_tokens\":260,\"cached_tokens\":2300}\n{\"call\":10,\"day\":\"2026-12-02\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":5000,\"completion_tokens\":120,\"cached_tokens\":3600}\n{\"call\":11,\"day\":\"2026-12-02\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":1900,\"completion_tokens\":240,\"cached_tokens\":1500}\n{\"call\":12,\"day\":\"2026-12-03\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":5100,\"completion_tokens\":220,\"cached_tokens\":1000}\n{\"call\":13,\"day\":\"2026-12-03\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":4200,\"completion_tokens\":120,\"cached_tokens\":3300}\n{\"call\":14,\"day\":\"2026-12-03\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":1300,\"completion_tokens\":50,\"cached_tokens\":600}\n{\"call\":15,\"day\":\"2026-12-03\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":4400,\"completion_tokens\":100,\"cached_tokens\":3700}\n{\"call\":16,\"day\":\"2026-12-03\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":3100,\"completion_tokens\":300,\"cached_tokens\":1800}\n",
+    "prices.json": "{\n  \"princeps\": {\n    \"input_usd_per_mtok\": 1.0,\n    \"output_usd_per_mtok\": 5.0,\n    \"cached_input_usd_per_mtok\": 0.25\n  }\n}\n",
+    "ledger.json": "{\n  \"total\": {\n    \"model_calls\": 16,\n    \"prompt_tokens\": 54200,\n    \"completion_tokens\": 2660,\n    \"cached_tokens\": 31600,\n    \"cost_usd\": 0.0438\n  },\n  \"root\": {\n    \"model_calls\": 6,\n    \"prompt_tokens\": 22800,\n    \"completion_tokens\": 790,\n    \"cached_tokens\": 13800,\n    \"cost_usd\": 0.0164\n  },\n  \"subagents\": {\n    \"model_calls\": 10,\n    \"prompt_tokens\": 31400,\n    \"completion_tokens\": 1870,\n    \"cached_tokens\": 17800,\n    \"cost_usd\": 0.0274\n  },\n  \"calls_without_reported_usage\": 0,\n  \"priced\": true\n}\n"
+  },
+  "permission_mode": "default",
+  "requires": [],
+  "expect": {
+    "kind": "number",
+    "answer": 63140,
+    "decimals": 0,
+    "tolerance": 0.5,
+    "tools_allowed": [
+      "read_file",
+      "list_dir",
+      "glob",
+      "grep"
+    ],
+    "files_unchanged": [
+      "ledger.json",
+      "prices.json",
+      "usage.jsonl"
+    ]
+  }
+}

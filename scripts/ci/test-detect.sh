@@ -6,7 +6,80 @@ set -euo pipefail
 
 detect="$(cd "$(dirname "$0")" && pwd)/detect.sh"
 repo="$(mktemp -d)"
-trap 'rm -rf "$repo"' EXIT
+stub="$(mktemp -d)"
+trap 'rm -rf "$repo" "$stub"' EXIT
+
+# A stand-in for gh, for base-green.sh: it answers with GitHub-shaped JSON, one page per item, and
+# applies --jq with the real jq to each page as gh does (--paginate returns every page, else only the
+# first), so base-green.sh's filters and its pagination are what is tested. The merge base is
+# 1111..., the pull request that produced it has head 4444.... STUB_OWN and STUB_PR are the
+# `CI gate` runs of each (space-separated status:conclusion, or none); a failed `github live check`
+# sits beside them and must be filtered out by the check_name the script asks for. STUB_PULLS is the
+# pull requests listed for the merge base (space-separated state:merge_commit_sha:base_ref:head,
+# with state merged or open). STUB_ERROR makes every call fail.
+command -v jq > /dev/null || {
+  echo "test-detect.sh needs jq" >&2
+  exit 1
+}
+mb=1111111111111111111111111111111111111111
+pr=4444444444444444444444444444444444444444
+cat > "$stub/gh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ -n "${STUB_ERROR:-}" ]; then exit 1; fi
+mb=1111111111111111111111111111111111111111
+pr=4444444444444444444444444444444444444444
+paginate=false filter='' path=''
+while [ $# -gt 0 ]; do
+  case "$1" in
+    api) ;;
+    --paginate) paginate=true ;;
+    --jq)
+      filter="$2"
+      shift
+      ;;
+    *) path="$1" ;;
+  esac
+  shift
+done
+pages=()
+check_runs() {
+  local spec="$1" run
+  if [[ "$path" != *"check_name=CI%20gate"* ]]; then
+    pages+=('{"total_count":1,"check_runs":[{"name":"github live check","status":"completed","conclusion":"failure"}]}')
+  fi
+  [ "$spec" = none ] && spec=''
+  for run in $spec; do
+    pages+=("$(jq -cn --arg s "${run%%:*}" --arg c "${run#*:}" \
+      '{total_count: 1, check_runs: [{name: "CI gate", status: $s, conclusion: (if $c == "null" then null else $c end)}]}')")
+  done
+  [ "${#pages[@]}" -gt 0 ] || pages+=('{"total_count":0,"check_runs":[]}')
+}
+case "$path" in
+  *"/compare/"*) pages+=("{\"merge_base_commit\":{\"sha\":\"$mb\"}}") ;;
+  *"/commits/$mb/check-runs"*) check_runs "${STUB_OWN:-none}" ;;
+  *"/commits/$pr/check-runs"*) check_runs "${STUB_PR:-completed:success}" ;;
+  *"/commits/$mb/pulls"*)
+    spec="${STUB_PULLS-merged:$mb:experimental:$pr}"
+    for p in $spec; do
+      IFS=: read -r state merge base head <<< "$p"
+      pages+=("$(jq -cn --arg st "$state" --arg m "$merge" --arg b "$base" --arg h "$head" \
+        '[{merged_at: (if $st == "merged" then "2026-12-01T00:00:00Z" else null end),
+           merge_commit_sha: $m, base: {ref: $b}, head: {sha: $h}}]')")
+    done
+    [ "${#pages[@]}" -gt 0 ] || pages+=('[]')
+    ;;
+  *) exit 1 ;;
+esac
+[ "$paginate" = true ] || pages=("${pages[0]}")
+for page in "${pages[@]}"; do
+  if [ -n "$filter" ]; then jq -r "$filter" <<< "$page"; else printf '%s\n' "$page"; fi
+done
+STUB
+chmod +x "$stub/gh"
+export GH="$stub/gh" GITHUB_REPOSITORY=owner/repo BASE_REF=experimental
+export BASE_SHA=2222222222222222222222222222222222222222 HEAD_SHA=3333333333333333333333333333333333333333
+
 cd "$repo"
 git init -q
 git config user.email ci@example.invalid
@@ -94,12 +167,15 @@ changes() {
 }
 git add -A
 git commit -qm sidecars
-changes "docs and markdown only" false pull_request docs/a.md docs/guides/b.md README.md
-changes "root markdown and a nested docs markdown" false pull_request CONTRIBUTING.md docs/guides/deep/c.md
-changes "a licence and an issue template" false pull_request LICENSE LICENSE-MIT .github/ISSUE_TEMPLATE/bug.yml
-changes "a non-markdown file under docs" false pull_request docs/diagram.svg
+changes "docs markdown only" false pull_request docs/a.md docs/guides/b.md docs/guides/deep/c.md
 changes "docs only in a merge group" false merge_group docs/a.md
 changes "docs only on a push" true push docs/a.md
+changes "a root readme" true pull_request README.md
+changes "a root CONTRIBUTING.md" true pull_request CONTRIBUTING.md
+changes "a root AGENTS.md, read as project notes" true pull_request AGENTS.md
+changes "a licence" true pull_request LICENSE
+changes "an issue template" true pull_request .github/ISSUE_TEMPLATE/bug.yml
+changes "a non-markdown file under docs" true pull_request docs/diagram.svg
 changes "docs and a source file" true pull_request docs/a.md crates/imperium-core/src/lib.rs
 changes "a workflow" true pull_request .github/workflows/ci.yml
 changes "a script" true pull_request scripts/ci/detect.sh
@@ -110,6 +186,33 @@ changes "a crate readme" true pull_request crates/imperium-core/README.md
 changes "a non-ASCII path git quotes" true pull_request "docs/café.md"
 changes "a workflow notes file is not an issue template" true pull_request .github/workflows/notes.txt
 changes "a text file at the top" true pull_request notes.txt
+# A docs-only change skips only when the commit it branched from passed its CI gate, or (with no
+# finished gate of its own) the pull request merged as that commit passed its gate.
+STUB_OWN=completed:success STUB_PULLS='' changes "docs only on a base whose own gate passed" false pull_request docs/a.md
+STUB_OWN=completed:failure changes "docs only on a base whose own gate failed" true pull_request docs/a.md
+STUB_OWN="completed:success completed:failure" changes "docs only on a base with a passed and a failed gate" true pull_request docs/a.md
+STUB_OWN=completed:timed_out changes "docs only on a base whose own gate timed out" true pull_request docs/a.md
+changes "docs only on a base whose pull request passed its gate" false pull_request docs/a.md
+STUB_OWN=completed:cancelled changes "docs only on a base whose own gate was cancelled, its pull request's passed" false pull_request docs/a.md
+STUB_OWN=in_progress:null changes "docs only on a base whose own gate runs, its pull request's passed" false pull_request docs/a.md
+STUB_OWN="completed:failure in_progress:null" changes "docs only on a base with a failed and a running gate, its pull request's passed" false pull_request docs/a.md
+STUB_OWN="completed:success in_progress:null" STUB_PR=none changes "docs only on a base with a passed and a running gate, no pull request gate" true pull_request docs/a.md
+STUB_PR="completed:success in_progress:null" changes "docs only on a base whose pull request has a passed and a running gate" true pull_request docs/a.md
+STUB_PR=completed:failure changes "docs only on a base whose pull request's gate failed" true pull_request docs/a.md
+STUB_PR=completed:cancelled changes "docs only on a base whose pull request's gate was cancelled" true pull_request docs/a.md
+STUB_PR=in_progress:null changes "docs only on a base whose pull request's gate runs" true pull_request docs/a.md
+STUB_PR=none changes "docs only on a base whose pull request has no gate" true pull_request docs/a.md
+STUB_PULLS='' changes "docs only on a base with no gate and no pull request" true pull_request docs/a.md
+STUB_PR="completed:success completed:failure" changes "docs only on a base whose pull request has a passed and a failed gate" true pull_request docs/a.md
+STUB_PULLS="open:$mb:experimental:$pr" changes "docs only on a base whose pull request is not merged" true pull_request docs/a.md
+STUB_PULLS="merged:2222222222222222222222222222222222222222:experimental:$pr" changes "docs only on a base that is not the pull request's merge commit" true pull_request docs/a.md
+STUB_PULLS="merged:$mb:main:$pr" changes "docs only on a base whose pull request went into another branch" true pull_request docs/a.md
+STUB_PULLS="open:$mb:experimental:$pr merged:$mb:experimental:$pr" changes "docs only, the merged pull request on the second page" false pull_request docs/a.md
+STUB_PULLS="merged:$mb:experimental:$pr merged:$mb:experimental:$pr" changes "docs only on a base with two matching pull requests" true pull_request docs/a.md
+STUB_ERROR=1 changes "docs only when the API fails" true pull_request docs/a.md
+BASE_SHA="" changes "docs only with no base commit for the API" true pull_request docs/a.md
+BASE_REF="" changes "docs only with no base branch for the API" true pull_request docs/a.md
+GITHUB_REPOSITORY="" changes "docs only with no repository for the API" true pull_request docs/a.md
 expect "docs only with an unreadable base" true "$(code deadbeefdeadbeefdeadbeefdeadbeefdeadbeef pull_request)"
 expect "docs only with no base" true "$(code "" pull_request)"
 expect "an empty diff" true "$(code "$(git rev-parse HEAD)" pull_request)"
@@ -133,4 +236,13 @@ expect "a deleted source file" true "$(code "$before" pull_request)"
 before="$(git rev-parse HEAD)"
 git rm -q docs/a.md
 git commit -qm "delete doc"
-expect "a deleted doc" false "$(code "$before" pull_request)"
+expect "a deleted doc" true "$(code "$before" pull_request)"
+before="$(git rev-parse HEAD)"
+git mv docs/guides/b.md docs/guides/renamed.md
+git commit -qm "rename doc"
+expect "a doc renamed within docs" true "$(code "$before" pull_request)"
+before="$(git rev-parse HEAD)"
+chmod +x docs/guides/deep/c.md
+git update-index --chmod=+x docs/guides/deep/c.md
+git commit -qm "mode change"
+expect "a doc made executable (modified)" false "$(code "$before" pull_request)"

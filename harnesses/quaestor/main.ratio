@@ -215,3 +215,55 @@ pub harness task(task: TaskInput) -> Report
     }
   }
 }
+
+// Tests: `ratio test quaestor`. They check the harness's decisions with no model call.
+
+const GOOD: Step = { left: 900.0, op: Op.sub, right: 500.0, result: 400.0, result_text: "400" }
+const BAD: Step = { left: 900.0, op: Op.sub, right: 500.0, result: 300.0, result_text: "300" }
+
+test "a right step holds and a wrong one does not" {
+  assert(holds(GOOD), "900 - 500 = 400")
+  assert(not holds(BAD), "900 - 500 = 300")
+}
+
+test "only the wrong steps are reported" {
+  assert(list.len(wrong([GOOD, BAD])) == 1, "one wrong step")
+}
+
+test "a result holds at the precision it is written with" {
+  let third: Step = { left: 10.0, op: Op.div, right: 3.0, result: 3.3, result_text: "3.3" }
+  let cents: Step = { left: 100.0, op: Op.div, right: 3.0, result: 33.33, result_text: "33.33" }
+  let off: Step = { left: 2000000.0, op: Op.add, right: 1000.0, result: 2000000.0, result_text: "2,000,000" }
+  assert(holds(third), "10 / 3 = 3.3")
+  assert(holds(cents), "100 / 3 = 33.33")
+  assert(not holds(off), "2,000,000 + 1,000 = 2,000,000")
+}
+
+test "the final answer is read with separators or bold, and no answer reads as none" {
+  assert(final_number("Total is 1,234.50.\nFinal answer: 1,234.50") == 1234.5, "separators")
+  assert(final_number("**Final answer:** 42") == 42.0, "bold")
+  assert(final_number("no answer here") == none, "none")
+}
+
+test "the final answer must be a step's computed result" {
+  assert(answer_computed(400.0, [BAD, GOOD]), "the last good step")
+  assert(not answer_computed(401.0, [GOOD]), "no step computes it")
+  assert(not answer_computed(400.0, []), "no steps")
+}
+
+test "a QUESTION: reply is read as a question and a final answer is not" {
+  assert(asked("QUESTION: which year?") == "which year?", "the question")
+  assert(asked("Final answer: 4") == none, "an answer")
+}
+
+test "notes are empty exactly when the run is clean" {
+  assert(list.is_empty(notes([], true, false)), "clean")
+  assert(list.len(notes(["1 + 1 is 2, not 3"], false, false)) == 1, "unresolved arithmetic is one note")
+  assert(notes([], false, false) == ["Not verified: the final answer is not the result of a recomputed step."], "an answer no step computes")
+  assert(list.len(notes([], true, true)) == 1, "the step limit")
+}
+
+test "a clean report is ready and a report with notes is partial" {
+  assert(text.starts_with(report_text("Final answer: 4", "Spent: 1 tokens.", []), "Status: ready\nFinal answer: 4"), "ready")
+  assert(text.contains(report_text("Final answer: 4", "Spent: 1 tokens.", ["Not done: x"]), "Status: partial"), "partial")
+}

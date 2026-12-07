@@ -183,6 +183,7 @@ notification models.bench_progress
 notification models.download_progress
 notification pet.state
 notification pull_requests.changed
+notification resource.limited
 notification runtime.install_progress
 notification runtime.update_progress
 notification schedule.event

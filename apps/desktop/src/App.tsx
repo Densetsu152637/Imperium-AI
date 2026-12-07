@@ -53,7 +53,27 @@ import type {
   SessionSubscribeResult,
 } from "@imperium/protocol";
 
-import { DaemonClient, type DaemonConnection } from "./daemon/client";
+import {
+  DaemonClient,
+  type DaemonConnection,
+  agentDelivery,
+  finishedMeanwhile,
+  followUpText,
+  applyEvent,
+  DEFAULT_RESUME_POLICY,
+  markAnswered,
+  markQuestionsAnswered,
+  markSent,
+  newSession,
+  sessionTitle,
+  snapshotSessions,
+  updateSent,
+  type SessionOptions,
+  type SessionState,
+  applyResidency,
+  type Residency,
+  useSessionStore,
+} from "@imperium/client";
 import { findDaemon, rememberDevConnection } from "./daemon/connection";
 import { addColumn, reconcile, removeColumn, sameArrangement, visibleColumns, type Arrangement, type DropTarget } from "./layout/arrangement";
 import { classifyColumns, foldColumns, isNarrow } from "./layout/fold";
@@ -92,7 +112,6 @@ import { NewSessionPanel, type NewSessionOptions } from "./panels/NewSessionPane
 import { AgentsPanel } from "./panels/AgentsPanel";
 import { ReviewPanel } from "./panels/ReviewPanel";
 import { AgentView } from "./panels/AgentView";
-import { agentDelivery, finishedMeanwhile, followUpText } from "./sessions/agentView";
 import { queueParams, type QueueChange } from "./sessions/queue";
 import { builtinParams } from "./sessions/slash";
 import { ModBus, ModFrame } from "./mods/ModFrame";
@@ -109,18 +128,6 @@ import { cleanName } from "./sessions/agents";
 import { environmentById } from "./environments/byId";
 import { useEnvironments } from "./environments/useEnvironments";
 import { projectName, sameFolder, useProjectIcons, type ProjectIcons } from "./environments/projectIcons";
-import {
-  applyEvent,
-  DEFAULT_RESUME_POLICY,
-  markAnswered,
-  markQuestionsAnswered,
-  markSent,
-  newSession,
-  sessionTitle,
-  snapshotSessions,
-  updateSent,
-  type SessionState,
-} from "./sessions/sessions";
 import {
   applySettings,
   ChangeSettingsContext,
@@ -140,7 +147,9 @@ import { formatShortcut } from "./commands/registry";
 import { bindingFor } from "./settings/shortcuts";
 import { CommandPalette, useRegisterCommands } from "./commands/CommandPalette";
 import { splashDone } from "./shared/boot";
+import { FirstUseTips } from "./tour/FirstUseTips";
 import { Tour } from "./tour/Tour";
+import { HelpMenu } from "./tour/HelpMenu";
 import { useTour } from "./tour/useTour";
 import { emitPanelEvent, detachedPanelId, listenPanelEvents, openPanelWindow } from "./shared/panelWindows";
 import { ConnectorsWindow } from "./connectors/ConnectorsWindow";
@@ -149,18 +158,19 @@ import { EnvironmentWindow } from "./environments/EnvironmentWindow";
 import { setDoc, subscribeDoc } from "./shared/store";
 import { useDaemon } from "./shared/DaemonControl";
 import { ModelConfigDialog } from "./models/ModelConfigDialog";
-import { setModelAliases } from "./models/modelNames";
-import { applyResidency, type Residency } from "./sessions/waits";
+import { modelAliases, modelName, setModelAliases } from "./models/modelNames";
 import { hiddenSpecs } from "./models/modelPrefs";
 import { UpdateControl, useUpdates } from "./shared/UpdateControl";
-import type { Cache } from "./shared/cache";
+import { cachedSessions, type Cache } from "./shared/cache";
 import { ConnectionBanner, type Status } from "./shared/ConnectionBanner";
-import { useSessionStore } from "./sessions/useSessionStore";
 import { useLaunchFocus, useWindows } from "./shared/useWindows";
 import { Badge } from "./components/Badge";
 import { IconButton } from "./components/IconButton";
 import { Menu } from "./components/Menu";
 import { attachDaemon, turnCallerFor, userCaller, widensRules, withAttachedDaemon } from "./daemon/userCall";
+
+/** What the shared session logic takes from the app: models are named by their aliases (modelNames.ts). */
+const sessionOptions: SessionOptions = { modelName: (model) => modelName(modelAliases(), model) };
 
 let migrating: Promise<EnvironmentInfo[]> | null = null;
 
@@ -224,7 +234,7 @@ export function App() {
     session,
     openAgent,
     viewedTask,
-  } = useSessionStore(restore ? saved.session : null);
+  } = useSessionStore(restore ? saved.session : null, cachedSessions);
   const {
     environments,
     setEnvironments,
@@ -356,7 +366,7 @@ export function App() {
         setStatus({ kind: "failed", message: "Enter the daemon's URL and token to connect." });
         return;
       }
-      const client = await DaemonClient.connect(target);
+      const client = await DaemonClient.connect(target, { client: { name: "imperium-desktop", version: "0.2.0" } });
       if (attempt !== generation.current) {
         client.close();
         return;
@@ -370,7 +380,7 @@ export function App() {
       const apply = ({ session_id, agent_id, event }: SessionEventParams) =>
         setSessions((all) =>
           all[session_id]
-            ? { ...all, [session_id]: { ...applyEvent(all[session_id], { agent_id, event }), updatedAt: Date.now() } }
+            ? { ...all, [session_id]: { ...applyEvent(all[session_id], { agent_id, event }, Date.now(), sessionOptions), updatedAt: Date.now() } }
             : all,
         );
       client.onNotification((notification) => {
@@ -447,7 +457,7 @@ export function App() {
             });
             setSessions((all) => ({
               ...all,
-              [summary.session_id]: history.reduce((state, event) => applyEvent(state, event), newSession(summary, Date.now())),
+              [summary.session_id]: history.reduce((state, event) => applyEvent(state, event, Date.now(), sessionOptions), newSession(summary, Date.now())),
             }));
           }, 500);
           return;
@@ -496,7 +506,7 @@ export function App() {
             session_id: summary.session_id,
           });
           // Restored sessions keep the daemon's order (later ones first) until they change here.
-          return [summary.session_id, history.reduce((state, event) => applyEvent(state, event), newSession(summary, index))] as const;
+          return [summary.session_id, history.reduce((state, event) => applyEvent(state, event, Date.now(), sessionOptions), newSession(summary, index))] as const;
         }),
       );
       known.current = new Set(restored.map(([id]) => id));
@@ -605,7 +615,7 @@ export function App() {
   }, [client, isDetached, hiddenKey]);
 
   const modHost = useMemo(
-    () => ({ sessions: snapshotSessions(allSessions, environments), selected, client }),
+    () => ({ sessions: snapshotSessions(allSessions, environments, environmentById), selected, client }),
     [allSessions, environments, selected, client],
   );
 
@@ -774,7 +784,7 @@ export function App() {
     const { history } = await daemon.call<SessionSubscribeResult>("session.subscribe", { session_id: sessionId });
     setSessions((all) => ({
       ...all,
-      [sessionId]: history.reduce((state, event) => applyEvent(state, event), newSession(summary, Date.now())),
+      [sessionId]: history.reduce((state, event) => applyEvent(state, event, Date.now(), sessionOptions), newSession(summary, Date.now())),
     }));
   };
 
@@ -1708,6 +1718,7 @@ export function App() {
           />
         )}
         <div className="titlebar-tools">
+          <HelpMenu onTour={startTour} onSettings={(section) => { setSettingsRequest({ section }); setShowSettings(true); }} />
           <IconButton
             icon={Plug}
             onClick={() => setShowConnectors((open) => !open)}
@@ -1807,6 +1818,7 @@ export function App() {
         />
       )}
       <CommandPalette detached={false} />
+      {!touring && !isDetached && <FirstUseTips settings={settings} changeSettings={changeSettings} />}
       {touring && <Tour hold={approvalsWaiting && tourAuto} onEnd={endTour} />}
       {deleting && sessions[deleting] && (
         <DeleteSessionDialog

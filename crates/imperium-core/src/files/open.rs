@@ -125,7 +125,7 @@ mod imp {
     /// One component, opened without following it.
     fn open_child(parent: &std::fs::File, name: &Path) -> Result<std::fs::File, OpenError> {
         let child = cap_primitives::fs::open_dir_nofollow(parent, name).map_err(|error| {
-            if is_link_error(&error) {
+            if is_link_error(&error) || is_link_reported_as_not_a_folder(&error, parent, name) {
                 OpenError::Link
             } else {
                 OpenError::Io(error)
@@ -146,6 +146,30 @@ mod imp {
             return Err(OpenError::Link);
         }
         Ok(child)
+    }
+
+    /// macOS answers `O_NOFOLLOW | O_DIRECTORY` on a symbolic link with ENOTDIR instead of
+    /// ELOOP; a component that is a link there is still a link.
+    #[cfg(unix)]
+    fn is_link_reported_as_not_a_folder(
+        error: &std::io::Error,
+        parent: &std::fs::File,
+        name: &Path,
+    ) -> bool {
+        use rustix::fs::{AtFlags, FileType, statat};
+        use rustix::io::Errno;
+        error.raw_os_error() == Some(Errno::NOTDIR.raw_os_error())
+            && statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Symlink)
+    }
+
+    #[cfg(windows)]
+    fn is_link_reported_as_not_a_folder(
+        _error: &std::io::Error,
+        _parent: &std::fs::File,
+        _name: &Path,
+    ) -> bool {
+        false
     }
 
     fn is_link_error(error: &std::io::Error) -> bool {

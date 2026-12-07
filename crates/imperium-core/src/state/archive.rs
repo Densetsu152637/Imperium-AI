@@ -276,7 +276,9 @@ impl DaemonState {
         }
         meta["pull_request_url"] = summary.pull_request_url.clone().into();
         write_meta(&path, &meta.to_string())?;
-        session.stop_processes();
+        // Finished before the scratch folder is deleted below: a command still running in it
+        // would keep the folder from being removed.
+        run_blocking(|| session.stop_processes_now());
         // Dropping the daemon's handle stops the session once its current step ends.
         self.sessions
             .lock()
@@ -450,6 +452,17 @@ impl DaemonState {
             .get(id)
             .cloned()
             .unwrap_or_default()
+    }
+}
+
+/// Runs `work`, which blocks for a while, without holding a runtime worker thread still (the
+/// archive and delete paths are called from async code as well as from plain threads).
+pub(super) fn run_blocking<R>(work: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) if runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(work)
+        }
+        _ => work(),
     }
 }
 
