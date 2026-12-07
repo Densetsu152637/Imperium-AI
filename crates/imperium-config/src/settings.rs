@@ -1389,14 +1389,15 @@ impl Default for ResumeSettings {
 /// The phone listener (see docs/15-mobile-and-remote.md). Off unless `bind` is set.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PhoneSettings {
-    /// Address to serve phones on, such as `127.0.0.1:7681`. The listener speaks plain HTTP and
-    /// WebSocket, so only a loopback address is accepted unless
-    /// `allow_lan` is set; reach it from a phone through an encrypting proxy such as
-    /// `tailscale serve`.
+    /// Address to serve phones on, such as `127.0.0.1:7681`. Without `allow_lan` the listener
+    /// speaks plain HTTP and WebSocket, so only a loopback address is accepted; reach it from a
+    /// phone through an encrypting proxy such as `tailscale serve`.
     #[serde(default)]
     pub bind: Option<String>,
-    /// Allows a `bind` that other computers can reach. Risky: pairing codes, device tokens and
-    /// everything the phone is shown cross that network unencrypted.
+    /// Allows a `bind` that other computers can reach, and makes the listener serve HTTPS and WSS
+    /// only, with a self-signed certificate whose fingerprint `imperium phone pair` prints. Risky
+    /// on a shared network: a phone must accept the certificate warning, so compare the
+    /// fingerprint first.
     #[serde(default)]
     pub allow_lan: bool,
 }
