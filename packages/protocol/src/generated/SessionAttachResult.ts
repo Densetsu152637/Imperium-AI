@@ -11,4 +11,10 @@ vision: boolean,
  * For an image of at most 4 MiB given by `path`: its bytes as a `data:` URL, so the client
  * can draw a thumbnail.
  */
-image_data?: string, };
+image_data?: string, 
+/**
+ * Set when the session's model cannot see this image (or PDF) but another model will
+ * describe it for the model at send time, so the client can say so instead of "path only".
+ * Absent from daemons that do not tell.
+ */
+describe?: boolean, };
