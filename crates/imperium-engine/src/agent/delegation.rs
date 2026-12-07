@@ -1439,7 +1439,7 @@ pub(super) async fn run_subagent(
                 report: truncate(&answer.report, EVENT_OUTPUT_CHARS),
                 usage: TokenUsage::default(),
                 cost_usd: None,
-                result: super::result::parsed(&answer.report),
+                result: super::result::parsed(&answer.report).map(Box::new),
                 at_ms: Some(imperium_api::time::unix_ms()),
             },
         );
@@ -1564,7 +1564,7 @@ pub(super) async fn run_subagent(
             report: truncate(&outcome.text, EVENT_OUTPUT_CHARS),
             usage: token_usage(&outcome.usage),
             cost_usd: outcome.cost_usd,
-            result: result.clone(),
+            result: result.clone().map(Box::new),
             at_ms: Some(imperium_api::time::unix_ms()),
         },
     );

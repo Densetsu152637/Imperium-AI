@@ -227,7 +227,9 @@ fn finished(events: &[AgentEvent]) -> (bool, Option<SubagentResult>) {
     events
         .iter()
         .find_map(|event| match &event.event {
-            SessionEvent::TaskFinished { ok, result, .. } => Some((*ok, result.clone())),
+            SessionEvent::TaskFinished { ok, result, .. } => {
+                Some((*ok, result.as_deref().cloned()))
+            }
             _ => None,
         })
         .expect("task_finished")
