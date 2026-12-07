@@ -729,13 +729,18 @@ mod tests {
 
     #[test]
     fn a_grant_of_a_socket_is_refused() {
-        // A socket path must fit in sun_path (108 bytes), which the target folder may not.
-        let dir = tempfile::Builder::new()
-            .prefix("sock-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        // Not under /tmp, which is refused before the file's kind is looked at. A socket path
+        // must fit in sun_path (108 bytes), which the scratch folder's may not, so the socket is
+        // bound through the folder's descriptor in /proc/self/fd.
+        let dir = scratch();
         let socket = dir.path().join("agent.sock");
-        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let handle = fs::File::open(dir.path()).unwrap();
+        let short = format!(
+            "/proc/self/fd/{}/agent.sock",
+            std::os::fd::AsRawFd::as_raw_fd(&handle)
+        );
+        let _listener = std::os::unix::net::UnixListener::bind(&short).unwrap();
+        assert!(socket.exists(), "the socket is bound in the scratch folder");
         let mut bad = spec("/cache/sb");
         bad.read_grants = vec![socket];
         let error = backend(None).arguments(&bad).unwrap_err();

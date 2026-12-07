@@ -252,11 +252,15 @@ async fn it_writes_no_host_path() {
         )
         .await;
     assert_eq!(done.outcome, Outcome::Exited(0), "{}", done.stderr_text());
-    assert!(
-        !done.stdout_text().contains("WROTE"),
-        "{}",
-        done.stdout_text()
-    );
+    // The host's temporary file lies under `/tmp`, which inside is the run's own `tmp/`: writing
+    // that name there succeeds and lands in the run, so only the host file is checked for it.
+    let wrote = done.stdout_text();
+    for canary in canaries.iter().filter(|c| c.as_path() != temp.path()) {
+        assert!(
+            !wrote.contains(&format!("WROTE:{}", canary.display())),
+            "{wrote}"
+        );
+    }
     for canary in &canaries {
         assert_eq!(
             fs::read_to_string(canary).unwrap(),
