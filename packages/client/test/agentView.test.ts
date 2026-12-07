@@ -1,5 +1,5 @@
 // A subagent opened in the main panel: its title, how long it has run, and how a message typed
-// to it is delivered (src/sessions/agentView.ts). Run with `pnpm test` (node's test runner).
+// to it is delivered (src/sessions/agentView.ts). Run with `pnpm -F @imperium/client test` (node's test runner).
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";

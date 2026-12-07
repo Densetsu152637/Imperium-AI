@@ -1,4 +1,4 @@
-// Tool-call rows in the transcript (src/sessions/toolCalls.ts). Run with `pnpm test` (node's test runner).
+// Tool-call rows in the transcript (src/sessions/toolCalls.ts). Run with `pnpm -F @imperium/client test` (node's test runner).
 
 import assert from "node:assert/strict";
 import { test } from "node:test";

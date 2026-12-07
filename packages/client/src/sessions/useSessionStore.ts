@@ -3,12 +3,12 @@
 
 import { useMemo, useRef, useState } from "react";
 
-import { cachedSessions } from "../shared/cache";
-import type { SessionState } from "./sessions";
+import type { SessionState } from "./sessions.ts";
 
-/** `initialSelected`: the session the layout last had open, when it is restored. */
-export function useSessionStore(initialSelected: string | null) {
-  const [sessions, setSessions] = useState<Record<string, SessionState>>(cachedSessions);
+/** `initialSelected`: the session the layout last had open, when it is restored. `initialSessions`: the
+ * sessions the window last knew, shown until the daemon answers (the app keeps that cache). */
+export function useSessionStore(initialSelected: string | null, initialSessions: () => Record<string, SessionState>) {
+  const [sessions, setSessions] = useState<Record<string, SessionState>>(initialSessions);
   const [selected, setSelected] = useState<string | null>(initialSelected);
   /** A subagent whose log the main panel shows in place of its session's transcript. */
   const [agentView, setAgentView] = useState<{ sessionId: string; agentId: string } | null>(null);

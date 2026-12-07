@@ -1,4 +1,4 @@
-// The Preview panel's URL rule and the takeover state (src/sessions/preview.ts). Run with `pnpm test`.
+// The Preview panel's URL rule and the takeover state (src/sessions/preview.ts). Run with `pnpm -F @imperium/client test`.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
