@@ -27,40 +27,48 @@ const RUN_CALLS: [&str; 2] = [".status()", ".output()"];
 /// the check (or the reason it needs none) before adding the line.
 const SPAWN_POINTS: &[(&str, &str, usize, &str)] = &[
     (
-        "exec.rs",
-        "Command::new(",
+        "caps.rs",
+        ".spawn()",
         2,
-        "shell(): builds `cmd /C` or `sh -c` for a tier or a daemon helper; tool calls reach it \
-         only through Sandbox::workspace_command, which checks the flag",
+        "Capped::spawn, the one start of every command (plain, or in its cap unit): reached only \
+         from run_command and Processes::start, which check the flag first and build through \
+         Sandbox::workspace_command, from ProcessRunner (below), and from the daemon's own \
+         scheduler, which is no workspace's",
+    ),
+    (
+        "caps.rs",
+        "Command::new(",
+        3,
+        "quietly() (`rm -f` of a container by the ID its own run wrote, or taskkill and kill of \
+         a background command, which only stop what already started), the container runtime's \
+         read-only `info` probe and the `stats` poll of a container this run started: \
+         container_run is reached only from run_command and Processes::start after the flag \
+         check",
+    ),
+    ("caps.rs", ".status()", 1, "quietly(), as above"),
+    (
+        "caps.rs",
+        ".output()",
+        2,
+        "the `info` probe and the `stats` poll, as above",
     ),
     (
         "exec.rs",
-        ".spawn()",
-        1,
-        "run_command: checks the flag first, and builds through Sandbox::workspace_command",
-    ),
-    (
-        "processes.rs",
         "Command::new(",
-        1,
-        "quietly(): taskkill, kill or docker rm, which only stop a background command that \
-         already started",
-    ),
-    ("processes.rs", ".status()", 1, "quietly(), as above"),
-    (
-        "processes.rs",
-        ".spawn()",
-        1,
-        "Processes::start: checks the flag first, and builds through Sandbox::workspace_command",
+        4,
+        "shell(): builds `cmd /C` or `sh -c` for a tier or a daemon helper; tool calls reach it \
+         only through Sandbox::workspace_command, which checks the flag. program(): an argument \
+         list with no shell, called only by the daemon's hook runner (imperium-extensions \
+         hooks.rs) for a hook the user configured or approved; no tool call reaches it",
     ),
     (
         "runtime.rs",
         "Command::new(",
         1,
-        "ProcessRunner, a remote runtime's client: reached only through remote_files, whose \
-         remote() checks the flag before the runner is asked",
+        "ProcessRunner, a remote runtime's client, started by caps::run_capped: a workspace \
+         reaches it only through remote_files, whose remote() checks the flag before the runner \
+         is asked; the daemon's own runtime checks also call it, and those belong to no workspace",
     ),
-    ("runtime.rs", ".spawn()", 1, "ProcessRunner, as above"),
     (
         "sandbox.rs",
         "Command::new(",

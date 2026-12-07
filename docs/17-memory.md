@@ -165,7 +165,7 @@ in front of every session that has no project, and overflow Home's 24,000 charac
 ## Memory entries
 
 One fact per Markdown file with front matter, the same shape Claude Code and the
-Agent-Custom-Workflow learning lessons use, so existing memories import without conversion:
+Imperium Doctrine learning lessons use, so existing memories import without conversion:
 
 ```markdown
 ---

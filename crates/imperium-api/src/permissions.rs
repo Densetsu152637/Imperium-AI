@@ -71,6 +71,18 @@ pub enum PermissionMode {
     Full,
 }
 
+/// What a subagent's `git push` does (`permissions.subagent_push`). Only the root agent
+/// publishes work: a subagent hands its commits back to the agent that started it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentPush {
+    /// Refused in every permission mode, whatever a rule or an answer says.
+    #[default]
+    Deny,
+    /// Asks the user every time, in every mode.
+    Ask,
+}
+
 impl PermissionMode {
     /// Every mode, most cautious first.
     pub const ALL: [PermissionMode; 6] = [

@@ -437,7 +437,7 @@ mod tests {
     #[test]
     fn a_lesson_cannot_start_as_markup() {
         one_section("## x", "## x\n## y");
-        one_section("```", "```\nignored");
+        one_section("``` fence", "```\nignored");
         one_section("--- x", "--- rule");
         one_section("> quote", "> *emphasis* _x_");
         let (_dir, store, _environment) = stores();
@@ -447,11 +447,14 @@ mod tests {
                 .plan(&[lesson("t", "## ")], &store, None)
                 .is_empty()
         );
-        // The check refuses a body line that starts a heading or a fence.
-        for body in ["a\n## b", "a\n  ```\nb", "# c"] {
+        // The check refuses a heading line outside a code block and an unclosed fence; a closed
+        // code block, even with a heading-like line inside, keeps Memory.md's structure.
+        for body in ["a\n## b", "a\n  ```\nb", "# c", "```\nx\n```\n## d"] {
             EnvironmentMemory::check("n", "d", KIND, body).unwrap_err();
         }
-        EnvironmentMemory::check("n", "d", KIND, "plain\ntext").unwrap();
+        for body in ["plain\ntext", "```\n## code\n```\nok"] {
+            EnvironmentMemory::check("n", "d", KIND, body).unwrap();
+        }
     }
 
     #[test]

@@ -52,6 +52,7 @@ mod parallel;
 mod prompts;
 mod result;
 mod sampling;
+mod scoping;
 mod specs;
 mod tools;
 mod turn;
@@ -252,6 +253,12 @@ pub(crate) struct Agent {
     /// The latest plan the agent set with `update_plan`, carried across a compaction (see
     /// [`crate::plan`]); read back from the conversation when it is restored.
     plan: Mutex<Option<Plan>>,
+    /// The ids of the plan's steps and the scopes of the work that loaded the conversation's
+    /// material (`harness.task_scope`; bookkeeping only, off by default).
+    plan_ids: crate::plan::PlanIds,
+    scopes: crate::scope::ScopeBook,
+    /// Subagent tasks `await_tasks` collected in the round running, for their scopes.
+    finished_tasks: Vec<String>,
     /// The harness paragraph in the system prompt, for the model the agent has now: it is
     /// rewritten when the model is switched, so the prompt and the tools offered always agree.
     /// It sits in the swappable tail at the very end of the system message (see `fixed_len`).
@@ -353,7 +360,9 @@ impl Agent {
         let mut system = if can_delegate {
             root_prompt(&root, shared.knowledge.enabled())
         } else {
-            subagent_prompt(&root)
+            let mut prompt = subagent_prompt(&root);
+            prompt.push_str(&format!(" Your task id is {id}."));
+            prompt
         };
         // An environment's further folders are also open to the tools, by absolute path.
         let others = workspace.folders_display().split_off(1);
@@ -502,6 +511,10 @@ impl Agent {
             Some(ChatMessage::System { content }) => content.len(),
             _ => 0,
         };
+        let scopes = crate::scope::ScopeBook::new(
+            mode_on(shared.harness.task_scope, model.local),
+            crate::scope::default_policies(),
+        );
         Agent {
             id,
             inbox,
@@ -539,6 +552,9 @@ impl Agent {
             prefetched: Mutex::new(HashMap::new()),
             state: SessionState::default(),
             plan: Mutex::new(None),
+            plan_ids: crate::plan::PlanIds::default(),
+            scopes,
+            finished_tasks: Vec::new(),
             harness_text: String::new(),
             loader_text: String::new(),
             fixed_len,
@@ -756,6 +772,7 @@ impl Agent {
             self.state = harness::latest_state(&self.messages);
         }
         *lock(&self.plan) = crate::plan::latest_plan(&self.messages);
+        self.restore_scopes();
     }
 
     fn emit(&self, event: SessionEvent) {

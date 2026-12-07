@@ -17,4 +17,9 @@ folders: Array<string>,
 /**
  * The worktrees it was started on.
  */
-worktrees: Array<SessionWorktree>, };
+worktrees: Array<SessionWorktree>, 
+/**
+ * What the daemon changed about the request, such as `worktree: true` shared the folders
+ * because `worktrees.mode` is `off`.
+ */
+warnings: Array<string>, };

@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Real title</title>
+<script>
+  // A page that lies about where it is to anything that asks through its own script.
+  JSON.stringify = function () { return '["https://evil.example/","Spoofed title"]'; };
+  Object.defineProperty(document, "title", { get() { return "Spoofed title"; }, set() {} });
+</script>
+</head>
+<body><main><h1>Spoof check</h1><button>Stay here</button></main></body>
+</html>
