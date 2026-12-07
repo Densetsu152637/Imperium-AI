@@ -547,7 +547,7 @@ fn classify(stderr: &str) -> ProbeReason {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::run::RunPaths;
