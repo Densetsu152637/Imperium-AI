@@ -99,11 +99,38 @@ async fn run() -> anyhow::Result<()> {
     // is bound after the single-instance lock, so a leftover socket from a crash is safe to
     // replace. A socket that cannot be opened is logged rather than fatal: the loopback listener
     // still serves the app, only evaluation runs and plugin approvals need the socket.
+    // A folder chosen with `daemon.socket_dir` (the server image's, bind-mounted from the host) is
+    // the one way in over SSH, so a folder the daemon refuses (a link, another owner, group or
+    // other bits) stops the start with the reason instead of leaving a server nobody can reach.
+    // A Windows daemon listens on a named pipe, which has no folder: the setting is ignored, and
+    // a pipe that cannot open stays a warning.
+    let socket_dir = if cfg!(windows) {
+        if settings.daemon.socket_dir.is_some() {
+            tracing::warn!("ignoring daemon.socket_dir: the daemon listens on a named pipe here");
+        }
+        None
+    } else {
+        settings.daemon.socket_dir.as_deref()
+    };
     let ipc = if settings.daemon.socket {
-        match imperium_ipc::Listener::bind(paths.data_dir()) {
+        let bound = match socket_dir {
+            Some(folder) => imperium_ipc::Listener::bind_in(folder),
+            None => imperium_ipc::Listener::bind(paths.data_dir()),
+        };
+        match bound {
             Ok(listener) => {
                 tracing::info!(socket = %listener.address(), "listening on a local socket");
                 Some(listener)
+            }
+            Err(error) if socket_dir.is_some() => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "daemon.socket_dir {} was refused",
+                        socket_dir
+                            .map(|folder| folder.display().to_string())
+                            .unwrap_or_default()
+                    )
+                });
             }
             Err(error) => {
                 tracing::warn!(%error, data_dir = %paths.data_dir().display(), "could not open the local socket; evaluation runs and plugin approvals need it");
@@ -124,6 +151,31 @@ async fn run() -> anyhow::Result<()> {
         },
     )
     .context("could not write the endpoint file")?;
+    // In a chosen socket folder the daemon also writes `endpoint.json`: the same endpoint, with
+    // the socket named relative to the folder, which `imperium remote connect --server-dir`
+    // reads over SSH with `cat`. Written after the socket exists and removed with it.
+    let _socket_endpoint = match (socket_dir, &ipc) {
+        (Some(folder), Some(_)) if cfg!(unix) => Some(
+            EndpointFile::write(
+                &Paths::socket_dir_endpoint_file(folder),
+                &DaemonEndpoint {
+                    url: format!("ws://{address}/rpc"),
+                    token: token.as_str().to_string(),
+                    pid: std::process::id(),
+                    protocol: PROTOCOL_VERSION,
+                    socket: Some(imperium_config::SOCKET_FILE.to_string()),
+                },
+            )
+            .context("could not write endpoint.json in the socket folder")?,
+        ),
+        _ => None,
+    };
+    // The folder was checked when the socket was bound; this says it is still the same folder now
+    // that the token has been written into it.
+    if let Some(ipc) = &ipc {
+        ipc.verify_folder()
+            .context("the socket folder changed while the daemon was starting")?;
+    }
     tracing::info!(%address, protocol = %PROTOCOL_VERSION, "imperium-core listening");
 
     let (stop, _) = watch::channel(false);
@@ -218,6 +270,16 @@ async fn run() -> anyhow::Result<()> {
         daemon.stop_background_processes(BACKGROUND_STOP_WAIT),
         daemon.stop_terminals(BACKGROUND_STOP_WAIT),
     );
+    // Containers of stopped commands are removed by ID in the background: let those removals
+    // finish (briefly) so none is left running once the daemon is gone.
+    let left = tokio::task::spawn_blocking(|| {
+        imperium_tools::flush_container_removals(BACKGROUND_STOP_WAIT)
+    })
+    .await
+    .unwrap_or(0);
+    if left > 0 {
+        tracing::warn!(left, "container removals still running at shutdown");
+    }
     if tokio::time::timeout(BACKGROUND_STOP_WAIT, daemon.stop_speech())
         .await
         .is_err()

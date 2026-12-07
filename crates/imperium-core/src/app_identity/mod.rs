@@ -579,6 +579,10 @@ mod tests {
             self.asked.lock().unwrap().push(plugin.to_string());
             self.answer.clone()
         }
+
+        fn check_trust(&self, id: &str, _content: &str) -> Presence {
+            self.check(id)
+        }
     }
 
     /// One whole approval of `home`'s plugin with `verifier` and `presence`.

@@ -7,12 +7,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ::ratio::Value;
 use ::ratio::frame::FrameCtx;
 use ::ratio::host::{HostError, Operation, SinkRule, operation_rule};
+use ::ratio::{Labels, Value};
 use imperium_api::framing::ratio::frame_data;
 
-use super::{MAIN_CONVERSATION, RatioHost};
+use super::{ConvMessage, MAIN_CONVERSATION, RatioHost};
 
 /// The longest a `meta.setting` value may be (Ratio chapter 06): a longer one is refused when
 /// it is read.
@@ -27,6 +27,12 @@ fn arg<'a>(op: &'a Operation, name: &str) -> Option<&'a Value> {
 
 fn text_arg(op: &Operation, name: &str) -> Option<String> {
     arg(op, name).and_then(Value::as_text).map(str::to_owned)
+}
+
+fn int_arg(op: &Operation, name: &str) -> Result<i64, HostError> {
+    arg(op, name)
+        .and_then(Value::as_int)
+        .ok_or_else(|| invalid(&format!("`{name}` is missing")))
 }
 
 fn labelled(op: &Operation) -> bool {
@@ -63,18 +69,159 @@ impl RatioHost {
         }
         match &*op.builtin {
             "context.main" => Ok(Value::int(MAIN_CONVERSATION)),
+            "context.current" => Ok(Value::int(self.current_conversation(frame)?.0 as i64)),
+            "context.new" => {
+                let system = op
+                    .prompt("system")
+                    .map(|r| super::models::rendered_text(r))
+                    .unwrap_or_default();
+                Ok(Value::int(
+                    self.convs.create(&self.convs.owner(&frame.path), system),
+                ))
+            }
+            "context.fork" => {
+                let id = self.conv_arg(op)?;
+                Ok(Value::int(self.convs.fork(
+                    &self.convs.owner(&frame.path),
+                    id,
+                    None,
+                )?))
+            }
+            "context.fork_at" => {
+                let id = self.conv_arg(op)?;
+                let mark = int_arg(op, "mark")?;
+                let upto = usize::try_from(mark).map_err(|_| invalid("a negative mark"))?;
+                Ok(Value::int(self.convs.fork(
+                    &self.convs.owner(&frame.path),
+                    id,
+                    Some(upto),
+                )?))
+            }
+            "context.mark" => Ok(Value::int(self.convs.mark(self.conv_arg(op)?)?)),
+            "context.rollback" => {
+                let id = self.conv_arg(op)?;
+                let owner = self.owner_of(frame, id);
+                Ok(Value::int(self.convs.rollback(
+                    &owner,
+                    id,
+                    int_arg(op, "mark")?,
+                )?))
+            }
+            "context.labelled" => Ok(Value::bool(
+                !self.convs.labels(self.conv_arg(op)?)?.is_empty(),
+            )),
             "context.append_turn" => {
-                self.check_main(op)?;
+                let id = self.main_arg(op)?;
+                self.once_per_turn(op)?;
                 let turn = arg(op, "turn").ok_or_else(|| invalid("`turn` is missing"))?;
-                let text = turn_text(turn);
-                self.append_main("user", text);
+                self.append_main("user", turn_text(turn), turn.scan());
+                debug_assert_eq!(id, MAIN_CONVERSATION);
+                Ok(Value::unit())
+            }
+            "context.append_task" => {
+                self.main_arg(op)?;
+                self.once_per_turn(op)?;
+                let task = arg(op, "task").ok_or_else(|| invalid("`task` is missing"))?;
+                let brief = task
+                    .field("brief")
+                    .and_then(|b| b.as_text().map(str::to_owned))
+                    .unwrap_or_default();
+                self.append_main(
+                    "user",
+                    imperium_api::framing::ratio::frame_task(&brief),
+                    task.scan(),
+                );
                 Ok(Value::unit())
             }
             "context.append_assistant" => {
-                self.check_main(op)?;
-                let text = text_arg(op, "text").unwrap_or_default();
-                self.append_main("assistant", text);
+                let id = self.conv_arg(op)?;
+                let owner = self.owner_of(frame, id);
+                let value = arg(op, "text");
+                let text = value
+                    .and_then(Value::as_text)
+                    .map(str::to_owned)
+                    .unwrap_or_default();
+                // A reply written by the program after a secret is labelled like any other.
+                let labels = value.map_or(Labels::NONE, Value::scan);
+                self.convs.append_reply(&owner, id, text, labels)?;
+                self.note_labelled(id);
                 Ok(Value::unit())
+            }
+            "context.notice" => {
+                let id = self.conv_arg(op)?;
+                let owner = self.owner_of(frame, id);
+                let mut text = text_arg(op, "text").unwrap_or_default();
+                let data = arg(op, "data").filter(|d| !d.is_none());
+                if let Some(data) = data.and_then(Value::as_text) {
+                    text.push_str("\n\n");
+                    text.push_str(&frame_data("notice", data));
+                }
+                let labels = data.map_or(Labels::NONE, Value::scan);
+                self.convs
+                    .append(&owner, id, ConvMessage::new("user", text, labels))?;
+                self.note_labelled(id);
+                Ok(Value::unit())
+            }
+            "context.safe_point" => {
+                let id = self.conv_arg(op)?;
+                if id != MAIN_CONVERSATION {
+                    return Err(HostError::unsupported(
+                        "`context.safe_point` is answered for the main conversation only",
+                    ));
+                }
+                let (steered, notices) = self.take_safe_point();
+                let steered: Vec<Value> = steered.iter().map(|t| Value::text(t)).collect();
+                Value::record(vec![
+                    (
+                        "steered",
+                        Value::list(steered).map_err(|e| invalid(&format!("{e:?}")))?,
+                    ),
+                    (
+                        "notices",
+                        Value::int(i64::try_from(notices).unwrap_or(i64::MAX)),
+                    ),
+                    ("compacted", Value::bool(false)),
+                    (
+                        "paused_agents",
+                        Value::list(Vec::new()).map_err(|e| invalid(&format!("{e:?}")))?,
+                    ),
+                ])
+                .map_err(|e| invalid(&format!("{e:?}")))
+            }
+            "context.append_user" => Err(HostError::unsupported(
+                "`context.append_user` renders a prompt, which needs Ratio's render function; it \
+                 is not in this release's pin, and the conversation is unchanged",
+            )),
+            "context.system"
+            | "context.system_default"
+            | "context.messages"
+            | "context.last"
+            | "context.excerpt"
+            | "context.snapshot"
+            | "context.tokens"
+            | "context.fits" => Err(HostError::unsupported(format!(
+                "`{}` returns a value Imperium cannot build before Ratio's public API gives \
+                     it a constructor (a prompt, a transcript or a count)",
+                op.builtin
+            ))),
+            "context.window" => Ok(self
+                .window_of(frame, op)
+                .and_then(|w| i64::try_from(w).ok())
+                .map_or_else(Value::none, Value::int)),
+            "context.remaining" => {
+                let id = self.conv_arg(op)?;
+                let view = self.convs.peek(id)?;
+                let used: u64 = view
+                    .messages
+                    .iter()
+                    .map(|m| super::estimate_tokens(&m.text))
+                    .sum::<u64>()
+                    + super::estimate_tokens(&view.system);
+                Ok(self
+                    .window_of(frame, op)
+                    // The reply reserve is 15 % of the window.
+                    .map(|w| i64::try_from(w - w / 100 * 15).unwrap_or(i64::MAX) - used as i64)
+                    .map_or_else(Value::none, Value::int))
             }
             // A task's `raw` is a `Json` value, which a host cannot build through Ratio's public
             // API at the pin: the run's task is not given (Consul then takes its defaults).
@@ -166,16 +313,47 @@ impl RatioHost {
         Ok(Value::text(value))
     }
 
-    fn check_main(&self, op: &Operation) -> Result<(), HostError> {
-        match arg(op, "conv").and_then(Value::as_int) {
-            Some(MAIN_CONVERSATION) => Ok(()),
-            _ => Err(HostError::NotFound {
-                message: format!(
-                    "`{}`: stage 1 keeps only the main conversation (more come in stage 2)",
-                    op.builtin
-                ),
-            }),
+    /// The conversation an operation names.
+    fn conv_arg(&self, op: &Operation) -> Result<i64, HostError> {
+        arg(op, "conv")
+            .and_then(Value::as_int)
+            .ok_or_else(|| invalid("`conv` is missing"))
+    }
+
+    /// The main conversation, for the operations that write only there.
+    fn main_arg(&self, op: &Operation) -> Result<i64, HostError> {
+        match self.conv_arg(op)? {
+            MAIN_CONVERSATION => Ok(MAIN_CONVERSATION),
+            _ => Err(invalid(&format!(
+                "`{}` writes to the main conversation only",
+                op.builtin
+            ))),
         }
+    }
+
+    /// The frame that writes to `id`: the main conversation is written by the entry, any
+    /// other by the frame's owner (a block's nearest non-block ancestor).
+    fn owner_of(&self, frame: &FrameCtx, id: i64) -> String {
+        if id == MAIN_CONVERSATION {
+            String::new()
+        } else {
+            self.convs.owner(&frame.path)
+        }
+    }
+
+    /// `append_turn` and `append_task` run once a turn.
+    fn once_per_turn(&self, op: &Operation) -> Result<(), HostError> {
+        let mut done = super::lock(&self.turn_appended);
+        if *done {
+            return Err(invalid(&format!("`{}` twice in one turn", op.builtin)));
+        }
+        *done = true;
+        Ok(())
+    }
+
+    /// The window of the conversation's model (the frame's), when known.
+    fn window_of(&self, frame: &FrameCtx, _op: &Operation) -> Option<u64> {
+        self.frame_model(frame).and_then(|e| e.card.window)
     }
 }
 

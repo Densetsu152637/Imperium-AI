@@ -143,7 +143,11 @@ pub fn read_members_with(
             if !member.is_file() {
                 continue;
             }
-            let name = normalise(member.name());
+            let name = normalise(
+                &member
+                    .name()
+                    .map_err(|e| Error::new(format!("{}: {e}", path.display())))?,
+            );
             if contained(&name) && wanted(&name) {
                 keep(&mut out, &mut total, limits, &name, &mut member)?;
             }

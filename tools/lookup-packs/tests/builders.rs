@@ -404,14 +404,20 @@ fn python_files() -> Files {
     ]);
     let contents = page(&["len(object, /)", "", "   Not a library page."]);
     text_files(&[
-        (&format!("{root}/library/os.path.txt"), &path_page),
+        (&format!("{root}/library/os.path.txt"), path_page.as_str()),
         (
             &format!("{root}/library/collections.txt"),
-            &collections_page,
+            collections_page.as_str(),
         ),
-        (&format!("{root}/builtins/stdtypes.txt"), &stdtypes_page),
-        (&format!("{root}/builtins/functions.txt"), &functions_page),
-        (&format!("{root}/contents.txt"), &contents),
+        (
+            &format!("{root}/builtins/stdtypes.txt"),
+            stdtypes_page.as_str(),
+        ),
+        (
+            &format!("{root}/builtins/functions.txt"),
+            functions_page.as_str(),
+        ),
+        (&format!("{root}/contents.txt"), contents.as_str()),
         (&format!("{root}/copyright.txt"), PYTHON_COPYRIGHT),
         (&format!("{root}/license.txt"), PYTHON_LICENSE),
     ])
@@ -751,7 +757,7 @@ fn the_wordnet_pack_finds_the_senses_of_bank_and_irregular_forms() {
     assert_eq!(result.passages[0].id, "wordnet:3.1:run#0");
 
     // Every result names its licence, its attribution and its licence URL.
-    assert_eq!(result.attribution, [entry.attribution.clone()]);
+    assert_eq!(result.attribution, std::slice::from_ref(&entry.attribution));
     assert!(
         result.passages[0]
             .text
@@ -918,7 +924,7 @@ fn the_rust_pack_finds_vec_push_and_str_split() {
             .text
             .contains("split<P: Pattern>(&self, pat: P)")
     );
-    assert_eq!(result.attribution, [entry.attribution.clone()]);
+    assert_eq!(result.attribution, std::slice::from_ref(&entry.attribution));
 }
 
 // ------------------------------------------------------------------------------------ Python
@@ -1041,7 +1047,7 @@ fn the_python_pack_finds_os_path_join_and_str_split() {
     ] {
         let result = probe(&built.path, query).unwrap();
         assert_eq!(result.passages[0].id, id, "{query}");
-        assert_eq!(result.attribution, [entry.attribution.clone()]);
+        assert_eq!(result.attribution, std::slice::from_ref(&entry.attribution));
     }
     let result = probe(&built.path, "os.path.join").unwrap();
     assert!(

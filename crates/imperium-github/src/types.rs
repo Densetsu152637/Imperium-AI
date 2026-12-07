@@ -251,3 +251,104 @@ pub(crate) fn parse_comment(node: &Value, path: Option<&str>) -> Option<ReviewCo
             .or_else(|| node["path"].as_str().map(str::to_string)),
     })
 }
+
+/// Whether an open work item is an issue or a pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkKind {
+    Issue,
+    PullRequest,
+}
+
+/// An open issue or pull request as the repository's issue list shows it. Every string here was
+/// written by someone on GitHub and is untrusted; the daemon frames it before a model sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkItem {
+    pub number: u64,
+    pub kind: WorkKind,
+    pub title: String,
+    pub body: String,
+    pub author: String,
+    /// GitHub's `author_association`; not enough alone to trust the author.
+    pub association: String,
+    pub labels: Vec<String>,
+    /// A pull request still marked as a draft.
+    pub draft: bool,
+    pub comments: u64,
+    pub created_at: String,
+    pub updated_at: String,
+    pub url: String,
+}
+
+/// The items of a `GET /repos/{owner}/{name}/issues` page (it lists pull requests too, marked by
+/// a `pull_request` key). An entry without a number is skipped.
+pub(crate) fn parse_work_items(page: &Value) -> Vec<WorkItem> {
+    let Some(list) = page.as_array() else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|node| {
+            let number = node["number"].as_u64()?;
+            let labels = node["labels"]
+                .as_array()
+                .map(|labels| {
+                    labels
+                        .iter()
+                        .filter_map(|label| label["name"].as_str().or_else(|| label.as_str()))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(WorkItem {
+                number,
+                kind: if node.get("pull_request").is_some_and(|v| !v.is_null()) {
+                    WorkKind::PullRequest
+                } else {
+                    WorkKind::Issue
+                },
+                title: text(node, "title"),
+                body: text(node, "body"),
+                author: node["user"]["login"]
+                    .as_str()
+                    .unwrap_or("ghost")
+                    .to_string(),
+                association: node["author_association"]
+                    .as_str()
+                    .unwrap_or("NONE")
+                    .to_string(),
+                labels,
+                draft: node["draft"].as_bool().unwrap_or(false),
+                comments: node["comments"].as_u64().unwrap_or(0),
+                created_at: text(node, "created_at"),
+                updated_at: text(node, "updated_at"),
+                url: text(node, "html_url"),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod work_item_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_issue_list_tells_issues_from_pull_requests() {
+        let page = json!([
+            {"number": 7, "title": "Crash", "body": null, "user": {"login": "ann"},
+             "labels": [{"name": "bug"}], "comments": 2, "updated_at": "2026-12-01T00:00:00Z",
+             "html_url": "https://github.com/o/r/issues/7"},
+            {"number": 8, "title": "Fix it", "body": "text", "user": {"login": "bob"},
+             "pull_request": {"url": "x"}, "draft": true, "labels": []},
+            {"title": "no number"}
+        ]);
+        let items = parse_work_items(&page);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].kind, WorkKind::Issue);
+        assert_eq!(items[0].labels, vec!["bug".to_string()]);
+        assert_eq!(items[0].body, "");
+        assert_eq!(items[0].comments, 2);
+        assert_eq!(items[1].kind, WorkKind::PullRequest);
+        assert!(items[1].draft);
+        assert!(parse_work_items(&json!({"message": "x"})).is_empty());
+    }
+}
