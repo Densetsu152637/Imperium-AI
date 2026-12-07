@@ -3,7 +3,7 @@
 
 import { invoke, isTauri } from "@tauri-apps/api/core";
 
-import type { DaemonConnection } from "./client";
+import type { DaemonConnection } from "@imperium/client";
 
 const STORAGE_KEY = "imperium.devConnection";
 

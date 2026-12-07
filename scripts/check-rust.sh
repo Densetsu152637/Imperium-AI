@@ -33,11 +33,22 @@ for package in imperium-core imperium-cli imperium-desktop; do
     echo "$package enables a code-mode test-support feature in a normal build." >&2
     exit 1
   fi
+  # Nor the browser proxy's test switch that opens loopback on every port.
+  if grep -F 'imperium-web feature "test-support"' <<<"$tree"; then
+    echo "$package enables imperium-web's test-support feature in a normal build." >&2
+    exit 1
+  fi
 done
-# Positive control: with dev edges the feature is listed, so the grep above matches the real format.
+# Positive controls: with dev edges the features are listed, so the greps above match the real
+# format.
 tree="$(cargo tree --locked -p imperium-github --edges all,features)"
 grep -qF 'imperium-github feature "test-host"' <<<"$tree" || {
   echo "cargo tree no longer lists imperium-github's test-host feature; fix the leak check." >&2
+  exit 1
+}
+tree="$(cargo tree --locked -p imperium-core --edges all,features)"
+grep -qF 'imperium-web feature "test-support"' <<<"$tree" || {
+  echo "cargo tree no longer lists imperium-web's test-support feature; fix the leak check." >&2
   exit 1
 }
 cargo clippy --workspace --all-targets --locked -- -D warnings
