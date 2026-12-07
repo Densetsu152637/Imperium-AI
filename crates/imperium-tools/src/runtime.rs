@@ -672,9 +672,10 @@ mod tests {
             host: "devbox".into(),
         }
         .command("/app", &plain);
+        // The client's own `sh -c`, then the script's two: the command added none.
         assert_eq!(
             ssh.args.last().unwrap().matches("sh -c").count(),
-            2,
+            3,
             "{ssh}"
         );
     }

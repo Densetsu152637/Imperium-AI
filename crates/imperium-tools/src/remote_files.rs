@@ -594,7 +594,7 @@ mod tests {
 
     #[test]
     fn names_with_spaces_and_newlines_survive_the_listing() {
-        let listed = b"git\0100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\ta b.txt\0\
+        let listed = b"git\x00100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\ta b.txt\0\
                        100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\tnew\nline.rs\0\
                        others\0src/z.rs\0src/a.rs\0src.txt\0";
         let listing = parse_listing("/app", listed, 100).unwrap();
@@ -761,7 +761,7 @@ mod tests {
             case_insensitive: false,
             context: 0,
         };
-        let files: Vec<String> = (0..5000).map(|n| format!("dir/file{n:05}.txt")).collect();
+        let files: Vec<String> = (0..10_000).map(|n| format!("dir/file{n:05}.txt")).collect();
         let scripts = search_scripts("/d", plan(Engine::Grep, &query, false), &files, None);
         assert!(scripts.len() > 1);
         assert!(

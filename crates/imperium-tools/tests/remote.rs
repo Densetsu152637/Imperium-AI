@@ -454,7 +454,11 @@ async fn names_with_spaces_and_newlines_survive_the_listing() {
     let found = call(&workspace, "glob", r#"{"pattern":"*.txt"}"#)
         .await
         .unwrap();
-    assert_eq!(found, "a b.txt\nnew\nline.txt");
+    // A `find` listing applies no ignore files, and the result says so after the names.
+    assert!(
+        found.starts_with("a b.txt\nnew\nline.txt\n[ignore files were not applied"),
+        "{found}"
+    );
 }
 
 #[tokio::test]
@@ -475,8 +479,9 @@ async fn glob_pages_exactly_as_the_local_tool_does() {
         std::fs::write(path, "x\n").unwrap();
     }
     let local = Workspace::new(dir.path()).unwrap();
-    // The runtime lists them in some other order.
-    let mut listing = b"find\0".to_vec();
+    // The runtime lists them in some other order, through git: a `find` listing would add a
+    // note that ignore files were not applied, which the local tool has no reason to add.
+    let mut listing = b"git\0others\0".to_vec();
     for name in [
         "e.txt",
         "src/lib.rs",
@@ -486,7 +491,7 @@ async fn glob_pages_exactly_as_the_local_tool_does() {
         "b.txt",
         "a/b.txt",
     ] {
-        listing.extend_from_slice(format!("./{name}\0").as_bytes());
+        listing.extend_from_slice(format!("{name}\0").as_bytes());
     }
     let fake = Arc::new(Scripted::default());
     fake.tools(ALL_TOOLS);
@@ -672,7 +677,10 @@ async fn grep_falls_back_to_grep_e_and_says_which_dialect_ran() {
             "src/a-1.rs:4:fn beta() {}",
             "--",
             "src/lib.rs:2:fn beta() {}",
-            "--"
+            "--",
+            // No git there, so no ignore files were applied.
+            "[ignore files were not applied: git is not available here, or this folder is not \
+             in a git work tree; set include_ignored to search everything]"
         ]
     );
     let (script, _) = fake.searches().pop().unwrap();

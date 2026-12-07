@@ -30,7 +30,7 @@ struct Fake {
     unreachable: AtomicBool,
     /// The stop calls work, but the commands ignore them and keep running.
     survive: AtomicBool,
-    /// How many started commands' waiters got to the end (waited for `finished`).
+    /// How many times started commands' waiters waited for `finished`.
     finished: Arc<AtomicUsize>,
 }
 
@@ -502,13 +502,16 @@ async fn a_stopped_command_s_waiter_runs_to_its_end() {
             .unwrap();
         assert!(stopped.contains("stopped"), "{stopped}");
     }
+    // A stopped command's waiter waits for `finished` twice: before it publishes the end (the
+    // unit was torn down) and at its end, for what the client left.
+    let waits = 2 * COMMANDS;
     for _ in 0..100 {
-        if fake.finished.load(Ordering::SeqCst) == COMMANDS {
+        if fake.finished.load(Ordering::SeqCst) == waits {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(fake.finished.load(Ordering::SeqCst), COMMANDS);
+    assert_eq!(fake.finished.load(Ordering::SeqCst), waits);
 }
 
 #[cfg(unix)]
