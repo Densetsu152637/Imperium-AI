@@ -90,6 +90,18 @@ impl Agent {
         } else {
             Err("describing images is turned off ([attachments] describe)".to_string())
         };
+        // An image attached in a conversation holding labelled (secret) data never goes to a
+        // hosted model: it is not described, and the model is told it has not seen it.
+        let model = model.and_then(|model| {
+            if self.labelled != 0 && !model.local {
+                Err(format!(
+                    "this conversation holds labelled (secret) data and {} is hosted, so it was not sent",
+                    model.spec
+                ))
+            } else {
+                Ok(model)
+            }
+        });
         let model = match model {
             Ok(model) => model,
             Err(reason) => {
@@ -259,6 +271,7 @@ impl Agent {
                 tags: &tags,
                 session: Some(&self.shared.session_id),
                 needs_tools: false,
+                deadline_s: None,
             },
             self.shared.local.as_deref(),
         );

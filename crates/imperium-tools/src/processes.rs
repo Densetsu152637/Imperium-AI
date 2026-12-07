@@ -25,10 +25,16 @@ pub(crate) const MAX_BUFFER: usize = 1024 * 1024;
 const MAX_READ: usize = 30_000;
 /// How long `command_stop` waits for the process to end.
 const STOP_WAIT: Duration = Duration::from_secs(10);
+/// How long [`Processes::stop_all_now`] waits for the killed processes to be gone.
+const KILL_CONFIRM_WAIT: Duration = Duration::from_secs(2);
 /// Lines of a finished command's output a completion notice carries.
 const NOTICE_LINES: usize = 5;
 /// Longest line a completion notice carries, in characters.
 const NOTICE_LINE_CHARS: usize = 200;
+/// How many times a stopped command's process group is killed again after the command was
+/// reaped, 20 ms apart, while anything is left in it.
+#[cfg(not(windows))]
+const SWEEPS: usize = 25;
 
 /// A session's background processes. Clones share the table.
 #[derive(Debug, Clone, Default)]
@@ -241,6 +247,23 @@ impl Killer {
         }
     }
 
+    /// After a stopped command was reaped: kills its process group again until it is empty, for
+    /// a short while. A process the command was forking while its group was killed can miss
+    /// that kill (macOS does not hold such a fork back the way Linux does) and would otherwise
+    /// run on. On Windows closing the job already killed every process in it.
+    fn sweep(&self) {
+        #[cfg(not(windows))]
+        if let Some(pid) = self.0.pid {
+            for _ in 0..SWEEPS {
+                if !self.alive() {
+                    return;
+                }
+                quietly("kill", &["-KILL", "--", &format!("-{pid}")]);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
     /// Whether any process the command started may still be alive.
     fn alive(&self) -> bool {
         if let Some(unit) = &self.0.unit {
@@ -401,21 +424,50 @@ impl Processes {
         let waiter_ran = Arc::clone(&ran);
         tokio::spawn(async move {
             let mut killed = killed;
-            let ended = tokio::select! {
+            // Whether `killed` has resolved. A oneshot receiver panics if it is polled again
+            // after it resolved, so the second wait below must not poll it once this is set.
+            let mut stop_asked = false;
+            // `torn_down`: a cap or a stop ends the whole unit, not only the main process.
+            let (ended, torn_down) = tokio::select! {
                 outcome = capped.wait() => match outcome {
-                    caps::Outcome::Exited(Some(code)) => format!("exited with code {code}"),
-                    caps::Outcome::Exited(None) => "terminated by a signal".to_string(),
+                    caps::Outcome::Exited(Some(code)) => {
+                        (format!("exited with code {code}"), false)
+                    }
+                    caps::Outcome::Exited(None) => ("terminated by a signal".to_string(), false),
                     // A cap stopped it: the text says which, and who can raise it.
-                    caps::Outcome::Limited(text) => format!("ended: {text}"),
-                    caps::Outcome::Stopped => "stopped".to_string(),
+                    caps::Outcome::Limited(text) => (format!("ended: {text}"), true),
+                    caps::Outcome::Stopped => ("stopped".to_string(), true),
                 },
                 // Asked to stop, or the table (and with it the session) went away.
                 _ = &mut killed => {
-                    let _ = tokio::task::spawn_blocking(move || waiter_killer.kill()).await;
+                    stop_asked = true;
+                    // A clone: the sweep after the select needs the waiter's killer too.
+                    let killer = waiter_killer.clone();
+                    let _ = tokio::task::spawn_blocking(move || killer.kill()).await;
                     capped.kill().await;
-                    "stopped".to_string()
+                    ("stopped".to_string(), true)
                 }
             };
+            // A stop that raced the command's own end (it died of the kill before this saw the
+            // request) is still a stop; `try_recv` reads it without polling the receiver again.
+            if !stop_asked && !matches!(killed.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+            {
+                stop_asked = true;
+            }
+            // Now that the command is reaped, kill whatever of its group escaped the first kill.
+            if stop_asked {
+                let killer = waiter_killer.clone();
+                let _ = tokio::task::spawn_blocking(move || killer.sweep()).await;
+            }
+            // The unit's supervisor reports the main process's end before it has killed what
+            // is left of a unit a cap or a stop ended. Wait for that (it is bounded) so the end
+            // is never published while the command still counts as running, nor with a notice
+            // saying processes it started are still running. The supervisor gives up on a
+            // teardown after about 2 s; the bound here only guards against a wedged one, and is
+            // well inside what `Processes::stop` waits for the end.
+            if torn_down {
+                let _ = tokio::time::timeout(Duration::from_secs(5), capped.finished()).await;
+            }
             // Let the pipes drain what is left (they close once every process holding them
             // has ended).
             for pump in pumps {
@@ -425,14 +477,21 @@ impl Processes {
             let _ = status_tx.send(Some(ended));
             // What the command left running stays in its unit, capped, until none is left or
             // it is stopped (a container's share of the session's memory is held that long).
-            tokio::select! {
-                () = capped.finished() => {}
-                _ = &mut killed => {
-                    if let Some(handle) = capped.handle() {
-                        handle.stop();
-                    }
-                    capped.finished().await;
+            if !stop_asked {
+                tokio::select! {
+                    () = capped.finished() => {}
+                    _ = &mut killed => stop_asked = true,
                 }
+            }
+            if stop_asked {
+                // A stop that came after the command's own end has had no sweep yet; one that
+                // was swept above finds the group empty and returns at once.
+                let killer = waiter_killer.clone();
+                let _ = tokio::task::spawn_blocking(move || killer.sweep()).await;
+                if let Some(handle) = capped.handle() {
+                    handle.stop();
+                }
+                capped.finished().await;
             }
         });
         // Make room: drop the oldest finished processes beyond the limit, only those with
@@ -589,6 +648,47 @@ impl Processes {
     /// Does not wait for the kills to finish.
     pub fn stop_all(&self) {
         kill_all(self.stop_entries());
+    }
+
+    /// Like [`Processes::stop_all`], but the kills have finished when it returns, for a caller
+    /// about to delete or move the folder the commands may be holding open. It blocks briefly
+    /// (the kill runs helper programs), so call it from a blocking context or accept the pause.
+    pub fn stop_all_now(&self) {
+        let (kill, wait) = {
+            let mut table = lock(&self.0);
+            let mut kill = Vec::new();
+            let mut wait = Vec::new();
+            for entry in &mut table.entries {
+                if entry.active() {
+                    let killer = entry.stop();
+                    wait.push(killer.clone());
+                    kill.push(killer);
+                } else if entry.killed {
+                    // Stopped earlier (`command_stop`, or `stop_all`'s kill still in flight):
+                    // not killed again, but waited for.
+                    wait.push(entry.killer.clone());
+                }
+            }
+            (kill, wait)
+        };
+        for killer in &kill {
+            killer.kill();
+        }
+        let deadline = Instant::now() + KILL_CONFIRM_WAIT;
+        while wait.iter().any(Killer::alive) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The text of every command that is still running or left processes running, oldest
+    /// first, for telling the user what keeps a folder in use.
+    pub fn active_commands(&self) -> Vec<String> {
+        lock(&self.0)
+            .entries
+            .iter()
+            .filter(|entry| entry.active())
+            .map(|entry| entry.command.clone())
+            .collect()
     }
 
     /// Like [`Processes::stop_all`], waiting up to `timeout` for the kills to finish (the
@@ -907,6 +1007,36 @@ mod tests {
         for id in &ids {
             wait_for_output(&processes, id, ": stopped").await;
         }
+        assert_eq!(processes.running(), 0);
+    }
+
+    #[tokio::test]
+    async fn active_commands_lists_what_runs_and_stop_all_now_ends_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let processes = workspace.processes().clone();
+        assert!(processes.active_commands().is_empty());
+        let id = processes.start(&workspace, slow_printer()).unwrap();
+        wait_for_output(&processes, &id, "started").await;
+        assert_eq!(
+            processes.active_commands(),
+            vec![slow_printer().to_string()]
+        );
+        let members = lock(&processes.0).entries[0].killer.members();
+        assert!(!members.is_empty());
+        processes.stop_all_now();
+        // Gone when the call returns; a short poll only absorbs Windows' lag in reporting it.
+        for _ in 0..20 {
+            if members.iter().all(|pid| !exists(*pid)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            members.iter().all(|pid| !exists(*pid)),
+            "stop_all_now returned with processes still alive"
+        );
+        assert!(processes.active_commands().is_empty());
         assert_eq!(processes.running(), 0);
     }
 

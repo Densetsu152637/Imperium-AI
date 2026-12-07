@@ -189,6 +189,10 @@ pub struct SessionCreateResult {
     /// The worktrees it was started on.
     #[serde(default)]
     pub worktrees: Vec<SessionWorktree>,
+    /// What the daemon changed about the request, such as `worktree: true` shared the folders
+    /// because `worktrees.mode` is `off`.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// An environment: a named set of folders sessions work in. The folders are the sandbox the

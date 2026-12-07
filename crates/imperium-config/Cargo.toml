@@ -14,6 +14,9 @@ chacha20poly1305 = "0.11.0"
 directories = "6.0.0"
 getrandom = "0.4.3"
 imperium-api = { version = "0.2.0", path = "../imperium-api" }
+# Which settings only the user changes: an inherited `IMPERIUM_*` variable may not set them
+# in a daemon an agent's command started (`layers::read_layers`).
+imperium-policy = { version = "0.2.0", path = "../imperium-policy" }
 keyring = "3.6.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

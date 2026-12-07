@@ -141,6 +141,7 @@ mod config;
 mod connectors;
 mod environments;
 pub(crate) mod errors;
+mod files;
 mod models;
 mod pets;
 mod policy;
@@ -550,6 +551,9 @@ impl Connection {
             return outcome;
         }
         if let Some(outcome) = self.dispatch_pull_requests(&mut c) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_files(&mut c) {
             return outcome;
         }
         if let Some(outcome) = self.dispatch_sessions(&mut c) {
@@ -1281,7 +1285,7 @@ mod tests {
             assert!(
                 matches!(
                     error_code(&handled),
-                    Some(codes::INVALID_PARAMS | codes::FORBIDDEN)
+                    Some(codes::USER_ONLY_SETTING | codes::FORBIDDEN)
                 ),
                 "{who}: {:?}",
                 handled.response
@@ -1937,6 +1941,120 @@ mod tests {
         assert_eq!(listed["devices"], json!([]));
     }
 
+    /// `files.roots` and `files.read` show what a session's folders hold, past its agents'
+    /// rules, so like `session.run_tool` they are the user's own: a plain token holder (loopback
+    /// TCP), a paired device and a command an agent ran (it carries the spawn mark) are refused
+    /// with `-32005`; the desktop app is let through, and so is anyone on a server, as for
+    /// `session.run_tool`.
+    #[tokio::test]
+    async fn file_reads_are_answered_only_to_the_users_own_process() {
+        use imperium_protocol::methods::{FilesRead, FilesRoots};
+        let calls = || {
+            [
+                (FilesRoots::NAME, json!({"session_id": "no-such-session"})),
+                (
+                    FilesRead::NAME,
+                    json!({"session_id": "no-such-session", "root": 0, "path": "a.txt"}),
+                ),
+            ]
+        };
+        async fn code(connection: &mut Connection, method: &str, params: Value) -> i32 {
+            let handled = settle(connection.handle_text(&request(9, method, params))).await;
+            let response = handled.response.expect("a reply");
+            let Outcome::Error(error) = response.outcome else {
+                panic!("{method} was answered");
+            };
+            error.code
+        }
+        let mut token_holder = handshaken();
+        for (method, params) in calls() {
+            assert_eq!(
+                code(&mut token_holder, method, params).await,
+                codes::FORBIDDEN,
+                "token holder: {method}"
+            );
+        }
+
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Paths::under(home.path()), settings, None);
+        let mut scopes = vec![Handshake::NAME];
+        scopes.extend(calls().iter().map(|(method, _)| *method));
+        let mut phone = Connection::restricted(state, scopes);
+        phone.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        for (method, params) in calls() {
+            assert_eq!(
+                code(&mut phone, method, params).await,
+                codes::FORBIDDEN,
+                "paired device: {method}"
+            );
+        }
+
+        // A command an agent ran (it carries the spawn mark), on the local socket.
+        let mut program = if cfg!(windows) {
+            let mut program = std::process::Command::new("ping");
+            program.args(["-n", "6", "127.0.0.1"]);
+            program
+        } else {
+            let mut program = std::process::Command::new("sleep");
+            program.arg("5");
+            program
+        };
+        let mut agent = program
+            .env(imperium_tools::SPAWNED_MARK, "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let now = imperium_api::time::unix_ms() / 1000;
+        let mut command = handshaken().with_peer(Some((agent.id(), now)));
+        for (method, params) in calls() {
+            assert_eq!(
+                code(&mut command, method, params).await,
+                codes::FORBIDDEN,
+                "agent's command: {method}"
+            );
+        }
+        let _ = agent.kill();
+        let _ = agent.wait();
+
+        // On a server nobody can be told from a person, so the calls stay open to token holders
+        // as `session.run_tool` does: they pass the gate and find no such session.
+        let mut server_settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        server_settings.daemon.server = true;
+        let home = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Paths::under(home.path()), server_settings, None);
+        let mut server = Connection::new(state);
+        server.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        for (method, params) in calls() {
+            assert_eq!(
+                code(&mut server, method, params).await,
+                codes::SESSION_NOT_FOUND,
+                "server: {method}"
+            );
+        }
+
+        // The user's own process passes the gate (and finds no such session).
+        let mut user = handshaken().as_desktop_app_for_tests();
+        for (method, params) in calls() {
+            assert_eq!(
+                code(&mut user, method, params).await,
+                codes::SESSION_NOT_FOUND,
+                "the desktop app: {method}"
+            );
+        }
+    }
+
     #[test]
     fn methods_other_than_handshake_require_a_handshake_first() {
         let mut connection = connection();
@@ -2161,7 +2279,9 @@ mod tests {
             ConfigSet::NAME,
             json!({"key": "endpoints.x.base_url", "value": "u"}),
         ));
-        assert_eq!(error_code(&unknown), Some(codes::INVALID_PARAMS));
+        // A key no agent may set (an unknown one fails closed) is refused before it is looked
+        // up, with its own code, to a caller that is not the user.
+        assert_eq!(error_code(&unknown), Some(codes::USER_ONLY_SETTING));
     }
 
     #[test]
@@ -2198,16 +2318,58 @@ mod tests {
                 ConfigSet::NAME,
                 json!({"key": key, "value": value}),
             ));
-            assert_eq!(error_code(&refused), Some(codes::INVALID_PARAMS), "{key}");
+            assert_eq!(
+                error_code(&refused),
+                Some(codes::USER_ONLY_SETTING),
+                "{key}"
+            );
         }
         assert!(!paths.user_config_file().exists());
-        // An ordinary runtime setting is not held back.
+        // Every other runtime setting is the user's too, and so is a key nobody has classified.
+        for (id, key) in [
+            (13, "runtime.llamacpp.idle_unload_s"),
+            (14, "web.search"),
+            (15, "hooks"),
+            (16, "mcp.servers"),
+            (17, "browser.cookies"),
+            (18, "extensions.lazy"),
+            (19, "models.local.enabled"),
+            (20, "daemon.port"),
+            (21, "something.new"),
+            // Spelt another way, a key is not the one an agent may set.
+            (22, "Pets.fidget"),
+            (23, "pets.fidget "),
+            // Where files go, which model runs, what agents remember and run unattended.
+            (24, "sessions.worktree_dir"),
+            (25, "models.default"),
+            (26, "models.folders"),
+            (27, "routing.prefer"),
+            (28, "memory.write.global"),
+            (29, "workflow.enforce"),
+            (30, "github.autofix.enabled"),
+            (31, "agents.max_steps"),
+            (32, "resume.mode"),
+            (33, "media.image.endpoint"),
+        ] {
+            let refused = connection.handle_text(&request(
+                id,
+                ConfigSet::NAME,
+                json!({"key": key, "value": null}),
+            ));
+            assert_eq!(
+                error_code(&refused),
+                Some(codes::USER_ONLY_SETTING),
+                "{key}"
+            );
+        }
+        assert!(!paths.user_config_file().exists());
+        // A setting named as one an agent may set (a display preference) is not held back.
         let set = result(connection.handle_text(&request(
             8,
             ConfigSet::NAME,
-            json!({"key": "runtime.llamacpp.idle_unload_s", "value": 60}),
+            json!({"key": "pets.fidget", "value": false}),
         )));
-        assert_eq!(set["entry"]["value"], 60);
+        assert_eq!(set["entry"]["value"], false);
     }
 
     /// Whether the immediate reply is the refusal of a call only the user's own process may make.
@@ -2268,19 +2430,68 @@ mod tests {
                 }),
             )
         };
-        assert!(refused_as_not_the_users(
-            &connection.handle_text(&save(3, false))
-        ));
-        // A dry run saves nothing, and settings without `extra_args` are not held back.
+        let saved = connection.handle_text(&save(3, false));
+        assert!(refused_as_not_the_users(&saved));
+        assert_eq!(error_code(&saved), Some(codes::USER_ONLY_SETTING));
+        // A dry run saves nothing and is not held back.
         assert!(!refused_as_not_the_users(
             &connection.handle_text(&save(4, true))
         ));
+        // Every other saved model setting is the user's too (the gate of every user-only
+        // setting), dry runs aside.
         let plain = connection.handle_text(&request(
             5,
             ModelSetConfig::NAME,
             json!({"local": [], "table": [], "hidden": ["a:b"]}),
         ));
-        assert!(!refused_as_not_the_users(&plain));
+        assert_eq!(error_code(&plain), Some(codes::USER_ONLY_SETTING));
+        let dry = connection.handle_text(&request(
+            6,
+            ModelSetConfig::NAME,
+            json!({"local": [], "table": [], "hidden": ["a:b"], "dry_run": true}),
+        ));
+        assert_ne!(error_code(&dry), Some(codes::USER_ONLY_SETTING));
+        // The calls that write `models.default` or `models.folders` take the same gate.
+        let used = connection.handle_text(&request(7, ModelUse::NAME, json!({"model": "a:b"})));
+        assert_eq!(error_code(&used), Some(codes::USER_ONLY_SETTING));
+        let endpoint = |id: i64, make_default: bool| {
+            request(
+                id,
+                ModelAddEndpoint::NAME,
+                json!({"id": "e", "base_url": "https://example.invalid/v1", "model": "m",
+                       "make_default": make_default}),
+            )
+        };
+        assert_eq!(
+            error_code(&connection.handle_text(&endpoint(8, true))),
+            Some(codes::USER_ONLY_SETTING)
+        );
+        // Not the default, it still replaces an endpoint of the same name and its key.
+        assert_eq!(
+            error_code(&connection.handle_text(&endpoint(9, false))),
+            Some(codes::USER_ONLY_SETTING)
+        );
+        let folder = tempfile::tempdir().unwrap();
+        for (id, method) in [(10, ModelFolderAdd::NAME), (11, ModelFolderRemove::NAME)] {
+            let handled = connection.handle_text(&request(
+                id,
+                method,
+                json!({"path": folder.path().display().to_string()}),
+            ));
+            match handled.deferred.expect("a deferred reply").await.outcome {
+                Outcome::Error(error) => {
+                    assert_eq!(error.code, codes::USER_ONLY_SETTING, "{method}");
+                }
+                other => panic!("{method}: expected a refusal, got {other:?}"),
+            }
+        }
+        assert!(
+            !Paths::under(home.path()).user_config_file().exists()
+                || !std::fs::read_to_string(Paths::under(home.path()).user_config_file())
+                    .unwrap()
+                    .contains("folders"),
+            "no folder was saved"
+        );
     }
 
     #[tokio::test]

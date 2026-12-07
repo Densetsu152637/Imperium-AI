@@ -5,7 +5,7 @@
 // switch at the top turns them on, and until then everything stays listed, shown as off, and
 // nothing downloads, installs or starts (models/localModels.ts).
 
-import { userCaller } from "../daemon/userCall";
+import { callAsUser, userCaller } from "../daemon/userCall";
 import { Check, Download, FlaskConical, RefreshCw, Search, SlidersHorizontal, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent, type RefObject } from "react";
 import type {
@@ -29,7 +29,7 @@ import { Notice } from "../components/Notice";
 import { Select } from "../components/Select";
 import { Spinner } from "../components/LoadingState";
 import { Tooltip } from "../components/Tooltip";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { pickFile } from "../daemon/connection";
 import { ModelSetup } from "./ModelSetup";
 import { HOUSE_MODELS, approxSize } from "../models/houseModels";
@@ -114,6 +114,15 @@ const callOf =
   (client: DaemonClient): Call =>
   (method, params) =>
     client.call(method, params);
+
+/**
+ * `callOf`, except that a save of model settings (`models.set_config`, the user's own call) goes
+ * through the app's own connection.
+ */
+const savingAsUser =
+  (client: DaemonClient): Call =>
+  <T,>(method: string, params?: unknown) =>
+    method === "models.set_config" ? callAsUser<T>(client, method, params) : client.call<T>(method, params);
 
 export function LocalModelsPanel({
   listing,
@@ -218,7 +227,9 @@ function LocalSwitchCard({
     setBusy(true);
     setError(null);
     try {
-      await setLocalEnabled(callOf(client), next);
+      // `models.local.enabled` is the user's own setting: made through the app's own connection.
+      const own = client;
+      await setLocalEnabled(<T,>(method: string, params?: unknown) => callAsUser<T>(own, method, params), next);
       onChanged();
     } catch (failure) {
       setError(message(failure));
@@ -604,9 +615,9 @@ function ModelTable({
   }
   const use = (row: LocalModelRow) => {
     setError(null);
-    client
-      ?.call<ModelUseResult>("models.use", { model: localSpec(row) })
-      .then(onChanged, (failure) => setError(message(failure)));
+    if (!client) return;
+    // `models.default` is the user's own setting: the app's own connection.
+    callAsUser<ModelUseResult>(client, "models.use", { model: localSpec(row) }).then(onChanged, (failure) => setError(message(failure)));
   };
   const test = async (row: LocalModelRow) => {
     if (!client) return;
@@ -638,7 +649,7 @@ function ModelTable({
         globalOff={!localEnabled(listing)}
         onSwitch={(on) => {
           setError(null);
-          if (client) setModelEnabled(callOf(client), localSpec(row), on).then(onChanged, (failure) => setError(message(failure)));
+          if (client) setModelEnabled(savingAsUser(client), localSpec(row), on).then(onChanged, (failure) => setError(message(failure)));
         }}
         hidden={hidden}
         mark={markOf(marks, spec)}

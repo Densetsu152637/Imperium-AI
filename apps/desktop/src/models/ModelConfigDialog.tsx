@@ -17,7 +17,7 @@ import { EmptyState } from "../components/EmptyState";
 import { LoadingState } from "../components/LoadingState";
 import { Notice } from "../components/Notice";
 import { Select } from "../components/Select";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { defaultTurnedOff, disabledToSave, offSpecs, replacementDefaults, type AvailabilityInput, type Switches } from "./modelAvailability";
 import { EMPTY_LOCAL, EMPTY_TABLE, localDraft, localSettings, normLocal, normTable, same, tableDraft, tableSettings, type LocalDraft, type TableDraft } from "./modelConfigDrafts";
 import { arrangeModels, markOf } from "./modelPrefs";
@@ -215,7 +215,7 @@ export function ModelConfigDialog({
     try {
       // The new default first: the daemon refuses to switch the old one off while it is the default.
       if (defaultOff !== null && newDefault !== "") {
-        await client.call("models.use", { model: newDefault });
+        await callAsUser(client, "models.use", { model: newDefault });
         switchedDefault = newDefault;
       }
       const result = await callAsUser<ModelConfigResult>(client, "models.set_config", params);
