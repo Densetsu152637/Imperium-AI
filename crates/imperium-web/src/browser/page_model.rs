@@ -813,6 +813,27 @@ impl Dom {
                     || !matches!(style(18).trim(), "" | "auto"),
             });
         }
+        // A text node's row is its parent element's whole computed style. Only what text
+        // inherits applies to it (visibility, colour, fill, font size); a background or a
+        // position is the parent's, and is never drawn where the parent has no box (a
+        // `<slot>`, `display: contents`). So text has none of its own: its backdrop and what
+        // clips it come from the boxes above it.
+        for index in 0..count {
+            if dom.kind[index] == 3
+                && let Some(layout) = &mut dom.layout[index]
+            {
+                layout.background = Rgba {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                };
+                layout.background_image = String::new();
+                layout.unreadable_background = false;
+                layout.position = String::new();
+                layout.stacked = false;
+            }
+        }
         dom.hosts = vec![false; count];
         for index in 0..count {
             // A shadow root is a fragment (node type 11) whose parent is its host.
@@ -1093,8 +1114,10 @@ impl Dom {
     }
 
     /// The node whose style governs `index`: itself, or a text node's parent. A parent with
-    /// no box of its own (a `<slot>`, or anything with `display: contents`) has no style in the
-    /// snapshot; the text node's own row then holds the style it inherits from that parent.
+    /// no box of its own (a `<slot>`, or anything with `display: contents`) has no row in the
+    /// snapshot; the text node's own row is then used. The browser fills it with that parent's
+    /// whole computed style, of which only the inherited part is kept (see
+    /// [`Dom::from_snapshot`]), so its backdrop and clipping come from the boxes above.
     fn styled(&self, index: usize) -> usize {
         match self.parent[index] {
             Some(parent) if self.kind[index] == 3 && self.layout[parent].is_some() => parent,
@@ -3035,7 +3058,7 @@ mod tests {
     #[test]
     fn text_whose_parent_has_no_box_is_judged_by_its_own_style() {
         // The two spans get no box (a `<slot>`, or `display: contents`), so the snapshot has no
-        // row for them; each text node's own row carries the style it inherits: the first
+        // row for them; each text node's own row carries the parent's style: the first
         // black, the second still white on white.
         let mut snapshot = snapshot();
         let layout = &mut snapshot["documents"][0]["layout"];

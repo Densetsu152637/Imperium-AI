@@ -645,6 +645,65 @@ async fn what_a_page_throws_at_the_browsers_scripts_never_reaches_the_agent() {
     assert!(outputs[4].1.is_err(), "{:?}", outputs[4]);
 }
 
+/// Text whose parent has no box of its own (a `<slot>`, or `display: contents`): the browser
+/// gives the text the parent's whole computed style, but a background or a position on a
+/// parent with no box is never drawn, so neither may make hidden text read as shown.
+#[tokio::test]
+async fn a_boxless_parents_background_or_position_never_shows_hidden_text() {
+    let Some(program) = browser_for_tests() else {
+        return;
+    };
+    let page = r#"<html><body style="background: white"><main>
+  <p>SLOT-CONTROL readable</p>
+  <div id="white-on-white" style="color: white">SLOT-HIDDEN-BACKGROUND</div>
+  <div id="fixed-slot">SLOT-HIDDEN-FIXED</div>
+  <div id="absolute-slot">SLOT-HIDDEN-ABSOLUTE</div>
+  <div style="background: white; color: white">
+    <span style="display: contents; background: black">CONTENTS-HIDDEN-BACKGROUND</span>
+  </div>
+  <div style="overflow: hidden; height: 1px">
+    <span style="display: contents; position: fixed">CONTENTS-HIDDEN-FIXED</span>
+  </div>
+  <div id="readable-slot">SLOT-SHOWN readable</div>
+  <script>
+    const shadow = (id, html) =>
+      (document.getElementById(id).attachShadow({ mode: "open" }).innerHTML = html);
+    // White text on a white wrapper; the slot's black background is never drawn.
+    shadow("white-on-white",
+      '<div style="background: white"><slot style="background: black"></slot></div>');
+    // Cut to one pixel; the slot's position does nothing, as it has no box.
+    shadow("fixed-slot",
+      '<div style="overflow: hidden; height: 1px"><slot style="position: fixed"></slot></div>');
+    shadow("absolute-slot",
+      '<div style="overflow: hidden; height: 1px; position: relative">' +
+      '<slot style="position: absolute"></slot></div>');
+    shadow("readable-slot", "<div><slot></slot></div>");
+  </script>
+</main></body></html>"#;
+    let site = serve(vec![("/slots", page.to_string())]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (_service, mut browser) = browser_in(&program, dir.path(), &site).await;
+    browser
+        .open_page(&format!("{site}/slots"), false)
+        .await
+        .unwrap();
+    let tree = browser.read_page(Filter::All, None, None).await.unwrap();
+    let text = browser.get_text().await.unwrap();
+    for output in [&tree.body, &text.body] {
+        assert!(output.contains("SLOT-CONTROL readable"), "{output}");
+        assert!(output.contains("SLOT-SHOWN readable"), "{output}");
+        for hidden in [
+            "SLOT-HIDDEN-BACKGROUND",
+            "SLOT-HIDDEN-FIXED",
+            "SLOT-HIDDEN-ABSOLUTE",
+            "CONTENTS-HIDDEN-BACKGROUND",
+            "CONTENTS-HIDDEN-FIXED",
+        ] {
+            assert!(!output.contains(hidden), "{hidden} leaked:\n{output}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_long_page_is_cut_with_a_note() {
     let Some(program) = browser_for_tests() else {
