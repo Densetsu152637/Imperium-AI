@@ -199,7 +199,7 @@ pub struct PluginListing {
     pub category: Option<String>,
     pub keywords: Vec<String>,
     pub tags: Vec<String>,
-    // `path` (inside the marketplace), `github`, `url` or `unsupported`.
+    // `path` (inside the marketplace), `github`, `url`, `git-subdir` or `unsupported`.
     pub source_kind: String,
     // The folder, `owner/repo`, URL or source type.
     pub source: String,
@@ -287,7 +287,7 @@ pub struct PluginPreview {
     // The marketplace's source as configured, and the commit its clone is at.
     pub marketplace_source: String,
     pub marketplace_commit: Option<String>,
-    // `path` (inside the marketplace's repository), `github` or `url`.
+    // `path` (inside the marketplace's repository), `github`, `url` or `git-subdir`.
     pub source_kind: String,
     // The folder inside the marketplace, or the git URL.
     pub source: String,

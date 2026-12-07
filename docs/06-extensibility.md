@@ -65,7 +65,8 @@ permissions, UI mod entry points, and router hints.
   fields are ignored). An entry's source is a path inside the repository (a bare name is under
   `pluginRoot`, `./x` is from the root; `..`, absolute paths and drive letters are refused), a
   `github` source (`repo`, `ref`, `sha`, cloned from `https://github.com/<repo>.git`) or a `url`
-  source (`https://` only, no credentials); any other type is listed as unsupported. Names must
+  source (`https://` only, no credentials) or a `git-subdir` source (`url`, `path`, `ref`, `sha`: one
+  folder of another repository); any other type is listed as unsupported. Names must
   fit a folder name (not ending with a dot, which Windows drops); a bad or duplicate entry is left out and reported without hiding the
   rest. An entry can be written as canonical JSON (sorted keys, no whitespace) for
   `marketplace-entry.json`. Adding, refreshing and installing from marketplaces follow in the
@@ -138,10 +139,22 @@ a git hook, and a plugin's own files are not fetched at all.
   ever cloned (no commit, no count). `built_in` is true for the official name and its pinned
   source only; the pinned source under another name is an ordinary marketplace. A folder is
   read where it lies, so its count and problems are current.
-- Source types: `path` (a folder of the marketplace), `github` and `url` (a whole repository) install;
-  anything else is listed as unsupported and cannot be installed: `git-subdir`, `command`, `npm`, and a
-  `url` with a `path`. In the official marketplace on 2026-11-24 that is 98 `git-subdir`, 4 `url` with
-  `path` and 1 `command` of 317 entries ([plan](plans/plugin-marketplace.md#remaining-gaps)).
+- Source types: `path` (a folder of the marketplace), `github` and `url` (a whole repository) and
+  `git-subdir` (one folder of another repository) install; anything else is listed as unsupported
+  and cannot be installed: `command`, `npm`, and a `url` with a `path`. A `git-subdir` source is
+  `{"source": "git-subdir", "url", "path", "ref"?, "sha"?}` as in Claude Code: `url` is an `https://`
+  Git URL without credentials or `owner/name` for GitHub, and `path` is a folder inside the
+  repository. A `path` that is missing or empty, absolute, holds `..`, a drive or stream colon, a
+  `.git` part (or its Windows short name) or a part Windows would alias makes the entry invalid, and
+  it is checked again against the clone: it must be an existing folder, no part of the way to it a
+  link, and resolve inside the clone, or the install is refused. Only that folder is copied (it is
+  the plugin's root, as `${CLAUDE_PLUGIN_ROOT}` is for Claude Code); the clone is shallow unless pinned by `sha`
+  (a commit is fetched whole) and is removed with the rest of the staging folder. It follows the rules of a whole-repository source:
+  `ref` and `sha` pin it, a commit other than `sha` is refused, an install names the content hash
+  the inspection showed, a plugin with a hook or server stays withheld until the desktop app
+  approves it, and an agent installs one only by name and only into the withheld state. In the
+  official marketplace on 2026-11-24, 98 of 317 entries are `git-subdir`, 4 are `url` with `path`
+  and 1 is `command` ([plan](plans/plugin-marketplace.md#remaining-gaps)).
 - `plugins.marketplace_refresh {name?}` fetches again (every enabled marketplace without a
   name) and reports the commit before and after and the plugins **added, removed and changed**
   (an entry changed when its canonical JSON did). One that cannot be fetched keeps its last
