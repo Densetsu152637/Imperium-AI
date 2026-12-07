@@ -13,7 +13,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Starts programs. [`crate::Launcher`] starts confined workers; [`crate::FakeRunner`] replays
 /// scripted events.
-pub trait ScriptRunner: Send + Sync {
+pub trait ScriptRunner: Send + Sync + std::fmt::Debug {
     /// Starts `code` under `limits`. A program that names `eval` or `exec` is refused with
     /// [`ScriptError::Refused`] and one that cannot get a confined worker with
     /// [`ScriptError::Unavailable`]; neither runs.

@@ -670,6 +670,27 @@ root's [session state](03-agent-engine.md#harness-aids-for-small-models) and ret
 state. Offered to the root when `harness.state` is on; not a permission matter (it changes no
 files) and allowed in plan mode.
 
+### Programs (code mode)
+
+`run_script` runs a short Python program in a confined worker process, one per program (see
+[03](03-agent-engine.md#programs-code-mode) for the tool and its budgets). The program has no
+file, network, environment or process capability of its own: it reaches the world only by
+calling the agent's tools, and each such call goes through the agent's real dispatch, so the same
+refusals, hooks, permission rules, safety floor, approvals and plan mode judge it on its own name
+and its actual arguments. The program itself needs no approval, and is allowed in plan mode (its
+inner writes are refused there as direct ones are).
+
+An approval a call from a program asks for is marked "From a program: " (after the MCP bridge's
+marker when there is one), so the person knows the call came from code. Auto mode is stricter for
+such calls: a command, a file write or edit, or any call to a provider's or an MCP server's tool
+(an activated plugin's included) is not given to the classifier but decided as in default mode (a
+rule or a session allowance, otherwise the user is asked; in a headless run nobody answers, so it
+is denied and the program gets `RuntimeError("The user denied this action.")`), because a value
+from an earlier result can reach a later call's arguments without the model reading it. Inner
+reads are classified as direct ones are, with the program's code (cut to 4,000 characters) in the
+classifier's input as data. A program's total wait for approvals is bounded
+(`harness.script_approval_wait_secs`).
+
 ## MCP
 
 **Implemented (phase 5, `imperium-mcp`):** each session starts its MCP servers before its
