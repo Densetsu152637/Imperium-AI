@@ -151,6 +151,9 @@ pub struct SessionOptions {
     pub environment_id: Option<String>,
     /// Folders the session may use besides its working directory.
     pub folders: Vec<String>,
+    /// The file identities of a resumed session's folders, as its record kept them.
+    #[doc(hidden)]
+    pub root_ids: Vec<crate::files::RecordedRoot>,
     /// Start without a model when none was given and `models.default` is not set: messages
     /// wait until one is chosen. Otherwise a missing model fails the creation.
     pub may_wait_for_model: bool,
@@ -504,6 +507,8 @@ pub struct DaemonState {
     workspaces_warning: Mutex<Option<String>>,
     /// The desktop app's terminals ([`crate::terminal`]).
     terminals: crate::terminal::TerminalService,
+    /// The file pane's roots and open directory handles ([`crate::files`]).
+    pub(crate) files: Arc<crate::files::FileService>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -627,6 +632,7 @@ impl DaemonState {
             workspaces_lock: Mutex::new(()),
             workspaces_warning: Mutex::new(None),
             terminals: crate::terminal::TerminalService::default(),
+            files: Arc::default(),
         });
         state.apply_load_view();
         // A cap that stops a command is told to every client (`resource.limited`).
