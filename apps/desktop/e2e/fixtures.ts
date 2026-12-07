@@ -41,6 +41,13 @@ export const test = base.extend<Fixtures>({
   app: [
     async ({ page, daemon, terminals }, use) => {
       void terminals;
+      // `runtime_user_call` (the app's own connection) goes to the same fake daemon; an error
+      // answer is thrown, as the native command rejects with the daemon's message.
+      await page.exposeFunction("__fakeUserCall", async (method: string, params: unknown) => {
+        const answer = await daemon.dispatch(method, params);
+        if ("error" in answer) throw new Error(answer.error.message);
+        return answer.result;
+      });
       await page.addInitScript(installTauri, { connection: daemon.connection(), store: { layout: LAYOUT } });
       await use();
     },
