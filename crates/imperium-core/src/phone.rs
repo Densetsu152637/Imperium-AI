@@ -6,10 +6,11 @@
 //! `<data>/devices.json`, and either side can revoke it. A pairing code survives only a few
 //! wrong guesses: after [`MAX_PAIR_FAILURES`] every outstanding code is withdrawn.
 //!
-//! The listener speaks plain HTTP and WebSocket: it adds no encryption of its own.
-//! So it binds only loopback addresses unless `phone.allow_lan`
-//! is set; a phone reaches it through an encrypting proxy such as `tailscale serve`, which
-//! terminates HTTPS on the tailnet and forwards to the loopback port.
+//! Without `phone.allow_lan` the listener speaks plain HTTP and WebSocket and binds only a
+//! loopback address; a phone reaches it through an encrypting proxy such as `tailscale serve`,
+//! which terminates HTTPS on the tailnet and forwards to the loopback port. With `allow_lan` it
+//! serves HTTPS and WSS only, through [`crate::tls_listener`], with a self-signed certificate
+//! whose fingerprint `phone.pair` returns; a plain-HTTP request to it is never answered.
 
 use imperium_api::encoding::hex;
 use std::net::{IpAddr, SocketAddr};
@@ -29,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 
+use crate::tls_listener::{self, TlsError, TlsServer};
 use crate::{Connection, DaemonState};
 
 const CODE_LIFETIME: Duration = Duration::from_secs(120);
@@ -97,26 +99,23 @@ impl std::fmt::Display for PairRefusal {
     }
 }
 
-/// Whether `ip` is in Tailscale's ranges (100.64.0.0/10, fd7a:115c:a1e0::/48), where WireGuard
-/// usually encrypts the link. 100.64.0.0/10 is also carrier-grade NAT space, so this softens a
-/// warning; it never stands in for encryption.
-pub(crate) fn tailscale_range(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            a == 100 && (64..128).contains(&b)
-        }
-        IpAddr::V6(v6) => {
-            let [a, b, c, ..] = v6.segments();
-            a == 0xfd7a && b == 0x115c && c == 0xa1e0
-        }
-    }
-}
-
 /// Whether a request's `Host` names this listener the way a phone does: an IP literal,
-/// `localhost`, or a Tailscale name (`*.ts.net`, as `tailscale serve` forwards it). Any other
+/// `localhost`, this computer's own host name, or a Tailscale name (`*.ts.net`, as `tailscale serve` forwards it). Any other
 /// name is a page in a browser that rebound its own domain to this address (DNS rebinding).
 fn host_allowed(headers: &HeaderMap) -> bool {
+    host_allowed_for(headers, own_host_name())
+}
+
+/// This computer's host name, lowercase, as the certificate names it. A phone on the same
+/// network may reach the listener by it.
+fn own_host_name() -> Option<&'static str> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| certificate_host_name().map(|name| name.to_ascii_lowercase()))
+        .as_deref()
+}
+
+/// [`host_allowed`] with this computer's host name given.
+fn host_allowed_for(headers: &HeaderMap, own_name: Option<&str>) -> bool {
     let Some(host) = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
@@ -142,6 +141,7 @@ fn host_allowed(headers: &HeaderMap) -> bool {
     let name = name.strip_suffix('.').unwrap_or(name);
     name.parse::<std::net::Ipv4Addr>().is_ok()
         || name == "localhost"
+        || own_name.is_some_and(|own| name == own)
         || name
             .strip_suffix(".ts.net")
             .is_some_and(|label| !label.is_empty())
@@ -156,7 +156,8 @@ pub struct Devices {
 }
 
 /// The address the phone listener may bind: a loopback address, or any address when
-/// `allow_lan` is set. The listener is unencrypted, so anything else is refused.
+/// `allow_lan` is set (which also makes the listener serve TLS). Without it the listener is
+/// plain HTTP, so anything else is refused.
 pub(crate) fn listen_address(bind: &str, allow_lan: bool) -> Result<SocketAddr, String> {
     let bind = bind.trim();
     let address = match bind.strip_prefix("localhost:") {
@@ -172,10 +173,11 @@ pub(crate) fn listen_address(bind: &str, allow_lan: bool) -> Result<SocketAddr, 
     };
     if !address.ip().is_loopback() && !allow_lan {
         return Err(format!(
-            "refusing to serve phones on {address}: the phone listener is not encrypted, so \
-             pairing codes, device tokens and session contents would cross the network in the \
-             clear. Bind a loopback address and reach it through an encrypting proxy such as \
-             `tailscale serve`, or set phone.allow_lan = true to accept the risk"
+            "refusing to serve phones on {address}: without phone.allow_lan the phone listener \
+             is plain HTTP, so pairing codes, device tokens and session contents would cross \
+             the network in the clear. Bind a loopback address and reach it through an \
+             encrypting proxy such as `tailscale serve`, or set phone.allow_lan = true to serve \
+             HTTPS with a self-signed certificate"
         ));
     }
     Ok(address)
@@ -320,30 +322,66 @@ impl Devices {
     }
 }
 
-/// Serves the phone app, pairing, and device connections on `listener` until the daemon stops.
-pub(crate) async fn serve(listener: TcpListener, daemon: Arc<DaemonState>) -> std::io::Result<()> {
+/// Serves the phone app, pairing, and device connections on `listener` until the daemon stops:
+/// over TLS when `tls` is given, else as plain HTTP.
+pub(crate) async fn serve(
+    listener: TcpListener,
+    daemon: Arc<DaemonState>,
+    tls: Option<Arc<TlsServer>>,
+) -> std::io::Result<()> {
     let app = Router::new()
         .route("/", get(|| async { Html(PHONE_APP) }))
         .route("/pair", post(pair))
         .route("/rpc", get(upgrade))
         .with_state(daemon);
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await
+    match tls {
+        Some(tls) => tls_listener::serve(listener, tls, app).await,
+        None => {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+        }
+    }
 }
 
-/// Binds `address` and serves phones there in the background.
+/// Binds `address` and serves phones there in the background, over TLS when `tls` is given.
 pub(crate) async fn start(
     daemon: &Arc<DaemonState>,
     address: SocketAddr,
+    tls: Option<Arc<TlsServer>>,
 ) -> std::io::Result<SocketAddr> {
     let listener = TcpListener::bind(address).await?;
     let bound = listener.local_addr()?;
-    tokio::spawn(serve(listener, Arc::clone(daemon)));
-    tracing::info!(address = %bound, "phone listener ready");
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    tokio::spawn(serve(listener, Arc::clone(daemon), tls));
+    tracing::info!(address = %bound, scheme, "phone listener ready");
     Ok(bound)
+}
+
+/// The certificate the listener on `address` presents, kept under `dir`. It covers `localhost`,
+/// the loopback addresses, the address itself when it names one interface, and this computer's
+/// host name. A phone reaches the listener by an address the certificate may not name, so the
+/// user still compares the fingerprint before accepting it.
+pub(crate) fn open_tls(dir: PathBuf, address: SocketAddr) -> Result<TlsServer, TlsError> {
+    let mut names = vec!["localhost".to_string(), "127.0.0.1".into(), "::1".into()];
+    if !address.ip().is_unspecified() {
+        names.push(address.ip().to_string());
+    }
+    names.extend(certificate_host_name());
+    TlsServer::open(dir, names)
+}
+
+/// This computer's host name, when it is one a certificate can name.
+fn certificate_host_name() -> Option<String> {
+    let host = sysinfo::System::host_name()?;
+    (!host.is_empty()
+        && host.len() <= 63
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.'))
+    .then_some(host)
 }
 
 #[derive(Deserialize)]
@@ -519,21 +557,16 @@ mod tests {
             assert!(!host_allowed(&host(value)), "{value}");
         }
         assert!(!host_allowed(&HeaderMap::new()), "no Host at all");
-    }
-
-    #[test]
-    fn tailscale_ranges_are_recognised() {
-        for ip in ["100.64.0.1", "100.127.255.254", "fd7a:115c:a1e0::5"] {
-            assert!(tailscale_range(ip.parse().unwrap()), "{ip}");
+        // This computer's own host name, with or without a port, in any case.
+        for value in ["Laptop", "laptop:7681", "LAPTOP."] {
+            assert!(host_allowed_for(&host(value), Some("laptop")), "{value}");
+            assert!(!host_allowed_for(&host(value), None), "{value}");
         }
-        for ip in [
-            "100.63.0.1",
-            "100.128.0.1",
-            "192.168.1.2",
-            "fd7a:115c:a1e1::5",
-        ] {
-            assert!(!tailscale_range(ip.parse().unwrap()), "{ip}");
-        }
+        assert!(!host_allowed_for(&host("laptop2"), Some("laptop")));
+        assert!(!host_allowed_for(
+            &host("laptop.attacker.example"),
+            Some("laptop")
+        ));
     }
 
     /// A guess that is none of `live`.

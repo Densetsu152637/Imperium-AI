@@ -94,11 +94,19 @@ impl Connection {
         c: &mut Dispatch<'_>,
     ) -> Option<Result<Value, ErrorObject>> {
         Some(match c.method {
-            PhonePair::NAME => call::<PhonePair>(c.params.take(), |_: PhonePairParams| {
+            PhonePair::NAME => call::<PhonePair>(c.params.take(), |params: PhonePairParams| {
                 self.user_only("pair a phone")?;
+                let fingerprint = if params.new_certificate == Some(true) {
+                    self.state
+                        .regenerate_phone_certificate()
+                        .map_err(|message| ErrorObject::new(codes::INTERNAL_ERROR, message))?
+                } else {
+                    self.state.phone_fingerprint()
+                };
                 Ok(PhonePairResult {
                     pairing: self.state.devices().new_code(),
                     url: self.state.phone_url(),
+                    fingerprint,
                 })
             }),
             PhoneDevices::NAME => call::<PhoneDevices>(c.params.take(), |_: PhoneDevicesParams| {
