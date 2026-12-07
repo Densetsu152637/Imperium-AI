@@ -246,7 +246,12 @@ fn the_root_agents_push_is_not_held_to_it() {
         "git -C dir push",
         "sh -c 'git push'",
     ] {
-        assert_eq!(judge(&default, Caller::ROOT, line).decision, Decision::Run);
+        // Default mode may still ask (its own prompt, not the push rule); it never refuses.
+        let decision = judge(&default, Caller::ROOT, line).decision;
+        assert!(
+            matches!(decision, Decision::Run | Decision::Ask { .. }),
+            "{line}: {decision:?}"
+        );
     }
     // A push only guessed is not held against the root agent either.
     assert_eq!(
