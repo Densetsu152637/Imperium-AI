@@ -409,7 +409,7 @@ export function ModelConfigDialog({
       onClose={onClose}
       onKeyDown={(event) => {
         // Ctrl+S (Cmd+S on macOS) applies without closing.
-        if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+        if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === "s") {
           event.preventDefault();
           if (dirty) void save(false);
         }
