@@ -51,7 +51,6 @@ fn name(common_name: &str) -> Vec<u8> {
     der(0x30, &der(0x31, &attribute))
 }
 
-/// A P-256 key and a self-signed certificate for it.
 /// A fresh Ed25519 key (PKCS#8): a signing key of another type than the identities' P-256.
 pub fn ed25519_pkcs8() -> Vec<u8> {
     ring::signature::Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
@@ -60,6 +59,7 @@ pub fn ed25519_pkcs8() -> Vec<u8> {
         .to_vec()
 }
 
+/// A P-256 key and a self-signed certificate for it.
 pub struct Identity {
     pub pkcs8: Vec<u8>,
     pub certificate: Vec<u8>,
@@ -307,6 +307,8 @@ pub async fn tls_server(config: Arc<ServerConfig>) -> Server {
                 };
                 seen.completed_handshakes.fetch_add(1, Ordering::SeqCst);
                 let authorizations = Arc::clone(&seen.authorizations);
+                // The handshake callback's signature is tungstenite's, so its error type cannot be boxed.
+                #[allow(clippy::result_large_err)]
                 let callback = move |request: &Request,
                                      response: Response|
                       -> Result<Response, ErrorResponse> {

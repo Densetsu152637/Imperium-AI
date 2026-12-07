@@ -75,9 +75,9 @@ impl SpkiPin {
             return Err(PinError);
         }
         let mut bytes = [0u8; 32];
-        for (slot, pair) in bytes.iter_mut().zip(digits.chunks_exact(2)) {
-            let high = hex_value(pair[0]).ok_or(PinError)?;
-            let low = hex_value(pair[1]).ok_or(PinError)?;
+        for (slot, &[high, low]) in bytes.iter_mut().zip(digits.as_chunks::<2>().0) {
+            let high = hex_value(high).ok_or(PinError)?;
+            let low = hex_value(low).ok_or(PinError)?;
             *slot = (high << 4) | low;
         }
         Ok(SpkiPin(bytes))
@@ -644,7 +644,8 @@ impl Transport for PinnedTls {
 /// (the one `tailscale serve` obtains). Only `*.ts.net` names are accepted.
 ///
 /// On Android, `rustls-platform-verifier` must be initialised through JNI (with the application
-/// context) before the first connect; until it is, connecting fails.
+/// context) before the first connect; until it is, the verifier panics during the handshake. See
+/// the crate's Android section.
 pub struct SystemTls {
     endpoint: Endpoint,
 }
@@ -871,7 +872,7 @@ abc
                 .status(status)
                 .body(None)
                 .expect("response");
-            ws_error(tungstenite::Error::Http(response))
+            ws_error(tungstenite::Error::Http(Box::new(response)))
         };
         assert!(matches!(refused(401), LinkError::Unauthorized));
         assert!(matches!(refused(403), LinkError::Unauthorized));
