@@ -175,8 +175,7 @@ async fn an_rpc_error_is_returned_not_retried() {
     let error = connection
         .call_value("session.send", json!({}))
         .await
-        .err()
-        .expect("refused");
+        .expect_err("refused");
     assert!(
         matches!(&error, LinkError::Rpc(object) if object.code == -32005),
         "{error:?}"
