@@ -461,6 +461,13 @@ impl Agent {
             title,
         };
         let fork_model = self.shared.agents.model(&target.agent_id);
+        // A question written from a labelled conversation never reaches a hosted model.
+        if self.labelled != 0 && fork_model.as_ref().is_none_or(|model| !model.local) {
+            return Err(format!(
+                "this conversation holds labelled (secret) data and {} answers on a hosted model, so the question was not asked",
+                target.agent_id
+            ));
+        }
         let mut pending =
             crate::knowledge::start_question(&self.shared, asker, target, question.to_string());
         // Asleep until the answer arrives, so the local runtime may swap this agent's model out

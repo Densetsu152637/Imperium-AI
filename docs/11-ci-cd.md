@@ -15,30 +15,66 @@ updates.
 | `presence-e2e.yml`  | Called by `ci.yml` when plugin approval changes, manual run | Plugin approval end to end with the OS presence check |
 | `advisories.yml`    | Weekly, manual run, pull requests that change it | `cargo deny check advisories` over the whole lock file, and an issue for each new GitHub security advisory on a Monty crate |
 | `github-live.yml`   | Pushes to `experimental`, weekly, manual run, same-repository pull requests that change it | Read-only check of the GitHub client against the real API (informational) |
-| `searxng-live.yml`  | Manual run, same-repository pull requests that change the spike | Spike of the managed local SearXNG on three operating systems against a fake engine (informational) |
+| `searxng-live.yml`  | Manual run, same-repository pull requests that change the SearXNG pin, launcher, install code or scripts | The managed local SearXNG on three operating systems: the spike against a fake engine, and the real install (informational) |
 
 ### Checks (`ci.yml`)
 
 Jobs run only when the code they check exists (detected by `scripts/ci/detect.sh`), and the
 always-running `CI gate` job fails if any job failed, so it can be the single required check.
 
-**Documentation-only changes skip the build and test jobs.** `detect.sh` lists the paths a pull
-request or merge group changes against its base (the same comparison the presence check uses) and
-sets `code=false` when every one is under `docs/`, is a Markdown file in the repository root, is a
-`LICENSE*` file in the root, or is under `.github/ISSUE_TEMPLATE/`. Then `rust`, `deny`,
-`script-worker`, `limits`, `limits-dbus`, `web`, `python`, `python-cas`, `harnesses` and `presence-e2e` do not run; `docs`,
-`workflows`, `source branch` and the `CI gate` always do. Other Markdown is code, not
-documentation: `policy/` is compiled into crates (`include_str!`), `crates/*/schemas/prompts/` is
-read by tests, and crate READMEs can be pulled into rustdoc. So are `.github/workflows/**`,
-`scripts/**` and `harnesses/**`. Nothing builds from or tests against `docs/` itself. A rename is
-read as a delete and an add, so a source file renamed to `.md` counts as code, and so does a
-deletion of one. A push to `main` or `experimental`, a base that cannot be read, an empty diff
-and a path git has to quote (a non-ASCII name) all give `code=true`: the rule fails open to more
-checks. `detect` prints the classification and the first non-docs path in the log and the step
-summary. The gate fails only on a `failure` or `cancelled` result, so a skipped job passes it, and
-it still fails when `detect` fails. `scripts/ci/test-detect.sh` checks the classification on a
-scratch repository. Any new job that builds or tests code must
-gate on `needs.detect.outputs.code == 'true'` too, or it runs on every docs-only change.
+**Documentation-only changes on a green base skip the build and test jobs.** `detect.sh` lists
+the paths a pull request or merge group changes against its base with their status (the same
+comparison the presence check uses, without rename detection) and sets `docs_only=true` when every
+one is a Markdown file under `docs/` that was added or modified. Nothing builds from or tests
+against `docs/`. Everything else is code: other Markdown (`policy/` is compiled into crates with
+`include_str!`, `crates/*/schemas/prompts/` is read by tests, crate READMEs can be pulled into
+rustdoc, a root `AGENTS.md` is read as project notes), other files under `docs/`, root files and
+licences, `.github/**`, `scripts/**` and `harnesses/**`. So is any deletion or type change, and a
+rename, which reads as a delete and an add, even within `docs/`.
+
+It then asks `scripts/ci/base-green.sh` whether the commit the change branched from (the merge
+base of the base branch and the head, from GitHub's compare API) passed CI. `base_green=true` when
+that commit's own `CI gate` check run completed with success (a docs change stacked on a feature
+branch), or when it has no finished `CI gate` of its own and exactly one pull request into the same
+base branch was merged as that commit, whose `CI gate` on its head completed with success: every
+commit on `experimental` is a pull request merged after its gate passed. No finished gate means
+none, one still running, or only cancelled ones. Pushes to `experimental` do not cancel a running
+CI (`cancel-in-progress` is false), but a queued run is cancelled when a newer push supersedes it,
+and a gate that was only cancelled never reached a verdict, so the pull request's gate decides.
+Only `CI gate` counts, so an informational check such as `github live check` cannot force a full
+run. A gate with any run not yet completed counts as pending (no verdict). A gate that failed or
+timed out (even beside a passed one), a pull request gate that was cancelled or still runs, no single matching pull request and any API error give
+`base_green=false`. The job reads these with the default token and `checks: read` and
+`pull-requests: read`. Only `docs_only=true` with `base_green=true` sets `code=false`; any other
+docs-only change runs the full checks. Before this rule docs-only changes always skipped; the
+base-green condition is the owner's: a docs-only change is green because the code it sits on is.
+
+On a pull request or merge group the `detect` step runs `scripts/ci/detect-bootstrap.sh`. The
+change's own `detect.sh` reports which parts exist and whether the presence test applies, so a
+change that adds a part or widens the presence paths gets its own answer; it runs without a base
+commit for the API and so says `code=true`. Then `detect.sh` and `base-green.sh` from `BASE_SHA`
+(`git show`) decide `code`, `docs_only` and `base_green`, and only those three lines are appended
+(GitHub Actions keeps the last value of a repeated output), so a change cannot rewrite its own
+classification; a change to `detect.sh` is not documentation under the base's rules either. When
+the base commit cannot be read, has no `base-green.sh` (it predates this rule), or its `detect.sh`
+fails or leaves one of the three out, the appended lines are `code=true`, `docs_only=false` and
+`base_green=false`: the full checks. `scripts/ci/test-detect-bootstrap.sh` tests this. A push to
+`main` or `experimental`, a base that cannot be read, an empty diff and a path git has to quote (a non-ASCII name) all give `code=true`: the rule fails
+open to more checks. `detect` prints the classification and the first non-docs change in the log
+and the step summary.
+
+With `code=false`, `rust`, `deny`, `script-worker`, `limits`, `limits-dbus`, `web`, `python`,
+`python-cas`, `harnesses` and `presence-e2e` do not run; `docs`, `workflows`, `source branch` and
+the `CI gate` always do. The `CI gate` (`scripts/ci/gate.sh`, given `toJSON(needs)`) fails when
+`detect`, `docs`, `workflows` or `source branch` did not succeed, when `detect` gave `code=false`
+without both `docs_only=true` and `base_green=true`, and when a build or test job did not succeed
+although its code exists and `code=true`, or ran when it should have been skipped. A job the gate
+does not list must succeed, or be skipped on the fast path. `scripts/ci/test-detect.sh` checks the
+classification on a scratch repository against a stand-in for `gh` whose JSON goes through the real
+`jq`, and `scripts/ci/test-gate.sh` checks the gate; both need `jq`. Any new job that builds or
+tests code must gate on `needs.detect.outputs.code == 'true'` and be added to the list in
+`gate.sh` with the `detect` output that says its code exists: `test-gate.sh` reads each one-line
+`if:` of `ci.yml` that asks for `code == 'true'` and fails, naming the job, when the two differ.
 
 | Job         | Runs when            | Does                                                          |
 | ----------- | -------------------- | ------------------------------------------------------------- |
@@ -410,8 +446,10 @@ loopback-only listener, and `/imperium/suspensions` after the fake answers 429. 
 summary record install size and time and start time per cell. It never contacts a real search
 engine, is informational, and is replaced by the real workflow when the install lands.
 
-- **The pin is the commit.** GitHub's archive of that commit is what is installed; its digest is
-  logged for information and is not pinned. Changing `SEARXNG_COMMIT` needs a change to the lock
+- **The pin is the commit and its archive digest.** GitHub's archive of that commit is what is
+  installed, and the install refuses it unless its SHA-256 is `SEARXNG_ARCHIVE_SHA256` (if GitHub
+  ever changes how it generates archives, the install fails closed until a pin bump). Changing
+  `SEARXNG_COMMIT` needs a change to the lock
   in the same pull request (`scripts/ci/check-searxng-pin.sh`, in the `deny` job, like the Monty
   pin), and the `deny` job (so the merge gate) fails when the lock does not pin every requirement of
   that commit's `requirements.txt`, which it fetches at the pinned commit. The lock is compiled with `--exclude-newer`, so a fresh compile
@@ -428,5 +466,19 @@ engine, is informational, and is replaced by the real workflow when the install 
   settings of the real install must do the same.
 - **Review.** The repository has no `CODEOWNERS` file, so `runtimes/` has no automatic reviewer;
   a change there (a new pin, a new lock) needs the same review as any dependency change.
-- **Before the real install lands:** remove `IMPERIUM_SPIKE_NO_WORKING_DIR` from the launcher and
-  drop the `pwd` stub once the pinned commit no longer imports `pwd` at module level.
+- **The real install (`install` job).** On the three operating systems it runs the ignored
+  `searxng_live` test of `imperium-local`, which calls the daemon's own install code
+  (`crates/imperium-local/src/searxng_env.rs`): the pinned uv (always downloaded, never one from `PATH`), the
+  digest-checked source, the hashed wheels-only sync under the install environment allowlist, and a
+  start under Granian, then waitress when Granian fails, that checks `/healthz` and that `/config`
+  lists exactly the chosen engines and no plugin. It sends no query. It is informational until it
+  has been stable for two weeks. Its unit tests (fake runner, fetch and start) run in the `rust` job.
+- **The pin script.** `scripts/searxng-pin.sh pin <commit>` checks that the commit is an ancestor of
+  upstream `master` and has been on it for three days (counted from the merge of its pull request,
+  or from the first time the script saw a direct push, kept in `runtimes/searxng/seen.txt`;
+  `--security` skips only the wait), then regenerates the archive digest, the lock, the uv digests
+  and the engine lists (`engines.txt` and `engines-refused.txt`; `engines-extra.txt` and
+  `engines-excluded.txt` are kept by hand), runs `pip-audit`, and writes the review section for the
+  pin pull request. The `deny` job runs `scripts/ci/test-searxng-pin.sh` on recorded API answers.
+- **Still to remove:** `IMPERIUM_SPIKE_NO_WORKING_DIR` from the launcher (the spike's second Granian
+  run uses it), and the `pwd` stub once the pinned commit no longer imports `pwd` at module level.

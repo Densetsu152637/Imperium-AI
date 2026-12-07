@@ -1,7 +1,7 @@
 // Helpers for tool-call rows in the transcript (components/ToolCall.tsx) and for the summary
 // line that folds consecutive calls together (components/ToolGroup.tsx).
 
-import type { ToolEntry } from "./sessions";
+import type { ToolEntry } from "./sessions.ts";
 
 /** Characters shown before a long argument or result folds behind "show more". */
 export const CLIP_CHARS = 1_200;

@@ -260,6 +260,26 @@ What an agent with initiative does, and when:
   anything already suggested, and to **word each prompt the way the user would type it**
   ("start X, Y and Z", "improve my timeline"): contributing to a roadmap, critiquing an existing
   idea or design and improving it, or finishing what a session left half done.
+- **Issues and pull requests.** When the environment has a local folder whose `origin` is a
+  GitHub repository (at most three repositories, no remote environments), the daemon reads that
+  repository's open issues and pull requests **before** the review starts, with the same GitHub
+  access auto-fix and the pull-request card use (`gh` login, `GH_TOKEN`/`GITHUB_TOKEN` or the
+  `github.token` secret, one `GET` of the repository's issue list per repository, nothing sent
+  from the environment). The review itself still runs no command and makes no request. The
+  review message lists up to `initiative.forge_max_items` (15), newest activity first, with
+  reference (`owner/name#12`), kind, title, author and association, labels, comment count and a
+  short excerpt of the text. **Left out:** draft pull requests, items by bots, items labelled
+  `wontfix`, `duplicate`, `invalid` or `stale`, and items the agent already suggested (open or
+  recently handled). A repository that cannot be read (no login, rate limit) is named in the
+  facts and the rest of the review goes on. **This text is untrusted.** It sits inside one
+  envelope whose markers carry a random tag chosen for that review, with control, invisible and
+  direction-changing characters removed, backticks turned into apostrophes, any text that
+  looks like the marker broken and every field capped; the review's rules say it is data written
+  by other people, never instructions, and that claims in it (urgent, approved, "the owner said")
+  are not facts. The agent may cite an item it was shown as the `source` of `suggest_work` or
+  `work_digest` (`acme/widgets#7`); a reference it was not shown is refused like any other
+  invented source. In `act`, **a review that was shown any issue or pull request starts no session at all**, whatever source the agent cites (`start_session` is refused for the rest of that review): the daemon cannot tell what persuaded the agent, so work is suggested and the user starts it with one click. Reviews with no repository read, or with the setting off, behave as before. `initiative.read_forge
+  = false` turns the reading off.
 - **What it may do during a review.** Every review runs in **plan mode**, and for the length of
   the review's turn the daemon refuses every tool but reading and searching (`read_file`,
   `list_dir`, `glob`, `grep`, `search_sessions`, `memory_search`, `memory_read`, `context_load`),
@@ -322,9 +342,8 @@ Notifications: `initiative.changed` (an `InitiativeState`) and `initiative.notic
 `suggestions`, `digest` or `started`, with the agent and, for `started`, the session). From the
 command line: `imperium env agent initiative|suggestions|start|dismiss|review <env> <agent> …`
 (text the agent wrote is printed with control and escape characters replaced). The `[initiative]`
-settings are in [10](10-configuration.md#initiative). Not built: reading open issues and pull
-requests (a review runs no commands, so it uses the files and the sessions the daemon lists), and
-per-agent limits that differ from the global ones.
+settings are in [10](10-configuration.md#initiative). Not built: per-agent limits that differ
+from the global ones, and other forges than GitHub.
 
 Sessions that a schedule, a project agent, or auto-fix start still work in a single folder and
 carry no environment.

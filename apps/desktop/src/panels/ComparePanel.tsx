@@ -20,8 +20,7 @@ import {
 } from "../sessions/branches";
 import { ModelName } from "../components/ModelName";
 import { Notice } from "../components/Notice";
-import { formatCost, formatTokens } from "../sessions/sessions";
-import { formatElapsed } from "../sessions/agentView";
+import { formatCost, formatTokens, formatElapsed } from "@imperium/client";
 
 /** The models a comparison can use: enabled table rows, then local models found in the model folders. */
 function choices(models: ModelRow[], local: LocalModelRow[]): { spec: string; label: string }[] {
