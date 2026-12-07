@@ -9,14 +9,16 @@ use axum::Router;
 use axum::routing::post;
 use imperium_cli::client::Client;
 use imperium_cli::mcp_bridge::BridgeOptions;
-use imperium_cli::mcp_serve::{serve, serve_tools};
+use imperium_cli::mcp_serve::{
+    Reconnect, ReconnectPolicy, serve, serve_reconnecting_with, serve_tools,
+};
 use imperium_config::{Config, Layer, Paths, Source};
 use imperium_core::{AccessToken, DaemonState};
 use imperium_protocol::PROTOCOL_VERSION;
 use imperium_protocol::discovery::DaemonEndpoint;
 use imperium_protocol::methods::Peer;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 fn sse(chunk: Value) -> String {
@@ -1173,4 +1175,591 @@ async fn the_harness_never_answers_a_request_to_install_an_extension() {
         still["pending_permissions"][0]["request_id"],
         request["request_id"]
     );
+}
+
+// Streamed text and reconnection -------------------------------------------------------------
+
+/// A TCP relay in front of the daemon whose open connections can all be cut at once, standing in
+/// for a daemon restart or a dropped connection. Connections made after a cut are unaffected.
+/// It can also fail one named call the way a real drop does: the call reaches the daemon, the
+/// reply never reaches the client, and the connection then drops.
+struct Relay {
+    endpoint: DaemonEndpoint,
+    /// The daemon itself, for reading the session without the relay.
+    direct: DaemonEndpoint,
+    cut: Arc<tokio::sync::watch::Sender<u64>>,
+    /// The method whose next call is delivered and then lost (see above).
+    lose: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+/// The method of each complete text frame in `buffer` (a client's WebSocket frames, masked),
+/// removing the frames from it.
+fn frame_methods(buffer: &mut Vec<u8>) -> Vec<String> {
+    let mut methods = Vec::new();
+    loop {
+        if buffer.len() < 2 {
+            break;
+        }
+        let masked = buffer[1] & 0x80 != 0;
+        let (mut length, mut at) = ((buffer[1] & 0x7f) as usize, 2usize);
+        if length == 126 {
+            if buffer.len() < 4 {
+                break;
+            }
+            length = u16::from_be_bytes([buffer[2], buffer[3]]) as usize;
+            at = 4;
+        } else if length == 127 {
+            if buffer.len() < 10 {
+                break;
+            }
+            length = u64::from_be_bytes(buffer[2..10].try_into().unwrap()) as usize;
+            at = 10;
+        }
+        let key_at = at;
+        if masked {
+            at += 4;
+        }
+        if buffer.len() < at + length {
+            break;
+        }
+        if buffer[0] & 0x0f == 1 {
+            let mut payload = buffer[at..at + length].to_vec();
+            if masked {
+                for (index, byte) in payload.iter_mut().enumerate() {
+                    *byte ^= buffer[key_at + index % 4];
+                }
+            }
+            if let Ok(message) = serde_json::from_slice::<Value>(&payload)
+                && let Some(method) = message["method"].as_str()
+            {
+                methods.push(method.to_string());
+            }
+        }
+        buffer.drain(..at + length);
+    }
+    methods
+}
+
+async fn relay(daemon: &DaemonEndpoint) -> Relay {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/rpc", listener.local_addr().unwrap());
+    let upstream = daemon
+        .url
+        .trim_start_matches("ws://")
+        .split('/')
+        .next()
+        .unwrap()
+        .to_string();
+    let (cut, cuts) = tokio::sync::watch::channel(0u64);
+    let lose: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    let losing = Arc::clone(&lose);
+    tokio::spawn(async move {
+        while let Ok((inbound, _)) = listener.accept().await {
+            let upstream = upstream.clone();
+            let mut cuts = cuts.clone();
+            let lose = Arc::clone(&losing);
+            // Only a cut made from now on ends this connection.
+            cuts.borrow_and_update();
+            tokio::spawn(async move {
+                let Ok(outbound) = tokio::net::TcpStream::connect(&upstream).await else {
+                    return;
+                };
+                let (mut from_client, mut to_client) = inbound.into_split();
+                let (mut from_daemon, mut to_daemon) = outbound.into_split();
+                let withhold = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let hold = Arc::clone(&withhold);
+                let heard = Arc::new(tokio::sync::Notify::new());
+                let heard_by_down = Arc::clone(&heard);
+                let down = async move {
+                    let mut chunk = [0u8; 16 * 1024];
+                    loop {
+                        match from_daemon.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if hold.load(std::sync::atomic::Ordering::SeqCst) {
+                                    // The daemon answered the call: it had read it.
+                                    heard_by_down.notify_one();
+                                } else if to_client.write_all(&chunk[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                };
+                let up = async move {
+                    let mut chunk = [0u8; 16 * 1024];
+                    let mut buffer: Vec<u8> = Vec::new();
+                    let mut upgraded = false;
+                    loop {
+                        let n = match from_client.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        buffer.extend_from_slice(&chunk[..n]);
+                        let mut hit = false;
+                        if !upgraded {
+                            // The HTTP upgrade request comes first.
+                            if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                                buffer.drain(..end + 4);
+                                upgraded = true;
+                            }
+                        }
+                        if upgraded {
+                            for method in frame_methods(&mut buffer) {
+                                let mut armed = lose.lock().unwrap();
+                                if armed.as_deref() == Some(method.as_str()) {
+                                    *armed = None;
+                                    hit = true;
+                                }
+                            }
+                        }
+                        if hit {
+                            // Replies are withheld from before the call is delivered.
+                            withhold.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        if to_daemon.write_all(&chunk[..n]).await.is_err() {
+                            break;
+                        }
+                        if hit {
+                            // Drop once the daemon has answered, so it certainly had the call.
+                            let _ = tokio::time::timeout(Duration::from_secs(10), heard.notified())
+                                .await;
+                            return;
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = down => {}
+                    _ = up => {}
+                    _ = cuts.changed() => {}
+                }
+            });
+        }
+    });
+    Relay {
+        endpoint: DaemonEndpoint {
+            url,
+            ..daemon.clone()
+        },
+        direct: daemon.clone(),
+        cut: Arc::new(cut),
+        lose,
+    }
+}
+
+fn this_peer() -> Peer {
+    Peer {
+        name: "imperium-cli".into(),
+        version: "0".into(),
+    }
+}
+
+/// Reconnection limits that make the tests quick.
+fn quick() -> ReconnectPolicy {
+    ReconnectPolicy {
+        window: Duration::from_secs(10),
+        first: Duration::from_millis(50),
+        cap: Duration::from_millis(200),
+        max_attaches: 4,
+    }
+}
+
+/// What opens the harness's later connections.
+type Opener = Box<dyn FnOnce(&Relay) -> Reconnect>;
+
+/// A reconnect that opens a plain connection through the relay.
+fn through_relay(relay: &Relay) -> Reconnect {
+    let endpoint = relay.endpoint.clone();
+    Arc::new(move || {
+        let endpoint = endpoint.clone();
+        Box::pin(async move {
+            Client::connect(&endpoint, this_peer())
+                .await
+                .map_err(|error| error.to_string())
+        })
+    })
+}
+
+/// A harness that connects to the daemon again by itself, behind a relay that can be cut.
+async fn reconnecting_harness() -> (Harness, Relay, tempfile::TempDir) {
+    reconnecting_harness_with(quick(), Box::new(through_relay)).await
+}
+
+async fn reconnecting_harness_with(
+    policy: ReconnectPolicy,
+    opener: Opener,
+) -> (Harness, Relay, tempfile::TempDir) {
+    let url = scripted_model(Vec::new()).await;
+    let data = tempfile::tempdir().unwrap();
+    let daemon = start_daemon(daemon_with(&CONFIG.replace("{URL}", &url), data.path())).await;
+    let relay = relay(&daemon).await;
+    let client = Client::connect(&relay.endpoint, this_peer()).await.unwrap();
+    let reconnect = opener(&relay);
+    let (mine, theirs) = tokio::io::duplex(1 << 20);
+    let (theirs_read, theirs_write) = tokio::io::split(theirs);
+    tokio::spawn(async move {
+        serve_reconnecting_with(
+            client,
+            reconnect,
+            policy,
+            BufReader::new(theirs_read),
+            theirs_write,
+        )
+        .await
+        .unwrap();
+    });
+    let (read, writer) = tokio::io::split(mine);
+    let harness = Harness {
+        writer,
+        lines: BufReader::new(read).lines(),
+        next_id: 1,
+        token: daemon.token.clone(),
+    };
+    (initialized(harness).await, relay, data)
+}
+
+impl Harness {
+    /// Sends a tool call without waiting for its reply; returns the request id.
+    async fn begin(&mut self, name: &str, arguments: Value, meta: Value) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments, "_meta": meta}}))
+            .await;
+        id
+    }
+
+    /// Reads messages until the reply to request `id`; returns the messages before it and it.
+    async fn until_reply(&mut self, id: u64) -> (Vec<Value>, Value) {
+        let mut before = Vec::new();
+        loop {
+            let message = self.read().await;
+            if message["id"] == id {
+                return (before, message);
+            }
+            before.push(message);
+        }
+    }
+}
+
+fn tool_json(reply: &Value) -> Value {
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_wait_carries_on_after_the_daemon_connection_drops() {
+    let project = tempfile::tempdir().unwrap();
+    let (mut harness, relay, _data) = reconnecting_harness().await;
+    // The fake model takes about 2.5 s to answer this prompt.
+    let started = harness
+        .ok(
+            "start_session",
+            json!({"project_dir": project.path().to_string_lossy(),
+                   "prompt": "please answer slowly"}),
+        )
+        .await;
+    let id = harness
+        .begin(
+            "wait_for_turn",
+            json!({"session_id": started["session_id"], "since": started["cursor"],
+                   "timeout_s": 30}),
+            json!({}),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    relay.cut.send(1).unwrap();
+    let (_, reply) = harness.until_reply(id).await;
+    let report = tool_json(&reply);
+    assert_eq!(report["outcome"], "completed", "{report}");
+    assert_eq!(report["assistant_text"], "Done.");
+    assert!(report["reconnections"].as_u64().unwrap() >= 1, "{report}");
+    // The connection is usable afterwards.
+    let state = harness
+        .ok("get_session", json!({"session_id": started["session_id"]}))
+        .await;
+    assert_eq!(state["latest_turn"], "completed");
+}
+
+#[tokio::test]
+async fn a_call_after_the_connection_dropped_works_again_on_a_new_one() {
+    let project = tempfile::tempdir().unwrap();
+    let (mut harness, relay, _data) = reconnecting_harness().await;
+    let listed = harness.ok("list_environments", json!({})).await;
+    assert!(listed["environments"].is_array(), "{listed}");
+    relay.cut.send(1).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let started = harness
+        .ok(
+            "start_session",
+            json!({"project_dir": project.path().to_string_lossy(),
+                   "prompt": "hello", "wait_timeout_s": 30}),
+        )
+        .await;
+    assert_eq!(started["turn"]["outcome"], "completed", "{started}");
+    // The dropped connection was opened again before this call (the notification stream
+    // noticed the cut), and a report counts only reconnections during its own wait.
+    assert!(started["turn"].get("reconnections").is_none(), "{started}");
+}
+
+#[tokio::test]
+async fn reply_text_streams_as_progress_for_a_call_that_asked_for_it() {
+    let project = tempfile::tempdir().unwrap();
+    let (mut harness, _relay, _data) = reconnecting_harness().await;
+    let started = harness
+        .ok(
+            "start_session",
+            json!({"project_dir": project.path().to_string_lossy(),
+                   "prompt": "please answer slowly"}),
+        )
+        .await;
+    let id = harness
+        .begin(
+            "wait_for_turn",
+            json!({"session_id": started["session_id"], "since": started["cursor"],
+                   "timeout_s": 30}),
+            json!({"progressToken": "reply-1"}),
+        )
+        .await;
+    let (before, reply) = harness.until_reply(id).await;
+    let report = tool_json(&reply);
+    assert_eq!(report["outcome"], "completed", "{report}");
+    assert_eq!(report["assistant_text"], "Done.");
+    // Everything before the reply is progress for this call's token, rising. Streaming is best
+    // effort, so what it carried is only required to be a non-empty start of the reply.
+    assert!(!before.is_empty(), "no progress was streamed");
+    let mut last = 0;
+    let mut text = String::new();
+    for message in &before {
+        assert_eq!(message["method"], "notifications/progress", "{message}");
+        assert!(message.get("id").is_none(), "{message}");
+        assert_eq!(message["params"]["progressToken"], "reply-1");
+        let progress = message["params"]["progress"].as_u64().unwrap();
+        assert!(progress > last, "{message}");
+        last = progress;
+        text.push_str(message["params"]["message"].as_str().unwrap());
+    }
+    assert!(!text.is_empty());
+    assert!("Done.".starts_with(&text), "{text}");
+}
+
+#[tokio::test]
+async fn nothing_streams_for_a_call_without_a_progress_token() {
+    let project = tempfile::tempdir().unwrap();
+    let (mut harness, _relay, _data) = reconnecting_harness().await;
+    let started = harness
+        .ok(
+            "start_session",
+            json!({"project_dir": project.path().to_string_lossy(),
+                   "prompt": "please answer slowly"}),
+        )
+        .await;
+    let id = harness
+        .begin(
+            "wait_for_turn",
+            json!({"session_id": started["session_id"], "since": started["cursor"],
+                   "timeout_s": 30}),
+            json!({}),
+        )
+        .await;
+    let (before, reply) = harness.until_reply(id).await;
+    assert!(before.is_empty(), "{before:?}");
+    assert_eq!(tool_json(&reply)["outcome"], "completed");
+}
+
+/// The root agent's turns that began with exactly `text`, read from the daemon directly.
+async fn turns_started_with(relay: &Relay, session_id: &str, text: &str) -> usize {
+    let mut client = Client::connect(&relay.direct, this_peer()).await.unwrap();
+    let subscribed = client
+        .call_value("session.subscribe", json!({"session_id": session_id}))
+        .await
+        .unwrap();
+    subscribed["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["event"]["type"] == "turn_started" && event["event"]["text"] == text)
+        .count()
+}
+
+async fn finished_session(harness: &mut Harness, project: &std::path::Path) -> Value {
+    harness
+        .ok(
+            "start_session",
+            json!({"project_dir": project.to_string_lossy(),
+                   "prompt": "hello", "wait_timeout_s": 30}),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn a_call_that_was_in_flight_when_the_connection_dropped_is_not_sent_again() {
+    let project = tempfile::tempdir().unwrap();
+    let (mut harness, relay, _data) = reconnecting_harness().await;
+    let started = finished_session(&mut harness, project.path()).await;
+    let session = started["session_id"].as_str().unwrap().to_string();
+    *relay.lose.lock().unwrap() = Some("session.send".into());
+    let (failed, error) = harness
+        .tool(
+            "send_message",
+            json!({"session_id": session, "text": "once only"}),
+        )
+        .await;
+    assert!(failed, "{error}");
+    let message = error["error"].as_str().unwrap();
+    assert!(message.contains("dropped during this call"), "{message}");
+    assert!(message.contains("not repeated"), "{message}");
+    // The daemon had the message when the connection dropped: it ran once, and was not resent.
+    for _ in 0..100 {
+        let state = harness
+            .ok("get_session", json!({"session_id": session}))
+            .await;
+        if state["latest_turn"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(turns_started_with(&relay, &session, "once only").await, 1);
+}
+
+#[tokio::test]
+async fn a_read_that_was_in_flight_when_the_connection_dropped_is_sent_again() {
+    let project = tempfile::tempdir().unwrap();
+    let (mut harness, relay, _data) = reconnecting_harness().await;
+    let started = finished_session(&mut harness, project.path()).await;
+    *relay.lose.lock().unwrap() = Some("session.list".into());
+    let listed = harness.ok("list_sessions", json!({})).await;
+    let sessions = listed["sessions"].as_array().unwrap();
+    assert!(
+        sessions
+            .iter()
+            .any(|session| session["session_id"] == started["session_id"]),
+        "{listed}"
+    );
+}
+
+/// A reconnect that never reaches the daemon, counting its attempts.
+fn never_there(tries: Arc<std::sync::atomic::AtomicUsize>) -> Reconnect {
+    Arc::new(move || {
+        tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Err("the daemon is not there".to_string()) })
+    })
+}
+
+/// A reconnect whose connections are cut soon after they are made, counting the ones made.
+fn dropped_at_once(relay: &Relay, made: Arc<std::sync::atomic::AtomicUsize>) -> Reconnect {
+    let endpoint = relay.endpoint.clone();
+    let cut = Arc::clone(&relay.cut);
+    Arc::new(move || {
+        let endpoint = endpoint.clone();
+        let cut = Arc::clone(&cut);
+        let made = Arc::clone(&made);
+        Box::pin(async move {
+            let client = Client::connect(&endpoint, this_peer())
+                .await
+                .map_err(|error| error.to_string())?;
+            made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let _ = cut.send(1);
+            });
+            Ok(client)
+        })
+    })
+}
+
+#[tokio::test]
+async fn the_harness_gives_up_when_the_daemon_stays_away_for_the_window() {
+    let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&tries);
+    let policy = ReconnectPolicy {
+        window: Duration::from_secs(1),
+        ..quick()
+    };
+    let (mut harness, relay, _data) =
+        reconnecting_harness_with(policy, Box::new(move |_: &Relay| never_there(counted))).await;
+    let started = std::time::Instant::now();
+    relay.cut.send(1).unwrap();
+    // A call made meanwhile waits for the attempts, then gets the closed error.
+    let (failed, error) = harness.tool("list_environments", json!({})).await;
+    assert!(failed, "{error}");
+    assert!(
+        error["error"].as_str().unwrap().contains("is closed"),
+        "{error}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(tries.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    // And it stays closed.
+    let (failed, error) = harness.tool("list_environments", json!({})).await;
+    assert!(failed && error["error"].as_str().unwrap().contains("is closed"));
+}
+
+#[tokio::test]
+async fn a_daemon_that_accepts_and_drops_at_once_is_not_retried_without_end() {
+    let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&made);
+    let (mut harness, relay, _data) = reconnecting_harness_with(
+        quick(),
+        Box::new(move |relay: &Relay| dropped_at_once(relay, counted)),
+    )
+    .await;
+    relay.cut.send(1).unwrap();
+    let mut closed = false;
+    for _ in 0..200 {
+        let (failed, error) = harness.tool("list_environments", json!({})).await;
+        if failed && error["error"].as_str().unwrap().contains("is closed") {
+            closed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(closed, "the harness never gave up");
+    assert_eq!(
+        made.load(std::sync::atomic::Ordering::SeqCst),
+        quick().max_attaches
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_call_sends_no_progress_and_no_result() {
+    let project = tempfile::tempdir().unwrap();
+    let (mut harness, _relay, _data) = reconnecting_harness().await;
+    let started = harness
+        .ok(
+            "start_session",
+            json!({"project_dir": project.path().to_string_lossy(),
+                   "prompt": "please answer slowly"}),
+        )
+        .await;
+    let id = harness
+        .begin(
+            "wait_for_turn",
+            json!({"session_id": started["session_id"], "since": started["cursor"],
+                   "timeout_s": 30}),
+            json!({"progressToken": "gone"}),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    harness
+        .send(
+            json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                     "params": {"requestId": id, "reason": "test"}}),
+        )
+        .await;
+    // The model answers after about 2.5 s: past that, a call that was not cancelled would have
+    // streamed the reply and ended.
+    // Wait for the turn to end (a call that was not cancelled would have streamed the reply
+    // and answered by now); only then must the next message be the ping's reply.
+    for _ in 0..300 {
+        let state = harness
+            .ok("get_session", json!({"session_id": started["session_id"]}))
+            .await;
+        if state["latest_turn"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let reply = harness.request("ping", json!({})).await;
+    assert_eq!(reply["result"], json!({}));
 }

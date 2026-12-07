@@ -9,7 +9,7 @@ import type { ModelRow } from "@imperium/protocol";
 
 import { EmptyState } from "../components/EmptyState";
 import { useModelNames } from "../models/modelNames";
-import type { SessionState } from "../sessions/sessions";
+import type { SessionState } from "@imperium/client";
 import { LINGER_MS, liveTelemetry, telemetryTable, withLingering, type Lingering, type TelemetryRow } from "../models/telemetry";
 
 /**
