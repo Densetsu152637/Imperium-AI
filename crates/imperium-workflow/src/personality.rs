@@ -786,8 +786,7 @@ Pack voice.
 
     #[test]
     fn the_bundled_pack_lists_marcus_aurelius_as_built_in() {
-        let bundled =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policy/imperium-doctrine");
+        let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policy/imperium-doctrine");
         let sources = Sources {
             built_in: Some(bundled),
             ..Sources::default()

@@ -1476,8 +1476,7 @@ fn environment_text(added: &str) -> String {
 /// development builds.
 fn bundled_pack() -> Option<PathBuf> {
     let mut candidates = bundled_dirs("policy/imperium-doctrine");
-    candidates
-        .push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policy/imperium-doctrine"));
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policy/imperium-doctrine"));
     candidates
         .into_iter()
         .find(|candidate| candidate.join("AGENTS.md").is_file())

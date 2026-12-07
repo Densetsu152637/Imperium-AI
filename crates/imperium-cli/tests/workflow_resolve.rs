@@ -199,8 +199,7 @@ fn the_bundled_pack_stands_in_and_is_named() {
     );
     let notes = text(&output.stderr);
     assert!(
-        notes.contains("using the bundled workflow pack ")
-            && notes.contains("imperium-doctrine"),
+        notes.contains("using the bundled workflow pack ") && notes.contains("imperium-doctrine"),
         "{notes}"
     );
 }
