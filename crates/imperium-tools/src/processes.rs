@@ -808,13 +808,10 @@ impl Processes {
             // after it resolved, so the second wait below must not poll it once this is set.
             let mut stop_asked = false;
             // `torn_down`: a cap or a stop ends the client's whole unit, not only the client.
+            // Biased, stop first: a stop's own kill can end the client before this is polled,
+            // and a stop must still count as one (not as the command ending by itself).
             let (mut ended, torn_down) = tokio::select! {
-                outcome = child.wait() => match outcome {
-                    SpawnEnd::Exited(Some(code)) => (format!("exited with code {code}"), false),
-                    SpawnEnd::Exited(None) => ("terminated by a signal".to_string(), false),
-                    SpawnEnd::Limited(text) => (format!("ended: {text}"), true),
-                    SpawnEnd::Stopped => ("stopped".to_string(), true),
-                },
+                biased;
                 // Asked to stop, or the table (and with it the session) went away: the command
                 // in the runtime first, then its client here.
                 _ = &mut killed => {
@@ -823,6 +820,12 @@ impl Processes {
                     child.kill().await;
                     ("stopped".to_string(), true)
                 }
+                outcome = child.wait() => match outcome {
+                    SpawnEnd::Exited(Some(code)) => (format!("exited with code {code}"), false),
+                    SpawnEnd::Exited(None) => ("terminated by a signal".to_string(), false),
+                    SpawnEnd::Limited(text) => (format!("ended: {text}"), true),
+                    SpawnEnd::Stopped => ("stopped".to_string(), true),
+                },
             };
             // As for a local command: a torn-down unit's end is published only once the
             // supervisor has killed what is left of it (bounded against a wedged one).
