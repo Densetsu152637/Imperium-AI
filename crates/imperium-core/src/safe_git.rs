@@ -640,7 +640,11 @@ mod tests {
         // Worktrees: the session's are refused outright; a worktree checked out anyway runs no
         // smudge filter either.
         let folders = [top.display().to_string()];
-        let refused = crate::worktrees::create(&folders, "session", Some(&evil.spare));
+        let refused = crate::worktrees::create(
+            &folders,
+            "session",
+            &crate::worktrees::Layout::legacy(Some(&evil.spare)),
+        );
         assert!(
             refused.is_err(),
             "a repository with filters is not checked out"
@@ -689,7 +693,11 @@ mod tests {
         std::fs::remove_file(&evil.marker).unwrap();
 
         let folders = [evil.top.display().to_string()];
-        let result = crate::worktrees::create(&folders, branch, Some(&evil.spare.join("trees")));
+        let result = crate::worktrees::create(
+            &folders,
+            branch,
+            &crate::worktrees::Layout::legacy(Some(&evil.spare.join("trees"))),
+        );
         evil.assert_nothing_ran("a session worktree");
         let refused = result.unwrap_err();
         assert!(refused.contains("includeif."), "{refused}");
