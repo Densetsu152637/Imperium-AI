@@ -1507,13 +1507,12 @@ fn environment_text(added: &str) -> String {
     )
 }
 
-/// The bundled default workflow pack: `policy/agent-custom-workflow` in the app's resource
+/// The bundled default workflow pack: `policy/imperium-doctrine` in the app's resource
 /// folder, beside the daemon (or one level up, as archives lay it out), or in the source tree for
 /// development builds.
 fn bundled_pack() -> Option<PathBuf> {
-    let mut candidates = bundled_dirs("policy/agent-custom-workflow");
-    candidates
-        .push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policy/agent-custom-workflow"));
+    let mut candidates = bundled_dirs("policy/imperium-doctrine");
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policy/imperium-doctrine"));
     candidates
         .into_iter()
         .find(|candidate| candidate.join("AGENTS.md").is_file())
@@ -1777,7 +1776,7 @@ mod tests {
 
     #[test]
     fn the_bundled_workflow_pack_is_found_and_loads() {
-        let pack = bundled_pack().expect("the source tree has policy/agent-custom-workflow");
+        let pack = bundled_pack().expect("the source tree has policy/imperium-doctrine");
         let loaded = Pack::load(&pack).unwrap();
         assert!(loaded.roles.contains_key("root") && loaded.roles.contains_key("leaf"));
         assert!(!loaded.candidates.is_empty());
