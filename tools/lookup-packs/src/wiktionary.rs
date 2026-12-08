@@ -323,7 +323,7 @@ pub fn entries_from_file(path: &Path) -> Result<Vec<NewEntry>> {
         .to_ascii_lowercase();
     let file = std::fs::File::open(path)?;
     if name.ends_with(".jsonl.gz") {
-        entries_from_reader(flate2::read::GzDecoder::new(file))
+        entries_from_reader(flate2::read::MultiGzDecoder::new(file))
     } else if name.ends_with(".jsonl") {
         entries_from_reader(file)
     } else {
