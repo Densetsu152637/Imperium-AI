@@ -114,6 +114,8 @@ jobs:
           IMPERIUM_REQUIRE_OS_SANDBOX: ${{ runner.os == 'Windows' && '0' || '1' }}
           # The Landlock backend's tests must run on the Linux runner, not skip.
           IMPERIUM_REQUIRE_LANDLOCK: ${{ runner.os == 'Linux' && '1' || '0' }}
+          # The throwaway sandbox's escape suite must run on the Linux runner, not skip.
+          IMPERIUM_REQUIRE_THROWAWAY: ${{ runner.os == 'Linux' && '1' || '0' }}
           # The real-browser tests (the proxy's, an `off` context's own proxy among them) use the
           # Chrome the hosted runners have installed, and fail rather than skip without it.
           IMPERIUM_REQUIRE_BROWSER: '1'
@@ -297,6 +299,14 @@ jobs:
           IMPERIUM_REQUIRE_OS_SANDBOX: "1"
           IMPERIUM_REQUIRE_DOCKER: "1"
         run: bash scripts/ci/limits-cgroup.sh cargo test --locked -p imperium-limits -- --nocapture --test-threads=1 2>&1 | tee limits.log
+      # The throwaway sandbox's caps tests (a fork bomb, a memory hog) need the delegated subtree.
+      - name: Sandbox caps tests (delegated cgroup)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          IMPERIUM_REQUIRE_CGROUP: "1"
+          IMPERIUM_REQUIRE_THROWAWAY: "1"
+        run: bash scripts/ci/limits-cgroup.sh cargo test --locked -p imperium-sandbox --test escape -- --nocapture --test-threads=1
       - name: Cap tests
         if: runner.os != 'Linux'
         shell: bash
@@ -309,6 +319,43 @@ jobs:
         if: always()
         shell: bash
         run: grep MEASURE limits.log | tee -a "$GITHUB_STEP_SUMMARY" || true
+
+  # The throwaway sandbox on Ubuntu 24.04, whose bubblewrap (0.9) takes --disable-userns (with
+  # --unshare-user), where the `rust` job's 22.04 has 0.6. The suite must run here, not skip.
+  sandbox-noble:
+    needs: detect
+    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - run: bash scripts/ci/install-linux-deps.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Host facts
+        shell: bash
+        run: |
+          bwrap --version
+          sysctl kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true
+      # Noble's default AppArmor setting refuses unprivileged user namespaces their capabilities,
+      # so bubblewrap cannot set up its namespaces: the backend must report itself unavailable
+      # with that reason, and the tests skip rather than run unconfined.
+      - name: Throwaway sandbox tests (AppArmor restricting user namespaces)
+        shell: bash
+        run: cargo test --locked -p imperium-sandbox -- --nocapture --test-threads=1
+      # With the restriction lifted, as a user does to use the throwaway sandbox on 24.04, it
+      # must be available and every escape test must run.
+      - name: Throwaway sandbox tests (user namespaces allowed)
+        shell: bash
+        env:
+          IMPERIUM_REQUIRE_THROWAWAY: "1"
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          cargo test --locked -p imperium-sandbox -- --nocapture --test-threads=1
 
   # The daemon's cgroup setup against a real systemd user manager: a transient scope over D-Bus
   # from a root-owned cgroup, an already delegated cgroup, a root-owned scope with --uid, and no
@@ -399,7 +446,7 @@ jobs:
   gate:
     name: CI gate
     if: always()
-    needs: [detect, docs, workflows, rust, deny, script-worker, limits, limits-dbus, web, python, python-cas, presence-e2e, harnesses, source]
+    needs: [detect, docs, workflows, rust, deny, script-worker, limits, limits-dbus, sandbox-noble, web, python, python-cas, presence-e2e, harnesses, source]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
