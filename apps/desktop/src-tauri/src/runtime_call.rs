@@ -13,6 +13,8 @@
 //! - the Connectors window's changes (`mcp.save`, `mcp.install`, `mcp.set_enabled`, `mcp.remove`,
 //!   `mcp.test`, `mcp.login`, `mcp.logout`): a connector is a command the daemon runs or a URL it
 //!   sends a keychain secret to;
+//! - the Connectors window's Agents tab saves and deletes (`agent_files.save`, `agent_files.delete`): an agent
+//!   file shapes what a subagent is told and may use;
 //! - a plugin's secrets (`plugins.set_secret`, `plugins.delete_secret`);
 //! - the Mods install dialog's install (`mods.install`), whose approval counts as given at a
 //!   prompt and whose trust raises the operating system's own confirmation in the daemon;
@@ -46,7 +48,11 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, local_endpoint, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
+<<<<<<< HEAD
 const METHODS: [&str; 41] = [
+=======
+const METHODS: [&str; 42] = [
+>>>>>>> origin/experimental
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
@@ -61,6 +67,8 @@ const METHODS: [&str; 41] = [
     "mcp.test",
     "mcp.login",
     "mcp.logout",
+    "agent_files.save",
+    "agent_files.delete",
     "plugins.set_secret",
     "plugins.delete_secret",
     "mods.install",
@@ -330,6 +338,8 @@ mod tests {
             "mcp.install",
             "mcp.test",
             "mcp.login",
+            "agent_files.save",
+            "agent_files.delete",
             "plugins.set_secret",
             "runtime.update_external",
             "models.set_config",
