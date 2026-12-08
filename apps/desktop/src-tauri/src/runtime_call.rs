@@ -26,7 +26,7 @@
 //! - starting or steering a turn in a session that reaches further than a plain one (a persistent
 //!   or agent-started session, or one in an environment whose own permissions allow more:
 //!   `session.send`, `session.builtin`, `session.agent_resume`, `session.agent_ask`,
-//!   `session.compare`, `session.queue`), confirming a commit or a pull request the rules do not
+//!   `session.compare`, `session.merge`, `session.queue`), confirming a commit or a pull request the rules do not
 //!   already allow (`session.review_commit`, `session.review_pull_request` with `confirmed`), and the
 //!   triggers that run agents' work (`initiative.start`, `schedules.run`, `projects.message`);
 //! - the file pane's reads of session roots (`files.roots`, `files.read`; first use: the project
@@ -51,7 +51,7 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, local_endpoint, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 49] = [
+const METHODS: [&str; 50] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
@@ -88,6 +88,7 @@ const METHODS: [&str; 49] = [
     "session.agent_resume",
     "session.agent_ask",
     "session.compare",
+    "session.merge",
     "session.queue",
     "session.review_commit",
     "session.review_pull_request",
@@ -437,6 +438,7 @@ mod tests {
             "permissions.add_rule",
             "environments.agent_update",
             "session.compare",
+            "session.merge",
             "session.queue",
             "session.review_commit",
             "session.review_pull_request",
