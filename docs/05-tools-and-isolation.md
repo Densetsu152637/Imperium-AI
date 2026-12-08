@@ -670,6 +670,27 @@ root's [session state](03-agent-engine.md#harness-aids-for-small-models) and ret
 state. Offered to the root when `harness.state` is on; not a permission matter (it changes no
 files) and allowed in plan mode.
 
+### Programs (code mode)
+
+`run_script` runs a short Python program in a confined worker process, one per program (see
+[03](03-agent-engine.md#programs-code-mode) for the tool and its budgets). The program has no
+file, network, environment or process capability of its own: it reaches the world only by
+calling the agent's tools, and each such call goes through the agent's real dispatch, so the same
+refusals, hooks, permission rules, safety floor, approvals and plan mode judge it on its own name
+and its actual arguments. The program itself needs no approval, and is allowed in plan mode (its
+inner writes are refused there as direct ones are).
+
+An approval a call from a program asks for is marked "From a program: " (after the MCP bridge's
+marker when there is one), so the person knows the call came from code. Auto mode is stricter for
+such calls: a command, a file write or edit, or any call to a provider's or an MCP server's tool
+(an activated plugin's included) is not given to the classifier but decided as in default mode (a
+rule or a session allowance, otherwise the user is asked; in a headless run nobody answers, so it
+is denied and the program gets `RuntimeError("The user denied this action.")`), because a value
+from an earlier result can reach a later call's arguments without the model reading it. Inner
+reads are classified as direct ones are, with the program's code (cut to 4,000 characters) in the
+classifier's input as data. A program's total wait for approvals is bounded
+(`harness.script_approval_wait_secs`).
+
 ## MCP
 
 **Implemented (phase 5, `imperium-mcp`):** each session starts its MCP servers before its
@@ -1347,8 +1368,7 @@ checks are and are not):
   the Local models panel's downloads, its *Update* of a package manager's install and "Use this
   llama-server", and the model dialog's save make these calls through the app's own
   `runtime_user_call` command, which sends them over the local socket (only the user-only calls,
-  these included, and `config.set` only of the runtime, phone, API and terminal settings and the
-  trusted projects; only from the app's own windows). `runtime.check_update` only
+  these included, and `config.set` only of the user-only settings; only from the app's own windows). `runtime.check_update` only
   reads the latest release and stays open; `imperium runtime status` runs its daily, cached
   check.
 - `imperium env set-runtime …`, which changes an environment's isolation and pulls images.
@@ -1412,6 +1432,86 @@ Under the `policy` tier the command-text part of the floor (the command lines it
 The floor is a **best-effort guard against an agent's mistakes, not a security boundary**: it
 reads the command line, so a script, an alias, or a program that deletes files itself passes
 it. The folder sandbox and the isolation tiers are what confine commands.
+
+#### User-only settings
+
+No agent changes a setting that widens what agents may do. The daemon's settings have a
+`user_only` class, and a key is `user_only` **unless it is named** in the list of settings an
+agent may set (`AGENT_SETTABLE` in `imperium-policy`'s `settings.rs`), so a setting added later
+and not yet classified fails closed. The list is matched exactly (case and spelling are not
+normalised), and a test in `imperium-core` fails when a key of the settings table is in neither
+the class nor that list.
+
+- **The class:** every key under `permissions.*`, `isolation.*`, `hooks`, `mcp.*`, `extensions.*`,
+  `web.*`, `browser.*`, `runtime.*`, `models.local.*`, `daemon.*`, `phone.*`, `api.*`,
+  `terminal.*`, `harness.*`, `ratio.*`, `secrets.*`, `github.autofix.*`, `workflow.*`,
+  `memory.write.*`, `resume.*` and the repository trust records, plus `github.session_gh`,
+  `github.automerge.allowed`, `github.token_source`; where files are kept (`workspaces.root`,
+  `worktrees.*`, `sessions.worktree_dir`, `sessions.checkpoints`, `models.folders`,
+  `models.download_dir`);
+  which model runs (`models.default`, `routing.prefer`, `routing.knowledge_model`,
+  `attachments.describe_with`, `memory.embedding_model`); how long and how widely agents run
+  (`agents.max_steps` and the `knowledge.*` caps: `max_per_session`, `parallel_answers`,
+  `answer_max_steps`, `max_questions_per_turn`, `answer_reserve`, `default_timeout_s`);
+  `memory.session_search_scope`; and what the voice and image services launch, fetch or call
+  (`voice.local.binary`, `extra_args`, `model_repo`, `model_file`, `download`;
+  `media.image.comfyui_url`, `endpoint`, `workflow`).
+- **`limits.*` and `hardware.*`** are user-only at the daemon; the floor asks. `config.set` of
+  them is answered only to the user's own process, as for the class, but an agent's
+  `imperium config set` of one is asked about rather than refused (except `limits.mode`, which is
+  refused), and an `IMPERIUM_LIMITS__*` variable or `IMPERIUM_HARDWARE__RAM_MB` may only lower a
+  cap.
+- **What agents may set** is short: display preferences (`pets.*`), the reasoning effort, the
+  routing and context thresholds, the knowledge and memory switches and their token budgets, the
+  personality, the auto-merge method, the voice and image model choices, the archive and
+  attachment-description limits. The desktop app keeps a copy of the list (`userOnlySettings.ts`
+  and `runtime_call.rs`) and sends every other key through its own connection; a test keeps the
+  three copies the same.
+- **`config.set` and `config.unset`** (a `null` value) of a `user_only` key are answered only to
+  the user's own process on the local socket: the desktop app through its own connection, or
+  `imperium config set` run by the user. From the MCP bridge, a harness client, an agent's
+  command, a paired phone or a client over TCP the daemon answers `-32013`
+  (`USER_ONLY_SETTING`), the runtime binary keys and `mcp.trusted_projects` included. The older
+  gates of the permissions, isolation, phone, API and terminal settings answer first with
+  `-32005` (`FORBIDDEN`). On a server the callers cannot be told apart (see
+  [server mode](02-architecture.md#server-mode-implemented)).
+- **The same settings by other names:** `workspaces.move` (which is `config.set` of
+  `workspaces.root`) and `models.set_config` (saved model settings: hidden and switched-off
+  models, a row's endpoint, context and launch settings), `models.use`, `models.add_folder`,
+  `models.remove_folder` and `models.add_endpoint` (they write `models.default`,
+  `models.folders` or an endpoint's `base_url` and key) take the same gate and answer `-32013`;
+  a `models.set_config` dry run saves nothing and stays open. **Model cards are the exception:**
+  an agent writes what a model is good at with its `set_model_card` tool, which asks as the
+  rules say, is recorded, and is undone with `config.undo`; it does not go through
+  `models.set_config`.
+- **The working folders** never go inside, or around, Imperium's configuration or data folder:
+  commands may write in the working folders where the folders around them are guarded, so
+  `workspaces.root` (and `workspaces.move`) refuses such a place for anyone, the default
+  `<data>/workspaces` excepted. Compared as written and as resolved on disk. A root written into
+  `config.toml` by hand that is such a place is not used: the folders stay where they were, with
+  a warning.
+- **Inherited variables:** a daemon (or CLI) started by a command an agent ran carries the spawn
+  mark (`IMPERIUM_SPAWNED_BY_DAEMON`) and so whatever `IMPERIUM_*` variables the agent set. Such a
+  process ignores a variable for a `user_only` key (`IMPERIUM_PERMISSIONS__MODE`,
+  `IMPERIUM_DAEMON__SERVER`, ...) and names it among the configuration warnings; variables for
+  the agents' settings, and the caps a variable can only lower, still apply. **Best effort:** the
+  filter reads the mark from the process's own environment, so an agent that unsets
+  `IMPERIUM_SPAWNED_BY_DAEMON` before starting the daemon is not caught (it checks no process
+  ancestry, unlike the daemon's caller check); the `os` isolation tier, which keeps agents'
+  commands from starting a daemon of the user's with the user's configuration, is the boundary.
+- **An agent's shell:** the floor refuses (it does not ask, in any mode, `bypassPermissions`
+  included) an `imperium config set|unset` of a key of the class, and asks every time for the
+  same of any other key. It reads the line as the rest of the floor does (quotes and escapes
+  removed, `{a,b}` lists and globs expanded, `--remote x` between the words, a quoted program
+  path with spaces as one word), and a line whose `imperium` arguments it cannot read, or
+  `xargs imperium`, asks. An option before the key (`--format x hooks ...`) may or may not take a
+  value, so every word that could be the key is judged, and a false alarm refuses. A command line
+  that names `config.toml` or `models.toml` by its path (a shell redirect into it) asks every
+  time.
+- **The limit:** in the `policy` tier a command runs with the user's rights, so it can write
+  `config.toml` from the shell or call the daemon with the token in the endpoint file; the floor
+  is a best effort there. The `os` tier hides the endpoint file and socket and makes the
+  configuration folder read-only, which is what makes this hold.
 
 ### Git rules (implemented)
 

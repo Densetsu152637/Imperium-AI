@@ -400,6 +400,8 @@ impl Agent {
         } else {
             text
         };
+        // A program left behind by a cancelled turn ends before this turn looks at anything.
+        self.end_program();
         let shown = self.shown.take().unwrap_or_else(|| text.clone());
         self.note_user_request(&text);
         let rendered = self.render_attachments(&attachments).await;
@@ -850,6 +852,10 @@ impl Agent {
             // Reads in a row run at the same time (`harness.parallel_reads`), up to the call
             // this index reaches; each call below still goes through `run_tool` in call order.
             let mut ahead_until = 0;
+            // A program whose call was dropped mid-way (a cancelled turn) left its state behind;
+            // it is ended before anything of this round looks at it (`prefetch_reads` asks
+            // whether a program is running).
+            self.end_program();
             for (index, call) in calls.iter().enumerate() {
                 if index >= ahead_until {
                     ahead_until = index + self.prefetch_reads(&calls[index..]).await;
@@ -888,6 +894,12 @@ impl Agent {
                     && !touched.contains(&dir)
                 {
                     touched.push(dir);
+                }
+                // The folders a program's file calls worked in count as the turn's own.
+                for dir in self.take_program_touched() {
+                    if !touched.contains(&dir) {
+                        touched.push(dir);
+                    }
                 }
                 // The schemas in a `tool_search` result are counted by their tools' sources.
                 if searched && let Some(parts) = self.search_result_spans(&output) {
@@ -1215,10 +1227,13 @@ impl Agent {
     /// the system message, after the harness paragraph.
     pub(super) fn refresh_loader_text(&mut self) {
         let text = self.loader_prompt();
-        if text == self.loader_text {
+        // The code-mode sentence follows the mode and the model the same way, in the same tail.
+        let script = self.script_prompt();
+        if text == self.loader_text && script == self.script_text {
             return;
         }
         self.loader_text = text;
+        self.script_text = script;
         self.set_tail();
     }
 
@@ -1246,7 +1261,7 @@ impl Agent {
                 content,
                 spans,
                 fixed,
-                &[&self.harness_text, &self.loader_text],
+                &[&self.harness_text, &self.loader_text, &self.script_text],
             );
         }
     }

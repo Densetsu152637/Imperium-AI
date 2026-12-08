@@ -96,6 +96,7 @@ import {
   SessionSortSelect,
   SessionsPanel,
   environmentOf,
+  groupSessions,
   type EnvironmentActions,
   type SessionSort,
 } from "./panels/NavigationPanels";
@@ -142,7 +143,9 @@ import type { LayoutNotice } from "./settings/LayoutRows";
 import { PANELS_ICON, SETTINGS_SECTIONS } from "./settings/sections";
 import { appCommands } from "./commands/appCommands";
 import { formatShortcut } from "./commands/registry";
-import { bindingFor } from "./settings/shortcuts";
+import { anyModalOpen } from "./tour/tourSteps";
+import { adjacentSession, listedIds } from "./sessions/cycle";
+import { bindingFor, isCapturing, PANEL_SHORTCUTS, triggers, type ShortcutId } from "./settings/shortcuts";
 import { CommandPalette, useRegisterCommands } from "./commands/CommandPalette";
 import { splashDone } from "./shared/boot";
 import { FirstUseTips } from "./tour/FirstUseTips";
@@ -165,7 +168,7 @@ import { useLaunchFocus, useWindows } from "./shared/useWindows";
 import { Badge } from "./components/Badge";
 import { IconButton } from "./components/IconButton";
 import { Menu } from "./components/Menu";
-import { attachDaemon, turnCallerFor, userCaller, widensRules, withAttachedDaemon } from "./daemon/userCall";
+import { attachDaemon, callAsUser, turnCallerFor, userCaller, widensRules, withAttachedDaemon } from "./daemon/userCall";
 
 /** What the shared session logic takes from the app: models are named by their aliases (modelNames.ts). */
 const sessionOptions: SessionOptions = { modelName: (model) => modelName(modelAliases(), model) };
@@ -603,7 +606,8 @@ export function App() {
       .then((config) => {
         if (!live || [...(config.hidden ?? [])].sort().join("\n") === hiddenKey) return;
         const params: ModelSetConfigParams = { local: [], table: [], hidden, disabled: null, dry_run: false };
-        return client.call("models.set_config", params);
+        // Saved model settings are the user's own: the app's own connection.
+        return callAsUser(client, "models.set_config", params);
       })
       .catch(() => {});
     return () => {
@@ -1482,6 +1486,25 @@ export function App() {
     forget(id);
   };
 
+  const openPanel = (id: string) => {
+    const spec = findPanel(id);
+    if (detached[id] && spec) void openPanelWindow(id, spec.title, detached[id], () => forget(id));
+    else togglePanel(id, true);
+  };
+  /** Opens the session a step from the open one, in the order the Sessions panel lists them. */
+  const cycleSession = (delta: 1 | -1) => {
+    const scope = envView ? environment : null;
+    const open = allSessions.filter((s) => !s.summary.archived && (!scope || environmentOf(s, environments)?.id === scope.id));
+    const order = listedIds(groupSessions(open, environments, scope && sessionSort === "environment" ? "recent" : sessionSort));
+    const next = adjacentSession(order, selected, delta);
+    if (next) selectSession(next);
+  };
+  /** Shows a hidden or detached panel, or hides a docked one. */
+  const toggleShortcutPanel = (id: string) => {
+    if (detached[id] || hidden.includes(id)) openPanel(id);
+    else closePanel(id);
+  };
+
   // The command palette's commands, run with the handlers above. A panel window's own copy of
   // the layout state goes stale, so it reads where panels are from the shared layout.
   useRegisterCommands("app", () => {
@@ -1537,11 +1560,8 @@ export function App() {
       openConnectors: () => setShowConnectors(true),
       openPlugins: () => setShowPlugins(true),
       configureModels: () => setModelDialog({ tab: "local" }),
-      openPanel: (id) => {
-        const spec = findPanel(id);
-        if (detached[id] && spec) void openPanelWindow(id, spec.title, detached[id], () => forget(id));
-        else togglePanel(id, true);
-      },
+      openPanel,
+      cycleSession,
       closePanel,
       detachPanel: detach,
       dockPanel: dock,
@@ -1550,6 +1570,32 @@ export function App() {
       startTour,
     });
   });
+
+  // The rebindable shortcuts for switching sessions and showing panels, in the main window (the
+  // palette and Settings shortcuts are handled where they open). The handler is kept current in a
+  // ref, so the listener is added once.
+  const shortcutRun = useRef<(id: ShortcutId) => void>(() => undefined);
+  shortcutRun.current = (id) => {
+    if (id === "session.next") cycleSession(1);
+    else if (id === "session.previous") cycleSession(-1);
+    else {
+      const panel = Object.entries(PANEL_SHORTCUTS).find(([, action]) => action === id)?.[0];
+      if (panel) toggleShortcutPanel(panel);
+    }
+  };
+  useEffect(() => {
+    if (isDetached) return;
+    const actions: ShortcutId[] = ["session.next", "session.previous", ...Object.values(PANEL_SHORTCUTS)];
+    const onKey = (event: KeyboardEvent) => {
+      if (event.repeat || isCapturing() || event.defaultPrevented || anyModalOpen()) return;
+      const id = actions.find((action) => triggers(event, settings.shortcuts, action));
+      if (!id) return;
+      event.preventDefault();
+      shortcutRun.current(id);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [isDetached, settings.shortcuts]);
 
   // Open the windows of detached panels: at startup, once their panel exists, and on detaching.
   useEffect(() => {
@@ -1756,6 +1802,7 @@ export function App() {
       {showConnectors && (
         <ConnectorsWindow
           client={client}
+          environment={envId}
           onClose={() => setShowConnectors(false)}
           onManagePlugins={() => {
             setShowConnectors(false);

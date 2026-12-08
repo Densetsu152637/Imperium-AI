@@ -215,7 +215,7 @@ export function ModelConfigDialog({
     try {
       // The new default first: the daemon refuses to switch the old one off while it is the default.
       if (defaultOff !== null && newDefault !== "") {
-        await client.call("models.use", { model: newDefault });
+        await callAsUser(client, "models.use", { model: newDefault });
         switchedDefault = newDefault;
       }
       const result = await callAsUser<ModelConfigResult>(client, "models.set_config", params);
@@ -409,7 +409,7 @@ export function ModelConfigDialog({
       onClose={onClose}
       onKeyDown={(event) => {
         // Ctrl+S (Cmd+S on macOS) applies without closing.
-        if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+        if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === "s") {
           event.preventDefault();
           if (dirty) void save(false);
         }

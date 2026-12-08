@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  PANEL_SHORTCUTS,
   SHORTCUT_ACTIONS,
   bindingFor,
   chordFromEvent,
@@ -171,4 +172,20 @@ test("a bare Shift chord is refused with the reason", () => {
 test("shortcuts are written for the platform", () => {
   assert.equal(formatChord("Mod+Shift+K", false), "Ctrl+Shift+K");
   assert.equal(formatChord("Mod+Alt+K", true), "⌘⌥K");
+});
+
+test("session switching and panel toggles are rebindable actions with their own defaults", () => {
+  assert.equal(triggers(key("PageDown", { ctrlKey: true }), {}, "session.next"), true);
+  assert.equal(triggers(key("PageUp", { metaKey: true }), {}, "session.previous"), true);
+  assert.equal(triggers(key("PageDown"), {}, "session.next"), false, "a bare PageDown scrolls");
+  assert.equal(triggers(key("s", { ctrlKey: true, shiftKey: true }), {}, "panel.sessions.toggle"), true);
+  assert.equal(triggers(key("s", { ctrlKey: true }), {}, "panel.sessions.toggle"), false);
+  // Every panel shortcut names a registered action, and each action serves one panel.
+  const ids = new Set(SHORTCUT_ACTIONS.map((action) => action.id));
+  for (const action of Object.values(PANEL_SHORTCUTS)) assert.ok(ids.has(action), action);
+  assert.equal(new Set(Object.values(PANEL_SHORTCUTS)).size, Object.keys(PANEL_SHORTCUTS).length);
+  // A new binding for one is saved, and one that takes another action's default is refused.
+  assert.deepEqual(sanitizeOverrides({ "panel.usage.toggle": "mod+alt+u" }), { "panel.usage.toggle": "Mod+Alt+U" });
+  assert.deepEqual(sanitizeOverrides({ "panel.usage.toggle": "Mod+PageDown" }), {});
+  assert.equal(findConflict({}, "panel.models.toggle", "Mod+Shift+U")?.with, "panel.usage.toggle");
 });

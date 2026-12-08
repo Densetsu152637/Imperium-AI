@@ -1035,6 +1035,17 @@ impl DaemonState {
                     .unwrap_or_default(),
                 tool_watch: eval.as_ref().map(|eval| eval.run.tool_watch()),
                 ratio_harness,
+                // An evaluation session is given no runner (code mode there waits for the
+                // throwaway sandbox); for the rest, a runner exists only when code mode is on or
+                // `auto` and the worker is installed beside the daemon.
+                script: match &eval {
+                    Some(_) => None,
+                    None => crate::code_mode::runner(
+                        &self.paths,
+                        &self.workspaces_root(),
+                        &self.settings().harness,
+                    ),
+                },
                 ..imperium_engine::SessionOptions::default()
             },
         )
