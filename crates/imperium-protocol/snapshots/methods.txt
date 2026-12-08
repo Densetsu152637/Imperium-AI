@@ -1,3 +1,6 @@
+method agent_files.delete
+method agent_files.list
+method agent_files.save
 method api.get
 method api.set
 method api.token
