@@ -996,6 +996,8 @@ pub(crate) struct Shared {
     /// Skills whose instructions are in an agent's conversation, as (agent id, skill name).
     pub loaded_skills: Mutex<HashSet<(String, String)>>,
     pub memory: Option<SessionMemory>,
+    /// The lessons subagents reported that were proposed for memory this session.
+    pub lesson_proposals: imperium_memory::lessons::Proposals,
     pub context: Option<Arc<ContextIndex>>,
     pub enforce: Enforce,
     pub launcher: Option<Arc<dyn SessionLauncher>>,
@@ -1268,6 +1270,7 @@ async fn run(
         extensions: config.extensions,
         loaded_skills: Mutex::new(loaded_skills),
         memory: config.memory,
+        lesson_proposals: Default::default(),
         context: config.context,
         enforce: config.enforce,
         launcher: config.launcher,
@@ -1993,6 +1996,13 @@ impl Emitter {
         let changed = self.controls.observe(&event);
         self.record(event);
         if let Some(status) = changed {
+            self.emit_raw(ROOT_AGENT, status);
+        }
+    }
+
+    /// Ends one wait of `agent_id` for an answer, and reports the status change it causes.
+    pub(crate) fn resolve_asking(&self, agent_id: &str) {
+        if let Some(status) = self.controls.resolve_asking(agent_id) {
             self.emit_raw(ROOT_AGENT, status);
         }
     }
