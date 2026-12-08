@@ -178,6 +178,15 @@ fn against_head(top: &Path, files: &Files) -> Result<(Files, Vec<String>), Strin
     for path in paths {
         match (head.get(path), files.get(path)) {
             (Some(committed), Some(taken)) if committed.sha == taken.sha => {}
+            // A submodule's commit or a link's target is not file content git converts, and
+            // hashing the path would read the folder or follow the link: it differs.
+            (Some(committed), Some(taken))
+                if [committed, taken]
+                    .iter()
+                    .any(|entry| entry.mode == "160000" || entry.mode == "120000") =>
+            {
+                differ.push(path.clone())
+            }
             (Some(committed), Some(taken)) => {
                 convert.push((path, committed.sha.as_str(), taken.sha.as_str()))
             }
@@ -225,7 +234,10 @@ fn against_head(top: &Path, files: &Files) -> Result<(Files, Vec<String>), Strin
 /// under `core.autocrlf=true`, whose blob holds LF) takes HEAD's blob. Merged against a base
 /// and a tip that are git commits, the bytes on disk would otherwise make every such file a
 /// change of this side, and a file the other side changed a conflict. Other files are kept as
-/// they are. `index` is a temporary index for the commit, when one is needed.
+/// they are: a file edited and not committed keeps its bytes (CRLF), so where the other side
+/// changed it too, the merge reports a conflict git would have merged (a known limit, on the
+/// safe side; a sync refuses uncommitted work anyway), and a file a filter cleans (git-lfs) is
+/// merged as it is on disk. `index` is a temporary index for the commit, when one is needed.
 pub(crate) fn as_committed(top: &Path, ours: &Snapshot, index: &Path) -> Result<Snapshot, String> {
     let same = || Snapshot {
         commit: ours.commit.clone(),
@@ -236,9 +248,26 @@ pub(crate) fn as_committed(top: &Path, ours: &Snapshot, index: &Path) -> Result<
     }
     let (head, differ) = against_head(top, &ours.files)?;
     let differ: BTreeSet<&String> = differ.iter().collect();
+    let converted: Vec<&String> = ours
+        .files
+        .iter()
+        .filter(|(path, entry)| {
+            !differ.contains(path)
+                && head
+                    .get(*path)
+                    .is_some_and(|committed| committed.sha != entry.sha)
+        })
+        .map(|(path, _)| path)
+        .collect();
+    // A file a filter cleans (git-lfs) would have its committed form, not its content, written
+    // back by a merge that changes it: it is merged as it is on disk, as before.
+    let filtered = with_filter(top, &converted)?;
     let mut files = ours.files.clone();
-    for (path, entry) in &mut files {
-        if let Some(committed) = head.get(path).filter(|_| !differ.contains(path)) {
+    for path in converted {
+        if filtered.contains(path) {
+            continue;
+        }
+        if let (Some(entry), Some(committed)) = (files.get_mut(path), head.get(path)) {
             entry.sha.clone_from(&committed.sha);
         }
     }
@@ -248,6 +277,32 @@ pub(crate) fn as_committed(top: &Path, ours: &Snapshot, index: &Path) -> Result<
     let tree = checkpoints::write_tree(top, &files, index)?;
     let commit = checkpoints::commit_tree(top, &tree, None, "Imperium merge snapshot")?;
     Ok(Snapshot { commit, files })
+}
+
+/// The paths among `paths` that a `filter` attribute names a filter for (`git check-attr`).
+fn with_filter(top: &Path, paths: &[&String]) -> Result<BTreeSet<String>, String> {
+    let mut found = BTreeSet::new();
+    for batch in paths.chunks(256) {
+        let mut input = Vec::new();
+        for path in batch {
+            input.extend_from_slice(path.as_bytes());
+            input.push(0);
+        }
+        let out = safe_git::run_with_input(
+            command(top).args(["check-attr", "-z", "--stdin", "filter"]),
+            input,
+        )?;
+        // Records of three fields: the path, the attribute's name, its value.
+        let fields: Vec<&[u8]> = out.split(|byte| *byte == 0).collect();
+        for record in fields.chunks(3) {
+            if let [path, _, value] = record
+                && !matches!(*value, b"unspecified" | b"unset")
+            {
+                found.insert(String::from_utf8_lossy(path).into_owned());
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The files the working tree should hold after a merge worked out from `committed` (the disk's
@@ -1065,5 +1120,77 @@ mod tests {
         assert_eq!(apply(&top, &ours.files, &tree).unwrap(), ["a.txt"]);
         assert_eq!(std::fs::read(top.join("a.txt")).unwrap(), b"a moved on\n");
         assert_eq!(std::fs::read(top.join("b.txt")).unwrap(), b"b.txt base\r\n");
+    }
+
+    #[test]
+    fn a_staged_submodule_bump_is_a_difference_and_is_not_hashed() {
+        let (dir, top) = repo();
+        let index = dir.path().join("merge-index.tmp");
+        let one = git(&top, &["rev-parse", "HEAD"]);
+        // A submodule's folder on disk: hashing its path would fail.
+        std::fs::create_dir_all(top.join("sub")).unwrap();
+        std::fs::write(top.join("sub/x.txt"), "x\n").unwrap();
+        let link = |commit: &str| format!("160000,{commit},sub");
+        git(&top, &["update-index", "--add", "--cacheinfo", &link(&one)]);
+        git(&top, &["commit", "-q", "-m", "sub"]);
+        let two = git(&top, &["rev-parse", "HEAD"]);
+        git(&top, &["update-index", "--cacheinfo", &link(&two)]);
+
+        let ours = snapshot(&top, &index).unwrap();
+        assert_eq!(ours.files["sub"].sha, two);
+        assert_eq!(differs_from_head(&top, &ours.files).unwrap(), ["sub"]);
+        let committed = as_committed(&top, &ours, &index).unwrap();
+        assert_eq!(committed.files, ours.files);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_pointed_elsewhere_is_a_difference_and_is_not_hashed() {
+        let (dir, top) = repo();
+        let index = dir.path().join("merge-index.tmp");
+        std::os::unix::fs::symlink("a.txt", top.join("l")).unwrap();
+        git(&top, &["add", "l"]);
+        git(&top, &["commit", "-q", "-m", "link"]);
+        // Now to a folder: hashing the path would follow the link and fail.
+        std::fs::create_dir_all(top.join("d")).unwrap();
+        std::fs::write(top.join("d/x.txt"), "x\n").unwrap();
+        std::fs::remove_file(top.join("l")).unwrap();
+        std::os::unix::fs::symlink("d", top.join("l")).unwrap();
+
+        let ours = snapshot(&top, &index).unwrap();
+        assert!(
+            differs_from_head(&top, &ours.files)
+                .unwrap()
+                .contains(&"l".to_string())
+        );
+        let committed = as_committed(&top, &ours, &index).unwrap();
+        assert_eq!(committed.files["l"], ours.files["l"]);
+    }
+
+    #[test]
+    fn a_file_a_filter_cleans_is_merged_as_it_is_on_disk() {
+        let (dir, top) = repo();
+        let index = dir.path().join("merge-index.tmp");
+        // As git-lfs marks its files. A filter no config defines (git-lfs would turn the file
+        // into a pointer here, which differs anyway) leaves only the line endings converted.
+        std::fs::write(top.join(".gitattributes"), "a.txt filter=unconfigured\n").unwrap();
+        git(&top, &["add", ".gitattributes"]);
+        git(&top, &["commit", "-q", "-m", "attributes"]);
+        let head = checkpoints::commit_files(&top, "HEAD").unwrap();
+        git(&top, &["config", "core.autocrlf", "true"]);
+        for name in ["a.txt", "b.txt"] {
+            std::fs::remove_file(top.join(name)).unwrap();
+        }
+        git(&top, &["checkout", "--", "a.txt", "b.txt"]);
+        assert_eq!(std::fs::read(top.join("b.txt")).unwrap(), b"b.txt base\r\n");
+
+        let ours = snapshot(&top, &index).unwrap();
+        let committed = as_committed(&top, &ours, &index).unwrap();
+        assert_eq!(committed.files["b.txt"], head["b.txt"], "converted back");
+        assert_eq!(
+            committed.files["a.txt"], ours.files["a.txt"],
+            "kept as on disk"
+        );
+        assert_ne!(committed.files["a.txt"], head["a.txt"]);
     }
 }
