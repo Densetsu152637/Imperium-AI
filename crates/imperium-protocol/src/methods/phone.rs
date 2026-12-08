@@ -13,8 +13,8 @@ impl Method for PhonePair {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct PhonePairParams {
-    /// Replace the phone listener's certificate first (when it serves TLS): phones that accepted
-    /// the old one must accept the new one.
+    /// Replace the phone listener's key and certificate first (when it serves TLS): every paired
+    /// phone pinned the old key and must pair again.
     #[serde(default)]
     #[ts(optional)]
     pub new_certificate: Option<bool>,
@@ -32,6 +32,13 @@ pub struct PhonePairResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub fingerprint: Option<String>,
+    /// The SHA-256 of the certificate's SubjectPublicKeyInfo (lowercase hex, no separators),
+    /// when it serves TLS: what a phone pins. It stays the same when the certificate is made
+    /// again (on expiry, for new names, or when its file is damaged) and changes only with
+    /// `new_certificate` or when the key file can no longer be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub spki_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
