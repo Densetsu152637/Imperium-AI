@@ -185,7 +185,7 @@ fn the_bundled_pack_stands_in_and_is_named() {
     let env = Env::new();
     // A resource folder as the desktop lays it out: its bundled pack is found first.
     let resources = env.folders.path().join("resources");
-    let bundled = resources.join("policy/agent-custom-workflow");
+    let bundled = resources.join("policy/imperium-doctrine");
     std::fs::create_dir_all(&bundled).unwrap();
     std::fs::write(bundled.join("AGENTS.md"), "# Bundled\n").unwrap();
     let mut env = env;
@@ -193,14 +193,13 @@ fn the_bundled_pack_stands_in_and_is_named() {
     let output = env.resolve(&[]);
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert!(
-        text(&output.stdout).contains("- agent-custom-workflow:AGENTS.md (required: entry index"),
+        text(&output.stdout).contains("- imperium-doctrine:AGENTS.md (required: entry index"),
         "{}",
         text(&output.stdout)
     );
     let notes = text(&output.stderr);
     assert!(
-        notes.contains("using the bundled workflow pack ")
-            && notes.contains("agent-custom-workflow"),
+        notes.contains("using the bundled workflow pack ") && notes.contains("imperium-doctrine"),
         "{notes}"
     );
 }
@@ -209,7 +208,7 @@ fn the_bundled_pack_stands_in_and_is_named() {
 fn the_adapter_pack_beside_the_bundled_one_stands_in_with_it() {
     let mut env = Env::new();
     let resources = env.folders.path().join("resources");
-    let bundled = resources.join("policy/agent-custom-workflow");
+    let bundled = resources.join("policy/imperium-doctrine");
     let adapter = resources.join("policy/imperium-adapter");
     std::fs::create_dir_all(&bundled).unwrap();
     std::fs::create_dir_all(adapter.join("roles")).unwrap();
@@ -227,7 +226,7 @@ fn the_adapter_pack_beside_the_bundled_one_stands_in_with_it() {
     assert!(output.status.success(), "{}", text(&output.stderr));
     let printed = text(&output.stdout);
     assert!(
-        printed.contains("- agent-custom-workflow:AGENTS.md (required: entry index"),
+        printed.contains("- imperium-doctrine:AGENTS.md (required: entry index"),
         "{printed}"
     );
     assert!(
@@ -236,7 +235,7 @@ fn the_adapter_pack_beside_the_bundled_one_stands_in_with_it() {
     );
     let notes = text(&output.stderr);
     assert!(
-        notes.contains("agent-custom-workflow") && notes.contains("imperium-adapter"),
+        notes.contains("imperium-doctrine") && notes.contains("imperium-adapter"),
         "{notes}"
     );
 }
@@ -283,7 +282,7 @@ fn a_doctrine_layout_pack_resolves_a_skill_for_a_leaf() {
 fn a_bundled_pack_that_cannot_load_is_skipped_without_saying_it_was_not_found() {
     let mut env = Env::new();
     let resources = env.folders.path().join("resources");
-    let bundled = resources.join("policy/agent-custom-workflow");
+    let bundled = resources.join("policy/imperium-doctrine");
     std::fs::create_dir_all(&bundled).unwrap();
     std::fs::write(
         bundled.join("AGENTS.md"),

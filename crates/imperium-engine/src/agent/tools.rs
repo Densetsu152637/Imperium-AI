@@ -91,6 +91,14 @@ impl Agent {
         if !profile.allows_shell() {
             tools.retain(|tool| !SHELL_TOOLS.contains(&tool.name.as_str()));
         }
+        // Code mode: `run_script` follows `run_command` in the full list.
+        if self.code_mode() {
+            let at = tools
+                .iter()
+                .position(|tool| tool.name == "run_command")
+                .map_or(tools.len(), |index| index + 1);
+            tools.insert(at, run_script_spec());
+        }
         // The outside tools (MCP servers', activated plugins') come last, MCP first, so a
         // server that connects or lists more tools and a plugin that is activated add to the
         // end of the list and leave the prefix before them as it was.
@@ -265,7 +273,8 @@ impl Agent {
     /// loop; they can still block it.
     pub(super) async fn before_tool(&self, tool: &str, arguments: &str) -> Hooked {
         let original = tool_input(arguments);
-        let payload = self.hook_payload(json!({"tool_input": original}));
+        let mut payload = self.hook_payload(json!({"tool_input": original}));
+        self.mark_program_call(&mut payload);
         let rewritten = lock(&self.rewritten_from).is_some();
         if rewritten {
             return match self
@@ -316,11 +325,12 @@ impl Agent {
         ok: bool,
         output: String,
     ) -> String {
-        let payload = self.hook_payload(json!({
+        let mut payload = self.hook_payload(json!({
             "tool_input": tool_input(arguments),
             "ok": ok,
             "tool_output": truncate(&output, REPORT_CHARS),
         }));
+        self.mark_program_call(&mut payload);
         let outcome = self
             .shared
             .hook_rewriting_in(&self.workspace, HookEvent::ToolAfter, Some(tool), payload)
@@ -575,6 +585,43 @@ impl Agent {
         .await
     }
 
+    /// A program's time for approvals ran out while request `request_id` waited: the request is
+    /// taken back and the call denied.
+    ///
+    /// The user's answer can race the timeout. The answer travels through the session's
+    /// commands to [`crate::session::PermissionBroker`], so either the broker withdraws the
+    /// request first (a later answer is refused as expired, or ignored with a notice) or the
+    /// answer took the request first and may already be in `answer`. The outcome is fail-safe
+    /// both ways: the call is denied, never run on an answer given after the budget ended, and
+    /// in the second case a notice tells the user their answer came too late.
+    fn withdraw_request(
+        &self,
+        request_id: u64,
+        answer: &mut tokio::sync::oneshot::Receiver<PermissionDecision>,
+    ) {
+        if self.shared.broker.cancel(request_id) {
+            self.emit(SessionEvent::PermissionWithdrawn {
+                request_id,
+                reason: "the program waited too long for approval".into(),
+            });
+            return;
+        }
+        // Lost the race: the request was answered as the time ran out.
+        let late = matches!(
+            answer.try_recv(),
+            Ok(PermissionDecision::Allow | PermissionDecision::AllowForSession)
+        );
+        if late {
+            self.emit(SessionEvent::Notice {
+                message: format!(
+                    "Permission request {request_id} was approved just as the program's time \
+                     for approvals (harness.script_approval_wait_secs) ran out; the call was \
+                     denied."
+                ),
+            });
+        }
+    }
+
     /// [`Self::approve_with`], marking the request `user_only` when the daemon's own judgement
     /// says only the user may answer it: the floor covers the call and it installs or removes an
     /// extension, or writes a project's extension files at the path it resolves to. `target` is
@@ -596,14 +643,27 @@ impl Agent {
         {
             return true;
         }
+        // A program that has used up its time for waiting on approvals asks nothing more.
+        if self
+            .program_approval_left()
+            .is_some_and(|left| left.is_zero())
+        {
+            return false;
+        }
         // An "always allow" rule would not lift the cap, so none is offered.
         let suggested = suggested.filter(|_| !self.workspace.permissions().is_capped());
         let (request_id, answer) = self.shared.broker.request();
+        // A call a program made says so, after the bridge's marker when there is one.
+        let summary = if self.in_program() {
+            format!("{}{summary}", script::SUMMARY_PREFIX)
+        } else {
+            summary.to_string()
+        };
         // A bridged call's request is marked: it is the user's to answer, not the harness's.
         let summary = if self.bridged.load(Ordering::SeqCst) {
             format!("{}{summary}", crate::bridge::SUMMARY_PREFIX)
         } else {
-            summary.to_string()
+            summary
         };
         let summary = summary.as_str();
         self.emit(SessionEvent::PermissionRequested {
@@ -626,7 +686,24 @@ impl Agent {
             .local_models()
             .map(|local| local.waiting(&self.model.model, &self.holder()));
         let capped_when_asked = self.workspace.permissions().is_capped();
-        let decision = answer.await.unwrap_or(PermissionDecision::Deny);
+        let waited = Instant::now();
+        let mut answer = answer;
+        // A program's total wait is bounded: past it the request is taken back and denied.
+        let decision = match self.program_approval_left() {
+            Some(left) => {
+                // The program's wall budget leaves this wait out (`script.rs`).
+                self.program_wait_begins();
+                match tokio::time::timeout(left, &mut answer).await {
+                    Ok(answer) => answer.unwrap_or(PermissionDecision::Deny),
+                    Err(_) => {
+                        self.withdraw_request(request_id, &mut answer);
+                        PermissionDecision::Deny
+                    }
+                }
+            }
+            None => answer.await.unwrap_or(PermissionDecision::Deny),
+        };
+        self.note_program_wait(waited.elapsed());
         drop(waiting);
         match decision {
             PermissionDecision::Allow => true,
@@ -717,7 +794,7 @@ impl Agent {
             // In auto mode a classifier may settle a call that would ask; what it leaves
             // open (or a floored call) is asked as before, with its reason.
             let gate = self
-                .auto_gate(decision, floored, rule_tool, &target, name, &|| {
+                .auto_gate(decision, floored, rule_tool, &target, name, false, &|| {
                     provider_input(check.command.as_deref(), arguments)
                 })
                 .await;
@@ -780,6 +857,7 @@ impl Agent {
             tool: tool.to_string(),
             summary,
             arguments: Some(truncate(&call.function.arguments, EVENT_TOOL_CHARS)),
+            parent_call_id: self.program_parent(),
         });
         Instant::now()
     }
@@ -859,6 +937,15 @@ impl Agent {
     /// permission rules and the safety floor, then approval), and the user is shown both
     /// versions. It stays the same tool: a hook cannot turn a call into another tool's.
     pub(super) async fn run_tool(&mut self, call: &ToolCall) -> String {
+        // A program whose call was dropped mid-way (the turn was cancelled) left its state
+        // behind; a call that starts afresh ends it.
+        self.end_program();
+        self.run_call(call).await
+    }
+
+    /// [`Agent::run_tool`] without ending a running program: the path of a direct call, which
+    /// the calls of a `run_script` program take as well.
+    pub(super) async fn run_call(&mut self, call: &ToolCall) -> String {
         // A call through `call_tool` becomes the call it stands for before anything else looks
         // at it, so hooks, refusals, approvals and events all see the inner tool.
         let (effective, proxied) = match self.unwrap_call(call) {
@@ -903,7 +990,7 @@ impl Agent {
         let output = self.run_tool_once(&rewritten).await;
         *lock(&self.rewritten_from) = None;
         *lock(&self.pending_rewrite) = None;
-        format!("(A hook rewrote this call's arguments before it ran.)\n{output}")
+        format!("{REWRITE_NOTE}{output}")
     }
 
     /// What `run_tool_once` checks before a call is looked at any further, in this order: a
@@ -972,6 +1059,11 @@ impl Agent {
         };
         let name = call.function.name.as_str();
         let arguments = call.function.arguments.as_str();
+        // A call a program made is checked against what programs may call before anything else
+        // looks at it, whatever the program's worker said about it (the worker is untrusted).
+        if let Some(why) = self.program_refusal(name) {
+            return self.tool_finished(call, name, false, format!("error: {why}"), None);
+        }
         // The files as they were before the turn are being recorded beside the model call; no
         // tool runs (and so none changes a file) until they are.
         if !self.shared.snapshot_ready().await {
@@ -989,6 +1081,9 @@ impl Agent {
         }
         if let Some(refusal) = self.early_refusal(name, true) {
             return self.tool_finished(call, name, false, refusal, None);
+        }
+        if name == script::RUN_SCRIPT {
+            return self.run_script_call(call, name, arguments).await;
         }
         let tool = match name {
             "update_plan" => AgentTool::UpdatePlan,
@@ -1248,9 +1343,15 @@ impl Agent {
             // In auto mode a classifier may settle a call that would ask; what it leaves
             // open (or a floored call) is asked as before, with its reason.
             let gate = self
-                .auto_gate(decision, floored, tool, &target, tool, &|| {
-                    builtin_input(&invocation)
-                })
+                .auto_gate(
+                    decision,
+                    floored,
+                    tool,
+                    &target,
+                    tool,
+                    invocation.access() == Access::Read,
+                    &|| builtin_input(&invocation),
+                )
                 .await;
             if gate == AutoGate::Stopped {
                 return finish(false, STOPPED_BEFORE_RUNNING.into());
@@ -1359,6 +1460,9 @@ pub(super) enum AgentTool {
     ListKnowledgeAgents,
 }
 
+/// What a call a hook rewrote starts its result with.
+pub(super) const REWRITE_NOTE: &str = "(A hook rewrote this call's arguments before it ran.)\n";
+
 /// What a `tool.before` hook decided about a call.
 pub(super) enum Hooked {
     Run,
@@ -1419,7 +1523,7 @@ pub(super) fn refused(why: Refusal, summary: &str) -> String {
     match why {
         Refusal::Rule => denied_by_rule(summary),
         Refusal::Protected => format!(
-            "{summary} was refused: it changes something only the user may change (the trusted projects). Ask the user to do it themselves, with `imperium config set` from their own terminal."
+            "{summary} was refused: it changes something only the user may change (a permission, the isolation tier, a hook, an MCP server, the trusted projects or another setting that widens what agents may do). Ask the user to do it themselves, with `imperium config set` from their own terminal."
         ),
         Refusal::Configuration => format!(
             "{summary} was not run: {}.",

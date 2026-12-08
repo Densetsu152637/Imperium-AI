@@ -64,13 +64,38 @@ pub fn resolve(inputs: &PackInputs<'_>, project_dir: &Path) -> ResolvedPacks {
         } else {
             &[]
         };
-    let mut packs: Vec<Pack> = inputs
-        .listed
-        .iter()
-        .chain(builtin)
-        .filter_map(|root| match Pack::load(root) {
+    // A listed `builtin:` entry names the bundled packs (the default pack and the adapter pack
+    // beside it), which stay untrusted.
+    let mut listed: Vec<(PathBuf, bool)> = Vec::new();
+    for root in inputs.listed {
+        if !is_builtin_reference(root) {
+            listed.push((root.clone(), true));
+            continue;
+        }
+        if root.to_str() == Some(DEPRECATED_BUILTIN) {
+            notices.push(format!(
+                "{DEPRECATED_BUILTIN} is deprecated; use builtin:{CURRENT_BUILTIN}"
+            ));
+        }
+        if inputs.bundled.is_empty() {
+            notices.push(format!(
+                "workflow pack skipped: {} names the bundled pack, which is not available",
+                root.display()
+            ));
+        }
+        listed.extend(
+            inputs
+                .bundled
+                .iter()
+                .map(|bundled| (bundled.clone(), false)),
+        );
+    }
+    let mut packs: Vec<Pack> = listed
+        .into_iter()
+        .chain(builtin.iter().map(|bundled| (bundled.clone(), false)))
+        .filter_map(|(root, trusted)| match Pack::load(&root) {
             // Folders the user configured are trusted; the bundled snapshot is not.
-            Ok(pack) if inputs.listed.contains(root) => Some(pack.trusted()),
+            Ok(pack) if trusted => Some(pack.trusted()),
             Ok(pack) => Some(pack),
             Err(error) => {
                 notices.push(format!("workflow pack skipped: {error}"));
@@ -106,6 +131,24 @@ pub fn resolve(inputs: &PackInputs<'_>, project_dir: &Path) -> ResolvedPacks {
     }
 }
 
+/// The name a `builtin:` entry in `workflow.packs` uses for the bundled pack.
+const CURRENT_BUILTIN: &str = "imperium-doctrine";
+/// The old name, kept as an alias so existing configuration files keep working.
+const DEPRECATED_BUILTIN: &str = "builtin:agent-custom-workflow";
+
+/// Whether `entry` is `builtin:<name>` for the bundled pack.
+fn is_builtin_reference(entry: &Path) -> bool {
+    builtin_pack_name(entry).is_some()
+}
+
+/// The name of the bundled pack when `entry` is a `builtin:` reference to it (under either the
+/// current or the deprecated spelling), so a caller can tell it from a folder.
+pub fn builtin_pack_name(entry: &Path) -> Option<&'static str> {
+    let text = entry.to_str()?;
+    (text == DEPRECATED_BUILTIN || text.strip_prefix("builtin:") == Some(CURRENT_BUILTIN))
+        .then_some(CURRENT_BUILTIN)
+}
+
 /// Where personalities are looked up: `<config>/personalities/`, the listed folders, the pinned
 /// packs, then the bundled pack (with the default compiled in as the last resort). The workflow
 /// switch does not matter: personalities are found either way.
@@ -116,7 +159,12 @@ pub fn personality_sources(inputs: &PackInputs<'_>) -> Sources {
 fn sources(inputs: &PackInputs<'_>, pinned: &Pinned) -> Sources {
     Sources {
         config_dir: Some(inputs.config_dir.to_path_buf()),
-        packs: inputs.listed.to_vec(),
+        packs: inputs
+            .listed
+            .iter()
+            .filter(|root| !is_builtin_reference(root))
+            .cloned()
+            .collect(),
         confined: pinned
             .packs
             .iter()
@@ -217,6 +265,101 @@ mod tests {
         assert_eq!(packs, Some(vec![("clone".into(), true)]));
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(notices[0].contains("yields only role files"), "{notices:?}");
+    }
+
+    #[test]
+    fn a_builtin_entry_names_the_bundled_pack_under_the_old_and_new_names() {
+        let base = tempfile::tempdir().unwrap();
+        let mine = pack(base.path(), "mine");
+        for name in ["builtin:imperium-doctrine", "builtin:agent-custom-workflow"] {
+            let listed = [PathBuf::from(name), mine.clone()];
+            let inputs = PackInputs {
+                enabled: true,
+                listed: &listed,
+                default_pack: false,
+                data_dir: &base.path().join("data"),
+                config_dir: &base.path().join("config"),
+                bundled: vec![pack(base.path(), "bundled")],
+            };
+            let (packs, notices) = layers(&inputs);
+            assert_eq!(
+                packs,
+                Some(vec![("bundled".into(), false), ("mine".into(), true)]),
+                "{name}"
+            );
+            if name == "builtin:agent-custom-workflow" {
+                assert_eq!(
+                    notices,
+                    vec![
+                        "builtin:agent-custom-workflow is deprecated; use builtin:imperium-doctrine"
+                            .to_string()
+                    ]
+                );
+            } else {
+                assert!(notices.is_empty(), "{name}: {notices:?}");
+            }
+            assert_eq!(personality_sources(&inputs).packs, vec![mine.clone()]);
+        }
+        // The adapter pack beside the bundled one comes with it, untrusted.
+        let listed = [PathBuf::from("builtin:imperium-doctrine"), mine.clone()];
+        let inputs = PackInputs {
+            enabled: true,
+            listed: &listed,
+            default_pack: false,
+            data_dir: &base.path().join("data"),
+            config_dir: &base.path().join("config"),
+            bundled: vec![
+                pack(base.path(), "bundled"),
+                pack(base.path(), "imperium-adapter"),
+            ],
+        };
+        assert_eq!(
+            layers(&inputs).0,
+            Some(vec![
+                ("bundled".into(), false),
+                ("imperium-adapter".into(), false),
+                ("mine".into(), true)
+            ])
+        );
+        // An unknown name is an ordinary folder that cannot be read.
+        let listed = [PathBuf::from("builtin:other")];
+        let inputs = PackInputs {
+            enabled: true,
+            listed: &listed,
+            default_pack: false,
+            data_dir: &base.path().join("data"),
+            config_dir: &base.path().join("config"),
+            bundled: vec![pack(base.path(), "bundled")],
+        };
+        let notices = layers(&inputs).1;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].starts_with("workflow pack skipped: ")
+                && notices[0].contains("builtin:other"),
+            "{notices:?}"
+        );
+    }
+
+    #[test]
+    fn a_builtin_entry_without_a_bundled_pack_is_skipped_with_a_notice() {
+        let base = tempfile::tempdir().unwrap();
+        let mine = pack(base.path(), "mine");
+        let listed = [PathBuf::from("builtin:imperium-doctrine"), mine];
+        let inputs = PackInputs {
+            enabled: true,
+            listed: &listed,
+            default_pack: false,
+            data_dir: &base.path().join("data"),
+            config_dir: &base.path().join("config"),
+            bundled: Vec::new(),
+        };
+        let (packs, notices) = layers(&inputs);
+        assert_eq!(packs, Some(vec![("mine".into(), true)]));
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].contains("builtin:imperium-doctrine"),
+            "{notices:?}"
+        );
     }
 
     #[test]

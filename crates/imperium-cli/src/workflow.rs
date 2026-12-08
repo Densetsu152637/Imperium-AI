@@ -102,7 +102,7 @@ fn explicit(folders: &[PathBuf], project: &Path) -> anyhow::Result<ContextIndex>
 /// the variable only for the daemon it starts, so a command line run from a shell may find a
 /// different copy, or none.
 fn bundled_pack() -> Option<PathBuf> {
-    const RELATIVE: &str = "policy/agent-custom-workflow";
+    const RELATIVE: &str = "policy/imperium-doctrine";
     let mut candidates = Vec::new();
     if let Some(resources) = std::env::var_os("IMPERIUM_RESOURCE_DIR") {
         candidates.push(PathBuf::from(resources).join(RELATIVE));

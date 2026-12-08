@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::subagent_result::SubagentResult;
+
 /// Notification method carrying [`SessionEventParams`].
 pub const SESSION_EVENT: &str = "session.event";
 
@@ -70,6 +72,11 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         arguments: Option<String>,
+        /// For a call a `run_script` program made: the id of that program's own call. Absent
+        /// for every other call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        parent_call_id: Option<String>,
     },
     /// A tool call needs the user's approval; answer with `session.respond`.
     PermissionRequested {
@@ -88,6 +95,14 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         user_only: Option<bool>,
+    },
+    /// The daemon took a permission request back unanswered (a `run_script` program waited too
+    /// long for it): the call was denied, and a `session.respond` for the request is now
+    /// refused as expired.
+    PermissionWithdrawn {
+        #[ts(type = "number")]
+        request_id: u64,
+        reason: String,
     },
     /// A tool call finished, failed, or was denied. `output` is truncated for display.
     ToolFinished {
@@ -187,6 +202,11 @@ pub enum SessionEvent {
         report: String,
         usage: TokenUsage,
         cost_usd: Option<f64>,
+        /// The structured result (`doctrine-result/1`) its final message ended with, when it
+        /// held a valid one; absent otherwise. Boxed so the event stays small.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        result: Option<Box<SubagentResult>>,
         /// When it happened, in milliseconds since the Unix epoch; absent in older journals.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(as = "Option<f64>", optional)]
@@ -970,6 +990,41 @@ mod tests {
         let bare: crate::methods::SessionSendParams =
             serde_json::from_value(json!({"session_id": "s1", "text": "hi"})).unwrap();
         assert!(bare.attachments.is_empty());
+    }
+
+    #[test]
+    fn a_program_calls_parent_and_a_withdrawn_request_are_additive() {
+        let started = SessionEvent::ToolStarted {
+            call_id: "c1:1".into(),
+            tool: "read_file".into(),
+            summary: "read a.txt".into(),
+            arguments: None,
+            parent_call_id: Some("c1".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&started).unwrap(),
+            json!({"type":"tool_started","call_id":"c1:1","tool":"read_file","summary":"read a.txt","parent_call_id":"c1"})
+        );
+        // History recorded before the field existed reads back without it.
+        let old: SessionEvent = serde_json::from_value(
+            json!({"type":"tool_started","call_id":"c","tool":"t","summary":"s"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            old,
+            SessionEvent::ToolStarted {
+                parent_call_id: None,
+                ..
+            }
+        ));
+        let withdrawn = SessionEvent::PermissionWithdrawn {
+            request_id: 7,
+            reason: "the program waited too long for approval".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&withdrawn).unwrap(),
+            json!({"type":"permission_withdrawn","request_id":7,"reason":"the program waited too long for approval"})
+        );
     }
 
     #[test]

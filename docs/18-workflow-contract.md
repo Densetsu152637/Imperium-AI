@@ -79,7 +79,7 @@ my-workflow/
 
 ```toml
 iwc = "1.0"
-name = "agent-custom-workflow"
+name = "imperium-doctrine"
 version = "git:e3c00fa"
 entry = "AGENTS.md"
 
@@ -216,7 +216,8 @@ for Claude Code in this layout is read as it is; its files are never edited for 
 - **Bundled adapter pack.** When the bundled default pack has an `imperium-adapter` folder
   beside it (its own `AGENTS.md` and `imperium-workflow.toml`, roles root and leaf), the adapter
   loads as a second bundled pack. Both stand in together when nothing is listed or pinned, and
-  `workflow.default_pack = false` turns both off; `imperium workflow resolve` names each one it
+  `workflow.default_pack = false` turns both off; a `builtin:imperium-doctrine` entry in
+  `workflow.packs` brings in both, untrusted; `imperium workflow resolve` names each one it
   uses.
 
 ## Context retrieval
@@ -255,7 +256,7 @@ workflow, so it does not depend on the agent's own model.
 ```jsonc
 {
   "manifest_id": "m-7f3a",
-  "workflow": "agent-custom-workflow@git:e3c00fa",
+  "workflow": "imperium-doctrine@git:e3c00fa",
   "role": "leaf",
   "items": [
     { "ref": "AGENTS.md", "reason": "entry index", "required": true, "tokens": 1900 },
@@ -378,7 +379,7 @@ way.
 
 ```toml
 [workflow]
-packs = ["builtin:agent-custom-workflow", "git:https://github.com/me/my-workflow"]
+packs = ["builtin:imperium-doctrine", "git:https://github.com/me/my-workflow"]
 mode = "tool"                         # tool | inline | auto (inline for models without tool calling)
 enforce = "required-before-action"    # required-before-action | warn | off
 embedding_model = "embed-local"       # model table id; empty means full-text only

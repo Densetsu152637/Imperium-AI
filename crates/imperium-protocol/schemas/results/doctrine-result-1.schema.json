@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "doctrine-result/1",
+  "title": "Imperium Doctrine leaf result",
+  "type": "object",
+  "required": ["schema", "task_id", "status", "verdicts", "commits", "paths", "next_action", "lessons"],
+  "properties": {
+    "schema": { "const": "doctrine-result/1" },
+    "task_id": { "type": "string", "minLength": 1 },
+    "status": { "enum": ["ready for review", "blocked"] },
+    "verdicts": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["goal", "pass", "evidence"],
+        "properties": {
+          "goal": { "type": "string", "minLength": 1 },
+          "pass": { "type": ["boolean", "null"] },
+          "evidence": { "type": "string" }
+        }
+      }
+    },
+    "commits": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^[0-9a-fA-F]{7,40}$" }
+    },
+    "paths": { "type": "array", "items": { "type": "string" } },
+    "next_action": {
+      "type": "object",
+      "required": ["action", "owner"],
+      "properties": {
+        "action": { "type": "string" },
+        "owner": { "enum": ["root", "leaf", "user", "none"] }
+      }
+    },
+    "lessons": {
+      "type": "array",
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "required": ["trigger", "lesson"],
+        "properties": {
+          "trigger": { "type": "string", "maxLength": 200 },
+          "lesson": { "type": "string", "maxLength": 500 },
+          "evidence": { "type": "string", "maxLength": 300 }
+        }
+      }
+    },
+    "loading": { "type": "string" },
+    "gaps": { "type": "array", "items": { "type": "string" } },
+    "processes": { "type": "array", "items": { "type": "string" } }
+  }
+}
