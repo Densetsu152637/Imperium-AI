@@ -13,6 +13,8 @@
 //! - the Connectors window's changes (`mcp.save`, `mcp.install`, `mcp.set_enabled`, `mcp.remove`,
 //!   `mcp.test`, `mcp.login`, `mcp.logout`): a connector is a command the daemon runs or a URL it
 //!   sends a keychain secret to;
+//! - the Imperium Cloud model picker's add of a catalogue model to the model table
+//!   (`cloud.add_model`): a paid model is reached only through a row the user made;
 //! - the Connectors window's Agents tab saves and deletes (`agent_files.save`, `agent_files.delete`): an agent
 //!   file shapes what a subagent is told and may use;
 //! - a plugin's secrets (`plugins.set_secret`, `plugins.delete_secret`);
@@ -55,7 +57,7 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, local_endpoint, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 55] = [
+const METHODS: [&str; 56] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
@@ -100,6 +102,7 @@ const METHODS: [&str; 55] = [
     "initiative.start",
     "schedules.run",
     "projects.message",
+    "cloud.add_model",
     "files.roots",
     "files.read",
     "workspaces.move",

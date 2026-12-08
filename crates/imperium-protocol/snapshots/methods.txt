@@ -9,6 +9,8 @@ method approvals.respond
 method budgets.get
 method budgets.set
 method budgets.usage
+method cloud.add_model
+method cloud.catalogue
 method cloud.open_top_up
 method cloud.set_limits
 method cloud.sign_in_poll
