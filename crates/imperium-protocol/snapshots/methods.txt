@@ -1,3 +1,6 @@
+method agent_files.delete
+method agent_files.list
+method agent_files.save
 method api.get
 method api.set
 method api.token
@@ -135,6 +138,7 @@ method session.export
 method session.files
 method session.init
 method session.list
+method session.merge
 method session.prompt_preview
 method session.queue
 method session.respond
