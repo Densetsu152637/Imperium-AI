@@ -99,9 +99,9 @@ pub use settings::{
     PhoneSettings, PluginSettings, PolicySettings, Preference, ProjectSettings, RatioSettings,
     ResumeSettings, RoutingRule, RoutingSettings, RuntimeSettings, ScheduleSettings, SecretRef,
     SessionSearchScope, SessionSettings, Settings, TerminalSettings, Tier, TriggerSettings,
-    VLLM_ENDPOINT, VllmSettings, VoiceSettings, VoiceTranscription, WebSettings, WorkflowSettings,
-    WorkspacesSettings, WorktreeCleanup, WorktreeLocation, WorktreeMode, WorktreeSettings,
-    WritePolicy, default_workspaces_root, is_local_endpoint, moves_listener,
+    VLLM_ENDPOINT, VllmSettings, VoiceSettings, VoiceStrength, VoiceTranscription, WebSettings,
+    WorkflowSettings, WorkspacesSettings, WorktreeCleanup, WorktreeLocation, WorktreeMode,
+    WorktreeSettings, WritePolicy, default_workspaces_root, is_local_endpoint, moves_listener,
     same_marketplace_source,
 };
 pub use settings::{GITHUB_TOKEN_SECRET, GithubTokenSource, SecretsSettings, SecretsStore};

@@ -168,16 +168,27 @@ impl DaemonState {
     }
 
     /// The root agent's personality block for a new session, from `policy.personality` (`id`).
-    /// An id that is not found falls back to the default, with a notice in `notices`.
-    pub(super) fn personality(&self, id: &str, notices: &mut Vec<String>) -> Option<String> {
-        let selection = self.personality_sources().select(id);
+    /// An id that is not found falls back to the default, with a notice in `notices`. With
+    /// `voice_strength` on, the pack's voice rules follow the personality (none when no pack has
+    /// them, or when personalities are off).
+    pub(super) fn personality(
+        &self,
+        id: &str,
+        voice_strength: imperium_config::VoiceStrength,
+        notices: &mut Vec<String>,
+    ) -> Option<String> {
+        let sources = self.personality_sources();
+        let selection = sources.select(id);
         if let Some(warning) = selection.warning {
             tracing::warn!("{warning}");
             notices.push(warning);
         }
+        let voice = (voice_strength == imperium_config::VoiceStrength::On)
+            .then(|| sources.voice())
+            .flatten();
         selection
             .personality
-            .map(|personality| personality.instructions())
+            .map(|personality| personality.instructions_with_voice(voice.as_deref()))
     }
 
     /// Skills, hooks, slash commands, and plugins for a session in `project_dir`, with the

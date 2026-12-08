@@ -61,6 +61,9 @@ expose = []
 # personalities/ folder, such as luxion. "none" (or empty) turns personalities off. An id that
 # is not found falls back to this default.
 personality = "marcus_aurelius"
+# Whether the workflow pack's voice-strength rules (personalities/voice.md) apply to the
+# selected personality: "on" or "off".
+voice_strength = "on"
 
 [agents]
 # Model calls an agent may make in one turn before it stops.
@@ -1922,6 +1925,8 @@ pub struct PolicySettings {
     /// a session starts: an id that is not found (or cannot name a file) falls back to
     /// the default with a notice, so a typo never stops the config from loading.
     pub personality: String,
+    /// Whether the workflow pack's voice-strength rules apply to the selected personality.
+    pub voice_strength: VoiceStrength,
 }
 
 impl Default for PolicySettings {
@@ -1929,8 +1934,19 @@ impl Default for PolicySettings {
         PolicySettings {
             // imperium_workflow::DEFAULT_PERSONALITY, which resolves without any pack.
             personality: "marcus_aurelius".into(),
+            voice_strength: VoiceStrength::On,
         }
     }
+}
+
+/// Whether the pack's voice-strength rules (`personalities/voice.md`) are added to the
+/// personality's prompt text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceStrength {
+    #[default]
+    On,
+    Off,
 }
 
 /// Whether agents must load their required context before writing or running anything.

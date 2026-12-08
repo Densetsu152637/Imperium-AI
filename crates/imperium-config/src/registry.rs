@@ -231,6 +231,7 @@ pub static SETTINGS: &[SettingDef] = &[
     choice("memory.session_search_scope", "Agents search sessions in", SESSION_SEARCH_SCOPE, "environment: only the agent's own environment; all: every environment."),
     def("memory.embedding_model", "Embedding model", STRING, "Model table id or <endpoint>:<model> of an embedding model for search by meaning; empty searches by keyword only."),
     live(def("policy.personality", "Personality", STRING, "The root agent's voice with the user, by id: a file in <config>/personalities/ (which wins) or a workflow pack's personalities/ folder. none turns it off; an id that is not found uses marcus_aurelius. Applies to new sessions; subagents never get one.")),
+    live(choice("policy.voice_strength", "Voice strength", &["on", "off"], "on applies the workflow pack's voice-strength rules to the selected personality, so its voice comes through; off leaves the personality's own text alone. Nothing is added when no pack has the rules, or when the personality is none. Applies to new sessions; subagents never get it.")),
     def("workflow.enabled", "Workflow packs", Bool, "Serve workflow packs and project instruction files to agents."),
     def("workflow.packs", "Workflow folders", PathList, "Workflow folders, such as a clone of Imperium Doctrine."),
     def("workflow.default_pack", "Bundled workflow", Bool, "With no workflow folders, use the bundled Imperium Doctrine snapshot."),
