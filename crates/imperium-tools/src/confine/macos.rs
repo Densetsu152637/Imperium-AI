@@ -1,7 +1,8 @@
 //! The macOS profile: `/usr/bin/env -i <minimal variables> /usr/bin/sandbox-exec -p <profile>
 //! -- <program> ...`, both by absolute path. `env -i` starts the program from an empty
 //! environment whatever the launcher had. The Seatbelt profile denies everything and allows only
-//! the environment root (read and execute), the system's own libraries, metadata of the folders
+//! the environment root (read and execute), the system's own libraries and the rules Apple's
+//! `dyld-support.sb` gives the loader to start a program, metadata of the folders
 //! above those roots, a private temporary folder, and the process calls the sandbox's own
 //! processes need. Seatbelt is inherited by every child, and `process-exec` outside the root is
 //! denied, so a child cannot start `/usr/bin/env` or a shell either. The builders are plain
@@ -16,6 +17,8 @@ use super::{Launch, Profile, Unavailable};
 
 const ENV: &str = "/usr/bin/env";
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+/// The system profile with the rules a program needs to start (macOS 13 and later).
+const DYLD_SUPPORT: &str = "(import \"dyld-support.sb\")";
 
 /// A Seatbelt string literal.
 fn quoted(path: &Path) -> String {
@@ -42,6 +45,10 @@ pub(crate) fn seatbelt_profile(profile: &Profile) -> String {
     let root = quoted(profile.root());
     let temp = quoted(profile.temp());
     let mut text = String::from("(version 1)(deny default)(deny network*)");
+    // Apple's own rules for starting a program: dyld finds its shared cache through the OS
+    // cryptex (`libignition`), and without these a Mach-O dies with SIGABRT before `main`, even
+    // with `/System` readable. Its rules cover the loader and its shared cache (the cryptexes).
+    text.push_str(DYLD_SUPPORT);
     text.push_str(&format!("(allow process-exec (subpath {root}))"));
     text.push_str(&format!(
         "(allow file-read* (subpath {root}) (subpath {temp}) (subpath \"/usr/lib\") \
@@ -90,12 +97,10 @@ pub(crate) fn env_args(profile: &Profile, program: &Path, args: &[OsString]) -> 
 
 /// Runs a trivial program under `sandbox_exec`; the reason on failure.
 pub(crate) fn run_probe(sandbox_exec: &Path) -> Result<(), String> {
+    // The import too, so a system without it is unavailable rather than failing each launch.
+    let profile = format!("(version 1)(allow default)(deny network*){DYLD_SUPPORT}");
     let output = std::process::Command::new(sandbox_exec)
-        .args([
-            "-p",
-            "(version 1)(allow default)(deny network*)",
-            "/usr/bin/true",
-        ])
+        .args(["-p", profile.as_str(), "/usr/bin/true"])
         .env_clear()
         .stdin(std::process::Stdio::null())
         .output()
@@ -167,6 +172,7 @@ mod tests {
         let text = seatbelt_profile(&profile());
         assert!(text.starts_with("(version 1)(deny default)"));
         assert!(text.contains("(deny network*)"));
+        assert!(text.contains("(import \"dyld-support.sb\")"));
         assert!(!text.contains("(allow default)"));
         assert!(!text.contains("/Users") && !text.contains("/home") && !text.contains("/etc"));
     }
