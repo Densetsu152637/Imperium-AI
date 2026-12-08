@@ -370,7 +370,7 @@ the queue, waits, tool calls, attachments, the transcript's follow-scroll and vo
 model configuration dialog and its forms, telemetry and budgets), `environments/` (the
 environment window, icons, the environments hook and the lookup by id), `settings/` (the
 Settings window, one file per section, the app settings and the shortcuts), `connectors/` (the
-Connectors window and its views and forms), `plugins/` (the Plugins window and its views, with `model.ts` holding its rules and daemon calls), `tour/` (the first-run tour and its hook), `review/`,
+Connectors window and its views and forms), `agentFiles/` (the Agents tab of Connectors: the custom agent files and `model.ts` with its rules and daemon calls), `plugins/` (the Plugins window and its views, with `model.ts` holding its rules and daemon calls), `tour/` (the first-run tour and its hook), `review/`,
 and `shared/` (the connection banner, the daemon cache, the windows hook, notifications, the
 store, panel windows and the icon registry), beside `panels/`, `components/`, `layout/`, `mods/`,
 `commands/` and `daemon/`. Pure rules live in `.ts` files, tested under `apps/desktop/test/` (for example
@@ -970,7 +970,12 @@ rebindable, under Settings → Keyboard ([below](#rebindable-shortcuts-implement
 Settings → Keyboard is a table of the shortcuts: the action, its binding drawn as one `Kbd` chip per
 key, and **Change** and **Reset** after a 24 px gap, followed by the fixed shortcuts. **Change** waits for the next key
 combination; **Reset** returns one to its default. The rebindable ones are the command palette
-(Ctrl+K), Settings (Ctrl+,), and stop or resume the session (Ctrl+.); on macOS Cmd stands for
+(Ctrl+K), Settings (Ctrl+,), stop or resume the session (Ctrl+.), the next and previous session
+(Ctrl+PageDown, Ctrl+PageUp; the open sessions in the order the Sessions panel lists them, wrapping,
+archived ones skipped), and showing or hiding the Environments (Ctrl+Shift+E), Sessions
+(Ctrl+Shift+S), Review (Ctrl+Shift+D), Models (Ctrl+Shift+M) and Usage (Ctrl+Shift+U) panels (a
+hidden or detached panel is brought forward, a docked one closed); the session and panel
+shortcuts work in the main window (not while a dialog is open, and not on a held key), and the palette lists them beside their commands. Every binding here is rebindable; Ctrl+S in the environment and model dialogs saves only without Shift, so Ctrl+Shift+S still reaches the Sessions panel. On macOS Cmd stands for
 Ctrl, and a chord is stored as "Mod+Shift+K" so a binding means the same everywhere. Sending
 (Enter, Ctrl+Enter), New line, Esc and the palette's own keys are fixed, and the push-to-talk
 key keeps its own setting under Chat.
@@ -1084,7 +1089,7 @@ Esc in the composer or a menu keeps its own meaning. Tips are declarative (`FIRS
 **Connectors** (the plug icon in the title bar, the command palette, or Settings → Connectors) opens a window like Claude's and
 ChatGPT's connector directories. It is the shared `Dialog` (one column, a header, the scrolling body; below
 600 px wide it is the full-screen sheet, with no rule of its own for narrow windows), with `Tabs` (*Installed*
-with its count, and *Browse*) and a search box between the header and the body. Escape steps back from a form,
+with its count, *Browse* and *Agents*) and a search box between the header and the body. Escape steps back from a form,
 then closes the window. Failures show as a `Notice`; empty and loading states are the shared `EmptyState` and
 `LoadingState`.
 
@@ -1095,6 +1100,24 @@ then closes the window. Failures show as a `Notice`; empty and loading states ar
   switch to turn it off. Missing keychain secrets are flagged. Below them, plugins (skills,
   commands, hooks, and servers they bring, with an on/off switch) and skills; one an agent
   installed says where it came from (the URL and commit, or the folder).
+- **Agents:** the custom agent files ([named agents](06-extensibility.md#named-agents-implemented)): *Your
+  agents* (the files in the user's `agents` folder) and, for the selected environment's first folder, *This
+  project* (`.claude/agents` and `.imperium/agents`). Each row has the agent's name, its folder and file, badges
+  for its model and how many tools it lists, a one-line description, and *Edit* (*View and edit* for a project's
+  file) with a menu holding *Delete*. A file that cannot be read as an agent is listed with why, so it can be
+  fixed. A project's files come from the repository, so every row says *Not loaded* with the reason until the
+  folder is in `mcp.trusted_projects` (the daemon's `loaded`); they may still be edited, and saving a file
+  never trusts the folder. *New agent* opens the editor on a template (name, description, `tools`, then the
+  instructions) and a file name that defaults to the agent's name; a project's new file goes to
+  `.imperium/agents`. The editor is the whole file as text, so keys the app does not know are kept. Save
+  checks the text first (a kebab-case name, a description, instructions, a file name of letters, digits,
+  `.`, `_` and `-` ending in `.md`) and then asks the daemon, which checks it as a session would read it
+  (including a second file of the folder that already defines the name); what either finds is listed under
+  the text and nothing is written. *Delete* asks first (the file's path, and that it cannot be undone) and
+  removes only that file. Reads use the window's own connection; saves and deletes go through the app's own
+  (`agent_files.save`, `agent_files.delete`), because the daemon answers them only to the user's own
+  process. Escape closes the editor, not the window. `agentFiles/model.ts` holds the rules and calls,
+  tested in `test/agentFiles.test.ts`.
 - **Browse:** an even grid of `.card.interactive` cards (the whole card opens *Add*), filtered by category
   chips and search, each card with an icon, publisher, description, category, local or remote, and *Add* (or
   *Added*). *Add* opens a form for the connector's settings: a name, then its fields (folders,
@@ -1761,7 +1784,11 @@ name) and where it is:
   multimodal projector (`mmproj`) beside it. For a model without vision see
   [images for a model that cannot see them](#images-for-a-model-that-cannot-see-them-implemented):
   another model describes the image, or, when none can, the agent is told it could not be seen
-  and given the image's path to use with its tools (the chip still says *path only*).
+  and given the image's path to use with its tools. The composer chip says which: *described*
+  when `attachments.describe` is on and a model could describe it (the daemon's `session.attach`
+  answer says so), *path only* when none can; the tooltip repeats it. Whether the model is up
+  when the message is sent is not known earlier, so a description that then fails is reported in
+  the message's notice.
 - **PDFs**: the text is extracted (the `pdf-extract` crate) and included, up to 100,000
   characters with a truncation marker; for a vision model the JPEG page images embedded in the
   PDF (what scanned pages usually are) go along as images, up to eight. For a model without

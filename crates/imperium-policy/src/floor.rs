@@ -1588,7 +1588,6 @@ mod tests {
             "imperium.exe runtime update",
             "imperium config undo 12",
             "imperium config set web.search brave",
-            "imperium config set runtime.llamacpp.context 8192",
             "imperium config set runtime.llamacpp.idle_unload_s 60",
             "imperium config set runtime.vllm.max_gpu_memory_utilization 0.8",
             "imperium config set model.default x",
@@ -1937,15 +1936,15 @@ mod tests {
             // The memory every `auto` cap is a share of.
             "imperium config set hardware.ram_mb 1048576",
             "imperium config unset Hardware.RAM_MB",
+            "imperium config set hardware.vram_mb 8192",
+            "imperium config set runtime.llamacpp.context 8192",
         ];
         let open = [
             "imperium limits status",
-            "imperium config set hardware.vram_mb 8192",
             "imperium runtime status",
             "imperium runtime candidates",
             "imperium runtime vllm status",
             "imperium runtime ncm status",
-            "imperium config set runtime.llamacpp.context 8192",
         ];
         for mode in [
             PermissionMode::Ask,

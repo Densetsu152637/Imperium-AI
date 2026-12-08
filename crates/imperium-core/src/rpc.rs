@@ -133,6 +133,7 @@ use imperium_protocol::workspaces::{
 };
 
 mod access;
+mod agent_files;
 mod cloud;
 #[cfg(any(test, feature = "testing"))]
 pub use access::treat_every_caller_as_the_user_for_tests;
@@ -533,6 +534,9 @@ impl Connection {
             return outcome;
         }
         if let Some(outcome) = self.dispatch_config(&mut c) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_agent_files(&mut c) {
             return outcome;
         }
         if let Some(outcome) = self.dispatch_connectors(&mut c) {
@@ -1937,6 +1941,7 @@ mod tests {
         let mut user = handshaken().as_desktop_app_for_tests();
         let paired = result(user.handle_text(&request(2, PhonePair::NAME, json!({}))));
         assert!(paired["pairing"]["code"].is_string(), "{paired}");
+        assert!(paired["fingerprint"].is_null(), "no TLS here: {paired}");
         let listed = result(user.handle_text(&request(3, PhoneDevices::NAME, json!({}))));
         assert_eq!(listed["devices"], json!([]));
     }
@@ -2350,6 +2355,8 @@ mod tests {
             (31, "agents.max_steps"),
             (32, "resume.mode"),
             (33, "media.image.endpoint"),
+            (34, "worktrees.mode"),
+            (35, "worktrees.custom_path"),
         ] {
             let refused = connection.handle_text(&request(
                 id,
