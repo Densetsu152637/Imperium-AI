@@ -51,6 +51,7 @@ mod fork;
 mod memory;
 mod parallel;
 mod prompts;
+mod result;
 mod sampling;
 mod scoping;
 mod script;
@@ -369,7 +370,9 @@ impl Agent {
         let mut system = if can_delegate {
             root_prompt(&root, shared.knowledge.enabled())
         } else {
-            subagent_prompt(&root)
+            let mut prompt = subagent_prompt(&root);
+            prompt.push_str(&format!(" Your task id is {id}."));
+            prompt
         };
         // An environment's further folders are also open to the tools, by absolute path.
         let others = workspace.folders_display().split_off(1);
@@ -1026,6 +1029,15 @@ mod prompt_tests {
             "list_models",
         ] {
             assert!(root.contains(rule), "{rule} missing");
+        }
+    }
+
+    /// "subagent" marks the subagent prompts (test endpoints route by it); the root's never says it.
+    #[test]
+    fn the_root_prompt_never_says_subagent() {
+        for knowledge in [false, true] {
+            let root = root_prompt("/work", knowledge);
+            assert!(!root.to_lowercase().contains("subagent"), "{root}");
         }
     }
 
