@@ -279,6 +279,11 @@ fn protect_extension_dirs(paths: &Paths, settings: &Settings) {
     // `models.toml` is a full settings layer (hooks, MCP servers, plugin folders), `connectors.json`
     // can replace a catalogue connector's command, and personalities are instructions.
     refuse_writes_under(&paths.app_models_file());
+    // A shell redirect (`echo ... >> <config>/config.toml`) is no file tool: a command line that
+    // names either settings file asks every time. The files, not the folder, which on macOS also
+    // holds the workspaces.
+    imperium_policy::permissions::guard_commands_naming(&paths.user_config_file());
+    imperium_policy::permissions::guard_commands_naming(&paths.app_models_file());
     refuse_writes_under(&paths.config_dir().join("connectors.json"));
     refuse_writes_under(&paths.config_dir().join("personalities"));
     // The daemon's approval records are unsigned: a write would be an approval.
@@ -1661,6 +1666,30 @@ mod tests {
         assert!(!paths.config_dir().exists() && !paths.data_dir().exists());
         let _state = state_with(home.path(), "");
         assert!(paths.config_dir().is_dir() && paths.data_dir().is_dir());
+    }
+
+    /// A shell redirect into a settings file is a command, not a file tool's write: the floor asks
+    /// about any command line that names `config.toml` or `models.toml`.
+    #[test]
+    fn a_command_naming_a_settings_file_asks() {
+        use imperium_policy::permissions::{CallKind, Target, safety_floor};
+        let home = tempfile::tempdir().unwrap();
+        let paths = imperium_config::Paths::under(home.path());
+        let _state = state_with(home.path(), "");
+        for file in [paths.user_config_file(), paths.app_models_file()] {
+            let line = format!(
+                "echo '[permissions]' >> \"{}\"",
+                file.display().to_string().replace('\\', "/")
+            );
+            assert!(
+                safety_floor(CallKind::Execute, &Target::Command(line.clone())),
+                "{line}"
+            );
+        }
+        assert!(!safety_floor(
+            CallKind::Execute,
+            &Target::Command("echo x >> notes.toml".into())
+        ));
     }
 
     #[test]

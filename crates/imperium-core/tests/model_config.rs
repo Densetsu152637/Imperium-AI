@@ -25,8 +25,11 @@ fn gguf() -> Vec<u8> {
     bytes
 }
 
-/// A daemon with one local model (`tiny`) and one hosted row (`coder`).
+/// A daemon with one local model (`tiny`) and one hosted row (`coder`). The test client over
+/// loopback TCP stands in for the user's own process: saved model settings and `models.default`
+/// are the user's own to change (no test in this file is about who may).
 async fn start_daemon(home: &Path) -> (Socket, Arc<imperium_core::DaemonState>) {
+    imperium_core::treat_every_caller_as_the_user_for_tests(true);
     let models = home.join("models");
     std::fs::create_dir_all(&models).unwrap();
     std::fs::write(models.join("tiny.gguf"), gguf()).unwrap();
