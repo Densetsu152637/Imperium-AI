@@ -4,13 +4,17 @@
 
 use std::path::{Path, PathBuf};
 
-use imperium_protocol::methods::{ModInfo, ModListResult, ModPanel};
+use imperium_protocol::methods::{ModCommand, ModInfo, ModListResult, ModPanel};
 use serde::Deserialize;
 
 /// Largest entry module served.
 const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
 /// Permissions a mod may ask for; the desktop app enforces them.
 const PERMISSIONS: [&str; 4] = ["telemetry:read", "sessions:read", "pets:read", "storage"];
+/// Most command-palette commands one mod may add.
+const MAX_COMMANDS: usize = 32;
+/// Longest command title, in characters.
+const MAX_COMMAND_TITLE: usize = 80;
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -35,6 +39,56 @@ struct Manifest {
 struct Contributes {
     #[serde(default)]
     panels: Vec<Panel>,
+    #[serde(default)]
+    commands: Vec<Command>,
+}
+
+#[derive(Deserialize)]
+struct Command {
+    id: String,
+    title: String,
+}
+
+/// The manifest's commands, checked: at most [`MAX_COMMANDS`], each with a unique id of letters,
+/// digits, `.`, `_` and `-` (at most 64, the palette names it `mod:<mod>:<id>`) and a title of
+/// 1 to [`MAX_COMMAND_TITLE`] characters on one line.
+fn commands(declared: Vec<Command>) -> Result<Vec<ModCommand>, String> {
+    if declared.len() > MAX_COMMANDS {
+        return Err(format!("at most {MAX_COMMANDS} commands"));
+    }
+    let mut commands: Vec<ModCommand> = Vec::with_capacity(declared.len());
+    for command in declared {
+        let id_ok = !command.id.is_empty()
+            && command.id.len() <= 64
+            && command
+                .id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+        if !id_ok {
+            return Err(format!(
+                "command id {:?}: use 1-64 letters, digits, '.', '_' or '-'",
+                command.id
+            ));
+        }
+        let title = command.title.trim();
+        if title.is_empty()
+            || title.chars().count() > MAX_COMMAND_TITLE
+            || title.chars().any(char::is_control)
+        {
+            return Err(format!(
+                "command {}: its title must be 1-{MAX_COMMAND_TITLE} characters on one line",
+                command.id
+            ));
+        }
+        if commands.iter().any(|known| known.id == command.id) {
+            return Err(format!("command {} is declared twice", command.id));
+        }
+        commands.push(ModCommand {
+            id: command.id,
+            title: title.to_string(),
+        });
+    }
+    Ok(commands)
 }
 
 #[derive(Deserialize)]
@@ -141,6 +195,7 @@ pub(crate) fn load(dir: &Path, bundled: bool) -> Result<ModInfo, String> {
         return Err(format!("{} is larger than 2 MiB", manifest.entry));
     }
     let source = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    let commands = commands(manifest.contributes.commands)?;
     Ok(ModInfo {
         name: manifest.name.unwrap_or_else(|| manifest.id.clone()),
         id: manifest.id,
@@ -163,6 +218,8 @@ pub(crate) fn load(dir: &Path, bundled: bool) -> Result<ModInfo, String> {
         modified: false,
         main_context: manifest.main_context,
         trusted: false,
+        commands,
+        sha256: None,
         bundled,
         source,
     })
@@ -230,6 +287,60 @@ mod tests {
         write_mod(shipped.path(), "any-folder", "any-id", "bundled");
         let listing = list(config.path(), &[shipped.path().to_path_buf()]);
         assert!(listing.mods.iter().any(|m| m.id == "any-id" && m.bundled));
+    }
+
+    #[test]
+    fn commands_are_listed_and_bad_ones_refuse_the_mod() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |folder: &str, commands: serde_json::Value| {
+            let path = dir.path().join(folder);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(
+                path.join("mod.json"),
+                serde_json::json!({"id": folder, "contributes": {"commands": commands}})
+                    .to_string(),
+            )
+            .unwrap();
+            std::fs::write(path.join("index.js"), "export default 1;").unwrap();
+        };
+        write(
+            "good",
+            serde_json::json!([{"id": "count.reset", "title": "  Reset the count "}]),
+        );
+        write(
+            "bad-id",
+            serde_json::json!([{"id": "has space", "title": "x"}]),
+        );
+        write("no-title", serde_json::json!([{"id": "x", "title": " "}]));
+        write(
+            "twice",
+            serde_json::json!([{"id": "x", "title": "a"}, {"id": "x", "title": "b"}]),
+        );
+        write(
+            "two-lines",
+            serde_json::json!([{"id": "x", "title": "a\nb"}]),
+        );
+        let many: Vec<_> = (0..=MAX_COMMANDS)
+            .map(|n| serde_json::json!({"id": format!("c{n}"), "title": "t"}))
+            .collect();
+        write("too-many", serde_json::Value::Array(many));
+
+        let listing = list(dir.path(), &[]);
+        let ids: Vec<_> = listing.mods.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["good"], "{:?}", listing.problems);
+        assert_eq!(
+            listing.mods[0].commands,
+            [ModCommand {
+                id: "count.reset".into(),
+                title: "Reset the count".into()
+            }]
+        );
+        assert_eq!(listing.problems.len(), 5, "{:?}", listing.problems);
+        // A mod without commands lists none, and no hash until an approval vouches for one.
+        write("plain", serde_json::json!([]));
+        let plain = load(&dir.path().join("plain"), false).unwrap();
+        assert!(plain.commands.is_empty());
+        assert!(plain.sha256.is_none());
     }
 
     fn write_mod(root: &Path, folder: &str, id: &str, source: &str) {

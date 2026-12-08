@@ -119,6 +119,8 @@ import { AgentView } from "./panels/AgentView";
 import { queueParams, type QueueChange } from "./sessions/queue";
 import { builtinParams } from "./sessions/slash";
 import { ModBus, ModFrame } from "./mods/ModFrame";
+import { MainContextPanel, useMainContextMods } from "./mods/MainContextHost";
+import { modCommandEntries } from "./mods/modCommands";
 import { ApprovalsPanel } from "./panels/ApprovalsPanel";
 import { BrowserPanel } from "./panels/BrowserPanel";
 import { PreviewPanel } from "./panels/PreviewPanel";
@@ -625,6 +627,8 @@ export function App() {
     () => ({ sessions: snapshotSessions(allSessions, environments, environmentById), selected, client }),
     [allSessions, environments, selected, client],
   );
+  // Trusted mods the daemon vouches for at load run in this window; the rest keep their frames.
+  const mainMods = useMainContextMods(mods, (mod) => modEnabled(settings, mod), modBus, modHost);
 
   const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
   const report = (error: unknown) => window.alert(message(error));
@@ -1228,7 +1232,11 @@ export function App() {
         .map((panel) => ({
           id: `mod:${mod.id}:${panel.id}`,
           title: panel.title,
-          body: <ModFrame mod={mod} panelId={panel.id} bus={modBus} host={modHost} />,
+          body: mainMods[mod.id] ? (
+            <MainContextPanel modId={mod.id} panelId={panel.id} load={mainMods[mod.id]} />
+          ) : (
+            <ModFrame mod={mod} panelId={panel.id} bus={modBus} host={modHost} />
+          ),
         })),
     );
 
@@ -1527,6 +1535,9 @@ export function App() {
     emitPanelEvent({ kind: "close", id });
     forget(id);
   };
+
+  // Mods' own palette commands, while the mod is on and running.
+  useRegisterCommands("mods", () => modCommandEntries(mods?.mods ?? [], (mod) => modEnabled(settings, mod)));
 
   const openPanel = (id: string) => {
     const spec = findPanel(id);
@@ -1881,6 +1892,7 @@ export function App() {
           }}
           onStartTour={startTour}
           onModelsChanged={refreshModels}
+          onModsChanged={() => client?.call<ModListResult>("mods.list").then(setMods, report)}
           onResetLayout={() => {
             // The layout that applies here goes back to the default: the global one, or this environment's own.
             const next = editShape(shapes, envId, DEFAULT_SHAPE);
