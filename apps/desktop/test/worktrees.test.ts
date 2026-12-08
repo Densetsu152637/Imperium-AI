@@ -111,7 +111,7 @@ test("distance, owner and folder wording", () => {
   assert.equal(ownerLabel(row({ owner: { kind: "writer", session_id: "0123456789", task_id: "t7" } })), "Writer t7 (session 01234567)");
   assert.equal(ownerLabel(row({ owner: { kind: "external" } })), "Not made by Imperium");
   assert.equal(ownerLabel(main()), "Main checkout");
-  assert.equal(folderName("C:\work\app\.worktrees\x"), "x");
+  assert.equal(folderName(String.raw`C:\work\app\.worktrees\x`), "x");
   assert.equal(folderName("/a/b/"), "b");
   assert.equal(shortRepo("/home/me/code/app"), "code/app");
 });
