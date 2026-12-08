@@ -14,6 +14,7 @@ import type { Question } from "./Question";
 import type { QuestionOutcome } from "./QuestionOutcome";
 import type { QueuedMessage } from "./QueuedMessage";
 import type { SessionStatus } from "./SessionStatus";
+import type { SubagentResult } from "./SubagentResult";
 import type { TokenCountMethod } from "./TokenCountMethod";
 import type { TokenUsage } from "./TokenUsage";
 import type { ToolLoadVia } from "./ToolLoadVia";
@@ -129,6 +130,11 @@ at_ms?: number, } | { "type": "task_finished", task_id: string, ok: boolean,
  * The subagent's final reply, truncated for display.
  */
 report: string, usage: TokenUsage, cost_usd: number | null, 
+/**
+ * The structured result (`doctrine-result/1`) its final message ended with, when it
+ * held a valid one; absent otherwise. Boxed so the event stays small.
+ */
+result?: SubagentResult, 
 /**
  * When it happened, in milliseconds since the Unix epoch; absent in older journals.
  */
