@@ -1176,6 +1176,8 @@ model, the transcript and the tool's finish event carry. The rules:
 - A hook that answers nothing, fails or times out leaves the result as it was. A `tool.after`
   hook cannot block: the call has run.
 
+<a id="trusted-main-context-mods-trust-implemented-loader-not-built"></a>
+
 ### Trusted main-context mods (implemented)
 
 A mod may ask, in its `mod.json`, to run in the app's own window instead of a sandboxed frame
