@@ -94,11 +94,16 @@ pub fn add_source(name: String, url: String, revision: Option<String>) -> anyhow
 }
 
 /// The entry of `workflow.packs` whose pack is already called `name`. A `builtin:` entry is the
-/// bundled pack, which is called by its own name.
+/// bundled pack, which is called by its own name, and the Imperium adapter pack beside it.
 fn listed_pack_called<'a>(packs: &'a [PathBuf], name: &str) -> Option<&'a PathBuf> {
     packs.iter().find(|root| {
         let listed = match imperium_policy::packs::builtin_pack_name(root) {
-            Some(bundled) => bundled.to_string(),
+            Some(bundled) => {
+                if name == imperium_workflow::pack::ADAPTER {
+                    return true;
+                }
+                bundled.to_string()
+            }
             None => imperium_workflow::Pack::load(root)
                 .map(|pack| pack.name)
                 .unwrap_or_else(|_| {
@@ -461,6 +466,11 @@ mod tests {
             let packs = [PathBuf::from(entry)];
             assert_eq!(
                 listed_pack_called(&packs, "imperium-doctrine"),
+                Some(&packs[0]),
+                "{entry}"
+            );
+            assert_eq!(
+                listed_pack_called(&packs, "imperium-adapter"),
                 Some(&packs[0]),
                 "{entry}"
             );

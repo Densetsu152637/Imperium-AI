@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::pack::{Pack, ROLES};
+use crate::pack::{Pack, ROLES, Tree};
 
 /// The manifest file a pack may carry.
 const MANIFEST: &str = "imperium-workflow.toml";
@@ -47,8 +47,10 @@ pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 40
         && !name.starts_with('.')
-        // `project:<path>` is how references name the project's own files.
+        // `project:<path>` is how references name the project's own files, `skill:<name>` a
+        // pack's skills.
         && name != "project"
+        && name != "skill"
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -489,6 +491,60 @@ impl Diff {
     }
 }
 
+/// A snapshot read as a pack's files.
+struct Files<'a>(&'a Snapshot);
+
+impl Tree for Files<'_> {
+    fn read(&self, path: &str) -> Option<String> {
+        self.0
+            .files
+            .get(path)
+            .and_then(|bytes| String::from_utf8(bytes.clone()).ok())
+    }
+
+    fn is_file(&self, path: &str) -> bool {
+        self.0.files.contains_key(path)
+    }
+
+    fn children(&self, dir: &str) -> Vec<String> {
+        let prefix = format!("{dir}/");
+        let names: BTreeSet<String> = self
+            .0
+            .files
+            .keys()
+            .filter_map(|path| path.strip_prefix(&prefix))
+            .filter_map(|rest| rest.split('/').next())
+            .map(str::to_string)
+            .collect();
+        names.into_iter().collect()
+    }
+}
+
+/// A candidate a pack offers by task: `(reference, label, root_only)`.
+type Offered = BTreeSet<(String, String, bool)>;
+
+/// What a version of a pack offers agents by task: its candidates other than role files, and its
+/// entry index. `None` when the version does not load.
+fn triggers(snapshot: &Snapshot) -> Option<(Offered, String)> {
+    let pack = Pack::read(Path::new("pack"), "pack".into(), &Files(snapshot)).ok()?;
+    let role_files: BTreeSet<&str> = pack.roles.values().flatten().map(String::as_str).collect();
+    let offered = pack
+        .candidates
+        .iter()
+        .filter(|candidate| {
+            !role_files.contains(candidate.reference.split('#').next().unwrap_or_default())
+        })
+        .map(|candidate| {
+            (
+                candidate.reference.clone(),
+                candidate.label.clone(),
+                candidate.root_only,
+            )
+        })
+        .collect();
+    Some((offered, pack.entry))
+}
+
 fn lines(bytes: &[u8]) -> Vec<String> {
     String::from_utf8_lossy(bytes)
         .lines()
@@ -613,6 +669,68 @@ fn findings(old: &Snapshot, new: &Snapshot, files: &[FileChange]) -> Vec<Finding
                 format!("{file} will now be filled from your setting {setting} (was {was})"),
             ),
             Some(_) => {}
+        }
+    }
+    // What agents are offered by task, as the resolver reads each version (IWC 1.1): an item
+    // the update drops is no longer loaded for the tasks that matched it.
+    if let (Some((was, _)), Some((now, entry))) = (triggers(old), triggers(new)) {
+        for (reference, label, _) in was.difference(&now) {
+            if now.iter().any(|(other, _, _)| other == reference) {
+                continue;
+            }
+            push(
+                true,
+                &entry,
+                format!("{reference} is no longer offered to agents (it matched: {label})"),
+            );
+        }
+        for (reference, label, _) in now.difference(&was) {
+            if was.iter().any(|(other, _, _)| other == reference) {
+                continue;
+            }
+            push(
+                false,
+                &entry,
+                format!("{reference} is now offered to agents (it matches: {label})"),
+            );
+        }
+        // What only the root agent was offered, now offered to every role: subagents would be
+        // served instructions written for the root agent alone.
+        let shared = |set: &Offered| -> BTreeSet<String> {
+            set.iter()
+                .filter(|(_, _, root_only)| !root_only)
+                .map(|(reference, _, _)| reference.clone())
+                .collect()
+        };
+        let shared_before = shared(&was);
+        for reference in shared(&now) {
+            let root_before = was.iter().any(|(other, _, _)| *other == reference)
+                && !shared_before.contains(&reference);
+            if !root_before {
+                continue;
+            }
+            let label = now
+                .iter()
+                .find(|(other, _, root_only)| *other == reference && !root_only)
+                .map(|(_, label, _)| label.as_str())
+                .unwrap_or_default();
+            push(
+                true,
+                &entry,
+                format!(
+                    "{reference} was offered only to the root agent and is now offered to every \
+                     role (it matches: {label})"
+                ),
+            );
+        }
+        if !was.is_empty() && now.is_empty() {
+            push(
+                true,
+                &entry,
+                "this version drops every task-triggered item: agents would load only the entry \
+                 index and role files, so the instructions matched to tasks are lost"
+                    .into(),
+            );
         }
     }
     for file in files {
@@ -1279,6 +1397,115 @@ mod tests {
         assert!(
             diff.render(false)
                 .contains("leaf role's instruction file is removed")
+        );
+    }
+
+    #[test]
+    fn an_update_that_drops_triggered_items_says_so() {
+        let old = pack(&[
+            ("workflows/AGENTS.leaf.md", "# Leaf\n"),
+            (
+                "AGENTS.md",
+                "# Index\n\n- Leaf: [Leaf](workflows/AGENTS.leaf.md)\n- Incorrect behavior: [Debugging](guides/debugging.md)\n",
+            ),
+            ("guides/debugging.md", "# Debugging\n"),
+        ]);
+        // The same entry with a leaf index the resolver can read: the debugging row moves to a
+        // skill, so one item is lost and one gained.
+        let doctrine = pack(&[
+            (
+                "AGENTS.md",
+                "# Index\n\n- Leaf: [Leaf](workflows/AGENTS.leaf.md)\n",
+            ),
+            (
+                "workflows/AGENTS.leaf.md",
+                "# Leaf\n\n| Trigger | Load |\n| --- | --- |\n| Incorrect behavior | skill `doctrine:debugging` |\n",
+            ),
+            (".claude-plugin/plugin.json", "{\"name\": \"doctrine\"}"),
+            (
+                "skills/debugging/SKILL.md",
+                "---\nname: debugging\ndescription: Debug.\n---\n# Debugging\n",
+            ),
+            ("guides/debugging.md", "# Debugging\n"),
+        ]);
+        let diff = Diff::between(Some(&old), &doctrine);
+        let text = diff.render(false);
+        assert!(
+            text.contains("guides/debugging.md is no longer offered to agents"),
+            "{text}"
+        );
+        assert!(
+            text.contains("skill:doctrine:debugging is now offered to agents"),
+            "{text}"
+        );
+        assert!(!text.contains("drops every task-triggered item"), "{text}");
+        // A Doctrine-shaped version whose tables the resolver cannot read offers nothing.
+        let unread = pack(&[
+            (
+                "AGENTS.md",
+                "# Index\n\n- Leaf: [Leaf](workflows/AGENTS.leaf.md)\n",
+            ),
+            (
+                "workflows/AGENTS.leaf.md",
+                "# Leaf\n\n| When | What |\n| --- | --- |\n| Incorrect behavior | skill `doctrine:debugging` |\n",
+            ),
+            (
+                "skills/debugging/SKILL.md",
+                "---\nname: debugging\ndescription: Debug.\n---\n# Debugging\n",
+            ),
+        ]);
+        let diff = Diff::between(Some(&old), &unread);
+        assert!(diff.has_loosening());
+        assert!(
+            diff.render(false)
+                .contains("drops every task-triggered item"),
+            "{}",
+            diff.render(false)
+        );
+    }
+
+    #[test]
+    fn an_item_moved_from_the_root_index_to_every_role_is_loosening() {
+        let version = |root_rows: &str, leaf_rows: &str| {
+            let table = "| Trigger | Load |\n| --- | --- |\n";
+            pack(&[
+                (
+                    "AGENTS.md",
+                    "# Index\n\n- Root: [Root](workflows/AGENTS.root.md)\n- Leaf: [Leaf](workflows/AGENTS.leaf.md)\n",
+                ),
+                (
+                    "workflows/AGENTS.root.md",
+                    format!("# Root\n\nRole: root.\n\n{table}{root_rows}").as_str(),
+                ),
+                (
+                    "workflows/AGENTS.leaf.md",
+                    format!("# Leaf\n\nRole: leaf.\n\n{table}{leaf_rows}").as_str(),
+                ),
+                (".claude-plugin/plugin.json", "{\"name\": \"doctrine\"}"),
+                (
+                    "skills/publishing/SKILL.md",
+                    "---\nname: publishing\ndescription: Pushes.\n---\n# Publishing\n",
+                ),
+            ])
+        };
+        let row = "| Pushes and merges | skill `doctrine:publishing` |\n";
+        let old = version(row, "");
+        let new = version("", row);
+        let diff = Diff::between(Some(&old), &new);
+        let finding = diff
+            .findings
+            .iter()
+            .find(|f| f.text.contains("was offered only to the root agent"))
+            .unwrap_or_else(|| panic!("{}", diff.render(false)));
+        assert!(finding.loosening);
+        assert!(finding.text.starts_with("skill:doctrine:publishing"));
+        // The other way round only narrows what subagents are given.
+        let back = Diff::between(Some(&new), &old);
+        assert!(
+            !back
+                .findings
+                .iter()
+                .any(|f| f.text.contains("was offered only to the root agent"))
         );
     }
 
