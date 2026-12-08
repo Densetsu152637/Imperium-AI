@@ -2818,10 +2818,12 @@ dependencies = [
  "imperium-github",
  "imperium-github-fake",
  "imperium-ipc",
+ "imperium-limits",
  "imperium-local",
  "imperium-memory",
  "imperium-policy",
  "imperium-protocol",
+ "imperium-sandbox",
  "imperium-workflow",
  "reqwest",
  "rpassword",
@@ -3271,13 +3273,17 @@ dependencies = [
 name = "imperium-sandbox"
 version = "0.2.0"
 dependencies = [
+ "imperium-ipc",
+ "imperium-limits",
  "imperium-policy",
+ "imperium-sandbox",
  "rustix",
  "serde",
  "sha2 0.11.3",
  "similar 2.7.0",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

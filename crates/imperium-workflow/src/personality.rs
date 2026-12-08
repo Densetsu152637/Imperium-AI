@@ -13,7 +13,7 @@ pub const DEFAULT_PERSONALITY: &str = "marcus_aurelius";
 
 /// The default personality's text, so it resolves without any pack on disk.
 const BUILT_IN_DEFAULT: &str =
-    include_str!("../../../policy/agent-custom-workflow/personalities/marcus_aurelius.md");
+    include_str!("../../../policy/imperium-doctrine/personalities/marcus_aurelius.md");
 
 /// The folder, inside a pack and inside the config folder, that holds personalities.
 pub const FOLDER: &str = "personalities";
@@ -786,8 +786,7 @@ Pack voice.
 
     #[test]
     fn the_bundled_pack_lists_marcus_aurelius_as_built_in() {
-        let bundled =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policy/agent-custom-workflow");
+        let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policy/imperium-doctrine");
         let sources = Sources {
             built_in: Some(bundled),
             ..Sources::default()

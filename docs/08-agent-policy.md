@@ -4,7 +4,7 @@
 
 **Status:** packs load from folders listed in `workflow.packs` through the
 [workflow contract](18-workflow-contract.md). With no packs listed, the bundled snapshot of
-Imperium Doctrine in `policy/agent-custom-workflow` (pinned commit in its `PINNED` file,
+Imperium Doctrine in `policy/imperium-doctrine` (pinned commit in its `PINNED` file,
 MIT, shipped beside the daemon) is used; `workflow.default_pack = false` turns that off, and
 `workflow.enabled = false` turns off packs and project instruction files entirely. Root
 personality selection is implemented ([Personalities](#personalities)), with Marcus Aurelius as
@@ -269,7 +269,7 @@ retrieval that serves pack files to agents are defined in
 A pack is a directory or Git repository with an `imperium-pack.toml`:
 
 ```toml
-name = "agent-custom-workflow"
+name = "imperium-doctrine"
 version = "git:<commit>"
 entry = "AGENTS.md"                 # always-loaded index
 roles = { root = "workflows/AGENTS.root.md", manager = "workflows/AGENTS.manager.md",

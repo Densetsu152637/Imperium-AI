@@ -1,5 +1,7 @@
 use std::{io, path::PathBuf};
 
+use crate::ProbeReason;
+
 /// Why a sandbox step failed or was refused.
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
@@ -27,6 +29,9 @@ pub enum SandboxError {
     /// The caller's folder is not inside the workspace, or similar misuse.
     #[error("{0}")]
     Invalid(String),
+    /// The backend cannot confine a command here.
+    #[error("no sandbox backend is available: {0}")]
+    Unavailable(ProbeReason),
     /// A file-system call failed.
     #[error("{context}: {source}")]
     Io {
