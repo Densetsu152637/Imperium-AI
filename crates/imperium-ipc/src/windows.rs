@@ -299,8 +299,114 @@ fn create_instance(name: &str, sddl: &str, first: bool) -> io::Result<NamedPipeS
     unsafe { options.create_with_security_attributes_raw(name, (&raw mut attributes).cast()) }
 }
 
+/// Restricts the file or folder at `path` to the current user: a protected DACL (no inherited
+/// entries) with one entry, full access for their SID. Apply it to a secret file while it is
+/// still empty, so the content is never readable by anyone else.
+pub fn restrict_to_current_user(path: &Path) -> io::Result<()> {
+    set_protected_dacl(path, &format!("D:P(A;;FA;;;{})", current_user_sid()?))
+}
+
+/// Restricts the folder at `path` to the current user, and everything made in it afterwards: a
+/// protected DACL whose one entry (full access for their SID) is inherited by files and
+/// subfolders. Apply it to an empty folder before anything is created there, so no file ever
+/// exists with the parent's wider list.
+pub fn restrict_folder_to_current_user(path: &Path) -> io::Result<()> {
+    set_protected_dacl(path, &format!("D:P(A;OICI;FA;;;{})", current_user_sid()?))
+}
+
+fn set_protected_dacl(path: &Path, sddl: &str) -> io::Result<()> {
+    use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+        PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    let descriptor = Descriptor::from_sddl(sddl)?;
+    let mut present = 0;
+    let mut defaulted = 0;
+    let mut dacl: *mut ACL = null_mut();
+    // SAFETY: `descriptor` is a valid descriptor that lives past the call; the three
+    // out-pointers are valid.
+    let found =
+        unsafe { GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted) };
+    if found == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if present == 0 || dacl.is_null() {
+        return Err(io::Error::other("the descriptor has no DACL"));
+    }
+    let wide = wide_path(path);
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call; the owner, group
+    // and SACL are optional and null; `dacl` points into `descriptor`, still alive.
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            dacl,
+            null_mut(),
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    Ok(())
+}
+
+/// The DACL of the file or folder at `path`, as SDDL (`D:P(A;;FA;;;S-1-5-21-...)`).
+pub fn file_acl(path: &Path) -> io::Result<String> {
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+    let wide = wide_path(path);
+    let mut descriptor: *mut c_void = null_mut();
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call; the owner, group,
+    // DACL and SACL out-pointers are optional and null; `descriptor` is a valid out-pointer.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    let descriptor = Descriptor(descriptor);
+    let mut text: *mut u16 = null_mut();
+    // SAFETY: `descriptor` is valid; `text` is a valid out-pointer; the length is optional.
+    let converted = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor.0,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut text,
+            null_mut(),
+        )
+    };
+    if converted == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(take_wide(text))
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
 /// The current user's SID as text, such as `S-1-5-21-...`.
-fn current_user_sid() -> io::Result<String> {
+pub fn current_user_sid() -> io::Result<String> {
     let mut token: HANDLE = null_mut();
     // SAFETY: the pseudo-handle from GetCurrentProcess needs no closing; `token` is a valid
     // out-pointer.
@@ -405,6 +511,32 @@ fn acl_of(handle: std::os::windows::io::RawHandle) -> io::Result<String> {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn a_restricted_file_has_one_protected_entry_for_the_current_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("secret");
+        std::fs::write(&file, b"key").unwrap();
+        // Inherited from the temporary folder, the list holds more than the user.
+        restrict_to_current_user(&file).unwrap();
+        let acl = file_acl(&file).unwrap();
+        let sid = current_user_sid().unwrap();
+        assert!(
+            acl.starts_with("D:P"),
+            "protected, nothing inherited: {acl}"
+        );
+        assert_eq!(acl.matches("(A;").count(), 1, "{acl}");
+        assert_eq!(
+            acl.matches("(A;").count() + acl.matches("(D;").count(),
+            1,
+            "{acl}"
+        );
+        let trustee = acl.trim_end_matches(')').rsplit(';').next().unwrap();
+        assert!(trustee == sid || matches!(trustee, "LA" | "LG"), "{acl}");
+        assert!(!acl.contains("(A;ID;"), "no inherited entry: {acl}");
+        // The owner can still read and replace it.
+        assert_eq!(std::fs::read(&file).unwrap(), b"key");
+    }
 
     #[tokio::test]
     async fn the_pipe_grants_only_the_current_user_carries_bytes_and_serves_many_clients() {

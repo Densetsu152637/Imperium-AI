@@ -1,6 +1,7 @@
 //! Runs a runtime's server (`llama-server`, `vllm serve`, ...) as a child process and waits until
 //! it is ready.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -14,8 +15,8 @@ use tokio::process::{Child, Command};
 
 use crate::backend::{LLAMA_CPP, NCM, VLLM};
 use crate::supervisor::{
-    LaunchError, LaunchFuture, LaunchSpec, Launcher, Server, SlotFuture, SlotTransfer,
-    SpeculatingFuture, StopFuture,
+    KvTokensFuture, LaunchError, LaunchFuture, LaunchSpec, Launcher, Server, SlotFuture,
+    SlotTransfer, SpeculatingFuture, StopFuture,
 };
 
 /// How long a model may take to load before the launch is abandoned.
@@ -27,6 +28,8 @@ const POLL: Duration = Duration::from_millis(250);
 /// long one answer may take.
 const NCM_HEALTH_EVERY: Duration = Duration::from_secs(2);
 const NCM_HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a `GET /slots` KV read may take before the residency controller gives up on it.
+const KV_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// `/health` timeouts in a row after which a loaded `ncm-server` is taken for hung.
 const NCM_HUNG_AFTER: u32 = 3;
 
@@ -378,6 +381,7 @@ impl ProcessLauncher {
                 base_url: format!("{base}/v1"),
                 root: base,
                 http: self.http.clone(),
+                restored: Mutex::default(),
             })),
             Ok(Err(message)) => {
                 if let Some(guard) = &wsl_guard {
@@ -458,6 +462,10 @@ struct ProcessServer {
     /// The server's address without `/v1`, where llama.cpp's `/slots` endpoints are.
     root: String,
     http: reqwest::Client,
+    /// Tokens restored into each slot by [`Server::restore_slot`], until the slot is erased:
+    /// `/slots` says nothing of a slot that has run no task since the server started, though a
+    /// restore filled its cells ([`cached_tokens_in`]).
+    restored: Mutex<HashMap<u32, u64>>,
 }
 
 impl ProcessServer {
@@ -477,6 +485,29 @@ impl ProcessServer {
         }
         let slots: serde_json::Value = response.json().await.ok()?;
         speculating_in(&slots)
+    }
+
+    /// `GET /slots` on the server's own loopback port (llama.cpp b12180): the tokens its slots
+    /// hold in the KV cache. A short timeout, so one slow server does not hold the residency
+    /// controller's look back. `None` when the reply cannot be read.
+    async fn slots_tokens(&self) -> Option<u64> {
+        let response = self
+            .http
+            .get(format!("{}/slots", self.root))
+            .timeout(KV_READ_TIMEOUT)
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let slots: serde_json::Value = response.json().await.ok()?;
+        let restored = self
+            .restored
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        cached_tokens_in(&slots, &restored)
     }
 
     /// `POST /slots/{slot}?action=save|restore` with the file name (llama.cpp b12180); the
@@ -513,10 +544,23 @@ impl ProcessServer {
             "erase" => ("n_erased", "n_bytes_none"),
             _ => ("n_restored", "n_read"),
         };
-        Ok(SlotTransfer {
+        let transfer = SlotTransfer {
             tokens: body[tokens].as_u64().unwrap_or(0),
             bytes: body[bytes].as_u64().unwrap_or(0),
-        })
+        };
+        {
+            let mut restored = self.restored.lock().unwrap_or_else(PoisonError::into_inner);
+            match action {
+                "restore" => {
+                    restored.insert(slot, transfer.tokens);
+                }
+                "erase" => {
+                    restored.remove(&slot);
+                }
+                _ => {}
+            }
+        }
+        Ok(transfer)
     }
 }
 
@@ -540,6 +584,10 @@ impl Server for ProcessServer {
 
     fn speculating(&self) -> SpeculatingFuture<'_> {
         Box::pin(self.slots_speculating())
+    }
+
+    fn kv_tokens(&self) -> KvTokensFuture<'_> {
+        Box::pin(self.slots_tokens())
     }
 
     fn stop(&self) -> StopFuture<'_> {
@@ -890,6 +938,42 @@ fn speculating_in(slots: &serde_json::Value) -> Option<bool> {
     (!flags.is_empty()).then(|| flags.contains(&true))
 }
 
+/// The tokens the slots of a `/slots` reply hold in the KV cache. llama.cpp b12180 has no KV
+/// usage metric; each slot reports `n_prompt_tokens`, the length of its cached sequence
+/// (`prompt.tokens`), which the server clears together with the cells (erase, purge, a failed
+/// decode) and keeps while the cells stay (an idle slot keeps its cache). A slot reports it only
+/// once it has run a task since the server started: one that has not holds nothing, unless a
+/// restore filled it, which `restored` (tokens restored into each slot, by slot id) counts.
+/// Cells shared between slots are counted once per slot, so the sum can only overstate the
+/// fill. `None` when the reply is not a list of slots.
+pub(crate) fn cached_tokens_in(
+    slots: &serde_json::Value,
+    restored: &HashMap<u32, u64>,
+) -> Option<u64> {
+    let slots = slots.as_array()?;
+    let ids: Vec<u64> = slots
+        .iter()
+        .map(|slot| slot["id"].as_u64())
+        .collect::<Option<_>>()?;
+    if ids.is_empty() {
+        return None;
+    }
+    Some(
+        slots
+            .iter()
+            .zip(ids)
+            .map(|(slot, id)| {
+                slot["n_prompt_tokens"].as_u64().unwrap_or_else(|| {
+                    u32::try_from(id)
+                        .ok()
+                        .and_then(|id| restored.get(&id).copied())
+                        .unwrap_or(0)
+                })
+            })
+            .fold(0u64, u64::saturating_add),
+    )
+}
+
 /// Asks the OS for a free port. Another process could take it before the server binds; the
 /// launch then fails and is reported.
 pub(crate) fn free_port() -> Result<u16, String> {
@@ -957,6 +1041,37 @@ mod tests {
         assert_eq!(speculating_in(&json!([{"id": 0}])), None);
         assert_eq!(speculating_in(&json!([])), None);
         assert_eq!(speculating_in(&json!({"error": {"code": 501}})), None);
+    }
+
+    #[test]
+    fn the_slots_reply_gives_the_tokens_held_in_the_kv_cache() {
+        use serde_json::json;
+        let none = HashMap::new();
+        let reply = json!([
+            {"id": 0, "n_ctx": 32768, "n_prompt_tokens": 2048, "is_processing": false},
+            {"id": 1, "n_ctx": 32768, "n_prompt_tokens": 1024, "is_processing": true},
+            // No task yet: nothing cached.
+            {"id": 2, "n_ctx": 32768, "is_processing": false}
+        ]);
+        assert_eq!(cached_tokens_in(&reply, &none), Some(3072));
+        // Erased (or purged): the server reports the slot empty.
+        let erased = json!([{"id": 0, "n_prompt_tokens": 0}]);
+        assert_eq!(cached_tokens_in(&erased, &none), Some(0));
+        // A slot restored on a fresh server has run no task, so the server says nothing of it:
+        // what the restore read counts. Once it reports, its own count wins.
+        let restored = HashMap::from([(2, 5_000), (0, 9_999)]);
+        assert_eq!(cached_tokens_in(&reply, &restored), Some(3072 + 5_000));
+        assert_eq!(cached_tokens_in(&json!([{"id": 0}]), &none), Some(0));
+        // No slots, not slots, or an error body: nothing is known.
+        assert_eq!(cached_tokens_in(&json!([]), &none), None);
+        assert_eq!(
+            cached_tokens_in(&json!([{"n_prompt_tokens": 5}]), &none),
+            None
+        );
+        assert_eq!(
+            cached_tokens_in(&json!({"error": {"code": 501}}), &none),
+            None
+        );
     }
 
     #[tokio::test]
@@ -1079,6 +1194,7 @@ mod tests {
             base_url: format!("{root}/v1"),
             root,
             http: reqwest::Client::new(),
+            restored: Mutex::default(),
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while server.exited().is_none() {
@@ -1163,6 +1279,7 @@ mod tests {
             base_url: String::new(),
             root: String::new(),
             http: reqwest::Client::new(),
+            restored: Mutex::default(),
         }
     }
 

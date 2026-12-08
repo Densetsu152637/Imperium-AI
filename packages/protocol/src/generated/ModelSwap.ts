@@ -18,7 +18,8 @@ bytes: number,
 slots: number, 
 /**
  * Out: `room` (another model needed the memory), `idle`, `config` (its settings
- * changed), `grow` (a call needs a larger KV pool), `promote` (it ran on the CPU while the
+ * changed), `grow` (a call needs a larger KV pool), `shrink` (its pool stayed nearly empty),
+ * `promote` (it ran on the CPU while the
  * GPU was idle and restarts on the GPU), `request` (`models.unload`), or `crashed` (its
  * server exited on its own; nothing was saved). In: `swap` (it
  * replaced a model) or `restore` (it came back with saved slots). `model.residency` says
