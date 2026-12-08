@@ -85,7 +85,9 @@ import { getLayout, resetLayout, updateLayout, type DetachedPanel } from "./layo
 import { applyMove, panelMoves } from "./layout/moves";
 import { activeModules, canHost, dropPanel, sameModules, type Modules } from "./layout/placement";
 import { makePreset, missingMods, parsePreset, presetFileName, presetText, type LayoutPreset } from "./layout/presets";
-import { activeShape, clearOverride, DEFAULT_SHAPE, editShape, hasOverride, saveOverride, type Shapes } from "./layout/shapes";
+import { activeShape, clearOverride, DEFAULT_SHAPE, editShape, hasOverride, saveOverride, usingRepoLayout, type Shapes } from "./layout/shapes";
+import { RepoLayoutBadge } from "./layout/RepoLayoutBadge";
+import { useRepoLayout } from "./layout/useRepoLayout";
 import { downloadNotice, initiativeNotice, sessionNotice, updateNotice } from "./shared/attention";
 import { budgetNotice, budgetStop } from "./models/budgets";
 import { focusMainWindow, notify, onNoticeOpened } from "./shared/notify";
@@ -263,6 +265,7 @@ export function App() {
   const shape = activeShape(shapes, envId);
   const { arrangement, hidden, modules } = shape;
   const projectLayout = hasOverride(shapes, envId);
+  const repoLayout = useRepoLayout(status.kind === "connected" ? status.client : null, envId, selected, allSessions, setShapes);
   /** Panel edits go to the selected environment's own layout when it has one, else the global layout. */
   const setArrangement = (next: Arrangement | null) => setShapes((all) => editShape(all, envIdRef.current, { arrangement: next }));
   const setHidden = (update: (all: string[]) => string[]) =>
@@ -1752,6 +1755,7 @@ export function App() {
             Project layout
           </Badge>
         )}
+        <RepoLayoutBadge state={repoLayout} environment={envId} using={usingRepoLayout(shapes, envId)} />
         <span className="muted connection" data-state={status.kind}>
           {status.kind === "connected"
             ? `${status.client.daemon?.daemon.name} ${status.client.daemon?.daemon.version}`

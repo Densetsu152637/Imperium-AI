@@ -23,6 +23,19 @@ git, research, debugging, and other workflows, plus personalities.
   adapters, mapping its concepts to Imperium tools (`spawn_agent`, `await_tasks`, routing
   hints, telemetry).
 
+### Migrating a clone of the old workflow
+
+The workflow was renamed Imperium Doctrine and moved its domain procedures into skills
+(`skills/<name>/SKILL.md`), its triggers into tables in `workflows/AGENTS.root.md` and
+`workflows/AGENTS.leaf.md`, and left stubs ("Moved to skill ...") at the old paths. If a folder
+in `workflow.packs` is a clone of the old workflow and you pull the new layout, Imperium reads
+it through IWC 1.1 ([18](18-workflow-contract.md#iwc-11-the-imperium-doctrine-layout)): table
+rows are triggers, skills are served through `context_load`, stubs lead to their skill, and
+root-only text is kept from other roles. An older Imperium reads such a folder as entry-index
+links only and would serve role files and nothing matched to tasks; this version says so at
+load time if a pack still yields only role files. A pack pinned with `imperium pack` shows the
+change in `imperium pack diff`, including the items it stops offering, before you accept it.
+
 ## Pack updates
 
 **Status:** implemented, as the `imperium pack` command. It needs no
