@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::caps::CapScope;
 use crate::processes::Processes;
@@ -119,6 +119,9 @@ pub(crate) struct RemoteFolders {
     pub target: Remote,
     pub folders: Vec<String>,
     pub runner: Arc<dyn Runner>,
+    /// What the runtime has installed (`rg`, `git`, ...), found by the first search or
+    /// background command and shared by every copy of the workspace.
+    pub probed: Arc<Mutex<Option<crate::remote_files::Tools>>>,
 }
 
 impl PartialEq for RemoteFolders {
@@ -191,6 +194,7 @@ impl Workspace {
                 target,
                 folders: checked,
                 runner,
+                probed: Arc::default(),
             }),
             permissions: Permissions::default(),
             worktrees: None,

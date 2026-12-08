@@ -25,7 +25,16 @@ export type LayoutShape = {
 export type Overrides = Record<string, LayoutShape>;
 
 /** The global shape and the environments' own. */
-export type Shapes = { global: LayoutShape; overrides: Overrides };
+export type Shapes = {
+  global: LayoutShape;
+  overrides: Overrides;
+  /**
+   * Layouts read from an environment's repository (`.imperium/layout.json`, projectFile.ts), by
+   * environment id. Never saved with the local layout: they are read again each time. Optional so
+   * callers that know nothing of the file build `Shapes` unchanged.
+   */
+  repo?: Overrides;
+};
 
 export const DEFAULT_SHAPE: LayoutShape = { arrangement: null, hidden: [], modules: {} };
 
@@ -126,16 +135,49 @@ export function hasOverride(shapes: Shapes, environment: string | null): boolean
   return environment !== null && Object.prototype.hasOwnProperty.call(shapes.overrides, environment);
 }
 
-/** The shape that applies to `environment`: its own when it has one, else the global one. */
-export function activeShape(shapes: Shapes, environment: string | null): LayoutShape {
-  return hasOverride(shapes, environment) ? shapes.overrides[environment as string] : shapes.global;
+/** The layout the repository of `environment` brings, when one was read and is valid. */
+export function repoShape(shapes: Shapes, environment: string | null): LayoutShape | null {
+  if (environment === null || !shapes.repo || !Object.prototype.hasOwnProperty.call(shapes.repo, environment)) return null;
+  return shapes.repo[environment];
 }
 
-/** The shapes after changing the one that applies to `environment`: edits go to its override when it has one, else to the global layout. */
+/** Whether the repository's layout is the one in use: `environment` has one and no local layout of its own over it. */
+export function usingRepoLayout(shapes: Shapes, environment: string | null): boolean {
+  return !hasOverride(shapes, environment) && repoShape(shapes, environment) !== null;
+}
+
+/**
+ * The shape that applies to `environment`: its own local layout when it has one, else the
+ * repository's, else the global one.
+ */
+export function activeShape(shapes: Shapes, environment: string | null): LayoutShape {
+  if (hasOverride(shapes, environment)) return shapes.overrides[environment as string];
+  return repoShape(shapes, environment) ?? shapes.global;
+}
+
+/**
+ * The shapes after changing the one that applies to `environment`: edits go to its local layout
+ * when it has one. When only the repository's applies, the edit makes a local layout from it (the
+ * file is never written, and the local layout then wins); else it goes to the global layout.
+ */
 export function editShape(shapes: Shapes, environment: string | null, change: Partial<LayoutShape>): Shapes {
   const next = { ...activeShape(shapes, environment), ...change };
-  if (hasOverride(shapes, environment)) return { ...shapes, overrides: { ...shapes.overrides, [environment as string]: next } };
+  if (hasOverride(shapes, environment) || usingRepoLayout(shapes, environment)) {
+    return { ...shapes, overrides: { ...shapes.overrides, [environment as string]: next } };
+  }
   return { ...shapes, global: next };
+}
+
+/** The shapes with the repository layout read for `environment` (`null`: none, or no longer valid); unchanged when it is the same. */
+export function withRepoLayout(shapes: Shapes, environment: string | null, layout: LayoutShape | null): Shapes {
+  if (environment === null) return shapes;
+  const current = repoShape(shapes, environment);
+  if (current === layout || (current !== null && layout !== null && JSON.stringify(current) === JSON.stringify(layout))) return shapes;
+  const { [environment]: _old, ...rest } = shapes.repo ?? {};
+  if (layout === null) return { ...shapes, repo: rest };
+  const repo: Overrides = { ...rest };
+  Object.defineProperty(repo, environment, { value: layout, enumerable: true, writable: true, configurable: true });
+  return { ...shapes, repo };
 }
 
 /** *Save as project layout*: `environment` gets a copy of the shape it shows now, which it then changes on its own. */

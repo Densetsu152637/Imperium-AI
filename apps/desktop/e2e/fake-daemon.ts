@@ -22,6 +22,7 @@ import type {
   UsageReport,
   EnvironmentInfo,
   EnvironmentListResult,
+  FilesRootsResult,
   HandshakeResult,
   LocalModelListResult,
   ModListResult,
@@ -37,6 +38,7 @@ export const METHOD_NOT_FOUND = -32601;
 /** Any method before `system.handshake`, as the daemon answers it. */
 export const HANDSHAKE_REQUIRED = -32002;
 export const INTERNAL_ERROR = -32603;
+export const INVALID_PARAMS = -32602;
 
 /**
  * The protocol version the fake daemon reports, read from the Rust crate's `PROTOCOL_VERSION`
@@ -362,6 +364,13 @@ export class FakeDaemon {
       }),
     );
     this.on("system.resources_subscribe", () => null);
+    // The project layout file (`.imperium/layout.json`) is read at start through the session's
+    // roots; the demo repository has none, so `files.read` answers as the daemon does for a
+    // missing file.
+    this.on("files.roots", (): FilesRootsResult => ({ roots: [{ index: 0, label: "demo", path: "/demo", kind: "folder" }] }));
+    this.on("files.read", () => {
+      throw new RpcFailure(INVALID_PARAMS, "no such file");
+    });
     this.on("budgets.usage", (): UsageReport => ({ days: [], environments: [], endpoints: [], models: [] }));
     this.on(
       "session.review",

@@ -71,6 +71,9 @@ pub(crate) struct Controls {
     stop: watch::Sender<bool>,
     /// The id of the queued message whose turn the root agent is running, while it runs.
     turn_message: Mutex<Option<String>>,
+    /// Reports from the daemon for the root agent's next turn (see `Session::report`), already
+    /// framed, in the order they came.
+    reports: Mutex<Vec<String>>,
 }
 
 impl Controls {
@@ -83,7 +86,16 @@ impl Controls {
             run_now: RunNow::default(),
             stop: watch::Sender::new(false),
             turn_message: Mutex::new(None),
+            reports: Mutex::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn push_report(&self, framed: String) {
+        lock(&self.reports).push(framed);
+    }
+
+    pub(crate) fn take_reports(&self) -> Vec<String> {
+        std::mem::take(&mut *lock(&self.reports))
     }
 
     /// The id of the message (as `send_message` returned it) whose turn the root agent is
@@ -177,6 +189,20 @@ impl Controls {
                 self.stop.send_replace(false);
             }
             _ => {}
+        }
+        Self::changed(&mut tracker)
+    }
+
+    /// One of `agent_id`'s waits for an answer ended, without the agent moving on (a request
+    /// raised in a task of its own, such as a lesson proposal); returns a `status_changed`
+    /// event when the status changed.
+    pub(crate) fn resolve_asking(&self, agent_id: &str) -> Option<SessionEvent> {
+        let mut tracker = lock(&self.tracker);
+        if let Some(count) = tracker.asking.get_mut(agent_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                tracker.asking.remove(agent_id);
+            }
         }
         Self::changed(&mut tracker)
     }
@@ -373,6 +399,7 @@ mod tests {
                 tool: "w".into(),
                 summary: "s".into(),
                 arguments: None,
+                parent_call_id: None,
             },
         });
         assert_eq!(controls.status().0, SessionStatus::Working);

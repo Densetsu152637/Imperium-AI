@@ -145,6 +145,8 @@ type Props = {
   onOpenSession?: (sessionId: string) => void;
   /** Opens the side-by-side view of the comparison this session is a branch of. */
   onViewComparison?: () => void;
+  /** Opens the merge dialog for this branch (`session.merge`): shown for a branch with a worktree of its own. */
+  onMerge?: () => void;
   /** Text to put in the composer (a branched-from message to edit); `nonce` repeats it. */
   prefill?: { text: string; nonce: number } | null;
   /** The title of a session, for naming the one this was branched from. */
@@ -185,6 +187,7 @@ export function SessionPanel({
   onCompare,
   onOpenSession,
   onViewComparison,
+  onMerge,
   prefill = null,
   titleOf = () => null,
 }: Props) {
@@ -316,6 +319,11 @@ export function SessionPanel({
           {session.summary.comparison_id && onViewComparison && (
             <button type="button" className="link" onClick={onViewComparison}>
               Compare side by side
+            </button>
+          )}
+          {onMerge && !archived && session.summary.worktrees.length > 0 && (
+            <button type="button" className="link" onClick={onMerge} disabled={session.busy} title="Apply this branch's file changes to the session it was branched from">
+              Merge into source…
             </button>
           )}
         </p>

@@ -24,7 +24,7 @@ in a `<context-manifest>` block; agents load items with the `context_load` tool;
 reports `context_manifest` and `context_loaded` events. `workflow.enforce =
 "required-before-action"` refuses writes, commands, and MCP calls until the required items are
 loaded. Subagents take their role from `spawn_agent`'s `role` (default `leaf`); the root is
-`root`. `imperium workflow resolve [--role] [--pack] "<task>"` prints a manifest. Without `--pack`
+`root`, and `spawn_agent` refuses `role: "root"` in any case. `imperium workflow resolve [--role] [--pack] "<task>"` prints a manifest. Without `--pack`
 it layers the packs as a session does: `workflow.enabled` off resolves nothing, a pack that cannot
 be read is skipped with a notice on standard error, pinned packs follow the listed ones and cannot
 take a listed pack's name, and the bundled pack stands in when nothing is listed or pinned; the
@@ -79,7 +79,7 @@ my-workflow/
 
 ```toml
 iwc = "1.0"
-name = "agent-custom-workflow"
+name = "imperium-doctrine"
 version = "git:e3c00fa"
 entry = "AGENTS.md"
 
@@ -138,6 +138,88 @@ behavior or incidents: Debugging" → intent `debugging`). Anchored links (`path
 only that section. Headings become sections. `imperium workflow inspect` shows the triggers it
 inferred so authors can confirm or add front matter.
 
+### IWC 1.1: the Imperium Doctrine layout
+
+**Implemented (`imperium-workflow`).** IWC 1.1 adds, without changing anything 1.0 reads, the
+layout Imperium Doctrine uses: trigger tables, skills, stubs and root-only text. A pack written
+for Claude Code in this layout is read as it is; its files are never edited for Imperium.
+
+- **Trigger tables.** A table in the entry index or in a role file whose header has a `Load`
+  column is an index. Each row's first cell is its trigger; the Load cell's links and skill
+  names are the candidates. The candidate's **label** is the trigger cell plus the Load cell's
+  link texts and skill names, and it is matched against the request as list-item labels are.
+  Links resolve against the folder of the file they are in and are normalised
+  (`workflows/../guides/x.md` becomes `guides/x.md`); a link that leaves the pack is dropped. A
+  Load cell that starts with `Never` names nothing to load. Other columns (`Also load`,
+  `Skip unless`) are not loaded; they are read only for root-only notes (below). Cells are split
+  as GitHub splits them: `\|` and a pipe inside a code span stay in their cell.
+- **Skills.** Each `skills/<name>/SKILL.md` folder of a pack is one of its skills, named
+  `<prefix>:<name>`; the prefix is the manifest's `skills_prefix`, else the `name` in the pack's
+  `.claude-plugin/plugin.json`. A Load cell naming `` skill `<prefix>:<name>` `` (or the
+  `<prefix>:<name>` code span) becomes the manifest item `skill:<prefix>:<name>`. A
+  parenthesised qualifier right after the name picks sections by heading (`(Pickup)`, or
+  `(CI-first checks; Parallel CI with parallel workers)`, where a piece that starts with a
+  heading's words picks that heading), giving `skill:<prefix>:<name>#<anchor>`, or a supporting
+  file by name (`(dispatch)` is `skill:<prefix>:<name>/dispatch.md`). `context_load` serves
+  skill items through the same skill loader as every other skill ([06](06-extensibility.md)),
+  with the pack's `skills/` folder registered as a source of origin `pack:<name>`. These skills
+  are reached through `context_load` only, not `load_skill`, so the role rules below hold for
+  them. When the user also enables the pack as a plugin, `load_skill` offers the same skills;
+  for an agent other than the root, a skill whose folder is a pack skill's, or whose namespaced
+  name is, is served as `context_load` serves its `skill:` reference, under the same role rules.
+  `skill` is therefore a reserved source name: a pack source cannot be called `skill`.
+- **Placeholders.** `${CLAUDE_PLUGIN_ROOT}/` in served pack text (and the folder the skill
+  loader expands it to) becomes `<pack>:`, so links in pack and skill text are references.
+- **Stubs.** A file whose only content is ``Moved to skill `<name>` `` is served as that skill; a
+  section whose only content is that line is served as the skill's section with the same
+  heading (`guides/validation.md#shared-hardware-tests` serves the `ci-and-hardware` skill's
+  "Shared hardware tests" section), or as the whole skill when it has no such section.
+  ``(supporting file `x.md`)`` after the name serves that file. The rest of a partly stubbed file
+  is served as written.
+- **Roles.** A candidate inherits the role of the index it comes from: rows of the root role's
+  files are the root's; rows of the entry index and of other roles' files serve every role, and
+  a reference both kinds list serves every role. A role other than `root` (a `leaf`, or a
+  profile role such as `critic`) is not offered, and `context_load` refuses with a reason, a
+  file with a role line that says `Role: root` or a line that starts with `Root only` anywhere
+  before its first `##` section (with or without a title before it, emphasis ignored), or front
+  matter whose `role` is root or whose `description` starts with `Root only`; the root role's
+  own files; a section whose first line says `Root only` or whose heading says `(root only)`; a
+  section a row's cell says is root only (`The ceiling section is root only`); and a reference
+  only the root's index lists, together with every section and file of it that a non-root index
+  does not list itself (`skill:doctrine:git-publication#root-session-end-push` when only the root
+  lists the skill). A section of a root file that a non-root index lists is served (the leaf
+  index's `doctrine:recovery` "Stalls and recovery"). A whole file or skill served to another
+  role leaves its root-only sections out, saying so, including a section only the root's index
+  lists (a root row loading `failure-catalog.md#index` keeps "Index" out of the whole file). The
+  root is served everything.
+- **Other spellings.** A reference is judged in the form the index keeps, ignoring case:
+  `skill:<name>/SKILL.md` is `skill:<name>`, backslashes are slashes, empty and `.` path parts
+  are dropped, and a pack file is named as its folder names it (so another case or a short name
+  is the same file). A role other than `root` loads a pack's `skills/` files only as `skill:`
+  references; `<pack>:skills/...` is refused to it. The pack's entry index and `CLAUDE.md` are
+  served to such a role without the files they import that are for the root agent only (each
+  replaced by a note) and without the root-only sections of the rest; a part left out imports
+  nothing.
+- **File tools.** For an agent other than the root, a file tool that reads (`read_file`, or
+  `grep` on one file) refuses a pack file that `context_load` would withhold from it in whole or
+  in part, and names the reference to load instead. `run_command` and a directory-wide `grep`
+  are not checked: an agent with a shell can read any file it can reach, so the role rules keep
+  root-only text out of what agents are served, not out of reach of a shell.
+- **Roles without files.** A role the pack has no files for, other than `root`, gets the
+  `leaf` role's files: a profile role is a dispatched agent.
+- **Lost triggers.** A pack that looks like this layout (a `skills/` folder, trigger tables, or
+  stubs) but yields only role files gets a session notice and a daemon warning when it loads,
+  since nothing in it would be matched to tasks. `imperium pack diff` lists the items an update
+  stops and starts offering, and says plainly when it drops every task-triggered item; a
+  dropped item, and an item only the root was offered that the update offers to every role,
+  need the separate yes that loosening changes need.
+- **Bundled adapter pack.** When the bundled default pack has an `imperium-adapter` folder
+  beside it (its own `AGENTS.md` and `imperium-workflow.toml`, roles root and leaf), the adapter
+  loads as a second bundled pack. Both stand in together when nothing is listed or pinned, and
+  `workflow.default_pack = false` turns both off; a `builtin:imperium-doctrine` entry in
+  `workflow.packs` brings in both, untrusted; `imperium workflow resolve` names each one it
+  uses.
+
 ## Context retrieval
 
 ### Inputs
@@ -174,7 +256,7 @@ workflow, so it does not depend on the agent's own model.
 ```jsonc
 {
   "manifest_id": "m-7f3a",
-  "workflow": "agent-custom-workflow@git:e3c00fa",
+  "workflow": "imperium-doctrine@git:e3c00fa",
   "role": "leaf",
   "items": [
     { "ref": "AGENTS.md", "reason": "entry index", "required": true, "tokens": 1900 },
@@ -297,7 +379,7 @@ way.
 
 ```toml
 [workflow]
-packs = ["builtin:agent-custom-workflow", "git:https://github.com/me/my-workflow"]
+packs = ["builtin:imperium-doctrine", "git:https://github.com/me/my-workflow"]
 mode = "tool"                         # tool | inline | auto (inline for models without tool calling)
 enforce = "required-before-action"    # required-before-action | warn | off
 embedding_model = "embed-local"       # model table id; empty means full-text only

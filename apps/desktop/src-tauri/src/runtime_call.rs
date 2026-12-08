@@ -13,6 +13,8 @@
 //! - the Connectors window's changes (`mcp.save`, `mcp.install`, `mcp.set_enabled`, `mcp.remove`,
 //!   `mcp.test`, `mcp.login`, `mcp.logout`): a connector is a command the daemon runs or a URL it
 //!   sends a keychain secret to;
+//! - the Connectors window's Agents tab saves and deletes (`agent_files.save`, `agent_files.delete`): an agent
+//!   file shapes what a subagent is told and may use;
 //! - a plugin's secrets (`plugins.set_secret`, `plugins.delete_secret`);
 //! - every answer or change that approves, escalates or widens what agents may do: allowing a
 //!   permission request (`session.respond`), answering an agent's questions (`session.answer`),
@@ -24,15 +26,20 @@
 //! - starting or steering a turn in a session that reaches further than a plain one (a persistent
 //!   or agent-started session, or one in an environment whose own permissions allow more:
 //!   `session.send`, `session.builtin`, `session.agent_resume`, `session.agent_ask`,
-//!   `session.compare`, `session.queue`), confirming a commit or a pull request the rules do not
+//!   `session.compare`, `session.merge`, `session.queue`), confirming a commit or a pull request the rules do not
 //!   already allow (`session.review_commit`, `session.review_pull_request` with `confirmed`), and the
 //!   triggers that run agents' work (`initiative.start`, `schedules.run`, `projects.message`);
-//! - `config.set` of a `phone.…`, `api.…`, `terminal.…` or `runtime.…` setting or of
-//!   `mcp.trusted_projects`, or of one that widens what agents may do (`permissions.…`,
-//!   `isolation.…`, plugin folders and switched-off plugins, `web.allow_domains`, the GitHub
-//!   auto-fix and auto-merge switches), and of no other key (the daemon still decides which
-//!   `runtime.…` keys are the user's own: those that name a binary, a path, arguments, a version,
-//!   an image or the update policy).
+//! - the file pane's reads of session roots (`files.roots`, `files.read`; first use: the project
+//!   layout file), which the daemon answers only to the user's own process;
+//! - the model dialog's and the Local models panel's other saved model settings
+//!   (`models.set_config`: hidden and switched-off models, a row's settings), and moving the
+//!   working folders (`workspaces.move`);
+//! - the model choices that write `models.default` or `models.folders`: `models.use`,
+//!   `models.add_folder`, `models.remove_folder`, and `models.add_endpoint` (an endpoint's URL and
+//!   key, and maybe the default);
+//! - `config.set` of every setting that is not one an agent may set ([`AGENT_SETTABLE`]): the
+//!   phone, API, terminal and runtime settings, the ones that widen what agents may do, where
+//!   files are kept, which model runs, and any setting added later, and of no other key.
 //!
 //! Only the main window and the detached panels may call this command, and only for those.
 
@@ -44,7 +51,7 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, local_endpoint, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 40] = [
+const METHODS: [&str; 50] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
@@ -59,6 +66,8 @@ const METHODS: [&str; 40] = [
     "mcp.test",
     "mcp.login",
     "mcp.logout",
+    "agent_files.save",
+    "agent_files.delete",
     "plugins.set_secret",
     "plugins.delete_secret",
     "approvals.respond",
@@ -79,69 +88,99 @@ const METHODS: [&str; 40] = [
     "session.agent_resume",
     "session.agent_ask",
     "session.compare",
+    "session.merge",
     "session.queue",
     "session.review_commit",
     "session.review_pull_request",
     "initiative.start",
     "schedules.run",
     "projects.message",
+    "files.roots",
+    "files.read",
+    "workspaces.move",
+    "models.use",
+    "models.add_folder",
+    "models.remove_folder",
+    "models.add_endpoint",
 ];
 /// How long the daemon may take to answer (it starts the work and answers at once).
 const LIMIT: Duration = Duration::from_secs(60);
-/// How long a confirmed commit, or a push and `gh pr create`, may take: the daemon answers when
-/// they are done.
+/// How long a confirmed commit, a push and `gh pr create`, or moving the working folders may
+/// take: the daemon answers when they are done.
 const REVIEW_LIMIT: Duration = Duration::from_secs(600);
 
-/// How long `method` may take to answer.
-fn limit(method: &str) -> Duration {
-    if matches!(
-        method,
-        "session.review_commit" | "session.review_pull_request"
-    ) {
+/// How long `method` with `params` may take to answer. Moving the working folders
+/// (`workspaces.move`, or `config.set` of `workspaces.root`) answers when the files are moved.
+fn limit(method: &str, params: &Value) -> Duration {
+    let moves_folders = method == "workspaces.move"
+        || (method == "config.set"
+            && params.get("key").and_then(Value::as_str) == Some("workspaces.root"));
+    if moves_folders
+        || matches!(
+            method,
+            "session.review_commit" | "session.review_pull_request"
+        )
+    {
         REVIEW_LIMIT
     } else {
         LIMIT
     }
 }
 
-/// Whether `key` is a setting the daemon lets only the user change: the phone listener, the
-/// OpenAI-compatible API and the widening settings (`ACCESS_SETTINGS` and `WIDENING_SETTINGS` in
-/// imperium-core's `rpc/access.rs`), the terminal settings (`is_terminal_setting` in its
-/// `rpc/config.rs`), the runtime settings (`runtime_binary_key` in imperium-policy decides which
-/// of them) and `mcp.trusted_projects` (or the whole `mcp` table).
+/// The settings an agent may change, and no other (imperium-policy `settings.rs`
+/// `AGENT_SETTABLE`, mirrored here and in the webview's `userOnlySettings.ts`; a test below keeps
+/// the three the same).
+const AGENT_SETTABLE: &[&str] = &[
+    "agents.resume_days",
+    "models.effort",
+    "models.suggest_downloads",
+    "models.list_models",
+    "routing.builtin_cpu_lane",
+    "routing.max_queue_wait_s",
+    "routing.deadline_tokens",
+    "routing.long_context_tokens",
+    "routing.escalation_attempts",
+    "knowledge.enabled",
+    "knowledge.stale_threshold",
+    "memory.enabled",
+    "memory.recall",
+    "memory.max_index_tokens",
+    "memory.max_recall_tokens",
+    "memory.session_search",
+    "policy.personality",
+    "github.automerge.default_method",
+    "media.image.backend",
+    "media.image.model",
+    "voice.transcription",
+    "voice.local.model",
+    "voice.local.gpu",
+    "voice.local.threads",
+    "voice.local.language",
+    "voice.local.idle_stop_s",
+    "voice.local.start_timeout_s",
+    "voice.local.convert",
+    "pets.enabled",
+    "pets.pet",
+    "pets.folders",
+    "pets.sleep_after_minutes",
+    "pets.fidget",
+    "context.auto_compact_at",
+    "sessions.auto_archive_after_days",
+    "sessions.auto_archive_on_pr_close",
+    "sessions.agent_state_keep",
+    "attachments.describe",
+    "attachments.describe_max_tokens",
+    "attachments.describe_timeout_s",
+    "attachments.describe_max_images",
+    "attachments.describe_max_chars",
+    "sessions.attachment_max_mib",
+];
+
+/// Whether `key` is a setting the daemon lets only the user change: every key not named in
+/// [`AGENT_SETTABLE`], matched exactly, so a new setting is the user's until it is listed (the
+/// daemon's own rule, `imperium_policy::settings::user_only`).
 fn user_only_setting(key: &str) -> bool {
-    key == "mcp"
-        || [
-            "phone",
-            "api",
-            "terminal",
-            "runtime",
-            "permissions",
-            "isolation",
-            "mcp.trusted_projects",
-            "extensions.plugin_dirs",
-            "extensions.disabled_plugins",
-            "web.allow_domains",
-            "github.autofix.push",
-            "github.autofix.comment",
-            "github.automerge.allowed",
-            "github.session_gh",
-            "ratio",
-            "harness.select",
-            "harness.offered",
-            "harness.settings",
-            "limits",
-            "hardware.ram_mb",
-            "worktrees",
-            "sessions.worktree_dir",
-        ]
-        .iter()
-        .any(|group| {
-            key == *group
-                || key
-                    .strip_prefix(group)
-                    .is_some_and(|rest| rest.starts_with('.'))
-        })
+    !AGENT_SETTABLE.contains(&key)
 }
 
 /// Whether `method` with `params` is a call this command may make.
@@ -183,7 +222,7 @@ pub async fn runtime_user_call<R: Runtime>(
     // by number would answer an unrelated request.
     attached_daemon_is_local(&daemon)?;
     let mut client = connect(app.package_info().version.to_string()).await?;
-    match tokio::time::timeout(limit(&method), client.call_value(&method, params)).await {
+    match tokio::time::timeout(limit(&method, &params), client.call_value(&method, params)).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(error)) => Err(error.to_string()),
         Err(_) => Err(format!("{method} did not answer in time")),
@@ -221,6 +260,70 @@ fn attached_to_local(attached: &str, local: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The quoted words between `start` and the next `];` of `text`.
+    fn listed(text: &str, start: &str) -> Vec<String> {
+        let from = text.find(start).expect("the list") + start.len();
+        let body = &text[from..from + text[from..].find("];").expect("its end")];
+        body.split('"')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The settings an agent may set are the same list in the daemon (imperium-policy), here and
+    /// in the webview, so all three send the same keys through the app's own connection.
+    #[test]
+    fn the_agents_settings_are_listed_the_same_in_all_three_places() {
+        let policy = listed(
+            include_str!("../../../../crates/imperium-policy/src/settings.rs"),
+            "pub const AGENT_SETTABLE: &[&str] = &[",
+        );
+        let webview = listed(
+            include_str!("../../src/settings/userOnlySettings.ts"),
+            "export const AGENT_SETTABLE: readonly string[] = [",
+        );
+        let here: Vec<String> = AGENT_SETTABLE.iter().map(|key| key.to_string()).collect();
+        assert!(!policy.is_empty());
+        assert_eq!(here, policy, "runtime_call.rs and imperium-policy");
+        assert_eq!(webview, policy, "userOnlySettings.ts and imperium-policy");
+    }
+
+    /// `config.set` goes through the app's connection for every key but the agents', and a key
+    /// nobody listed is the user's.
+    #[test]
+    fn config_set_is_made_for_the_users_settings_only() {
+        for key in [
+            "permissions.mode",
+            "workspaces.root",
+            "models.default",
+            "agents.max_steps",
+            "something.new",
+            "Pets.fidget",
+        ] {
+            assert!(
+                allowed("config.set", &serde_json::json!({"key": key, "value": 1})),
+                "{key}"
+            );
+        }
+        for key in ["pets.fidget", "models.effort", "policy.personality"] {
+            assert!(
+                !allowed("config.set", &serde_json::json!({"key": key, "value": 1})),
+                "{key}"
+            );
+        }
+        assert!(allowed("models.set_config", &serde_json::json!({})));
+        assert!(allowed("workspaces.move", &serde_json::json!({})));
+        for method in [
+            "models.use",
+            "models.add_folder",
+            "models.remove_folder",
+            "models.add_endpoint",
+        ] {
+            assert!(allowed(method, &serde_json::json!({})), "{method}");
+        }
+    }
 
     /// A call is made only when the window is attached to the local daemon: another daemon's
     /// token, or none, is refused before anything is sent.
@@ -325,6 +428,8 @@ mod tests {
             "mcp.install",
             "mcp.test",
             "mcp.login",
+            "agent_files.save",
+            "agent_files.delete",
             "plugins.set_secret",
             "runtime.update_external",
             "models.set_config",
@@ -333,9 +438,12 @@ mod tests {
             "permissions.add_rule",
             "environments.agent_update",
             "session.compare",
+            "session.merge",
             "session.queue",
             "session.review_commit",
             "session.review_pull_request",
+            "files.roots",
+            "files.read",
         ] {
             assert!(allowed(method, &serde_json::json!({})), "{method}");
         }
@@ -348,16 +456,26 @@ mod tests {
             "permissions.mode",
             "isolation.tier",
             "extensions.plugin_dirs",
+            "mcp.servers",
+            "hooks",
+            "web.search",
+            "browser.cookies",
+            "models.local.enabled",
+            "daemon.port",
+            "voice.local.binary",
         ] {
             let params = serde_json::json!({"key": key, "value": null});
             assert!(allowed("config.set", &params), "{key}");
         }
+        // A key an agent may set is not this command's; an unknown key (a lookalike such as
+        // `terminals.x` included) counts as the user's, like the daemon's own rule, and the
+        // daemon then refuses it as unknown.
+        for key in ["terminals.x", "phonebook", "runtimes.x"] {
+            let params = serde_json::json!({"key": key, "value": 1});
+            assert!(allowed("config.set", &params), "{key}");
+        }
         for params in [
-            serde_json::json!({"key": "terminals.x", "value": ["/tmp/x"]}),
             serde_json::json!({"key": "pets.fidget", "value": false}),
-            serde_json::json!({"key": "phonebook", "value": 1}),
-            serde_json::json!({"key": "runtimes.x", "value": 1}),
-            serde_json::json!({"key": "mcp.servers", "value": 1}),
             serde_json::json!(["phone.bind", "0.0.0.0:1"]),
             serde_json::json!({}),
         ] {
@@ -369,6 +487,8 @@ mod tests {
             "models.download",
             "plugins.approve",
             "runtime.check_update",
+            "files.list",
+            "files.locate",
             "",
         ] {
             assert!(!allowed(method, &serde_json::json!({})), "{method}");

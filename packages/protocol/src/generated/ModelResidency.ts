@@ -24,8 +24,9 @@ holder?: string,
  * generating gave way rather than let a call run on the CPU), `critic` (the CPU-lane
  * critic took the GPU while its session waits on it), `aged` (held mid-turn, but loaded at
  * least `min_residency_s` and nothing else fitted), `idle` (`idle_unload_s`), `config`
- * (its settings changed), `grow` (a call needs a larger KV pool), `promote` (it ran on the
- * CPU while the GPU was idle), `request` (`models.unload`), `yield` (a waiting agent gave
+ * (its settings changed), `grow` (a call needs a larger KV pool), `shrink` (its pool stayed
+ * nearly empty), `promote` (it ran on the CPU while the GPU was idle), `request`
+ * (`models.unload`), `yield` (a waiting agent gave
  * its KV cells to another agent on the same model), `stopped` (the session was stopped),
  * `budget` (the free memory measured changed), or `crashed` (its server exited on its own:
  * it was taken out of memory and the next call loads it again, `detail` says how it

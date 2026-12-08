@@ -125,6 +125,7 @@ mod extensions;
 pub(crate) use extensions::plugin_switch;
 mod lifetime;
 mod memory_migration;
+mod merge;
 mod model_awareness;
 mod session_search;
 mod sessions;
@@ -244,6 +245,9 @@ struct Placement {
     project_agent: bool,
     /// Branched from another session (`session.branch`); recorded in the meta file.
     branched_from: Option<imperium_protocol::methods::BranchOrigin>,
+    /// The files of each repository at the branch point, kept for merging the branch back
+    /// (`session.merge`); empty for a session that is not a branch with worktrees of its own.
+    branch_base: Vec<crate::merge::BranchBase>,
     /// The comparison a branch belongs to (`session.compare`).
     comparison_id: Option<String>,
     /// The folders are a read-only mount.
@@ -279,6 +283,11 @@ fn protect_extension_dirs(paths: &Paths, settings: &Settings) {
     // `models.toml` is a full settings layer (hooks, MCP servers, plugin folders), `connectors.json`
     // can replace a catalogue connector's command, and personalities are instructions.
     refuse_writes_under(&paths.app_models_file());
+    // A shell redirect (`echo ... >> <config>/config.toml`) is no file tool: a command line that
+    // names either settings file asks every time. The files, not the folder, which on macOS also
+    // holds the workspaces.
+    imperium_policy::permissions::guard_commands_naming(&paths.user_config_file());
+    imperium_policy::permissions::guard_commands_naming(&paths.app_models_file());
     refuse_writes_under(&paths.config_dir().join("connectors.json"));
     refuse_writes_under(&paths.config_dir().join("personalities"));
     // The daemon's approval records are unsigned: a write would be an approval.
@@ -1524,13 +1533,19 @@ fn environment_text(added: &str) -> String {
     )
 }
 
-/// The bundled default workflow pack: `policy/agent-custom-workflow` in the app's resource
+/// The bundled packs: the default pack and the Imperium adapter pack beside it, if there.
+fn bundled_packs() -> Vec<PathBuf> {
+    bundled_pack()
+        .map(imperium_workflow::pack::bundled_with_adapter)
+        .unwrap_or_default()
+}
+
+/// The bundled default workflow pack: `policy/imperium-doctrine` in the app's resource
 /// folder, beside the daemon (or one level up, as archives lay it out), or in the source tree for
 /// development builds.
 fn bundled_pack() -> Option<PathBuf> {
-    let mut candidates = bundled_dirs("policy/agent-custom-workflow");
-    candidates
-        .push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policy/agent-custom-workflow"));
+    let mut candidates = bundled_dirs("policy/imperium-doctrine");
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policy/imperium-doctrine"));
     candidates
         .into_iter()
         .find(|candidate| candidate.join("AGENTS.md").is_file())
@@ -1663,6 +1678,30 @@ mod tests {
         assert!(paths.config_dir().is_dir() && paths.data_dir().is_dir());
     }
 
+    /// A shell redirect into a settings file is a command, not a file tool's write: the floor asks
+    /// about any command line that names `config.toml` or `models.toml`.
+    #[test]
+    fn a_command_naming_a_settings_file_asks() {
+        use imperium_policy::permissions::{CallKind, Target, safety_floor};
+        let home = tempfile::tempdir().unwrap();
+        let paths = imperium_config::Paths::under(home.path());
+        let _state = state_with(home.path(), "");
+        for file in [paths.user_config_file(), paths.app_models_file()] {
+            let line = format!(
+                "echo '[permissions]' >> \"{}\"",
+                file.display().to_string().replace('\\', "/")
+            );
+            assert!(
+                safety_floor(CallKind::Execute, &Target::Command(line.clone())),
+                "{line}"
+            );
+        }
+        assert!(!safety_floor(
+            CallKind::Execute,
+            &Target::Command("echo x >> notes.toml".into())
+        ));
+    }
+
     #[test]
     fn downloads_follow_the_settings() {
         let home = tempfile::tempdir().unwrap();
@@ -1770,10 +1809,50 @@ mod tests {
 
     #[test]
     fn the_bundled_workflow_pack_is_found_and_loads() {
-        let pack = bundled_pack().expect("the source tree has policy/agent-custom-workflow");
+        let pack = bundled_pack().expect("the source tree has policy/imperium-doctrine");
         let loaded = Pack::load(&pack).unwrap();
         assert!(loaded.roles.contains_key("root") && loaded.roles.contains_key("leaf"));
         assert!(!loaded.candidates.is_empty());
+    }
+
+    #[test]
+    fn a_doctrine_pack_serves_its_skills_through_the_skill_loader_by_role() {
+        let home = tempfile::tempdir().unwrap();
+        let doctrine = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../imperium-workflow/tests/fixtures/policy/doctrine");
+        let state = state_with(home.path(), &listing(&[&doctrine]));
+        let project = tempfile::tempdir().unwrap();
+        let mut notices = Vec::new();
+        let index = state.context(project.path(), &mut notices).unwrap();
+        assert!(notices.is_empty(), "{notices:?}");
+        // A section stub is served as the skill's section, from the pack's skills folder.
+        let section = index
+            .load_as(
+                "leaf",
+                "doctrine:guides/validation.md#shared-hardware-tests",
+            )
+            .unwrap();
+        assert!(section.contains("Lock shared hardware"), "{section}");
+        // The extension loader expands the plugin root; the index turns it into pack references.
+        let whole = index.load_as("leaf", "skill:doctrine:debugging").unwrap();
+        assert!(
+            whole.contains("# Skill: doctrine:debugging")
+                && whole.contains("(doctrine:guides/validation.md)"),
+            "{whole}"
+        );
+        // What is for the root only is refused to a leaf and a profile role, not to the root.
+        for role in ["leaf", "critic"] {
+            assert!(
+                index
+                    .load_as(role, "skill:doctrine:recovery#context-recovery")
+                    .is_err()
+            );
+        }
+        assert!(
+            index
+                .load_as("root", "skill:doctrine:recovery#context-recovery")
+                .is_ok()
+        );
     }
 
     /// The packs `DaemonState::context` layers for a session, as names (a trailing `+` marks a

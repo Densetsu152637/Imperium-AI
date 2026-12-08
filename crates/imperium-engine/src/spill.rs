@@ -81,6 +81,8 @@ const EXEMPT_TOOLS: &[&str] = &[
     "memory_read",
     "memory_remember",
     "memory_edit",
+    // A program's printed output is capped below the spill threshold already (code mode).
+    "run_script",
 ];
 
 /// The folder a session's saved results are kept in, beside its journal.
