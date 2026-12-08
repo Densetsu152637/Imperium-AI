@@ -94,6 +94,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 70
     steps:
+      # The hosted Linux runner's disk fills during the workspace build ("No space left on
+      # device"). Drop preinstalled SDKs this job never uses; Docker and Chrome stay.
+      - if: runner.os == 'Linux'
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup             /usr/share/swift /usr/local/share/powershell /opt/hostedtoolcache/CodeQL
+          df -h /
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

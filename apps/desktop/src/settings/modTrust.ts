@@ -1,8 +1,8 @@
 // Which mods may run in the app's own window instead of a sandboxed frame. The daemon decides
-// whether a mod is `trusted` (the user typed a confirmation at a terminal, for exactly this
-// content; see docs/06-extensibility.md); this is the app's side of that rule. Main-context
-// loading itself is not built yet, so every mod still runs in its sandboxed frame; this is the
-// gate that loading will have to pass.
+// whether a mod is `trusted` (the user confirmed it, with the operating system's own check, for
+// exactly this content; see docs/06-extensibility.md); this is the app's side of that rule. It is
+// the first gate of the loader (mods/mainContext.ts), which then has the daemon check the mod
+// again at load before anything of it runs in the app's window.
 
 export type ModTrust = {
   /** The manifest asks to run in the app's own window. */

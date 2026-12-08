@@ -21,6 +21,7 @@ pub(super) async fn local_user(
     .unwrap_or(false)
 }
 use imperium_protocol::jsonrpc::server_features;
+use imperium_protocol::methods::{ModLoadTrusted, ModLoadTrustedParams};
 
 /// Whether `key` is `terminal` or inside it.
 fn is_terminal_setting(key: &str) -> bool {
@@ -122,6 +123,10 @@ impl Connection {
             }
         } else if c.method == ModInstall::NAME
             && let Err(refused) = require_object(c.params.as_ref(), ModInstall::NAME)
+        {
+            return Some(Err(refused));
+        } else if c.method == ModLoadTrusted::NAME
+            && let Err(refused) = require_object(c.params.as_ref(), ModLoadTrusted::NAME)
         {
             return Some(Err(refused));
         }
@@ -328,6 +333,30 @@ impl Connection {
                             .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))?;
                         done.notes.extend(notes);
                         Ok(done)
+                    }
+                },
+            ),
+            // The desktop app's alone, and never on a server, where no trust is granted: refused
+            // before any caller is looked at, then for every caller that is not the installed
+            // app (an agent's command, a mod's page, a phone, a plain token holder).
+            ModLoadTrusted::NAME => call_later::<ModLoadTrusted, _>(
+                c.params.take(),
+                c.later,
+                |params: ModLoadTrustedParams| {
+                    let state = Arc::clone(&self.state);
+                    let gate = self
+                        .refuse_on_server(server_features::TERMINAL_GRANT)
+                        .and_then(|()| {
+                            self.require_desktop_app_for(
+                                "load a mod into the app's window",
+                                "load a mod into its own window",
+                            )
+                        });
+                    async move {
+                        gate?;
+                        crate::mod_install::load_trusted(&state, params)
+                            .await
+                            .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
                     }
                 },
             ),
