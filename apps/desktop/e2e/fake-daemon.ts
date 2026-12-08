@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 
 import type {
   ApprovalListResult,
+  WorktreesListResult,
   BudgetsResult,
   ModelConfigResult,
   ModelDownloadsResult,
@@ -372,6 +373,7 @@ export class FakeDaemon {
       throw new RpcFailure(INVALID_PARAMS, "no such file");
     });
     this.on("budgets.usage", (): UsageReport => ({ days: [], environments: [], endpoints: [], models: [] }));
+    this.on("worktrees.list", (): WorktreesListResult => ({ worktrees: [] }));
     this.on(
       "session.review",
       (): SessionReviewResult => ({
