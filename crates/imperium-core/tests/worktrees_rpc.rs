@@ -662,7 +662,7 @@ async fn sync_reports_conflicts_and_writes_nothing_then_brings_in_a_clean_change
 
 #[tokio::test]
 async fn every_action_is_the_users_own_and_a_token_holder_gets_forbidden() {
-    let mut world = world("").await;
+    let world = world("").await;
     let repo = world.repo.path().to_path_buf();
     let outside = tempfile::tempdir().unwrap();
     let by_hand = external(&repo, outside.path(), "by-hand");

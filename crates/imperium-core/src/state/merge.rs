@@ -18,10 +18,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use imperium_policy::permissions::{CallKind, Target, safety_floor};
-use imperium_protocol::methods::{MergeRepo, SessionMergeParams, SessionMergeResult};
+use imperium_protocol::methods::{
+    MergeRepo, SessionCheckpoint, SessionMergeParams, SessionMergeResult, SessionWorktree,
+};
 use imperium_protocol::session::{AgentEvent, ROOT_AGENT, SessionEvent, SessionStatus};
 
-use super::{DaemonState, Placement};
+use super::worktree_pane::WriterBranch;
+use super::{DaemonState, Placement, same_path};
 use crate::checkpoints::Files;
 use crate::merge::{self, BranchBase, Checked, Outcome};
 use crate::safe_git;
@@ -36,10 +39,18 @@ const NAMED_FILES: usize = 40;
 static MERGES: AtomicU64 = AtomicU64::new(0);
 
 /// One repository's merge, worked out and not yet written.
-struct Plan {
+pub(super) struct Plan {
     top: PathBuf,
     ours: Files,
     tree: String,
+}
+
+impl Plan {
+    /// The paths where the files the merge was worked out from are not the worktree's HEAD
+    /// ([`merge::differs_from_head`]).
+    pub(super) fn uncommitted(&self) -> Result<Vec<String>, String> {
+        merge::differs_from_head(&self.top, &self.ours)
+    }
 }
 
 impl DaemonState {
@@ -117,9 +128,7 @@ impl DaemonState {
             &source_placement,
             &branch_placement.branch_base,
         );
-        let blocked = repos.iter().any(|repo| {
-            !repo.conflicts.is_empty() || !repo.skipped_secrets.is_empty() || repo.error.is_some()
-        });
+        let blocked = blocks(&repos);
         let changed: usize = repos.iter().map(|repo| repo.changed.len()).sum();
         let mut result = SessionMergeResult {
             merged: false,
@@ -183,8 +192,300 @@ impl DaemonState {
         source_session.report(&report(&title, &files, reply.as_deref()));
         if params.archive_branch {
             result.archived = self.archive(branch).is_ok();
+            if result.archived {
+                let skipped = result
+                    .repos
+                    .iter()
+                    .any(|repo| !repo.skipped_submodules.is_empty());
+                self.clean_merged_worktrees(branch, &branch_placement, &source_placement, skipped);
+            }
         }
         Ok(result)
+    }
+
+    /// With `worktrees.cleanup = "on-merge"`, removes the worktrees of its own that the branch
+    /// `branch` worked in, once it is archived (a running session is never left without its
+    /// folder): everything in them that the merge read was merged into the source's files, and
+    /// the branch stays. Worktrees another session still works in are left alone, and so is one
+    /// that holds work the merge did not carry (commits, a checked-out submodule; with
+    /// `keep_unmerged` or not), and every one when the merge skipped a submodule. A session the
+    /// archive worker is cleaning is left to it; each removal first checks the branch is still
+    /// archived.
+    fn clean_merged_worktrees(
+        &self,
+        branch: &str,
+        branch_placement: &Placement,
+        source_placement: &Placement,
+        skipped_submodules: bool,
+    ) {
+        if self.worktree_settings().worktrees.cleanup != imperium_config::WorktreeCleanup::OnMerge {
+            return;
+        }
+        if skipped_submodules {
+            tracing::info!(
+                session = %branch,
+                "the merge skipped a submodule: the branch's worktrees are kept"
+            );
+            return;
+        }
+        let Some(_claim) = self.claim_cleanup(branch) else {
+            return;
+        };
+        let others = self.worktree_paths_in_use_except(branch);
+        let own: Vec<SessionWorktree> = branch_placement
+            .worktrees
+            .iter()
+            .filter(|tree| {
+                !source_placement
+                    .worktrees
+                    .iter()
+                    .any(|other| other.path == tree.path)
+                    && !others.iter().any(|path| same_path(path, &tree.path))
+            })
+            .cloned()
+            .collect();
+        let mut cleaned = crate::worktrees::Cleaned::default();
+        for tree in &own {
+            // Folders of one worktree (a record per environment folder) go with it once.
+            if cleaned
+                .removed
+                .iter()
+                .any(|root| same_path(root, &tree.path) || Path::new(&tree.path).starts_with(root))
+            {
+                continue;
+            }
+            if !self.still_archived(branch) {
+                return;
+            }
+            let one = crate::worktrees::remove_unless_unmerged(std::slice::from_ref(tree), true);
+            cleaned.removed.extend(one.removed);
+            cleaned.kept.extend(one.kept);
+            cleaned.failed.extend(one.failed);
+        }
+        if !cleaned.kept.is_empty() || !cleaned.failed.is_empty() {
+            tracing::info!(
+                session = %branch,
+                kept = ?cleaned.kept,
+                failed = ?cleaned.failed,
+                "worktrees kept after merging the branch"
+            );
+        }
+        for tree in own.iter().filter(|tree| {
+            cleaned
+                .removed
+                .iter()
+                .any(|root| same_path(root, &tree.path) || Path::new(&tree.path).starts_with(root))
+        }) {
+            self.drop_recorded(branch, &tree.path);
+        }
+    }
+
+    /// `worktrees.merge` of a writer's worktree: its branch's commits applied to the files of
+    /// the delegator session, three ways against the commit the branch started from, the way
+    /// `session.merge` applies a branch: nothing written when any file conflicts, stands in the
+    /// way on disk or is a secret, and, under the delegator's checkpoint lock, every file checked
+    /// again, a checkpoint of the delegator (`session.rewind` undoes it), then the writes, put
+    /// back if one fails. Refused while a turn or a background command runs in the delegator
+    /// and while the writer's worktree has changes its branch lacks (uncommitted files, a
+    /// checked-out submodule).
+    pub(super) fn merge_writer(
+        &self,
+        delegator: &str,
+        writer: &WriterBranch,
+        dry_run: bool,
+    ) -> Result<SessionMergeResult, String> {
+        if self.is_archived(delegator) {
+            return Err("the writer's session is archived; unarchive it first".into());
+        }
+        let session = self.session(delegator).ok_or_else(|| {
+            format!("the writer's session ({delegator}) is not running; resume it first")
+        })?;
+        if self.turn_running(delegator, &session) {
+            return Err(format!(
+                "a turn is running in session {delegator}; wait for it to finish or stop it first"
+            ));
+        }
+        background_idle(delegator, &session)?;
+        let top = safe_git::toplevel(Path::new(&writer.repo))
+            .ok_or_else(|| format!("{} is not a git working tree on this machine", writer.repo))?;
+        // Only the branch's commits are merged: work left uncommitted, or inside a checked-out
+        // submodule, would silently be left out.
+        let root = Path::new(&writer.root);
+        if crate::worktrees::has_populated_submodule(root) {
+            return Err(
+                "the writer's worktree has a checked-out submodule, whose changes merging its \
+                 branch would leave out; merge it by hand with git"
+                    .into(),
+            );
+        }
+        let dirty = merge::uncommitted(root)?;
+        if !dirty.is_empty() {
+            return Err(format!(
+                "the writer's worktree has uncommitted changes ({}), which merging its branch \
+                 would leave out; commit or discard them first",
+                dirty.join(", ")
+            ));
+        }
+        merge::require_git(&top)?;
+        // Refused before a dry run answers too, so a merge that would be refused is not offered.
+        if self.checkpoints_of(delegator).is_none() {
+            return Err(
+                "the writer's session keeps no checkpoints (sessions.checkpoints), so a merge into \
+                 it could not be undone and was not made"
+                    .into(),
+            );
+        }
+        let tip = crate::worktrees::git(
+            &top,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{}^{{commit}}", writer.branch),
+            ],
+        )
+        .map_err(|_| format!("the writer's branch {} is gone", writer.branch))?;
+        let (repo, plan) = self.work_out_one(
+            delegator,
+            &top,
+            top.display().to_string(),
+            &writer.base,
+            &tip,
+        );
+        let mut result = SessionMergeResult {
+            merged: false,
+            nothing_to_merge: None,
+            repos: vec![repo],
+            checkpoint: None,
+            archived: false,
+        };
+        if blocks(&result.repos) {
+            return Ok(result);
+        }
+        let Some(plan) = plan.filter(|_| !result.repos[0].changed.is_empty()) else {
+            result.nothing_to_merge = Some(
+                "the writer's branch changed no file its delegator does not already have".into(),
+            );
+            return Ok(result);
+        };
+        if dry_run {
+            return Ok(result);
+        }
+        let Some(checkpoint) = self.write_merges(
+            delegator,
+            &session,
+            std::slice::from_ref(&plan),
+            &format!("Merge of writer {}", writer.task),
+        )?
+        else {
+            result.nothing_to_merge =
+                Some("the delegator already has every file the writer's branch changed".into());
+            result.repos[0].changed.clear();
+            return Ok(result);
+        };
+        result.checkpoint = Some(checkpoint.number);
+        result.merged = true;
+        let files = &result.repos[0].changed;
+        session.notify(SessionEvent::Notice {
+            message: format!(
+                "Merged writer {} (branch {}): {} files",
+                writer.task,
+                writer.branch,
+                files.len()
+            ),
+        });
+        session.report(&writer_report(&writer.task, &writer.branch, files));
+        Ok(result)
+    }
+
+    /// One repository's merge of the commit `theirs` into the files at `top` now, three ways
+    /// against `base`, worked out in memory as [`Self::work_out_merges`] does for a branch: what
+    /// would change, what conflicts (a file standing in the way on disk included), which secret
+    /// files would change and which submodules were skipped, reported as `named`, and the plan
+    /// to write it when it merged cleanly. `label` names the temporary index.
+    pub(super) fn work_out_one(
+        &self,
+        label: &str,
+        top: &Path,
+        named: String,
+        base: &str,
+        theirs: &str,
+    ) -> (MergeRepo, Option<Plan>) {
+        let nonce = MERGES.fetch_add(1, Ordering::Relaxed);
+        let index = self.paths.data_dir().join("sessions").join(format!(
+            "{label}.merge-index-{}-{nonce}.tmp",
+            std::process::id()
+        ));
+        let mut repo = MergeRepo {
+            repo: named,
+            changed: Vec::new(),
+            conflicts: Vec::new(),
+            skipped_secrets: Vec::new(),
+            skipped_submodules: Vec::new(),
+            error: None,
+        };
+        let worked = merge::snapshot(top, &index).and_then(|ours| {
+            merge::three_way(top, base, &ours.commit, theirs).map(|outcome| (ours, outcome))
+        });
+        let _ = std::fs::remove_file(&index);
+        let mut plan = None;
+        match worked {
+            Ok((_, Outcome::Conflicts(files))) => repo.conflicts = files,
+            Ok((
+                ours,
+                Outcome::Clean {
+                    tree,
+                    changed,
+                    submodules,
+                },
+            )) => {
+                repo.skipped_submodules = submodules;
+                match merge::steps(top, &ours.files, &tree) {
+                    Ok(steps) => repo.conflicts = steps.in_the_way,
+                    Err(error) => repo.error = Some(error),
+                }
+                let (secrets, plain): (Vec<String>, Vec<String>) =
+                    changed.into_iter().partition(|path| is_secret(path));
+                repo.skipped_secrets = secrets;
+                repo.changed = plain;
+                plan = Some(Plan {
+                    top: top.to_path_buf(),
+                    ours: ours.files,
+                    tree,
+                });
+            }
+            Err(error) => repo.error = Some(error),
+        }
+        (repo, plan)
+    }
+
+    /// Writes worked-out merges into the files of the running session `id` as `session.merge`
+    /// writes a branch's: under its checkpoint lock (no turn starts meanwhile), with no command
+    /// of its agent running in the background, every repository checked against the disk, then
+    /// a `merge` checkpoint titled `prompt`, then the writes, put back if one fails. `None` when
+    /// the disk already has every change. Refused when the session keeps no checkpoints.
+    pub(super) fn write_merges(
+        &self,
+        id: &str,
+        session: &imperium_engine::Session,
+        plans: &[Plan],
+        prompt: &str,
+    ) -> Result<Option<SessionCheckpoint>, String> {
+        let checkpoints = self.checkpoints_of(id).ok_or(
+            "the session keeps no checkpoints (sessions.checkpoints), so the change could not be \
+             undone and was not made",
+        )?;
+        let tops: Vec<PathBuf> = plans.iter().map(|plan| plan.top.clone()).collect();
+        let done = checkpoints.merge_files(
+            &tops,
+            prompt,
+            || {
+                background_idle(id, session)?;
+                check_all(plans)
+            },
+            |checked| write_all(&checked),
+        )?;
+        Ok(done.map(|(checkpoint, ())| checkpoint))
     }
 
     /// The session a branch was branched from, if it is a branch (`session.merge` holds both to
@@ -197,7 +498,7 @@ impl DaemonState {
 
     /// Whether a turn runs in the session: by its checkpoints when it keeps them, else by its
     /// status.
-    fn turn_running(&self, id: &str, session: &imperium_engine::Session) -> bool {
+    pub(super) fn turn_running(&self, id: &str, session: &imperium_engine::Session) -> bool {
         match self.checkpoints_of(id) {
             Some(checkpoints) => checkpoints.turn_running(),
             None => matches!(session.status().0, SessionStatus::Working),
@@ -304,7 +605,10 @@ impl DaemonState {
 
 /// Refuses while a command the source's agent started in the background still runs: it could
 /// write the files the merge writes.
-fn background_idle(source: &str, session: &imperium_engine::Session) -> Result<(), String> {
+pub(super) fn background_idle(
+    source: &str,
+    session: &imperium_engine::Session,
+) -> Result<(), String> {
     match session.workspace().processes().running() {
         0 => Ok(()),
         running => {
@@ -320,6 +624,14 @@ fn background_idle(source: &str, session: &imperium_engine::Session) -> Result<(
             ))
         }
     }
+}
+
+/// Whether any repository's merge keeps the whole merge from being written: a conflict (or a
+/// file in the way), a secret file that would change, or an error.
+pub(super) fn blocks(repos: &[MergeRepo]) -> bool {
+    repos.iter().any(|repo| {
+        !repo.conflicts.is_empty() || !repo.skipped_secrets.is_empty() || repo.error.is_some()
+    })
 }
 
 /// Checks every repository's merge against the disk before any is written, so the merge is all
@@ -418,7 +730,7 @@ fn merge_one(
 }
 
 /// Whether the safety floor guards writing this repository file (`.env`, keys, a path in `.git`).
-fn is_secret(path: &str) -> bool {
+pub(super) fn is_secret(path: &str) -> bool {
     safety_floor(
         CallKind::Edit,
         &Target::Path {
@@ -457,6 +769,24 @@ fn clip(text: &str, limit: usize) -> String {
         cut.push_str("...");
     }
     cut
+}
+
+/// What a delegator's agent is told after the user merged a writer's branch into its files.
+fn writer_report(task: &str, branch: &str, files: &[String]) -> String {
+    let mut text = format!(
+        "The user merged writer {task}'s branch {branch} into your files: {} file{} changed on \
+         disk.",
+        files.len(),
+        if files.len() == 1 { "" } else { "s" }
+    );
+    for file in files.iter().take(NAMED_FILES) {
+        text.push_str(&format!("\n- {file}"));
+    }
+    if files.len() > NAMED_FILES {
+        text.push_str(&format!("\n- and {} more", files.len() - NAMED_FILES));
+    }
+    text.push_str("\nRead a file again before you edit it.");
+    text
 }
 
 /// What the source's agent is told: the branch, the files, the branch's last reply.

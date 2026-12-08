@@ -37,6 +37,8 @@
 //! - the model choices that write `models.default` or `models.folders`: `models.use`,
 //!   `models.add_folder`, `models.remove_folder`, and `models.add_endpoint` (an endpoint's URL and
 //!   key, and maybe the default);
+//! - the Worktrees panel's calls, which list and write the user's own files (`worktrees.list`,
+//!   `worktrees.remove`, `worktrees.merge`, `worktrees.sync`);
 //! - `config.set` of every setting that is not one an agent may set ([`AGENT_SETTABLE`]): the
 //!   phone, API, terminal and runtime settings, the ones that widen what agents may do, where
 //!   files are kept, which model runs, and any setting added later, and of no other key.
@@ -51,7 +53,7 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, local_endpoint, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 50] = [
+const METHODS: [&str; 54] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
@@ -102,6 +104,10 @@ const METHODS: [&str; 50] = [
     "models.add_folder",
     "models.remove_folder",
     "models.add_endpoint",
+    "worktrees.list",
+    "worktrees.remove",
+    "worktrees.merge",
+    "worktrees.sync",
 ];
 /// How long the daemon may take to answer (it starts the work and answers at once).
 const LIMIT: Duration = Duration::from_secs(60);
@@ -444,6 +450,10 @@ mod tests {
             "session.review_pull_request",
             "files.roots",
             "files.read",
+            "worktrees.list",
+            "worktrees.remove",
+            "worktrees.merge",
+            "worktrees.sync",
         ] {
             assert!(allowed(method, &serde_json::json!({})), "{method}");
         }

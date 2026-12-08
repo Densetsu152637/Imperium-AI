@@ -1682,7 +1682,22 @@ side-by-side view. A branch with a worktree of its own also has *Merge into sour
 note: the merge dialog (`session.merge`, [14](14-projects-and-automation.md#branching-and-comparison))
 first shows the daemon's dry run (files that change, conflicts, secret files that stop it), and
 *Merge* (with *Archive the branch after merging*) writes it; the wording and when *Merge* is
-offered are in `apps/desktop/src/sessions/merge.ts` (tested in `test/merge.test.ts`). The column state, standouts and form rules are in
+offered are in `apps/desktop/src/sessions/merge.ts` (tested in `test/merge.test.ts`).
+
+The **Worktrees** panel (`worktrees`, `apps/desktop/src/panels/WorktreesPanel.tsx`; its logic is in
+`src/worktrees/model.ts`, tested in `test/worktrees.test.ts`) lists the git worktrees of the
+repositories the environments use (`worktrees.list`, [14](14-projects-and-automation.md#worktrees)),
+grouped by repository with the main checkout first and filtered to the selected environment: branch,
+who made it (a session, a writer, or nothing Imperium recorded), how far ahead of and behind its base
+line, *Uncommitted* or *Clean*, and its size (*at least* when the walk stopped at its limit). *Open*
+starts a session on the folder; *Sync…* is offered when behind (not for a writer's worktree, whose
+branch is merged instead; the daemon refuses a worktree with uncommitted changes, and a sync
+writes uncommitted files, so the row stays behind until the user commits); *Merge…* when the worktree holds work
+(and never for the main checkout or one Imperium did not make), with the merge dialog's dry run first;
+*Remove…* asks first and, for a worktree that holds work, says what is lost and offers *Remove
+anyway*. The calls are the user's own, so the panel makes them on the app's own connection.
+Archiving a session under `worktrees.cleanup = "on-archive"` removes its worktrees in the background;
+those kept because they hold work stay in the list. The column state, standouts and form rules are in
 `apps/desktop/src/sessions/branches.ts` (tested in `test/branches.test.ts`).
 
 ### Pull-request card (implemented)
