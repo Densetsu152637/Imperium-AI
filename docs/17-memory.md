@@ -227,6 +227,42 @@ never approve one that fails. **Subagents cannot edit or forget**, as they canno
 change through its report). Both are also offered by the MCP bridge with `--allow-write`, and
 `memory_edit` reports a `memory_saved` event, and `memory_forget` a notice ("Forgot ... memory ...").
 
+## Lessons from subagents (implemented)
+
+A subagent that ends its report with a [structured result](03-agent-engine.md#structured-subagent-results-implemented) may list
+`lessons` in it: a `trigger` (the situation), the `lesson`, and optional `evidence`. When the
+task finishes, each one is **proposed** as a `lesson` memory. Nothing is saved without the
+user's approval.
+
+- **Where it goes.** The environment's `Memory.md` when the session is in an environment, else
+  global memory. The entry is named `lesson-<slug of the trigger>-<hash>`, its description is the
+  trigger, and its body is the lesson, then `Evidence: ...` when there is evidence. At most five
+  lessons of a result are considered.
+- **Approval.** The user is asked once per lesson, with the whole entry shown (the prompt says a
+  model wrote it and it is saved as data), under the tool name `memory_lesson`. The ask happens
+  **whatever the scope's write policy**, `auto` included, because the text came from a model;
+  an allowance given for the session, or a tool an unattended session was started with, does
+  not cover it. A decline saves nothing. When the scope's policy is `off`, or the session is in
+  plan mode, nothing is proposed. An approved lesson reports `memory_saved`.
+- **No duplicates.** Lessons are matched by trigger, ignoring case, spacing and closing
+  punctuation. A trigger is not proposed when a `lesson` entry with it already exists (global
+  or in `Memory.md`), when it was already proposed in this session (pending, approved or
+  declined, so a declined lesson is not asked again), or when it repeats within one result.
+- **Untrusted text.** The lesson is model output, possibly derived from content the subagent
+  read. It is cut to length (trigger 200, lesson 1,200, evidence 300 characters) and flattened to
+  one line each, so it cannot open a heading, a code fence or a block of its own in `Memory.md`;
+  text that looks like a secret is dropped before the user is asked, as are entries that
+  would be refused (a full `Memory.md`). Once saved it is an ordinary entry: read back as data
+  in the index, in `Memory.md`'s data block and in recall, and it cannot grant permissions or
+  override instructions. No path turns a lesson into instructions without the user's approval.
+- **When it is asked.** After the task's result is delivered: `task_finished` is sent and the
+  report returns to the delegator first, and the proposals are raised from a task of their own,
+  so the report never waits for the user. The triggers are recorded when the proposals are
+  raised, so two results with the same trigger ask once. The task holds the session only
+  weakly: if the session ends while a proposal is pending, it counts as declined and nothing is
+  saved; stopping the session declines the pending proposal and the ones after it. At most 20
+  lessons are proposed in a session.
+
 ## How agents use memory
 
 1. **Always in context (small):** the index lines of the global entries, within a token budget
@@ -244,7 +280,8 @@ change through its report). Both are also offered by the MCP bridge with `--allo
    events), so the user can see why an agent behaved as it did.
 
 Subagents can search and read memory in their parent's scopes; they propose new memories
-through their parent rather than writing directly. `memory_search` says to check memory before
+through their parent rather than writing directly (a lesson in a subagent's structured result
+is proposed to the user, [see above](#lessons-from-subagents-implemented)). `memory_search` says to check memory before
 re-deriving a fact it may already hold, and the root's instructions tell it to correct a memory
 with `memory_edit` or retire it with `memory_forget` instead of saving a near-copy.
 

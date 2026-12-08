@@ -20,6 +20,7 @@ fn yes() -> bool {
     true
 }
 
+mod agent_files;
 mod api;
 mod attachments;
 mod branching;
@@ -46,6 +47,7 @@ mod sessions;
 mod system;
 mod terminal;
 
+pub use agent_files::*;
 pub use api::*;
 pub use attachments::*;
 pub use branching::*;

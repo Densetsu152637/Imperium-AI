@@ -15,6 +15,7 @@ pub use budgets::{CallGate, CallUsage};
 mod checkpoints;
 mod cloud;
 pub use cloud::{Cloud, OpenUrl, Redacting, SystemBrowser};
+mod agent_files;
 pub mod code_mode;
 mod config;
 mod config_changes;
