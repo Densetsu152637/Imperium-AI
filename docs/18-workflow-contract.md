@@ -79,7 +79,7 @@ my-workflow/
 
 ```toml
 iwc = "1.0"
-name = "agent-custom-workflow"
+name = "imperium-doctrine"
 version = "git:e3c00fa"
 entry = "AGENTS.md"
 
@@ -174,7 +174,7 @@ workflow, so it does not depend on the agent's own model.
 ```jsonc
 {
   "manifest_id": "m-7f3a",
-  "workflow": "agent-custom-workflow@git:e3c00fa",
+  "workflow": "imperium-doctrine@git:e3c00fa",
   "role": "leaf",
   "items": [
     { "ref": "AGENTS.md", "reason": "entry index", "required": true, "tokens": 1900 },
@@ -297,7 +297,7 @@ way.
 
 ```toml
 [workflow]
-packs = ["builtin:agent-custom-workflow", "git:https://github.com/me/my-workflow"]
+packs = ["builtin:imperium-doctrine", "git:https://github.com/me/my-workflow"]
 mode = "tool"                         # tool | inline | auto (inline for models without tool calling)
 enforce = "required-before-action"    # required-before-action | warn | off
 embedding_model = "embed-local"       # model table id; empty means full-text only

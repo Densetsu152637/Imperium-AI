@@ -35,7 +35,8 @@ pub enum Action {
     SaveSlot { model: String, holder: String },
     /// Bring an agent's saved slot back (loading its model first if needed).
     RestoreSlot { model: String, holder: String },
-    /// Restart a model with a KV pool of `tokens`, its agents' slots saved and restored.
+    /// Restart a model with a KV pool of `tokens` (larger or smaller than it has), its agents'
+    /// slots saved and restored.
     ResizePool { model: String, tokens: u32 },
     /// Plan against this much memory from now on.
     SetBudget { vram_bytes: u64, ram_bytes: u64 },
@@ -103,6 +104,8 @@ pub enum Reason {
     Config,
     /// A call needs a larger KV pool.
     Grow,
+    /// The KV pool stayed nearly empty for a while: it restarts smaller ([`crate::elastic`]).
+    Shrink,
     /// It ran (partly) on the CPU while the GPU was idle: it restarts to be placed on the GPU.
     Promote,
     /// `models.unload`.
@@ -150,6 +153,7 @@ impl Reason {
             Reason::Idle => "idle",
             Reason::Config => "config",
             Reason::Grow => "grow",
+            Reason::Shrink => "shrink",
             Reason::Promote => "promote",
             Reason::Request => "request",
             Reason::Yield => "yield",

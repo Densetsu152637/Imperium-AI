@@ -520,6 +520,8 @@ mod tests {
             context: 4096,
             pool_tokens: 8192,
             pool_reserved_tokens: in_use * 1024,
+            pool_elastic: true,
+            squeezed: false,
             gpu_layers: 20,
             all_layers_on_gpu: false,
             vram_bytes: 5 * GIB,

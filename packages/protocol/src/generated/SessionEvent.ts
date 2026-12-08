@@ -170,7 +170,13 @@ tools?: Array<string>, } | { "type": "tools_loaded", names: Array<string>, via: 
 /**
  * Why it waits; older journals have no cause and mean a usage limit.
  */
-cause: PauseCause, } | { "type": "local_model_waiting", agent_id: string, model: string, reason: LocalWaitReason, } | { "type": "resumed", } | { "type": "work_stopped", } | { "type": "work_resumed", } | { "type": "status_changed", status: SessionStatus, detail: string | null, } | { "type": "media_created", path: string, kind: "image" | "speech", prompt: string, } | { "type": "context_compacted", 
+cause: PauseCause, } | { "type": "local_model_waiting", agent_id: string, model: string, reason: LocalWaitReason, 
+/**
+ * For `slot`: how many of the model's slots calls hold now, so a client can say
+ * "waiting for a context slot: 3 in use". Sent again when the count changes while the
+ * call still waits. Absent for any other reason, and from an older daemon.
+ */
+slots_in_use?: number, } | { "type": "resumed", } | { "type": "work_stopped", } | { "type": "work_resumed", } | { "type": "status_changed", status: SessionStatus, detail: string | null, } | { "type": "media_created", path: string, kind: "image" | "speech", prompt: string, } | { "type": "context_compacted", 
 /**
  * The model whose window the conversation was fitted to.
  */

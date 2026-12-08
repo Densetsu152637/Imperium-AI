@@ -66,6 +66,12 @@ pub(crate) async fn with_scope<F: std::future::Future>(scope: CapScope, future: 
     SCOPE.scope(scope, future).await
 }
 
+/// [`with_scope`] for code that does not wait: runs `work` with `scope` as the cap scope of the
+/// runtime clients it starts (a background command's client is started this way).
+pub(crate) fn with_scope_sync<R>(scope: CapScope, work: impl FnOnce() -> R) -> R {
+    SCOPE.sync_scope(scope, work)
+}
+
 /// The scope [`with_scope`] set, or none.
 pub(crate) fn current_scope() -> CapScope {
     SCOPE.try_with(Clone::clone).unwrap_or_default()

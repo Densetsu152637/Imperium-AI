@@ -1,0 +1,47 @@
+name: Skill corpus (network)
+
+# Runs the skill loader over a fresh checkout of the public skills repository, whose licences
+# differ per skill and so are not copied into this repository (docs/06-extensibility.md, "Skill
+# front matter and bundled files"). It needs the network, so it does not gate merges. It runs
+# weekly, by hand, and on a pull request from this repository that changes the loader or its tests.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 5 * * 1"
+  pull_request:
+    paths:
+      - ".github/workflows/skill-corpus.yml"
+      - "crates/imperium-extensions/src/skills.rs"
+      - "crates/imperium-extensions/src/agents.rs"
+      - "crates/imperium-extensions/tests/skill_conformance.rs"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  skill-corpus-network:
+    name: public skills
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - run: bash scripts/ci/install-linux-deps.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Fetch the public skills
+        shell: bash
+        run: git clone --depth 1 https://github.com/anthropics/skills "$RUNNER_TEMP/public-skills"
+      - name: Run the loader over them
+        shell: bash
+        env:
+          IMPERIUM_SKILL_CORPUS_DIR: ${{ runner.temp }}/public-skills
+        run: cargo test -p imperium-extensions --test skill_conformance -- --ignored conformance_network_corpus --nocapture

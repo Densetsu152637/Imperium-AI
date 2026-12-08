@@ -1045,22 +1045,25 @@ impl Agent {
             },
         );
         tokio::pin!(acquire);
-        // Says why the call waits, each time the reason changes, so clients can show it.
-        let mut told = None;
+        // Says why the call waits, each time the reason changes (or, for a slot, how many are
+        // in use), so clients can show it.
+        let mut told: (Option<imperium_api::LocalWait>, Option<u32>) = (None, None);
         let lease = loop {
             tokio::select! {
                 lease = &mut acquire => break lease,
                 () = tokio::time::sleep(WAIT_REASON_POLL) => {
                     let reason = local.wait_reason(holder);
-                    if reason != told {
+                    let in_use = slot_wait_in_use(reason, local.slots_in_use(&model.model));
+                    if (reason, in_use) != told {
                         if let Some(reason) = reason {
                             self.emit(SessionEvent::LocalModelWaiting {
                                 agent_id: self.id.clone(),
                                 model: model.model.clone(),
                                 reason: wait_reason(reason),
+                                slots_in_use: in_use,
                             });
                         }
-                        told = reason;
+                        told = (reason, in_use);
                     }
                 }
             }
@@ -1359,6 +1362,14 @@ impl Agent {
         }
         harness::parse_dereference(&completion.text, text).unwrap_or_default()
     }
+}
+
+/// The slots in use a wait for a slot reports: only that wait has a count.
+pub(super) fn slot_wait_in_use(
+    reason: Option<imperium_api::LocalWait>,
+    in_use: Option<u32>,
+) -> Option<u32> {
+    in_use.filter(|_| reason == Some(imperium_api::LocalWait::Slot))
 }
 
 /// A local runtime's wait reason as the protocol says it.
