@@ -28,9 +28,10 @@ for package in imperium-core imperium-cli imperium-desktop; do
     echo "$package enables imperium-github's test-host feature in a normal build." >&2
     exit 1
   fi
-  # Nor may code mode's test hooks (forcing a confinement stage to fail).
-  if grep -E 'imperium-script(-worker)? feature "test-support"' <<<"$tree"; then
-    echo "$package enables a code-mode test-support feature in a normal build." >&2
+  # Nor may code mode's test hooks (forcing a confinement stage to fail), nor the confinement
+  # probe's (imperium-tools' test-support, which pulls in the landlock crate).
+  if grep -E 'imperium-(script(-worker)?|tools) feature "test-support"' <<<"$tree"; then
+    echo "$package enables a test-support feature in a normal build." >&2
     exit 1
   fi
   # Nor the browser proxy's test switch that opens loopback on every port.
