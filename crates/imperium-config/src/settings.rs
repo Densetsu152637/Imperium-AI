@@ -1896,10 +1896,10 @@ pub struct ActionSettings {
 pub struct WorkflowSettings {
     /// Off turns off workflow packs and project instruction files entirely.
     pub enabled: bool,
-    /// Workflow folders, such as a clone of Agent-Custom-Workflow.
+    /// Workflow folders, such as a clone of Imperium Doctrine.
     pub packs: Vec<PathBuf>,
     pub enforce: Enforce,
-    /// With no `packs`, use the bundled Agent-Custom-Workflow snapshot.
+    /// With no `packs`, use the bundled Imperium Doctrine snapshot.
     pub default_pack: bool,
 }
 

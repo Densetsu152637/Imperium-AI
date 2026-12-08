@@ -496,6 +496,12 @@ impl Invocation {
                 replace_all,
             } => files::edit_file(workspace, path, old_string, new_string, *replace_all).await,
             Invocation::ListDir { path, offset } => files::list_dir(workspace, path, *offset).await,
+            Invocation::Glob { pattern, scope } if workspace.runtime().is_some() => {
+                search::glob_remote(workspace, pattern, scope).await
+            }
+            Invocation::Grep { query, scope } if workspace.runtime().is_some() => {
+                search::grep_remote(workspace, query, scope).await
+            }
             Invocation::Glob { pattern, scope } => {
                 let (workspace, pattern, scope) =
                     (workspace.clone(), pattern.clone(), scope.clone());
@@ -510,7 +516,14 @@ impl Invocation {
                 background: true,
                 ..
             } => {
-                let id = workspace.processes().start(workspace, command)?;
+                let id = if workspace.runtime().is_some() {
+                    workspace
+                        .processes()
+                        .start_remote(workspace, command)
+                        .await?
+                } else {
+                    workspace.processes().start(workspace, command)?
+                };
                 Ok(format!(
                     "started {id} in the background. Read its output with command_output \
                      {{\"id\": \"{id}\"}} and stop it with command_stop; it is stopped with the \

@@ -20,6 +20,7 @@ Commands:
   server      The server package: facts about this machine's server daemon
   daemon      The daemon itself
   limits      Resource caps on every process Imperium starts
+  sandbox     The throwaway sandbox: run one command in a disposable copy of a folder
   env         Environments: named sets of folders sessions work in
   workspaces  Environments' working folders: each one's `Memory.md` and its sessions' scratch folders
   project     Project agents
@@ -2214,6 +2215,130 @@ Print this message or the help of the given subcommand(s)
 
 Usage: imperium limits help help
 
+===== imperium sandbox =====
+The throwaway sandbox: run one command in a disposable copy of a folder
+
+Usage: imperium sandbox [OPTIONS] <COMMAND>
+
+Commands:
+  exec    Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright
+  status  Which sandbox backend this machine has, and why not when it has none
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium sandbox exec =====
+Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright
+
+Usage: imperium sandbox exec [OPTIONS] -- <COMMAND>...
+
+Arguments:
+  <COMMAND>...
+          The program and its arguments (no shell unless you write one)
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+      --workspace <WORKSPACE>
+          The folder to copy into the sandbox (default: the current folder). The current folder must be inside it
+
+      --network <NETWORK>
+          Share the host's network whole (off by default). With it on, the host's abstract Unix sockets (an X11 display's, a D-Bus bus's) become reachable too, since they belong to the network namespace rather than to a file
+          
+          [default: off]
+          [possible values: off, on]
+
+      --read <READ>
+          A read-only grant for a tool chain (repeatable). Floored paths are refused
+
+      --env <ENV>
+          Pass one environment variable through (repeatable). Secret-shaped names are refused
+
+      --exclude <EXCLUDE>
+          Leave matching paths out of the copy (repeatable)
+
+      --include-secret <INCLUDE_SECRET>
+          Copy one file the secret patterns would leave out (repeatable; no globs)
+
+      --max-copy-mb <MAX_COPY_MB>
+          Refuse a larger workspace, in MiB
+          
+          [default: 2048]
+
+      --disk-mb <DISK_MB>
+          How far the run folder may grow past its size after the copy, in MiB. One file is held to it as it is written (`RLIMIT_FSIZE`); the folder's total is read every two seconds, counting at least 4 KiB for each file and folder, so a command can pass it by what it writes in between. A folder in the run the command made unreadable stops it as past the cap
+          
+          [default: 4096]
+
+      --memory-mb <MEMORY_MB>
+          Narrow the memory cap, in MiB (never raised past the user's `limits.commands`)
+
+      --processes <PROCESSES>
+          Narrow the process cap (never raised past the user's `limits.commands`)
+
+      --timeout-s <TIMEOUT_S>
+          The command's time limit, in seconds
+          
+          [default: 600]
+
+      --backend <BACKEND>
+          Which backend to use (only `bwrap` exists so far)
+          
+          [default: auto]
+          [possible values: auto, bwrap]
+
+      --apply
+          After the command, write the copy's changes back onto the workspace
+
+  -h, --help
+          Print help
+
+===== imperium sandbox status =====
+Which sandbox backend this machine has, and why not when it has none
+
+Usage: imperium sandbox status [OPTIONS]
+
+Options:
+      --json
+          Print JSON
+
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium sandbox help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium sandbox help [COMMAND]
+
+Commands:
+  exec    Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright
+  status  Which sandbox backend this machine has, and why not when it has none
+  help    Print this message or the help of the given subcommand(s)
+
+===== imperium sandbox help exec =====
+Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright
+
+Usage: imperium sandbox help exec
+
+===== imperium sandbox help status =====
+Which sandbox backend this machine has, and why not when it has none
+
+Usage: imperium sandbox help status
+
+===== imperium sandbox help help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium sandbox help help
+
 ===== imperium env =====
 Environments: named sets of folders sessions work in
 
@@ -4225,6 +4350,7 @@ Commands:
   server      The server package: facts about this machine's server daemon
   daemon      The daemon itself
   limits      Resource caps on every process Imperium starts
+  sandbox     The throwaway sandbox: run one command in a disposable copy of a folder
   env         Environments: named sets of folders sessions work in
   workspaces  Environments' working folders: each one's `Memory.md` and its sessions' scratch folders
   project     Project agents
@@ -4764,6 +4890,25 @@ Commands:
 How the caps are enforced here (`cgroup`, `rlimit + poll`, `job` or `poll`), the caps in force, and any cap that was raised since the last start
 
 Usage: imperium help limits status
+
+===== imperium help sandbox =====
+The throwaway sandbox: run one command in a disposable copy of a folder
+
+Usage: imperium help sandbox [COMMAND]
+
+Commands:
+  exec    Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright
+  status  Which sandbox backend this machine has, and why not when it has none
+
+===== imperium help sandbox exec =====
+Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright
+
+Usage: imperium help sandbox exec
+
+===== imperium help sandbox status =====
+Which sandbox backend this machine has, and why not when it has none
+
+Usage: imperium help sandbox status
 
 ===== imperium help env =====
 Environments: named sets of folders sessions work in
