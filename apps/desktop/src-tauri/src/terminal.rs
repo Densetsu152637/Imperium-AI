@@ -1949,8 +1949,8 @@ mod tests {
         mock_builder()
             .manage(Guard::from_names([]))
             .manage(relay_every(daemon, MODS_EVERY))
-            .register_uri_scheme_protocol(crate::mod_frames::SCHEME, |_context, request| {
-                crate::mod_frames::serve(request)
+            .register_uri_scheme_protocol(crate::mod_frames::SCHEME, |context, request| {
+                crate::mod_frames::serve(context.app_handle(), request)
             })
             .invoke_handler(tauri::generate_handler![
                 terminal_open,

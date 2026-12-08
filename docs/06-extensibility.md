@@ -999,8 +999,36 @@ until turned off, as installed mods are. That section also lists each mod's vers
 permissions, panels, and load problems. A panel's `slot` picks the column it docks in:
 `sidebar.left` or `sidebar.right` (the default).
 An example lives in
-`examples/mods/tokens-per-dollar/`. Other contribution points and trusted main-context mods are
-later work.
+`examples/mods/tokens-per-dollar/`. Commands are the second contribution point
+([below](#palette-commands-implemented)); trusted mods can run in the app's own window
+([trusted main-context mods](#trusted-main-context-mods-implemented)). The other contribution
+points listed at the end of this section are later work.
+
+### Palette commands (implemented)
+
+Of the contribution points below, commands are the one built besides panels: the smallest that
+is useful to every mod, sandboxed or not, needs no new permission, and widens nothing a frame
+can reach. Status-bar items, settings pages, themes and layout presets each need a host surface
+or a policy of their own first, and are later work.
+
+- **Declared in `mod.json`.** `contributes.commands` is a list of `{ "id", "title" }`: at most 32,
+  each `id` 1 to 64 letters, digits, `.`, `_` or `-` and unique in the mod, each `title` one
+  line of 1 to 80 characters. The daemon checks them when it lists the mod (`mods.list` reports
+  them as `commands`; a bad one is a load problem, and the mod is not listed) and `mods.inspect`
+  shows them before an install (`imperium mods install` prints them, as does the desktop's
+  install dialog).
+- **Offered while the mod runs.** The palette lists each command as `mod:<mod>:<id>` under
+  Actions, titled `Mod <mod name>: <title>` with the mod's id beside it (a title is the mod's
+  free text, and no built-in command's title starts with "Mod" and a space, so a mod cannot pose as one).
+  The name is cleaned for display, not refused at load (that would stop existing mods): control
+  characters, newlines and bidirectional controls become spaces, and it is cut to 80 characters
+  (`modDisplayName` in `apps/desktop/src/mods/modCommands.ts`). Offered while the mod is on and something of it is running:
+  one of its panels' frames, or the mod itself in the app's window. A command a mod declares
+  but whose panels are all closed is not offered.
+- **Run where the mod runs.** `ctx.commands.onRun(id, handler)` registers the handler (no
+  permission). For a sandboxed mod the app posts the request to the mod's frames and the
+  handler runs there, in each of its open panels (each frame is its own activation); a trusted
+  mod in the app's window runs it directly. Picking a command passes no data in either case.
 
 ### WebAssembly pet behaviours (implemented)
 
@@ -1122,6 +1150,12 @@ is the user's approval:
    (with its own `--yes`) would approve its own code, so the person decides each time
    ([05](05-tools-and-isolation.md#permissions)). Paired phones cannot call `mods.*`.
 
+The desktop app's install dialog (Settings → Mods → **Install a mod…**,
+[07](07-desktop-ui.md#installing-a-mod-implemented)) is the same flow: it inspects the source,
+shows the id, the source and commit, the staged hash and what the mod requests (permissions,
+panels, commands, the app's window), and installs exactly that content through the app's own
+connection on the local socket, which counts as an approval given at a prompt.
+
 A mod's permissions only decide which data its frame may ask the desktop app for (above). They
 are not agent tool permissions: a mod cannot call tools, widen a permission profile, or lower
 the safety floor, and the user's approval at install does not change either. A mod installed this
@@ -1199,7 +1233,7 @@ model, the transcript and the tool's finish event carry. The rules:
 - A hook that answers nothing, fails or times out leaves the result as it was. A `tool.after`
   hook cannot block: the call has run.
 
-### Trusted main-context mods (trust implemented, loader not built)
+### Trusted main-context mods (implemented)
 
 A mod may ask, in its `mod.json`, to run in the app's own window instead of a sandboxed frame
 (`"main_context": true`), for speed or to extend the app itself. That is the one thing a
@@ -1209,7 +1243,9 @@ sandbox exists to stop, so the manifest alone never grants it:
   the warning below, naming the content hash, and checks that it is running at a terminal and
   that the user **types** `trust <id>`; `--yes`, a missing terminal, or any other answer
   installs the mod in its sandbox. It is separate from the permission prompt and no flag
-  answers it.
+  answers it. The desktop's install dialog ([07](07-desktop-ui.md#installing-a-mod-implemented))
+  grants it the same way: **Trust and install** after the same warning. Either way the
+  daemon then raises the operating system's own confirmation ([below](#who-may-grant-trust-and-approval-implemented)).
 - **What enforces that.** The terminal check and the typed answer are made by the CLI, which
   tells the daemon (`mods.install` with `trusted`). The daemon does not take its word: it grants
   trust only to a caller [it can tell is the user's own process](#who-may-grant-trust-and-approval-implemented).
@@ -1228,25 +1264,52 @@ sandbox exists to stop, so the manifest alone never grants it:
   `mods.list` reports `main_context` (what the manifest asks) and `trusted`
   (what the user confirmed for these files, checked intact). A mod whose update newly asks for
   `main_context` is installed sandboxed: trusting it takes a fresh install.
-- It is revocable: turning the mod off in Settings → Mods stops it, and installing it afresh
-  without confirming returns it to the sandbox. The app's gate is `mayRunInMainContext`
+- It is revocable: turning the mod off in Settings → Mods stops it (its panels, its commands and
+  what it subscribed to through its context; a timer it started itself runs until the window
+  reloads, since code in the window cannot be unloaded), and installing it again without
+  confirming (afresh, or as an update of the same content) returns it to the sandbox. That
+  reinstall, like an uninstall, an undo of either, or an agent's install of the same id, also
+  forgets any confirmation the user gave for the id earlier in the daemon's run, so a trust
+  record then written into the approvals file still needs the user's own confirmation to load. The app's first gate is `mayRunInMainContext`
   (`apps/desktop/src/settings/modTrust.ts`): asked, trusted, intact, and on.
 - The warning says, in plain words: it runs inside the app's own window, where it can read and
   change everything the app can, including the daemon connection and its token, and act as
   the user; trust it only after reading its code; the confirmation is for exactly this content;
   a new version asks again.
-- **Not built, and why:** the desktop loader that actually runs a trusted mod in the app's own
-  window. The app's content security policy is `default-src 'self'` with no `script-src`, so a
-  main-window script must come from the app's own origin. Loading a mod's module needs either a
-  `script-src` that names the `imperium-mod:` protocol (which would let every mod's page run
-  scripts in the main window unless that handler, in `src-tauri`, refuses all but a trusted mod
-  whose files still hash to the trusted content), or a per-mod nonce or hash. Either is a change
-  to the one policy that keeps untrusted code out of the main window, and whether it holds
-  (the protocol handler's checks, the frame's own policy, `frame-src`) can only be seen in a
-  running app, which this work could not launch. It stays the next step: build the serving
-  check first, then the policy scoped to it. Until then every mod, trusted or not, stays in its
-  sandboxed frame, and `trusted` has no effect beyond being recorded and shown. The daemon-side
-  check that only the user can grant it, which had to come first, is below.
+- **The loader.** The app (`apps/desktop/src/mods/mainContext.ts`) loads a mod in its own window
+  only when that gate holds, and only after the daemon vouches for it again **at load**:
+  1. The app's native side (`mod_load_trusted`, in `src-tauri`, callable only from the app's own
+     windows, for the daemon on this computer's local socket) calls `mods.load_trusted` with the
+     id and the content hash `mods.list` reported (`sha256`, listed only while the files still
+     have the approved hash). The daemon answers it only to the installed desktop app (an agent's
+     command, a mod's page, a phone or a plain token holder get `permission denied`; a server
+     `-32010`, `terminal_grant`).
+  2. The daemon checks, from scratch and not from the listing: the approval record trusts this
+     content with a confirmation the build honours (`os` in a release); the hash asked for is
+     that content; `mods/<id>` still holds a mod of that id that asks for the main window; and
+     the folder still hashes to it, reading the entry in the same pass. Then it raises the
+     **operating system's prompt** for the id and hash, unless the user confirmed this content
+     earlier in the same run of the daemon (at install, or at an earlier load) and the mod has
+     not been installed, updated, uninstalled or restored since. If that happens while the
+     prompt waits (each forget bumps a per-id generation the load captured before reading the
+     record), the load is refused and nothing is remembered. Any failure is
+     an error starting with `trust was not granted`, and nothing loads.
+  3. It answers the entry module's source, the bytes it hashed. The native side keeps it and
+     serves it on the `imperium-mod:` protocol at `/trusted/<id>/<sha256>.js`, for exactly that
+     hash, until a later check of that mod fails or is refused, which drops it; every other path under `/trusted/` is a 404. The app's content security policy names
+     only that path besides its own origin (`script-src 'self' imperium-mod://localhost/trusted/`
+     and the `http(s)://imperium-mod.localhost/trusted/` form Windows uses), so a mod page on the
+     protocol still cannot run in the window, and the module is shared (CORS) only with the app's
+     own origin, so a sandboxed frame, whose origin is opaque, cannot fetch it.
+  4. The app imports it, checks that it defines this mod's id, and activates it with the same
+     context a frame gets (the same permission checks), answered directly; behaviours stay in
+     frames (the window allows no `wasm-unsafe-eval`). It renders into its panels in the window.
+
+  A trusted mod the daemon refuses at load does not run at all, in the window or in a frame,
+  and Settings → Mods says why; mods that are not trusted keep running sandboxed, as before. A
+  main-context mod's entry must be **self-contained**: the window has no import map, so bundle
+  `@imperium/mod-sdk` into it (its `defineMod` behaves the same). The modules a window imported
+  stay loaded until it reloads; each load is still checked again.
 
 ### Who may grant trust and approval (implemented)
 
@@ -1321,23 +1384,30 @@ asking**, using what the operating system says about the caller.
 - **How it was confirmed is recorded.** The approval keeps `confirmed: "os" | "dev"`. A release
   daemon honours only `os`; a record from before the field, or `dev`, is untrusted there, so the
   user is asked again.
-- **Residual risk.** The approvals file (`mod-approvals.json`) is the user's own data: a process
-  running as the same user can edit it directly and write `trusted` and `confirmed: "os"` itself,
-  without any prompt. The check protects the grant path, not the file. Follow-up before the
-  loader ships: re-confirm at load time (an OS prompt when a trusted mod is first loaded in a
-  session), or keep the record in OS-protected storage the user's other processes cannot write.
-  Also open: same-user input automation that clicks the prompt (a secure desktop or an
-  input-authenticity check), and a Windows job object (breakaway disallowed) or Linux
-  `PR_SET_CHILD_SUBREAPER` for the detached-process gap above. The loader still waits on the
-  policy work under
-  [trusted main-context mods](#trusted-main-context-mods-trust-implemented-loader-not-built).
+- **Residual risk, and how the loader closes it.** The approvals file (`mod-approvals.json`) is
+  the user's own data: a process running as the same user can edit it directly and write
+  `trusted` and `confirmed: "os"` itself, without any prompt, and `mods.list` then reports the
+  mod as trusted. The grant check protects the grant path, not the file, so the loader does not
+  rely on the file: `mods.load_trusted` re-checks the record and the folder's hash at load and
+  raises the operating system's prompt again before the first load of each mod and content in a
+  run of the daemon ([the loader](#trusted-main-context-mods-implemented)). A forged record
+  therefore still needs the user's own confirmation, for that id and hash, before anything of
+  the mod runs in the window; this holds after a reinstall too, since every install, update,
+  uninstall or undo of the id forgets what the run remembered for it, and only a confirmed
+  install remembers again. What remains: the confirmation is remembered in the daemon's
+  memory for the rest of its run (while that install stands), so a mod confirmed once and then edited is caught by the hash
+  check, not by a new prompt; the prompt shows no details under polkit; same-user input
+  automation could click the prompt (a secure desktop or an input-authenticity check would
+  close that); and a Windows job object (breakaway disallowed) or Linux
+  `PR_SET_CHILD_SUBREAPER` for the detached-process gap above is still open.
 
 Contribution points: new panels, modules placeable inside any panel
 ([layout](07-desktop-ui.md#modules-inside-panels)), extensions to any panel's slots, panel wrappers and
 replacements ([panels](07-desktop-ui.md#panels)), status-bar items, message renderers (custom
-rendering per content type), command-palette commands, settings pages, themes (CSS tokens),
-and layout presets. Trusted mods may opt into running in the main webview context for
-performance, with a prominent warning at install time.
+rendering per content type), command-palette commands
+([implemented](#palette-commands-implemented)), settings pages, themes (CSS tokens), and layout
+presets. Trusted mods may opt into running in the main webview context for performance, with a
+prominent warning at install time ([implemented](#trusted-main-context-mods-implemented)).
 
 ## Telemetry API
 
