@@ -332,6 +332,17 @@ fn render(preview: &ModPreview) -> String {
     if preview.main_context {
         text.push_str("  It asks to run in the app's own window (it runs in a sandbox unless you trust it).\n");
     }
+    if !preview.commands.is_empty() {
+        let titles: Vec<&str> = preview
+            .commands
+            .iter()
+            .map(|command| command.title.as_str())
+            .collect();
+        text.push_str(&format!(
+            "  It adds commands to the command palette: {}\n",
+            titles.join(", ")
+        ));
+    }
     match &preview.installed {
         Some(installed) => text.push_str(&format!(
             "Update from {} (installed). Requested permissions, against what you approved:\n",
@@ -391,6 +402,7 @@ mod tests {
             version: "1.1.0".into(),
             permissions: vec!["storage".into(), "sessions:read".into()],
             panels: Vec::new(),
+            commands: Vec::new(),
             main_context: false,
             sha256: "ab".repeat(32),
             location: "https://example.com/demo.git".into(),
@@ -404,6 +416,7 @@ mod tests {
     #[test]
     fn a_new_mod_lists_what_it_asks_for() {
         let text = render(&preview());
+        assert!(!text.contains("command palette"), "{text}");
         assert!(text.contains("Demo (demo) 1.1.0"), "{text}");
         assert!(text.contains("at 0123456789ab\n"), "{text}");
         assert!(text.contains("content sha256:abab"), "{text}");
@@ -416,6 +429,18 @@ mod tests {
             ..preview()
         };
         assert!(render(&none).contains("It asks for no permissions."));
+        let with_commands = ModPreview {
+            commands: vec![imperium_protocol::methods::ModCommand {
+                id: "reset".into(),
+                title: "Reset the count".into(),
+            }],
+            ..preview()
+        };
+        let text = render(&with_commands);
+        assert!(
+            text.contains("It adds commands to the command palette: Reset the count\n"),
+            "{text}"
+        );
     }
 
     #[test]

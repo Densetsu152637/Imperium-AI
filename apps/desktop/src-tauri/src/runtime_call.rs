@@ -18,6 +18,8 @@
 //! - the Connectors window's Agents tab saves and deletes (`agent_files.save`, `agent_files.delete`): an agent
 //!   file shapes what a subagent is told and may use;
 //! - a plugin's secrets (`plugins.set_secret`, `plugins.delete_secret`);
+//! - the Mods install dialog's install (`mods.install`), whose approval counts as given at a
+//!   prompt and whose trust raises the operating system's own confirmation in the daemon;
 //! - every answer or change that approves, escalates or widens what agents may do: allowing a
 //!   permission request (`session.respond`), answering an agent's questions (`session.answer`),
 //!   approving a request (`approvals.respond`), a session's permission mode (`session.control`
@@ -53,7 +55,7 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, local_endpoint, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 51] = [
+const METHODS: [&str; 52] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
@@ -72,6 +74,7 @@ const METHODS: [&str; 51] = [
     "agent_files.delete",
     "plugins.set_secret",
     "plugins.delete_secret",
+    "mods.install",
     "approvals.respond",
     "session.respond",
     "session.answer",
@@ -109,7 +112,8 @@ const METHODS: [&str; 51] = [
 /// How long the daemon may take to answer (it starts the work and answers at once).
 const LIMIT: Duration = Duration::from_secs(60);
 /// How long a confirmed commit, a push and `gh pr create`, or moving the working folders may
-/// take: the daemon answers when they are done.
+/// take: the daemon answers when they are done. A mod install, which fetches the source and can
+/// wait on the operating system's prompt, gets the same.
 const REVIEW_LIMIT: Duration = Duration::from_secs(600);
 
 /// How long `method` with `params` may take to answer. Moving the working folders
@@ -121,7 +125,7 @@ fn limit(method: &str, params: &Value) -> Duration {
     if moves_folders
         || matches!(
             method,
-            "session.review_commit" | "session.review_pull_request"
+            "session.review_commit" | "session.review_pull_request" | "mods.install"
         )
     {
         REVIEW_LIMIT
@@ -236,8 +240,8 @@ pub async fn runtime_user_call<R: Runtime>(
 /// webview names on each call) is the one on this computer's local socket, the only one the app's
 /// own connection reaches. Every own command that acts on the local daemon for the webview checks
 /// it first (`runtime_user_call`, `session_erase`, `plugin_approve`, `auto_merge_enable`,
-/// `browser_control`, `browser_act`), so a session, plugin or pull request named for another
-/// daemon is never acted on here.
+/// `browser_control`, `browser_act`, `mod_load_trusted`), so a session, plugin, pull request or
+/// mod named for another daemon is never acted on here.
 pub(crate) fn attached_daemon_is_local(daemon: &str) -> Result<(), String> {
     let local = local_endpoint()?;
     attached_to_local(daemon, &local.token)
@@ -352,6 +356,7 @@ mod tests {
             ("session_erase.rs", include_str!("session_erase.rs"), 1),
             ("plugin_approval.rs", include_str!("plugin_approval.rs"), 1),
             ("auto_merge.rs", include_str!("auto_merge.rs"), 1),
+            ("mod_frames.rs", include_str!("mod_frames.rs"), 1),
             (
                 "browser_takeover.rs",
                 include_str!("browser_takeover.rs"),
@@ -445,6 +450,7 @@ mod tests {
             "session.queue",
             "session.review_commit",
             "session.review_pull_request",
+            "mods.install",
             "files.roots",
             "files.read",
         ] {
@@ -490,6 +496,8 @@ mod tests {
             "models.download",
             "plugins.approve",
             "runtime.check_update",
+            "mods.inspect",
+            "mods.load_trusted",
             "files.list",
             "files.locate",
             "",

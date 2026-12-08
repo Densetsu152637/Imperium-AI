@@ -16,6 +16,7 @@ mod memory;
 mod mods;
 mod ncm;
 mod pack;
+mod permissions;
 mod phone;
 mod plugins;
 mod project;
@@ -176,6 +177,12 @@ enum Command {
     Limits {
         #[command(subcommand)]
         command: LimitsCommand,
+    },
+    /// What agents may do without asking: how saved permission rules convert to Claude Code's
+    /// rule lists.
+    Permissions {
+        #[command(subcommand)]
+        command: PermissionsCommand,
     },
     /// The throwaway sandbox: run one command in a disposable copy of a folder.
     Sandbox {
@@ -397,6 +404,18 @@ enum LimitsCommand {
         /// Print JSON.
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PermissionsCommand {
+    /// Show how your saved permission rules convert to Claude Code's allow, ask and deny lists,
+    /// which allow rules are held for review, what each repository's files add, and every change
+    /// to what runs unasked. Reads your configuration and writes nothing.
+    Migrate {
+        /// Print the report without writing anything.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -1381,6 +1400,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Limits {
             command: LimitsCommand::Status { json },
         } => limits::status(json),
+        Command::Permissions {
+            command: PermissionsCommand::Migrate { dry_run },
+        } => permissions::migrate(dry_run),
         Command::Sandbox { command } => match command {
             SandboxCommand::Exec(args) => std::process::exit(sandbox::exec(*args)?),
             SandboxCommand::Status { json } => sandbox::status(json),
