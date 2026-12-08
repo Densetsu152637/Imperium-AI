@@ -95,9 +95,20 @@ const SPAWN_POINTS: &[(&str, &str, usize, &str)] = &[
         "runtime.rs",
         "Command::new(",
         1,
-        "ProcessRunner, a remote runtime's client, started by caps::run_capped: a workspace \
-         reaches it only through remote_files, whose remote() checks the flag before the runner \
-         is asked; the daemon's own runtime checks also call it, and those belong to no workspace",
+        "client_command, the one place ProcessRunner builds a remote runtime's client, started \
+         by caps::run_capped (a call) or caps::Capped::spawn (a background command): a workspace \
+         reaches those only through remote_files, whose remote() checks the flag before the \
+         runner is asked, and Processes::start_remote, which checks it before anything is \
+         built; the daemon's own runtime checks also call it, and those belong to no workspace",
+    ),
+    (
+        "runtime.rs",
+        ".spawn()",
+        1,
+        "ProcessRunner::run_blocking, the short call that stops a remote background command's \
+         process group: it acts only on a command Processes::start_remote already started \
+         (after the flag check), runs the client built by client_command, and is not made for \
+         anything else",
     ),
     (
         "sandbox.rs",
@@ -396,6 +407,18 @@ async fn a_remote_runtime_is_never_asked_to_start_its_client() {
     .unwrap()
     .without_host_processes();
     assert_refused(call(&workspace, "run_command", r#"{"command":"cargo test"}"#).await);
+    // The search tools and a background command reach the runtime the same way.
+    assert_refused(call(&workspace, "glob", r#"{"pattern":"*.rs"}"#).await);
+    assert_refused(call(&workspace, "grep", r#"{"pattern":"main"}"#).await);
+    assert_refused(
+        call(
+            &workspace,
+            "run_command",
+            r#"{"command":"cargo watch","background":true}"#,
+        )
+        .await,
+    );
+    assert_eq!(workspace.processes().running(), 0);
     assert_refused(call(&workspace, "read_file", r#"{"path":"src/main.rs"}"#).await);
     assert_refused(
         call(

@@ -5,7 +5,7 @@
 set -euo pipefail
 
 gate="$(cd "$(dirname "$0")" && pwd)/gate.sh"
-heavy='rust deny script-worker limits limits-dbus confine-24 web python python-cas harnesses presence-e2e'
+heavy='rust deny script-worker limits limits-dbus confine-24 sandbox-noble web python python-cas harnesses presence-e2e'
 
 # needs code docs_only base_green heavy-result [job=result...]: a needs object with every heavy job
 # at heavy-result, every component present, presence true, and the overrides applied.

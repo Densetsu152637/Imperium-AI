@@ -22,6 +22,7 @@ mod project;
 mod pull;
 mod remote;
 mod resources;
+mod sandbox;
 mod schedule;
 mod server;
 mod session;
@@ -175,6 +176,11 @@ enum Command {
     Limits {
         #[command(subcommand)]
         command: LimitsCommand,
+    },
+    /// The throwaway sandbox: run one command in a disposable copy of a folder.
+    Sandbox {
+        #[command(subcommand)]
+        command: SandboxCommand,
     },
     /// Environments: named sets of folders sessions work in.
     Env {
@@ -395,6 +401,22 @@ enum LimitsCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum SandboxCommand {
+    /// Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean
+    /// environment, caps and a timeout. The copy is deleted afterwards; the exit code is the
+    /// program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the
+    /// disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from
+    /// /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright.
+    Exec(Box<sandbox::ExecArgs>),
+    /// Which sandbox backend this machine has, and why not when it has none.
+    Status {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum DaemonCommand {
     /// Start imperium-core when you log in (enable, disable, or status).
     Autostart {
@@ -435,7 +457,12 @@ enum TokenCommand {
 #[derive(Debug, Subcommand)]
 enum PhoneCommand {
     /// Show a one-time code for pairing a phone.
-    Pair,
+    Pair {
+        /// Make a new certificate for the phone listener first (phone.allow_lan): phones that
+        /// accepted the old one must accept the new one.
+        #[arg(long)]
+        new_certificate: bool,
+    },
     /// List paired phones.
     Devices,
     /// Unpair a phone.
@@ -1012,6 +1039,14 @@ enum SecretCommand {
 }
 
 fn main() -> ExitCode {
+    // The unit launcher a sandboxed command's cap unit starts through (`imperium limit ...`).
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|argument| argument == "limit") {
+        std::process::exit(imperium_limits::cli::run(
+            args.collect(),
+            &[std::ffi::OsString::from("limit")],
+        ));
+    }
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -1294,7 +1329,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             ApiCommand::Token { command } => api::token(command.is_some()),
         },
         Command::Phone { command } => match command {
-            PhoneCommand::Pair => phone::pair(),
+            PhoneCommand::Pair { new_certificate } => phone::pair(new_certificate),
             PhoneCommand::Devices => phone::devices(),
             PhoneCommand::Revoke { id } => phone::revoke(id),
         },
@@ -1346,6 +1381,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Limits {
             command: LimitsCommand::Status { json },
         } => limits::status(json),
+        Command::Sandbox { command } => match command {
+            SandboxCommand::Exec(args) => std::process::exit(sandbox::exec(*args)?),
+            SandboxCommand::Status { json } => sandbox::status(json),
+        },
         Command::Project { command } => match command {
             ProjectCommand::List => project::list(),
             ProjectCommand::Tell { text, project } => project::tell(text, project),

@@ -1439,6 +1439,7 @@ pub(super) async fn run_subagent(
                 report: truncate(&answer.report, EVENT_OUTPUT_CHARS),
                 usage: TokenUsage::default(),
                 cost_usd: None,
+                result: super::result::parsed(&answer.report).map(Box::new),
                 at_ms: Some(imperium_api::time::unix_ms()),
             },
         );
@@ -1470,6 +1471,7 @@ pub(super) async fn run_subagent(
             }),
         }
     }
+    let wants_result = super::result::requested(&text);
     let mut outcome = agent.run_turn(text, None).await;
     // Messages queued for the subagent run as further turns before it reports; the
     // report is the last turn's reply, with every turn's usage.
@@ -1487,6 +1489,8 @@ pub(super) async fn run_subagent(
             cost_usd: add_cost(outcome.cost_usd, next.cost_usd),
         };
     }
+    // A structured result the final message ends with is read, and asked for again while broken.
+    let result = super::result::settle(&mut agent, &mut outcome, wants_result).await;
     if outcome.paused {
         // Paused for the user's steering message to the root: what still waited for it goes
         // back to the root in its status, and its state is kept to resume from.
@@ -1560,9 +1564,15 @@ pub(super) async fn run_subagent(
             report: truncate(&outcome.text, EVENT_OUTPUT_CHARS),
             usage: token_usage(&outcome.usage),
             cost_usd: outcome.cost_usd,
+            result: result.clone().map(Box::new),
             at_ms: Some(imperium_api::time::unix_ms()),
         },
     );
+    // Lessons the result reports are proposed for memory in a task of their own (the report
+    // does not wait for the user), saved only if the user approves.
+    if let Some(result) = &result {
+        agent.propose_lessons(&result.lessons);
+    }
     // A knowledge agent resumed for more work takes its new prefix, or is retired; a subagent
     // spawned with `knowledge` is kept now that its first turn succeeded.
     crate::knowledge::finished(&shared, &id, outcome.ok);
@@ -1574,7 +1584,7 @@ pub(super) async fn run_subagent(
         model: spec,
         ok: outcome.ok,
         paused: false,
-        report: truncate(&outcome.text, REPORT_CHARS),
+        report: super::result::with_result(truncate(&outcome.text, REPORT_CHARS), result.as_ref()),
         budget_stopped: agent.budget_stopped,
     }
 }
@@ -1591,6 +1601,7 @@ pub(crate) fn cancel_subagent(shared: &Arc<Shared>, agent_id: &str) -> Result<()
             report: "Cancelled before it finished.".into(),
             usage: TokenUsage::default(),
             cost_usd: None,
+            result: None,
             at_ms: Some(imperium_api::time::unix_ms()),
         },
     );
