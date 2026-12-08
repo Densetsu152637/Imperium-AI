@@ -29,6 +29,8 @@
 //!   `session.compare`, `session.queue`), confirming a commit or a pull request the rules do not
 //!   already allow (`session.review_commit`, `session.review_pull_request` with `confirmed`), and the
 //!   triggers that run agents' work (`initiative.start`, `schedules.run`, `projects.message`);
+//! - the file pane's reads of session roots (`files.roots`, `files.read`; first use: the project
+//!   layout file), which the daemon answers only to the user's own process;
 //! - the model dialog's and the Local models panel's other saved model settings
 //!   (`models.set_config`: hidden and switched-off models, a row's settings), and moving the
 //!   working folders (`workspaces.move`);
@@ -49,7 +51,7 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, local_endpoint, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 47] = [
+const METHODS: [&str; 49] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
@@ -92,6 +94,8 @@ const METHODS: [&str; 47] = [
     "initiative.start",
     "schedules.run",
     "projects.message",
+    "files.roots",
+    "files.read",
     "workspaces.move",
     "models.use",
     "models.add_folder",
@@ -436,6 +440,8 @@ mod tests {
             "session.queue",
             "session.review_commit",
             "session.review_pull_request",
+            "files.roots",
+            "files.read",
         ] {
             assert!(allowed(method, &serde_json::json!({})), "{method}");
         }
@@ -479,6 +485,8 @@ mod tests {
             "models.download",
             "plugins.approve",
             "runtime.check_update",
+            "files.list",
+            "files.locate",
             "",
         ] {
             assert!(!allowed(method, &serde_json::json!({})), "{method}");

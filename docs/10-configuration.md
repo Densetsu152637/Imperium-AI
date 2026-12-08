@@ -229,8 +229,8 @@ listed; edit them in the file.
 | `memory.session_search_scope` | `environment` | Which sessions an agent's `search_sessions` reaches: `environment` (its own environment, or outside any, its folder) or `all` |
 | `memory.embedding_model` | empty | Model table id or `<endpoint>:<model>` of an embedding model on an OpenAI-compatible endpoint, for search by meaning; empty searches by keyword only |
 | `workflow.enabled` | `true` | Serve workflow packs and project instruction files to agents ([18](18-workflow-contract.md)) |
-| `workflow.packs` | none | Workflow folders, such as a clone of Imperium Doctrine |
-| `workflow.default_pack` | `true` | With no `packs`, use the bundled Imperium Doctrine snapshot |
+| `workflow.packs` | none | Workflow folders, such as a clone of Imperium Doctrine. The entry `builtin:imperium-doctrine` names the bundled snapshot and the Imperium adapter pack beside it when present (untrusted, like the default pack); `builtin:agent-custom-workflow` is its deprecated former name and still works, with a notice. Any other `builtin:` name is read as a folder and skipped with a notice. Without the bundled snapshot, a `builtin:` entry is skipped with a notice |
+| `workflow.default_pack` | `true` | With no `packs`, use the bundled Imperium Doctrine snapshot (and the Imperium adapter pack beside it, when present) |
 | `pack-sources.toml` (own file in the config folder, not a setting) | none | Update sources for policy packs, added with `imperium pack add-source`; read from this file only, never from a project or the environment ([08](08-agent-policy.md#pack-updates)) |
 | `policy.personality` | `marcus_aurelius` | The root agent's personality, by id: `<config>/personalities/<id>.md` wins over a workflow pack's `personalities/<id>.md`, then the bundled one. `none` (or empty) turns it off; an id that is not found falls back to `marcus_aurelius` with a notice in the session. Applies to new sessions without a restart ([personalities](08-agent-policy.md#personalities)) |
 | `workflow.enforce` | `warn` | `required-before-action` refuses writes and commands until required context is loaded; `warn` and `off` do not |
@@ -626,7 +626,6 @@ location = "in-repo"       # in-repo | data | sibling | custom
 cleanup = "manual"         # manual | on-archive | on-merge
 
 [policy]
-pack = "builtin:agent-custom-workflow"
 personality = "marcus_aurelius"   # the default; "none" turns personalities off
 
 [telemetry]

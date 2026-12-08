@@ -206,7 +206,9 @@ session turns out to need a model). The line reads, from the session's events
 
 - `local_model_waiting` by reason, one sentence naming the model by its alias: *Loading
   Qwen 3…*, *Growing Qwen 3's context pool…*, *Waiting for room in Qwen 3's context cache…*,
-  *Waiting for a free slot on Qwen 3…* (queued behind other agents' calls on the model),
+  *Waiting for a context slot on Qwen 3: 3 in use…* (queued behind other agents' calls on the
+  model; the count is the event's `slots_in_use`, which follows it while the call waits, and
+  without one the line reads *Waiting for a free slot on Qwen 3…*),
   *Waiting for another model before Qwen 3…*, *Making room on the GPU for Qwen 3…*, *Saving
   other agents' context to make room for Qwen 3…*, *Restoring this agent's context on Qwen 3…*;
   a reason a newer daemon adds is worded from its name. While a model waits to load and
@@ -219,7 +221,8 @@ session turns out to need a model). The line reads, from the session's events
   3 fits on the GPU…*, `swap_gain` *Swapping out Gemma to give Qwen 3 more of the GPU…*,
   `gpu_rule` *Making room on the GPU for Qwen 3…*, `critic` *Giving the GPU to Qwen 3 while
   its review runs…*, `aged` *Swapping out Gemma, loaded longest, for Qwen 3…*, `grow`
-  *Restarting Qwen 3 with a larger context pool…*, `promote` *Moving Qwen 3 onto the GPU…*,
+  *Restarting Qwen 3 with a larger context pool…*, `shrink` *Restarting Qwen 3 with a smaller
+  context pool…*, `promote` *Moving Qwen 3 onto the GPU…*,
   `config` *Restarting Qwen 3 with its new settings…*, `resume` *Bringing Qwen 3 back for this
   agent…*, `yield` *Saving a waiting agent's context on Qwen 3…*, `stopped` *Saving a stopped
   session's context on Qwen 3…*, `idle` and `request` *Reloading Qwen 3 after it was unloaded
@@ -672,8 +675,22 @@ layout outside it. It also adds, on the same pure rules (`layout/placement.ts`,
   *Project layout* marker, and *Use global layout* removes it. Overrides are stored in the local
   `layout` document as `overrides`, keyed by environment id; an environment without one, or
   whose id is gone, uses the global layout. Sizes, folded panels and detached windows are about
-  the screen and stay global. Settings → *Reset layout* resets the layout that applies. A
-  project layout file in the repository (`.imperium/layout.json`) is not built.
+  the screen and stay global. Settings → *Reset layout* resets the layout that applies.
+- **Repository layout file.** A repository may carry `.imperium/layout.json`, a layout preset in
+  the same format as an export (below: version 1, strict, at most 65,536 characters, the limit of an import), so everyone who opens
+  the project gets the same arrangement. The desktop reads it through `files.read` from the first
+  folder of a session of the environment (the open session when it belongs to the environment,
+  else its latest), when the connection, the environment or that session changes; it is not
+  watched, and nothing is written to it. A layout applies in this order: the environment's own
+  project layout, then the repository's file, then the global layout. While the file is in use
+  the title bar shows a *Repo layout* marker; changing the panels then makes a project layout of
+  your own from the file's (which then wins), and *Use global layout* removes it. A file that is
+  missing, unreadable or from a session-less environment changes nothing, and the file does
+  not apply while the app is attached to a remote daemon (the repository layout is cleared);
+  a repository cannot close the *Approvals* panel, so that entry in its list is dropped; one that
+  is not a valid preset is ignored, with a *Repo layout ignored* marker whose tooltip gives the reason. Panels
+  of mods that are not installed stay out of sight, as for an import, and nothing is installed or
+  run (`layout/projectFile.ts`, `layout/useRepoLayout.ts`, tested in `test/projectLayoutFile.test.ts`).
 - **Layout presets.** Settings → Panels has *Export…* (the layout that applies now, saved as
   `imperium-layout-<name>.json` through the save dialog) and *Import…* (a file picker). A preset
   is data only:
