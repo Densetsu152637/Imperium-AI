@@ -36,6 +36,8 @@ import type {
   SessionCompareParams,
   SessionCompareResult,
   SessionComparePickParams,
+  SessionMergeParams,
+  SessionMergeResult,
   SessionCreateResult,
   InitiativeNotice,
   AutofixEventParams,
@@ -108,6 +110,7 @@ import { DeleteSessionDialog } from "./panels/DeleteSessionDialog";
 import { SessionPanel } from "./panels/SessionPanel";
 import { ComparePanel } from "./panels/ComparePanel";
 import { branchRun, comparisonMembers, comparisonOpen } from "./sessions/branches";
+import { MergeDialog } from "./sessions/MergeDialog";
 import type { Effort, PermissionMode } from "./panels/ModelSelect";
 import { NewSessionPanel, type NewSessionOptions } from "./panels/NewSessionPanel";
 import { AgentsPanel } from "./panels/AgentsPanel";
@@ -830,8 +833,8 @@ export function App() {
     setCompareView(made.comparison_id);
   };
 
-  /** Keeps one branch of a comparison and archives the others, then continues in it. */
-  const keepBranch = (comparisonId: string, sessionId: string) => {
+  /** Keeps one branch of a comparison and archives the others, then continues in it (and, with `merge`, offers to merge it back). */
+  const keepBranch = (comparisonId: string, sessionId: string, merge = false) => {
     if (!client) return;
     const params: SessionComparePickParams = { comparison_id: comparisonId, session_id: sessionId };
     client
@@ -839,8 +842,38 @@ export function App() {
       .then(() => {
         setCompareView(null);
         setSelected(sessionId);
+        if (merge) openMerge(sessionId);
       })
       .catch(report);
+  };
+
+  /** The merge dialog's state: the branch, the daemon's dry run (then the merge's own result) and why it refused. */
+  const [merging, setMerging] = useState<{ branch: string; result: SessionMergeResult | null; error: string | null; busy: boolean } | null>(
+    null,
+  );
+
+  /** Asks the daemon what merging a branch into its source would do (`session.merge`, a dry run) and opens the dialog. */
+  const openMerge = (branch: string) => {
+    if (!client) return;
+    setMerging({ branch, result: null, error: null, busy: true });
+    const params: SessionMergeParams = { session_id: branch, dry_run: true, archive_branch: false };
+    // A branch of a session that reaches further is merged on the app's own connection (the daemon answers only the user's own process there).
+    turnCaller(branch, client)
+      .call<SessionMergeResult>("session.merge", params)
+      .then((result) => setMerging((now) => (now?.branch === branch ? { ...now, result, busy: false } : now)))
+      .catch((error: unknown) => setMerging((now) => (now?.branch === branch ? { ...now, error: message(error), busy: false } : now)));
+  };
+
+  /** Merges the branch the dialog shows, after the user confirmed the dry run. */
+  const runMerge = (archiveBranch: boolean) => {
+    const open = merging;
+    if (!client || !open) return;
+    setMerging({ ...open, busy: true, error: null });
+    const params: SessionMergeParams = { session_id: open.branch, dry_run: false, archive_branch: archiveBranch };
+    turnCaller(open.branch, client)
+      .call<SessionMergeResult>("session.merge", params)
+      .then((result) => setMerging((now) => (now?.branch === open.branch ? { ...now, result, busy: false } : now)))
+      .catch((error: unknown) => setMerging((now) => (now?.branch === open.branch ? { ...now, error: message(error), busy: false } : now)));
   };
 
   /** Opens the new-session composer in the middle panel. */
@@ -1288,9 +1321,14 @@ export function App() {
         return (
           <ComparePanel
             message={message}
-            columns={members.map((member) => ({ ...branchRun(member, message), title: sessionTitle(member) }))}
+            columns={members.map((member) => ({
+              ...branchRun(member, message),
+              title: sessionTitle(member),
+              worktree: member.summary.worktrees.length > 0,
+            }))}
             open={comparisonOpen(members)}
             onKeep={(id) => keepBranch(compareView, id)}
+            onKeepAndMerge={(id) => keepBranch(compareView, id, true)}
             onOpen={selectSession}
             onBack={() => setCompareView(null)}
           />
@@ -1349,6 +1387,7 @@ export function App() {
         onCompare={client ? compareModels : undefined}
         onOpenSession={selectSession}
         onViewComparison={() => setCompareView(session.summary.comparison_id ?? null)}
+        onMerge={client ? () => openMerge(session.summary.session_id) : undefined}
         prefill={prefill && prefill.sessionId === session.summary.session_id ? prefill : null}
         titleOf={(id) => (sessionsRef.current[id] ? sessionTitle(sessionsRef.current[id]) : null)}
       />
@@ -1870,6 +1909,17 @@ export function App() {
         />
       )}
       <CommandPalette detached={false} />
+      {merging && sessions[merging.branch] && (
+        <MergeDialog
+          key={merging.branch}
+          branchTitle={sessionTitle(sessions[merging.branch])}
+          result={merging.result}
+          error={merging.error}
+          busy={merging.busy}
+          onMerge={runMerge}
+          onClose={() => setMerging(null)}
+        />
+      )}
       {!touring && !isDetached && <FirstUseTips settings={settings} changeSettings={changeSettings} />}
       {touring && <Tour hold={approvalsWaiting && tourAuto} onEnd={endTour} />}
       {deleting && sessions[deleting] && (

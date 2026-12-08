@@ -2153,6 +2153,50 @@ runs a real sandbox in CI (Linux and macOS) to show that the endpoint file is un
 sockets cannot be opened, a hidden file cannot be renamed or linked out, and a workspace of the
 home folder cannot write `<config>` or `<data>`.
 
+### The CAS confinement profile (implemented in part)
+
+`imperium_tools::confine` runs a built-in server that touches no workspace (the CAS maths
+server) under a fixed allowlist profile. It is OS-sandbox technology, but it ignores the
+session's `isolation.tier`, `isolation.network` and folders and starts from nothing, unlike the
+commands' OS tier above, which starts from the whole filesystem read-only. The server and every
+process it starts get read and execute access to one environment folder, a private temporary
+folder and a minimal environment (`PATH` with the environment's own `bin` folder, `LANG`,
+`TMPDIR`). They get no workspace, no network, no home folder, no `<config>` or `<data>` beyond the
+environment folder and none of the launcher's environment.
+
+- **Linux.** `bwrap` is found by absolute path only (`/usr/bin/bwrap`, then `/bin/bwrap`, never
+  `PATH`). It runs with `--unshare-all` (network, PID, IPC, UTS, cgroup and, where allowed, user),
+  `--die-with-parent`, `--new-session` and `--clearenv`, with the minimal variables set after
+  that. The environment folder is bound read-only at its own absolute path, `/usr`, `/lib`,
+  `/lib64` and `/lib32` are bound as they exist (or recreated as the links of a merged `/usr`),
+  `/proc` and `/dev` are fresh and `/tmp` is empty. Nothing from `/home` or `/etc` is mounted,
+  and the working folder is `/`. A process can still run the programs in `/usr`; the CAS front
+  narrows that with a Landlock rule on `execve` where the kernel has Landlock.
+- **macOS.** `/usr/bin/env -i <minimal variables> /usr/bin/sandbox-exec -p <profile> -- <program>`,
+  both by absolute path. The Seatbelt profile denies by default and allows `process-exec` and
+  reads under the environment folder, reads of `/usr/lib` and `/System`, metadata of the folders
+  above the environment and temporary folders (each as a `literal`), writes under the private
+  temporary folder (and `/dev/null`), `process-fork`, `sysctl-read`, and signals and process
+  information for processes in the same sandbox. Network access is denied. Seatbelt is inherited
+  by every child, and `process-exec` outside the environment folder is denied.
+- **Fails closed.** `available()` runs a trivial program in the sandbox and returns `Unavailable`
+  with the reason when the launcher is missing or cannot unshare (Ubuntu 24.04 restricts
+  unprivileged user namespaces through AppArmor unless `bwrap` has a profile). `launch()` never
+  returns an unconfined command, and there is no setting that runs the server without the
+  sandbox. The desktop `deb` and `rpm` packages depend on `bubblewrap`.
+- **Tests.** `crates/imperium-tools/tests/confine.rs` runs a probe program under the profile
+  (Linux and macOS, with `IMPERIUM_REQUIRE_CONFINE=1` in CI so a missing sandbox fails). The
+  probe and a copy of itself that it starts must fail to read a canary in the home folder, the
+  workspace or the data folder, to write outside the temporary folder (the environment folder
+  included), to connect to a loopback or
+  internet TCP port, to open the daemon's socket and to see a canary environment variable, and
+  must fail to start `/usr/bin/env` (on Linux where Landlock is enforced). The same probe run
+  without the sandbox succeeds at all of them except the internet connection, which the baseline
+  does not try (loopback is covered). The `confine (ubuntu-24.04)` job runs the same test
+  on Ubuntu 24.04, where it must either work or report `Unavailable` with a reason.
+
+Windows (an AppContainer launcher) is not implemented yet.
+
 ### Programs (`run_script`): the interpreter worker (implemented in part)
 
 Code mode is **not reachable yet**: there is no

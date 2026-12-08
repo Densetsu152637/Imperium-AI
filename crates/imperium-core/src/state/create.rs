@@ -561,6 +561,7 @@ impl DaemonState {
             title_by_user: false,
             project_agent: options.launcher.is_some(),
             branched_from: None,
+            branch_base: Vec::new(),
             comparison_id: None,
             read_only: options.read_only,
             started_by: options.started_by.clone(),
@@ -750,6 +751,8 @@ impl DaemonState {
             placement.title_by_user =
                 placement.title.is_some() && meta["title_by_user"].as_bool() == Some(true);
             placement.branched_from = serde_json::from_value(meta["branched_from"].clone()).ok();
+            placement.branch_base =
+                serde_json::from_value(meta["base"].clone()).unwrap_or_default();
             placement.comparison_id = meta["comparison_id"].as_str().map(str::to_string);
             placement.started_by = serde_json::from_value(meta["started_by"].clone()).ok();
         }
@@ -1073,6 +1076,7 @@ impl DaemonState {
                 "title": placement.title,
                 "title_by_user": placement.title_by_user,
                 "branched_from": placement.branched_from,
+                "base": placement.branch_base,
                 "comparison_id": placement.comparison_id,
                 "subfolder": options.subfolder,
                 "read_only": placement.read_only,

@@ -1678,8 +1678,13 @@ list at once, and replaces the session panel with the compare view: one column p
 its alias, tokens in and out, cost, and model time for the turn, and its reply as it streams
 (the quickest and cheapest finished columns are tinted). *Keep this one* calls
 `session.compare_pick`, which keeps that branch and archives the others (they stay in the
-archive); *Open* shows a column's branch as an ordinary session, whose note links back to the
-side-by-side view. The column state, standouts and form rules are in
+archive); *Pick and merge* (for a branch with a worktree) keeps it and opens the merge dialog;
+*Open* shows a column's branch as an ordinary session, whose note links back to the
+side-by-side view. A branch with a worktree of its own also has *Merge into source…* in its
+note: the merge dialog (`session.merge`, [14](14-projects-and-automation.md#branching-and-comparison))
+first shows the daemon's dry run (files that change, conflicts, secret files that stop it), and
+*Merge* (with *Archive the branch after merging*) writes it; the wording and when *Merge* is
+offered are in `apps/desktop/src/sessions/merge.ts` (tested in `test/merge.test.ts`). The column state, standouts and form rules are in
 `apps/desktop/src/sessions/branches.ts` (tested in `test/branches.test.ts`).
 
 ### Pull-request card (implemented)
