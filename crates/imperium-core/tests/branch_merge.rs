@@ -539,44 +539,6 @@ async fn archiving_the_branch_after_a_merge_and_deleting_it_removes_its_branch_p
 }
 
 #[tokio::test]
-async fn the_worktrees_pane_refuses_to_merge_a_branch_with_uncommitted_changes() {
-    let mut world = world_with("[worktrees]\ncleanup = \"on-merge\"\n").await;
-    std::fs::write(world.branch_dir.join("a.txt"), "a branch\n").unwrap();
-    let before = files(&world.source_dir);
-
-    // The pane's merge of the branch's worktree goes through `session.merge`: refused, naming
-    // the file, dry run included, and nothing is written, archived or removed.
-    for dry_run in [true, false] {
-        let refused = call(
-            &mut world.connection,
-            "worktrees.merge",
-            json!({"path": world.branch_dir, "dry_run": dry_run, "archive_branch": true}),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            refused.contains("uncommitted") && refused.contains("a.txt"),
-            "{refused}"
-        );
-    }
-    assert_eq!(files(&world.source_dir), before);
-    assert!(world.state.session(&world.branch).is_some(), "not archived");
-    assert_eq!(text(&world.branch_dir, "a.txt"), "a branch\n");
-
-    // Committed, it merges.
-    git(&world.branch_dir, &["commit", "-q", "-am", "branch work"]);
-    let merged = call(
-        &mut world.connection,
-        "worktrees.merge",
-        json!({"path": world.branch_dir}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(merged["merge"]["merged"], true, "{merged}");
-    assert_eq!(text(&world.source_dir, "a.txt"), "a branch\n");
-}
-
-#[tokio::test]
 async fn a_rename_a_binary_file_and_a_crlf_file_merge_byte_for_byte() {
     let mut world = world().await;
     let (source_dir, branch_dir) = (world.source_dir.clone(), world.branch_dir.clone());

@@ -20,6 +20,8 @@ imperium-memory = { version = "0.2.0", path = "../imperium-memory" }
 imperium-models = { version = "0.2.0", path = "../imperium-models" }
 imperium-protocol = { version = "0.2.0", path = "../imperium-protocol" }
 imperium-policy = { version = "0.2.0", path = "../imperium-policy" }
+# The interface code mode drives programs through; the engine uses the traits, the daemon builds the runner.
+imperium-script = { version = "0.2.0", path = "../imperium-script" }
 imperium-tools = { version = "0.2.0", path = "../imperium-tools" }
 imperium-workflow = { version = "0.2.0", path = "../imperium-workflow" }
 # Ratio, the language the harnesses are written in, at the shared pin: the release tag whose

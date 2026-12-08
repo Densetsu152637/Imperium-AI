@@ -53,7 +53,7 @@ React interface that users can restyle, extend, or replace.
   OS-sandbox, container, WSL, and SSH isolation, git checkpoints with rewind, a review pane with
   per-hunk accept/reject, and undoable, journalled config changes made by agents.
 - **Ecosystem:** MCP servers, Agent Skills (`SKILL.md`), Claude Code-style plugins, hooks and
-  slash commands, workflow packs (Agent-Custom-Workflow is bundled as the default), and a UI mod
+  slash commands, workflow packs (Imperium Doctrine is bundled as the default), and a UI mod
   SDK with sandboxed panels.
 - **Automation:** daemon-run schedules, event subscriptions, and GitHub "Fix CI" with an approval
   queue.

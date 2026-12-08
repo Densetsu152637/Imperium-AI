@@ -284,6 +284,11 @@ fn protect_extension_dirs(paths: &Paths, settings: &Settings) {
     // `models.toml` is a full settings layer (hooks, MCP servers, plugin folders), `connectors.json`
     // can replace a catalogue connector's command, and personalities are instructions.
     refuse_writes_under(&paths.app_models_file());
+    // A shell redirect (`echo ... >> <config>/config.toml`) is no file tool: a command line that
+    // names either settings file asks every time. The files, not the folder, which on macOS also
+    // holds the workspaces.
+    imperium_policy::permissions::guard_commands_naming(&paths.user_config_file());
+    imperium_policy::permissions::guard_commands_naming(&paths.app_models_file());
     refuse_writes_under(&paths.config_dir().join("connectors.json"));
     refuse_writes_under(&paths.config_dir().join("personalities"));
     // The daemon's approval records are unsigned: a write would be an approval.
@@ -447,6 +452,8 @@ pub struct DaemonState {
     pets: OnceLock<Option<Arc<PetEngine>>>,
     devices: Devices,
     phone_address: OnceLock<std::net::SocketAddr>,
+    /// The phone listener's certificate, when it serves TLS (`phone.allow_lan`).
+    phone_tls: OnceLock<Arc<crate::tls_listener::TlsServer>>,
     /// The OpenAI-compatible API server for other tools.
     openai: crate::openai::OpenAiApi,
     /// The pull requests sessions are bound to, their cached status and the poller.
@@ -613,6 +620,7 @@ impl DaemonState {
             pets: OnceLock::new(),
             devices,
             phone_address: OnceLock::new(),
+            phone_tls: OnceLock::new(),
             openai: crate::openai::OpenAiApi::default(),
             pr_monitor: Arc::default(),
             forge: OnceLock::new(),
@@ -891,9 +899,10 @@ impl DaemonState {
         &self.openai
     }
 
-    /// Starts the phone listener when `phone.bind` is set. Call once. The listener is not
-    /// encrypted, so an address other computers can reach is refused unless `phone.allow_lan`
-    /// is set, and then warned about.
+    /// Starts the phone listener when `phone.bind` is set. Call once. Without `phone.allow_lan`
+    /// the listener is plain HTTP, so only a loopback address is accepted; with it the listener
+    /// serves HTTPS and WSS only, with a self-signed certificate kept under
+    /// `<data>/phone-tls/`.
     pub async fn start_phone(self: &Arc<Self>) -> std::io::Result<Option<std::net::SocketAddr>> {
         let settings = self.settings();
         let Some(bind) = &settings.phone.bind else {
@@ -901,32 +910,59 @@ impl DaemonState {
         };
         let address = crate::phone::listen_address(bind, settings.phone.allow_lan)
             .map_err(std::io::Error::other)?;
-        let bound = crate::phone::start(self, address).await?;
-        if crate::phone::tailscale_range(bound.ip()) {
-            // Tailscale's WireGuard encrypts this link, unless the address is an ISP's
-            // carrier-grade NAT, which shares the IPv4 range.
+        let tls = if settings.phone.allow_lan {
+            let dir = self.paths.data_dir().join("phone-tls");
+            let tls = crate::phone::open_tls(dir, address).map_err(std::io::Error::from)?;
+            if tls.names_changed() {
+                tracing::warn!(
+                    address = %address,
+                    "this computer's host name or the phone bind address changed since the phone                      listener's certificate was made: it is kept, so phones that accepted it                      still connect, but it does not name the new address. Run                      `imperium phone pair --new-certificate` to make a new one"
+                );
+            }
+            Some(Arc::new(tls))
+        } else {
+            None
+        };
+        let bound = crate::phone::start(self, address, tls.clone()).await?;
+        if let Some(tls) = tls {
             tracing::info!(
                 address = %bound,
-                "the phone listener is on a Tailscale address (phone.allow_lan): the tailnet \
-                 encrypts it, but plain HTTP is all the listener itself adds"
+                fingerprint = %tls.fingerprint(),
+                "the phone listener serves HTTPS with a self-signed certificate \
+                 (phone.allow_lan): a phone compares this fingerprint with the browser's \
+                 certificate details before accepting the warning"
             );
-        } else if !bound.ip().is_loopback() {
-            tracing::warn!(
-                address = %bound,
-                "the phone listener is reachable from the network without encryption \
-                 (phone.allow_lan): anyone on that network can read what phones are shown and \
-                 capture their pairing codes and tokens"
-            );
+            let _ = self.phone_tls.set(tls);
         }
         let _ = self.phone_address.set(bound);
         Ok(Some(bound))
     }
 
-    /// The phone app's address, when the phone listener is on.
+    /// The phone app's address, when the phone listener is on: `https` when it serves TLS.
     pub fn phone_url(&self) -> Option<String> {
+        let scheme = if self.phone_tls.get().is_some() {
+            "https"
+        } else {
+            "http"
+        };
         self.phone_address
             .get()
-            .map(|address| format!("http://{address}/"))
+            .map(|address| format!("{scheme}://{address}/"))
+    }
+
+    /// The SHA-256 fingerprint of the phone listener's certificate, when it serves TLS.
+    pub fn phone_fingerprint(&self) -> Option<String> {
+        self.phone_tls.get().map(|tls| tls.fingerprint())
+    }
+
+    /// Replaces the phone listener's certificate; new connections use it, and phones that
+    /// accepted the old one must accept this one. Its fingerprint, or `None` when the listener
+    /// does not serve TLS.
+    pub fn regenerate_phone_certificate(&self) -> Result<Option<String>, String> {
+        self.phone_tls
+            .get()
+            .map(|tls| tls.regenerate().map_err(|error| error.to_string()))
+            .transpose()
     }
 
     /// Starts the pet engine (when pets are on and one is installed). Call once.
@@ -1476,13 +1512,19 @@ fn environment_text(added: &str) -> String {
     )
 }
 
-/// The bundled default workflow pack: `policy/agent-custom-workflow` in the app's resource
+/// The bundled packs: the default pack and the Imperium adapter pack beside it, if there.
+fn bundled_packs() -> Vec<PathBuf> {
+    bundled_pack()
+        .map(imperium_workflow::pack::bundled_with_adapter)
+        .unwrap_or_default()
+}
+
+/// The bundled default workflow pack: `policy/imperium-doctrine` in the app's resource
 /// folder, beside the daemon (or one level up, as archives lay it out), or in the source tree for
 /// development builds.
 fn bundled_pack() -> Option<PathBuf> {
-    let mut candidates = bundled_dirs("policy/agent-custom-workflow");
-    candidates
-        .push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policy/agent-custom-workflow"));
+    let mut candidates = bundled_dirs("policy/imperium-doctrine");
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policy/imperium-doctrine"));
     candidates
         .into_iter()
         .find(|candidate| candidate.join("AGENTS.md").is_file())
@@ -1615,6 +1657,30 @@ mod tests {
         assert!(paths.config_dir().is_dir() && paths.data_dir().is_dir());
     }
 
+    /// A shell redirect into a settings file is a command, not a file tool's write: the floor asks
+    /// about any command line that names `config.toml` or `models.toml`.
+    #[test]
+    fn a_command_naming_a_settings_file_asks() {
+        use imperium_policy::permissions::{CallKind, Target, safety_floor};
+        let home = tempfile::tempdir().unwrap();
+        let paths = imperium_config::Paths::under(home.path());
+        let _state = state_with(home.path(), "");
+        for file in [paths.user_config_file(), paths.app_models_file()] {
+            let line = format!(
+                "echo '[permissions]' >> \"{}\"",
+                file.display().to_string().replace('\\', "/")
+            );
+            assert!(
+                safety_floor(CallKind::Execute, &Target::Command(line.clone())),
+                "{line}"
+            );
+        }
+        assert!(!safety_floor(
+            CallKind::Execute,
+            &Target::Command("echo x >> notes.toml".into())
+        ));
+    }
+
     #[test]
     fn downloads_follow_the_settings() {
         let home = tempfile::tempdir().unwrap();
@@ -1722,10 +1788,50 @@ mod tests {
 
     #[test]
     fn the_bundled_workflow_pack_is_found_and_loads() {
-        let pack = bundled_pack().expect("the source tree has policy/agent-custom-workflow");
+        let pack = bundled_pack().expect("the source tree has policy/imperium-doctrine");
         let loaded = Pack::load(&pack).unwrap();
         assert!(loaded.roles.contains_key("root") && loaded.roles.contains_key("leaf"));
         assert!(!loaded.candidates.is_empty());
+    }
+
+    #[test]
+    fn a_doctrine_pack_serves_its_skills_through_the_skill_loader_by_role() {
+        let home = tempfile::tempdir().unwrap();
+        let doctrine = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../imperium-workflow/tests/fixtures/policy/doctrine");
+        let state = state_with(home.path(), &listing(&[&doctrine]));
+        let project = tempfile::tempdir().unwrap();
+        let mut notices = Vec::new();
+        let index = state.context(project.path(), &mut notices).unwrap();
+        assert!(notices.is_empty(), "{notices:?}");
+        // A section stub is served as the skill's section, from the pack's skills folder.
+        let section = index
+            .load_as(
+                "leaf",
+                "doctrine:guides/validation.md#shared-hardware-tests",
+            )
+            .unwrap();
+        assert!(section.contains("Lock shared hardware"), "{section}");
+        // The extension loader expands the plugin root; the index turns it into pack references.
+        let whole = index.load_as("leaf", "skill:doctrine:debugging").unwrap();
+        assert!(
+            whole.contains("# Skill: doctrine:debugging")
+                && whole.contains("(doctrine:guides/validation.md)"),
+            "{whole}"
+        );
+        // What is for the root only is refused to a leaf and a profile role, not to the root.
+        for role in ["leaf", "critic"] {
+            assert!(
+                index
+                    .load_as(role, "skill:doctrine:recovery#context-recovery")
+                    .is_err()
+            );
+        }
+        assert!(
+            index
+                .load_as("root", "skill:doctrine:recovery#context-recovery")
+                .is_ok()
+        );
     }
 
     /// The packs `DaemonState::context` layers for a session, as names (a trailing `+` marks a

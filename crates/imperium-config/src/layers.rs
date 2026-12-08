@@ -386,8 +386,55 @@ fn read_layers(
         }
         Err(error) => return Err(error),
     }
-    layers.extend(narrow_limits(&layers, Layer::from_env(env), warnings));
+    let env: Vec<(String, String)> = env.into_iter().collect();
+    let spawned = env.iter().any(|(name, _)| name == SPAWNED_MARK);
+    let mut variables = Layer::from_env(env);
+    if spawned {
+        variables = without_user_only_variables(variables, warnings);
+    }
+    layers.extend(narrow_limits(&layers, variables, warnings));
     Ok(layers)
+}
+
+/// What every command the daemon starts for an agent carries in its environment (as
+/// `imperium-tools`' `SPAWNED_MARK`). A daemon started on demand by such a command inherits it,
+/// with whatever `IMPERIUM_*` variables the agent set.
+const SPAWNED_MARK: &str = "IMPERIUM_SPAWNED_BY_DAEMON";
+
+/// The `IMPERIUM_*` layers of a process that carries [`SPAWNED_MARK`] (a daemon or a CLI an
+/// agent's command started), without those that set a setting only the user changes
+/// (`imperium_policy::settings::user_only`), each one named in `warnings`: an agent could
+/// otherwise start the daemon with `IMPERIUM_PERMISSIONS__MODE=full` or
+/// `IMPERIUM_DAEMON__SERVER=true` and widen what it may do. `limits.*` and `hardware.ram_mb` stay,
+/// since [`narrow_limits`] lets a variable only lower them. Best effort: the mark is read from
+/// the environment, which an agent's command can unset first; no process ancestry is checked.
+fn without_user_only_variables(variables: Vec<Layer>, warnings: &mut Vec<String>) -> Vec<Layer> {
+    variables
+        .into_iter()
+        .filter(|layer| {
+            let Source::Environment(name) = &layer.source else {
+                return true;
+            };
+            let key = name
+                .strip_prefix(ENV_PREFIX)
+                .unwrap_or(name)
+                .split(ENV_SEPARATOR)
+                .map(str::to_ascii_lowercase)
+                .collect::<Vec<_>>()
+                .join(".");
+            let narrowed =
+                key == "limits" || key.starts_with("limits.") || key == "hardware.ram_mb";
+            if narrowed || !imperium_policy::settings::user_only(&key) {
+                return true;
+            }
+            warnings.push(format!(
+                "environment variable {name}: ignored {key}: this process was started by a \
+                 command an agent ran ({SPAWNED_MARK} is set), so a variable may not change a \
+                 setting only you change; set it in your config.toml or from your own terminal"
+            ));
+            false
+        })
+        .collect()
 }
 
 /// `IMPERIUM_LIMITS__*` variables may only lower a cap: an on-demand daemon can inherit the
@@ -655,6 +702,79 @@ mod tests {
         assert!(section.value.is_table());
         assert_eq!(section.source, None);
         assert!(config.explain("daemon.missing").is_none());
+    }
+
+    /// A process an agent's command started (it carries the spawn mark) takes no `IMPERIUM_*`
+    /// variable for a setting only the user changes, and says so; one the agents may set, and a
+    /// cap a variable can only lower, still apply. Without the mark every variable applies.
+    #[test]
+    fn a_spawned_process_ignores_variables_for_the_users_settings() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(
+            paths.user_config_file(),
+            "[limits]\ncommands.memory_mb = 4096\n",
+        )
+        .unwrap();
+        let variables = |marked: bool| {
+            let mut vars = vec![
+                ("IMPERIUM_PERMISSIONS__MODE", "full"),
+                ("IMPERIUM_DAEMON__SERVER", "true"),
+                ("IMPERIUM_WORKSPACES__ROOT", "'/tmp/w'"),
+                ("IMPERIUM_MODELS__DEFAULT", "'x:y'"),
+                ("IMPERIUM_PETS__FIDGET", "false"),
+                ("IMPERIUM_LIMITS__COMMANDS__MEMORY_MB", "1024"),
+            ];
+            if marked {
+                vars.push(("IMPERIUM_SPAWNED_BY_DAEMON", "1"));
+            }
+            vars.into_iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let spawned = load(&paths, None, variables(true)).unwrap();
+        for key in [
+            "permissions.mode",
+            "daemon.server",
+            "workspaces.root",
+            "models.default",
+        ] {
+            assert!(
+                !matches!(
+                    spawned.explain(key).and_then(|found| found.source),
+                    Some(Source::Environment(_))
+                ),
+                "{key}"
+            );
+            assert!(
+                spawned
+                    .warnings()
+                    .iter()
+                    .any(|warning| warning.contains(&format!("ignored {key}"))),
+                "{key}: {:?}",
+                spawned.warnings()
+            );
+        }
+        for key in ["pets.fidget", "limits.commands.memory_mb"] {
+            assert!(
+                matches!(
+                    spawned.explain(key).and_then(|found| found.source),
+                    Some(Source::Environment(_))
+                ),
+                "{key}"
+            );
+        }
+        let own = load(&paths, None, variables(false)).unwrap();
+        for key in ["permissions.mode", "workspaces.root", "models.default"] {
+            assert!(
+                matches!(
+                    own.explain(key).and_then(|found| found.source),
+                    Some(Source::Environment(_))
+                ),
+                "{key}"
+            );
+        }
     }
 
     #[test]

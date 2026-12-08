@@ -17,9 +17,20 @@ pub const MAX_FILE_BYTES: usize = 16 * 1024;
 /// The longest a file and everything it imports is served.
 pub const MAX_EXPANDED_BYTES: usize = 64 * 1024;
 
+/// Decides what of an imported file is served: given the file (canonical) and its text, the text
+/// to serve, or why the file is left out.
+#[derive(Clone, Copy)]
+pub struct Filter<'a>(pub &'a dyn Fn(&Path, &str) -> Result<String, String>);
+
+impl std::fmt::Debug for Filter<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Filter")
+    }
+}
+
 /// Where imports may be read from.
 #[derive(Debug, Clone, Default)]
-pub struct Policy {
+pub struct Policy<'a> {
     /// Folders imports may point into.
     pub allowed: Vec<PathBuf>,
     /// Whether imports outside `allowed` are read too (a workflow pack the user configured).
@@ -28,6 +39,9 @@ pub struct Policy {
     pub home: Option<PathBuf>,
     /// Files already served elsewhere: imports of them are left out without a note.
     pub skip: Vec<PathBuf>,
+    /// What of each imported file is served; with none, all of it. Its imports are read from
+    /// what it serves, so a part it leaves out imports nothing.
+    pub filter: Option<Filter<'a>>,
 }
 
 /// A file with its imports.
@@ -144,7 +158,7 @@ fn read_bounded(file: &Path) -> std::io::Result<(String, usize)> {
 }
 
 /// Reads `file` and the files it imports under `policy`.
-pub fn expand(file: &Path, policy: &Policy) -> std::io::Result<Expanded> {
+pub fn expand(file: &Path, policy: &Policy<'_>) -> std::io::Result<Expanded> {
     let canonical = std::fs::canonicalize(file)?;
     // A symbolic link must not lead the file out of the allowed folders.
     if !policy.trusted
@@ -196,7 +210,7 @@ pub fn expand(file: &Path, policy: &Policy) -> std::io::Result<Expanded> {
 }
 
 struct State<'a> {
-    policy: &'a Policy,
+    policy: &'a Policy<'a>,
     allowed: Vec<PathBuf>,
     skip: Vec<PathBuf>,
     home: Option<PathBuf>,
@@ -245,6 +259,16 @@ impl State<'_> {
             let Ok((imported, total)) = read_bounded(&canonical) else {
                 self.skip_note(blocks, &shown, "it could not be read");
                 continue;
+            };
+            let imported = match self.policy.filter {
+                Some(Filter(filter)) => match filter(&canonical, &imported) {
+                    Ok(served) => served,
+                    Err(why) => {
+                        self.skip_note(blocks, &shown, &why);
+                        continue;
+                    }
+                },
+                None => imported,
             };
             if self.imported_bytes + imported.len().min(MAX_FILE_BYTES) > MAX_EXPANDED_BYTES {
                 self.skip_note(blocks, &shown, "the imports are too large");
@@ -386,7 +410,7 @@ pub(crate) mod tests {
         path
     }
 
-    fn policy(root: &Path) -> Policy {
+    fn policy(root: &Path) -> Policy<'static> {
         Policy {
             allowed: vec![root.to_path_buf()],
             ..Policy::default()
@@ -534,6 +558,38 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(expanded.files.len(), 1);
         assert!(expanded.skipped.is_empty());
+    }
+
+    #[test]
+    fn a_filter_withholds_or_trims_imported_files() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "AGENTS.md", "@secret.md\n@open.md\n");
+        write(dir.path(), "secret.md", "hidden\n@behind.md\n");
+        write(dir.path(), "behind.md", "behind the secret\n");
+        write(dir.path(), "open.md", "kept\ncut\n@trimmed.md\n");
+        write(
+            dir.path(),
+            "trimmed.md",
+            "only reached through the cut line\n",
+        );
+        let filter = |file: &Path, text: &str| -> Result<String, String> {
+            if file.ends_with("secret.md") {
+                return Err("it is withheld".into());
+            }
+            Ok(text.replace("cut\n@trimmed.md\n", ""))
+        };
+        let expanded = expand(
+            &dir.path().join("AGENTS.md"),
+            &Policy {
+                filter: Some(Filter(&filter)),
+                ..policy(dir.path())
+            },
+        )
+        .unwrap();
+        assert!(expanded.text.contains("kept"), "{}", expanded.text);
+        assert!(!expanded.text.contains("hidden") && !expanded.text.contains("behind"));
+        assert!(!expanded.text.contains("only reached"));
+        assert!(expanded.skipped[0].contains("it is withheld"));
     }
 
     #[test]

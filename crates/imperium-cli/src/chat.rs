@@ -923,6 +923,23 @@ impl Chat {
                     self.prompt();
                 }
             }
+            // The daemon took the request back unanswered: stop asking, and say why.
+            SessionEvent::PermissionWithdrawn { request_id, reason } => {
+                let was_first = matches!(
+                    self.asking.front(),
+                    Some(Asking::Permission { request_id: id, .. }) if *id == request_id
+                );
+                let had = self.asking.len();
+                self.asking.retain(|asking| {
+                    !matches!(asking, Asking::Permission { request_id: id, .. } if *id == request_id)
+                });
+                if self.asking.len() != had {
+                    println!("\n{tag}Permission request withdrawn: {reason}");
+                }
+                if was_first {
+                    self.prompt();
+                }
+            }
             SessionEvent::ToolFinished { ok, output, .. } => {
                 if !ok {
                     println!("  {tag}✗ {}", output.lines().next().unwrap_or_default());
@@ -1053,18 +1070,28 @@ impl Chat {
                 println!("\n{tag}· usage limit; waiting until {until} ({reason})");
             }
             SessionEvent::Resumed {} => println!("\n{tag}· resuming"),
-            SessionEvent::LocalModelWaiting { model, reason, .. } => {
+            SessionEvent::LocalModelWaiting {
+                model,
+                reason,
+                slots_in_use,
+                ..
+            } => {
                 let why = match reason {
                     LocalWaitReason::Loading => "loading it",
                     LocalWaitReason::GrowingPool => "growing its KV cache",
                     LocalWaitReason::KvRoom => "waiting for room in its KV cache",
-                    LocalWaitReason::Slot => "waiting for a free slot",
+                    LocalWaitReason::Slot => "waiting for a context slot",
                     LocalWaitReason::OtherModel => "waiting for another model",
                     LocalWaitReason::MakingRoom => "making room on the GPU",
                     LocalWaitReason::SavingContext => "saving the context of a model swapped out",
                     LocalWaitReason::RestoringContext => "restoring its context",
                 };
-                println!("\n{tag}· {model}: {why}");
+                match slots_in_use {
+                    Some(count) if reason == LocalWaitReason::Slot => {
+                        println!("\n{tag}· {model}: {why}: {count} in use");
+                    }
+                    _ => println!("\n{tag}· {model}: {why}"),
+                }
             }
             SessionEvent::StatusChanged { .. } => {}
             SessionEvent::MediaCreated { path, kind, .. } => {
