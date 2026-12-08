@@ -3,9 +3,10 @@
 //! Without `--pack` the packs are layered as the daemon layers them for a session
 //! ([`imperium_policy::packs::resolve`]): `workflow.enabled` is honoured, an unreadable pack is
 //! skipped with a notice, listed folders are trusted, the packs pinned with `imperium pack` follow
-//! them, and the bundled default pack stands in when nothing is listed or pinned. The bundled
-//! pack is found by this process's own lookup, which can differ from the daemon's, so the pack
-//! used is named. With `--pack` only the given folders are used, as before.
+//! them, and the bundled default pack (with the Imperium adapter pack beside it, when there)
+//! stands in when nothing is listed or pinned. The bundled packs are found by this process's own
+//! lookup, which can differ from the daemon's, so the packs used are named. With `--pack` only
+//! the given folders are used, as before.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,7 +44,9 @@ fn configured(project: &Path) -> anyhow::Result<Option<Arc<ContextIndex>>> {
     let paths = Paths::from_env()?;
     let settings = imperium_config::load(&paths, Some(project), std::env::vars())?.settings()?;
     let workflow = &settings.workflow;
-    let bundled = bundled_pack();
+    let bundled = bundled_pack()
+        .map(imperium_workflow::pack::bundled_with_adapter)
+        .unwrap_or_default();
     let resolved = packs::resolve(
         &PackInputs {
             enabled: workflow.enabled,
@@ -61,11 +64,15 @@ fn configured(project: &Path) -> anyhow::Result<Option<Arc<ContextIndex>>> {
     let Some(index) = resolved.index else {
         return Ok(None);
     };
-    if let Some(bundled) = &bundled
-        && index.packs().iter().any(|pack| &pack.root == bundled)
-    {
-        eprintln!("using the bundled workflow pack {}", bundled.display());
-    } else if bundled.is_none()
+    let used: Vec<&PathBuf> = bundled
+        .iter()
+        .filter(|bundled| index.packs().iter().any(|pack| &pack.root == *bundled))
+        .collect();
+    if !used.is_empty() {
+        for bundled in used {
+            eprintln!("using the bundled workflow pack {}", bundled.display());
+        }
+    } else if bundled.is_empty()
         && index.packs().is_empty()
         && workflow.packs.is_empty()
         && workflow.default_pack
@@ -84,6 +91,9 @@ fn explicit(folders: &[PathBuf], project: &Path) -> anyhow::Result<ContextIndex>
         .iter()
         .map(|root| Pack::load(root).with_context(|| format!("workflow pack {}", root.display())))
         .collect::<anyhow::Result<Vec<_>>>()?;
+    for warning in packs.iter().flat_map(|pack| &pack.warnings) {
+        eprintln!("{warning}");
+    }
     Ok(ContextIndex::new(packs, project))
 }
 

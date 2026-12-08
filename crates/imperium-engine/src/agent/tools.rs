@@ -379,7 +379,9 @@ impl Agent {
         let mut out = String::new();
         let mut loaded = Vec::new();
         for reference in &args.references {
-            match index.load(reference) {
+            // Served as this agent's role is: what is for the root agent only is refused to
+            // any other role.
+            match index.load_as(&self.role, reference) {
                 Ok(text) => {
                     out.push_str(&format!(
                         "<loaded reference=\"{reference}\">\n{text}\n</loaded>\n"
@@ -450,6 +452,21 @@ impl Agent {
         // of `allowed-tools` (see `skill_invocation`).
         crate::skill_invocation::model_loads(&self.shared, &self.id, skill, &key)?;
         let file = args.file.as_deref().filter(|file| !file.is_empty());
+        // A workflow pack the user also enabled as a plugin offers its skills here too: an agent
+        // other than the root is served them as context_load serves the pack's reference, so
+        // what is for the root agent only is withheld whichever way the skill is asked for.
+        if self.role != imperium_workflow::ROOT
+            && let Some(index) = &self.shared.context
+            && let Some(reference) = index.pack_skill(&skill.full_name(), &skill.dir)
+        {
+            let reference = match file {
+                Some(file) => format!("{reference}/{file}"),
+                None => reference,
+            };
+            return index
+                .load_as(&self.role, &reference)
+                .map_err(|error| error.to_string());
+        }
         if file.is_some() {
             return imperium_extensions::skills::load(skill, file);
         }
@@ -1297,6 +1314,17 @@ impl Agent {
             && let Err(error @ ToolError::ReadOnly(_)) = self.workspace.resolve_writable(path)
         {
             return finish(false, format!("error: {error}"));
+        }
+        // A file tool does not hand an agent other than the root a workflow pack's file that
+        // context_load would withhold from it, in whole or in part.
+        if invocation.access() == Access::Read
+            && self.role != imperium_workflow::ROOT
+            && let Some(index) = &self.shared.context
+            && let Some(path) = invocation.path()
+            && let Ok(resolved) = self.workspace.resolve(path)
+            && let Some(why) = index.withheld_file(&self.role, &resolved)
+        {
+            return finish(false, format!("error: {why}"));
         }
         let Judgement {
             decision, floored, ..
