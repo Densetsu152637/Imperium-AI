@@ -1,3 +1,5 @@
+use imperium_protocol::subagent_result::ResultLesson;
+
 use super::*;
 
 impl Agent {
@@ -299,6 +301,54 @@ impl Agent {
         Ok(done)
     }
 
+    /// Proposes the lessons a finished subagent reported as `lesson` memories. Each is shown to
+    /// the user as it would be saved and written only if they approve: whatever the scope's
+    /// write policy (`auto` included), because the text came from a model. A trigger that an
+    /// existing lesson or an earlier proposal of this session has is not proposed again; the
+    /// triggers are recorded here, before anything is asked, so two results with the same
+    /// trigger ask once. Nothing is asked when memory is off for the scope or in plan mode.
+    ///
+    /// The asking runs in a task of its own, so the subagent's report does not wait for the
+    /// user. The task holds the session only weakly: when the session ends, a pending proposal
+    /// is answered as declined and saves nothing.
+    pub(super) fn propose_lessons(&self, lessons: &[ResultLesson]) {
+        let Some(memory) = self.shared.memory.as_ref() else {
+            return;
+        };
+        let environment = memory.environment.as_ref();
+        let scope = imperium_memory::lessons::target(environment);
+        if lessons.is_empty()
+            || memory.policy(scope) == WritePolicy::Off
+            || self.workspace.permissions().mode() == PermissionMode::Plan
+        {
+            return;
+        }
+        let from = format!("subagent {}", self.id);
+        // What would be refused is not proposed, so the user never approves one that fails.
+        let proposals: Vec<_> = self
+            .shared
+            .lesson_proposals
+            .plan(lessons, &memory.store, environment)
+            .into_iter()
+            .filter(|proposal| proposal.check(scope, environment).is_ok())
+            .collect();
+        if proposals.is_empty() {
+            return;
+        }
+        let ask = LessonAsk {
+            shared: Arc::downgrade(&self.shared),
+            agent_id: self.id.clone(),
+            source: format!("session {}, subagent {}", self.shared.session_id, self.id),
+            from,
+            scope,
+            store: memory.store.clone(),
+            environment: memory.environment.clone(),
+            emitter: Arc::clone(&self.shared.emitter),
+            stop: self.shared.controls.stop_signal(),
+        };
+        tokio::spawn(ask.run(proposals));
+    }
+
     /// The scope's write policy for a change to an existing memory: `off` refuses, `ask` shows
     /// `summary` to the user, `auto` goes ahead.
     async fn memory_write_gate(
@@ -498,4 +548,81 @@ fn edit_preview(text: &str) -> String {
     }
     let kept: String = text.chars().take(EDIT_PREVIEW_CHARS).collect();
     format!("{kept}… (truncated, {count} characters in all)")
+}
+
+/// What the task that asks about a subagent's lessons needs. It holds the session's shared state
+/// only weakly, so a session that ends does not wait for the answers.
+struct LessonAsk {
+    shared: std::sync::Weak<Shared>,
+    agent_id: String,
+    source: String,
+    from: String,
+    scope: Scope,
+    store: imperium_memory::Store,
+    environment: Option<imperium_memory::environment::EnvironmentMemory>,
+    emitter: Arc<crate::session::Emitter>,
+    /// `true` while the user has stopped the session: a pending proposal is then declined.
+    stop: tokio::sync::watch::Receiver<bool>,
+}
+
+impl LessonAsk {
+    /// Asks about each proposal in turn; saves one only when the user allows it. A stop of the
+    /// session declines the proposal pending and every one after it.
+    async fn run(mut self, proposals: Vec<imperium_memory::lessons::Proposal>) {
+        for proposal in proposals {
+            if *self.stop.borrow() {
+                return;
+            }
+            // The request is raised while the session lives; the wait holds nothing of it, so
+            // the session's end drops the request and the answer is a decline.
+            let Some(shared) = self.shared.upgrade() else {
+                return;
+            };
+            let (request_id, answer) = shared.broker.request();
+            drop(shared);
+            self.emitter.emit(
+                &self.agent_id,
+                SessionEvent::PermissionRequested {
+                    request_id,
+                    tool: "memory_lesson".into(),
+                    summary: proposal.summary(self.scope, &self.from),
+                    suggested_rule: None,
+                    user_only: Some(true),
+                },
+            );
+            // Only an explicit allow saves; "allow for the session" covers this one lesson.
+            let decision = tokio::select! {
+                decision = answer => decision.ok(),
+                () = async { let _ = self.stop.wait_for(|stopped| *stopped).await; } => None,
+            };
+            let stopped = *self.stop.borrow();
+            // The wait is over, however it ended, so the session no longer needs attention for it.
+            self.emitter.resolve_asking(&self.agent_id);
+            if stopped {
+                return;
+            }
+            let allowed = matches!(
+                decision,
+                Some(PermissionDecision::Allow | PermissionDecision::AllowForSession)
+            );
+            if !allowed || self.shared.strong_count() == 0 {
+                continue;
+            }
+            let event = match proposal.save(
+                self.scope,
+                &self.store,
+                self.environment.as_ref(),
+                &self.source,
+            ) {
+                Ok(()) => SessionEvent::MemorySaved {
+                    name: proposal.name.clone(),
+                    scope: self.scope.as_str().into(),
+                },
+                Err(error) => SessionEvent::Notice {
+                    message: format!("The lesson {} was not saved: {error}", proposal.name),
+                },
+            };
+            self.emitter.emit(&self.agent_id, event);
+        }
+    }
 }
