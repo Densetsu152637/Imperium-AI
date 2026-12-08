@@ -368,8 +368,13 @@ async fn a_slash_message_an_agent_wrote_reaches_the_model_as_written() {
             && !first.contains("Deploy to staging."),
         "{first}"
     );
-    assert!(!events.iter().any(|event| matches!(event,
-        SessionEvent::ExtensionLoaded { kind: ExtensionKind::Skill, .. })));
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        SessionEvent::ExtensionLoaded {
+            kind: ExtensionKind::Skill,
+            ..
+        }
+    )));
     let said = outputs(&events);
     // No skill's limit applies to the turn.
     assert!(said[0].contains("notes.txt"), "{said:?}");
