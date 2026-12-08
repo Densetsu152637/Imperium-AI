@@ -29,7 +29,7 @@ use ts_rs::TS;
 /// The protocol version this build speaks.
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion {
     major: 0,
-    minor: 91,
+    minor: 92,
 };
 
 /// Protocol version exchanged in the handshake. Peers are compatible when majors match.
