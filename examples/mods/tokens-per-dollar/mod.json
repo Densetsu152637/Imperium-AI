@@ -4,5 +4,8 @@
   "version": "0.1.0",
   "entry": "index.js",
   "permissions": ["telemetry:read"],
-  "contributes": { "panels": [{ "id": "tpd", "title": "Tokens / $", "slot": "sidebar.right" }] }
+  "contributes": {
+    "panels": [{ "id": "tpd", "title": "Tokens / $", "slot": "sidebar.right" }],
+    "commands": [{ "id": "reset", "title": "Reset tokens per dollar" }]
+  }
 }

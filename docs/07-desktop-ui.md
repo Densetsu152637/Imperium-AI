@@ -951,7 +951,11 @@ top of the window) with one search box over:
 
 - **Actions:** new session, new session in each environment, new environment, Open Settings,
   Open Connectors, Open Plugins, Configure models, switch to the light or dark theme, check for updates, and
-  for the open session: compact the conversation, archive or unarchive, pin or unpin.
+  for the open session: compact the conversation, archive or unarchive, pin or unpin. Mods'
+  own commands are listed here too, titled `Mod <mod name>: <title>` (the name cleaned to one line of at most
+  80 characters) so they cannot pose as the app's own, while the mod is on and one
+  of its panels (or the trusted mod itself) is running
+  ([palette commands](06-extensibility.md#palette-commands-implemented)).
 - **Sessions** by title (with the environment's name), and **Archived sessions** in a group of
   their own; choosing one opens it.
 - **Environments:** show one (its sessions and new sessions there), or edit it.
@@ -1263,7 +1267,11 @@ every setting:
   plugins, and skills installed or removed with their folder and source. Each has **Undo**
   (`config.undo`); undone ones are marked. See
   [agents manage the app config](06-extensibility.md#agents-manage-the-app-config-implemented).
-- **Mods** lists each mod's source when an agent installed it; such a mod is off until turned on.
+- **Mods** lists each mod's version, panels, commands, permissions and source (an agent's
+  install is off until turned on), where a trusted mod runs (in the app's own window, being
+  checked, or sandboxed because it was not trusted), why a trusted mod was not loaded, and
+  behaviour faults and load problems. **Install a mod…** opens the install dialog
+  ([below](#installing-a-mod-implemented)).
 - **Data and storage** shows where everything is kept and resets app settings or the layout.
 
 App settings, the layout (panel sizes, closed panels, the selected environment and session),
@@ -1271,6 +1279,37 @@ and the last-known sessions are files in `desktop/` inside Imperium's config fol
 daemon's `config.toml`, so they persist across updates and reinstalls. The workspace is always
 shown: while the daemon is away, a bar above it offers to start or reach it and the lists show
 the sessions as last seen.
+
+### Installing a mod (implemented)
+
+Settings → Mods → **Install a mod…** is the desktop's `imperium mods install`
+([06](06-extensibility.md#installing-and-updating-mods-implemented)), shown in place in the
+section (not a second dialog over Settings, so Escape still closes Settings as a whole):
+
+1. **Source.** A git URL or a folder on the daemon's machine, with an optional branch, tag or
+   commit and a folder inside it. **Inspect** asks the daemon (`mods.inspect`), which fetches it
+   into a staging folder and runs nothing.
+2. **What it is.** The dialog shows only the daemon's words: the mod's name, id and version; the
+   source and the commit fetched; the **staged content hash** in full; the permissions it asks
+   for (with `+` and `-` against what was approved, for an update) and what each lets it read;
+   the **contribution points** it requests (panels and palette commands); and whether it asks for
+   the app's own window. The source fields are locked while it is shown; **Back** changes them.
+3. **Install.** **Install** (or **Update**) installs exactly that content (`mods.install` with
+   the hash, which the daemon checks again after fetching) through the app's own connection on
+   the local socket (`runtime_user_call`), so the click counts as an approval given at a prompt
+   and the mod is on. A mod that asks for the app's window gets the trust warning and two
+   buttons: **Install sandboxed**, and **Trust and install**, which sends `trusted` on the same
+   install. The daemon then raises the **operating system's confirmation** (Windows Hello, Touch
+   ID or the device password, polkit) before anything is installed; while it waits the dialog
+   says so. A refusal, a cancel, or a system with no such check installs nothing: the dialog
+   shows the reason and leaves **Install sandboxed** to the person (it does not fall back by
+   itself, as the command does). The result says what the daemon counted (trusted or not, on or
+   off, and its notes), and the list of mods is read again.
+
+A trusted mod then runs in the app's own window once the daemon vouches for it again at load
+([the loader](06-extensibility.md#trusted-main-context-mods-implemented)): its panels show
+"Checking this mod with imperium-core…" until then, and the reason if it was refused (it does
+not run then, in the window or a frame). Every other mod keeps its sandboxed frames.
 
 ## Permissions (implemented)
 
