@@ -1511,6 +1511,13 @@ fn environment_text(added: &str) -> String {
     )
 }
 
+/// The bundled packs: the default pack and the Imperium adapter pack beside it, if there.
+fn bundled_packs() -> Vec<PathBuf> {
+    bundled_pack()
+        .map(imperium_workflow::pack::bundled_with_adapter)
+        .unwrap_or_default()
+}
+
 /// The bundled default workflow pack: `policy/imperium-doctrine` in the app's resource
 /// folder, beside the daemon (or one level up, as archives lay it out), or in the source tree for
 /// development builds.
@@ -1784,6 +1791,46 @@ mod tests {
         let loaded = Pack::load(&pack).unwrap();
         assert!(loaded.roles.contains_key("root") && loaded.roles.contains_key("leaf"));
         assert!(!loaded.candidates.is_empty());
+    }
+
+    #[test]
+    fn a_doctrine_pack_serves_its_skills_through_the_skill_loader_by_role() {
+        let home = tempfile::tempdir().unwrap();
+        let doctrine = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../imperium-workflow/tests/fixtures/policy/doctrine");
+        let state = state_with(home.path(), &listing(&[&doctrine]));
+        let project = tempfile::tempdir().unwrap();
+        let mut notices = Vec::new();
+        let index = state.context(project.path(), &mut notices).unwrap();
+        assert!(notices.is_empty(), "{notices:?}");
+        // A section stub is served as the skill's section, from the pack's skills folder.
+        let section = index
+            .load_as(
+                "leaf",
+                "doctrine:guides/validation.md#shared-hardware-tests",
+            )
+            .unwrap();
+        assert!(section.contains("Lock shared hardware"), "{section}");
+        // The extension loader expands the plugin root; the index turns it into pack references.
+        let whole = index.load_as("leaf", "skill:doctrine:debugging").unwrap();
+        assert!(
+            whole.contains("# Skill: doctrine:debugging")
+                && whole.contains("(doctrine:guides/validation.md)"),
+            "{whole}"
+        );
+        // What is for the root only is refused to a leaf and a profile role, not to the root.
+        for role in ["leaf", "critic"] {
+            assert!(
+                index
+                    .load_as(role, "skill:doctrine:recovery#context-recovery")
+                    .is_err()
+            );
+        }
+        assert!(
+            index
+                .load_as("root", "skill:doctrine:recovery#context-recovery")
+                .is_ok()
+        );
     }
 
     /// The packs `DaemonState::context` layers for a session, as names (a trailing `+` marks a

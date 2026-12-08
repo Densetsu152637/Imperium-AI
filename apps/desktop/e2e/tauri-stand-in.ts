@@ -2,7 +2,8 @@
 // the app does: it sets `isTauri`, a minimal `__TAURI_INTERNALS__` (callbacks, events, and
 // `invoke`), so `invoke`, `listen` and `Channel` from `@tauri-apps/api` work unchanged. A few
 // commands are answered in the page; the `terminal_*` commands go to the test (`__fakeTerminal`),
-// which answers and pushes `Channel` messages back through `__deliver`.
+// which answers and pushes `Channel` messages back through `__deliver`, and `runtime_user_call`
+// goes to the fake daemon (`__fakeUserCall`).
 //
 // This replaces the app's native IPC, so it checks no access rule: who may call what is the
 // native side's job and is tested there, never here.
@@ -77,6 +78,11 @@ export function installTauri(options: StandIn): void {
           call(handler, { event: args.event, id: 0, payload: args.payload });
         }
         return null;
+      case "runtime_user_call": {
+        // The app's own connection: the stand-in hands the call to the fake daemon unchanged.
+        const send = w.__fakeUserCall as (method: string, params: unknown) => Promise<unknown>;
+        return send(String(args.method), args.params);
+      }
       default:
         if (command.startsWith("terminal_")) {
           const send = w.__fakeTerminal as (command: string, args: unknown) => Promise<unknown>;
