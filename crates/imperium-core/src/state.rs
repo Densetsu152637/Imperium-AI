@@ -912,11 +912,25 @@ impl DaemonState {
         let tls = if settings.phone.allow_lan {
             let dir = self.paths.data_dir().join("phone-tls");
             let tls = crate::phone::open_tls(dir, address).map_err(std::io::Error::from)?;
-            if tls.names_changed() {
-                tracing::warn!(
+            let spki = crate::tls_listener::normalise_fingerprint(&tls.spki_sha256());
+            match tls.opened() {
+                crate::tls_listener::Opened::Renewed {
+                    names_changed: true,
+                } => tracing::info!(
                     address = %address,
-                    "this computer's host name or the phone bind address changed since the phone                      listener's certificate was made: it is kept, so phones that accepted it                      still connect, but it does not name the new address. Run                      `imperium phone pair --new-certificate` to make a new one"
-                );
+                    fingerprint = %tls.fingerprint(),
+                    "this computer's host name or the phone bind address changed, so the phone \
+                     listener's certificate was made again for the new names with the same key: \
+                     paired phones, which pin the key, still connect; a browser that accepted \
+                     the old certificate's warning asks again"
+                ),
+                crate::tls_listener::Opened::NewKey { replaced: true } => tracing::warn!(
+                    spki_sha256 = %spki,
+                    "the phone listener's key file could no longer be read as a key, so a new \
+                     key and certificate were made: every paired phone must pair again \
+                     (`imperium phone pair`)"
+                ),
+                _ => {}
             }
             Some(Arc::new(tls))
         } else {
@@ -927,6 +941,7 @@ impl DaemonState {
             tracing::info!(
                 address = %bound,
                 fingerprint = %tls.fingerprint(),
+                spki_sha256 = %crate::tls_listener::normalise_fingerprint(&tls.spki_sha256()),
                 "the phone listener serves HTTPS with a self-signed certificate \
                  (phone.allow_lan): a phone compares this fingerprint with the browser's \
                  certificate details before accepting the warning"
@@ -954,9 +969,16 @@ impl DaemonState {
         self.phone_tls.get().map(|tls| tls.fingerprint())
     }
 
-    /// Replaces the phone listener's certificate; new connections use it, and phones that
-    /// accepted the old one must accept this one. Its fingerprint, or `None` when the listener
-    /// does not serve TLS.
+    /// The SHA-256 of the phone listener's certificate's SubjectPublicKeyInfo (uppercase hex
+    /// pairs joined by colons), when it serves TLS: what a paired phone pins. It stays the same
+    /// when the certificate is made again for age, new names or a damaged file.
+    pub fn phone_spki_sha256(&self) -> Option<String> {
+        self.phone_tls.get().map(|tls| tls.spki_sha256())
+    }
+
+    /// Replaces the phone listener's key and certificate; new connections use them, and every
+    /// paired phone, which pinned the old key, must pair again. The new fingerprint, or `None`
+    /// when the listener does not serve TLS.
     pub fn regenerate_phone_certificate(&self) -> Result<Option<String>, String> {
         self.phone_tls
             .get()
