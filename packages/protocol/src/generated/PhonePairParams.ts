@@ -2,7 +2,7 @@
 
 export type PhonePairParams = { 
 /**
- * Replace the phone listener's certificate first (when it serves TLS): phones that accepted
- * the old one must accept the new one.
+ * Replace the phone listener's key and certificate first (when it serves TLS): every paired
+ * phone pinned the old key and must pair again.
  */
 new_certificate?: boolean, };
