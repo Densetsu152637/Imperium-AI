@@ -4,11 +4,13 @@
 //! repository's config names (everything goes through [`crate::safe_git`]). Each side is
 //! snapshotted the way a checkpoint is (every file git would see, hashed as it is, into a tree
 //! of the daemon's own temporary index, then a commit on no branch), and `git merge-tree
-//! --write-tree --merge-base=<base>` merges the three commits in memory. Only a clean answer is
-//! applied, in two phases: [`check`] reads every file about to change again (it must be as it
-//! was when the merge was worked out) and refuses a path where something the merge does not
-//! know stands on disk (an ignored file); [`write`] then removes files, the deepest first, and
-//! writes the rest. Conflict markers are never written, and submodules are never moved.
+//! --write-tree --merge-base=<base>` merges the three commits in memory. A working tree merged
+//! with a base and a tip that are git commits (the worktrees pane) is taken as git would commit
+//! it ([`as_committed`]), so line endings converted on checkout are not changes. Only a clean
+//! answer is applied, in two phases: [`check`] reads every file about to change again (it must
+//! be as it was when the merge was worked out) and refuses a path where something the merge
+//! does not know stands on disk (an ignored file); [`write`] then removes files, the deepest
+//! first, and writes the rest. Conflict markers are never written, and submodules are never moved.
 //!
 //! This module knows tops and commits, not sessions: `session.merge` (`state/merge.rs`) and the
 //! worktrees pane use it.
@@ -163,6 +165,12 @@ pub(crate) fn uncommitted(top: &Path) -> Result<Vec<String>, String> {
 /// snapshot took and git, applying those conversions, hashes it to HEAD's blob. Empty when the
 /// snapshot is HEAD's state, so only committed work is merged.
 pub(crate) fn differs_from_head(top: &Path, files: &Files) -> Result<Vec<String>, String> {
+    against_head(top, files).map(|(_, differ)| differ)
+}
+
+/// HEAD's files at `top`, and the paths where `files` differ from them as
+/// [`differs_from_head`] counts it.
+fn against_head(top: &Path, files: &Files) -> Result<(Files, Vec<String>), String> {
     let head = checkpoints::commit_files(top, "HEAD")?;
     let mut differ: Vec<String> = Vec::new();
     let mut convert: Vec<(&String, &str, &str)> = Vec::new();
@@ -209,7 +217,55 @@ pub(crate) fn differs_from_head(top: &Path, files: &Files) -> Result<Vec<String>
         }
     }
     differ.sort();
-    Ok(differ)
+    Ok((head, differ))
+}
+
+/// The snapshot `ours` of the working tree at `top` as git would commit it: a file that differs
+/// from HEAD's blob only by the repository's own conversions (a text file checked out with CRLF
+/// under `core.autocrlf=true`, whose blob holds LF) takes HEAD's blob. Merged against a base
+/// and a tip that are git commits, the bytes on disk would otherwise make every such file a
+/// change of this side, and a file the other side changed a conflict. Other files are kept as
+/// they are. `index` is a temporary index for the commit, when one is needed.
+pub(crate) fn as_committed(top: &Path, ours: &Snapshot, index: &Path) -> Result<Snapshot, String> {
+    let same = || Snapshot {
+        commit: ours.commit.clone(),
+        files: ours.files.clone(),
+    };
+    if safe_git::head(top).is_none() {
+        return Ok(same());
+    }
+    let (head, differ) = against_head(top, &ours.files)?;
+    let differ: BTreeSet<&String> = differ.iter().collect();
+    let mut files = ours.files.clone();
+    for (path, entry) in &mut files {
+        if let Some(committed) = head.get(path).filter(|_| !differ.contains(path)) {
+            entry.sha.clone_from(&committed.sha);
+        }
+    }
+    if files == ours.files {
+        return Ok(same());
+    }
+    let tree = checkpoints::write_tree(top, &files, index)?;
+    let commit = checkpoints::commit_tree(top, &tree, None, "Imperium merge snapshot")?;
+    Ok(Snapshot { commit, files })
+}
+
+/// The files the working tree should hold after a merge worked out from `committed` (the disk's
+/// snapshot `disk` as git would commit it, [`as_committed`]) gave `merged`: the disk's files with
+/// only the merge's own changes made, so a file it does not change keeps its bytes on disk.
+pub(crate) fn onto_disk(disk: &Files, committed: &Files, merged: &Files) -> Files {
+    let mut target = disk.clone();
+    for path in checkpoints::differing(committed, merged) {
+        match merged.get(&path) {
+            Some(entry) => {
+                target.insert(path, entry.clone());
+            }
+            None => {
+                target.remove(&path);
+            }
+        }
+    }
+    target
 }
 
 /// Deletes the base refs of branch session `branch` in the repository at `top`.
@@ -965,5 +1021,49 @@ mod tests {
         assert!(uncommitted(&top).unwrap().is_empty());
         std::fs::write(top.join("a.txt"), "edited\n").unwrap();
         assert_eq!(uncommitted(&top).unwrap(), ["a.txt"]);
+    }
+
+    #[test]
+    fn a_tree_checked_out_with_crlf_merges_a_commit_as_git_would_commit_it() {
+        let (dir, top) = repo();
+        let index = dir.path().join("merge-index.tmp");
+        let base = git(&top, &["rev-parse", "HEAD"]);
+        // The other side changes a.txt in a commit.
+        std::fs::write(top.join("a.txt"), "a moved on\n").unwrap();
+        git(&top, &["commit", "-q", "-am", "moved on"]);
+        let theirs = git(&top, &["rev-parse", "HEAD"]);
+        git(&top, &["reset", "-q", "--hard", &base]);
+        // This side is HEAD, checked out with CRLF: its bytes are not HEAD's blobs.
+        git(&top, &["config", "core.autocrlf", "true"]);
+        for name in ["a.txt", "b.txt"] {
+            std::fs::remove_file(top.join(name)).unwrap();
+        }
+        git(&top, &["checkout", "--", "a.txt", "b.txt"]);
+        assert_eq!(std::fs::read(top.join("a.txt")).unwrap(), b"a.txt base\r\n");
+        let ours = snapshot(&top, &index).unwrap();
+        assert!(matches!(
+            three_way(&top, &base, &ours.commit, &theirs).unwrap(),
+            Outcome::Conflicts(_)
+        ));
+
+        let committed = as_committed(&top, &ours, &index).unwrap();
+        assert_eq!(
+            committed.files,
+            checkpoints::commit_files(&top, &base).unwrap()
+        );
+        let Outcome::Clean { tree, changed, .. } =
+            three_way(&top, &base, &committed.commit, &theirs).unwrap()
+        else {
+            panic!("a clean merge");
+        };
+        assert_eq!(changed, ["a.txt"]);
+        // Only the merge's own change is written; b.txt keeps its CRLF.
+        let merged = checkpoints::commit_files(&top, &tree).unwrap();
+        let target = onto_disk(&ours.files, &committed.files, &merged);
+        assert_eq!(checkpoints::differing(&ours.files, &target), ["a.txt"]);
+        let tree = checkpoints::write_tree(&top, &target, &index).unwrap();
+        assert_eq!(apply(&top, &ours.files, &tree).unwrap(), ["a.txt"]);
+        assert_eq!(std::fs::read(top.join("a.txt")).unwrap(), b"a moved on\n");
+        assert_eq!(std::fs::read(top.join("b.txt")).unwrap(), b"b.txt base\r\n");
     }
 }

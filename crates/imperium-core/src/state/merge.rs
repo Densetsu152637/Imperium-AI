@@ -25,7 +25,7 @@ use imperium_protocol::session::{AgentEvent, ROOT_AGENT, SessionEvent, SessionSt
 
 use super::worktree_pane::WriterBranch;
 use super::{DaemonState, Placement, same_path};
-use crate::checkpoints::Files;
+use crate::checkpoints::{self, Files};
 use crate::merge::{self, BranchBase, Checked, Outcome};
 use crate::safe_git;
 
@@ -424,8 +424,31 @@ impl DaemonState {
             skipped_submodules: Vec::new(),
             error: None,
         };
+        // The base and `theirs` are git commits, so this side is merged as git would commit
+        // it (line endings converted back), then the merge's changes are made to the files as
+        // they are on disk.
         let worked = merge::snapshot(top, &index).and_then(|ours| {
-            merge::three_way(top, base, &ours.commit, theirs).map(|outcome| (ours, outcome))
+            let committed = merge::as_committed(top, &ours, &index)?;
+            match merge::three_way(top, base, &committed.commit, theirs)? {
+                Outcome::Clean {
+                    tree,
+                    changed,
+                    submodules,
+                } => {
+                    let merged = checkpoints::commit_files(top, &tree)?;
+                    let target = merge::onto_disk(&ours.files, &committed.files, &merged);
+                    let tree = checkpoints::write_tree(top, &target, &index)?;
+                    Ok((
+                        ours,
+                        Outcome::Clean {
+                            tree,
+                            changed,
+                            submodules,
+                        },
+                    ))
+                }
+                conflicts => Ok((ours, conflicts)),
+            }
         });
         let _ = std::fs::remove_file(&index);
         let mut plan = None;
