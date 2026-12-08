@@ -549,6 +549,48 @@ You review code. Report only problems you can point to ...
   Windows device names (`con`, `nul`, `com1`, ...) and names ending in a dot are refused for writing; a file
   already so named is listed with `editable: false`. Editing a project's file does not trust the folder.
 
+### Skill front matter and bundled files
+
+A skill's `SKILL.md` front matter is read as the YAML subset skills use: top-level `key: value`
+lines whose value is a plain, quoted (with escapes) or block scalar (`|`, `>`, such as
+`description: >-`), a block list (`- item`) or a one-line inline list (`[a, b]`, split on commas).
+It is not full YAML: an indented mapping under a key is read as one text, and anchors, tags and
+multiple documents are not understood. A list is joined into one text with a comma and a space between items, and a `name`,
+`description` or `when_to_use` that starts with `[` is kept as written (`description: [WIP] foo`).
+If a skill's front matter is not that subset the loader falls back to reading flat `key: value`
+lines, so one odd line never drops a skill. Claude Code is the reference for what each field means. A field Imperium does not act on is
+reported once per skill (`front matter field(s) ... are not supported and ignored`).
+
+| Field | Status |
+| ----- | ------ |
+| `name` (defaults to the folder name), `description` (required), `when_to_use` | Supported: shown in the skill index |
+| `license`, `compatibility`, `metadata`, `version` | Read and ignored without a report: they only describe the skill |
+| `allowed-tools` (string or list) | Reported and not enforced: the tools of an agent do not change while a skill is active |
+| `disable-model-invocation`, `user-invocable`, `argument-hint` | Reported and not honoured: the skill stays listed for the model, and `/<skill>` invocation by the user is not available |
+| `model`, `context`, `agent`, `hooks` | Reported and not honoured |
+
+Other behaviour, each covered by the conformance tests in `crates/imperium-extensions/tests`
+(`skill_conformance.rs`, over the Imperium Doctrine plugin's skills and synthetic skills that use
+the layout of public skills):
+
+- A plugin's skill is `<plugin>:<skill>` and its bare name works while no other skill has it; a
+  clash by full name keeps the first and reports the folder and origin that won. This applies to
+  user, project and plugin skills alike; the same folder reached through two sources is not a
+  clash. A skill an agent carries (its own skill folder) also yields to any skill that has its
+  bare name, whatever that skill's namespace.
+- `${CLAUDE_PLUGIN_ROOT}` (plugin and pack skills only) and `${CLAUDE_SKILL_DIR}` expand in the
+  body and in every text resource file.
+- Bundled files are listed after the instructions up to three folders deep (hidden entries and
+  symbolic links left out, at most 60 entries and then a count of the rest, "or more" once the
+  walk stopped at 600 entries) and every file inside the skill folder loads with `load_skill`'s
+  `file`; a file that is not text says so and gives its path, so a script can use it.
+- A symbolic link is never followed: `SKILL.md` or a bundled file that is a link, or that is
+  reached through a linked folder (a junction on Windows) leading outside the skill folder, is
+  refused, so a project skill cannot read `~/.ssh` or another file on the machine through a link.
+- Public skills whose licence does not allow copying are not stored in the repository: the
+  `Skill corpus (network)` workflow clones the public skills repository and runs the same loader
+  checks over it.
+
 ### Lazy skills and plugins (implemented)
 
 Only each skill's and plugin's name and short description are loaded up front; the rest loads

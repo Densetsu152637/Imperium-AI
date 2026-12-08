@@ -206,7 +206,9 @@ session turns out to need a model). The line reads, from the session's events
 
 - `local_model_waiting` by reason, one sentence naming the model by its alias: *Loading
   Qwen 3…*, *Growing Qwen 3's context pool…*, *Waiting for room in Qwen 3's context cache…*,
-  *Waiting for a free slot on Qwen 3…* (queued behind other agents' calls on the model),
+  *Waiting for a context slot on Qwen 3: 3 in use…* (queued behind other agents' calls on the
+  model; the count is the event's `slots_in_use`, which follows it while the call waits, and
+  without one the line reads *Waiting for a free slot on Qwen 3…*),
   *Waiting for another model before Qwen 3…*, *Making room on the GPU for Qwen 3…*, *Saving
   other agents' context to make room for Qwen 3…*, *Restoring this agent's context on Qwen 3…*;
   a reason a newer daemon adds is worded from its name. While a model waits to load and
@@ -219,7 +221,8 @@ session turns out to need a model). The line reads, from the session's events
   3 fits on the GPU…*, `swap_gain` *Swapping out Gemma to give Qwen 3 more of the GPU…*,
   `gpu_rule` *Making room on the GPU for Qwen 3…*, `critic` *Giving the GPU to Qwen 3 while
   its review runs…*, `aged` *Swapping out Gemma, loaded longest, for Qwen 3…*, `grow`
-  *Restarting Qwen 3 with a larger context pool…*, `promote` *Moving Qwen 3 onto the GPU…*,
+  *Restarting Qwen 3 with a larger context pool…*, `shrink` *Restarting Qwen 3 with a smaller
+  context pool…*, `promote` *Moving Qwen 3 onto the GPU…*,
   `config` *Restarting Qwen 3 with its new settings…*, `resume` *Bringing Qwen 3 back for this
   agent…*, `yield` *Saving a waiting agent's context on Qwen 3…*, `stopped` *Saving a stopped
   session's context on Qwen 3…*, `idle` and `request` *Reloading Qwen 3 after it was unloaded
